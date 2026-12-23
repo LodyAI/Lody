@@ -1673,6 +1673,21 @@ pub trait DataPlaneSyncPort: Send + Sync {
         self.control_machine_agents(workspace_id, operation)
     }
 
+    /// Checks whether a shared execution item is approved for `workspace_id` on this machine.
+    /// Plaintext workspaces return `Ok(true)`. Encrypted workspaces check the private agent
+    /// store and record unapproved items in `awaiting`. Unknown mode or unreadable store fails
+    /// closed (`Err(Unavailable)`).
+    fn check_shared_execution_approved(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _item: Value,
+    ) -> PortResult<bool> {
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Execution approval store unavailable",
+        ))
+    }
+
     /// Preparation may read a queued configuration. Session launch must not.
     fn read_provider_config(
         &self,

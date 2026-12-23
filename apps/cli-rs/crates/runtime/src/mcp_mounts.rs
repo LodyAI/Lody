@@ -117,6 +117,7 @@ impl<'de> Deserialize<'de> for CatalogAuthentication {
 
 enum MountFailure {
     Invalid(&'static str),
+    NeedsOwnerApproval(String),
     LocalAuth(CredentialFailure),
     LocalAccountUnverified,
     MissingEnv {
@@ -132,6 +133,7 @@ impl fmt::Display for MountFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invalid(reason) => f.write_str(reason),
+            Self::NeedsOwnerApproval(reason) => f.write_str(reason),
             Self::LocalAuth(failure) => write!(
                 f,
                 "{}; reauthenticate this MCP server in Settings → MCP",
@@ -556,6 +558,12 @@ pub(crate) struct McpMountContext<'a> {
     pub(crate) auth: Option<LocalAuth<'a>>,
 }
 
+fn local_hostname() -> String {
+    sysinfo::System::host_name()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "this machine".to_owned())
+}
+
 pub(crate) fn load_external_mcp(
     data_plane: &dyn DataPlaneSyncPort,
     workspace_id: &WorkspaceId,
@@ -565,6 +573,7 @@ pub(crate) fn load_external_mcp(
     context: &McpMountContext<'_>,
 ) -> Vec<McpServerMount> {
     let mode = data_plane.workspace_bundle_security_mode(workspace_id);
+    let requires_approval = !matches!(mode, Ok(WorkspaceSecurityMode::Plaintext));
     let reason = match (&context.binding, mode) {
         (McpWorkspaceBinding::Blocked(reason), _) => Some(*reason),
         (McpWorkspaceBinding::EncryptedWithoutBinding, _) => {
@@ -622,6 +631,52 @@ pub(crate) fn load_external_mcp(
                 }
                 let server = serde_json::from_value::<CatalogServer>(row)
                     .map_err(|_| invalid("invalid or incomplete server configuration"))?;
+                if requires_approval
+                    && server.transport == "stdio"
+                    && server.connection.transport == "stdio"
+                    && !server.name.trim().is_empty()
+                    && let Some(command) = server
+                        .connection
+                        .command
+                        .as_deref()
+                        .filter(|cmd| !cmd.trim().is_empty())
+                {
+                    let item = lody_core::execution_approval::stdio_approval_item(
+                        id,
+                        command,
+                        &server.connection.args,
+                        &server.connection.env,
+                        server.connection.env_passthrough.as_deref().unwrap_or(&[]),
+                    );
+                    let item_json = serde_json::to_value(&item)
+                        .map_err(|_| invalid("invalid or incomplete server configuration"))?;
+                    match data_plane.check_shared_execution_approved(workspace_id, item_json) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(MountFailure::NeedsOwnerApproval(
+                                lody_core::execution_approval::needs_owner_approval(
+                                    &item,
+                                    &local_hostname(),
+                                ),
+                            ));
+                        }
+                        Err(err) => {
+                            lody_telemetry::tracing::warn!(
+                                workspace_id = %workspace_id.0,
+                                session_id = %session_id.0,
+                                server_id = id,
+                                reason = %err,
+                                "execution approval store unavailable; withholding stdio MCP server"
+                            );
+                            return Err(MountFailure::NeedsOwnerApproval(
+                                lody_core::execution_approval::needs_owner_approval(
+                                    &item,
+                                    &local_hostname(),
+                                ),
+                            ));
+                        }
+                    }
+                }
                 server.into_mount(id, host, context.auth.as_ref())
             })
             .and_then(|mount| {

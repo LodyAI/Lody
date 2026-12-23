@@ -4,6 +4,7 @@ mod agent_store;
 pub mod at_rest;
 pub mod data_plane;
 pub mod e2ee_keyring;
+mod execution_approval_store;
 mod flock_sync_cache;
 pub mod history;
 pub mod hub;
