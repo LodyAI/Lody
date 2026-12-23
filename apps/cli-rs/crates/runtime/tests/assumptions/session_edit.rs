@@ -2685,6 +2685,7 @@ async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_sig
                 selected_option_id: Some("allow_once".to_string()),
                 cancelled: false,
                 notes: None,
+                meta: None,
             },
         },
     )
