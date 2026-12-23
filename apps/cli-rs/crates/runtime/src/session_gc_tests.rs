@@ -246,6 +246,9 @@ fn attach_warm_agent(
         events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
         exited: Arc::new(AtomicBool::new(false)),
         is_builtin_grok: false,
+        github_credential_lease: None,
+        _mcp_relay_leases: Vec::new(),
+        credential_owner_user_id: None,
     });
     guard.last_activity_ms = Some(last_activity_ms);
     guard.state.native_activity = native_activity;
@@ -752,6 +755,9 @@ async fn idle_eviction_keeps_slot_in_map_when_turn_arms_drain_active_during_term
             events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
             exited: Arc::new(AtomicBool::new(false)),
             is_builtin_grok: false,
+            github_credential_lease: None,
+            _mcp_relay_leases: Vec::new(),
+            credential_owner_user_id: None,
         });
         guard.last_activity_ms = Some(now - 25 * 60 * 1_000);
         guard.state.native_activity = NativeSessionActivity::Idle;
