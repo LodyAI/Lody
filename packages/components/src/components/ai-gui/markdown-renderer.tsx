@@ -347,13 +347,13 @@ const markdownStyles = stylex.create({
     color: colors.secondaryLabel,
   },
   inlineCode: {
-    borderRadius: radius.mini,
+    borderRadius: themeRadius.sm,
     backgroundColor: `color-mix(in srgb, ${colors.label} 6%, transparent)`,
-    paddingInline: space[1],
-    paddingBlock: '1px',
+    paddingInline: '3px',
+    paddingBlock: '0.5px',
     fontFamily: 'var(--font-mono)',
-    fontSize: 'var(--markdown-code-font-size)',
-    lineHeight: 'var(--markdown-code-line-height)',
+    fontSize: 'var(--markdown-inline-code-font-size)',
+    lineHeight: 'var(--markdown-inline-code-line-height)',
     color: 'inherit',
   },
   /** The chip a session link wears inside prose. Its own colour lives in the
@@ -638,6 +638,8 @@ type MarkdownFontSizeStyle = CSSProperties & {
   '--markdown-small-heading-line-height': string;
   '--markdown-code-font-size': string;
   '--markdown-code-line-height': string;
+  '--markdown-inline-code-font-size': string;
+  '--markdown-inline-code-line-height': string;
   '--markdown-caption-font-size': string;
   '--markdown-caption-line-height': string;
 };
@@ -662,6 +664,11 @@ function markdownFontSizeStyle(
     ),
     '--markdown-code-font-size': conversationTextToken(textScale.subheadlineSize, fontSize),
     '--markdown-code-line-height': conversationTextToken(textScale.subheadlineLeading, fontSize),
+    '--markdown-inline-code-font-size': conversationTextToken(textScale.footnoteSize, fontSize),
+    '--markdown-inline-code-line-height': conversationTextToken(
+      textScale.footnoteLeading,
+      fontSize
+    ),
     '--markdown-caption-font-size': conversationTextToken(textScale.captionSize, fontSize),
     '--markdown-caption-line-height': conversationTextToken(textScale.captionLeading, fontSize),
   };
