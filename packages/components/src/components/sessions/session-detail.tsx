@@ -2282,7 +2282,7 @@ const SessionDetail = ({
       fileDiffsByTurn,
     },
   } = useSessionDiffSummary(activeSessionTabId ?? sessionId, {
-    enabled: activeSessionTabId !== null || isEmptyConversation,
+    enabled: activeSessionTabId !== null || activeDraftTab !== null || isEmptyConversation,
     fileProvider: activeSessionFileProvider,
     fileProviderPending: activeSessionDiffOrTreePending,
     refreshChanges: isChangesSidebarActive || mobileDiffState?.view === 'files',
@@ -2294,7 +2294,19 @@ const SessionDetail = ({
   );
 
   // A completed live Changes list supplies the same totals to the composer.
-  const changesDiffStat = liveDiffStat ?? activeSession?.diffStats?.allChange ?? null;
+  // Memoize by primitive counts so live refreshes do not invalidate memoized tabs.
+  const rawChangesDiffStat = liveDiffStat ?? activeSession?.diffStats?.allChange ?? null;
+  const changesDiffStat = useMemo(
+    () =>
+      rawChangesDiffStat
+        ? {
+            add: rawChangesDiffStat.add,
+            del: rawChangesDiffStat.del,
+            ...(rawChangesDiffStat.files !== undefined ? { files: rawChangesDiffStat.files } : {}),
+          }
+        : null,
+    [rawChangesDiffStat?.add, rawChangesDiffStat?.del, rawChangesDiffStat?.files]
+  );
   // Closing the conversation does not close workspace tools. Keep their owner
   // explicit without making the parent an active conversation again.
   const activeBrowserSession = activeDraftTab ? null : (activeTabSession ?? activeSession);
@@ -4612,6 +4624,7 @@ const SessionDetail = ({
     isMobile,
     nextFocusRequestSeq,
   ]);
+  const stableOpenAllChanges = useStableCallback(() => handleOpenAllChanges());
 
   const handleOpenPrTab = useCallback(
     (args: SelectedPrTab) => {
@@ -8025,6 +8038,8 @@ const SessionDetail = ({
                     parentSession={activeSession}
                     isRepoPublic={activeSessionLinkedRepo?.isPublic}
                     isRepoLinked={activeSessionIsRepoLinked}
+                    changesDiffStat={changesDiffStat}
+                    onOpenAllChanges={stableOpenAllChanges}
                     commandsEnabled={isActive}
                     onDraftChange={handleDraftChange}
                     onSendDraft={handleSendDraft}
@@ -8919,6 +8934,8 @@ const SessionDetail = ({
               parentSession={activeSession}
               isRepoPublic={activeSessionLinkedRepo?.isPublic}
               isRepoLinked={activeSessionIsRepoLinked}
+              changesDiffStat={changesDiffStat}
+              onOpenAllChanges={stableOpenAllChanges}
               commandsEnabled={isActive}
               onDraftChange={handleDraftChange}
               onSendDraft={handleSendDraft}
