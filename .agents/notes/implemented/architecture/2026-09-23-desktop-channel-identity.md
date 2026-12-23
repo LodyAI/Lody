@@ -18,14 +18,10 @@ launches and OS callback dispatch remain unverified.
 
 ## Decision and boundaries
 
-The main-branch notification workflow (`notify-desktop-nightly.yml`) carries only the accepted source SHA to a
-configured distribution workflow. It performs no checkout or product build and
-holds neither installer signing nor storage keys. The notification App is scoped
-to a single destination repository with Actions write; this is broader than a
-single-workflow permission and must be treated as trusted release automation.
-It runs only when the `NIGHTLY_DISPATCH_ENABLED` repository variable is set. A second,
-later workflow, `nightly-cloud.yml`, builds, signs and publishes Nightly clients from
-this repository and is gated by its own repository variables.
+`nightly-cloud.yml` builds, signs and publishes Nightly clients from this repository
+and is gated by its own repository variables. An earlier main-branch notification
+workflow only forwarded the accepted source SHA to a separate distribution
+workflow; it was removed on 2026-12-23, after that receiver was retired.
 
 `desktop-channel.ts` overlays desktop identity without changing the CLI namespace,
 data root or Host endpoint. `desktop-bootstrap.ts` is the first entry import because

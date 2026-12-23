@@ -1415,6 +1415,7 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("machineRpcProxy"))
     }
+    fn refresh_local_project_git_metadata(&self) {}
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
@@ -1426,6 +1427,16 @@ pub trait ApplicationService: Send + Sync {
         _auth: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("cloudProviderCheck"))
+    }
+    /// Handles `machine/memory` RPCs (local, E2EE, or relayed over plaintext Streams).
+    fn memory_provider_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _relayed: bool,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("memoryProviders"))
     }
     fn refresh_acp_capabilities(
         &self,
@@ -1742,6 +1753,16 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
+    /// Executes machine-scoped Git host control operations (`machine/git-host-control`).
+    fn control_machine_git_host(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("gitHostControl"))
+    }
+
     /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
     fn today_read(
         &self,
@@ -1762,6 +1783,40 @@ pub trait ApplicationService: Send + Sync {
         _args: Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("lody_today_edit"))
+    }
+
+    /// Dispatches a `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+
+    /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _machine_owner: bool,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+    /// Dispatches a local CLI `POST /plugin/control` request through the lazy plugin worker.
+    fn plugin_control_http(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _body: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
     }
 
     /// Submits concise product feedback from an MCP agent session (`lody_feedback`).
@@ -1786,6 +1841,17 @@ pub trait ApplicationService: Send + Sync {
         _command: Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("lody_simulator_preview"))
+    }
+
+    /// Handles `ios-simulator/control` and `ios-simulator/agent-control` RPCs.
+    fn ios_simulator_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+        _path: DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("iosSimulator"))
     }
 
     /// Proposes a schedule with optional `destination` and `target` routing fields.
@@ -1834,4 +1900,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("codeCollabRpc"))
     }
+}
+
+/// Explicit caller transport path for device preview RPCs (`ios-simulator/*`, `android-emulator/*`).
+/// Callers must pass this explicitly rather than inferring authority from request payload fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePreviewCallerPath {
+    /// Local host (`/machine-rpc` or MCP tool).
+    Local { from_agent: bool },
+    /// Plaintext remote Streams RPC; requires a verified `proof` from the control plane.
+    PlaintextRemote,
+    /// Encrypted E2EE gateway RPC; already authorized by the E2EE gateway.
+    EncryptedRemote,
 }

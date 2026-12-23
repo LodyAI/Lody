@@ -23,7 +23,7 @@ import {
   LODY_CLOUD_RECOVERY_SERVICE_LOCATOR,
   recoveryServiceLocator
 } from '@lody/e2ee-client/recovery-locator'
-import { E2eePasskeyCancelled } from '@lody/platform/e2ee-passkey'
+import { makeMacosPasskeyPort } from './e2ee-passkey-macos.mts'
 import { makeE2eeCloudClient } from './e2ee-cloud-client.mts'
 import {
   abandonAccountVaultReplacement,
@@ -1616,11 +1616,46 @@ void test('a passkey without PRF is reported plainly and enrolls nothing', async
   }
 })
 
-void test('a dismissed system prompt is a cancellation, not a failure', () => {
-  assert.equal(
-    recoveryVaultFailure(new E2eePasskeyCancelled('e2ee_passkey_cancelled')).message,
-    'e2ee_recovery_cancelled'
-  )
+void test('a Mac without local passkey creation offers alternatives while dismissal stays quiet', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-recovery-vault-'))
+  try {
+    const service = syntheticService()
+    for (const preferLocalRegistration of [true, false]) {
+      const port = makeMacosPasskeyPort({
+        preferLocalRegistration,
+        window: () => Buffer.alloc(8),
+        load: () => ({
+          available: () => true,
+          register: async (request) => {
+            const code = request.preferLocalRegistration ? 'passkey-not-configured' : 'cancelled'
+            throw Object.assign(new Error('private native detail'), { code })
+          }
+        })
+      })
+      await assert.rejects(
+        withClient(service, (store) =>
+          Effect.runPromise(
+            createAccountRecoveryVaultWithPasskey({
+              journalPath: join(dir, 'recovery-vault.sqlite'),
+              store,
+              exists: Effect.succeed(false),
+              locator: SITE,
+              port,
+              label: 'Work Mac'
+            })
+          )
+        ),
+        (error) =>
+          recoveryVaultFailure(error).message ===
+          (preferLocalRegistration
+            ? 'e2ee_recovery_passkey-not-configured'
+            : 'e2ee_recovery_cancelled')
+      )
+      assert.equal(service.entries.size, 0)
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 void test('account security events show known kinds, newest first, and nothing else', async () => {

@@ -18,6 +18,7 @@ mod delivery_runner_tests;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
+pub mod history_import;
 mod invocation_context;
 mod kernel_action_exec;
 pub mod lock;
@@ -44,6 +45,9 @@ mod mcp_session_orchestration;
 mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
+pub(crate) mod memory_providers;
+mod plugin_worker;
+pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -219,6 +223,8 @@ pub struct DaemonRuntime {
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
     archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
     preview_worker: Arc<web_preview::Supervisor>,
+    plugin_worker: Arc<plugin_worker::PluginWorkerSupervisor>,
+    encrypted_plugin_root_resolver: Arc<RwLock<Option<Arc<dyn EncryptedPluginRootResolver>>>>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
@@ -237,6 +243,7 @@ pub struct DaemonRuntime {
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
     pub(crate) mcp_auth: Arc<mcp_auth::McpAuthService>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
+    memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -350,6 +357,8 @@ impl DaemonRuntime {
             workspaces,
             archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             preview_worker: Arc::default(),
+            plugin_worker: Arc::default(),
+            encrypted_plugin_root_resolver: Arc::new(RwLock::new(None)),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             auto_title_in_flight: Arc::new(parking_lot::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -373,6 +382,7 @@ impl DaemonRuntime {
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
             mcp_auth,
             diff_stats,
+            memory_providers: Arc::new(std::sync::OnceLock::new()),
             owned_tokio,
         }
     }
@@ -543,16 +553,24 @@ impl DaemonRuntime {
         )
     }
 
+    pub fn refresh_local_project_git_metadata(&self) {
+        project_ops::refresh_local_project_git_metadata(self);
+    }
+
     fn register_workspace_project(
         &self,
         workspace_id: &WorkspaceId,
         name: &str,
         root_path: &Path,
     ) -> PortResult<AppResponse> {
-        let git_summary = self.deps.worktree.inspect_git_summary(root_path);
+        let descriptors = project_ops::git_host_descriptors(self);
+        let git_summary = self
+            .deps
+            .worktree
+            .inspect_git_summary_with_hosts(root_path, &descriptors);
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let mut record = project_ops::with_project_store(&self.deps, workspace_id, |store| {
-            store.register_project_at(name, root_path, now_ms)
+            store.register_project_with_git_summary(name, root_path, now_ms, Some(&git_summary))
         })?;
         self.notify_project_catalog_changed(workspace_id);
         if record.git_summary.is_none() {
@@ -2432,6 +2450,7 @@ impl DaemonRuntime {
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.preview_worker.shutdown();
+        self.plugin_worker.shutdown();
         self.mcp_auth.shutdown();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
@@ -2586,8 +2605,11 @@ impl DaemonRuntime {
                     local_project_id.as_ref(),
                     root_path,
                 )?;
+                let descriptors = project_ops::git_host_descriptors(self);
                 Ok(AppResponse::ProjectGitSummary(
-                    self.deps.worktree.inspect_git_summary(&root),
+                    self.deps
+                        .worktree
+                        .inspect_git_summary_with_hosts(&root, &descriptors),
                 ))
             }
             AppQuery::ProbeLocalProjectMember {
@@ -2930,31 +2952,6 @@ impl DaemonRuntime {
                     .collect();
                 Ok(AppResponse::PreviewCandidatesListed { candidates })
             }
-        }
-    }
-}
-
-impl DaemonRuntime {
-    pub(crate) fn block_on_sync<T>(
-        &self,
-        unavailable_msg: &str,
-        fut: impl std::future::Future<Output = PortResult<T>>,
-    ) -> PortResult<T> {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| handle.block_on(fut))
-            } else if let Some(rt) = &self.owned_tokio {
-                rt.block_on(fut)
-            } else {
-                Err(PortError::new(
-                    PortErrorKind::Internal,
-                    "single-threaded tokio runtime cannot block_in_place",
-                ))
-            }
-        } else if let Some(rt) = &self.owned_tokio {
-            rt.block_on(fut)
-        } else {
-            Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
         }
     }
 }

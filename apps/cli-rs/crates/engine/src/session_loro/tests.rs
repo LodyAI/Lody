@@ -2919,4 +2919,33 @@ mod cases {
             "failed scan must reset partial buffer so no torn entries leak"
         );
     }
+
+    #[test]
+    fn parse_meta_session_info_extracts_gitlab_remote_without_setting_github_repo_full_name() {
+        let fields: serde_json::Map<String, Value> = [
+            ("machineId".to_string(), json!("m1")),
+            ("repoFullName".to_string(), json!("group/sub/app")),
+            (
+                "project".to_string(),
+                json!({
+                    "kind": "gitlab",
+                    "repoFullName": "group/sub/app",
+                    "remoteRepo": {
+                        "baseUrl": " https://gitlab.example.com:8443/ ",
+                        "repoPath": " group/sub/app "
+                    }
+                }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let info = parse_meta_session_info("s-gl-1", &fields);
+        assert_eq!(info.project_kind.as_deref(), Some("gitlab"));
+        assert_eq!(info.repo_full_name, None);
+        assert_eq!(
+            info.gitlab_base_url.as_deref(),
+            Some("https://gitlab.example.com:8443/")
+        );
+        assert_eq!(info.gitlab_repo_path.as_deref(), Some("group/sub/app"));
+    }
 }

@@ -1,9 +1,11 @@
 #[path = "e2ee_gateway_dispatch_ext.rs"]
 mod ext;
+#[path = "e2ee_gateway_dispatch_fork_conflicts.rs"]
+mod fork_conflicts;
 
 pub use ext::E2eeLocalProjectControlPort;
 
-use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
+use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor, E2eeWorkspaceTrustPort};
 use async_trait::async_trait;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, CodeCollabCallContext,
@@ -48,6 +50,7 @@ struct DispatchContext {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -102,6 +105,8 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             principal,
             CodeCollabAccess::Member,
+            None,
+            None,
             workspace_id,
             method,
             params,
@@ -130,16 +135,27 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         } else {
             CodeCollabAccess::Owner
         };
-        self.execute_inner(&authorized.principal, access, workspace_id, method, params)
-            .await
+        self.execute_inner(
+            &authorized.principal,
+            access,
+            authorized.plugin_scope_grant.clone(),
+            authorized.trust_port().cloned(),
+            workspace_id,
+            method,
+            params,
+        )
+        .await
     }
 }
 
 impl DaemonE2eeBusinessRpcExecutor {
+    #[allow(clippy::too_many_arguments)]
     async fn execute_inner(
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        plugin_scope_grant: Option<Value>,
+        trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
         method: &str,
         params: &Value,
@@ -161,11 +177,13 @@ impl DaemonE2eeBusinessRpcExecutor {
                     code_collab,
                     local_project_control,
                     agent_config_exchanges,
+                    trust,
                     machine_id,
                     data_dir,
                 },
                 &principal,
                 access,
+                plugin_scope_grant,
                 &workspace_id,
                 &method,
                 &params,
@@ -186,6 +204,7 @@ fn dispatch(
     context: DispatchContext,
     principal: &VerifiedPrincipal,
     access: CodeCollabAccess,
+    plugin_scope_grant: Option<Value>,
     workspace_id: &WorkspaceId,
     method: &str,
     params: &Value,
@@ -270,6 +289,12 @@ fn dispatch(
         "session/preview-create" | "session/preview-status" | "session/preview-revoke" => {
             session_preview(&context.service, principal, workspace_id, method, params)
         }
+        "ios-simulator/control" => context.service.ios_simulator_control(
+            principal,
+            workspace_id,
+            params.clone(),
+            lody_app::DevicePreviewCallerPath::EncryptedRemote,
+        ),
         "project/probe-local-member" => {
             let local_project_id = params
                 .get("localProjectId")
@@ -351,6 +376,13 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/list-fork-conflicts" => fork_conflicts::handle_machine_list_fork_conflicts(
+            context.trust.as_ref(),
+            !matches!(access, CodeCollabAccess::Member),
+            workspace_id,
+            params,
+        ),
+        "machine/resolve-fork-claim" => fork_conflicts::handle_machine_resolve_fork_claim(params),
         "machine/agent-config" => ext::handle_machine_agent_config(
             &context.service,
             context.agent_config_exchanges.as_ref(),
@@ -359,7 +391,69 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
-        "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "machine/git-host-control" => {
+            context
+                .service
+                .control_machine_git_host(principal, workspace_id, params.clone())
+        }
+        "machine/memory" => {
+            if params
+                .get("providerId")
+                .and_then(Value::as_str)
+                .is_some_and(crate::memory_providers::is_local_only_memory_provider)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    "e2ee_feature_unavailable",
+                ));
+            }
+            context
+                .service
+                .memory_provider_rpc(principal, workspace_id, false, params)
+        }
+        "plugin/catalog"
+        | "plugin/control"
+        | "plugin/query"
+        | "plugin/mutate"
+        | "plugin/attachment-search"
+        | "plugin/attachment-resolve" => {
+            let is_owner = matches!(
+                access,
+                CodeCollabAccess::Owner | CodeCollabAccess::Save { .. }
+            );
+            if method == "plugin/control" {
+                let has_owner_session = params.get("ownerSessionId").is_some_and(|v| !v.is_null());
+                if !is_owner || has_owner_session {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Verified machine owner required",
+                    ));
+                }
+                if params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant") {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Signed owner grant required",
+                    ));
+                }
+            } else if params.get("scope").and_then(Value::as_str) == Some("machine") && !is_owner {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Verified machine owner required",
+                ));
+            }
+            context.service.plugin_machine_rpc_encrypted(
+                principal,
+                workspace_id,
+                is_owner,
+                plugin_scope_grant,
+                method,
+                params,
+            )
+        }
+        "plugin/session-create" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "plugin_session_create_unavailable",
+        )),
         "file/preview"
         | "file/download-chunk"
         | "code-collab/open-current-diff"
@@ -1513,6 +1607,7 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };
@@ -1527,6 +1622,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Member,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
@@ -1538,11 +1634,137 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
         )
         .expect("owner must succeed");
         assert_eq!(owner_ok, json!({ "success": true, "configId": "pi-1" }));
+    }
+
+    struct MemoryOnlyService;
+    impl ApplicationService for MemoryOnlyService {
+        fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn memory_provider_rpc(
+            &self,
+            _: &VerifiedPrincipal,
+            _: &WorkspaceId,
+            relayed: bool,
+            params: &Value,
+        ) -> PortResult<Value> {
+            Ok(json!({
+                "type": "machine/memory",
+                "status": "ready",
+                "memories": [],
+                "relayed": relayed,
+                "providerId": params["providerId"],
+            }))
+        }
+    }
+
+    #[test]
+    fn machine_memory_refuses_local_only_providers_and_allows_nowledge_mem() {
+        let ctx = || DispatchContext {
+            service: Arc::new(MemoryOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_1".to_string());
+
+        for (provider_id, action) in [
+            ("everme", "list"),
+            ("everme", "signIn"),
+            ("everme", "install"),
+            ("powercontext", "list"),
+            ("powercontext", "connect"),
+        ] {
+            let err = dispatch(
+                ctx(),
+                &principal,
+                CodeCollabAccess::Owner,
+                None,
+                &ws,
+                "machine/memory",
+                &json!({ "action": action, "providerId": provider_id }),
+            )
+            .expect_err("local-only account memory provider must be refused on encrypted ingress");
+            assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+            assert_eq!(err.message(), "e2ee_feature_unavailable");
+        }
+
+        let allowed = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            None,
+            &ws,
+            "machine/memory",
+            &json!({ "action": "list", "providerId": "nowledge-mem" }),
+        )
+        .expect("nowledge-mem must be allowed on encrypted ingress");
+        assert_eq!(allowed["status"], "ready");
+        assert_eq!(allowed["providerId"], "nowledge-mem");
+    }
+
+    #[test]
+    fn encrypted_plugin_control_requires_owner_and_refuses_workflow_grant() {
+        let ctx = || DispatchContext {
+            service: Arc::new(PiOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_enc".to_string());
+
+        // Non-owner member must be refused with Forbidden for plugin/control.
+        let member_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Member,
+            None,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "enable", "pluginId": "instabox" }),
+        )
+        .expect_err("non-owner member must be forbidden");
+        assert_eq!(member_err.kind, PortErrorKind::Forbidden);
+
+        // Even owner must be refused for manage-workflow-grant (not shipped).
+        let grant_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            None,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "manage-workflow-grant", "grant": {} }),
+        )
+        .expect_err("manage-workflow-grant must stay forbidden");
+        assert_eq!(grant_err.kind, PortErrorKind::Forbidden);
     }
 }

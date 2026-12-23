@@ -370,44 +370,55 @@ fn e2ee_capabilities(
 }
 
 fn default_machine_protocol_capabilities() -> Value {
-    let mut caps = json!({
-        "mcpToolDiscovery": 1,
-        "mcpLocalAuthentication": 2,
-        "codeCollabAllChangesScope": 1,
-        "codeCollabDiffBlobs": 1,
-        "sessionLiveActivity": 1,
-        "machineDiskStatus": 1,
-        "sessionInputWithdraw": 1,
-        "verifiedSessionControl": 1,
-        "sessionInputAcceptance": 1,
-        "sessionInputDispatch": 1,
-        "sessionHistory": 5,
-        "sessionHistoryIncremental": 2,
-        "sessionHistorySubscription": 1,
-        "sessionCancelPolicy": 1,
-        "projectFolderSelection": 1,
-        "projectFileRoots": 1,
-        "projectRepositoryMembers": 1,
-        "localProjectBranchListing": 1,
-        "localProjectCreateDirectory": 1,
-        "localProjectRemoval": 1,
-        "localProjectFileSearch": 1,
-        "localProjectSkillsFingerprint": 1,
-        "localFileResources": 1,
-        "sessionDirectoryListing": 1,
-        "schedules": 5,
-        "managedCloudSchedules": 1,
-        "terminalNotifications": 1,
-        "sessionCollaborationControl": 1,
-        "acpCapabilityRefreshCache": 1,
-        "acpModelOptionsRead": 1,
-        "acpProtocolAuthentication": 2,
-        "acpAuthenticationMethodSelection": 1,
-        "machineAgentConfig": 1,
-        "sessionAgentSwitch": 1,
-        "sessionTitleRegeneration": 1,
-        "bugReportClientLog": 1,
-    });
+    let mut caps = serde_json::Map::from_iter(
+        [
+            ("mcpToolDiscovery", 1),
+            ("mcpLocalAuthentication", 2),
+            ("codeCollabAllChangesScope", 1),
+            ("codeCollabDiffBlobs", 1),
+            ("sessionLiveActivity", 1),
+            ("machineDiskStatus", 1),
+            ("sessionInputWithdraw", 1),
+            ("verifiedSessionControl", 1),
+            ("sessionInputAcceptance", 1),
+            ("sessionInputDispatch", 1),
+            ("sessionHistory", 5),
+            ("sessionHistoryIncremental", 2),
+            ("sessionHistorySubscription", 1),
+            ("sessionCancelPolicy", 1),
+            ("projectFolderSelection", 1),
+            ("projectFileRoots", 1),
+            ("projectRepositoryMembers", 1),
+            ("localProjectBranchListing", 1),
+            ("localProjectCreateDirectory", 1),
+            ("localProjectRemoval", 1),
+            ("localProjectFileSearch", 1),
+            ("localProjectSkillsFingerprint", 1),
+            ("localFileResources", 1),
+            ("sessionDirectoryListing", 1),
+            ("schedules", 5),
+            ("managedCloudSchedules", 1),
+            ("terminalNotifications", 1),
+            ("sessionCollaborationControl", 1),
+            ("acpCapabilityRefreshCache", 1),
+            ("acpModelOptionsRead", 1),
+            ("acpProtocolAuthentication", 2),
+            ("acpAuthenticationMethodSelection", 1),
+            ("machineAgentConfig", 1),
+            ("gitHostControl", 1),
+            ("memoryProviders", 4),
+            ("sessionAgentSwitch", 1),
+            ("sessionTitleRegeneration", 1),
+            ("iosSimulator", 1),
+            ("iosSimulatorControls", 2),
+            ("iosSimulatorExterior", 1),
+            ("iosSimulatorShutdown", 1),
+            ("bugReportClientLog", 1),
+            ("machineIdentityRestore", 1),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), Value::from(v))),
+    );
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -415,9 +426,9 @@ fn default_machine_protocol_capabilities() -> Value {
     .and_then(|v| v["piExtensionsProtocolVersion"].as_u64())
         == Some(1)
     {
-        caps["piExtensions"] = json!(1);
+        caps.insert("piExtensions".to_string(), Value::from(1));
     }
-    caps
+    Value::Object(caps)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2978,7 +2989,7 @@ mod tests {
         assert_eq!(caps["mcpToolDiscovery"], 1);
         assert_eq!(caps["mcpLocalAuthentication"], 2);
         // Never advertise capabilities that the Rust daemon does not serve.
-        assert_eq!(caps.get("machineIdentityRestore"), None);
+        assert_eq!(caps["machineIdentityRestore"], 1);
         assert_eq!(caps.get("managedDaemonUpdates"), None);
         assert_eq!(caps.get("acpAuthenticationInteractions"), None);
         assert_eq!(caps["projectRepositoryMembers"], 1);

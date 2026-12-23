@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acp_failure;
+pub mod agent_history;
 pub mod attachments;
 pub mod backend;
 pub mod code_collab;
@@ -24,6 +25,7 @@ pub mod workspace_bundle;
 pub mod workspace_catalog;
 
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
+pub use agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 pub use attachments::{
     CloudAttachmentUploadPort, LocalImageSource, PrepareAttachmentRequest,
     PrepareLocalImageRequest, PreparedAttachmentResult, PreparedSessionImage,
@@ -162,18 +164,19 @@ pub use execution::{
     BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery,
     BrowseEntryHints, BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST, CheckoutBranchOutcome,
     CustomCommandSpec, DirectoryChildEntry, DirectoryListPage, FileSearchResult,
-    GithubMergeQueueFailure, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
-    GithubWorkflowRunItem, GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
-    LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
-    McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
-    PiExtensionDiscovery, PiExtensionEntry, PreparedProjectAdd, PreviewCandidateRecord,
-    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
-    ProjectSkillsListing, ProjectSubmoduleProbe, PtyPort, ScannedFileEntry, ScannedFileIndex,
-    SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink,
-    TerminalOpenOutcome, TerminalOpenSpec, TerminalOutboundEvent, TerminalSnapshot,
-    UnavailableAutomationSandbox, UnavailableGithubPollerClient, UnavailablePtyPort,
-    WorkspaceDiffGitResult, WorkspaceDiffLineCounts, WorkspaceDiffSummary,
-    WorkspaceDiffSummaryScope, WorktreeLease, WorktreePort,
+    GitHostInstanceDescriptor, GithubMergeQueueFailure, GithubPollError, GithubPollerClientPort,
+    GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
+    InstalledArtifact, LocalProjectGitSummary, LocalProjectRemovalPreflight,
+    LocalProjectWorktreeCleanupItem, ManagedArtifactSource, McpEnvVar, McpHttpHeader,
+    McpServerMount, McpServerTransport, PermissionDecision, PiExtensionDiscovery, PiExtensionEntry,
+    PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe,
+    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
+    PtyPort, RemoteRepoRef, ScannedFileEntry, ScannedFileIndex, SteerVerdict,
+    TERMINAL_MAX_PER_SESSION, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
+    TerminalOpenSpec, TerminalOutboundEvent, TerminalSnapshot, UnavailableAutomationSandbox,
+    UnavailableGithubPollerClient, UnavailablePtyPort, WorkspaceDiffGitResult,
+    WorkspaceDiffLineCounts, WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorktreeLease,
+    WorktreePort,
 };
 pub use identity::{
     AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,

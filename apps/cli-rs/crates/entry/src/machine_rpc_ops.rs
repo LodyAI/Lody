@@ -103,7 +103,7 @@ fn assert_owner_session_matches(
     Ok(())
 }
 
-async fn workspace_is_encrypted(
+pub(crate) async fn workspace_is_encrypted(
     service: &Arc<dyn lody_app::ApplicationService>,
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -408,6 +408,8 @@ pub(crate) async fn handle_rpc_local_project_git_state(
                     current_branch: summary.current_branch,
                     default_branch: summary.default_branch,
                     github_repo_full_name: summary.github_repo_full_name,
+                    remote_repo: summary.remote_repo,
+                    unmatched_remote_host: summary.unmatched_remote_host,
                 }
             } else {
                 LocalProjectGitStatePayloadWire::NonGit { git: false }
@@ -686,6 +688,38 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 .await,
             )
         }
+        "ios-simulator/control" | "ios-simulator/agent-control" => Some(
+            async {
+                reject_wildcard_workspace(&workspace_id)?;
+                let sid = parse_nonempty_str(params, "sessionId")?;
+                assert_owner_session_matches(owner_session_id, &sid)?;
+                let from_agent = method == "ios-simulator/agent-control";
+                if !from_agent {
+                    let req_user = parse_nonempty_str(params, "requestedByUserId")?;
+                    if req_user != st.current_local_user_id() {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "ios-simulator owner mismatch",
+                        ));
+                    }
+                }
+                let service = st.service.clone();
+                let caller = caller.clone();
+                let args = params.clone();
+                tokio::task::spawn_blocking(move || {
+                    service.ios_simulator_control(
+                        &caller,
+                        &workspace_id,
+                        args,
+                        lody_app::DevicePreviewCallerPath::Local { from_agent },
+                    )
+                })
+                .await
+                .map_err(|_| PortError::new(PortErrorKind::Internal, "ios-simulator join failed"))?
+                .map(MachineRpcOpOutcome::Ok)
+            }
+            .await,
+        ),
         "session/preview-status" => Some(
             handle_rpc_preview_status(st, caller, workspace_id, owner_session_id, params).await,
         ),
@@ -846,6 +880,7 @@ pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
             | "project/probe-local-member"
             | "machine/pi-extensions"
             | "session/live-status"
+            | "machine/memory"
             | "machine/provider-rate-limits-refresh"
             | "file/list-dir"
             | "file/preview"
@@ -981,6 +1016,9 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 )),
             }
         }
+        "machine/memory" => rpc_host
+            .service
+            .memory_provider_rpc(&caller, ws, true, params),
         "machine/provider-rate-limits-refresh" => {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]

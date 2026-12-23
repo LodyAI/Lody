@@ -1440,7 +1440,12 @@ impl LoroSessionRunner {
                 return;
             }
         };
-        let (cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
+        let (mut cfg, cwd, fingerprint, gitlab_config_entries) = (
+            prepared.cfg,
+            prepared.cwd,
+            prepared.fingerprint,
+            prepared.gitlab_config_entries,
+        );
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
@@ -1507,7 +1512,28 @@ impl LoroSessionRunner {
             mcp_turn_context,
         )
         .await;
-        let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
+        let (raw_turn_input_cfg, meta_fields) = self
+            .read_turn_provenance_and_meta(workspace_id, session_id, &turn_id)
+            .await;
+        let mut mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
+        if let Err(err) = crate::memory_providers::apply_turn_memory_binding(
+            raw_turn_input_cfg.as_ref(),
+            &mut cfg.env,
+            &mut mcp_selection_digest,
+        ) {
+            self.finish_simple_failure(
+                workspace_id,
+                session_id,
+                &turn_id,
+                &assistant_id,
+                err.message(),
+                slot,
+                &sink,
+            )
+            .await;
+            roost_steer::clear_slot_active_assistant_id(slot);
+            return;
+        }
 
         let invocation = FrozenTurnInvocation {
             turn_id: turn_id.clone(),
@@ -1620,9 +1646,6 @@ impl LoroSessionRunner {
             ));
         }
 
-        let (raw_turn_input_cfg, meta_fields) = self
-            .read_turn_provenance_and_meta(workspace_id, session_id, &turn_id)
-            .await;
         let turn_input_cfg =
             crate::invocation_context::sanitize_loro_turn_input_config_with_provenance(
                 &turn,
@@ -1656,6 +1679,7 @@ impl LoroSessionRunner {
             &fingerprint,
             &external_mcp_mounts,
             &mcp_selection_digest,
+            &gitlab_config_entries,
             workspace_encrypted,
             slot,
             &sink,
@@ -1691,6 +1715,7 @@ impl LoroSessionRunner {
         fingerprint: &str,
         external_mcp_mounts: &[McpServerMount],
         mcp_selection_digest: &str,
+        gitlab_config_entries: &[(String, String)],
         workspace_encrypted: bool,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
@@ -1741,6 +1766,7 @@ impl LoroSessionRunner {
                                 fingerprint: fingerprint.to_string(),
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
+                                gitlab_config_entries: gitlab_config_entries.to_vec(),
                                 session_config:
                                     crate::session_history_sink::session_startup_config_from_turn(
                                         turn,

@@ -250,7 +250,7 @@ fn resolve_socket_paths(data_dir: &Path, home_dir: &Path) -> io::Result<(PathBuf
 pub(crate) struct ServerState {
     pub(crate) service: Arc<dyn ApplicationService>,
     pub(crate) mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
-    data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
+    pub(crate) data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
     pub(crate) machine_id: String,
     pub(crate) local_user_id: Arc<parking_lot::RwLock<String>>,
     pub(crate) data_dir: PathBuf,
@@ -898,6 +898,12 @@ async fn handle_session_control(
                 &payload,
             )
             .await
+        }
+        "today/asset-store-local" => {
+            crate::today_assets_ipc::handle_today_asset_store_local(&st, &headers, &payload).await
+        }
+        "today/asset-resolve-local" => {
+            crate::today_assets_ipc::handle_today_asset_resolve_local(&st, &headers, &payload).await
         }
         "session/attachment-prepare" => {
             crate::attachments_ipc::handle_session_attachment_prepare(
@@ -2300,37 +2306,42 @@ async fn serve_local_daemon_inner(
                             })?
                             .verified_session_control(&caller, ws, method, params)
                     })),
-                    preview_control: if service.has_web_preview() {
-                        Some(Arc::new(move |ws, method, params| {
-                            let caller_user_id = if method == "machine/preview-control" {
-                                preview_owner.clone()
-                            } else {
-                                params["requestedByUserId"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .ok_or_else(|| {
-                                        PortError::new(
-                                            PortErrorKind::InvalidInput,
-                                            "missing requestedByUserId",
-                                        )
-                                    })?
-                                    .to_owned()
-                            };
-                            let caller = VerifiedPrincipal::ConnectedMember {
-                                profile_id: lody_app::ProfileId("cloud".into()),
-                                user_id: UserId(caller_user_id),
-                            };
-                            preview_service
-                                .upgrade()
+                    preview_control: Some(Arc::new(move |ws, method, params| {
+                        let caller_user_id = if method == "machine/preview-control" {
+                            preview_owner.clone()
+                        } else {
+                            params["requestedByUserId"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .ok_or_else(|| {
-                                    PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                                    PortError::new(
+                                        PortErrorKind::InvalidInput,
+                                        "missing requestedByUserId",
+                                    )
                                 })?
-                                .web_preview(&caller, ws, method, params)
-                        }))
-                    } else {
-                        None
-                    },
+                                .to_owned()
+                        };
+                        let caller = VerifiedPrincipal::ConnectedMember {
+                            profile_id: lody_app::ProfileId("cloud".into()),
+                            user_id: UserId(caller_user_id),
+                        };
+                        let svc = preview_service.upgrade().ok_or_else(|| {
+                            PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                        })?;
+                        if method == "ios-simulator/control" {
+                            return svc.ios_simulator_control(
+                                &caller,
+                                ws,
+                                params,
+                                lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                            );
+                        }
+                        if !svc.has_web_preview() {
+                            return Err(PortError::capability_unavailable("previewControl"));
+                        }
+                        svc.web_preview(&caller, ws, method, params)
+                    })),
                     data_dir: data_dir.to_path_buf(),
                     code_collab_rpc: service.code_collab_rpc(),
                     code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {
@@ -2462,6 +2473,11 @@ async fn serve_local_daemon_inner(
         );
         (None, None)
     };
+
+    let service_for_project_refresh = Arc::clone(&service);
+    drop(tokio::task::spawn_blocking(move || {
+        service_for_project_refresh.refresh_local_project_git_metadata();
+    }));
 
     let meta = DaemonRunMetadata {
         pid: my_pid,
@@ -2650,37 +2666,42 @@ async fn serve_local_daemon_inner(
                         })?
                         .verified_session_control(&caller, ws, method, params)
                 })),
-                preview_control: if svc.has_web_preview() {
-                    Some(Arc::new(move |ws, method, params| {
-                        let caller_user_id = if method == "machine/preview-control" {
-                            preview_owner.clone()
-                        } else {
-                            params["requestedByUserId"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or_else(|| {
-                                    PortError::new(
-                                        PortErrorKind::InvalidInput,
-                                        "missing requestedByUserId",
-                                    )
-                                })?
-                                .to_owned()
-                        };
-                        let caller = VerifiedPrincipal::ConnectedMember {
-                            profile_id: lody_app::ProfileId("cloud".into()),
-                            user_id: UserId(caller_user_id),
-                        };
-                        preview_service
-                            .upgrade()
+                preview_control: Some(Arc::new(move |ws, method, params| {
+                    let caller_user_id = if method == "machine/preview-control" {
+                        preview_owner.clone()
+                    } else {
+                        params["requestedByUserId"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .ok_or_else(|| {
-                                PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                                PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    "missing requestedByUserId",
+                                )
                             })?
-                            .web_preview(&caller, ws, method, params)
-                    }))
-                } else {
-                    None
-                },
+                            .to_owned()
+                    };
+                    let caller = VerifiedPrincipal::ConnectedMember {
+                        profile_id: lody_app::ProfileId("cloud".into()),
+                        user_id: UserId(caller_user_id),
+                    };
+                    let svc = preview_service.upgrade().ok_or_else(|| {
+                        PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                    })?;
+                    if method == "ios-simulator/control" {
+                        return svc.ios_simulator_control(
+                            &caller,
+                            ws,
+                            params,
+                            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                        );
+                    }
+                    if !svc.has_web_preview() {
+                        return Err(PortError::capability_unavailable("previewControl"));
+                    }
+                    svc.web_preview(&caller, ws, method, params)
+                })),
                 data_dir: data_dir_bg.clone(),
                 code_collab_rpc: svc.code_collab_rpc(),
                 code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {
@@ -2878,7 +2899,7 @@ async fn serve_local_daemon_inner(
     Ok(())
 }
 
-fn build_control_router(shared: Arc<ServerState>) -> Router {
+pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
     Router::new()
         .route("/daemon-shutdown", post(handle_daemon_shutdown))
         .route(
@@ -2892,6 +2913,10 @@ fn build_control_router(shared: Arc<ServerState>) -> Router {
         .route(
             "/machine-rpc",
             post(crate::machine_rpc_ipc::handle_machine_rpc),
+        )
+        .route(
+            "/plugin/control",
+            post(crate::machine_rpc_ipc::handle_plugin_control),
         )
         .route(
             "/machine-rpc-proxy",
