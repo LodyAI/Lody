@@ -1869,7 +1869,9 @@ use decisions::{EncryptedFixture, encrypted_fixture};
 
 #[test]
 fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign() {
-    run_async_test(roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign_journey());
+    run_async_test(
+        roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign_journey(),
+    );
 }
 
 async fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign_journey() {
