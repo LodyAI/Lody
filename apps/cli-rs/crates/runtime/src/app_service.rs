@@ -975,11 +975,15 @@ impl ApplicationService for DaemonRuntime {
                 .collect(),
             _ => Vec::new(),
         };
+        let allow_machine_owner_gh = matches!(
+            caller,
+            VerifiedPrincipal::LocalHost { .. } | VerifiedPrincipal::EncryptedMember { .. }
+        );
         self.block_on_sync(
             "tokio runtime unavailable for git-host-control",
             async move {
                 Ok(service
-                    .execute_control_operation(params, &local_projects)
+                    .execute_control_operation(params, &local_projects, allow_machine_owner_gh)
                     .await)
             },
         )
