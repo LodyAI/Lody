@@ -117,6 +117,55 @@ pub(crate) fn should_mark_session_unread(ev: &AcpInboundEvent) -> bool {
     matches!(ev, AcpInboundEvent::MessageChunk { .. })
 }
 
+pub(crate) const OUT_OF_TURN_UNREAD_INTERVAL_MS: u64 = 5_000;
+
+/// Rate-limits out-of-turn `lastMessageAt` writes so repo meta is updated once on the
+/// first chunk, at most once every 5 s while chunks continue, and once when the stream stops.
+#[derive(Default)]
+pub(crate) struct OutOfTurnUnreadBatcher {
+    last_written_ms: Option<u64>,
+    pending_ms: Option<u64>,
+}
+
+impl OutOfTurnUnreadBatcher {
+    pub(crate) fn on_chunk(&mut self, now_ms: u64) -> Option<u64> {
+        let should_write = self
+            .last_written_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= OUT_OF_TURN_UNREAD_INTERVAL_MS);
+        if should_write {
+            self.last_written_ms = Some(now_ms);
+            self.pending_ms = None;
+            Some(now_ms)
+        } else {
+            self.pending_ms = Some(now_ms);
+            None
+        }
+    }
+
+    pub(crate) fn flush_due(&mut self, now_ms: u64) -> Option<u64> {
+        let pending = self.pending_ms?;
+        let due = self
+            .last_written_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= OUT_OF_TURN_UNREAD_INTERVAL_MS);
+        if due {
+            self.pending_ms = None;
+            self.last_written_ms = Some(pending);
+            Some(pending)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn flush_final(&mut self) -> Option<u64> {
+        let pending = self.pending_ms.take()?;
+        if self.last_written_ms.is_some_and(|last| last >= pending) {
+            return None;
+        }
+        self.last_written_ms = Some(pending);
+        Some(pending)
+    }
+}
+
 /// Updates `lastMessageAt` on an idle session for out-of-turn visible output,
 /// writing only when `now_ms` strictly advances the stored value.
 pub(crate) fn maybe_mark_out_of_turn_unread(
@@ -125,10 +174,9 @@ pub(crate) fn maybe_mark_out_of_turn_unread(
     workspace_id: &WorkspaceId,
     session_id: &str,
     is_idle: bool,
-    has_active_presence: bool,
     now_ms: u64,
 ) -> bool {
-    if !is_idle || has_active_presence {
+    if !is_idle {
         return false;
     }
     let current = dp
@@ -640,19 +688,54 @@ mod tests {
         let dp: Arc<dyn DataPlaneSyncPort> = dp_raw.clone();
         let ws = WorkspaceId("ws_1".to_owned());
         assert!(!maybe_mark_out_of_turn_unread(
-            &dp, None, &ws, "s_1", false, false, 3_000
+            &dp, None, &ws, "s_1", false, 3_000
         ));
         assert!(!maybe_mark_out_of_turn_unread(
-            &dp, None, &ws, "s_1", true, true, 3_000
-        ));
-        assert!(!maybe_mark_out_of_turn_unread(
-            &dp, None, &ws, "s_1", true, false, 1_500
+            &dp, None, &ws, "s_1", true, 1_500
         ));
         assert_eq!(dp_raw.meta_writes.load(Ordering::SeqCst), 0);
         assert!(maybe_mark_out_of_turn_unread(
-            &dp, None, &ws, "s_1", true, false, 3_000
+            &dp, None, &ws, "s_1", true, 3_000
         ));
         assert_eq!(dp_raw.meta_writes.load(Ordering::SeqCst), 1);
+
+        // Rate-limiter writes once on the first chunk, at most once per 5 s during a burst,
+        // and once when the stream stops.
+        let mut batcher = OutOfTurnUnreadBatcher::default();
+        let mut writes = 0usize;
+        for ts in [10_000, 10_045, 10_090, 11_000, 14_999] {
+            if let Some(ms) = batcher.on_chunk(ts) {
+                assert!(maybe_mark_out_of_turn_unread(
+                    &dp, None, &ws, "s_1", true, ms
+                ));
+                writes += 1;
+            }
+            if let Some(ms) = batcher.flush_due(ts) {
+                assert!(maybe_mark_out_of_turn_unread(
+                    &dp, None, &ws, "s_1", true, ms
+                ));
+                writes += 1;
+            }
+        }
+        assert_eq!(writes, 1, "burst under 5 s writes only on the first chunk");
+        assert_eq!(batcher.flush_due(14_999), None);
+        if let Some(ms) = batcher.on_chunk(15_000) {
+            assert!(maybe_mark_out_of_turn_unread(
+                &dp, None, &ws, "s_1", true, ms
+            ));
+            writes += 1;
+        }
+        assert_eq!(writes, 2, "chunk at +5 s writes once");
+        assert_eq!(batcher.on_chunk(15_500), None);
+        if let Some(ms) = batcher.flush_final() {
+            assert!(maybe_mark_out_of_turn_unread(
+                &dp, None, &ws, "s_1", true, ms
+            ));
+            writes += 1;
+        }
+        assert_eq!(writes, 3, "stop flush writes final trailing timestamp once");
+        assert_eq!(batcher.flush_final(), None);
+        assert_eq!(dp_raw.meta_writes.load(Ordering::SeqCst), 4);
     }
 
     #[test]

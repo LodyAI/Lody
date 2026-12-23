@@ -425,37 +425,41 @@ impl LoroSessionRunner {
         let mut rx = events_rx.lock().await;
         let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
         flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut pending_unread_ms: Option<u64> = None;
-        let flush_unread = |pending: &mut Option<u64>| {
-            if let Some(unread_ms) = pending.take() {
-                let is_idle = matches!(slot.lock().state.phase, SessionPhase::Idle { .. });
-                let push_sink = self.push_sink.read().clone();
-                crate::conversation_parity::maybe_mark_out_of_turn_unread(
-                    &self.data_plane,
-                    push_sink.as_ref(),
-                    &workspace_id,
-                    &session_id,
-                    is_idle,
-                    false,
-                    unread_ms,
-                );
-            }
+        let mut unread_batcher = crate::conversation_parity::OutOfTurnUnreadBatcher::default();
+        let write_unread = |unread_ms: u64| {
+            let is_idle = matches!(slot.lock().state.phase, SessionPhase::Idle { .. });
+            let push_sink = self.push_sink.read().clone();
+            crate::conversation_parity::maybe_mark_out_of_turn_unread(
+                &self.data_plane,
+                push_sink.as_ref(),
+                &workspace_id,
+                &session_id,
+                is_idle,
+                unread_ms,
+            );
         };
         loop {
             tokio::select! {
                 _ = stop_wait.notified() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
-                    flush_unread(&mut pending_unread_ms);
+                    if let Some(ms) = unread_batcher.flush_final() {
+                        write_unread(ms);
+                    }
                     break;
                 }
                 _ = flush_ticker.tick() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
-                    flush_unread(&mut pending_unread_ms);
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    if let Some(ms) = unread_batcher.flush_due(now_ms) {
+                        write_unread(ms);
+                    }
                 }
                 maybe_ev = rx.recv() => {
                     let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                         self.flush_subagent_batch(&workspace_id, &session_id);
-                        flush_unread(&mut pending_unread_ms);
+                        if let Some(ms) = unread_batcher.flush_final() {
+                            write_unread(ms);
+                        }
                         let actions = self.step_slot(
                             &slot,
                             &session_id,
@@ -481,8 +485,9 @@ impl LoroSessionRunner {
                     }
                     if crate::conversation_parity::should_mark_session_unread(&ev)
                         && matches!(slot.lock().state.phase, SessionPhase::Idle { .. })
+                        && let Some(ms) = unread_batcher.on_chunk(now_ms)
                     {
-                        pending_unread_ms = Some(now_ms);
+                        write_unread(ms);
                     }
                     let Some(kernel_ev) = map_idle_acp_event_to_kernel(ev, generation, now_ms, || {
                         if let Some(w) = slot.lock().warm.as_ref() {
@@ -495,7 +500,9 @@ impl LoroSessionRunner {
                         matches!(kernel_ev, KernelEvent::NativeWorkProcessExited { .. });
                     if should_break {
                         self.flush_subagent_batch(&workspace_id, &session_id);
-                        flush_unread(&mut pending_unread_ms);
+                        if let Some(ms) = unread_batcher.flush_final() {
+                            write_unread(ms);
+                        }
                     }
                     let actions = self.step_slot(&slot, &session_id, kernel_ev, "idle_acp_pump");
                     for action in &actions {
