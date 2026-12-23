@@ -652,6 +652,7 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
         tool_call_id: "tc-1".to_string(),
         title: "Approve edit".to_string(),
         options: vec![json!({ "optionId": "allow_once", "name": "Allow" })],
+        meta: None,
     });
     wait_for_live_state(&runtime, &caller, &ws, &sid, "waiting").await;
     hold.flush().await;
@@ -678,6 +679,7 @@ async fn real_loro_session_turn_and_permission_wait_releases_and_reacquires_hold
                     selected_option_id: Some("allow_once".to_string()),
                     cancelled: false,
                     notes: None,
+                    meta: None,
                 },
             },
         )

@@ -321,7 +321,11 @@ impl SessionHandle {
     }
 }
 
-pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
+pub(crate) fn extract_auto_resolve_at_ms(
+    options: &[Value],
+    meta: Option<&Value>,
+    now_ms: u64,
+) -> Option<u64> {
     for opt in options {
         if let Some(ts) = opt
             .get("autoResolveAt")
@@ -329,6 +333,27 @@ pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
             .and_then(Value::as_u64)
         {
             return Some(ts);
+        }
+    }
+    if let Some(m) = meta {
+        if let Some(sec) = m
+            .pointer("/lody/elicitation/autoResolveAtEpochSeconds")
+            .or_else(|| m.pointer("/ai.lody~1elicitation/autoResolveAtEpochSeconds"))
+            .and_then(Value::as_u64)
+        {
+            return Some(sec.saturating_mul(1_000));
+        }
+        if let Some(after_sec) = m
+            .pointer("/lody/elicitation/autoResolveAfterSeconds")
+            .and_then(Value::as_u64)
+        {
+            return Some(now_ms.saturating_add(after_sec.saturating_mul(1_000)));
+        }
+        if let Some(ms) = m
+            .pointer("/codex/requestUserInput/autoResolveAt")
+            .and_then(Value::as_u64)
+        {
+            return Some(ms);
         }
     }
     None
@@ -451,13 +476,14 @@ impl AcpEventSink for ActorAcpSink {
                 request_id,
                 tool_call_id,
                 options,
+                meta,
                 ..
             } => Some(KernelEvent::AgentRequestedPermission {
                 generation,
                 request_id,
                 tool_call_id,
                 requested_at_ms: now_ms,
-                auto_resolve_at_ms: extract_auto_resolve_at_ms(&options),
+                auto_resolve_at_ms: extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms),
             }),
             AcpInboundEvent::SessionActivity { activity } => {
                 let mapped_act = match activity {
@@ -2340,6 +2366,7 @@ impl SessionActor {
                             tool_call_id,
                             title: None,
                             options: Vec::new(),
+                            meta: None,
                             now_ms,
                         },
                     )
@@ -2366,6 +2393,7 @@ impl SessionActor {
                             selected_option_id,
                             cancelled,
                             notes: None,
+                            meta: None,
                         })
                         .log_warn_if_err("actor.reply_permission");
                 }
@@ -2401,6 +2429,7 @@ impl SessionActor {
                             selected_option_id: None,
                             cancelled: true,
                             notes: None,
+                            meta: None,
                         })
                         .log_warn_if_err("actor.cancel_pending_permission");
                 }

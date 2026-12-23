@@ -1572,6 +1572,7 @@ async fn mcp_read_tracks_roost_upsert_permission_wait_options_and_crash_recovery
             json!({ "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }),
             json!({ "optionId": "reject_once", "name": "Reject once", "kind": "reject_once" }),
         ],
+        meta: None,
     });
 
     let caller = agent_caller(&ws, sid_perm, mid, uid);

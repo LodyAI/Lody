@@ -1248,6 +1248,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
                 tool_call_id: id.into(),
                 title: "Apply?".into(),
                 options: options.clone(),
+                meta: None,
             })
         };
         let answer = |assistant: &str, tool: &str, req: &str, choice: &str| {
@@ -1415,6 +1416,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
                 selected_option_id: Some("deny".into()),
                 cancelled: false,
                 notes: None,
+                meta: None,
             },
         };
         runtime
@@ -1499,6 +1501,7 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
         tool_call_id: "tc_1".to_string(),
         title: "Execute?".to_string(),
         options: Vec::new(),
+        meta: None,
     });
 
     // Wait until phase becomes Running with waiting permission.
@@ -1618,6 +1621,7 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
             "optionId": "allow_once",
             "autoResolveAt": 1,
         })],
+        meta: None,
     });
     tokio::time::timeout(Duration::from_secs(2), notified)
         .await
@@ -2049,6 +2053,7 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
         tool_call_id: "tc_loro".to_string(),
         title: "Allow?".to_string(),
         options: Vec::new(),
+        meta: None,
     });
     tokio::time::timeout(Duration::from_secs(2), async {
         let mut rx = dp.meta_fields_notify.subscribe();

@@ -794,6 +794,73 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
         tool_call_id,
         title,
         options,
+        meta: params.get("_meta").cloned(),
+    }));
+}
+
+fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value) {
+    let rejected_v2_session = {
+        let st = rpc.state.lock();
+        if let Some(req_sid) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match &st.phase {
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                } => req_sid != session_id && !st.v2_child_session_ids.contains(req_sid),
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V1,
+                    session_id,
+                    ..
+                } => req_sid != session_id,
+                _ => false,
+            }
+        } else {
+            false
+        }
+    };
+    if rejected_v2_session {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "result": { "action": "decline" },
+        }))
+        .log_warn_if_err("acp.elicitation_decline_reply_write");
+        return;
+    }
+    let request_id = raw_id
+        .as_str()
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| raw_id.to_string());
+    // Wall-clock deadline is computed in runtime using injected ClockPort.
+    drop(rpc.apply_and_run(ConnEvent::ElicitationRequested {
+        request_id,
+        raw_id,
+        params,
+        now_ms: 0,
     }));
 }
 
@@ -1180,12 +1247,7 @@ fn run_stdout_reader_with_limit<R: BufRead>(
                             write_unavailable_error(rpc, raw_id, err_msg);
                         }
                     } else {
-                        rpc.write_json(&json!({
-                            "jsonrpc": "2.0",
-                            "id": raw_id,
-                            "result": { "action": "decline" },
-                        }))
-                        .log_warn_if_err("acp.elicitation_decline_reply_write");
+                        handle_elicitation_request(rpc, raw_id, params);
                     }
                 }
             }

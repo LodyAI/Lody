@@ -316,6 +316,7 @@ impl LoroSessionRunner {
         tool_call_id: String,
         title: String,
         options: Vec<Value>,
+        meta: Option<Value>,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
         text_buf: &mut String,
@@ -329,7 +330,7 @@ impl LoroSessionRunner {
             request_id: request_id.clone(),
         });
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options);
+        let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms);
         let actions = {
             let mut guard = slot.lock();
             if !matches!(&guard.state.phase, SessionPhase::Running(running) if running.generation == generation)
@@ -377,6 +378,7 @@ impl LoroSessionRunner {
                             tool_call_id: tcid,
                             title: Some(title.clone()),
                             options: options.clone(),
+                            meta: meta.clone(),
                             now_ms,
                         },
                     )

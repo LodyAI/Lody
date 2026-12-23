@@ -618,6 +618,8 @@ pub struct PermissionDecision {
     pub selected_option_id: Option<String>,
     pub cancelled: bool,
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -659,6 +661,8 @@ pub enum AcpInboundEvent {
         title: String,
         #[serde(default)]
         options: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
     },
     SessionActivity {
         activity: AcpNativeActivity,

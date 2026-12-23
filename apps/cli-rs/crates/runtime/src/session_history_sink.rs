@@ -71,6 +71,7 @@ pub(crate) struct PermissionPromptInput {
     pub tool_call_id: String,
     pub title: Option<String>,
     pub options: Vec<Value>,
+    pub meta: Option<Value>,
     pub now_ms: u64,
 }
 
@@ -687,10 +688,10 @@ impl SessionHistorySink for LoroHistorySink {
         assistant_id: &str,
         req: PermissionPromptInput,
     ) {
-        let pr = json!({
-            "requestId": req.request_id,
-            "options": req.options,
-        });
+        let pr = match req.meta {
+            Some(m) => json!({ "requestId": req.request_id, "options": req.options, "_meta": m }),
+            None => json!({ "requestId": req.request_id, "options": req.options }),
+        };
         if !self
             .mutate_output_doc(
                 "publish_permission_prompt",
@@ -1701,6 +1702,7 @@ impl LoroHistorySink {
                         cancelled: selected_option_id.is_none(),
                         selected_option_id,
                         notes: None,
+                        meta: outcome.get("_meta").cloned(),
                     },
                 ))
             })
@@ -2402,6 +2404,7 @@ pub(crate) async fn cancel_pending_permission_sink(
                 selected_option_id: None,
                 cancelled: true,
                 notes: None,
+                meta: None,
             })
         })
         .await

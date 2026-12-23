@@ -219,6 +219,7 @@ impl LoroSessionRunner {
                             selected_option_id,
                             cancelled,
                             decision.notes.clone(),
+                            decision.meta.clone(),
                             now_ms,
                         )
                         .await

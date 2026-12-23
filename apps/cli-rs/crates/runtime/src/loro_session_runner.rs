@@ -2232,6 +2232,7 @@ impl LoroSessionRunner {
                                 tool_call_id,
                                 title,
                                 options,
+                                meta,
                             } => {
                                 self.handle_inbound_permission(
                                     workspace_id,
@@ -2243,6 +2244,7 @@ impl LoroSessionRunner {
                                     tool_call_id,
                                     title,
                                     options,
+                                    meta,
                                     slot,
                                     sink,
                                     &mut text_buf,

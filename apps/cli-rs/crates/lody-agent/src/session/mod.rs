@@ -1,5 +1,6 @@
 //! Modular ACP stdio session lifecycle, single-lock `ConnPhase` FSM, and `AcpSessionPort`.
 
+pub mod elicitation;
 pub mod goal;
 pub mod handshake;
 pub mod process;
@@ -175,6 +176,13 @@ pub(crate) enum ConnEvent {
         tool_call_id: String,
         title: String,
         options: Vec<Value>,
+        meta: Option<Value>,
+    },
+    ElicitationRequested {
+        request_id: String,
+        raw_id: Value,
+        params: Value,
+        now_ms: u64,
     },
     ReplyPermission {
         request_id: String,
@@ -227,7 +235,7 @@ pub(crate) struct ConnState {
     pub pending_rpc: PendingRpcTable,
     pub steer_waiters: PendingSteerTable,
     pub pending_permissions: HashMap<String, Value>,
-    pub pending_elicitations: HashMap<String, Value>,
+    pub pending_elicitations: HashMap<String, (Value, elicitation::AskUserQuestionElicitation)>,
     pub quirks: ProviderQuirks,
     pub router_obs: RouterObservationState,
     pub advertises_session_activity: bool,
@@ -301,7 +309,7 @@ impl ConnState {
         for (_, raw_id) in self.pending_permissions.drain() {
             effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
         }
-        for (_, raw_id) in self.pending_elicitations.drain() {
+        for (_, (raw_id, _)) in self.pending_elicitations.drain() {
             effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
         }
     }
@@ -554,6 +562,7 @@ impl ConnState {
                 tool_call_id,
                 title,
                 options,
+                meta,
             } => {
                 match &self.phase {
                     ConnPhase::Cancelling { .. } | ConnPhase::Closing { .. } => {
@@ -567,6 +576,53 @@ impl ConnState {
                             tool_call_id,
                             title,
                             options,
+                            meta,
+                        }));
+                    }
+                }
+                Ok(effects)
+            }
+            ConnEvent::ElicitationRequested {
+                request_id,
+                raw_id,
+                params,
+                now_ms,
+            } => {
+                match &self.phase {
+                    ConnPhase::Cancelling { .. } | ConnPhase::Closing { .. } => {
+                        effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
+                    }
+                    ConnPhase::Closed { .. } => {}
+                    _ => {
+                        let provider = self.quirks.provider_id();
+                        let Some(parsed) =
+                            elicitation::parse_ask_user_question_elicitation(&params, provider)
+                        else {
+                            effects.push(ConnEffect::WriteJson(json!({
+                                "jsonrpc": "2.0",
+                                "id": raw_id,
+                                "result": { "action": "decline" },
+                            })));
+                            return Ok(effects);
+                        };
+                        let version = self.protocol_version().unwrap_or(AcpProtocolVersion::V1);
+                        let (tool_call_id, title, options, meta) =
+                            elicitation::build_bridged_permission_fields(
+                                &request_id,
+                                &params,
+                                &parsed,
+                                version,
+                                provider,
+                                now_ms,
+                            );
+                        self.pending_elicitations
+                            .insert(request_id.clone(), (raw_id, parsed));
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                            request_id,
+                            tool_call_id,
+                            title,
+                            options,
+                            meta: Some(meta),
                         }));
                     }
                 }
@@ -582,6 +638,16 @@ impl ConnState {
                         "id": raw_id,
                         "result": { "outcome": outcome_json },
                     })));
+                } else if let Some((raw_id, elic)) = self.pending_elicitations.remove(&request_id) {
+                    let result = elicitation::build_ask_user_question_elicitation_response(
+                        &elic,
+                        &outcome_json,
+                    );
+                    effects.push(ConnEffect::WriteJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "result": result,
+                    })));
                 }
                 Ok(effects)
             }
@@ -589,7 +655,7 @@ impl ConnState {
                 if let Some(raw_id) = self.pending_permissions.remove(&request_id) {
                     effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
                 }
-                if let Some(raw_id) = self.pending_elicitations.remove(&request_id) {
+                if let Some((raw_id, _)) = self.pending_elicitations.remove(&request_id) {
                     effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
                 }
                 Ok(effects)
@@ -1731,10 +1797,15 @@ impl AcpSessionPort for StdioAcpSession {
         let reply = PermissionReply::try_from(decision).map_err(PortError::from)?;
         let outcome = match reply {
             PermissionReply::Cancelled => json!({ "outcome": "cancelled" }),
-            PermissionReply::Selected(option_id) => json!({
-                "outcome": "selected",
-                "optionId": option_id,
-            }),
+            PermissionReply::Selected(option_id) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("outcome".to_string(), json!("selected"));
+                obj.insert("optionId".to_string(), json!(option_id));
+                if let Some(meta) = &decision.meta {
+                    obj.insert("_meta".to_string(), meta.clone());
+                }
+                Value::Object(obj)
+            }
         };
         self.rpc
             .apply_and_run(ConnEvent::ReplyPermission {
@@ -1808,6 +1879,114 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ask_user_question_elicitation_bridges_answer_cancel_and_decline() {
+        let mut st = ConnState::new("claude");
+        st.phase = ConnPhase::InTurn {
+            version: AcpProtocolVersion::V2,
+            session_id: "s-1".into(),
+            prompt_rpc_id: 1,
+            v2_prompt_accepted: true,
+        };
+        let params = json!({
+            "mode": "form",
+            "sessionId": "s-1",
+            "toolCallId": "tc-q",
+            "message": "Pick a branch",
+            "_meta": { "ai.lody/elicitation": { "version": 1 } },
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": {
+                        "type": "string",
+                        "title": "Branch",
+                        "description": "Target branch?",
+                        "oneOf": [
+                            { "const": "main", "title": "main" },
+                            { "const": "dev", "title": "dev" }
+                        ]
+                    }
+                }
+            }
+        });
+        let emitted = st
+            .apply(ConnEvent::ElicitationRequested {
+                request_id: "e1".into(),
+                raw_id: json!(90),
+                params: params.clone(),
+                now_ms: 1_000,
+            })
+            .unwrap();
+        assert!(matches!(
+            emitted.as_slice(),
+            [ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                request_id,
+                tool_call_id,
+                title,
+                options,
+                meta: Some(meta),
+            })] if request_id == "e1"
+                && tool_call_id == "tc-q"
+                && title == "Target branch?"
+                && options[0]["optionId"] == "answer"
+                && meta["ai.lody/elicitation"]["questions"][0]["id"] == "branch"
+        ));
+        let replied = st
+            .apply(ConnEvent::ReplyPermission {
+                request_id: "e1".into(),
+                outcome_json: json!({
+                    "outcome": "selected",
+                    "optionId": "answer",
+                    "_meta": {
+                        "lody": {
+                            "elicitation": {
+                                "version": 1,
+                                "answers": { "branch": "main" }
+                            }
+                        }
+                    }
+                }),
+            })
+            .unwrap();
+        assert!(matches!(
+            replied.as_slice(),
+            [ConnEffect::WriteJson(msg)]
+                if msg["id"] == 90
+                    && msg["result"]["action"] == "accept"
+                    && msg["result"]["content"]["branch"] == "main"
+        ));
+
+        // Url-mode elicitation is declined immediately.
+        let declined = st
+            .apply(ConnEvent::ElicitationRequested {
+                request_id: "e2".into(),
+                raw_id: json!(91),
+                params: json!({ "mode": "url", "url": "https://example.com" }),
+                now_ms: 1_000,
+            })
+            .unwrap();
+        assert!(matches!(
+            declined.as_slice(),
+            [ConnEffect::WriteJson(msg)] if msg["id"] == 91 && msg["result"]["action"] == "decline"
+        ));
+
+        // Pending elicitation is cancelled when the turn is cancelled.
+        drop(
+            st.apply(ConnEvent::ElicitationRequested {
+                request_id: "e3".into(),
+                raw_id: json!(92),
+                params,
+                now_ms: 1_000,
+            })
+            .unwrap(),
+        );
+        let cancelled = st.apply(ConnEvent::CancelTurn).unwrap();
+        assert!(cancelled.iter().any(|e| matches!(
+            e,
+            ConnEffect::ReplyElicitationCancelled { raw_id } if raw_id == &json!(92)
+        )));
+    }
+
+    #[test]
     fn one_permission_prompt_can_be_rejected_immediately_and_replied_to_only_once() {
         let mut st = ConnState::new("custom:test");
         let options = vec![
@@ -1821,6 +2000,7 @@ mod tests {
                 tool_call_id: "tc".into(),
                 title: "Approve".into(),
                 options: options.clone(),
+                meta: None,
             })
             .unwrap();
         assert!(
@@ -1899,6 +2079,7 @@ mod tests {
                 tool_call_id: "tc-0".to_string(),
                 title: "Approve".to_string(),
                 options: vec![],
+                meta: None,
             })
             .unwrap();
         assert!(matches!(without_options.as_slice(), [
@@ -1924,6 +2105,7 @@ mod tests {
                 tool_call_id: "tc-1".to_string(),
                 title: "Approve".to_string(),
                 options: options.clone(),
+                meta: None,
             })
             .unwrap();
         assert!(matches!(
@@ -1955,6 +2137,7 @@ mod tests {
                 tool_call_id: "tc-2".to_string(),
                 title: "Late".to_string(),
                 options: vec![],
+                meta: None,
             })
             .unwrap();
         assert!(st.pending_permissions.is_empty());
