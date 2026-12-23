@@ -485,6 +485,47 @@ pub struct TurnDiffBaseline {
     pub roots: Vec<TurnDiffRootBaseline>,
 }
 
+/// Fragment-level replacement pair reported by an edit tool (`old_string`/`new_string`,
+/// `oldText`/`newText`, or inline content diff).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFileReplacement {
+    pub old_text: String,
+    pub new_text: String,
+}
+
+/// File-change evidence reported by the Agent during a single turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnFileEvidenceEvent {
+    /// Exact payload captured from an ACP `fs/write_text_file` request.
+    WriteTextFile {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    /// Standard ACP `diff` content block emitted on a tool call update.
+    StandardDiff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    Add {
+        path: String,
+    },
+    Update {
+        path: String,
+        content_diff: Option<TurnFileReplacement>,
+        replacement: Option<TurnFileReplacement>,
+    },
+    Delete {
+        path: String,
+        deleted_text: Option<String>,
+    },
+    Move {
+        path: String,
+        move_path: String,
+    },
+}
+
 /// One file's stored old/new texts for a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnFileTexts {
@@ -713,29 +754,26 @@ pub trait DiffStorePort: Send + Sync {
     fn capture_turn_baseline(&self, _roots: &[TurnDiffRoot]) -> TurnDiffBaseline {
         TurnDiffBaseline::default()
     }
-    /// Records and returns file changes between `baseline` and end-of-turn disk/HEAD state.
-    fn capture_turn_snapshot_with_baseline(
+    /// Records and returns file changes only for paths reported in `evidence`.
+    /// When `baseline` is available and marks a root as Git, pre-turn content comes from it;
+    /// otherwise old text is reconstructed from `evidence`.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_turn_snapshot_with_evidence(
         &self,
-        workspace_id: &WorkspaceId,
+        _workspace_id: &WorkspaceId,
         session_id: &SessionId,
         turn_id: &TurnId,
-        baseline: &TurnDiffBaseline,
-        scope: &DiffCaptureScope,
-        now_ms: i64,
+        _roots: &[TurnDiffRoot],
+        _baseline: Option<&TurnDiffBaseline>,
+        _evidence: &[TurnFileEvidenceEvent],
+        _scope: &DiffCaptureScope,
+        _now_ms: i64,
     ) -> PortResult<TurnDiffSummary> {
-        let Some(root) = baseline
-            .roots
-            .iter()
-            .find(|r| r.root_id == "main")
-            .or_else(|| baseline.roots.first())
-        else {
-            return Ok(TurnDiffSummary {
-                session_id: session_id.clone(),
-                turn_id: turn_id.clone(),
-                files: Vec::new(),
-            });
-        };
-        self.capture_turn_snapshot(workspace_id, session_id, turn_id, &root.dir, scope, now_ms)
+        Ok(TurnDiffSummary {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            files: Vec::new(),
+        })
     }
 }
 

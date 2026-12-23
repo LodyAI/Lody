@@ -95,7 +95,7 @@ impl LoroSessionRunner {
             }
         };
 
-        let (baseline_for_diff, fallback_diff_scope) = {
+        let (baseline_rx_for_diff, evidence_for_diff, fallback_diff_scope) = {
             let mut guard = slot.lock();
             let scope = match &guard.worktree_lease {
                 Some(lease) => lody_ports::DiffCaptureScope::WorktreeBranch {
@@ -103,10 +103,17 @@ impl LoroSessionRunner {
                 },
                 None => DiffCaptureScopeFallback::default_scope(),
             };
-            (guard.turn_diff_baseline.take(), scope)
+            (
+                guard.turn_diff_baseline_rx.take(),
+                guard.turn_file_evidence.take_events(),
+                scope,
+            )
         };
         let sink_for_diff = sink.clone();
         let diff_store_for_hook = Arc::clone(&self.deps.diff_store);
+        let dp_for_diff = Arc::clone(&self.data_plane);
+        let machine_id_for_diff = self.deps.machine_id.0.clone();
+        let data_dir_for_diff = self.data_dir.clone();
         let clock_for_diff = Arc::clone(&self.deps.clock);
         let slot_for_diff = Arc::clone(slot);
         let ws_for_diff = workspace_id.clone();
@@ -114,6 +121,7 @@ impl LoroSessionRunner {
         let aid_for_diff = assistant_id.to_string();
         let workdir_for_diff = workdir.clone();
         let scope_for_diff = fallback_diff_scope.clone();
+        let mut baseline_rx_slot = Some(baseline_rx_for_diff);
         let sink_ref: &dyn SessionHistorySink = sink;
         let hooks = FinalizationHooks {
             cancel_pending_permissions: if pending_perms.is_empty() {
@@ -156,18 +164,35 @@ impl LoroSessionRunner {
             },
             capture_turn_diff: Some(Box::new(move || {
                 let diff_store = Arc::clone(&diff_store_for_hook);
+                let data_plane = Arc::clone(&dp_for_diff);
+                let machine_id = machine_id_for_diff.clone();
+                let data_dir = data_dir_for_diff.clone();
                 let ws = ws_for_diff.clone();
                 let sid = sid_for_diff.clone();
                 let aid = aid_for_diff.clone();
                 let workdir = workdir_for_diff.clone();
-                let baseline = baseline_for_diff.clone();
+                let baseline_rx = baseline_rx_slot.take().flatten();
+                let evidence = evidence_for_diff.clone();
                 let scope = scope_for_diff.clone();
                 let clock = Arc::clone(&clock_for_diff);
                 let sink = sink_for_diff.clone();
                 let slot = Arc::clone(&slot_for_diff);
                 Box::pin(async move {
                     crate::turn_file_diff::capture_and_persist_turn_file_diff(
-                        diff_store, ws, sid, aid, workdir, baseline, scope, clock, sink, slot,
+                        diff_store,
+                        data_plane,
+                        machine_id,
+                        data_dir,
+                        ws,
+                        sid,
+                        aid,
+                        workdir,
+                        baseline_rx,
+                        evidence,
+                        scope,
+                        clock,
+                        sink,
+                        slot,
                     )
                     .await;
                 })

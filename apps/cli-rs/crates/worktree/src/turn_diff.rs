@@ -2445,21 +2445,25 @@ impl DiffStorePort for LocalTurnDiffStore {
         crate::turn_file_diff::capture_turn_baseline(roots)
     }
 
-    fn capture_turn_snapshot_with_baseline(
+    fn capture_turn_snapshot_with_evidence(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         turn_id: &TurnId,
-        baseline: &lody_ports::TurnDiffBaseline,
+        roots: &[lody_ports::TurnDiffRoot],
+        baseline: Option<&lody_ports::TurnDiffBaseline>,
+        evidence: &[lody_ports::TurnFileEvidenceEvent],
         _scope: &DiffCaptureScope,
         now_ms: i64,
     ) -> PortResult<TurnDiffSummary> {
-        crate::turn_file_diff::capture_turn_snapshot_with_baseline(
+        crate::turn_file_diff::capture_turn_snapshot_with_evidence(
             self,
             workspace_id,
             session_id,
             turn_id,
+            roots,
             baseline,
+            evidence,
             now_ms,
         )
     }

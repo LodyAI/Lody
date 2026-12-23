@@ -1,3 +1,4 @@
+use crate::kernel_action_exec::{SessionSlot, translate_running_acp_event};
 use crate::loro_session_runner::LoroSessionRunner;
 use crate::session_history_sink::{LoroHistorySink, SessionHistorySink};
 use crate::test_support::{
@@ -10,13 +11,14 @@ use lody_kernel::{
     TurnSourceKind, TurnTerminalReason, WarmAgentHandle,
 };
 use lody_ports::{
-    DataPlaneSyncPort, DiffStorePort, EnginePort, LoroSessionDocMutation, MachineId,
-    ManagedArtifactSource, SessionId, StaticMachineIdentity, StorageLeaseMode, TurnDiffRoot,
-    TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailablePrPollerStore,
-    UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceId,
+    AcpInboundEvent, DataPlaneSyncPort, DiffStorePort, EnginePort, LoroSessionDocMutation,
+    MachineId, ManagedArtifactSource, SessionId, StaticMachineIdentity, StorageLeaseMode,
+    TurnDiffBaseline, TurnDiffRoot, TurnId, UnavailableAutomationSandbox,
+    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
+    UnavailableScheduleRepo, WorkspaceId,
 };
 use lody_worktree::LocalTurnDiffStore;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -48,6 +50,46 @@ fn init_test_repo(dir: &Path) {
     fs::write(dir.join("old_name.txt"), "moved\n").expect("write old_name");
     run_git(dir, &["add", "."]);
     run_git(dir, &["commit", "-m", "initial"]);
+}
+
+fn set_ready_baseline(slot: &Arc<Mutex<SessionSlot>>, baseline: TurnDiffBaseline) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tx.send((baseline, false)).expect("send baseline");
+    slot.lock().turn_diff_baseline_rx = Some(rx);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tool_detail(
+    slot: &Arc<Mutex<SessionSlot>>,
+    ws: &WorkspaceId,
+    sid: &str,
+    tool_call_id: &str,
+    status: &str,
+    kind: Option<&str>,
+    raw_input: Option<Value>,
+    raw_output: Option<Value>,
+    content: Option<Value>,
+) {
+    let _step = translate_running_acp_event(
+        AcpInboundEvent::ToolCallDetail {
+            tool_call_id: tool_call_id.to_string(),
+            title: Some("Edit".to_string()),
+            status: status.to_string(),
+            kind: kind.map(ToOwned::to_owned),
+            raw_input,
+            raw_output,
+            content,
+            meta: None,
+            locations: Vec::new(),
+            tool_name: None,
+        },
+        slot,
+        Generation(1),
+        false,
+        &ws.0,
+        sid,
+        1_000,
+    );
 }
 
 fn make_runner(
@@ -112,10 +154,7 @@ async fn prepare_settling_slot(
     turn_id: &str,
     assistant_id: &str,
     is_roost: bool,
-) -> (
-    Arc<parking_lot::Mutex<crate::kernel_action_exec::SessionSlot>>,
-    LoroHistorySink,
-) {
+) -> (Arc<Mutex<SessionSlot>>, LoroHistorySink) {
     lody_engine::RepoEngineClient::new(Arc::clone(hub))
         .upsert_session_meta(&lody_ports::SessionMetaSnapshot {
             workspace_id: ws.clone(),
@@ -213,7 +252,7 @@ async fn prepare_settling_slot(
 }
 
 fn read_assistant_entry(
-    hub: &LoroEngineHub,
+    hub: &Arc<LoroEngineHub>,
     ws: &WorkspaceId,
     sid: &str,
     assistant_id: &str,
@@ -259,17 +298,214 @@ fn completed_ctx(is_encrypted_workspace: bool) -> FinalizationContext {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settling_records_file_diff_on_assistant_message_and_preserves_items_container() {
+async fn agent_edits_one_file_and_moves_head_only_edited_file_is_listed() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).expect("create repo");
     init_test_repo(&repo);
 
-    // Edit, add, delete, and rename (uncommitted).
-    fs::write(repo.join("edited.txt"), "line1\nline2_mod\nline3\n").expect("edit");
-    fs::write(repo.join("added.txt"), "new1\nnew2\n").expect("add");
-    fs::remove_file(repo.join("deleted.txt")).expect("delete");
-    run_git(&repo, &["mv", "old_name.txt", "new_name.txt"]);
+    // Create a second branch commit touching an unrelated file (simulating git pull/checkout).
+    run_git(&repo, &["checkout", "-b", "other"]);
+    fs::write(repo.join("other_head.txt"), "from another commit\nline2\n").expect("write other");
+    run_git(&repo, &["add", "other_head.txt"]);
+    run_git(&repo, &["commit", "-m", "other commit"]);
+    run_git(&repo, &["checkout", "main"]);
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-head".into());
+    let sid = "s-head";
+    let tid = "t-head-1";
+    let aid = "assistant-t-head-1";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let baseline = diff_store.capture_turn_baseline(&[TurnDiffRoot {
+        root_id: "main".to_string(),
+        path: repo.clone(),
+    }]);
+    set_ready_baseline(&slot, baseline);
+
+    // Agent moves HEAD to `other` (touching other_head.txt) AND reports editing only edited.txt.
+    run_git(&repo, &["checkout", "other"]);
+    fs::write(repo.join("edited.txt"), "line1\nline2_agent\n").expect("edit");
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-edit",
+        "completed",
+        Some("edit"),
+        Some(json!({
+            "path": repo.join("edited.txt"),
+            "old_string": "line2",
+            "new_string": "line2_agent",
+        })),
+        None,
+        None,
+    );
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(repo),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    let diffs = file_diff_map(&entry);
+    assert_eq!(diffs.len(), 1, "only reported file must appear: {diffs:?}");
+    assert_eq!(diffs.get("edited.txt"), Some(&(1, 1)));
+    assert!(
+        !diffs.contains_key("other_head.txt"),
+        "file from moved HEAD commit must not appear"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unreported_disk_change_during_turn_is_not_listed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    init_test_repo(&repo);
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-unreported".into());
+    let sid = "s-unreported";
+    let tid = "t-unrep-1";
+    let aid = "assistant-t-unrep-1";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let baseline = diff_store.capture_turn_baseline(&[TurnDiffRoot {
+        root_id: "main".to_string(),
+        path: repo.clone(),
+    }]);
+    set_ready_baseline(&slot, baseline);
+
+    // User or sibling session edits disk during the turn without any Agent tool report.
+    fs::write(repo.join("edited.txt"), "external user edit\n").expect("external edit");
+    fs::write(repo.join("external_new.txt"), "from user\n").expect("external add");
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(repo),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    assert!(
+        file_diff_map(&entry).is_empty(),
+        "unreported disk edits must not produce fileDiff"
+    );
+    assert!(
+        diff_store
+            .read_turn_diff(&ws, &SessionId(sid.into()), &TurnId(aid.into()), 10_000)
+            .expect("read store")
+            .is_none(),
+        "no diff-store entry should be written without reported paths"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_git_folder_records_single_edited_file_with_exact_counts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let plain_dir = tmp.path().join("plain-folder");
+    fs::create_dir_all(&plain_dir).expect("create plain folder");
+    let file_path = plain_dir.join("notes.txt");
+    fs::write(&file_path, "alpha\nbeta\ngamma\n").expect("write final");
+
+    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
+    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
+    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
+    let ws = WorkspaceId("ws-nongit".into());
+    let sid = "s-nongit";
+    let tid = "t-ng-1";
+    let aid = "assistant-t-ng-1";
+
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let baseline = diff_store.capture_turn_baseline(&[TurnDiffRoot {
+        root_id: "main".to_string(),
+        path: plain_dir.clone(),
+    }]);
+    set_ready_baseline(&slot, baseline);
+
+    // Agent replaced "old_beta" with "beta\ngamma" via an edit tool (no .git repo).
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-ng",
+        "completed",
+        Some("edit"),
+        Some(json!({
+            "path": file_path,
+            "old_string": "old_beta",
+            "new_string": "beta\ngamma",
+        })),
+        None,
+        None,
+    );
+
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(plain_dir),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    let diffs = file_diff_map(&entry);
+    assert_eq!(diffs.get("notes.txt"), Some(&(2, 1)));
+    assert!(
+        diff_store
+            .read_turn_diff(&ws, &SessionId(sid.into()), &TurnId(aid.into()), 10_000)
+            .expect("read store")
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settling_records_reported_edits_adds_deletes_renames_and_preserves_items() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).expect("create repo");
+    init_test_repo(&repo);
 
     let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
     let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
@@ -280,6 +516,39 @@ async fn settling_records_file_diff_on_assistant_message_and_preserves_items_con
     let aid = "assistant-t-1";
 
     let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    let baseline = diff_store.capture_turn_baseline(&[TurnDiffRoot {
+        root_id: "main".to_string(),
+        path: repo.clone(),
+    }]);
+    set_ready_baseline(&slot, baseline);
+
+    // Edit, add, delete, and rename (and commit them all inside the same turn).
+    fs::write(repo.join("edited.txt"), "line1\nline2_mod\nline3\n").expect("edit");
+    fs::write(repo.join("added.txt"), "new1\nnew2\n").expect("add");
+    fs::remove_file(repo.join("deleted.txt")).expect("delete");
+    run_git(&repo, &["mv", "old_name.txt", "new_name.txt"]);
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-m", "agent commit"]);
+
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-patch",
+        "completed",
+        Some("edit"),
+        None,
+        Some(json!({
+            "changes": {
+                "edited.txt": { "type": "update" },
+                "added.txt": { "type": "add" },
+                "deleted.txt": { "type": "delete" },
+                "old_name.txt": { "type": "update", "move_path": "new_name.txt" },
+                "/etc/passwd": { "type": "update" },
+            }
+        })),
+        None,
+    );
 
     runner
         .run_settling(
@@ -320,143 +589,15 @@ async fn settling_records_file_diff_on_assistant_message_and_preserves_items_con
     assert_eq!(diffs.get("deleted.txt"), Some(&(0, 2)));
     assert_eq!(diffs.get("old_name.txt"), Some(&(0, 1)));
     assert_eq!(diffs.get("new_name.txt"), Some(&(1, 0)));
-
+    assert!(!diffs.contains_key("/etc/passwd"));
     assert_eq!(
         entry["items"][0]["text"].as_str(),
         Some("Done editing. Verified.")
     );
-
-    // UI's onFileDiffClick passes message.id (assistant_id), so diff store must be keyed by assistant_id.
-    let stored = diff_store
-        .read_turn_diff(&ws, &SessionId(sid.into()), &TurnId(aid.into()), 10_000)
-        .expect("read diff store");
-    assert!(
-        stored.is_some(),
-        "diff store must index turn snapshot under assistant_id so UI clicks open it"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settling_records_committed_changes_and_skips_pre_turn_dirty_file() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).expect("create repo");
-    init_test_repo(&repo);
-    // Pre-existing uncommitted edit unrelated to this turn.
-    fs::write(repo.join("unrelated_dirty.txt"), "already here\n").expect("write dirty");
-
-    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
-    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
-    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
-    let ws = WorkspaceId("ws-committed".into());
-    let sid = "s-committed";
-    let tid = "t-commit-1";
-    let aid = "assistant-t-commit-1";
-
-    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
-    let baseline = diff_store.capture_turn_baseline(&[TurnDiffRoot {
-        root_id: "main".to_string(),
-        path: repo.clone(),
-    }]);
-    slot.lock().turn_diff_baseline = Some(baseline);
-
-    // Agent edits, adds, deletes, renames, and commits everything during the turn.
-    fs::write(repo.join("edited.txt"), "line1\nline2_committed\n").expect("edit");
-    fs::write(repo.join("committed_new.txt"), "hello\n").expect("new");
-    fs::remove_file(repo.join("deleted.txt")).expect("delete");
-    run_git(&repo, &["mv", "old_name.txt", "renamed_committed.txt"]);
-    run_git(
-        &repo,
-        &[
-            "add",
-            "edited.txt",
-            "committed_new.txt",
-            "deleted.txt",
-            "renamed_committed.txt",
-        ],
-    );
-    run_git(&repo, &["commit", "-m", "agent commit"]);
-
-    runner
-        .run_settling(
-            &ws,
-            sid,
-            tid,
-            aid,
-            Generation(1),
-            TurnTerminalReason::Completed,
-            TurnOutcome::Completed,
-            completed_ctx(false),
-            None,
-            Some(repo),
-            &slot,
-            &sink,
-            true,
-        )
-        .await;
-
-    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
-    let diffs = file_diff_map(&entry);
-    assert_eq!(diffs.get("edited.txt"), Some(&(1, 1)));
-    assert_eq!(diffs.get("committed_new.txt"), Some(&(1, 0)));
-    assert_eq!(diffs.get("deleted.txt"), Some(&(0, 2)));
-    assert_eq!(diffs.get("old_name.txt"), Some(&(0, 1)));
-    assert_eq!(diffs.get("renamed_committed.txt"), Some(&(1, 0)));
-    assert!(
-        !diffs.contains_key("unrelated_dirty.txt"),
-        "pre-turn dirty file untouched during turn must not appear in fileDiff"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settling_records_initial_commit_from_unborn_branch() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let repo = tmp.path().join("unborn");
-    fs::create_dir_all(&repo).expect("create unborn");
-    run_git(&repo, &["init", "-b", "main"]);
-
-    let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
-    let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
-    let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
-    let ws = WorkspaceId("ws-unborn".into());
-    let sid = "s-unborn";
-    let tid = "t-unborn-1";
-    let aid = "assistant-t-unborn-1";
-
-    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
-    slot.lock().turn_diff_baseline = Some(diff_store.capture_turn_baseline(&[TurnDiffRoot {
-        root_id: "main".to_string(),
-        path: repo.clone(),
-    }]));
-
-    fs::write(repo.join("first.txt"), "one\ntwo\n").expect("write first");
-    run_git(&repo, &["add", "first.txt"]);
-    run_git(&repo, &["commit", "-m", "root commit"]);
-
-    runner
-        .run_settling(
-            &ws,
-            sid,
-            tid,
-            aid,
-            Generation(1),
-            TurnTerminalReason::Completed,
-            TurnOutcome::Completed,
-            completed_ctx(false),
-            None,
-            Some(repo),
-            &slot,
-            &sink,
-            true,
-        )
-        .await;
-
-    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
-    assert_eq!(file_diff_map(&entry).get("first.txt"), Some(&(2, 0)));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settling_records_multi_repo_project_run_paths_matching_ts_wire_format() {
+async fn settling_records_multi_repo_project_run_and_drops_outside_roots() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws = WorkspaceId("ws-multi".into());
     let sid = "s-multi";
@@ -504,11 +645,42 @@ async fn settling_records_multi_repo_project_run_paths_matching_ts_wire_format()
     );
     assert!(is_project_run);
     assert_eq!(roots.len(), 2, "additional member must be excluded");
-    slot.lock().turn_diff_baseline = Some(diff_store.capture_turn_baseline(&roots));
+    set_ready_baseline(&slot, diff_store.capture_turn_baseline(&roots));
 
     fs::write(api_dir.join("edited.txt"), "line1\napi_mod\n").expect("edit api");
     fs::write(web_dir.join("added.txt"), "web\n").expect("add web");
     fs::write(link_dir.join("ignored.txt"), "nope\n").expect("add link");
+
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-multi",
+        "completed",
+        Some("edit"),
+        None,
+        None,
+        Some(json!([
+            {
+                "type": "diff",
+                "path": api_dir.join("edited.txt"),
+                "oldText": "line1\nline2\n",
+                "newText": "line1\napi_mod\n",
+            },
+            {
+                "type": "diff",
+                "path": web_dir.join("added.txt"),
+                "oldText": null,
+                "newText": "web\n",
+            },
+            {
+                "type": "diff",
+                "path": link_dir.join("ignored.txt"),
+                "oldText": null,
+                "newText": "nope\n",
+            }
+        ])),
+    );
 
     runner
         .run_settling(
@@ -536,27 +708,14 @@ async fn settling_records_multi_repo_project_run_paths_matching_ts_wire_format()
     );
     assert_eq!(diffs.get("\0lody-root:member:web/added.txt"), Some(&(1, 0)));
     assert!(!diffs.contains_key("\0lody-root:member:docs/ignored.txt"));
-
-    let stored = diff_store
-        .read_turn_diff(&ws, &SessionId(sid.into()), &TurnId(aid.into()), 10_000)
-        .expect("read diff store")
-        .expect("stored multi-repo diff");
-    let stored_paths: Vec<&str> = stored
-        .files
-        .iter()
-        .map(|f| f.relative_path.as_str())
-        .collect();
-    assert!(stored_paths.contains(&"/lody-roots/member:api/edited.txt"));
-    assert!(stored_paths.contains(&"/lody-roots/member:web/added.txt"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settling_records_file_diff_in_encrypted_roost_workspace() {
+async fn settling_records_file_diff_in_encrypted_roost_workspace_and_write_evidence() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let repo = tmp.path().join("repo");
-    fs::create_dir_all(&repo).expect("create repo");
-    init_test_repo(&repo);
-    fs::write(repo.join("edited.txt"), "line1\nline2_mod\n").expect("edit");
+    let plain_dir = tmp.path().join("plain-roost");
+    fs::create_dir_all(&plain_dir).expect("create plain");
+    fs::write(plain_dir.join("written.txt"), "new1\nnew2\n").expect("write");
 
     let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
     let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
@@ -567,6 +726,11 @@ async fn settling_records_file_diff_in_encrypted_roost_workspace() {
     let aid = "assistant-t-roost-1";
 
     let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, true).await;
+    slot.lock().turn_file_evidence.record_write_text_file(
+        plain_dir.join("written.txt").to_string_lossy().to_string(),
+        Some("old1\n".to_string()),
+        "new1\nnew2\n".to_string(),
+    );
 
     runner
         .run_settling(
@@ -579,7 +743,7 @@ async fn settling_records_file_diff_in_encrypted_roost_workspace() {
             TurnOutcome::Completed,
             completed_ctx(true),
             None,
-            Some(repo),
+            Some(plain_dir),
             &slot,
             &sink,
             true,
@@ -588,66 +752,62 @@ async fn settling_records_file_diff_in_encrypted_roost_workspace() {
 
     let entry = read_assistant_entry(&hub, &ws, sid, aid, true);
     let diffs = file_diff_map(&entry);
-    assert_eq!(diffs.get("edited.txt"), Some(&(1, 1)));
+    assert_eq!(diffs.get("written.txt"), Some(&(2, 1)));
     assert_eq!(entry["items"][0]["text"].as_str(), Some("Done editing."));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn settling_leaves_file_diff_empty_on_clean_repo_and_survives_git_error() {
+async fn unresolvable_non_git_old_text_skips_file_without_failing_turn() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let clean_repo = tmp.path().join("clean");
-    fs::create_dir_all(&clean_repo).expect("create clean");
-    init_test_repo(&clean_repo);
-
-    let broken_repo = tmp.path().join("broken");
-    fs::create_dir_all(&broken_repo).expect("create broken");
-    fs::write(broken_repo.join(".git"), "gitdir: /nonexistent/corrupt\n").expect("corrupt .git");
-    fs::write(broken_repo.join("keep.txt"), "existing\n").expect("write existing");
+    let plain_dir = tmp.path().join("plain-skip");
+    fs::create_dir_all(&plain_dir).expect("create plain");
+    fs::write(plain_dir.join("dup.txt"), "same\nsame\n").expect("write dup");
 
     let hub = LoroEngineHub::in_memory(MachineId("m-diff-test".into()));
     let diff_store = Arc::new(LocalTurnDiffStore::new(tmp.path().join("data")));
     let runner = make_runner(tmp.path(), Arc::clone(&hub), Arc::clone(&diff_store));
-    let ws = WorkspaceId("ws-edge".into());
+    let ws = WorkspaceId("ws-skip".into());
+    let sid = "s-skip";
+    let tid = "t-skip";
+    let aid = "assistant-t-skip";
 
-    for (sid, tid, aid, dir) in [
-        ("s-clean", "t-clean", "assistant-t-clean", clean_repo),
-        ("s-broken", "t-broken", "assistant-t-broken", broken_repo),
-    ] {
-        let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
-        slot.lock().turn_diff_baseline = Some(diff_store.capture_turn_baseline(&[TurnDiffRoot {
-            root_id: "main".to_string(),
-            path: dir.clone(),
-        }]));
-        runner
-            .run_settling(
-                &ws,
-                sid,
-                tid,
-                aid,
-                Generation(1),
-                TurnTerminalReason::Completed,
-                TurnOutcome::Completed,
-                completed_ctx(false),
-                None,
-                Some(dir),
-                &slot,
-                &sink,
-                true,
-            )
-            .await;
+    let (slot, sink) = prepare_settling_slot(&runner, &hub, &ws, sid, tid, aid, false).await;
+    // Ambiguous replacement ("same" occurs twice) -> old text cannot be established.
+    emit_tool_detail(
+        &slot,
+        &ws,
+        sid,
+        "tc-ambig",
+        "completed",
+        Some("edit"),
+        Some(json!({
+            "path": plain_dir.join("dup.txt"),
+            "old_string": "old",
+            "new_string": "same",
+        })),
+        None,
+        None,
+    );
 
-        assert!(matches!(slot.lock().state.phase, SessionPhase::Idle { .. }));
-        let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
-        assert!(
-            file_diff_map(&entry).is_empty(),
-            "expected empty fileDiff for {sid}"
-        );
-        assert!(
-            diff_store
-                .read_turn_diff(&ws, &SessionId(sid.into()), &TurnId(aid.into()), 10_000)
-                .expect("read diff store")
-                .is_none(),
-            "expected no diff-store entry for {sid}"
-        );
-    }
+    runner
+        .run_settling(
+            &ws,
+            sid,
+            tid,
+            aid,
+            Generation(1),
+            TurnTerminalReason::Completed,
+            TurnOutcome::Completed,
+            completed_ctx(false),
+            None,
+            Some(plain_dir),
+            &slot,
+            &sink,
+            true,
+        )
+        .await;
+
+    assert!(matches!(slot.lock().state.phase, SessionPhase::Idle { .. }));
+    let entry = read_assistant_entry(&hub, &ws, sid, aid, false);
+    assert!(file_diff_map(&entry).is_empty());
 }

@@ -4,7 +4,7 @@ use crate::session_history_sink::LoroHistorySink;
 use lody_ports::{
     ClockPort, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort,
     LoroMetaSessionInfo, LoroSessionDocMutation, SessionId, TurnDiffBaseline, TurnDiffRoot,
-    TurnDiffSummary, TurnId, WorkspaceId,
+    TurnDiffSummary, TurnFileEvidenceEvent, TurnId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -12,9 +12,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
-const BASELINE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_PARENT_HOPS: usize = 16;
 const MEMBER_STORE_PREFIX: &str = "/lody-roots/";
 const MEMBER_WIRE_PREFIX: &str = "\0lody-root:";
@@ -218,8 +216,9 @@ pub(crate) fn resolve_turn_diff_roots(
     )
 }
 
-/// Captures a bounded pre-turn baseline on `slot` before the agent begins editing.
-pub(crate) async fn capture_baseline_for_turn_start(
+/// Starts a lightweight pre-turn Git baseline capture without delaying turn start.
+/// Turn finalization uses the baseline only if it already finished by the time the turn ends.
+pub(crate) fn start_baseline_capture_for_turn_start(
     deps: &Arc<DaemonDependencies>,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     data_dir: Option<&Path>,
@@ -228,6 +227,13 @@ pub(crate) async fn capture_baseline_for_turn_start(
     cwd: &Path,
     slot: &Arc<Mutex<SessionSlot>>,
 ) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut guard = slot.lock();
+        guard.turn_file_evidence.clear();
+        guard.turn_diff_baseline_rx = Some(rx);
+    }
+
     let diff_store = Arc::clone(&deps.diff_store);
     let dp = Arc::clone(data_plane);
     let machine_id = deps.machine_id.0.clone();
@@ -236,38 +242,20 @@ pub(crate) async fn capture_baseline_for_turn_start(
     let sid = meta.session_id.clone();
     let cwd_owned = cwd.to_path_buf();
 
-    let result = tokio::time::timeout(
-        BASELINE_CAPTURE_TIMEOUT,
-        tokio::task::spawn_blocking(move || {
-            let (roots, is_project_run) = resolve_turn_diff_roots(
-                dp.as_ref(),
-                &machine_id,
-                dir_owned.as_deref(),
-                &ws,
-                &sid,
-                &cwd_owned,
-            );
-            let baseline = diff_store.capture_turn_baseline(&roots);
-            (baseline, is_project_run)
-        }),
-    )
-    .await;
-
-    match result {
-        Ok(Ok((baseline, is_project_run))) => {
-            let mut guard = slot.lock();
-            if is_project_run && !baseline.roots.is_empty() {
-                guard.state.has_worktree_or_project = true;
-            }
-            guard.turn_diff_baseline = Some(baseline);
+    drop(tokio::task::spawn_blocking(move || {
+        let (roots, is_project_run) = resolve_turn_diff_roots(
+            dp.as_ref(),
+            &machine_id,
+            dir_owned.as_deref(),
+            &ws,
+            &sid,
+            &cwd_owned,
+        );
+        let baseline = diff_store.capture_turn_baseline(&roots);
+        if tx.send((baseline, is_project_run)).is_err() {
+            lody_telemetry::tracing::debug!("turn_file_diff.baseline_dropped");
         }
-        Ok(Err(err)) => {
-            lody_telemetry::tracing::debug!(error = %err, "turn_file_diff.baseline_join");
-        }
-        Err(_) => {
-            lody_telemetry::tracing::debug!("turn_file_diff.baseline_timeout");
-        }
-    }
+    }));
 }
 
 /// Writes non-empty `fileDiff` onto `assistant_id` in place (Loro) or via Roost CAS.
@@ -332,47 +320,63 @@ pub(crate) async fn persist_assistant_file_diff(
     }
 }
 
-/// Captures the turn diff under `assistant_id` (matching TS so UI clicks resolve it)
-/// and writes `fileDiff` onto the assistant entry when at least one file changed.
+/// Captures the turn diff only for paths reported in `evidence` (keyed under `assistant_id`
+/// so UI clicks resolve it) and writes `fileDiff` onto the assistant entry when at least one
+/// file changed. No reported evidence means no `fileDiff` and no Git/SQLite work.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn capture_and_persist_turn_file_diff(
     diff_store: Arc<dyn DiffStorePort>,
+    data_plane: Arc<dyn DataPlaneSyncPort>,
+    machine_id: String,
+    data_dir: Option<PathBuf>,
     workspace_id: WorkspaceId,
     session_id: String,
     assistant_id: String,
     workdir: Option<PathBuf>,
-    baseline: Option<TurnDiffBaseline>,
+    baseline_rx: Option<tokio::sync::oneshot::Receiver<(TurnDiffBaseline, bool)>>,
+    evidence: Vec<TurnFileEvidenceEvent>,
     scope: DiffCaptureScope,
     clock: Arc<dyn ClockPort>,
     sink: LoroHistorySink,
     slot: Arc<Mutex<SessionSlot>>,
 ) {
-    if assistant_id.is_empty() {
+    if assistant_id.is_empty() || evidence.is_empty() {
         return;
     }
-    let sid = SessionId(session_id);
+    let Some(cwd) = workdir else {
+        return;
+    };
+    let finished_baseline = baseline_rx.and_then(|mut rx| rx.try_recv().ok());
+    if let Some((ref baseline, true)) = finished_baseline
+        && !baseline.roots.is_empty()
+    {
+        slot.lock().state.has_worktree_or_project = true;
+    }
+    let baseline = finished_baseline.map(|(b, _)| b);
+
+    let sid = SessionId(session_id.clone());
     let tid = TurnId(assistant_id.clone());
     let now_ms = clock.now_epoch_ms().as_i64();
 
     let captured = tokio::task::spawn_blocking(move || {
-        if let Some(baseline) = baseline {
-            diff_store.capture_turn_snapshot_with_baseline(
-                &workspace_id,
-                &sid,
-                &tid,
-                &baseline,
-                &scope,
-                now_ms,
-            )
-        } else if let Some(dir) = workdir {
-            diff_store.capture_turn_snapshot(&workspace_id, &sid, &tid, &dir, &scope, now_ms)
-        } else {
-            Ok(TurnDiffSummary {
-                session_id: sid,
-                turn_id: tid,
-                files: Vec::new(),
-            })
-        }
+        let (roots, _) = resolve_turn_diff_roots(
+            data_plane.as_ref(),
+            &machine_id,
+            data_dir.as_deref(),
+            &workspace_id,
+            &session_id,
+            &cwd,
+        );
+        diff_store.capture_turn_snapshot_with_evidence(
+            &workspace_id,
+            &sid,
+            &tid,
+            &roots,
+            baseline.as_ref(),
+            &evidence,
+            &scope,
+            now_ms,
+        )
     })
     .await;
 

@@ -903,7 +903,7 @@ pub(crate) async fn prepare_loro_turn_start(
             || meta.gitlab_base_url.is_some();
         guard.sync_warm_for_turn(&cwd, turn.user_id.as_deref());
     }
-    crate::turn_file_diff::capture_baseline_for_turn_start(
+    crate::turn_file_diff::start_baseline_capture_for_turn_start(
         deps,
         data_plane,
         data_dir,
@@ -911,8 +911,7 @@ pub(crate) async fn prepare_loro_turn_start(
         meta,
         &cwd,
         slot,
-    )
-    .await;
+    );
     Ok(PreparedLoroTurnStart {
         cfg,
         managed_profile,
