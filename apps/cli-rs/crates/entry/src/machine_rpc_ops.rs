@@ -408,6 +408,8 @@ pub(crate) async fn handle_rpc_local_project_git_state(
                     current_branch: summary.current_branch,
                     default_branch: summary.default_branch,
                     github_repo_full_name: summary.github_repo_full_name,
+                    remote_repo: summary.remote_repo,
+                    unmatched_remote_host: summary.unmatched_remote_host,
                 }
             } else {
                 LocalProjectGitStatePayloadWire::NonGit { git: false }

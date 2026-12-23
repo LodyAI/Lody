@@ -10,8 +10,10 @@ pub mod scan;
 pub mod turn_diff;
 
 pub use git_meta::{
-    inspect_git_summary, list_branches, parse_github_repo_full_name, probe_local_project_member,
-    rank_project_file_paths, score_local_project_file_path, search_project_files,
+    extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,
+    list_branches, parse_github_repo_full_name, probe_local_project_member,
+    rank_project_file_paths, resolve_remote_repo_from_url, score_local_project_file_path,
+    search_project_files,
 };
 use lody_ports::{
     BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
@@ -521,6 +523,13 @@ impl WorktreePort for GitWorktreeManager {
 
     fn inspect_git_summary(&self, root: &Path) -> LocalProjectGitSummary {
         inspect_git_summary(root)
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        git_hosts: &[lody_ports::GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        inspect_git_summary_with_hosts(root, git_hosts)
     }
 
     fn probe_local_project_member(&self, root: &Path) -> ProjectLocalMemberProbe {
