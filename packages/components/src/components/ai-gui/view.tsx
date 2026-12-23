@@ -256,7 +256,7 @@ import { UserMessageEditor, type UserMessageEditorProps } from './user-message-e
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import type { SkillMentionAgent } from '@/components/mentions/mention-skill-source';
 import type { Mention as MentionRange } from '@/ui/mention/index';
-import { resolvePermissionRecord } from './permission-record';
+import { isPendingPermissionRequest, resolvePermissionRecord } from './permission-record';
 import {
   hasSeparatePlanItem,
   hasUnansweredPlanApproval,
@@ -278,6 +278,7 @@ import {
   formatToolCommand,
   isToolCommandEcho,
   isToolSearchTitle,
+  stripInlineMarkdownBackticks,
 } from './tool-call-command';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import {
@@ -403,6 +404,7 @@ import {
   formatAssistantTurnOutputTpsNumber,
   formatSilenceCompact,
   formatTurnClockTime,
+  formatWorkedDuration,
   resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
@@ -1309,10 +1311,12 @@ const viewStyles = stylex.create({
   },
 
   /* ── The assistant turn's shell ───────────────────────────────────────── */
-  turnShell: { width: '100%' },
+  turnShell: { width: '100%', minWidth: 0, maxWidth: '100%' },
   turnShellWide: { overflowX: 'auto' },
   turnProse: {
-    maxWidth: '800px',
+    width: '100%',
+    minWidth: 0,
+    maxWidth: 'min(800px, 100%)',
     overflowWrap: 'break-word',
   },
   turnProseForeground: { color: themeColors.foreground },
@@ -8156,6 +8160,20 @@ const ActivityGroupHeader = ({
   if (summary.commandCount > 0) {
     parts.push(t('sessions.toolActivity.commands', { count: summary.commandCount }));
   }
+  if (summary.pendingApprovalCommandCount > 0) {
+    parts.push(
+      t('sessions.toolActivity.pendingCommands', {
+        count: summary.pendingApprovalCommandCount,
+        defaultValue:
+          summary.pendingApprovalCommandCount === 1
+            ? 'Wants to run 1 command'
+            : 'Wants to run {{count}} commands',
+      })
+    );
+  }
+  if (summary.pendingApprovalOtherCount > 0) {
+    parts.push(t('sessions.toolActivity.pendingApproval', 'Pending approval'));
+  }
   if (summary.readFileCount > 0) {
     parts.push(t('sessions.toolActivity.readFiles', { count: summary.readFileCount }));
   }
@@ -8211,10 +8229,7 @@ const WorkedGroupHeader = ({
      so keeping it here too would print the same "Worked for 12s" twice, a few
      rows apart. The header falls back to its existing no-duration copy. */
   const effectiveDurationMs = isMobile ? null : durationMs;
-  const durationLabel =
-    effectiveDurationMs === null
-      ? ''
-      : formatDurationCompact(effectiveDurationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(effectiveDurationMs, durationUnitLabels);
   const label = isLive
     ? t('sessions.working', 'Working')
     : durationLabel
@@ -8569,8 +8584,7 @@ const LiveTurnDurationLabel = ({
      no DOM write. */
   const now = useStableNow(LIVE_TURN_DURATION_SAMPLE_MS);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  if (durationMs === null) return null;
-  const duration = formatDurationCompact(durationMs, getDurationUnitLabels(t));
+  const duration = formatWorkedDuration(durationMs, getDurationUnitLabels(t));
   if (!duration) return null;
   return <>{t('sessions.workedFor', { duration, defaultValue: 'Worked for {{duration}}' })}</>;
 };
@@ -8587,7 +8601,7 @@ const LiveActivityLabel = ({ label, message }: { label: string; message: LiveAct
   const liveness = useRunningTurnLiveness(now.getTime());
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  const duration = durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const duration = formatWorkedDuration(durationMs, durationUnitLabels);
   if (!duration) return <>{label}</>;
   /* A long quiet stretch is not proof of a stuck turn (a lint gate can run
      for minutes), so this only states the fact; the turn popover carries the
@@ -8717,8 +8731,7 @@ export const AssistantTurnFooter = ({
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveSessionHistoryDurationMs(message);
-  const durationLabel =
-    durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(durationMs, durationUnitLabels);
   const showFinishedMetadata = message.finished === true;
   const showStreamingContextCopy = !showFinishedMetadata && !!copyContext;
   /* Mobile: no completion timestamp — model meta + Worked-for already carry
@@ -10950,7 +10963,8 @@ const renderUserContent = (
   }
 };
 
-const sanitizeToolTitle = (title: string) => normalizeWorktreeTitle(title).trim().replace(/`/g, '');
+const sanitizeToolTitle = (title: string) =>
+  stripInlineMarkdownBackticks(normalizeWorktreeTitle(title)).trim();
 
 const extractFilePathFromTitle = (title: string, label: string) => {
   const sanitized = sanitizeToolTitle(title);
@@ -10964,8 +10978,15 @@ const extractFilePathFromTitle = (title: string, label: string) => {
 
 const TOOL_TITLE_LEADING_WORD = /^([A-Z][a-z]+)(?=[\s:(])/;
 
-const toolVerbStatus = (status: ToolCallMessage['status']): ToolVerbStatus =>
-  status === 'pending' || status === 'in_progress' ? 'running' : 'done';
+const toolVerbStatus = (
+  status: ToolCallMessage['status'],
+  isAwaitingApproval = false
+): ToolVerbStatus =>
+  isAwaitingApproval
+    ? 'pending_approval'
+    : status === 'pending' || status === 'in_progress'
+      ? 'running'
+      : 'done';
 
 /** The verb, brightened, shimmering while the step runs. */
 const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => {
@@ -11749,7 +11770,9 @@ const ToolCallCard = memo(function ToolCallCard({
       : t('sessions.toolCall.fallbackTitle', 'Tool call');
 
   const isFailed = toolCall.status === 'failed';
-  const isRunning = toolCall.status === 'in_progress';
+  const isAwaitingApproval = isPendingPermissionRequest(toolCall.permissionRequest);
+  const isRunning = !isAwaitingApproval && toolCall.status === 'in_progress';
+  const resolvedVerbStatus = toolVerbStatus(toolCall.status, isAwaitingApproval);
   const titleColorStyle = isFailed ? viewStyles.toolCallStatusDanger : false;
 
   const isFileAction = toolCall.kind === 'read' || toolCall.kind === 'edit';
@@ -11799,7 +11822,7 @@ const ToolCallCard = memo(function ToolCallCard({
       if (text.length > 96) continue;
       if (isToolCommandEcho(text, commandLines)) continue;
       terminalTitleBlockIndex = index;
-      terminalTitleFromContent = text;
+      terminalTitleFromContent = sanitizeToolTitle(text);
       break;
     }
   }
@@ -11996,7 +12019,7 @@ const ToolCallCard = memo(function ToolCallCard({
                 )}
               >
                 {kindMeta && isToolTitleVerb(kindMeta.label) ? (
-                  <ToolVerb word={kindMeta.label} status={toolVerbStatus(toolCall.status)} />
+                  <ToolVerb word={kindMeta.label} status={resolvedVerbStatus} />
                 ) : kindMeta ? (
                   kindMeta.displayLabel(t)
                 ) : (
@@ -12050,7 +12073,7 @@ const ToolCallCard = memo(function ToolCallCard({
           ) : (
             <ToolTitleWithHighlight
               title={displayTitle}
-              status={toolVerbStatus(toolCall.status)}
+              status={resolvedVerbStatus}
               verb={commandVerb}
               className={
                 stylex.props(
