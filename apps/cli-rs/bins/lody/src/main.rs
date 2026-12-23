@@ -1367,6 +1367,13 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
+                #[cfg(feature = "connected")]
+                if let Some(bridge) = cloud_bridge.as_ref() {
+                    let hold = Arc::clone(runtime.tonbo_hold());
+                    bridge.set_on_working_presence_heartbeat(Some(Arc::new(move || {
+                        hold.mark_activity("session-working-heartbeat");
+                    })));
+                }
                 runtime.tonbo_hold().mark_activity("daemon-start");
                 runtime.start_managed_runtime_updates();
                 #[cfg(feature = "connected")]
