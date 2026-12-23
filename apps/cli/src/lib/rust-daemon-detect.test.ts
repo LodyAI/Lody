@@ -3,7 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { detectRunningRustDaemon, requestRustDaemonShutdown } from './rust-daemon-detect';
 
 const tempDirs: string[] = [];
@@ -129,6 +129,55 @@ describe('detectRunningRustDaemon', () => {
         /desktop app's Rust engine/i
       );
     } finally {
+      if (prevDataDir === undefined) delete process.env.LODY_DATA_DIR;
+      else process.env.LODY_DATA_DIR = prevDataDir;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('refuses daemon restart without sending /daemon-shutdown to a standalone Rust daemon', async () => {
+    const dir = makeTempDir();
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    const ctrlSock = path.join(runDir, 'c.sock');
+
+    let shutdownRequests = 0;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/daemon-shutdown') shutdownRequests += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => server.listen(ctrlSock, resolve));
+
+    fs.writeFileSync(
+      path.join(runDir, 'daemon.json'),
+      JSON.stringify({
+        pid: process.pid,
+        controlSocketPath: ctrlSock,
+        socketPath: path.join(runDir, 'p.sock'),
+        token: 'secret-tok',
+        version: '0.121.0',
+      })
+    );
+
+    const prevDataDir = process.env.LODY_DATA_DIR;
+    process.env.LODY_DATA_DIR = dir;
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(((code?: number) => {
+      throw new Error(`EXIT:${code ?? 0}`);
+    }) as never);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const { daemonCommand } = await import('@/commands/daemon');
+      await expect(daemonCommand.parseAsync(['restart'], { from: 'user' })).rejects.toThrow(
+        'EXIT:1'
+      );
+      expect(shutdownRequests).toBe(0);
+      expect(errSpy.mock.calls.flat().join(' ')).toMatch(/Rust `lody` binary/i);
+    } finally {
+      exitSpy.mockRestore();
+      errSpy.mockRestore();
+      logSpy.mockRestore();
       if (prevDataDir === undefined) delete process.env.LODY_DATA_DIR;
       else process.env.LODY_DATA_DIR = prevDataDir;
       await new Promise<void>((resolve) => server.close(() => resolve()));

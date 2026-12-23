@@ -608,23 +608,10 @@ export const daemonCommand = new Command('daemon')
     ).action(async (options: DaemonStartOptions, cmd: Command) => {
       const rustDaemon = await detectRunningRustDaemon();
       if (rustDaemon) {
-        if (rustDaemon.kind === 'app-server') {
-          console.error(formatRustDaemonOwnershipMessage(rustDaemon));
-          await exitDaemonCommand(1);
-          return;
-        }
-        const shutdown = await requestRustDaemonShutdown(rustDaemon);
-        if (shutdown.status !== 'stopped') {
-          console.error(
-            shutdown.status === 'timeout'
-              ? `Rust daemon${rustDaemon.pid ? ` (PID ${rustDaemon.pid})` : ''} did not finish stopping in time.`
-              : `Failed to stop Rust daemon: ${shutdown.message}`
-          );
-          await exitDaemonCommand(1);
-          return;
-        }
-        console.log(
-          `Stopped the standalone Rust daemon${rustDaemon.pid ? ` (PID ${rustDaemon.pid})` : ''}. Refusing to start a TypeScript daemon in its place; restart it with the Rust \`lody\` binary.`
+        console.error(
+          rustDaemon.kind === 'app-server'
+            ? formatRustDaemonOwnershipMessage(rustDaemon)
+            : `Cannot restart: a standalone Rust daemon${rustDaemon.pid ? ` (PID ${rustDaemon.pid})` : ''} owns this data directory. Restart it with the Rust \`lody\` binary instead.`
         );
         await exitDaemonCommand(1);
         return;
