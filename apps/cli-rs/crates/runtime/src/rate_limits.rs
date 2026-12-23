@@ -358,6 +358,16 @@ impl DaemonRuntime {
             &cfg.agent_type,
             &limits,
         )?;
+        if crate::automation_capacity::observe_rate_limits_into_capacity(
+            &self.deps,
+            workspace_id,
+            config_id,
+            &limits,
+            "query",
+            self.deps.clock.now_epoch_ms().as_i64(),
+        ) {
+            self.wake_workspace_supervisor(workspace_id);
+        }
         Ok(true)
     }
 }

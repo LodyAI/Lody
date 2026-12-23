@@ -1410,6 +1410,23 @@ pub trait AutomationStorePort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+    fn read_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        _model_id: Option<&str>,
+    ) -> PortResult<Option<Value>> {
+        self.read_capacity_snapshot(scope, binding_id)
+    }
+    fn write_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        _model_id: Option<&str>,
+        snapshot: &Value,
+    ) -> PortResult<()> {
+        self.write_capacity_snapshot(scope, binding_id, snapshot)
+    }
     fn read_session_events(
         &self,
         _scope: &AutomationWorkspaceScope,
@@ -1486,6 +1503,63 @@ pub trait AutomationStorePort: Send + Sync {
         _rule: &Value,
         _event: &Value,
         _intent: &Value,
+        _not_before_ms: i64,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
+    fn read_capacity_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+    fn update_capacity_work_state(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work_id: &str,
+        _state: &str,
+        _now_ms: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    fn supersede_capacity_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &str,
+        _turn_id: &str,
+        _invocation_id: Option<&str>,
+        _now_ms: i64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    fn claim_capacity_work(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work_id: &str,
+        _invocation_id: &str,
+    ) -> PortResult<bool> {
+        Ok(true)
+    }
+    fn activate_current_capacity_failure(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &str,
+        _turn_id: &str,
+        _prompt: &str,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_work_and_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work: &Value,
+        _rule: Option<&Value>,
+        _event: &Value,
+        _prompt: &str,
         _not_before_ms: i64,
         _now_ms: i64,
     ) -> PortResult<Option<AutomationReceiptRecord>> {

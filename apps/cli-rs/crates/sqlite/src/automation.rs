@@ -9,6 +9,9 @@ mod automation_compact;
 #[path = "automation_maintenance.rs"]
 mod automation_maintenance;
 
+#[path = "automation_capacity.rs"]
+mod automation_capacity;
+
 use crate::{SqliteDataLayout, map_sql_err, sha256_hex};
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationMatchResult,
@@ -670,7 +673,10 @@ fn read_wait_tx(tx: &Transaction<'_>, wait_id: &str) -> PortResult<Option<Automa
     .transpose()
 }
 
-fn write_receipt_tx(tx: &Transaction<'_>, receipt: &AutomationReceiptRecord) -> PortResult<()> {
+pub(super) fn write_receipt_tx(
+    tx: &Transaction<'_>,
+    receipt: &AutomationReceiptRecord,
+) -> PortResult<()> {
     let payload = serde_json::to_string(receipt)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     let scope_session_id = receipt
@@ -2762,21 +2768,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         scope: &AutomationWorkspaceScope,
         binding_id: &str,
     ) -> PortResult<Option<Value>> {
-        let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload FROM capacity WHERE id = ?1",
-                params![binding_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        raw.map(|s| {
-            serde_json::from_str::<Value>(&s)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
-        })
-        .transpose()
+        automation_capacity::read_capacity_snapshot_impl(self, scope, binding_id, None)
     }
 
     fn write_capacity_snapshot(
@@ -2785,16 +2777,103 @@ impl AutomationStorePort for SqliteAutomationStore {
         binding_id: &str,
         snapshot: &Value,
     ) -> PortResult<()> {
-        let payload = serde_json::to_string(snapshot)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO capacity (id, payload) VALUES (?1, ?2)",
-            params![binding_id, payload],
+        automation_capacity::write_capacity_snapshot_impl(self, scope, binding_id, None, snapshot)
+    }
+
+    fn read_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        model_id: Option<&str>,
+    ) -> PortResult<Option<Value>> {
+        automation_capacity::read_capacity_snapshot_impl(self, scope, binding_id, model_id)
+    }
+
+    fn write_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        model_id: Option<&str>,
+        snapshot: &Value,
+    ) -> PortResult<()> {
+        automation_capacity::write_capacity_snapshot_impl(
+            self, scope, binding_id, model_id, snapshot,
         )
-        .map_err(map_sql_err)?;
-        Ok(())
+    }
+
+    fn read_capacity_work(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work_id: &str,
+    ) -> PortResult<Option<Value>> {
+        automation_capacity::read_capacity_work_impl(self, scope, work_id)
+    }
+    fn update_capacity_work_state(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work_id: &str,
+        state: &str,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        automation_capacity::update_capacity_work_state_impl(self, scope, work_id, state, now_ms)
+    }
+    fn supersede_capacity_work(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        session_id: &str,
+        turn_id: &str,
+        invocation_id: Option<&str>,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        automation_capacity::supersede_capacity_work_impl(
+            self,
+            scope,
+            session_id,
+            turn_id,
+            invocation_id,
+            now_ms,
+        )
+    }
+    fn claim_capacity_work(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work_id: &str,
+        invocation_id: &str,
+    ) -> PortResult<bool> {
+        automation_capacity::claim_capacity_work_impl(self, scope, work_id, invocation_id)
+    }
+    fn activate_current_capacity_failure(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        session_id: &str,
+        turn_id: &str,
+        prompt: &str,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        automation_capacity::activate_current_capacity_failure_impl(
+            self, scope, session_id, turn_id, prompt, now_ms,
+        )
+    }
+    fn record_pending_work_and_receipt(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work: &Value,
+        rule: Option<&Value>,
+        event: &Value,
+        prompt: &str,
+        not_before_ms: i64,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        automation_capacity::record_pending_work_and_receipt_impl(
+            self,
+            scope,
+            work,
+            rule,
+            event,
+            prompt,
+            not_before_ms,
+            now_ms,
+        )
     }
 
     fn read_session_events(
@@ -2861,44 +2940,7 @@ impl AutomationStorePort for SqliteAutomationStore {
     }
 }
 
-fn query_enabled_policy_rules_conn(
-    conn: &Connection,
-    machine_id: &str,
-    policy: &str,
-    owner_user_id: Option<&str>,
-) -> PortResult<Vec<Value>> {
-    let mut stmt = conn
-        .prepare("SELECT payload FROM rules")
-        .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(map_sql_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let raw = row.map_err(map_sql_err)?;
-        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if doc.get("enabled").and_then(Value::as_bool) != Some(true)
-            || doc.pointer("/handler/kind").and_then(Value::as_str) != Some("policy")
-            || doc.pointer("/handler/policy").and_then(Value::as_str) != Some(policy)
-            || doc.get("ownerMachineId").and_then(Value::as_str) != Some(machine_id)
-            || doc
-                .pointer("/scope/sessionId")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        {
-            continue;
-        }
-        if let Some(req_owner) = owner_user_id
-            && doc.get("ownerUserId").and_then(Value::as_str) != Some(req_owner)
-        {
-            continue;
-        }
-        out.push(doc);
-    }
-    Ok(out)
-}
+use automation_capacity::query_enabled_policy_rules_conn;
 
 fn read_session_settings_conn(conn: &Connection, session_id: &str) -> PortResult<Value> {
     let mut out = Map::new();

@@ -1199,6 +1199,36 @@ async fn dispatch_single_receipt(
         return Ok(());
     }
 
+    if matches!(
+        receipt.state,
+        AutomationReceiptState::Accepted
+            | AutomationReceiptState::Waiting
+            | AutomationReceiptState::Blocked
+            | AutomationReceiptState::Resolved
+    ) && let Some(reset_at) = crate::automation_capacity::check_capacity_recovery_guard(
+        &runtime.deps,
+        scope,
+        receipt,
+        now_ms,
+    ) {
+        update_receipt_if_state_async(
+            runtime,
+            scope,
+            &receipt.id,
+            receipt.state,
+            AutomationReceiptPatch {
+                state: AutomationReceiptState::Waiting,
+                reason: Some("capacity_exhausted".to_string()),
+                turn_id: receipt.turn_id.clone(),
+                attempts: receipt.attempts,
+                retry_at: Some(reset_at),
+                now_ms,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
     let rt_rec = runtime.clone();
     let scope_rec = scope.clone();
     let target_sid_rec = target_sid.clone();
@@ -1303,6 +1333,42 @@ async fn dispatch_single_receipt(
                         "receipt evidence retry CAS skipped due to concurrent state change"
                     );
                 }
+                return Ok(());
+            }
+        }
+        if let Some(work_id) = receipt
+            .prepared
+            .as_ref()
+            .and_then(|p| p.get("workId"))
+            .or_else(|| receipt.event.pointer("/data/workId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+        {
+            let store = Arc::clone(&runtime.deps.automation_store);
+            let scope_claim = scope.clone();
+            let inv_id = receipt.id.clone();
+            let claimed = tokio::task::spawn_blocking(move || {
+                store.claim_capacity_work(&scope_claim, &work_id, &inv_id)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            if !claimed {
+                update_receipt_if_state_async(
+                    runtime,
+                    scope,
+                    &receipt.id,
+                    receipt.state,
+                    AutomationReceiptPatch {
+                        state: AutomationReceiptState::Superseded,
+                        reason: Some("pending_work_already_claimed".to_string()),
+                        turn_id: receipt.turn_id.clone(),
+                        attempts: receipt.attempts,
+                        retry_at: None,
+                        now_ms,
+                    },
+                )
+                .await?;
                 return Ok(());
             }
         }
@@ -1912,13 +1978,24 @@ impl DaemonRuntime {
             }
             if let Some(r) = receipt {
                 let event_identity = json!([r.event["source"], r.event["id"]]).to_string();
-                config["_lodyAutomation"] = json!({
+                let mut origin = json!({
                     "invocationId": r.id,
                     "ruleId": r.rule["id"],
                     "ruleRevision": r.rule["revision"],
                     "eventRef": crate::mcp_session_orchestration::sha256_hex(&event_identity),
                     "authorizationUserId": user_id.0
                 });
+                if let Some(work_id) = r
+                    .prepared
+                    .as_ref()
+                    .and_then(|p| p.get("workId"))
+                    .or_else(|| r.event.pointer("/data/workId"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    origin["workIntentId"] = json!(work_id);
+                }
+                config["_lodyAutomation"] = origin;
             }
             let now = self.deps.clock.now_epoch_ms().as_i64();
             let trust = self.e2ee_gateway.trust_port();
