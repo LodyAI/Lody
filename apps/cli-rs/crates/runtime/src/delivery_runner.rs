@@ -562,6 +562,7 @@ pub(crate) async fn configure_session_settings_with_delivery(
     now_ms: i64,
 ) -> PortResult<Value> {
     let delivery_lock = delivery_status_lock_for(runtime, &scope.workspace_id);
+    let settings_for_archive = settings.clone();
     let (payload, cancel_event_id) = {
         let _status_guard = delivery_lock.lock().await;
         let rt_clone = runtime.clone();
@@ -587,6 +588,24 @@ pub(crate) async fn configure_session_settings_with_delivery(
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
     };
+    let rt_arch = runtime.clone();
+    let scope_arch = scope.clone();
+    let sid_arch = session_id.clone();
+    let ws_arch = scope.workspace_id.clone();
+    let admitted_archive = tokio::task::spawn_blocking(move || {
+        crate::automation_pr_events::maybe_admit_merged_prs_on_configure(
+            &rt_arch,
+            &scope_arch,
+            &sid_arch,
+            &settings_for_archive,
+            now_ms,
+        )
+    })
+    .await
+    .unwrap_or(false);
+    if admitted_archive {
+        runtime.wake_workspace_supervisor(&ws_arch);
+    }
     if let Some(event_id) = cancel_event_id {
         let store = std::sync::Arc::clone(&runtime.deps.automation_store);
         tokio::task::spawn_blocking(move || {

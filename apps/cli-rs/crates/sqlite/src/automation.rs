@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "automation_events.rs"]
+mod automation_events;
+
 use crate::{SqliteDataLayout, map_sql_err, sha256_hex};
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationMatchResult,
@@ -2062,7 +2065,7 @@ impl AutomationStorePort for SqliteAutomationStore {
             (
                 "archiveAfterMerge",
                 "archive-after-merge",
-                vec!["github.pr.merged"],
+                vec!["github.pr.merged", "session.archive.enabled_with_merged_pr"],
                 "session.archive",
                 false,
                 8,
@@ -2658,6 +2661,26 @@ impl AutomationStorePort for SqliteAutomationStore {
         write_receipt_tx(&tx, &receipt)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(Some(receipt))
+    }
+
+    fn publish_event_and_policy_receipt(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        event: &Value,
+        rule: Option<&Value>,
+        intent: Option<&Value>,
+        receipt_key: &str,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        automation_events::publish_event_and_policy_receipt_impl(
+            self,
+            scope,
+            event,
+            rule,
+            intent,
+            receipt_key,
+            now_ms,
+        )
     }
 
     fn read_source_checkpoint(

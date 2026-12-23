@@ -1933,6 +1933,15 @@ async fn poll_gitlab_host(
                         .automation_store
                         .write_source_checkpoint(&auto_scope, &cp_id, &cp)
                         .log_warn_if_err("gitlab_mr_poller.write_mr_checkpoint");
+                    changed_any |= crate::automation_pr_events::maybe_emit_pr_status_event(
+                        &deps_w,
+                        &auto_scope,
+                        cp_sid,
+                        &spec_c.mr_url,
+                        prior.as_ref(),
+                        &cp,
+                        now_ms,
+                    );
                     if changed {
                         match deps_w.automation_store.invalidate_reads(
                             &auto_scope,

@@ -909,6 +909,15 @@ pub async fn poll_github_targets(
                     deps.automation_store
                         .write_source_checkpoint(&auto_scope, &pr_cp_id, &pr_cp)
                         .log_warn_if_err("pr_poller.write_pr_checkpoint");
+                    pr_changed_any |= crate::automation_pr_events::maybe_emit_pr_status_event(
+                        &deps,
+                        &auto_scope,
+                        checkpoint_session_id,
+                        &spec_pr_url,
+                        prior_pr.as_ref(),
+                        &pr_cp,
+                        now_ms,
+                    );
                     if pr_changed {
                         match deps.automation_store.invalidate_reads(
                             &auto_scope,
