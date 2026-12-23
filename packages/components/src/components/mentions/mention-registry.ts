@@ -260,6 +260,36 @@ export type MentionMenuView =
       candidates: MentionCandidate[];
     };
 
+function findEnabledFileCategory(
+  categories: readonly MentionCategory[]
+): MentionCategory | undefined {
+  return categories.find((entry) => entry.id === 'file' && entry.status !== 'disabled');
+}
+
+/**
+ * Resolve the parent step for a slash-containing `@` file query (`@src/a/b` ->
+ * `@src/a/` -> `@file:`, and `@file:src/a/b` -> `@src/a/` or `@file:`).
+ * Non-file namespaces such as `@issue:ui/mention` return `null`.
+ */
+export function resolveFilePathNavigateBack(
+  categories: readonly MentionCategory[],
+  trigger: string,
+  search: string
+): string | null {
+  if (trigger !== MENTION_TRIGGER) return null;
+  const fileCategory = findEnabledFileCategory(categories);
+  if (!fileCategory) return null;
+  const namespaced = parseMentionNamespaceSearch(search);
+  if (namespaced !== null && namespaced.namespace !== fileCategory.namespace) return null;
+  const pathTerm = namespaced ? namespaced.term : search;
+  if (!pathTerm.includes('/')) return null;
+  const trimmed = pathTerm.replace(/\/+$/, '');
+  const lastSlash = trimmed.lastIndexOf('/');
+  return lastSlash > 0
+    ? `${trigger}${trimmed.slice(0, lastSlash + 1)}`
+    : getCategoryNavigateText(fileCategory);
+}
+
 /** The drill-down text that opens a category's second level. */
 export function getCategoryNavigateText(category: Pick<MentionCategory, 'namespace'>): string {
   return `${MENTION_TRIGGER}${category.namespace}:`;
@@ -336,8 +366,8 @@ export function selectMentionMenuView(
   // file-path drill-down rather than a cross-category search: keep it in the
   // Files level so the back header stays visible and rows drop redundant labels.
   if (search.includes('/')) {
-    const fileCategory = categories.find((entry) => entry.id === 'file');
-    if (fileCategory && fileCategory.status !== 'disabled') {
+    const fileCategory = findEnabledFileCategory(categories);
+    if (fileCategory) {
       return {
         level: 'category',
         category: fileCategory,

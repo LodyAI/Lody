@@ -1183,11 +1183,7 @@ const MentionInput = React.forwardRef<InputElement, MentionInputProps>((props, f
           return ctx.onNavigateBack();
         }
         if (!allowResolver || !isCaretAtTokenEnd()) return false;
-        const currentSpan = `${ctx.trigger}${span.search}`;
-        if (ctx.hasNavigationBackEntry(currentSpan) || ctx.canResolveNavigateBack(span.search)) {
-          return ctx.onNavigateBack({ allowResolver: true });
-        }
-        return false;
+        return ctx.onNavigateBack({ allowResolver: true, fallbackToTrigger: false });
       }
 
       /** Whether the caret sits at the end of the active trigger token (no trailing word text). */

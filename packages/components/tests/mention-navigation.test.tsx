@@ -480,39 +480,30 @@ describe('Mention surface reduced-motion', () => {
   });
 
   it('omits spatial CSS rise and transform motion on desktop surface under prefers-reduced-motion: reduce', async () => {
-    const originalMatchMedia = window.matchMedia;
-    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+    vi.stubGlobal('matchMedia', (query: string) => ({
       matches: query.includes('prefers-reduced-motion: reduce'),
       media: query,
-      onchange: null,
-      addListener: () => {},
-      removeListener: () => {},
       addEventListener: () => {},
       removeEventListener: () => {},
-      dispatchEvent: () => false,
     }));
-    try {
-      await host.render(
-        <Mention defaultOpen trigger="/" inputValue="/review" autoCloseOnEmpty={false}>
-          <MentionInput value="/review" onChange={() => {}} />
-          <MentionContent dockedOnMobile={false}>
-            <MentionItem value="shortcut">Review</MentionItem>
-          </MentionContent>
-        </Mention>
-      );
-      await act(() => vi.advanceTimersByTime(0));
+    await host.render(
+      <Mention defaultOpen trigger="/" inputValue="/review" autoCloseOnEmpty={false}>
+        <MentionInput value="/review" onChange={() => {}} />
+        <MentionContent dockedOnMobile={false}>
+          <MentionItem value="shortcut">Review</MentionItem>
+        </MentionContent>
+      </Mention>
+    );
+    await act(() => vi.advanceTimersByTime(0));
 
-      const positioner = document.querySelector('[role="listbox"]');
-      const surface = document.querySelector<HTMLElement>('[data-slot="mention-surface"]');
-      expect(positioner?.getAttribute('data-slot')).toBe('mention-content');
-      expect(surface).not.toBeNull();
-      for (const className of classesFor(referenceMobileMotion.unconditionalRise)) {
-        expect([...positioner!.classList]).not.toContain(className);
-        expect([...surface!.classList]).not.toContain(className);
-      }
-      expect(surface!.style.transform).toBe('');
-    } finally {
-      window.matchMedia = originalMatchMedia;
+    const positioner = document.querySelector('[role="listbox"]');
+    const surface = document.querySelector<HTMLElement>('[data-slot="mention-surface"]');
+    expect(positioner?.getAttribute('data-slot')).toBe('mention-content');
+    expect(surface).not.toBeNull();
+    for (const className of classesFor(referenceMobileMotion.unconditionalRise)) {
+      expect([...positioner!.classList]).not.toContain(className);
+      expect([...surface!.classList]).not.toContain(className);
     }
+    expect(surface!.style.transform).toBe('');
   });
 });

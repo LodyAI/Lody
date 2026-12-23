@@ -218,15 +218,10 @@ interface MentionContextValue {
   /**
    * Step one drill-down level back toward the bare trigger (or use a
    * caller-registered back-target resolver when `allowResolver` is set).
-   * Returns false when there is no trigger to pop back to. Callers decide
-   * *when* this applies; the primitive stays product-neutral and only owns the
-   * value + caret + range transaction.
+   * Pass `fallbackToTrigger: false` to return false instead of falling back to
+   * the bare trigger when neither the drill-down stack nor the resolver matches.
    */
-  onNavigateBack: (options?: { allowResolver?: boolean }) => boolean;
-  /** Whether the current trigger span matches a recorded drill-down step. */
-  hasNavigationBackEntry: (currentSpan: string) => boolean;
-  /** Whether a caller-registered back-target resolver handles this search. */
-  canResolveNavigateBack: (search: string) => boolean;
+  onNavigateBack: (options?: { allowResolver?: boolean; fallbackToTrigger?: boolean }) => boolean;
   /** Register a product-owned back-target resolver (e.g. `@` file path fallback). */
   registerNavigateBackResolver: (
     resolver: ((span: { trigger: string; search: string }) => string | null) | null
@@ -624,21 +619,12 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
     ((span: { trigger: string; search: string }) => string | null) | null
   >(null);
 
-  const findNavBackIndex = React.useCallback(
-    (currentSpan: string) =>
-      navStackRef.current.findLastIndex((entry) => entry.nextSpan === currentSpan),
-    []
-  );
-
-  const hasNavigationBackEntry = React.useCallback(
-    (currentSpan: string) => findNavBackIndex(currentSpan) !== -1,
-    [findNavBackIndex]
-  );
-
-  const canResolveNavigateBack = React.useCallback(
-    (search: string) => navigateBackResolverRef.current?.({ trigger, search }) != null,
-    [trigger]
-  );
+  const cancelOpenHighlightFrame = React.useCallback(() => {
+    if (openHighlightFrameRef.current !== null) {
+      cancelAnimationFrame(openHighlightFrameRef.current);
+      openHighlightFrameRef.current = null;
+    }
+  }, []);
 
   const registerNavigateBackResolver = React.useCallback(
     (resolver: ((span: { trigger: string; search: string }) => string | null) | null) => {
@@ -657,40 +643,25 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
   React.useEffect(() => {
     if (!open) {
       navStackRef.current = [];
-      if (openHighlightFrameRef.current !== null) {
-        cancelAnimationFrame(openHighlightFrameRef.current);
-        openHighlightFrameRef.current = null;
-      }
+      cancelOpenHighlightFrame();
     }
-  }, [open]);
+  }, [cancelOpenHighlightFrame, open]);
 
-  React.useEffect(() => {
-    return () => {
-      if (openHighlightFrameRef.current !== null) {
-        cancelAnimationFrame(openHighlightFrameRef.current);
-        openHighlightFrameRef.current = null;
-      }
-    };
-  }, []);
+  React.useEffect(() => cancelOpenHighlightFrame, [cancelOpenHighlightFrame]);
 
   const onOpenChange = React.useCallback(
     (nextOpen: boolean) => {
       if (!nextOpen) {
         preparation.cancel();
         navStackRef.current = [];
-        if (openHighlightFrameRef.current !== null) {
-          cancelAnimationFrame(openHighlightFrameRef.current);
-          openHighlightFrameRef.current = null;
-        }
+        cancelOpenHighlightFrame();
       }
       if (nextOpen && filterStore.search && filterStore.itemCount === 0) {
         return;
       }
       setOpen(nextOpen);
       if (nextOpen) {
-        if (openHighlightFrameRef.current !== null) {
-          cancelAnimationFrame(openHighlightFrameRef.current);
-        }
+        cancelOpenHighlightFrame();
         openHighlightFrameRef.current = requestAnimationFrame(() => {
           openHighlightFrameRef.current = null;
           if (!openRef.current) return;
@@ -715,7 +686,7 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
         setVirtualAnchor(null);
       }
     },
-    [setOpen, getEnabledItems, filterStore, preparation]
+    [cancelOpenHighlightFrame, setOpen, getEnabledItems, filterStore, preparation]
   );
 
   const { onHighlightMove } = useListHighlighting({
@@ -918,7 +889,7 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
   );
 
   const onNavigateBack = React.useCallback(
-    (options?: { allowResolver?: boolean }) => {
+    (options?: { allowResolver?: boolean; fallbackToTrigger?: boolean }) => {
       const input = inputRef.current;
       if (!input) return false;
       const text = getComposerText(input);
@@ -928,21 +899,25 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
 
       const currentSpan = text.slice(triggerIndex, caretPosition);
       const currentSearch = currentSpan.slice(trigger.length);
-      let replacement = trigger;
+      let replacement: string | null = null;
 
       // Prefer undoing the exact recorded drill-down step when returning from
       // the span we navigated into; otherwise consult the caller's resolver if opted in.
-      const matchedIndex = findNavBackIndex(currentSpan);
+      const matchedIndex = navStackRef.current.findLastIndex(
+        (entry) => entry.nextSpan === currentSpan
+      );
       if (matchedIndex !== -1) {
         replacement = navStackRef.current[matchedIndex]!.prevSpan;
         navStackRef.current.length = matchedIndex;
-      } else if (options?.allowResolver) {
-        const resolved = navigateBackResolverRef.current?.({ trigger, search: currentSearch });
-        if (resolved != null) {
-          replacement = resolved;
-        }
-        navStackRef.current.length = 0;
       } else {
+        if (options?.allowResolver) {
+          replacement =
+            navigateBackResolverRef.current?.({ trigger, search: currentSearch }) ?? null;
+        }
+        if (replacement === null) {
+          if (options?.fallbackToTrigger === false) return false;
+          replacement = trigger;
+        }
         navStackRef.current.length = 0;
       }
 
@@ -977,7 +952,7 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       requestAnimationFrame(() => onItemsFilter());
       return true;
     },
-    [filterStore, findNavBackIndex, onItemsFilter, setInputValue, setMentions, setValue, trigger]
+    [filterStore, onItemsFilter, setInputValue, setMentions, setValue, trigger]
   );
 
   const onMentionsRemove = React.useCallback(
@@ -1055,8 +1030,6 @@ const MentionRoot = React.forwardRef<RootElement, MentionRootProps>((props, forw
       onMentionInsert={onMentionInsert}
       onHistoryMove={onHistoryMove}
       onNavigateBack={onNavigateBack}
-      hasNavigationBackEntry={hasNavigationBackEntry}
-      canResolveNavigateBack={canResolveNavigateBack}
       registerNavigateBackResolver={registerNavigateBackResolver}
       onMentionsRemove={onMentionsRemove}
       onMentionClick={onMentionClick}

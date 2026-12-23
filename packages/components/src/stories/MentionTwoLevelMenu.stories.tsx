@@ -488,12 +488,14 @@ function FloatingHarness({
   menuSide,
   preparedShortcut = false,
   categories = FLOATING_CATEGORIES,
+  chipRow,
 }: {
   atTop?: boolean;
   mainComposer?: boolean;
   menuSide?: 'top' | 'bottom';
   preparedShortcut?: boolean;
   categories?: MentionCategory[];
+  chipRow?: React.ReactNode;
 }) {
   const [loading, setLoading] = React.useState(false);
   const shortcutCategories: MentionCategory[] = [
@@ -529,12 +531,16 @@ function FloatingHarness({
     <div {...stylex.props(harness.floatingPage, atTop && harness.floatingPageTop)}>
       <div data-mention-frame="" {...stylex.props(harness.composerFrame)}>
         <div {...stylex.props(harness.chipRow)}>
-          <Button variant="secondary" size="mini">
-            codex-happy
-          </Button>
-          <Button variant="secondary" size="mini">
-            Choose project
-          </Button>
+          {chipRow ?? (
+            <>
+              <Button variant="secondary" size="mini">
+                codex-happy
+              </Button>
+              <Button variant="secondary" size="mini">
+                Choose project
+              </Button>
+            </>
+          )}
         </div>
         <Mention
           triggers={['@', '$', '/']}
@@ -900,11 +906,13 @@ export const MainComposerAboveFrame: Story = {
   render: () => <FloatingHarness mainComposer />,
 };
 
+const ASYNC_LOADING_SOURCES = {
+  issue: 'issuePr',
+  skill: 'skill',
+} as const;
+
 function AsyncLoadingHarness() {
-  const [loaded, setLoaded] = React.useState<{ issue: boolean; skill: boolean }>({
-    issue: false,
-    skill: false,
-  });
+  const [loaded, setLoaded] = React.useState({ issue: false, skill: false });
   const timersRef = React.useRef<number[]>([]);
 
   const clearTimers = React.useCallback(() => {
@@ -914,7 +922,7 @@ function AsyncLoadingHarness() {
 
   React.useEffect(() => clearTimers, [clearTimers]);
 
-  const scheduleLoad = React.useCallback((key: 'issue' | 'skill') => {
+  const scheduleLoad = React.useCallback((key: keyof typeof ASYNC_LOADING_SOURCES) => {
     const id = window.setTimeout(() => {
       setLoaded((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
     }, 650);
@@ -924,35 +932,25 @@ function AsyncLoadingHarness() {
   const categories = React.useMemo<MentionCategory[]>(
     () =>
       FLOATING_CATEGORIES.map((entry) => {
-        if (entry.id === 'issue' && !loaded.issue) {
-          return {
-            ...entry,
-            status: 'loading',
-            activation: { sourceKey: 'issuePr', activate: () => scheduleLoad('issue') },
-            getCandidates: () => [],
-          };
-        }
-        if (entry.id === 'skill' && !loaded.skill) {
-          return {
-            ...entry,
-            status: 'loading',
-            activation: { sourceKey: 'skill', activate: () => scheduleLoad('skill') },
-            getCandidates: () => [],
-          };
-        }
-        return entry;
+        if (entry.id !== 'issue' && entry.id !== 'skill') return entry;
+        if (loaded[entry.id]) return entry;
+        const key = entry.id;
+        return {
+          ...entry,
+          status: 'loading',
+          activation: { sourceKey: ASYNC_LOADING_SOURCES[key], activate: () => scheduleLoad(key) },
+          getCandidates: () => [],
+        };
       }),
-    [loaded.issue, loaded.skill, scheduleLoad]
+    [loaded, scheduleLoad]
   );
 
-  const [value, setValue] = React.useState('');
-  const [mentions, setMentions] = React.useState<MentionRange[]>([]);
-  const [selected, setSelected] = React.useState<string[]>([]);
-
   return (
-    <div {...stylex.props(harness.floatingPage)}>
-      <div data-mention-frame="" {...stylex.props(harness.composerFrame)}>
-        <div {...stylex.props(harness.chipRow)}>
+    <FloatingHarness
+      mainComposer
+      categories={categories}
+      chipRow={
+        <>
           <Button
             variant="secondary"
             size="mini"
@@ -966,34 +964,9 @@ function AsyncLoadingHarness() {
           <Button variant="secondary" size="mini" disabled>
             Issues: {loaded.issue ? 'ready' : 'cold'} · Skills: {loaded.skill ? 'ready' : 'cold'}
           </Button>
-        </div>
-        <Mention
-          triggers={['@', '$', '/']}
-          autoCloseOnEmpty={false}
-          inputValue={value}
-          onInputValueChange={setValue}
-          mentions={mentions}
-          onMentionsChange={setMentions}
-          value={selected}
-          onValueChange={setSelected}
-          onFilter={(options) => options}
-        >
-          <MentionInput
-            value={value}
-            onChange={() => {}}
-            xstyle={menuStory.input}
-            aria-label="composer"
-            rows={3}
-          />
-          <MentionTwoLevelMenu
-            categories={categories}
-            surface="unknown"
-            anchor="composer"
-            menuSide="top"
-          />
-        </Mention>
-      </div>
-    </div>
+        </>
+      }
+    />
   );
 }
 
