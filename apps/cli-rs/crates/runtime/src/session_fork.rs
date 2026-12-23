@@ -269,10 +269,7 @@ pub(crate) async fn launch_pending_fork_port(
         spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, host_env, spec.env);
         if !gitlab_config_entries.is_empty() {
             let overlay =
-                crate::app_service::git_hosts::git_transport::append_git_config_env_overlay(
-                    &spec.env,
-                    &gitlab_config_entries,
-                );
+                lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
             spec.env.extend(overlay);
             spec.env
                 .insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());

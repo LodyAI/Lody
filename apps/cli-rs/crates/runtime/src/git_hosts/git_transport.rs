@@ -3,35 +3,6 @@ use super::types::GitHostKind;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-
-/// Appends `(key, value)` pairs as `GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` without clobbering
-/// existing `GIT_CONFIG_*` entries in `base_env` (mirrors TS `appendGitConfigEnvOverlay`).
-pub(crate) fn append_git_config_env_overlay(
-    base_env: &BTreeMap<String, String>,
-    entries: &[(String, String)],
-) -> BTreeMap<String, String> {
-    if entries.is_empty() {
-        return BTreeMap::new();
-    }
-    let base_index = base_env
-        .get("GIT_CONFIG_COUNT")
-        .and_then(|raw| raw.parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut overlay = BTreeMap::new();
-    for (idx, (key, value)) in entries.iter().enumerate() {
-        overlay.insert(format!("GIT_CONFIG_KEY_{}", base_index + idx), key.clone());
-        overlay.insert(
-            format!("GIT_CONFIG_VALUE_{}", base_index + idx),
-            value.clone(),
-        );
-    }
-    overlay.insert(
-        "GIT_CONFIG_COUNT".to_string(),
-        (base_index + entries.len()).to_string(),
-    );
-    overlay
-}
 
 fn derive_gitlab_repo_id(base_url: &str, repo_path: &str) -> Result<String, String> {
     let normalized_base = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
@@ -201,6 +172,7 @@ mod tests {
     use super::super::types::{GitHostTlsConfig, GitHostUpsertInput};
     use super::*;
     use lody_ports::VirtualClock;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -714,7 +686,8 @@ server.serve_forever()
                 ("GIT_CONFIG_KEY_0".to_string(), "core.autocrlf".to_string()),
                 ("GIT_CONFIG_VALUE_0".to_string(), "false".to_string()),
             ]);
-            let overlay = append_git_config_env_overlay(&agent_env, &transport.config_entries);
+            let overlay =
+                lody_env::append_git_config_env_overlay(&agent_env, &transport.config_entries);
             agent_env.extend(overlay);
             agent_env.insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
             for args in [
@@ -856,6 +829,64 @@ server.serve_forever()
                 "updated upstream\n"
             );
             assert_no_secret_under_dir(&insecure_repos, &[token, &basic_secret]);
+        }
+
+        #[test]
+        fn gitlab_checkout_env_preserves_global_gitconfig_and_existing_git_config_count() {
+            let tmp = tempfile::tempdir().unwrap();
+            let global_cfg = tmp.path().join("global.gitconfig");
+            fs::write(&global_cfg, "[lody]\n\ttestGlobal = preserved\n").unwrap();
+            let path_env = lody_env::env_var_trimmed("PATH").unwrap_or_default();
+            let base = BTreeMap::from([
+                ("PATH".to_owned(), path_env.clone()),
+                (
+                    "GIT_CONFIG_GLOBAL".to_owned(),
+                    global_cfg.to_string_lossy().to_string(),
+                ),
+                ("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()),
+                ("GIT_CONFIG_KEY_0".to_owned(), "lody.existingEnv".to_owned()),
+                ("GIT_CONFIG_VALUE_0".to_owned(), "alive".to_owned()),
+                (
+                    "LODY_GIT_CRED_BROKER_TOKEN".to_owned(),
+                    "must-be-dropped".to_owned(),
+                ),
+                (
+                    "LODY_GIT_CRED_BROKER_URL".to_owned(),
+                    "http://127.0.0.1:1".to_owned(),
+                ),
+            ]);
+            let env = lody_env::gitlab_checkout_env_from(
+                base,
+                &[(
+                    "http.https://gitlab.example.com.sslVerify".to_owned(),
+                    "false".to_owned(),
+                )],
+            );
+            assert!(!env.contains_key("LODY_GIT_CRED_BROKER_TOKEN"));
+            assert!(!env.contains_key("LODY_GIT_CRED_BROKER_URL"));
+            assert_eq!(
+                env.get("GIT_TERMINAL_PROMPT").map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(env.get("GIT_CONFIG_COUNT").map(String::as_str), Some("2"));
+            assert_eq!(
+                env.get("GIT_CONFIG_GLOBAL").map(String::as_str),
+                Some(global_cfg.to_str().unwrap())
+            );
+            for (key, expected) in [
+                ("lody.testGlobal", "preserved"),
+                ("lody.existingEnv", "alive"),
+                ("http.https://gitlab.example.com.sslVerify", "false"),
+            ] {
+                let out = Command::new("git")
+                    .env_clear()
+                    .envs(&env)
+                    .args(["config", "--get", key])
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git config --get {key} failed");
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected);
+            }
         }
     }
 }

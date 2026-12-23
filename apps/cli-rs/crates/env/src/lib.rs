@@ -1124,16 +1124,61 @@ pub fn github_isolated_env() -> BTreeMap<String, String> {
     env
 }
 
-/// Isolate a GitLab checkout with host-scoped `GIT_CONFIG_*` entries (auth + TLS overrides).
-pub fn gitlab_checkout_env(entries: &[(String, String)]) -> BTreeMap<String, String> {
-    let mut env = isolated_git_base_env(&["HTTP_PROXY", "http_proxy"]);
-    env.insert("GIT_ALLOW_PROTOCOL".into(), "http:https".into());
-    env.insert("GIT_CONFIG_COUNT".into(), entries.len().to_string());
-    for (idx, (key, value)) in entries.iter().enumerate() {
-        env.insert(format!("GIT_CONFIG_KEY_{idx}"), key.clone());
-        env.insert(format!("GIT_CONFIG_VALUE_{idx}"), value.clone());
+const LODY_BROKER_ENV_KEYS: [&str; 5] = [
+    "LODY_GIT_CRED_BROKER_URL",
+    "LODY_GIT_CRED_BROKER_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_FILE",
+    "LODY_GIT_CRED_BROKER_STATE_FILE",
+];
+
+/// Appends `(key, value)` pairs as `GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` without clobbering
+/// existing `GIT_CONFIG_*` entries in `base_env` (mirrors TS `appendGitConfigEnvOverlay`).
+pub fn append_git_config_env_overlay(
+    base_env: &BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    if entries.is_empty() {
+        return BTreeMap::new();
     }
-    env
+    let base_index = base_env
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut overlay = BTreeMap::new();
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        overlay.insert(format!("GIT_CONFIG_KEY_{}", base_index + idx), key.clone());
+        overlay.insert(
+            format!("GIT_CONFIG_VALUE_{}", base_index + idx),
+            value.clone(),
+        );
+    }
+    overlay.insert(
+        "GIT_CONFIG_COUNT".to_string(),
+        (base_index + entries.len()).to_string(),
+    );
+    overlay
+}
+
+/// Builds a GitLab checkout environment preserving the daemon's git setup (global config,
+/// credential helpers, proxies, company CAs), dropping Lody broker vars, setting
+/// `GIT_TERMINAL_PROMPT=0`, and appending host-scoped `GIT_CONFIG_*` entries (mirrors TS
+/// `buildGitAuthEnv` for `gitlab-config`).
+pub fn gitlab_checkout_env_from(
+    mut base_env: BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    for key in LODY_BROKER_ENV_KEYS {
+        base_env.remove(key);
+    }
+    base_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let overlay = append_git_config_env_overlay(&base_env, entries);
+    base_env.extend(overlay);
+    base_env
+}
+
+pub fn gitlab_checkout_env(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    gitlab_checkout_env_from(std::env::vars().collect(), entries)
 }
 
 /// Reads an arbitrary environment variable by name, trimming whitespace and returning `None`
