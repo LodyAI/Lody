@@ -853,7 +853,12 @@ impl SessionHistorySink for LoroHistorySink {
                 "items": [{
                     "type": "system_notice",
                     "name": "chat_failed",
-                    "meta": crate::turn_robustness::build_chat_failed_meta_with_quota_reset(reason, message, failure)
+                    "meta": crate::turn_robustness::build_chat_failed_meta_with_quota_reset(
+                        reason,
+                        message,
+                        failure,
+                        self.clock.now_epoch_ms().as_u64() as i64,
+                    )
                 }]
             });
             match tokio::task::spawn_blocking(move || dp.roost_upsert_raw_entry(&ws, &sid, &entry))
@@ -900,7 +905,10 @@ impl SessionHistorySink for LoroHistorySink {
                     timestamp: self.clock.now_iso_utc(),
                     name: "chat_failed".to_string(),
                     meta: crate::turn_robustness::build_chat_failed_meta_with_quota_reset(
-                        reason, message, failure,
+                        reason,
+                        message,
+                        failure,
+                        self.clock.now_epoch_ms().as_u64() as i64,
                     ),
                 },
             )

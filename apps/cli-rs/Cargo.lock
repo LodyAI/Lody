@@ -2850,6 +2850,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "chrono-tz",
+ "fancy-regex",
  "fd-lock",
  "flate2",
  "flock-rs",

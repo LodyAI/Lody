@@ -8,10 +8,11 @@
 //!   `ENOMEM`) with TS's 1 s / 3 s delays, stopping immediately on cancel or shutdown.
 
 use crate::session_history_sink::LoroHistorySink;
+use fancy_regex::Regex;
 use lody_ports::{AcpFailure, AcpSessionPort, LoroPendingUserTurn, PortError, PortResult};
 use serde_json::{Map, Value, json};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -227,34 +228,122 @@ fn read_capacity_wait_meta(obj: &Map<String, Value>) -> Option<&Map<String, Valu
     })
 }
 
-fn extract_iso_utc_timestamp(text: &str) -> Option<String> {
-    let bytes = text.as_bytes();
-    for i in 0..bytes.len() {
-        if i + 20 > bytes.len() {
-            break;
-        }
-        if bytes[i].is_ascii_digit()
-            && bytes[i + 4] == b'-'
-            && bytes[i + 7] == b'-'
-            && (bytes[i + 10] == b'T' || bytes[i + 10] == b' ')
-        {
-            let rest = &text[i..];
-            let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | ':' | '.' | '+')))
-                .unwrap_or(rest.len());
-            let candidate = &rest[..end];
-            let normalized = if bytes[i + 10] == b' ' {
-                candidate.replacen(' ', "T", 1)
-            } else {
-                candidate.to_owned()
-            };
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(&normalized) {
-                return Some(
-                    dt.with_timezone(&chrono::Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                );
+fn compile_patterns(patterns: &[&str]) -> Vec<Regex> {
+    patterns
+        .iter()
+        .filter_map(|p| match Regex::new(p) {
+            Ok(re) => Some(re),
+            Err(err) => {
+                lody_telemetry::tracing::error!(pattern = *p, error = %err, "invalid static regex");
+                None
             }
+        })
+        .collect()
+}
+
+fn compile_pattern(pattern: &str) -> Option<Regex> {
+    match Regex::new(pattern) {
+        Ok(re) => Some(re),
+        Err(err) => {
+            lody_telemetry::tracing::error!(pattern, error = %err, "invalid static regex");
+            None
         }
+    }
+}
+
+// Exact TS patterns from `apps/cli/src/session/acp-error-classification.ts:210-223`.
+static BILLING_EXHAUSTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    compile_patterns(&[
+        r"(?i)\b402\b[\s\S]{0,120}\b(?:payment|billing|balance|credits?|deposit)",
+        r"(?i)\b(?:payment|billing|balance|credits?)\b[\s\S]{0,120}\b402\b",
+        r"(?i)\binsufficient\b[\s\S]{0,40}\b(?:quota|credits?|balance|funds?)\b",
+        r"(?i)\b(?:available|current|remaining)\s+balance\b[\s\S]{0,120}\binsufficient\b",
+        r"(?i)\b(?:out of|exceeded?)\b[\s\S]{0,40}\bbudget\b",
+        r"(?i)\bbilling\b[\s\S]{0,80}\b(?:limit|required)\b",
+    ])
+});
+
+static QUOTA_EXHAUSTION_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    compile_patterns(&[
+        r"(?i)\bquota\b[\s\S]{0,60}\b(?:exhausted|exceeded|depleted)\b",
+        r"(?i)\b(?:exhausted|exceeded|depleted)\b[\s\S]{0,60}\b(?:usage |monthly |daily )?quota\b",
+        r"(?i)\busage limit\b[\s\S]{0,80}\b(?:exceeded|reached)\b",
+    ])
+});
+
+// Exact TS patterns from `packages/shared/src/session-failure.ts:158-218`.
+static ISO_RESET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    compile_pattern(
+        r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))\b",
+    )
+});
+static UTC_ZONE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| compile_pattern(r"(?i)^\s*(?:\((?:UTC|GMT)\)|(?:UTC|GMT)\b)"));
+static MERIDIEM_RESET_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    compile_pattern(
+        r"(?i)\b(?:resets?|reset|try again)(?:\s+at)?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b",
+    )
+});
+static CLOCK_RESET_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| compile_pattern(r"(?i)\b(?:resets?|reset)(?:\s+at)?\s+(\d{1,2}):(\d{2})\b"));
+
+fn next_utc_time(reference_ms: i64, hours: u32, minutes: u32) -> Option<(String, Option<u64>)> {
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    let reference = chrono::DateTime::from_timestamp_millis(reference_ms)?;
+    let date = reference.date_naive();
+    let naive = date.and_hms_opt(hours, minutes, 0)?;
+    let mut ts_ms = naive.and_utc().timestamp_millis();
+    // Provider copy names the next occurrence of that wall-clock time.
+    if ts_ms <= reference_ms {
+        ts_ms += 24 * 60 * 60 * 1_000;
+    }
+    let iso = chrono::DateTime::from_timestamp_millis(ts_ms)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))?;
+    Some((iso, u64::try_from(ts_ms / 1_000).ok()))
+}
+
+fn parse_failure_reset_at_text(message: &str, reference_ms: i64) -> Option<(String, Option<u64>)> {
+    if let Some(re) = ISO_RESET_RE.as_ref()
+        && let Ok(Some(caps)) = re.captures(message)
+        && let Some(raw) = caps.get(1).map(|m| m.as_str())
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw)
+    {
+        let utc = dt.with_timezone(&chrono::Utc);
+        let iso = utc.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        return Some((iso, u64::try_from(utc.timestamp()).ok()));
+    }
+    let utc_re = UTC_ZONE_RE.as_ref()?;
+    if let Some(re) = MERIDIEM_RESET_RE.as_ref()
+        && let Ok(Some(caps)) = re.captures(message)
+        && let Some(whole) = caps.get(0)
+        && let Some(raw_h) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok())
+        && let Some(meridiem) = caps.get(3).map(|m| m.as_str())
+    {
+        let rest = &message[whole.end()..];
+        if !utc_re.is_match(rest).unwrap_or(false) {
+            return None;
+        }
+        let minutes = caps
+            .get(2)
+            .and_then(|m| m.as_str().parse::<u32>().ok())
+            .unwrap_or(0);
+        let is_pm = meridiem.eq_ignore_ascii_case("pm");
+        let hours = (raw_h % 12) + if is_pm { 12 } else { 0 };
+        return next_utc_time(reference_ms, hours, minutes);
+    }
+    if let Some(re) = CLOCK_RESET_RE.as_ref()
+        && let Ok(Some(caps)) = re.captures(message)
+        && let Some(whole) = caps.get(0)
+        && let Some(hours) = caps.get(1).and_then(|m| m.as_str().parse::<u32>().ok())
+        && let Some(minutes) = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok())
+    {
+        let rest = &message[whole.end()..];
+        if !utc_re.is_match(rest).unwrap_or(false) {
+            return None;
+        }
+        return next_utc_time(reference_ms, hours, minutes);
     }
     None
 }
@@ -264,6 +353,7 @@ fn extract_iso_utc_timestamp(text: &str) -> Option<String> {
 pub(crate) fn extract_failure_reset_at(
     message: &str,
     failure: Option<&AcpFailure>,
+    reference_ms: i64,
 ) -> Option<(String, Option<u64>)> {
     if let Some(AcpFailure::AgentRpc {
         data: Some(Value::Object(obj)),
@@ -287,50 +377,7 @@ pub(crate) fn extract_failure_reset_at(
             return Some((iso, u64::try_from(ms / 1_000).ok()));
         }
     }
-    let iso = extract_iso_utc_timestamp(message)?;
-    let epoch = chrono::DateTime::parse_from_rfc3339(&iso)
-        .ok()
-        .and_then(|dt| u64::try_from(dt.timestamp()).ok());
-    Some((iso, epoch))
-}
-
-fn is_word_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn find_word_boundary(haystack: &str, needle: &str, from: usize) -> Option<(usize, usize)> {
-    let bytes = haystack.as_bytes();
-    let mut offset = from;
-    while let Some(rel) = haystack[offset..].find(needle) {
-        let start = offset + rel;
-        let end = start + needle.len();
-        let left_ok = start == 0 || !is_word_char(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_word_char(bytes[end]);
-        if left_ok && right_ok {
-            return Some((start, end));
-        }
-        offset = start + 1;
-    }
-    None
-}
-
-fn has_word_pair_within(lower: &str, firsts: &[&str], max_gap: usize, seconds: &[&str]) -> bool {
-    for first in firsts {
-        let mut search_from = 0;
-        while let Some((_s, end)) = find_word_boundary(lower, first, search_from) {
-            let window_end = lower.len().min(end + max_gap + 64);
-            let tail = &lower[end..window_end];
-            for second in seconds {
-                if let Some((sec_start, _)) = find_word_boundary(tail, second, 0)
-                    && sec_start <= max_gap
-                {
-                    return true;
-                }
-            }
-            search_from = end;
-        }
-    }
-    false
+    parse_failure_reset_at_text(message, reference_ms)
 }
 
 /// Matches TS `BILLING_EXHAUSTION_PATTERNS` (`acp-error-classification.ts:210-217`).
@@ -346,31 +393,9 @@ pub(crate) fn is_billing_exhausted(message: &str, failure: Option<&AcpFailure>) 
     {
         return true;
     }
-    let lower = message.to_ascii_lowercase();
-    has_word_pair_within(
-        &lower,
-        &["402"],
-        120,
-        &[
-            "payment", "billing", "balance", "credit", "credits", "deposit",
-        ],
-    ) || has_word_pair_within(
-        &lower,
-        &["payment", "billing", "balance", "credit", "credits"],
-        120,
-        &["402"],
-    ) || has_word_pair_within(
-        &lower,
-        &["insufficient"],
-        40,
-        &["quota", "credit", "credits", "balance", "fund", "funds"],
-    ) || has_word_pair_within(
-        &lower,
-        &["available balance", "current balance", "remaining balance"],
-        120,
-        &["insufficient"],
-    ) || has_word_pair_within(&lower, &["out of", "exceed", "exceeded"], 40, &["budget"])
-        || has_word_pair_within(&lower, &["billing"], 80, &["limit", "required"])
+    BILLING_EXHAUSTION_REGEXES
+        .iter()
+        .any(|re| re.is_match(message).unwrap_or(false))
 }
 
 /// Matches TS `isQuotaExhaustedACPError` and `QUOTA_EXHAUSTION_PATTERNS`
@@ -403,18 +428,9 @@ pub(crate) fn is_quota_exhausted(message: &str, failure: Option<&AcpFailure>) ->
             return true;
         }
     }
-    let lower = message.to_ascii_lowercase();
-    has_word_pair_within(
-        &lower,
-        &["quota"],
-        60,
-        &["exhausted", "exceeded", "depleted"],
-    ) || has_word_pair_within(
-        &lower,
-        &["exhausted", "exceeded", "depleted"],
-        60,
-        &["quota", "usage quota", "monthly quota", "daily quota"],
-    ) || has_word_pair_within(&lower, &["usage limit"], 80, &["exceeded", "reached"])
+    QUOTA_EXHAUSTION_REGEXES
+        .iter()
+        .any(|re| re.is_match(message).unwrap_or(false))
 }
 
 /// Builds the `items[0].meta` JSON for a `chat_failed` system notice, mapping billing/quota
@@ -423,6 +439,7 @@ pub(crate) fn build_chat_failed_meta_with_quota_reset(
     reason: &str,
     message: &str,
     failure: Option<&AcpFailure>,
+    reference_ms: i64,
 ) -> Value {
     let mapped_reason = if is_billing_exhausted(message, failure) {
         "acp_billing_exhausted"
@@ -435,7 +452,8 @@ pub(crate) fn build_chat_failed_meta_with_quota_reset(
     obj.insert("reason".to_owned(), json!(mapped_reason));
     obj.insert("message".to_owned(), json!(message));
     if mapped_reason == "acp_quota_exhausted"
-        && let Some((reset_at, epoch_sec)) = extract_failure_reset_at(message, failure)
+        && let Some((reset_at, epoch_sec)) =
+            extract_failure_reset_at(message, failure, reference_ms)
     {
         obj.insert("resetAt".to_owned(), json!(reset_at));
         if let Some(sec) = epoch_sec {
@@ -677,6 +695,42 @@ mod tests {
         // Plain "billing" word must NOT classify as billing exhaustion.
         assert!(!is_billing_exhausted("Check billing docs", None));
         assert!(is_billing_exhausted("billing limit reached", None));
+        // Multi-byte UTF-8 text (~180 bytes of Chinese) after "billing" must never panic.
+        let cjk = format!("billing {}", "计费错误请检查账户余额".repeat(6));
+        assert!(!is_billing_exhausted(&cjk, None));
+
+        // Wall-clock UTC reset copy (`parseFailureResetAt` parity) uses injected clock.
+        let ref_ms = 1_700_000_000_000_i64; // 2023-11-14T22:13:20.000Z
+        assert_eq!(
+            extract_failure_reset_at("quota exhausted; resets 6am (UTC)", None, ref_ms)
+                .map(|p| p.0),
+            Some("2023-11-15T06:00:00.000Z".to_owned())
+        );
+        assert_eq!(
+            extract_failure_reset_at("quota exhausted; try again at 7:20 AM UTC", None, ref_ms)
+                .map(|p| p.0),
+            Some("2023-11-15T07:20:00.000Z".to_owned())
+        );
+        assert_eq!(
+            extract_failure_reset_at("quota exhausted; resets 18:30 UTC", None, ref_ms)
+                .map(|p| p.0),
+            Some("2023-11-15T18:30:00.000Z".to_owned())
+        );
+        // Without a named UTC/GMT zone, no resetAt is invented.
+        assert_eq!(
+            extract_failure_reset_at("quota exhausted; resets 6am", None, ref_ms),
+            None
+        );
+        // ISO timestamp with offset normalizes to UTC.
+        assert_eq!(
+            extract_failure_reset_at(
+                "quota exhausted; retry at 2026-12-23T17:00:00+02:00",
+                None,
+                ref_ms
+            )
+            .map(|p| p.0),
+            Some("2026-12-23T15:00:00.000Z".to_owned())
+        );
 
         let muts = dp_raw.mutations.lock();
         let meta1 = match &muts[0] {
