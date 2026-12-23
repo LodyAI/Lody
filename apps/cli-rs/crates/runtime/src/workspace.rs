@@ -1434,24 +1434,36 @@ impl DaemonRuntime {
                         .map(|pid| pid.trim().to_string())
                         .filter(|pid| !pid.is_empty())
                         .map(lody_ports::LocalProjectId);
-                    let allowed = self.deps.backend.as_ref().is_some_and(|backend| {
-                        matches!(
-                            backend.control_plane().verify_machine_access(
-                                &lody_ports::MachineAccessCheck {
-                                    workspace_id: workspace_id.clone(),
-                                    requester_user_id: principal_uid.clone(),
-                                    machine_id: Some(self.deps.machine_id.clone()),
-                                    local_project_id,
-                                }
-                            ),
-                            Ok(lody_ports::MachineAccessDecision::Allowed)
-                        )
-                    });
-                    if !allowed {
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            "AUTOMATION_PERMISSION_DENIED",
-                        ));
+                    let decision = match self.deps.backend.as_ref() {
+                        Some(backend) => backend.control_plane().verify_machine_access(
+                            &lody_ports::MachineAccessCheck {
+                                workspace_id: workspace_id.clone(),
+                                requester_user_id: principal_uid.clone(),
+                                machine_id: Some(self.deps.machine_id.clone()),
+                                local_project_id,
+                            },
+                        ),
+                        None => {
+                            return Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "AUTOMATION_PERMISSION_UNCONFIRMED",
+                            ));
+                        }
+                    };
+                    match decision {
+                        Ok(lody_ports::MachineAccessDecision::Allowed) => {}
+                        Ok(lody_ports::MachineAccessDecision::Denied { .. }) => {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "AUTOMATION_PERMISSION_DENIED",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "AUTOMATION_PERMISSION_UNCONFIRMED",
+                            ));
+                        }
                     }
                 }
                 Ok(())
@@ -2546,5 +2558,242 @@ mod tests {
                 .shutdown_with_budget(Duration::from_millis(250))
                 .await;
         });
+    }
+
+    #[tokio::test]
+    async fn verify_owned_automation_session_distinguishes_denied_and_unconfirmed() {
+        use lody_ports::{
+            AuthMethodDescriptor, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
+            MachineAccessCheck, MachineAccessDecision, MachineId, ProfileId, StreamsSyncToken,
+            WellKnownDiscoveryDocument,
+        };
+
+        struct MetaEngine(SessionMetaSnapshot);
+        impl lody_ports::EnginePort for MetaEngine {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn read_workspace_security_mode(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<WorkspaceSecurityMode> {
+                Ok(WorkspaceSecurityMode::Plaintext)
+            }
+            fn read_session_meta(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<SessionMetaSnapshot>> {
+                Ok(Some(self.0.clone()))
+            }
+            fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+                Ok(())
+            }
+            fn promote_next_queued_draft(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+                Ok(None)
+            }
+            fn set_message_queue_paused(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+                _: bool,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+            fn install_workspace_epoch_keys(
+                &self,
+                _: &WorkspaceId,
+                _: &[lody_ports::EpochKeyMaterial],
+            ) -> PortResult<()> {
+                Ok(())
+            }
+        }
+
+        enum DecisionMode {
+            Allowed,
+            Denied,
+            Err,
+        }
+        struct DecisionControlPlane(DecisionMode);
+        impl ControlPlanePort for DecisionControlPlane {
+            fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                match self.0 {
+                    DecisionMode::Allowed => Ok(MachineAccessDecision::Allowed),
+                    DecisionMode::Denied => Ok(MachineAccessDecision::Denied {
+                        reason: "not shared".to_string(),
+                    }),
+                    DecisionMode::Err => Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "backend unreachable",
+                    )),
+                }
+            }
+            fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                self.verify_machine_access(&MachineAccessCheck {
+                    workspace_id: WorkspaceId("ws_1".to_string()),
+                    requester_user_id: UserId("u_other".to_string()),
+                    machine_id: None,
+                    local_project_id: None,
+                })
+            }
+            fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+            }
+            fn verify_session_history_read(
+                &self,
+                _: &WorkspaceId,
+                _: &MachineId,
+                _: &SessionId,
+                _: &str,
+            ) -> PortResult<bool> {
+                Ok(true)
+            }
+            fn has_authenticated_session(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(Some(UserId("u_owner".to_string())))
+            }
+        }
+
+        struct DecisionBackend {
+            profile: BackendProfile,
+            cp: DecisionControlPlane,
+        }
+        impl BackendPort for DecisionBackend {
+            fn profile(&self) -> &BackendProfile {
+                &self.profile
+            }
+            fn control_plane(&self) -> &dyn ControlPlanePort {
+                &self.cp
+            }
+        }
+
+        let make_rt = |mode: Option<DecisionMode>| {
+            let ws = WorkspaceId("ws_1".to_string());
+            let sid = SessionId("sess_1".to_string());
+            let mid = MachineId("m_1".to_string());
+            let meta = SessionMetaSnapshot {
+                workspace_id: ws,
+                session_id: sid.clone(),
+                root_session_id: sid,
+                owner_user_id: UserId("u_owner".to_string()),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            };
+            let backend = mode.map(|m| {
+                Arc::new(DecisionBackend {
+                    profile: BackendProfile {
+                        profile_id: ProfileId("prof-auto".to_string()),
+                        server_origin: "https://example.invalid".to_string(),
+                        discovery: WellKnownDiscoveryDocument {
+                            schema_version: 1,
+                            instance_id: "inst-auto".to_string(),
+                            control_api_url: "https://example.invalid/api".to_string(),
+                            auth_issuer_url: "https://example.invalid/auth".to_string(),
+                            site_origin: None,
+                            auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                            streams_sync_url: None,
+                            blob_service_url: None,
+                            artifact_mirror_url: None,
+                            preview_tunnel_url: None,
+                            iroh_relays: None,
+                            capabilities: CapabilitySet::default(),
+                        },
+                        network: Default::default(),
+                    },
+                    cp: DecisionControlPlane(m),
+                }) as Arc<dyn BackendPort>
+            });
+            let deps = crate::DaemonDependencies {
+                machine_id: mid.clone(),
+                identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+                default_cwd: std::path::PathBuf::from("."),
+                shell_command: ("/bin/sh".to_string(), Vec::new()),
+                agent_env_builder: Arc::new(|_| BTreeMap::new()),
+                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+                storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+                storage_lease: None,
+                engine: Arc::new(MetaEngine(meta)),
+                history: Arc::new(TestStubHistory),
+                inbox: GatedInboxStore::new(None, None).0,
+                projects: Arc::new(TestStubProjects),
+                schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+                schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+                automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+                automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+                pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+                diff_store: Arc::new(TestStubDiff),
+                artifacts: Arc::new(TestStubArtifacts(
+                    lody_ports::ManagedArtifactSource::Disabled,
+                )),
+                acp: Arc::new(InstantCompleteAcpLauncher),
+                pty: Arc::new(lody_ports::UnavailablePtyPort),
+                worktree: Arc::new(TestStubWorktree),
+                backend,
+                clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+                ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            };
+            crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
+        };
+
+        let ws = WorkspaceId("ws_1".to_string());
+        let sid = SessionId("sess_1".to_string());
+        let other = UserId("u_other".to_string());
+
+        assert!(
+            make_rt(Some(DecisionMode::Allowed))
+                .verify_owned_automation_session(&ws, &sid, &other)
+                .await
+                .is_ok()
+        );
+        let denied = make_rt(Some(DecisionMode::Denied))
+            .verify_owned_automation_session(&ws, &sid, &other)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.message, "AUTOMATION_PERMISSION_DENIED");
+        assert_eq!(denied.kind, PortErrorKind::Forbidden);
+
+        let err_unconfirmed = make_rt(Some(DecisionMode::Err))
+            .verify_owned_automation_session(&ws, &sid, &other)
+            .await
+            .unwrap_err();
+        assert_eq!(err_unconfirmed.message, "AUTOMATION_PERMISSION_UNCONFIRMED");
+        assert_eq!(err_unconfirmed.kind, PortErrorKind::Unavailable);
+
+        let missing_unconfirmed = make_rt(None)
+            .verify_owned_automation_session(&ws, &sid, &other)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing_unconfirmed.message,
+            "AUTOMATION_PERMISSION_UNCONFIRMED"
+        );
+        assert_eq!(missing_unconfirmed.kind, PortErrorKind::Unavailable);
     }
 }

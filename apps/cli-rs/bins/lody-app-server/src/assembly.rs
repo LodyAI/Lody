@@ -132,12 +132,16 @@ pub struct EmbeddedDaemonIpcHandle {
     shutdown: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<PortResult<()>>,
     e2ee_rpc_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "connected")]
+    remote_automation: Option<Arc<crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring>>,
 }
 
 impl EmbeddedDaemonIpcHandle {
     /// Cancels the embedded local daemon IPC server and awaits bounded teardown so
     /// `run/daemon.json` and local sockets are removed cleanly.
     pub async fn shutdown(self, budget: Duration) {
+        #[cfg(feature = "connected")]
+        crate::remote_automation_wiring::clear_if_some(&self.remote_automation);
         self.shutdown.cancel();
         if let Some(mut rpc_task) = self.e2ee_rpc_task {
             match tokio::time::timeout(budget, &mut rpc_task).await {
@@ -490,10 +494,11 @@ async fn attach_e2ee_controller_to_bridge(
 }
 
 #[cfg(feature = "connected")]
-async fn resolve_embedded_remote_sync(
+pub(crate) async fn resolve_embedded_remote_sync(
     config: &DaemonSubsystemConfig,
     machine_id: &str,
     e2ee_controller: Option<&Arc<E2eeMachineLifecycleController>>,
+    remote_automation: Option<&crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring>,
 ) -> Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)> {
     let host_env = config.host_env.as_ref();
     let ca_from_env = host_env.and_then(ca_bundle_from_host_env);
@@ -543,7 +548,10 @@ async fn resolve_embedded_remote_sync(
                 &cloud_env,
                 &config.data_dir,
             ) {
-                bridge.set_remote_lifecycle("electron", None);
+                crate::remote_automation_wiring::configure_embedded_bridge(
+                    &bridge,
+                    remote_automation,
+                );
                 let disk_token = lody_backend::load_server_bearer_token(&config.data_dir, profile);
                 attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, disk_token).await;
                 return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
@@ -553,7 +561,7 @@ async fn resolve_embedded_remote_sync(
             &config.data_dir,
             ca_from_env.clone(),
         ) {
-            bridge.set_remote_lifecycle("electron", None);
+            crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, None).await;
             return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
         }
@@ -716,7 +724,7 @@ async fn resolve_embedded_remote_sync(
         Some(reloader),
     ) {
         Ok(bridge) => {
-            bridge.set_remote_lifecycle("electron", None);
+            crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, cli_token).await;
             Some((
                 bridge as Arc<dyn lody_ports::RemoteSyncBridge>,
@@ -756,6 +764,8 @@ struct EmbeddedDeferredRemoteSyncResolver {
     e2ee_controller: Option<Arc<E2eeMachineLifecycleController>>,
     #[cfg(feature = "connected")]
     convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
+    #[cfg(feature = "connected")]
+    remote_automation: Option<Arc<crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring>>,
 }
 
 impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolver {
@@ -796,7 +806,13 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
             };
             #[cfg(feature = "connected")]
             {
-                resolve_embedded_remote_sync(&cfg, &machine_id, self.e2ee_controller.as_ref()).await
+                resolve_embedded_remote_sync(
+                    &cfg,
+                    &machine_id,
+                    self.e2ee_controller.as_ref(),
+                    self.remote_automation.as_deref(),
+                )
+                .await
             }
             #[cfg(not(feature = "connected"))]
             {
@@ -964,6 +980,12 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 .as_ref()
                 .is_none_or(|env| !env.mcp_http_disabled);
             let service = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
+            #[cfg(feature = "connected")]
+            let remote_automation = Some(Arc::new(
+                crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring::new(
+                    Arc::downgrade(&service),
+                ),
+            ));
             let data_plane = Some(Arc::clone(&engine_hub) as Arc<dyn lody_app::DataPlaneSyncPort>);
             let (remote_sync, deferred_remote_sync) = match self.config.remote_sync.clone() {
                 Some(bridge) => (Some(bridge), None),
@@ -979,6 +1001,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                             e2ee_controller: wired_e2ee.as_ref().map(|b| Arc::clone(&b.controller)),
                             #[cfg(feature = "connected")]
                             convex_control: self.config.convex_control.clone(),
+                            #[cfg(feature = "connected")]
+                            remote_automation: remote_automation.clone(),
                         });
                     (None, Some(resolver))
                 }
@@ -1079,6 +1103,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                     }
                 }
                 ReadyOutcome::ExitedEarly(err) => {
+                    #[cfg(feature = "connected")]
+                    crate::remote_automation_wiring::clear_if_some(&remote_automation);
                     ipc_shutdown.cancel();
                     if let Some(rpc) = e2ee_rpc_task {
                         rpc.abort();
@@ -1098,6 +1124,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                             format!("embedded daemon local IPC task panicked: {join_err}"),
                         ),
                     };
+                    #[cfg(feature = "connected")]
+                    crate::remote_automation_wiring::clear_if_some(&remote_automation);
                     ipc_shutdown.cancel();
                     if let Some(rpc) = e2ee_rpc_task {
                         rpc.abort();
@@ -1110,6 +1138,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 shutdown: ipc_shutdown,
                 task,
                 e2ee_rpc_task,
+                #[cfg(feature = "connected")]
+                remote_automation,
             })
         } else {
             None
