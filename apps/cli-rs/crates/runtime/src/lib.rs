@@ -74,6 +74,7 @@ pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
+mod prompt_provenance;
 pub mod pty;
 mod rate_limits;
 mod remote_read_sync;
