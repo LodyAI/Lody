@@ -327,6 +327,7 @@ impl AgentRuntimePort for UnavailableAgentRuntime {
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: Some("agent runtime unavailable".to_string()),

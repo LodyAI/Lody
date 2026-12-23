@@ -958,6 +958,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 return Err(err);
             }
         };
+        runtime.start_managed_runtime_updates();
 
         let cloud_sync_active = Arc::new(AtomicBool::new(false));
         let ipc_handle = if self.config.enable_local_ipc {
