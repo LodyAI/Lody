@@ -1670,6 +1670,23 @@ pub trait GithubPollerClientPort: Send + Sync {
     ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
         Ok(Vec::new())
     }
+    /// Batched branch discovery keyed by branch name. Defaults to sequential calls.
+    fn discover_pull_requests_by_branches(
+        &self,
+        repository: &str,
+        branches: &[String],
+        token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        let mut out = std::collections::HashMap::new();
+        for branch in branches {
+            out.insert(
+                branch.clone(),
+                self.discover_pull_requests_by_branch(repository, branch, token)?,
+            );
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Default)]

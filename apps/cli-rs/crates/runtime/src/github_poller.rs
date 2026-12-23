@@ -254,9 +254,10 @@ impl HttpGithubPollerClient {
     fn discover_pull_requests_graphql(
         &self,
         repository: &str,
-        branch: &str,
+        branches: &[String],
         token: &str,
-    ) -> Result<Vec<GithubPullRequestSnapshot>, GithubPollError> {
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
         let Some((owner, name)) = repository.split_once('/') else {
             return Err(GithubPollError {
                 kind: "decode".to_string(),
@@ -264,21 +265,34 @@ impl HttpGithubPollerClient {
                 message: format!("invalid repository name: {repository}"),
             });
         };
+        let mut var_defs = vec!["$owner: String!".to_owned(), "$name: String!".to_owned()];
+        let mut variables = serde_json::Map::new();
+        variables.insert("owner".to_owned(), json!(owner));
+        variables.insert("name".to_owned(), json!(name));
+        let mut selections = Vec::with_capacity(branches.len() * 2);
+        for (idx, branch) in branches.iter().enumerate() {
+            let var_name = format!("b{idx}");
+            var_defs.push(format!("${var_name}: String!"));
+            variables.insert(var_name.clone(), json!(branch));
+            selections.push(format!(
+                "d{idx}o: pullRequests(first: 1, states: [OPEN], headRefName: ${var_name}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}"
+            ));
+            selections.push(format!(
+                "d{idx}t: pullRequests(first: 1, states: [MERGED, CLOSED], headRefName: ${var_name}, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}"
+            ));
+        }
         let query = format!(
-            "query PrDiscoverBranch($owner: String!, $name: String!, $branch: String!) {{\n\
+            "query PrDiscoverBranches({}) {{\n\
                repository(owner: $owner, name: $name) {{\n\
-                 dOpen: pullRequests(first: 1, states: [OPEN], headRefName: $branch, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}\n\
-                 dTerminal: pullRequests(first: 1, states: [MERGED, CLOSED], headRefName: $branch, orderBy: {{field: UPDATED_AT, direction: DESC}}) {{ nodes {{ {PR_GRAPHQL_FIELDS} }} }}\n\
+                 {}\n\
                }}\n\
-             }}"
+             }}",
+            var_defs.join(", "),
+            selections.join("\n                 ")
         );
         let payload = json!({
             "query": query,
-            "variables": {
-                "owner": owner,
-                "name": name,
-                "branch": branch,
-            }
+            "variables": Value::Object(variables),
         });
         let url = format!("{}/graphql", self.api_base);
         let body =
@@ -291,33 +305,41 @@ impl HttpGithubPollerClient {
                 message: format!("repository {repository} not found in GraphQL response"),
             });
         };
-        let mut out = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for pointer in ["/dOpen/nodes", "/dTerminal/nodes"] {
-            let Some(nodes) = repo_node.pointer(pointer).and_then(Value::as_array) else {
-                continue;
-            };
-            for node in nodes {
-                let Some(pr_num) = node
-                    .get("number")
-                    .and_then(Value::as_u64)
-                    .filter(|n| *n > 0)
+        let mut results = std::collections::HashMap::with_capacity(branches.len());
+        for (idx, branch) in branches.iter().enumerate() {
+            let mut out = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for alias in [format!("d{idx}o"), format!("d{idx}t")] {
+                let Some(nodes) = repo_node
+                    .get(&alias)
+                    .and_then(|v| v.get("nodes"))
+                    .and_then(Value::as_array)
                 else {
                     continue;
                 };
-                if let Ok(snap) = parse_graphql_pull_request_node(repository, pr_num, node)
-                    && snap.branch.as_deref() == Some(branch)
-                    && snap
-                        .head_repository
-                        .as_deref()
-                        .is_none_or(|hr| hr.eq_ignore_ascii_case(repository))
-                    && seen.insert(snap.pr_number)
-                {
-                    out.push(snap);
+                for node in nodes {
+                    let Some(pr_num) = node
+                        .get("number")
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n > 0)
+                    else {
+                        continue;
+                    };
+                    if let Ok(snap) = parse_graphql_pull_request_node(repository, pr_num, node)
+                        && snap.branch.as_deref() == Some(branch.as_str())
+                        && snap
+                            .head_repository
+                            .as_deref()
+                            .is_none_or(|hr| hr.eq_ignore_ascii_case(repository))
+                        && seen.insert(snap.pr_number)
+                    {
+                        out.push(snap);
+                    }
                 }
             }
+            results.insert(branch.clone(), out);
         }
-        Ok(out)
+        Ok(results)
     }
 
     fn discover_pull_requests_rest(
@@ -774,16 +796,46 @@ impl GithubPollerClientPort for HttpGithubPollerClient {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        let mut map =
+            self.discover_pull_requests_by_branches(repository, &[trimmed.to_owned()], token)?;
+        Ok(map.remove(trimmed).unwrap_or_default())
+    }
+
+    fn discover_pull_requests_by_branches(
+        &self,
+        repository: &str,
+        branches: &[String],
+        token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        let mut clean: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for b in branches {
+            let t = b.trim();
+            if !t.is_empty() && seen.insert(t.to_owned()) {
+                clean.push(t.to_owned());
+            }
+        }
+        if clean.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         if let Some(tok) = token.filter(|t| !t.trim().is_empty()) {
-            match self.discover_pull_requests_graphql(repository, trimmed, tok) {
-                Ok(snaps) => return Ok(snaps),
+            match self.discover_pull_requests_graphql(repository, &clean, tok) {
+                Ok(map) => return Ok(map),
                 Err(err) if matches!(err.kind.as_str(), "not_found" | "http") => {
                     // Fall back to REST when talking to mock servers or endpoints without GraphQL.
                 }
                 Err(err) => return Err(err),
             }
         }
-        self.discover_pull_requests_rest(repository, trimmed, token)
+        let mut out = std::collections::HashMap::with_capacity(clean.len());
+        for branch in clean {
+            out.insert(
+                branch.clone(),
+                self.discover_pull_requests_rest(repository, &branch, token)?,
+            );
+        }
+        Ok(out)
     }
 
     fn fetch_workflow_runs(

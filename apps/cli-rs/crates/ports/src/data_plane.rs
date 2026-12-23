@@ -1022,6 +1022,8 @@ pub struct MachinePrPollSessionMeta {
     pub local_project_id: Option<String>,
     #[serde(default)]
     pub discovery_repos: Vec<MachinePrDiscoveryRepo>,
+    #[serde(default)]
+    pub last_message_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

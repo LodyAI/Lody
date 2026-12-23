@@ -2267,6 +2267,7 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
                     discovery_branch: None,
                     local_project_id: None,
                     discovery_repos: Vec::new(),
+                    last_message_at_ms: None,
                 },
                 lody_ports::MachinePrPollSessionMeta {
                     session_id: SessionId("s-pr-child".to_string()),
@@ -2278,6 +2279,7 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
                     discovery_branch: None,
                     local_project_id: None,
                     discovery_repos: Vec::new(),
+                    last_message_at_ms: None,
                 },
             ]))
         }

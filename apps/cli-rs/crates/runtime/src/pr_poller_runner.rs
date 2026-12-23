@@ -426,6 +426,7 @@ pub async fn collect_workspace_pr_poll_targets(
             discovery_branch: None,
             local_project_id: None,
             discovery_repos: Vec::new(),
+            last_message_at_ms: None,
         });
     }
     append_machine_session_targets(
@@ -1124,4 +1125,193 @@ pub(crate) async fn poll_github_targets_with_association(
     }
 
     Ok(summary)
+}
+
+/// Shared per-workspace background PR/MR poller for both GitHub and GitLab so
+/// slow or unreachable hosts never stall the supervisor loop (remote sync,
+/// turn receipts, schedules, automations, delivery).
+#[derive(Default)]
+struct PrPollBgInner {
+    in_flight: bool,
+    next_due_at_ms: Option<i64>,
+    last_targets: std::collections::BTreeSet<String>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PrPollBgRunner {
+    inner: std::sync::Arc<parking_lot::Mutex<PrPollBgInner>>,
+    pr_association: pr_association::PrAssociationGate,
+}
+
+struct PrPollResetGuard {
+    inner: std::sync::Arc<parking_lot::Mutex<PrPollBgInner>>,
+    next_due_at_ms: Option<i64>,
+    wake_on_finish: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
+impl Drop for PrPollResetGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.inner.lock();
+            guard.in_flight = false;
+            guard.next_due_at_ms = self.next_due_at_ms;
+        }
+        if let Some(ref notify) = self.wake_on_finish {
+            notify.notify_one();
+        }
+    }
+}
+
+impl PrPollBgRunner {
+    /// Starts at most one background pass inside `spawner` when due or when a
+    /// new PR/MR link or discovery branch appeared (matching TS scheduler
+    /// semantics where dueness is recomputed on metadata changes). Runs GitHub
+    /// and GitLab concurrently so neither host blocks the other or the supervisor.
+    pub(crate) async fn maybe_start(
+        &self,
+        runtime: &DaemonRuntime,
+        workspace_id: &WorkspaceId,
+        spawner: &crate::TaskSpawner,
+        wake_notify: &std::sync::Arc<tokio::sync::Notify>,
+        now_ms: i64,
+    ) -> Option<i64> {
+        {
+            let guard = self.inner.lock();
+            if guard.in_flight {
+                return None;
+            }
+        }
+        let gh_targets = collect_workspace_pr_poll_targets(runtime, workspace_id).await;
+        let gl_targets = crate::gitlab_mr_poller::collect_workspace_gitlab_mr_poll_targets(
+            runtime,
+            workspace_id,
+        )
+        .await;
+        let gh_disc =
+            pr_branch_discovery::collect_discovery_targets(runtime, workspace_id, "github", now_ms)
+                .await;
+        let gl_disc =
+            pr_branch_discovery::collect_discovery_targets(runtime, workspace_id, "gitlab", now_ms)
+                .await;
+        let mut current_targets = std::collections::BTreeSet::new();
+        for t in &gh_targets {
+            current_targets.insert(format!("gh:{}:{}", t.session_id.0, t.pr_url));
+        }
+        for t in &gl_targets {
+            current_targets.insert(format!("gl:{}:{}", t.session_id.0, t.mr_url));
+        }
+        for t in gh_disc.iter().chain(gl_disc.iter()) {
+            current_targets.insert(format!(
+                "disc:{}:{}:{}:{}:{}:{}:{}",
+                t.provider,
+                t.session_id.0,
+                t.member_id.as_deref().unwrap_or(""),
+                t.base_url.to_ascii_lowercase(),
+                t.repo_path.to_ascii_lowercase(),
+                t.branch,
+                t.last_message_at_ms.unwrap_or(-1),
+            ));
+        }
+        {
+            let mut guard = self.inner.lock();
+            if guard.in_flight {
+                return None;
+            }
+            let has_new_target = !current_targets.is_subset(&guard.last_targets);
+            if !has_new_target
+                && let Some(due) = guard.next_due_at_ms
+                && due > now_ms
+            {
+                return Some(due);
+            }
+            guard.in_flight = true;
+            guard.next_due_at_ms = None;
+            guard.last_targets = current_targets;
+        }
+        let inner = std::sync::Arc::clone(&self.inner);
+        let pr_association = self.pr_association.clone();
+        let rt = runtime.clone();
+        let ws = workspace_id.clone();
+        let wake = std::sync::Arc::clone(wake_notify);
+        let _handle = spawner.spawn_cooperative(move |cancel| async move {
+            let mut guard = PrPollResetGuard {
+                inner,
+                next_due_at_ms: None,
+                wake_on_finish: None,
+            };
+            if cancel.is_cancelled() {
+                guard.next_due_at_ms =
+                    Some(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
+                return;
+            }
+            let poll_now = rt.deps.clock.now_epoch_ms().as_i64();
+            let gh_fut = async {
+                let mut due: Option<i64> = None;
+                if !gh_targets.is_empty() {
+                    match poll_github_targets_with_association(
+                        &rt,
+                        &gh_targets,
+                        poll_now,
+                        Some(&pr_association),
+                    )
+                    .await
+                    {
+                        Ok(s) => due = s.next_due_at_ms,
+                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.github_status"),
+                    }
+                }
+                if !cancel.is_cancelled() && !gh_disc.is_empty() {
+                    match pr_branch_discovery::discover_github_branches_with_association(
+                        &rt,
+                        &ws,
+                        poll_now,
+                        Some(&pr_association),
+                    )
+                    .await
+                    {
+                        Ok(s) => {
+                            if let Some(d) = s.next_due_at_ms {
+                                due = Some(due.map_or(d, |cur| cur.min(d)));
+                            }
+                        }
+                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.github_discovery"),
+                    }
+                }
+                due
+            };
+            let gl_fut = async {
+                let mut due: Option<i64> = None;
+                if !gl_targets.is_empty() {
+                    match crate::gitlab_mr_poller::poll_gitlab_targets(&rt, &gl_targets, poll_now)
+                        .await
+                    {
+                        Ok(s) => due = s.next_due_at_ms,
+                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.gitlab_status"),
+                    }
+                }
+                if !cancel.is_cancelled() && !gl_disc.is_empty() {
+                    match pr_branch_discovery::discover_gitlab_branches(&rt, &ws, poll_now).await {
+                        Ok(s) => {
+                            if let Some(d) = s.next_due_at_ms {
+                                due = Some(due.map_or(d, |cur| cur.min(d)));
+                            }
+                        }
+                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.gitlab_discovery"),
+                    }
+                }
+                due
+            };
+            let (gh_due, gl_due) = tokio::join!(gh_fut, gl_fut);
+            let combined = [gh_due, gl_due].into_iter().flatten().min();
+            guard.next_due_at_ms = Some(
+                combined
+                    .unwrap_or_else(|| poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS))
+                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
+            );
+            if !cancel.is_cancelled() {
+                guard.wake_on_finish = Some(wake);
+            }
+        });
+        None
+    }
 }

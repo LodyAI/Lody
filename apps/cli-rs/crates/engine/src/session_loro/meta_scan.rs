@@ -93,6 +93,7 @@ fn is_pr_poll_meta_field(field: &str) -> bool {
             | "status"
             | "parentSessionId"
             | "branchName"
+            | "lastMessageAt"
             | "project"
             | "projectKind"
             | "projectRun"
@@ -736,6 +737,10 @@ fn append_pr_session(
         }
     }
     let discovery_branch = non_empty_trimmed_str(fields.get("branchName"));
+    let last_message_at_ms = fields.get("lastMessageAt").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+    });
     let local_project_id = fields
         .get("project")
         .and_then(Value::as_object)
@@ -764,6 +769,7 @@ fn append_pr_session(
         discovery_branch,
         local_project_id,
         discovery_repos,
+        last_message_at_ms,
     });
 }
 

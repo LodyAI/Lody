@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Certificate, Client, redirect};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -1832,6 +1832,7 @@ pub async fn collect_workspace_gitlab_mr_poll_targets(
                 discovery_branch: None,
                 local_project_id: None,
                 discovery_repos: Vec::new(),
+                last_message_at_ms: None,
             });
         }
     }
@@ -2351,151 +2352,6 @@ async fn poll_gitlab_host(
         }
     }
     Ok(summary)
-}
-
-/// Per-workspace background runner state so slow or unreachable GitLab hosts
-/// never stall the workspace supervisor loop (remote sync, receipts, GitHub polling).
-#[derive(Default)]
-struct GitLabBgInner {
-    in_flight: bool,
-    next_due_at_ms: Option<i64>,
-    last_targets: BTreeSet<String>,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct GitLabBgPoller {
-    inner: Arc<Mutex<GitLabBgInner>>,
-}
-
-struct InFlightResetGuard {
-    inner: Arc<Mutex<GitLabBgInner>>,
-    next_due_at_ms: Option<i64>,
-    wake_on_finish: Option<Arc<tokio::sync::Notify>>,
-}
-
-impl Drop for InFlightResetGuard {
-    fn drop(&mut self) {
-        {
-            let mut guard = self.inner.lock();
-            guard.in_flight = false;
-            guard.next_due_at_ms = self.next_due_at_ms;
-        }
-        if let Some(ref notify) = self.wake_on_finish {
-            notify.notify_one();
-        }
-    }
-}
-
-impl GitLabBgPoller {
-    /// Starts at most one background GitLab pass inside `spawner` when due or
-    /// when a new MR link or discovery branch appeared (matching TS scheduler
-    /// semantics where dueness is recomputed on metadata changes). Returns the
-    /// next scheduled wake time for the supervisor loop.
-    pub(crate) async fn maybe_start(
-        &self,
-        runtime: &DaemonRuntime,
-        workspace_id: &WorkspaceId,
-        spawner: &crate::TaskSpawner,
-        wake_notify: &Arc<tokio::sync::Notify>,
-        now_ms: i64,
-    ) -> Option<i64> {
-        {
-            let guard = self.inner.lock();
-            if guard.in_flight {
-                return None;
-            }
-        }
-        let mr_targets = collect_workspace_gitlab_mr_poll_targets(runtime, workspace_id).await;
-        let disc_targets = crate::pr_poller_runner::pr_branch_discovery::collect_discovery_targets(
-            runtime,
-            workspace_id,
-            "gitlab",
-        )
-        .await;
-        let mut current_targets = BTreeSet::new();
-        for t in &mr_targets {
-            current_targets.insert(format!("mr:{}:{}", t.session_id.0, t.mr_url));
-        }
-        for t in &disc_targets {
-            current_targets.insert(format!(
-                "disc:{}:{}:{}:{}:{}",
-                t.session_id.0,
-                t.member_id.as_deref().unwrap_or(""),
-                t.base_url.to_ascii_lowercase(),
-                t.repo_path.to_ascii_lowercase(),
-                t.branch,
-            ));
-        }
-        {
-            let mut guard = self.inner.lock();
-            if guard.in_flight {
-                return None;
-            }
-            let has_new_target = !current_targets.is_subset(&guard.last_targets);
-            if !has_new_target
-                && let Some(due) = guard.next_due_at_ms
-                && due > now_ms
-            {
-                return Some(due);
-            }
-            guard.in_flight = true;
-            guard.next_due_at_ms = None;
-            guard.last_targets = current_targets;
-        }
-        let inner = Arc::clone(&self.inner);
-        let rt = runtime.clone();
-        let ws = workspace_id.clone();
-        let wake = Arc::clone(wake_notify);
-        let _handle = spawner.spawn_cooperative(move |cancel| async move {
-            let mut guard = InFlightResetGuard {
-                inner,
-                next_due_at_ms: None,
-                wake_on_finish: None,
-            };
-            if cancel.is_cancelled() {
-                guard.next_due_at_ms =
-                    Some(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
-                return;
-            }
-            let poll_now = rt.deps.clock.now_epoch_ms().as_i64();
-            let mut next_due = if mr_targets.is_empty() {
-                None
-            } else {
-                match poll_gitlab_targets(&rt, &mr_targets, poll_now).await {
-                    Ok(summary) => summary.next_due_at_ms,
-                    Err(err) => {
-                        Err::<(), _>(err).log_warn_if_err("gitlab_mr_poller.background_pass");
-                        None
-                    }
-                }
-            };
-            if !cancel.is_cancelled() {
-                match crate::pr_poller_runner::pr_branch_discovery::discover_gitlab_branches(
-                    &rt, &ws, poll_now,
-                )
-                .await
-                {
-                    Ok(summary) => {
-                        if let Some(due) = summary.next_due_at_ms {
-                            next_due = Some(next_due.map_or(due, |cur| cur.min(due)));
-                        }
-                    }
-                    Err(err) => {
-                        Err::<(), _>(err).log_warn_if_err("gitlab_mr_poller.branch_discovery");
-                    }
-                }
-            }
-            guard.next_due_at_ms = Some(
-                next_due
-                    .unwrap_or_else(|| poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS))
-                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
-            );
-            if !cancel.is_cancelled() {
-                guard.wake_on_finish = Some(wake);
-            }
-        });
-        None
-    }
 }
 
 #[cfg(test)]

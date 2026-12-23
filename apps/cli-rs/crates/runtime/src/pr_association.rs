@@ -39,6 +39,7 @@ struct FailureState {
 struct GateInner {
     confirmed: HashMap<(String, String), HashSet<String>>,
     failures: HashMap<(String, String), FailureState>,
+    unconfirmed_attempted_at: HashMap<String, i64>,
     capacity_reported: bool,
 }
 
@@ -49,6 +50,28 @@ pub(crate) struct PrAssociationGate {
 }
 
 impl PrAssociationGate {
+    pub(crate) fn last_unconfirmed_attempt(&self, target_key: &str) -> Option<i64> {
+        self.inner
+            .lock()
+            .unconfirmed_attempted_at
+            .get(target_key)
+            .copied()
+    }
+
+    pub(crate) fn record_unconfirmed_attempt(&self, target_key: &str, now_ms: i64) {
+        self.inner
+            .lock()
+            .unconfirmed_attempted_at
+            .insert(target_key.to_owned(), now_ms);
+    }
+
+    pub(crate) fn clear_unconfirmed_attempt(&self, target_key: &str) {
+        self.inner
+            .lock()
+            .unconfirmed_attempted_at
+            .remove(target_key);
+    }
+
     /// Returns `AssociationOutcome::Confirmed` immediately if already confirmed,
     /// `Disabled` when the runtime/workspace is not eligible for hosted GitHub
     /// webhook linkage, or runs the backend call under bounded backoff.
@@ -541,5 +564,238 @@ mod tests {
             AssociationOutcome::Unconfirmed
         );
         assert_eq!(calls.load(Ordering::SeqCst), 8);
+    }
+
+    #[tokio::test]
+    async fn unlinked_app_repo_backs_off_instead_of_querying_every_pass() {
+        use lody_ports::{
+            EnginePort, GithubPollError, GithubPollerClientPort, GithubPullRequestSnapshot,
+            GithubWorkflowRunsSnapshot, SessionMetaSnapshot, SessionRunStatus,
+        };
+
+        struct CountingDiscoveryClient(Arc<AtomicUsize>);
+        impl GithubPollerClientPort for CountingDiscoveryClient {
+            fn fetch_pull_request(
+                &self,
+                _: &str,
+                _: u64,
+                _: Option<&str>,
+            ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
+                Err(GithubPollError {
+                    kind: "not_found".to_owned(),
+                    retry_after_ms: None,
+                    message: "unused".to_owned(),
+                })
+            }
+            fn fetch_workflow_runs(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<&str>,
+            ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError> {
+                Err(GithubPollError {
+                    kind: "not_found".to_owned(),
+                    retry_after_ms: None,
+                    message: "unused".to_owned(),
+                })
+            }
+            fn discover_pull_requests_by_branches(
+                &self,
+                repo: &str,
+                branches: &[String],
+                _: Option<&str>,
+            ) -> Result<HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let mut out = HashMap::new();
+                for b in branches {
+                    out.insert(
+                        b.clone(),
+                        vec![GithubPullRequestSnapshot {
+                            url: format!("https://github.com/{repo}/pull/42"),
+                            repository: repo.to_owned(),
+                            pr_number: 42,
+                            state: "open".to_owned(),
+                            draft: false,
+                            merged: false,
+                            head_sha: "abc".to_owned(),
+                            branch: Some(b.clone()),
+                            head_repository: Some(repo.to_owned()),
+                            updated_at_ms: 1_700_000_000_000,
+                            ci_state: None,
+                            merge_state: None,
+                            queued_for_merge: false,
+                            merge_queue_failure: None,
+                        }],
+                    );
+                }
+                Ok(out)
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let assoc_calls = Arc::new(AtomicUsize::new(0));
+        let gh_calls = Arc::new(AtomicUsize::new(0));
+        let err = Arc::new(Mutex::new(Some(PortError::new(
+            PortErrorKind::NotFound,
+            "repository_not_linked",
+        ))));
+        let mid = MachineId("m-assoc".to_owned());
+        let hub = LoroEngineHub::open_dir(tmp.path(), mid.clone()).unwrap();
+        let auto_store = Arc::new(SqliteAutomationStore::new(SqliteDataLayout::new(
+            tmp.path().join("auto"),
+        )));
+        let poller_store =
+            Arc::new(SqlitePrPollerStore::open(tmp.path().join("poller.sqlite")).unwrap());
+        let backend = Arc::new(StubBackend {
+            profile: BackendProfile {
+                profile_id: lody_ports::ProfileId("prof-assoc".to_owned()),
+                server_origin: "https://mock.lody.local".to_owned(),
+                discovery: lody_ports::WellKnownDiscoveryDocument {
+                    schema_version: 1,
+                    instance_id: "inst-assoc".to_owned(),
+                    control_api_url: "https://mock.lody.local".to_owned(),
+                    auth_issuer_url: "https://mock.lody.local".to_owned(),
+                    site_origin: None,
+                    auth_methods: Vec::new(),
+                    streams_sync_url: None,
+                    blob_service_url: None,
+                    artifact_mirror_url: None,
+                    preview_tunnel_url: None,
+                    iroh_relays: None,
+                    capabilities: lody_ports::CapabilitySet::local_only(),
+                },
+                network: lody_ports::BackendNetworkPolicy::default(),
+            },
+            cp: StubControlPlane,
+            scm: StubScm {
+                calls: Arc::clone(&assoc_calls),
+                next_error: err,
+            },
+        });
+        let deps = DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: tmp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_owned(), vec![]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            inbox: Arc::new(NoopInbox),
+            history: Arc::new(NoopHistory),
+            projects: Arc::new(NoopProjects),
+            worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
+            diff_store: Arc::new(NoopDiff),
+            artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(NoopAcp),
+            pty: Arc::new(UnavailablePtyPort),
+            backend: Some(backend),
+            clock: Arc::new(VirtualClock::new(1_700_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: auto_store,
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: poller_store,
+            github_poller: Arc::new(CountingDiscoveryClient(Arc::clone(&gh_calls))),
+            storage_lease: None,
+        };
+        let rt = DaemonRuntime::new(deps)
+            .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+        let ws = WorkspaceId("ws-unlinked".to_owned());
+        let root_token = tokio_util::sync::CancellationToken::new();
+        rt.workspaces
+            .write()
+            .attach(&ws, WorkspaceSecurityMode::Plaintext, &root_token)
+            .unwrap();
+
+        let now = 1_700_000_000_000i64;
+        let two_days_ago = now - 2 * 24 * 60 * 60_000;
+        let engine = RepoEngineClient::new(Arc::clone(&hub));
+        engine
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: SessionId("s-u".to_owned()),
+                root_session_id: SessionId("s-u".to_owned()),
+                owner_user_id: UserId("u1".to_owned()),
+                owner_machine_id: mid,
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            })
+            .unwrap();
+        let mut fields = BTreeMap::new();
+        fields.insert("machineId".to_owned(), serde_json::json!("m-assoc"));
+        fields.insert("userId".to_owned(), serde_json::json!("u1"));
+        fields.insert("branchName".to_owned(), serde_json::json!("feat/no-app"));
+        fields.insert("lastMessageAt".to_owned(), serde_json::json!(two_days_ago));
+        fields.insert(
+            "project".to_owned(),
+            serde_json::json!({ "kind": "github", "repoFullName": "acme/unlinked" }),
+        );
+        hub.update_loro_session_meta_fields(&ws, "s-u", &fields)
+            .unwrap();
+
+        let gate = PrAssociationGate::default();
+        let discover = |at: i64| {
+            crate::pr_poller_runner::pr_branch_discovery::discover_github_branches_with_association(
+                &rt,
+                &ws,
+                at,
+                Some(&gate),
+            )
+        };
+
+        // Pass 1 discovers PR #42 and attempts association once.
+        discover(now).await.unwrap();
+        assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(assoc_calls.load(Ordering::SeqCst), 1);
+        let prs = hub
+            .read_session_meta_fields_map(&ws, "s-u")
+            .unwrap()
+            .unwrap()
+            .get("pullRequests")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            prs,
+            serde_json::json!([{ "url": "https://github.com/acme/unlinked/pull/42", "status": "open" }])
+        );
+
+        // Passes well inside the 4h idle backoff window must NOT re-query GitHub.
+        discover(now + 60_000).await.unwrap();
+        discover(now + 30 * 60_000).await.unwrap();
+        assert_eq!(gh_calls.load(Ordering::SeqCst), 1);
+
+        // At +4h, discovery runs once and association retries; continue until 6 attempts exhaust.
+        for step in 1..=7i64 {
+            discover(now + step * 4 * 60 * 60_000).await.unwrap();
+        }
+        // Pass 1 + 7 four-hour passes = 8 GitHub queries (matches TS 4h idle backoff).
+        assert_eq!(gh_calls.load(Ordering::SeqCst), 8);
+        // Association stops permanently after MAX_ATTEMPTS (6).
+        assert_eq!(assoc_calls.load(Ordering::SeqCst), 6);
+        // PR remains visible in the session throughout.
+        let prs_after = hub
+            .read_session_meta_fields_map(&ws, "s-u")
+            .unwrap()
+            .unwrap()
+            .get("pullRequests")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            prs_after,
+            serde_json::json!([{ "url": "https://github.com/acme/unlinked/pull/42", "status": "open" }])
+        );
     }
 }

@@ -38,9 +38,14 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-const DEFAULT_DISCOVERY_INTERVAL_MS: i64 = 60_000;
-const ACTIVE_DISCOVERY_INTERVAL_MS: i64 = 20_000;
-const MAX_GITHUB_DISCOVERY_PER_PASS: usize = 8;
+const HIGH_INTERVAL_MS: i64 = 20_000;
+const LOW_DISCOVERY_INTERVAL_MS: i64 = 20 * 60_000;
+const IDLE_DISCOVERY_BACKOFF_AFTER_MS: i64 = 24 * 60 * 60_000;
+const IDLE_DISCOVERY_INTERVAL_MS: i64 = 4 * 60 * 60_000;
+const IDLE_DISCOVERY_STOP_AFTER_MS: i64 = 7 * 24 * 60 * 60_000;
+const ACTIVITY_WINDOW_MS: i64 = 10 * 60_000;
+const MAX_BRANCHES_PER_GITHUB_BATCH: usize = 20;
+const MAX_GITHUB_DISCOVERY_PER_PASS: usize = 64;
 const MAX_GITLAB_DISCOVERY_PER_PASS: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +59,9 @@ pub(crate) struct DiscoveryTarget {
     pub repo_path: String,
     pub branch: String,
     pub local_project_id: Option<String>,
-    pub interval_ms: i64,
+    pub last_message_at_ms: Option<i64>,
+    pub is_high_lane: bool,
+    pub has_terminal_current_pr: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +103,7 @@ fn norm_base(raw: &str) -> String {
 
 fn discovery_target_key(t: &DiscoveryTarget) -> String {
     format!(
-        "discover:{}:{}:{}:{}:{}:{}:{}",
+        "discover:{}:{}:{}:{}:{}:{}:{}:{}",
         t.workspace_id.0,
         t.session_id.0,
         t.member_id.as_deref().unwrap_or(""),
@@ -104,7 +111,34 @@ fn discovery_target_key(t: &DiscoveryTarget) -> String {
         norm_base(&t.base_url),
         t.repo_path.to_ascii_lowercase(),
         t.branch,
+        t.last_message_at_ms.unwrap_or(-1),
     )
+}
+
+/// Desired discovery refresh interval matching TS `pr-poller-config.ts`,
+/// `pr-poll-priority.ts`, and `pr-poll-targets.ts`. Returns `None` when
+/// discovery should pause until `lastMessageAt`, branch, or repo changes.
+fn discovery_refresh_interval(
+    target: &DiscoveryTarget,
+    fingerprint_confirmed: bool,
+    now_ms: i64,
+) -> Option<i64> {
+    if target.has_terminal_current_pr && fingerprint_confirmed {
+        return None;
+    }
+    if target.is_high_lane {
+        return Some(HIGH_INTERVAL_MS);
+    }
+    if fingerprint_confirmed && let Some(last_msg) = target.last_message_at_ms {
+        let idle_age_ms = now_ms.saturating_sub(last_msg).max(0);
+        if idle_age_ms >= IDLE_DISCOVERY_STOP_AFTER_MS {
+            return None;
+        }
+        if idle_age_ms >= IDLE_DISCOVERY_BACKOFF_AFTER_MS {
+            return Some(IDLE_DISCOVERY_INTERVAL_MS.max(LOW_DISCOVERY_INTERVAL_MS));
+        }
+    }
+    Some(LOW_DISCOVERY_INTERVAL_MS)
 }
 
 fn extract_remote_from_obj(
@@ -371,6 +405,7 @@ pub(crate) async fn collect_discovery_targets(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
     provider_filter: &str,
+    now_ms: i64,
 ) -> Vec<DiscoveryTarget> {
     let Some(runner) = runtime.loro_runner.as_ref() else {
         return Vec::new();
@@ -400,13 +435,34 @@ pub(crate) async fn collect_discovery_targets(
     }
     let active = active_demand_sessions(runtime, workspace_id);
     let local_remotes = local_project_remote_map(runtime, workspace_id);
+    let known_instances = if provider_filter.eq_ignore_ascii_case("gitlab") {
+        known_gitlab_instances(runtime)
+    } else {
+        Vec::new()
+    };
+    // Fold child tabs' `lastMessageAt` into their owner session.
+    let mut owner_last_msg: HashMap<String, i64> = HashMap::new();
+    for sess in &sessions {
+        if let Some(ts) = sess.last_message_at_ms {
+            let key = sess
+                .parent_session_id
+                .as_deref()
+                .unwrap_or(sess.session_id.0.as_str());
+            owner_last_msg
+                .entry(key.to_owned())
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
+    }
     let mut targets = Vec::new();
     for sess in sessions {
-        let interval_ms = if active.contains(&sess.session_id) {
-            ACTIVE_DISCOVERY_INTERVAL_MS
-        } else {
-            DEFAULT_DISCOVERY_INTERVAL_MS
-        };
+        let last_message_at_ms = owner_last_msg
+            .get(&sess.session_id.0)
+            .copied()
+            .or(sess.last_message_at_ms);
+        let is_high_lane = active.contains(&sess.session_id)
+            || last_message_at_ms
+                .is_some_and(|ts| now_ms.saturating_sub(ts).max(0) <= ACTIVITY_WINDOW_MS);
         for repo in resolve_session_discovery_repos(&sess, &local_remotes) {
             if !repo.provider.eq_ignore_ascii_case(provider_filter) {
                 continue;
@@ -415,7 +471,7 @@ pub(crate) async fn collect_discovery_targets(
             if branch.is_empty() || repo.repo_path.trim().is_empty() {
                 continue;
             }
-            targets.push(DiscoveryTarget {
+            let probe = DiscoveryTarget {
                 workspace_id: workspace_id.clone(),
                 session_id: sess.session_id.clone(),
                 owner_user_id: sess.owner_user_id.clone(),
@@ -425,7 +481,20 @@ pub(crate) async fn collect_discovery_targets(
                 repo_path: repo.repo_path.trim().to_owned(),
                 branch: branch.to_owned(),
                 local_project_id: sess.local_project_id.clone(),
-                interval_ms,
+                last_message_at_ms,
+                is_high_lane,
+                has_terminal_current_pr: false,
+            };
+            let current_status = sess
+                .linked_pull_requests
+                .iter()
+                .rev()
+                .find(|pr| url_in_repo_scope(&pr.url, &probe, &known_instances).is_some())
+                .map(|pr| pr.status.as_str());
+            let has_terminal_current_pr = current_status.is_some_and(is_terminal_status);
+            targets.push(DiscoveryTarget {
+                has_terminal_current_pr,
+                ..probe
             });
         }
     }
@@ -883,7 +952,7 @@ pub(crate) async fn discover_github_branches_with_association(
     if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost {
         return Ok(PrPollPassSummary::default());
     }
-    let targets = collect_discovery_targets(runtime, workspace_id, "github").await;
+    let targets = collect_discovery_targets(runtime, workspace_id, "github", now_ms).await;
     if targets.is_empty() {
         return Ok(PrPollPassSummary::default());
     }
@@ -897,6 +966,17 @@ pub(crate) async fn discover_github_branches_with_association(
         );
     };
     let deps = Arc::clone(&runtime.deps);
+    let unconfirmed_map: HashMap<String, i64> = pr_association
+        .map(|gate| {
+            targets
+                .iter()
+                .filter_map(|t| {
+                    let k = discovery_target_key(t);
+                    gate.last_unconfirmed_attempt(&k).map(|at| (k, at))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let (early_stop, mut map, candidates, pre_next) =
         tokio::task::spawn_blocking(move || -> PortResult<_> {
             let mut map = HashMap::new();
@@ -913,6 +993,13 @@ pub(crate) async fn discover_github_branches_with_association(
                     }
                     Err(err) => return Err(err),
                 };
+                let unconfirmed_at = unconfirmed_map.get(&t_key).copied();
+                let confirmed_or_attempted = last_success.is_some() || unconfirmed_at.is_some();
+                let Some(interval_ms) =
+                    discovery_refresh_interval(&t, confirmed_or_attempted, now_ms)
+                else {
+                    continue;
+                };
                 let cd = match deps.pr_poller_store.read_repo_cooldown(&lane) {
                     Ok(v) => v,
                     Err(err) if err.kind == PortErrorKind::Unavailable => {
@@ -920,13 +1007,22 @@ pub(crate) async fn discover_github_branches_with_association(
                     }
                     Err(err) => return Err(err),
                 };
+                let paced_interval = interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED);
+                let (last_attempt_at_ms, attempt_floor_ms) =
+                    if last_success.is_none() && unconfirmed_at.is_some() {
+                        // Keep last_success unset so restarts retry hosted linkage, while
+                        // pacing subsequent queries identically to TS (including idle backoff).
+                        (unconfirmed_at, paced_interval)
+                    } else {
+                        (None, DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED)
+                    };
                 let candidate = PollTargetCandidate {
                     target_key: t_key.clone(),
                     repo_lane: lane.clone(),
                     last_success_at_ms: last_success,
-                    last_attempt_at_ms: None,
-                    interval_ms: t.interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED),
-                    attempt_floor_ms: DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED,
+                    last_attempt_at_ms,
+                    interval_ms: paced_interval,
+                    attempt_floor_ms,
                     repo_cooldown_until_ms: cd.as_ref().map(|c| c.next_retry_at_ms),
                 };
                 let due = target_due_at_ms(&candidate);
@@ -934,7 +1030,7 @@ pub(crate) async fn discover_github_branches_with_association(
                     pre_next = Some(pre_next.map_or(due, |cur| cur.min(due)));
                 }
                 candidates.push(candidate);
-                map.insert(t_key, (t, scope, lane));
+                map.insert(t_key, (t, scope, lane, interval_ms));
             }
             Ok((false, map, candidates, pre_next))
         })
@@ -953,35 +1049,64 @@ pub(crate) async fn discover_github_branches_with_association(
     let token = resolve_ambient_github_token(runtime).await;
     let local_remotes = local_project_remote_map(runtime, workspace_id);
 
+    // Group due targets by repo so one GraphQL query covers up to 20 deduplicated branches.
+    type GithubGroupItem = (String, DiscoveryTarget, String, i64);
+    let mut by_repo: BTreeMap<(String, String), Vec<GithubGroupItem>> = BTreeMap::new();
     for t_key in selected {
-        let Some((target, scope_key, lane)) = map.remove(&t_key) else {
-            continue;
-        };
+        if let Some((t, scope, lane, interval_ms)) = map.remove(&t_key) {
+            by_repo
+                .entry((scope, t.repo_path.to_ascii_lowercase()))
+                .or_default()
+                .push((t_key, t, lane, interval_ms));
+        }
+    }
+
+    for ((scope_key, _), all_items) in by_repo {
+        let mut branches: Vec<String> = Vec::new();
+        let mut seen_branches: HashSet<String> = HashSet::new();
+        let mut batch: Vec<GithubGroupItem> = Vec::new();
+        let mut deferred = 0usize;
+        for item in all_items {
+            let b = item.1.branch.clone();
+            if seen_branches.contains(&b) {
+                batch.push(item);
+            } else if seen_branches.len() < MAX_BRANCHES_PER_GITHUB_BATCH {
+                seen_branches.insert(b.clone());
+                branches.push(b);
+                batch.push(item);
+            } else {
+                deferred += 1;
+            }
+        }
+        if deferred > 0 {
+            record_next(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED));
+        }
         if let Some(retry_at) = consume_scope_token(runtime, &scope_key, now_ms).await? {
-            summary.throttled += 1;
+            summary.throttled += batch.len();
             record_next(retry_at);
             continue;
         }
+        let repo_name = batch[0].1.repo_path.clone();
+        let lane = batch[0].2.clone();
         let client = Arc::clone(&runtime.deps.github_poller);
-        let repo_c = target.repo_path.clone();
-        let branch_c = target.branch.clone();
+        let repo_c = repo_name.clone();
+        let branches_c = branches.clone();
         let tok_c = token.clone();
         let res = tokio::task::spawn_blocking(move || {
-            client.discover_pull_requests_by_branch(&repo_c, &branch_c, tok_c.as_deref())
+            client.discover_pull_requests_by_branches(&repo_c, &branches_c, tok_c.as_deref())
         })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
 
-        let snaps = match res {
-            Ok(list) => list,
+        let by_branch = match res {
+            Ok(m) => m,
             Err(err) => {
                 lody_telemetry::tracing::warn!(
-                    workspace_id = %target.workspace_id.0,
-                    session_id = %target.session_id.0,
-                    repository = %target.repo_path,
-                    branch = %target.branch,
+                    workspace_id = %workspace_id.0,
+                    repository = %repo_name,
+                    branch_count = branches.len(),
                     error_kind = %err.kind,
-                    "github branch discovery failed"
+                    "github batched branch discovery failed"
                 );
                 let deps_err = Arc::clone(&runtime.deps);
                 let lane_c = lane.clone();
@@ -991,129 +1116,147 @@ pub(crate) async fn discover_github_branches_with_association(
                 })
                 .await
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-                summary.failed += 1;
+                summary.failed += batch.len();
                 record_next(retry_at);
                 continue;
             }
         };
 
-        let discovered: Vec<DiscoveredPr> = snaps.iter().map(github_snap_to_discovered).collect();
-        let local_remote = target
-            .local_project_id
-            .as_deref()
-            .and_then(|pid| local_remotes.get(pid).cloned());
-        let rt_c = runtime.clone();
-        let deps_w = Arc::clone(&runtime.deps);
-        let t_c = target.clone();
-        let lane_c = lane.clone();
-        let tk_c = t_key.clone();
-        let want_assoc = pr_association.is_some();
-        let (outcome, assoc_snap) = tokio::task::spawn_blocking(
-            move || -> PortResult<(ApplyDiscoveryOutcome, Option<GithubPullRequestSnapshot>)> {
-                let outcome =
-                    apply_discovery_results(&rt_c, &t_c, &discovered, local_remote.as_ref(), &[]);
-                let mut assoc_snap = None;
-                match outcome {
-                    ApplyDiscoveryOutcome::Applied { .. } | ApplyDiscoveryOutcome::NoChange => {
-                        let fresh_raw = rt_c
-                            .loro_runner
-                            .as_ref()
-                            .and_then(|r| {
-                                r.data_plane
-                                    .read_session_meta_fields_map(
-                                        &t_c.workspace_id,
-                                        &t_c.session_id.0,
-                                    )
-                                    .ok()
-                                    .flatten()
-                            })
-                            .unwrap_or_default();
-                        for snap in &snaps {
-                            if snap.branch.as_deref() != Some(t_c.branch.as_str()) {
-                                continue;
-                            }
-                            let key = canonical_github_pr_key(&snap.repository, snap.pr_number);
-                            if !is_pr_unlinked_in_raw_meta(&fresh_raw, &key) {
-                                write_github_discovery_checkpoint(&rt_c, &t_c, snap, now_ms);
-                            }
-                        }
-                        if want_assoc {
-                            assoc_snap = snaps
-                                .iter()
-                                .filter(|s| {
-                                    s.branch.as_deref() == Some(t_c.branch.as_str())
-                                        && !is_pr_unlinked_in_raw_meta(
-                                            &fresh_raw,
-                                            &canonical_github_pr_key(&s.repository, s.pr_number),
-                                        )
-                                })
-                                .max_by_key(|s| {
-                                    (
-                                        !matches!(effective_pr_status(s), "merged" | "closed"),
-                                        s.updated_at_ms,
-                                        s.pr_number,
-                                    )
-                                })
-                                .cloned();
-                        }
-                        deps_w.pr_poller_store.clear_repo_cooldown(&lane_c)?;
-                        if assoc_snap.is_none() {
-                            deps_w
-                                .pr_poller_store
-                                .write_target_last_success(&tk_c, now_ms)?;
-                        }
-                    }
-                    ApplyDiscoveryOutcome::DroppedStale | ApplyDiscoveryOutcome::WriteFailed => {}
-                }
-                Ok((outcome, assoc_snap))
-            },
-        )
+        let deps_clear = Arc::clone(&runtime.deps);
+        let lane_clear = lane.clone();
+        tokio::task::spawn_blocking(move || {
+            deps_clear.pr_poller_store.clear_repo_cooldown(&lane_clear)
+        })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-        if let (Some(gate), Some(snap)) = (pr_association, assoc_snap) {
-            let key = canonical_github_pr_key(&snap.repository, snap.pr_number);
-            let assoc_outcome = gate
-                .associate_github_pr(
-                    runtime,
-                    lody_ports::PullRequestAssociation {
-                        workspace_id: target.workspace_id.clone(),
-                        session_id: target.session_id.clone(),
-                        repo_full_name: snap.repository.clone(),
-                        pr_number: snap.pr_number,
-                        pr_url: canonical_github_pr_url(&snap.repository, snap.pr_number),
-                        branch: target.branch.clone(),
-                        status: effective_pr_status(&snap).to_owned(),
-                    },
-                    &key,
-                    now_ms,
-                )
-                .await;
-            // Per specs/local-github-pr-observation.md, commit discovery success only
-            // when hosted webhook linkage is disabled or confirmed.
-            if assoc_outcome
-                != crate::pr_poller_runner::pr_association::AssociationOutcome::Unconfirmed
-            {
-                let deps_ok = Arc::clone(&runtime.deps);
-                let tk_ok = t_key.clone();
-                tokio::task::spawn_blocking(move || {
-                    deps_ok
-                        .pr_poller_store
-                        .write_target_last_success(&tk_ok, now_ms)
-                })
-                .await
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+        let want_assoc = pr_association.is_some();
+        for (t_key, target, _lane, interval_ms) in batch {
+            let snaps = by_branch.get(&target.branch).cloned().unwrap_or_default();
+            let discovered: Vec<DiscoveredPr> =
+                snaps.iter().map(github_snap_to_discovered).collect();
+            let local_remote = target
+                .local_project_id
+                .as_deref()
+                .and_then(|pid| local_remotes.get(pid).cloned());
+            let rt_c = runtime.clone();
+            let deps_w = Arc::clone(&runtime.deps);
+            let t_c = target.clone();
+            let tk_c = t_key.clone();
+            let (outcome, assoc_snap) = tokio::task::spawn_blocking(
+                move || -> PortResult<(ApplyDiscoveryOutcome, Option<GithubPullRequestSnapshot>)> {
+                    let outcome = apply_discovery_results(
+                        &rt_c,
+                        &t_c,
+                        &discovered,
+                        local_remote.as_ref(),
+                        &[],
+                    );
+                    let mut assoc_snap = None;
+                    match outcome {
+                        ApplyDiscoveryOutcome::Applied { .. } | ApplyDiscoveryOutcome::NoChange => {
+                            let fresh_raw = rt_c
+                                .loro_runner
+                                .as_ref()
+                                .and_then(|r| {
+                                    r.data_plane
+                                        .read_session_meta_fields_map(
+                                            &t_c.workspace_id,
+                                            &t_c.session_id.0,
+                                        )
+                                        .ok()
+                                        .flatten()
+                                })
+                                .unwrap_or_default();
+                            for snap in &snaps {
+                                if snap.branch.as_deref() != Some(t_c.branch.as_str()) {
+                                    continue;
+                                }
+                                if !is_pr_unlinked_in_raw_meta(
+                                    &fresh_raw,
+                                    &canonical_github_pr_key(&snap.repository, snap.pr_number),
+                                ) {
+                                    write_github_discovery_checkpoint(&rt_c, &t_c, snap, now_ms);
+                                }
+                            }
+                            if want_assoc {
+                                assoc_snap = snaps
+                                    .iter()
+                                    .filter(|s| {
+                                        s.branch.as_deref() == Some(t_c.branch.as_str())
+                                            && !is_pr_unlinked_in_raw_meta(
+                                                &fresh_raw,
+                                                &canonical_github_pr_key(
+                                                    &s.repository,
+                                                    s.pr_number,
+                                                ),
+                                            )
+                                    })
+                                    .max_by_key(|s| {
+                                        (
+                                            !matches!(effective_pr_status(s), "merged" | "closed"),
+                                            s.updated_at_ms,
+                                            s.pr_number,
+                                        )
+                                    })
+                                    .cloned();
+                            }
+                            if assoc_snap.is_none() {
+                                deps_w
+                                    .pr_poller_store
+                                    .write_target_last_success(&tk_c, now_ms)?;
+                            }
+                        }
+                        ApplyDiscoveryOutcome::DroppedStale
+                        | ApplyDiscoveryOutcome::WriteFailed => {}
+                    }
+                    Ok((outcome, assoc_snap))
+                },
+            )
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+            if let (Some(gate), Some(snap)) = (pr_association, assoc_snap) {
+                let key = canonical_github_pr_key(&snap.repository, snap.pr_number);
+                let assoc_outcome = gate
+                    .associate_github_pr(
+                        runtime,
+                        lody_ports::PullRequestAssociation {
+                            workspace_id: target.workspace_id.clone(),
+                            session_id: target.session_id.clone(),
+                            repo_full_name: snap.repository.clone(),
+                            pr_number: snap.pr_number,
+                            pr_url: canonical_github_pr_url(&snap.repository, snap.pr_number),
+                            branch: target.branch.clone(),
+                            status: effective_pr_status(&snap).to_owned(),
+                        },
+                        &key,
+                        now_ms,
+                    )
+                    .await;
+                if assoc_outcome
+                    == crate::pr_poller_runner::pr_association::AssociationOutcome::Unconfirmed
+                {
+                    gate.record_unconfirmed_attempt(&t_key, now_ms);
+                } else {
+                    gate.clear_unconfirmed_attempt(&t_key);
+                    let deps_ok = Arc::clone(&runtime.deps);
+                    let tk_ok = t_key.clone();
+                    tokio::task::spawn_blocking(move || {
+                        deps_ok
+                            .pr_poller_store
+                            .write_target_last_success(&tk_ok, now_ms)
+                    })
+                    .await
+                    .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+                }
             }
-        }
-        summary.polled += 1;
-        record_next(
-            now_ms.saturating_add(
-                target
-                    .interval_ms
-                    .max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED),
-            ),
-        );
-        if matches!(outcome, ApplyDiscoveryOutcome::Applied { changed: true }) {
-            runtime.wake_workspace_supervisor(&target.workspace_id);
+            summary.polled += 1;
+            record_next(
+                now_ms.saturating_add(interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED)),
+            );
+            if matches!(outcome, ApplyDiscoveryOutcome::Applied { changed: true }) {
+                runtime.wake_workspace_supervisor(&target.workspace_id);
+            }
         }
     }
     Ok(summary)
@@ -1136,7 +1279,7 @@ pub async fn discover_gitlab_branches(
     if instances.is_empty() {
         return Ok(PrPollPassSummary::default());
     }
-    let targets = collect_discovery_targets(runtime, workspace_id, "gitlab").await;
+    let targets = collect_discovery_targets(runtime, workspace_id, "gitlab", now_ms).await;
     if targets.is_empty() {
         return Ok(PrPollPassSummary::default());
     }
@@ -1228,6 +1371,11 @@ async fn discover_gitlab_host(
                     }
                     Err(err) => return Err(err),
                 };
+                let Some(interval_ms) =
+                    discovery_refresh_interval(&t, last_success.is_some(), now_ms)
+                else {
+                    continue;
+                };
                 let cd = match deps.pr_poller_store.read_repo_cooldown(&lane) {
                     Ok(v) => v,
                     Err(err) if err.kind == PortErrorKind::Unavailable => {
@@ -1240,7 +1388,7 @@ async fn discover_gitlab_host(
                     repo_lane: lane.clone(),
                     last_success_at_ms: last_success,
                     last_attempt_at_ms: None,
-                    interval_ms: t.interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED),
+                    interval_ms: interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED),
                     attempt_floor_ms: DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED,
                     repo_cooldown_until_ms: cd.as_ref().map(|c| c.next_retry_at_ms),
                 };
@@ -1249,7 +1397,7 @@ async fn discover_gitlab_host(
                     pre_next = Some(pre_next.map_or(due, |cur| cur.min(due)));
                 }
                 candidates.push(candidate);
-                map.insert(t_key, (t, scope, lane));
+                map.insert(t_key, (t, scope, lane, interval_ms));
             }
             Ok((false, map, candidates, pre_next))
         })
@@ -1276,14 +1424,14 @@ async fn discover_gitlab_host(
         return Ok(summary);
     };
 
-    type RepoGroup = Vec<(String, DiscoveryTarget, String)>;
+    type RepoGroup = Vec<(String, DiscoveryTarget, String, i64)>;
     let mut groups: BTreeMap<(String, String), RepoGroup> = BTreeMap::new();
     for t_key in selected {
-        if let Some((t, scope, lane)) = map.remove(&t_key) {
+        if let Some((t, scope, lane, interval_ms)) = map.remove(&t_key) {
             groups
                 .entry((scope, t.repo_path.clone()))
                 .or_default()
-                .push((t_key, t, lane));
+                .push((t_key, t, lane, interval_ms));
         }
     }
 
@@ -1305,7 +1453,7 @@ async fn discover_gitlab_host(
             record_next(retry_at);
             continue;
         }
-        let mut branches: Vec<String> = items.iter().map(|(_, t, _)| t.branch.clone()).collect();
+        let mut branches: Vec<String> = items.iter().map(|(_, t, _, _)| t.branch.clone()).collect();
         branches.sort();
         branches.dedup();
         let mut outcome = runtime
@@ -1364,7 +1512,7 @@ async fn discover_gitlab_host(
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-        for (t_key, target, _lane) in items {
+        for (t_key, target, _lane, interval_ms) in items {
             let obs_list = by_branch.get(&target.branch).cloned().unwrap_or_default();
             let discovered: Vec<DiscoveredPr> = obs_list
                 .iter()
@@ -1429,11 +1577,7 @@ async fn discover_gitlab_host(
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
             summary.polled += 1;
             record_next(
-                now_ms.saturating_add(
-                    target
-                        .interval_ms
-                        .max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED),
-                ),
+                now_ms.saturating_add(interval_ms.max(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS_SHARED)),
             );
             if matches!(outcome, ApplyDiscoveryOutcome::Applied { changed: true }) {
                 runtime.wake_workspace_supervisor(&target.workspace_id);

@@ -315,7 +315,9 @@ async fn github_branch_discovery_queries_branch_name_links_pr_and_never_queries_
         repo_path: "acme/widget".to_owned(),
         branch: "feat/new-pr".to_owned(),
         local_project_id: None,
-        interval_ms: 60_000,
+        last_message_at_ms: None,
+        is_high_lane: false,
+        has_terminal_current_pr: false,
     });
     assert_eq!(
         poller_store.read_target_last_success(&t_key).unwrap(),
@@ -396,7 +398,9 @@ async fn github_discovery_drops_stale_result_on_inflight_branch_switch_without_s
         repo_path: "acme/widget".to_owned(),
         branch: "feat/old".to_owned(),
         local_project_id: None,
-        interval_ms: 60_000,
+        last_message_at_ms: None,
+        is_high_lane: false,
+        has_terminal_current_pr: false,
     });
     assert_eq!(
         poller_store.read_target_last_success(&old_key).unwrap(),
@@ -439,7 +443,9 @@ fn apply_discovery_respects_unlink_explicit_priority_and_archive() {
         repo_path: "acme/widget".to_owned(),
         branch: "feat/x".to_owned(),
         local_project_id: None,
-        interval_ms: 60_000,
+        last_message_at_ms: None,
+        is_high_lane: false,
+        has_terminal_current_pr: false,
     };
     let out = apply_discovery_results(
         &rt,
@@ -801,7 +807,7 @@ async fn gitlab_bg_poller_starts_immediately_when_new_mr_link_appears() {
         }),
     );
 
-    let bg = crate::gitlab_mr_poller::GitLabBgPoller::default();
+    let bg = crate::pr_poller_runner::PrPollBgRunner::default();
     let scope = crate::TaskScope::root("gl-bg-wake-test");
     let spawner = scope.spawner();
     let wake = Arc::new(tokio::sync::Notify::new());
@@ -849,4 +855,314 @@ async fn gitlab_bg_poller_starts_immediately_when_new_mr_link_appears() {
 
     scope.shutdown(std::time::Duration::from_secs(2)).await;
     server.abort();
+}
+
+#[tokio::test]
+async fn idle_old_and_terminal_sessions_back_off_and_pause_until_activity_moves() {
+    let tmp = TempDir::new().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let client = Arc::new(StubGithubClient {
+        seen_queries: Arc::clone(&seen),
+        results: Arc::new(Mutex::new(Vec::new())),
+        on_call: None,
+    });
+    let (rt, hub, _) = make_runtime(&tmp, client);
+    let ws = WorkspaceId("ws-pacing".to_owned());
+    let now = 1_700_000_000_000i64;
+    let two_days_ago = now - 2 * 24 * 60 * 60_000;
+    let ten_days_ago = now - 10 * 24 * 60 * 60_000;
+
+    seed_session(
+        &hub,
+        &ws,
+        "s-backoff",
+        json!({
+            "machineId": "mach_disc",
+            "userId": "u1",
+            "branchName": "feat/backoff",
+            "lastMessageAt": two_days_ago,
+            "project": { "kind": "github", "repoFullName": "acme/widget" }
+        }),
+    );
+    seed_session(
+        &hub,
+        &ws,
+        "s-stop",
+        json!({
+            "machineId": "mach_disc",
+            "userId": "u1",
+            "branchName": "feat/stop",
+            "lastMessageAt": ten_days_ago,
+            "project": { "kind": "github", "repoFullName": "acme/widget" }
+        }),
+    );
+    seed_session(
+        &hub,
+        &ws,
+        "s-terminal",
+        json!({
+            "machineId": "mach_disc",
+            "userId": "u1",
+            "branchName": "feat/merged",
+            "lastMessageAt": two_days_ago,
+            "project": { "kind": "github", "repoFullName": "acme/widget" },
+            "pullRequests": [{ "url": "https://github.com/acme/widget/pull/1", "status": "merged" }]
+        }),
+    );
+
+    // First pass confirms all three once.
+    let s1 = discover_github_branches(&rt, &ws, now).await.unwrap();
+    assert_eq!(s1.polled, 3);
+    seen.lock().clear();
+
+    // 30 minutes later: none of them should be queried (24h->4h backoff, 7d pause, terminal pause).
+    let s2 = discover_github_branches(&rt, &ws, now + 30 * 60_000)
+        .await
+        .unwrap();
+    assert_eq!(s2.polled, 0);
+    assert!(seen.lock().is_empty());
+
+    // After 4h: only s-backoff runs; s-stop (7d+) and s-terminal stay paused.
+    let s3 = discover_github_branches(&rt, &ws, now + 4 * 60 * 60_000)
+        .await
+        .unwrap();
+    assert_eq!(s3.polled, 1);
+    assert_eq!(
+        *seen.lock(),
+        vec![("acme/widget".to_owned(), "feat/backoff".to_owned())]
+    );
+    seen.lock().clear();
+
+    // New conversation activity (lastMessageAt moves) wakes s-terminal immediately.
+    let mut patch = BTreeMap::new();
+    patch.insert("lastMessageAt".to_owned(), json!(now + 4 * 60 * 60_000 + 1));
+    hub.update_loro_session_meta_fields(&ws, "s-terminal", &patch)
+        .unwrap();
+    let s4 = discover_github_branches(&rt, &ws, now + 4 * 60 * 60_000 + 1_000)
+        .await
+        .unwrap();
+    assert_eq!(s4.polled, 1);
+    assert_eq!(
+        *seen.lock(),
+        vec![("acme/widget".to_owned(), "feat/merged".to_owned())]
+    );
+}
+
+type BatchCallLog = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+
+struct BatchCountingGithubClient {
+    batch_calls: BatchCallLog,
+}
+
+impl GithubPollerClientPort for BatchCountingGithubClient {
+    fn fetch_pull_request(
+        &self,
+        _repo: &str,
+        _pr_number: u64,
+        _token: Option<&str>,
+    ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
+        Err(GithubPollError {
+            kind: "not_found".to_owned(),
+            retry_after_ms: None,
+            message: "unused".to_owned(),
+        })
+    }
+    fn fetch_workflow_runs(
+        &self,
+        _repo: &str,
+        _head_sha: &str,
+        _token: Option<&str>,
+    ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError> {
+        Err(GithubPollError {
+            kind: "not_found".to_owned(),
+            retry_after_ms: None,
+            message: "unused".to_owned(),
+        })
+    }
+    fn discover_pull_requests_by_branches(
+        &self,
+        repository: &str,
+        branches: &[String],
+        _token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        self.batch_calls
+            .lock()
+            .push((repository.to_owned(), branches.to_vec()));
+        let mut out = std::collections::HashMap::new();
+        for b in branches {
+            out.insert(
+                b.clone(),
+                vec![GithubPullRequestSnapshot {
+                    url: format!("https://github.com/{repository}/pull/55"),
+                    repository: repository.to_owned(),
+                    pr_number: 55,
+                    state: "open".to_owned(),
+                    draft: false,
+                    merged: false,
+                    head_sha: "abc".to_owned(),
+                    branch: Some(b.clone()),
+                    head_repository: Some(repository.to_owned()),
+                    updated_at_ms: 1_700_000_005_000,
+                    ci_state: None,
+                    merge_state: None,
+                    queued_for_merge: false,
+                    merge_queue_failure: None,
+                }],
+            );
+        }
+        Ok(out)
+    }
+}
+
+#[tokio::test]
+async fn github_discovery_batches_two_sessions_on_one_repo_into_one_query() {
+    let tmp = TempDir::new().unwrap();
+    let batch_calls = Arc::new(Mutex::new(Vec::new()));
+    let client = Arc::new(BatchCountingGithubClient {
+        batch_calls: Arc::clone(&batch_calls),
+    });
+    let (rt, hub, _) = make_runtime(&tmp, client);
+    let ws = WorkspaceId("ws-batch".to_owned());
+    for (sid, branch) in [("s-1", "feat/a"), ("s-2", "feat/b"), ("s-3", "feat/a")] {
+        seed_session(
+            &hub,
+            &ws,
+            sid,
+            json!({
+                "machineId": "mach_disc",
+                "userId": "u1",
+                "branchName": branch,
+                "project": { "kind": "github", "repoFullName": "acme/widget" }
+            }),
+        );
+    }
+
+    let summary = discover_github_branches(&rt, &ws, 1_700_000_010_000)
+        .await
+        .unwrap();
+    assert_eq!(summary.polled, 3);
+    let calls = batch_calls.lock().clone();
+    assert_eq!(calls.len(), 1, "expected one batched query for the repo");
+    assert_eq!(calls[0].0, "acme/widget");
+    assert_eq!(calls[0].1.len(), 2, "expected deduplicated branches");
+    assert!(calls[0].1.contains(&"feat/a".to_owned()));
+    assert!(calls[0].1.contains(&"feat/b".to_owned()));
+}
+
+struct HangingGithubClient {
+    entered_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+impl GithubPollerClientPort for HangingGithubClient {
+    fn fetch_pull_request(
+        &self,
+        _repo: &str,
+        _pr_number: u64,
+        _token: Option<&str>,
+    ) -> Result<GithubPullRequestSnapshot, GithubPollError> {
+        self.entered_tx.send_replace(true);
+        let mut rx = self.release_rx.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        drop(rt.block_on(rx.wait_for(|&released| released)));
+        Err(GithubPollError {
+            kind: "network".to_owned(),
+            retry_after_ms: None,
+            message: "released".to_owned(),
+        })
+    }
+    fn fetch_workflow_runs(
+        &self,
+        _repo: &str,
+        _head_sha: &str,
+        _token: Option<&str>,
+    ) -> Result<GithubWorkflowRunsSnapshot, GithubPollError> {
+        Err(GithubPollError {
+            kind: "not_found".to_owned(),
+            retry_after_ms: None,
+            message: "unused".to_owned(),
+        })
+    }
+    fn discover_pull_requests_by_branches(
+        &self,
+        _repository: &str,
+        _branches: &[String],
+        _token: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Vec<GithubPullRequestSnapshot>>, GithubPollError>
+    {
+        self.entered_tx.send_replace(true);
+        let mut rx = self.release_rx.clone();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        drop(rt.block_on(rx.wait_for(|&released| released)));
+        Err(GithubPollError {
+            kind: "network".to_owned(),
+            retry_after_ms: None,
+            message: "released".to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn supervisor_loop_does_not_block_on_hanging_github_poller() {
+    let tmp = TempDir::new().unwrap();
+    let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let client = Arc::new(HangingGithubClient {
+        entered_tx,
+        release_rx,
+    });
+    let (rt, hub, _) = make_runtime(&tmp, client);
+    let ws = WorkspaceId("ws-gh-hang".to_owned());
+    seed_session(
+        &hub,
+        &ws,
+        "s-gh-hang",
+        json!({
+            "machineId": "mach_disc",
+            "userId": "u1",
+            "branchName": "feat/hang",
+            "project": { "kind": "github", "repoFullName": "acme/widget" }
+        }),
+    );
+
+    let bg = crate::pr_poller_runner::PrPollBgRunner::default();
+    let scope = crate::TaskScope::root("gh-hang-test");
+    let spawner = scope.spawner();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let now_ms = 1_700_000_000_000;
+
+    // First maybe_start spawns GitHub discovery in background and returns immediately.
+    let first = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        bg.maybe_start(&rt, &ws, &spawner, &wake, now_ms),
+    )
+    .await
+    .expect("maybe_start must not wait on hanging GitHub");
+    assert_eq!(first, None);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        entered_rx.wait_for(|&v| v),
+    )
+    .await
+    .expect("background task entered GitHub client")
+    .expect("watch open");
+
+    // A second supervisor tick while GitHub is still hung returns immediately.
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        bg.maybe_start(&rt, &ws, &spawner, &wake, now_ms + 1_000),
+    )
+    .await
+    .expect("second tick must not block while GitHub hangs");
+    assert_eq!(second, None);
+
+    release_tx.send_replace(true);
+    scope.shutdown(std::time::Duration::from_secs(2)).await;
 }
