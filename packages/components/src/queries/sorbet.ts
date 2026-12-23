@@ -5,7 +5,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useCallback, useMemo } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import type {
   SorbetConfigurePluginEntryInput,
@@ -13,6 +13,7 @@ import type {
   SorbetHostSettingsUpdate,
   SorbetPluginScanResult,
   SorbetPluginsConfig,
+  SorbetScannedPluginEntry,
 } from '@lody/shared/local-machine-rpc';
 
 import type { WorkspaceRuntime } from '@/atoms/runtime';
@@ -485,6 +486,55 @@ type SorbetPluginsMutation =
   | { kind: 'configure-entry'; input: SorbetConfigurePluginEntryInput };
 
 /**
+ * Reconciles a verified `plugins.json` snapshot from the daemon onto the cached
+ * scan result without waiting for a full disk/AST rescan.
+ */
+export function applySorbetPluginsConfig(
+  base: SorbetPluginScanResult,
+  config: SorbetPluginsConfig
+): SorbetPluginScanResult {
+  const nextSources = base.sources.map((source) => {
+    if (source.kind === 'pi-user' && config.discovery?.piUser !== undefined) {
+      return { ...source, enabled: config.discovery.piUser };
+    }
+    if (source.kind === 'pi-workspace' && config.discovery?.piWorkspace !== undefined) {
+      return { ...source, enabled: config.discovery.piWorkspace };
+    }
+    return source;
+  });
+  const sourceEnabledById = new Map(nextSources.map((source) => [source.id, source.enabled]));
+  const workspaceEntries = base.workspace
+    ? config.workspaces?.[base.workspace]?.entries
+    : undefined;
+  const nextEntries = base.entries.map((entry) => {
+    const sourceEnabled = sourceEnabledById.get(entry.sourceId) ?? true;
+    const defaultEnabled = entry.sourceId === 'primary';
+    const globalEntry = config.entries?.[entry.entryId];
+    const workspaceEntry = workspaceEntries?.[entry.entryId];
+    const nextConfigured = workspaceEntry?.enabled ?? globalEntry?.enabled;
+    const nextEntryConfig =
+      workspaceEntry?.config !== undefined ? workspaceEntry.config : globalEntry?.config;
+    const nextEffective =
+      sourceEnabled && entry.status === 'ready' && (nextConfigured ?? defaultEnabled);
+    const updated: SorbetScannedPluginEntry = {
+      ...entry,
+      effectiveEnabled: nextEffective,
+    };
+    if (nextConfigured === undefined) delete updated.configuredEnabled;
+    else updated.configuredEnabled = nextConfigured;
+    if (nextEntryConfig === undefined) delete updated.config;
+    else updated.config = nextEntryConfig;
+    return updated;
+  });
+  return {
+    ...base,
+    config,
+    sources: nextSources,
+    entries: nextEntries,
+  };
+}
+
+/**
  * Optimistically overlays pending plugin configuration mutations onto a scan
  * snapshot without mutating the verified TanStack Query server cache.
  */
@@ -603,6 +653,8 @@ export function useSorbetPluginsQuery(args: {
     select: (mutation) => mutation.state.variables as SorbetPluginsMutation,
   });
 
+  const pendingRescanScopesRef = useRef(new Set<string>());
+
   const mutation = useMutation({
     mutationKey,
     scope: { id: `sorbet-plugins:${workspaceId}:${machineId ?? ''}` },
@@ -610,7 +662,10 @@ export function useSorbetPluginsQuery(args: {
       if (!runtime?.requestLocalSorbetPlugins || !machineId || !pluginsCapable) {
         throw new Error('This machine does not support external plugin configuration');
       }
-      await queryClient.cancelQueries({ queryKey });
+      const targetQueryKey = sorbetQueryKeys.pluginsScan(workspaceId, machineId);
+      const targetMutationKey = sorbetQueryKeys.pluginsMutate(workspaceId, machineId);
+      const targetScopeKey = `${workspaceId}:${machineId}`;
+      await queryClient.cancelQueries({ queryKey: targetQueryKey });
       if (op.kind === 'update-config') {
         const result = await runtime.requestLocalSorbetPlugins(machineId, {
           method: 'sorbet/plugins-config-update',
@@ -619,7 +674,12 @@ export function useSorbetPluginsQuery(args: {
         if (result.type !== 'sorbet/plugins-config-update') {
           throw new Error('Unexpected plugins config update response');
         }
-        return result.config;
+        return {
+          config: result.config,
+          queryKey: targetQueryKey,
+          mutationKey: targetMutationKey,
+          scopeKey: targetScopeKey,
+        };
       }
       const result = await runtime.requestLocalSorbetPlugins(machineId, {
         method: 'sorbet/plugins-entry-configure',
@@ -628,10 +688,34 @@ export function useSorbetPluginsQuery(args: {
       if (result.type !== 'sorbet/plugins-entry-configure') {
         throw new Error('Unexpected plugin entry configure response');
       }
-      return result.config;
+      return {
+        config: result.config,
+        queryKey: targetQueryKey,
+        mutationKey: targetMutationKey,
+        scopeKey: targetScopeKey,
+      };
     },
-    onSettled: () => {
+    onSuccess: (settled, op) => {
+      // Commit the daemon's confirmed `plugins.json` into the scan cache before
+      // this mutation leaves `pending`, preventing snap-back flicker while any
+      // follow-up discovery rescan runs in the background.
+      queryClient.setQueryData<SorbetPluginScanResult>(settled.queryKey, (previous) =>
+        previous ? applySorbetPluginsConfig(previous, settled.config) : previous
+      );
+      if (op.kind === 'update-config') {
+        pendingRescanScopesRef.current.add(settled.scopeKey);
+      }
+      if (
+        pendingRescanScopesRef.current.has(settled.scopeKey) &&
+        queryClient.isMutating({ mutationKey: settled.mutationKey }) <= 1
+      ) {
+        pendingRescanScopesRef.current.delete(settled.scopeKey);
+        void queryClient.invalidateQueries({ queryKey: settled.queryKey });
+      }
+    },
+    onError: () => {
       if (queryClient.isMutating({ mutationKey }) <= 1) {
+        pendingRescanScopesRef.current.delete(`${workspaceId}:${machineId ?? ''}`);
         void queryClient.invalidateQueries({ queryKey });
       }
     },
