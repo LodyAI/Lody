@@ -372,6 +372,12 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn project_history(&self) -> Option<Arc<dyn lody_app::ProjectHistoryPort>> {
+        Some(Arc::new(
+            crate::history_import::service::RuntimeProjectHistory::new(self.clone()),
+        ))
+    }
+
     fn session_fork(&self) -> Option<Arc<dyn lody_app::SessionForkPort>> {
         Some(Arc::new(crate::session_fork::RuntimeSessionFork::new(
             self.clone(),

@@ -266,7 +266,7 @@ pub(crate) async fn handle_project_control(
     let host = ProjectControlHost::from(st.as_ref());
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: None,
+        account_id: crate::project_history_ipc::local_owner(&st, &payload),
     };
     match handle_project_control_inner(host, caller, payload).await {
         Ok(resp) => resp.into_response(),
@@ -1326,6 +1326,15 @@ async fn handle_project_control_inner(
                 }
                 Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/list", &err)),
+            }
+        }
+        "local-project/sync-history"
+        | "local-project/import-history"
+        | "local-project/resolve-history-conflict" => {
+            match crate::project_history_ipc::run(service, caller, &payload).await {
+                Ok(Ok(response)) => Ok(Json(response)),
+                Ok(Err(err)) => Ok(project_control_err_json(&kind, &err)),
+                Err(message) => Err(invalid_request_error(&kind, &message)),
             }
         }
         other => Err(invalid_request_error(

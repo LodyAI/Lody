@@ -9,6 +9,7 @@ mod convert;
 mod hash;
 mod js_text;
 mod plan;
+pub(crate) mod service;
 mod tasks;
 mod tools;
 mod wire;

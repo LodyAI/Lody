@@ -1984,6 +1984,8 @@ mod mcp_remote_dispatch;
 mod mcp_session_read;
 #[path = "assumptions/mcp_tools_extra.rs"]
 mod mcp_tools_extra;
+#[path = "assumptions/project_history.rs"]
+mod project_history;
 #[path = "assumptions/remote_read_sync.rs"]
 mod remote_read_sync;
 #[path = "assumptions/schedulers.rs"]

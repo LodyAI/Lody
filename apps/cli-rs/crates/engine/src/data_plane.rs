@@ -389,6 +389,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectBranchListing": 1,
         "localProjectCreateDirectory": 1,
         "localProjectRemoval": 1,
+        "localProjectHistoryProvider": 1,
         "localProjectFileSearch": 1,
         "localProjectSkillsFingerprint": 1,
         "localFileResources": 1,
@@ -2154,6 +2155,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         session_id: &str,
     ) -> PortResult<lody_ports::LoroSessionControlSnapshot> {
         crate::session_loro::read_loro_session_control(self, workspace_id, session_id)
+    }
+
+    fn read_external_history_cursor(&self, ws: &WorkspaceId, sid: &str) -> PortResult<Value> {
+        crate::session_loro::external_history::read_cursor(self, ws, sid)
     }
 
     fn compare_and_update_diff_stats(

@@ -1,0 +1,55 @@
+//! `/project-control` requests that list, import and refresh a project's agent conversations.
+
+use crate::ipc::ServerState;
+use lody_app::{
+    ApplicationService, PortError, PortErrorKind, PortResult, ProjectHistoryRequest, UserId,
+    VerifiedPrincipal, WorkspaceId,
+};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+fn is_history_request(payload: &Value) -> bool {
+    matches!(
+        payload["type"].as_str().map(str::trim),
+        Some(
+            "local-project/sync-history"
+                | "local-project/import-history"
+                | "local-project/resolve-history-conflict"
+        )
+    )
+}
+
+/// The account of a request from this machine: imported sessions need an owner.
+pub(crate) fn local_owner(st: &ServerState, payload: &Value) -> Option<UserId> {
+    is_history_request(payload).then(|| UserId(st.current_local_user_id()))
+}
+
+/// The answer to `payload`, or its parse error.
+pub(crate) async fn run(
+    service: Arc<dyn ApplicationService>,
+    caller: VerifiedPrincipal,
+    payload: &Value,
+) -> Result<PortResult<Value>, String> {
+    let request: ProjectHistoryRequest =
+        serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
+    let workspace = payload["workspaceId"]
+        .as_str()
+        .map(|id| WorkspaceId(id.to_owned()))
+        .ok_or("workspaceId is required")?;
+    let kind = payload["type"].clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let (workspace, _) =
+            crate::resolve_project_workspace(service.as_ref(), &caller, Some(workspace))?;
+        let user = caller.effective_user_id().cloned().ok_or_else(|| {
+            PortError::new(PortErrorKind::Unauthorized, "requestedByUserId is required")
+        })?;
+        let history = service.project_history().ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "History import is unavailable.")
+        })?;
+        let result = history.run(&workspace, &user, &request)?;
+        Ok(json!({ "ok": true, "type": kind, "result": result }))
+    })
+    .await;
+    Ok(outcome
+        .unwrap_or_else(|error| Err(PortError::new(PortErrorKind::Internal, error.to_string()))))
+}

@@ -327,7 +327,7 @@ pub(crate) fn parse_meta_session_info(
                 .or_else(|| p.get("githubRepoFullName"))
         })
     }));
-    let acp_session_id = non_empty_trimmed_str(fields.get("acpSessionId"));
+    let acp_session_id = external_history::resumable_acp_session_id(fields);
     let history_backend = non_empty_trimmed_str(fields.get("historyBackend"));
     let message_queue_updated_at = fields
         .get("messageQueueUpdatedAt")
@@ -541,6 +541,7 @@ use roost::{
 };
 
 mod admission;
+pub(crate) mod external_history;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
@@ -1359,6 +1360,11 @@ fn mutate_roost_session_entries_locked(
                 doc_guard,
             )
         }
+        // Imports always create Loro histories, in both engines.
+        LoroSessionDocMutation::ImportExternalHistory { .. } => Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "History import needs a Loro session.",
+        )),
     }
 }
 
@@ -1418,6 +1424,7 @@ pub(crate) fn mutate_loro_session_doc(
     if matches!(
         mutation,
         LoroSessionDocMutation::EnsurePreparedHistoryEntries { .. }
+            | LoroSessionDocMutation::ImportExternalHistory { .. }
     ) {
         hub.ensure_room(
             workspace_id,
@@ -1935,6 +1942,22 @@ pub(crate) fn mutate_loro_session_doc(
                     returned_id = Some(id.to_string());
                 }
             }
+        }
+        LoroSessionDocMutation::ImportExternalHistory {
+            expected_turns,
+            replace,
+            turns,
+            cursor,
+            runtime_config,
+        } => {
+            external_history::write(
+                &doc,
+                *expected_turns,
+                *replace,
+                turns,
+                cursor,
+                runtime_config.as_ref(),
+            )?;
         }
     }
 

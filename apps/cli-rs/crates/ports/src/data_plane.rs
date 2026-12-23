@@ -1214,6 +1214,17 @@ pub enum LoroSessionDocMutation {
     EnsurePreparedHistoryEntries {
         entries: Vec<Value>,
     },
+    /// Stores turns imported from an agent with the state the next import compares against.
+    /// Fails when the session no longer has `expected_turns` turns.
+    ImportExternalHistory {
+        expected_turns: usize,
+        /// Drop the turns already there instead of appending to them.
+        replace: bool,
+        turns: Vec<Value>,
+        cursor: Value,
+        /// Model, mode and options in use, and the user turn they belong to.
+        runtime_config: Option<(String, Value)>,
+    },
 }
 
 /// Conditional late-repair request evaluated at the storage write point against current
@@ -1790,6 +1801,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _session_id: &str,
     ) -> PortResult<LoroSessionControlSnapshot> {
         Ok(LoroSessionControlSnapshot::default())
+    }
+
+    /// `externalHistoryCursor` of an imported session, or null.
+    fn read_external_history_cursor(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Value> {
+        Ok(Value::Null)
     }
 
     /// Publish a targeted, non-pausing cancellation only while the admitted
