@@ -124,6 +124,11 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         ledger_head: &[u8; 32],
     ) -> PortResult<bool>;
 
+    /// Returns the local machine's active device identifier from the verified ledger.
+    fn local_machine_device_id(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
+        Ok(None)
+    }
+
     /// Looks up the daemon's 32-byte X-Wing seed for `key_id`, wrapped in `Zeroizing`.
     fn rpc_secret_seed_for_key(
         &self,
@@ -242,6 +247,7 @@ type EpochKeyMap = BTreeMap<(WorkspaceId, u32), Zeroizing<[u8; 32]>>;
 pub struct InMemoryE2eeWorkspaceTrust {
     workspaces: RwLock<BTreeMap<WorkspaceId, E2eeWorkspaceTrustState>>,
     devices: RwLock<BTreeMap<(WorkspaceId, [u8; 32]), E2eeLedgerDeviceRecord>>,
+    local_device_ids: RwLock<BTreeMap<WorkspaceId, [u8; 32]>>,
     ledger_heads: RwLock<BTreeMap<(WorkspaceId, u64), [u8; 32]>>,
     rpc_secret_seeds: RwLock<RpcSecretSeedMap>,
     epoch_keys: RwLock<EpochKeyMap>,
@@ -267,6 +273,13 @@ impl InMemoryE2eeWorkspaceTrust {
         self.devices
             .write()
             .insert((workspace_id, record.device_id), record);
+    }
+
+    /// Registers or updates the local machine's active device identifier for `workspace_id`.
+    pub fn set_local_machine_device_id(&self, workspace_id: WorkspaceId, device_id: [u8; 32]) {
+        self.local_device_ids
+            .write()
+            .insert(workspace_id, device_id);
     }
 
     /// Records a verified ledger position and record hash for `workspace_id`.
@@ -359,6 +372,10 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
             .is_some_and(|expected| expected == ledger_head))
     }
 
+    fn local_machine_device_id(&self, workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
+        Ok(self.local_device_ids.read().get(workspace_id).copied())
+    }
+
     fn rpc_secret_seed_for_key(
         &self,
         workspace_id: &WorkspaceId,
@@ -445,18 +462,34 @@ struct CodeCollabV3Admission {
     device: E2eeLedgerDeviceRecord,
 }
 
+#[derive(Clone)]
+struct GatewayTrustRef(Arc<dyn E2eeWorkspaceTrustPort>);
+
+impl std::fmt::Debug for GatewayTrustRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GatewayTrustRef(..)")
+    }
+}
+
 /// Verified identity and policy context produced by [`E2eeRemoteRpcGateway`].
 #[derive(Debug, Clone)]
 pub struct AuthorizedRemoteE2eeRequest {
     code_collab_v3: Option<Box<CodeCollabV3Admission>>,
     pub request_id: String,
     pub requester_transport_key_hex: String,
+    fork_trust: Option<GatewayTrustRef>,
     pub principal: VerifiedPrincipal,
     pub policy: E2eeRpcPolicy,
     pub target: E2eeFeatureTarget,
     pub caller_is_owner: bool,
     pub sharing_reason: MachineExecutionAllowReason,
     pub sorbet_config_id: Option<String>,
+}
+
+impl AuthorizedRemoteE2eeRequest {
+    pub(crate) fn trust_port(&self) -> Option<&Arc<dyn E2eeWorkspaceTrustPort>> {
+        self.fork_trust.as_ref().map(|r| &r.0)
+    }
 }
 
 /// Executes a business RPC after the gateway has authenticated the device and applied policy.
@@ -1558,6 +1591,7 @@ impl E2eeRemoteRpcGateway {
             code_collab_v3,
             request_id: request.request_id.clone(),
             requester_transport_key_hex,
+            fork_trust: Some(GatewayTrustRef(Arc::clone(&trust))),
             principal,
             policy,
             target,

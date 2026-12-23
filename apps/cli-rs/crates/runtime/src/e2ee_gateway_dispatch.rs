@@ -1,9 +1,11 @@
 #[path = "e2ee_gateway_dispatch_ext.rs"]
 mod ext;
+#[path = "e2ee_gateway_dispatch_fork_conflicts.rs"]
+mod fork_conflicts;
 
 pub use ext::E2eeLocalProjectControlPort;
 
-use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
+use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor, E2eeWorkspaceTrustPort};
 use async_trait::async_trait;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, CodeCollabCallContext,
@@ -50,8 +52,9 @@ struct DispatchContext {
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
     acp_interactions: Arc<crate::e2ee_acp_interaction::E2eeAcpInteractionStore>,
-    envelope_request_id: String,
-    requester_transport_key_hex: String,
+    envelope_request_id: Option<String>,
+    requester_transport_key_hex: Option<String>,
+    trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -106,17 +109,12 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
-        let fallback_key = match principal {
-            VerifiedPrincipal::EncryptedMember {
-                device_pubkey_hex, ..
-            } => device_pubkey_hex.as_str(),
-            _ => "",
-        };
         self.execute_inner(
             principal,
             CodeCollabAccess::Member,
-            "0123456789abcdef0123456789abcdef",
-            fallback_key,
+            None,
+            None,
+            None,
             workspace_id,
             method,
             params,
@@ -148,8 +146,9 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             &authorized.principal,
             access,
-            &authorized.request_id,
-            &authorized.requester_transport_key_hex,
+            Some(&authorized.request_id),
+            Some(&authorized.requester_transport_key_hex),
+            authorized.trust_port().cloned(),
             workspace_id,
             method,
             params,
@@ -164,8 +163,9 @@ impl DaemonE2eeBusinessRpcExecutor {
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
-        envelope_request_id: &str,
-        requester_transport_key_hex: &str,
+        envelope_request_id: Option<&str>,
+        requester_transport_key_hex: Option<&str>,
+        trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
         method: &str,
         params: &Value,
@@ -175,8 +175,8 @@ impl DaemonE2eeBusinessRpcExecutor {
         let local_project_control = self.local_project_control.as_ref().map(Arc::clone);
         let agent_config_exchanges = Arc::clone(&self.agent_config_exchanges);
         let acp_interactions = Arc::clone(&self.acp_interactions);
-        let envelope_request_id = envelope_request_id.to_string();
-        let requester_transport_key_hex = requester_transport_key_hex.to_string();
+        let envelope_request_id = envelope_request_id.map(str::to_string);
+        let requester_transport_key_hex = requester_transport_key_hex.map(str::to_string);
         let machine_id = self.machine_id.clone();
         let data_dir = self.data_dir.clone();
         let principal = principal.clone();
@@ -193,6 +193,7 @@ impl DaemonE2eeBusinessRpcExecutor {
                     acp_interactions,
                     envelope_request_id,
                     requester_transport_key_hex,
+                    trust,
                     machine_id,
                     data_dir,
                 },
@@ -383,6 +384,13 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/list-fork-conflicts" => fork_conflicts::handle_machine_list_fork_conflicts(
+            context.trust.as_ref(),
+            !matches!(access, CodeCollabAccess::Member),
+            workspace_id,
+            params,
+        ),
+        "machine/resolve-fork-claim" => fork_conflicts::handle_machine_resolve_fork_claim(params),
         "machine/agent-config" => ext::handle_machine_agent_config(
             &context.service,
             context.agent_config_exchanges.as_ref(),
@@ -409,16 +417,51 @@ fn dispatch(
                 "success": success,
             }))
         }
-        "machine/acp-interaction" => context.acp_interactions.handle(
-            &context.service,
-            principal,
-            workspace_id,
-            &context.machine_id,
-            &context.envelope_request_id,
-            &context.requester_transport_key_hex,
-            params,
-        ),
+        "machine/acp-interaction" => {
+            let (Some(envelope_request_id), Some(requester_transport_key_hex)) = (
+                context.envelope_request_id.as_deref(),
+                context.requester_transport_key_hex.as_deref(),
+            ) else {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_acp_invalid_context",
+                ));
+            };
+            context.acp_interactions.handle(
+                &context.service,
+                principal,
+                workspace_id,
+                &context.machine_id,
+                envelope_request_id,
+                requester_transport_key_hex,
+                params,
+            )
+        }
+        "machine/git-host-control" => {
+            context
+                .service
+                .control_machine_git_host(principal, workspace_id, params.clone())
+        }
+        "machine/memory" => {
+            if params
+                .get("providerId")
+                .and_then(Value::as_str)
+                .is_some_and(crate::memory_providers::is_local_only_memory_provider)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    "e2ee_feature_unavailable",
+                ));
+            }
+            context
+                .service
+                .memory_provider_rpc(principal, workspace_id, false, params)
+        }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/session-create" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "plugin_session_create_unavailable",
+        )),
         "file/preview"
         | "file/download-chunk"
         | "code-collab/open-current-diff"
@@ -1575,8 +1618,9 @@ mod tests {
             acp_interactions: Arc::new(
                 crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
             ),
-            envelope_request_id: "0123456789abcdef0123456789abcdef".to_string(),
-            requester_transport_key_hex: "ab".repeat(32),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };
@@ -1608,5 +1652,81 @@ mod tests {
         )
         .expect("owner must succeed");
         assert_eq!(owner_ok, json!({ "success": true, "configId": "pi-1" }));
+    }
+
+    struct MemoryOnlyService;
+    impl ApplicationService for MemoryOnlyService {
+        fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
+            Err(PortError::capability_unavailable("unused"))
+        }
+        fn memory_provider_rpc(
+            &self,
+            _: &VerifiedPrincipal,
+            _: &WorkspaceId,
+            relayed: bool,
+            params: &Value,
+        ) -> PortResult<Value> {
+            Ok(json!({
+                "type": "machine/memory",
+                "status": "ready",
+                "memories": [],
+                "relayed": relayed,
+                "providerId": params["providerId"],
+            }))
+        }
+    }
+
+    #[test]
+    fn machine_memory_refuses_local_only_providers_and_allows_nowledge_mem() {
+        let ctx = || DispatchContext {
+            service: Arc::new(MemoryOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_1".to_string());
+
+        for (provider_id, action) in [
+            ("everme", "list"),
+            ("everme", "signIn"),
+            ("everme", "install"),
+            ("powercontext", "list"),
+            ("powercontext", "connect"),
+        ] {
+            let err = dispatch(
+                ctx(),
+                &principal,
+                CodeCollabAccess::Owner,
+                &ws,
+                "machine/memory",
+                &json!({ "action": action, "providerId": provider_id }),
+            )
+            .expect_err("local-only account memory provider must be refused on encrypted ingress");
+            assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+            assert_eq!(err.message(), "e2ee_feature_unavailable");
+        }
+
+        let allowed = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            &ws,
+            "machine/memory",
+            &json!({ "action": "list", "providerId": "nowledge-mem" }),
+        )
+        .expect("nowledge-mem must be allowed on encrypted ingress");
+        assert_eq!(allowed["status"], "ready");
+        assert_eq!(allowed["providerId"], "nowledge-mem");
     }
 }

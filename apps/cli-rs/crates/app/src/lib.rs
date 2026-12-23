@@ -1427,6 +1427,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("cloudProviderCheck"))
     }
+    /// Handles `machine/memory` RPCs (local, E2EE, or relayed over plaintext Streams).
+    fn memory_provider_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _relayed: bool,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("memoryProviders"))
+    }
     fn refresh_acp_capabilities(
         &self,
         _caller: &VerifiedPrincipal,
@@ -1732,6 +1742,16 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
+    /// Executes machine-scoped Git host control operations (`machine/git-host-control`).
+    fn control_machine_git_host(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("gitHostControl"))
+    }
+
     /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
     fn today_read(
         &self,
@@ -1752,6 +1772,28 @@ pub trait ApplicationService: Send + Sync {
         _args: Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("lody_today_edit"))
+    }
+
+    /// Dispatches a `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+
+    /// Dispatches a local CLI `POST /plugin/control` request through the lazy plugin worker.
+    fn plugin_control_http(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _body: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
     }
 
     /// Submits concise product feedback from an MCP agent session (`lody_feedback`).

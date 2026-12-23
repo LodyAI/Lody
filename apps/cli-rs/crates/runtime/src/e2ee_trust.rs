@@ -341,6 +341,12 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         }))
     }
 
+    fn local_machine_device_id(&self, workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
+        Ok(self
+            .current_context(workspace_id)?
+            .map(|context| context.local_device_id))
+    }
+
     fn rpc_secret_seed_for_key(
         &self,
         workspace_id: &WorkspaceId,

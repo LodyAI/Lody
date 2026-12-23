@@ -201,16 +201,11 @@ impl CloudCoordinator {
         let Some(on_restart) = on_restart else {
             return fail("error", "Machine restart is not available in this process.");
         };
-        if params
+        let restore_machine_id = params
             .get("restoreMachineId")
             .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return fail(
-                "error",
-                "Remote machine identity restore is not supported by the Rust daemon.",
-            );
-        }
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let Some(requester_user_id) = params["requesterUserId"].as_str().filter(|s| !s.is_empty())
         else {
             return fail("error", "Missing requesterUserId.");
@@ -220,6 +215,23 @@ impl CloudCoordinator {
         };
         if request_id.is_empty() {
             return fail("error", "Missing requestId.");
+        }
+        if let Some(target_mid) = restore_machine_id {
+            if requester_user_id != self.cloud_user_id.lock().as_str() {
+                return fail(
+                    "unauthorized",
+                    "Only the signed-in daemon owner can restore its machine identity.",
+                );
+            }
+            if target_mid == mid.as_str() {
+                return fail("error", "Choose a different machine identity.");
+            }
+            if !self.active_session_presence.lock().is_empty() {
+                return fail(
+                    "error",
+                    "Stop all tasks on this daemon before restoring its identity.",
+                );
+            }
         }
         if pending_restart.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return fail(
@@ -232,19 +244,23 @@ impl CloudCoordinator {
             "{}/api/machine-lifecycle/verify",
             cfg.auth_base_url.trim_end_matches('/')
         );
+        let mut verify_body = json!({
+            "workspaceId": link.workspace_id,
+            "machineId": mid,
+            "action": "restart",
+            "requesterUserId": requester_user_id,
+            "requestId": request_id,
+            "requestToken": request_token,
+        });
+        if let Some(target_mid) = restore_machine_id {
+            verify_body["restoreMachineId"] = Value::String(target_mid.to_string());
+        }
         let resp = match self
             .current_convex()
             .http_client()
             .post(url)
             .bearer_auth(&cfg.credentials.token)
-            .json(&json!({
-                "workspaceId": link.workspace_id,
-                "machineId": mid,
-                "action": "restart",
-                "requesterUserId": requester_user_id,
-                "requestId": request_id,
-                "requestToken": request_token,
-            }))
+            .json(&verify_body)
             .timeout(Duration::from_secs(15))
             .send()
             .await
@@ -282,6 +298,75 @@ impl CloudCoordinator {
                 "error",
                 "Machine lifecycle verification returned an invalid response.",
             );
+        }
+        if let Some(target_mid) = restore_machine_id {
+            if parsed["requestId"].as_str() != Some(request_id)
+                || parsed["restoreMachineId"].as_str() != Some(target_mid)
+            {
+                pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                return fail(
+                    "error",
+                    "The server did not confirm this identity restore reservation.",
+                );
+            }
+            if !self.active_session_presence.lock().is_empty() {
+                pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                return fail(
+                    "error",
+                    "Stop all tasks on this daemon before restoring its identity.",
+                );
+            }
+            let intent = crate::identity_restore::MachineIdentityRestoreIntent {
+                workspace_id: link.workspace_id.clone(),
+                source_machine_id: mid.clone(),
+                target_machine_id: target_mid.to_string(),
+                request_id: request_id.to_string(),
+                requester_user_id: requester_user_id.to_string(),
+            };
+            let data_dir = self.ctx.data_dir.clone();
+            let prepared = tokio::task::spawn_blocking(move || {
+                crate::identity_restore::prepare_machine_identity_restore(&data_dir, &intent)
+            })
+            .await;
+            match prepared {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return fail(
+                        "already_pending",
+                        "This identity restore is already pending.",
+                    );
+                }
+                Ok(Err(err)) => {
+                    pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return fail("error", &err);
+                }
+                Err(err) => {
+                    pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return fail("error", &err.to_string());
+                }
+            }
+            if !self.active_session_presence.lock().is_empty() {
+                let data_dir = self.ctx.data_dir.clone();
+                let req_id = request_id.to_string();
+                if let Err(err) = tokio::task::spawn_blocking(move || {
+                    crate::identity_restore::cancel_prepared_machine_identity_restore(
+                        &data_dir, &req_id,
+                    )
+                })
+                .await
+                {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "failed to join restore intent cancellation task"
+                    );
+                }
+                pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                return fail(
+                    "error",
+                    "The daemon started another task. Stop all tasks and retry recovery.",
+                );
+            }
         }
         (
             json!({
@@ -421,13 +506,15 @@ mod tests {
                         if status != StatusCode::OK {
                             return (status, Json(json!({ "error": "denied" })));
                         }
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "valid": true,
-                                "requesterUserId": body["requesterUserId"],
-                            })),
-                        )
+                        let mut resp = json!({
+                            "valid": true,
+                            "requesterUserId": body["requesterUserId"],
+                        });
+                        if let Some(restore_id) = body.get("restoreMachineId") {
+                            resp["requestId"] = body["requestId"].clone();
+                            resp["restoreMachineId"] = restore_id.clone();
+                        }
+                        (StatusCode::OK, Json(resp))
                     },
                 ),
             )
@@ -672,6 +759,91 @@ mod tests {
             "requesterUserId": "u_owner",
         }));
         assert_eq!(daemon_upgrade["disposition"], "unsupported_install");
+
+        // 6. Machine identity restore writes intent, refuses active session/foreign user, and restarts.
+        std::fs::write(
+            tmp.path().join("credentials.json"),
+            serde_json::to_string_pretty(&json!({
+                "version": 3,
+                "token": "tok_bug",
+                "user": { "id": "u_owner" },
+                "machine": { "machineId": "m_1", "machineName": "Host" },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        coord
+            .session
+            .remote_lifecycle()
+            .2
+            .store(false, Ordering::SeqCst);
+        coord
+            .session
+            .set_remote_lifecycle("daemon", Some(Arc::new(|| {})));
+        // Foreign requester refused.
+        let (foreign_restore, foreign_hook) = coord
+            .handle_machine_restart(
+                &link,
+                &json!({
+                    "requestId": "r-restore-foreign",
+                    "requesterUserId": "u_other",
+                    "requestToken": "rt_f",
+                    "restoreMachineId": "m_old",
+                }),
+            )
+            .await;
+        assert_eq!(foreign_restore["disposition"], "unauthorized");
+        assert!(foreign_hook.is_none());
+
+        // Active session refused.
+        coord.active_session_presence.lock().insert(
+            ("ws_1".to_string(), "s_1".to_string()),
+            json!({ "type": "running" }),
+        );
+        let (busy_restore, busy_hook) = coord
+            .handle_machine_restart(
+                &link,
+                &json!({
+                    "requestId": "r-restore-busy",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_b",
+                    "restoreMachineId": "m_old",
+                }),
+            )
+            .await;
+        assert_eq!(busy_restore["success"], false);
+        assert!(busy_hook.is_none());
+        coord.active_session_presence.lock().clear();
+
+        // Owner with idle daemon writes machine-identity-restore.json and returns restart hook.
+        let (restore_ok, restore_hook) = coord
+            .handle_machine_restart(
+                &link,
+                &json!({
+                    "requestId": "r-restore-ok",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_ok",
+                    "restoreMachineId": "m_old",
+                }),
+            )
+            .await;
+        assert_eq!(restore_ok["success"], true, "restore_ok={restore_ok}");
+        assert_eq!(restore_ok["disposition"], "accepted");
+        assert!(restore_hook.is_some());
+        let intent: Value = serde_json::from_str(
+            &std::fs::read_to_string(tmp.path().join("machine-identity-restore.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            intent,
+            json!({
+                "workspaceId": "ws_1",
+                "sourceMachineId": "m_1",
+                "targetMachineId": "m_old",
+                "requestId": "r-restore-ok",
+                "requesterUserId": "u_owner",
+            })
+        );
 
         root_cancel.cancel();
         server.abort();

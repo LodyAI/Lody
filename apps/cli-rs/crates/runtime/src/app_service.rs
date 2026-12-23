@@ -1,3 +1,5 @@
+#[path = "git_hosts/mod.rs"]
+pub mod git_hosts;
 #[path = "mcp_feedback_runtime.rs"]
 mod mcp_feedback_runtime;
 #[path = "mcp_simulator_runtime.rs"]
@@ -155,6 +157,87 @@ impl ApplicationService for DaemonRuntime {
         auth: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<Value> {
         self.provider_rpc(ws, method, params, host, binary, auth)
+    }
+
+    fn memory_provider_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        relayed: bool,
+        params: &Value,
+    ) -> PortResult<Value> {
+        let registry = self.memory_providers_registry();
+        let host: Option<Arc<dyn crate::memory_providers::MemoryProviderHost>> =
+            self.data_plane.as_ref().map(|dp| {
+                let runtime = self.clone();
+                let caller_owned = caller.clone();
+                let ws_owned = workspace_id.clone();
+                let mid = self.deps.machine_id.0.clone();
+                let dp_for_unselect = Arc::clone(dp);
+                let unselect_fn: crate::memory_providers::UnselectPiExtensionsFn =
+                    Arc::new(move |paths: &[String]| {
+                        let dropped: std::collections::HashSet<&str> =
+                            paths.iter().map(String::as_str).collect();
+                        let configs =
+                            dp_for_unselect.list_machine_agent_configs(&ws_owned, &mid)?;
+                        for mut cfg in configs {
+                            if cfg.get("agentType").and_then(Value::as_str) != Some("pi") {
+                                continue;
+                            }
+                            let Some(selected) = cfg
+                                .get("runtimeOverrides")
+                                .and_then(|o| o.get("piExtensions"))
+                                .and_then(Value::as_array)
+                            else {
+                                continue;
+                            };
+                            let kept: Vec<Value> = selected
+                                .iter()
+                                .filter(|v| v.as_str().is_none_or(|path| !dropped.contains(path)))
+                                .cloned()
+                                .collect();
+                            if kept.len() == selected.len() {
+                                continue;
+                            }
+                            if let Some(overrides) = cfg
+                                .get_mut("runtimeOverrides")
+                                .and_then(Value::as_object_mut)
+                            {
+                                if kept.is_empty() {
+                                    overrides.remove("piExtensions");
+                                } else {
+                                    overrides
+                                        .insert("piExtensions".to_string(), Value::Array(kept));
+                                }
+                                if overrides.is_empty()
+                                    && let Some(obj) = cfg.as_object_mut()
+                                {
+                                    obj.remove("runtimeOverrides");
+                                }
+                            }
+                            machine_agent_config::control_machine_agent_config(
+                                &runtime,
+                                &caller_owned,
+                                &ws_owned,
+                                serde_json::json!({
+                                    "action": "upsert",
+                                    "config": cfg,
+                                }),
+                            )?;
+                        }
+                        Ok(())
+                    });
+                Arc::new(crate::memory_providers::WorkspaceMemoryProviderHost::new(
+                    Arc::clone(dp),
+                    workspace_id.clone(),
+                    self.deps.machine_id.0.clone(),
+                    unselect_fn,
+                )) as Arc<dyn crate::memory_providers::MemoryProviderHost>
+            });
+        let params_owned = params.clone();
+        self.block_on_sync("tokio runtime unavailable for machine/memory", async move {
+            Ok(registry.handle_request(&params_owned, relayed, host).await)
+        })
     }
 
     fn list_machine_pi_extensions(
@@ -540,6 +623,61 @@ impl ApplicationService for DaemonRuntime {
         self.request_preview(caller, ws, method, params)
     }
 
+    fn plugin_machine_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot invoke plugin RPCs",
+            ));
+        }
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_machine_rpc(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            !caller.is_remote(),
+            scope_grant,
+            method,
+            params,
+        )
+    }
+
+    fn plugin_control_http(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        body: &Value,
+    ) -> PortResult<Value> {
+        if caller.is_remote() || matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "only local host may call /plugin/control",
+            ));
+        }
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_plugin_control(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            body,
+        )
+    }
+
     fn revoke_preview_candidate(
         &self,
         _caller: &VerifiedPrincipal,
@@ -705,9 +843,99 @@ impl ApplicationService for DaemonRuntime {
             params,
         )
     }
+
+    fn control_machine_git_host(
+        &self,
+        caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        let data_dir = match self.project_catalog_data_dir.clone() {
+            Some(dir) => dir,
+            None => lody_env::HostEnv::from_process()
+                .map(|env| env.data_dir)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("Lody data directory is not configured: {err}"),
+                    )
+                })?,
+        };
+        let service = git_host_service_for_dir(data_dir, Arc::clone(&self.deps.clock));
+        let local_projects = match self.query(caller, AppQuery::ListProjects {}) {
+            Ok(AppResponse::ProjectsListed { projects }) => projects
+                .into_iter()
+                .map(|p| git_hosts::types::LocalProjectDiscoveryHint {
+                    name: p.name,
+                    root_path: p.root_path.display().to_string(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.block_on_sync(
+            "tokio runtime unavailable for git-host-control",
+            async move {
+                Ok(service
+                    .execute_control_operation(params, &local_projects)
+                    .await)
+            },
+        )
+    }
+}
+
+fn git_host_service_for_dir(
+    data_dir: std::path::PathBuf,
+    clock: Arc<dyn ClockPort>,
+) -> Arc<git_hosts::GitHostService> {
+    static SERVICES: std::sync::OnceLock<
+        parking_lot::Mutex<
+            std::collections::HashMap<std::path::PathBuf, Arc<git_hosts::GitHostService>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let map = SERVICES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock();
+    Arc::clone(
+        guard
+            .entry(data_dir.clone())
+            .or_insert_with(|| Arc::new(git_hosts::GitHostService::new(data_dir, clock))),
+    )
 }
 
 impl DaemonRuntime {
+    pub(crate) fn memory_providers_registry(
+        &self,
+    ) -> Arc<crate::memory_providers::MemoryProviderRegistry> {
+        Arc::clone(self.memory_providers.get_or_init(|| {
+            Arc::new(crate::memory_providers::MemoryProviderRegistry::production(
+                self.project_catalog_data_dir.as_deref(),
+                Arc::clone(&self.deps.clock),
+            ))
+        }))
+    }
+
+    pub(crate) fn block_on_sync<T>(
+        &self,
+        unavailable_msg: &str,
+        fut: impl std::future::Future<Output = PortResult<T>>,
+    ) -> PortResult<T> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(fut)
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "single-threaded tokio runtime cannot block_in_place",
+                ))
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(fut)
+        } else {
+            Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
+        }
+    }
+
     pub(crate) fn resolve_project_root_for_query(
         &self,
         workspace_id: &WorkspaceId,

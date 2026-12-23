@@ -250,7 +250,7 @@ fn resolve_socket_paths(data_dir: &Path, home_dir: &Path) -> io::Result<(PathBuf
 pub(crate) struct ServerState {
     pub(crate) service: Arc<dyn ApplicationService>,
     pub(crate) mcp_dispatcher: Arc<crate::mcp_http::McpDispatcher>,
-    data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
+    pub(crate) data_plane: Option<crate::data_plane::DataPlaneBroadcaster>,
     pub(crate) machine_id: String,
     pub(crate) local_user_id: Arc<parking_lot::RwLock<String>>,
     pub(crate) data_dir: PathBuf,
@@ -898,6 +898,12 @@ async fn handle_session_control(
                 &payload,
             )
             .await
+        }
+        "today/asset-store-local" => {
+            crate::today_assets_ipc::handle_today_asset_store_local(&st, &headers, &payload).await
+        }
+        "today/asset-resolve-local" => {
+            crate::today_assets_ipc::handle_today_asset_resolve_local(&st, &headers, &payload).await
         }
         "session/attachment-prepare" => {
             crate::attachments_ipc::handle_session_attachment_prepare(
@@ -2888,7 +2894,7 @@ async fn serve_local_daemon_inner(
     Ok(())
 }
 
-fn build_control_router(shared: Arc<ServerState>) -> Router {
+pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
     Router::new()
         .route("/daemon-shutdown", post(handle_daemon_shutdown))
         .route(
@@ -2902,6 +2908,10 @@ fn build_control_router(shared: Arc<ServerState>) -> Router {
         .route(
             "/machine-rpc",
             post(crate::machine_rpc_ipc::handle_machine_rpc),
+        )
+        .route(
+            "/plugin/control",
+            post(crate::machine_rpc_ipc::handle_plugin_control),
         )
         .route(
             "/machine-rpc-proxy",

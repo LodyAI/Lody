@@ -73,6 +73,9 @@ pub(crate) fn merge_agent_spawn_env(
         }
     }
     host_env.extend(resolved_env);
+    if let Some(home) = lody_env::home_dir() {
+        crate::memory_providers::everme_node::append_everme_node_to_path(&mut host_env, &home);
+    }
     host_env
 }
 

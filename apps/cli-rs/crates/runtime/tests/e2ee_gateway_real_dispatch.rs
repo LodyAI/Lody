@@ -1063,3 +1063,202 @@ async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
         vec![("prompt-1".to_string(), "secret-token-xyz".to_string())]
     );
 }
+
+#[tokio::test]
+async fn fork_conflict_rpcs_return_empty_list_owner_code_and_not_found() {
+    use lody_agent::UnavailableSorbetControl;
+    use lody_app::RemoteE2eeRpcEnvelope;
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{ClockPort, DataPlaneSyncPort, EnginePort, VirtualClock};
+    use lody_runtime::{
+        DaemonStoreMirrorSink, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway,
+        E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
+    };
+    use loro_e2ee_core::ProtocolProfile;
+    use parking_lot::RwLock;
+
+    let machine_id = MachineId("machine-fork".to_string());
+    let ws = WorkspaceId("workspace-fork".to_string());
+    let plaintext_ws = WorkspaceId("workspace-plain".to_string());
+    let genesis = [0xA1u8; 32];
+    let machine_device_id = [0xB1u8; 32];
+    let owner_mem = hex::encode([0xC1u8; 16]);
+    let member_mem = hex::encode([0xC2u8; 16]);
+    let owner_device_id = [0x21u8; 32];
+    let member_device_id = [0x22u8; 32];
+
+    let hub = LoroEngineHub::in_memory(machine_id.clone());
+    hub.configure_workspace_e2ee(&ws, genesis, [0x09u8; 32], &[])
+        .expect("configure encrypted workspace");
+    let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+    trust.set_workspace_trust(E2eeWorkspaceTrustState {
+        workspace_id: ws.clone(),
+        genesis,
+        owner_membership_id: owner_mem.clone(),
+        generation: hex::encode([0xD1u8; 32]),
+        protocol_profile: ProtocolProfile::lody_v1(),
+    });
+    trust.set_local_machine_device_id(ws.clone(), machine_device_id);
+    for (device_id, membership_id, user_id, is_owner) in [
+        (owner_device_id, &owner_mem, "u-owner", true),
+        (member_device_id, &member_mem, "u-member", false),
+    ] {
+        trust.upsert_device(
+            ws.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id,
+                membership_id: membership_id.clone(),
+                user_id: UserId(user_id.to_string()),
+                is_owner,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: vec![0x04; 97],
+            },
+        );
+    }
+
+    let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+    let service = Arc::new(RecordingService { calls });
+    let executor = Arc::new(DaemonE2eeBusinessRpcExecutor::new(
+        service,
+        None,
+        machine_id.clone(),
+        None,
+    ));
+
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let data_plane = Arc::new(RwLock::new(Some(hub as Arc<dyn DataPlaneSyncPort>)));
+    let mirror = Arc::new(DaemonStoreMirrorSink::new(
+        machine_id.clone(),
+        Arc::clone(&clock),
+        Arc::new(RwLock::new(Default::default())),
+        Arc::clone(&data_plane),
+        Arc::new(RwLock::new(None)),
+    ));
+    let gateway = E2eeRemoteRpcGateway::new(
+        machine_id.clone(),
+        clock,
+        engine,
+        data_plane,
+        Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>,
+        Arc::new(UnavailableSorbetControl),
+        mirror,
+    );
+    gateway.set_business_rpc_executor(Arc::clone(&executor) as Arc<dyn E2eeBusinessRpcExecutor>);
+
+    let call = |workspace_id: &WorkspaceId,
+                req_num: u8,
+                method: &str,
+                params: serde_json::Value,
+                device_id: [u8; 32]| {
+        let gw = &gateway;
+        let env = RemoteE2eeRpcEnvelope {
+            workspace_id: workspace_id.clone(),
+            machine_id: machine_id.clone(),
+            request_id: format!("{req_num:032x}"),
+            method: method.to_string(),
+            params,
+            requester_device_id_hex: hex::encode(device_id),
+            e2ee_intent: None,
+        };
+        async move {
+            let auth = gw.authorize_feature_request_async(&env).await?;
+            gw.execute_authorized_async(&auth, env).await
+        }
+    };
+
+    // Owner receives empty list with the real targetMachineDeviceId.
+    let empty = call(
+        &ws,
+        1,
+        "machine/list-fork-conflicts",
+        json!({}),
+        owner_device_id,
+    )
+    .await
+    .expect("empty list succeeds for owner");
+    assert_eq!(
+        empty,
+        json!({
+            "type": "machine/list-fork-conflicts",
+            "workspaceId": ws.0,
+            "genesis": hex::encode(genesis),
+            "targetMachineDeviceId": hex::encode(machine_device_id),
+            "conflicts": [],
+        })
+    );
+
+    // Shared member receives e2ee_machine_not_owned on ownerOnly list-fork-conflicts.
+    let member_list_err = call(
+        &ws,
+        2,
+        "machine/list-fork-conflicts",
+        json!({}),
+        member_device_id,
+    )
+    .await
+    .expect_err("shared member must be rejected");
+    assert_eq!(member_list_err.kind, PortErrorKind::Forbidden);
+    assert_eq!(member_list_err.message, "e2ee_machine_not_owned");
+
+    // Plaintext workspace is refused on both methods.
+    for (req_num, method, params) in [
+        (3u8, "machine/list-fork-conflicts", json!({})),
+        (
+            4u8,
+            "machine/resolve-fork-claim",
+            json!({ "envelopeHex": "00" }),
+        ),
+    ] {
+        let err = call(&plaintext_ws, req_num, method, params, owner_device_id)
+            .await
+            .expect_err("plaintext workspace must refuse fork-conflict RPC");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+
+    // Resolve returns not-found without decoding/verifying the envelope, and keeps permission checks.
+    let unshared_err = call(
+        &ws,
+        5,
+        "machine/resolve-fork-claim",
+        json!({ "envelopeHex": "deadbeef" }),
+        member_device_id,
+    )
+    .await
+    .expect_err("unshared member must be denied by MachineSharingV4");
+    assert_eq!(unshared_err.kind, PortErrorKind::Forbidden);
+
+    let resolved = call(
+        &ws,
+        6,
+        "machine/resolve-fork-claim",
+        json!({ "envelopeHex": "deadbeef" }),
+        owner_device_id,
+    )
+    .await
+    .expect("resolve returns not-found");
+    assert_eq!(
+        resolved,
+        json!({
+            "type": "machine/resolve-fork-claim",
+            "outcome": "not-found",
+            "pendingOwnerConflicts": 0,
+            "resumed": false,
+        })
+    );
+
+    // Malformed envelopeHex is still rejected.
+    let bad_hex = call(
+        &ws,
+        7,
+        "machine/resolve-fork-claim",
+        json!({ "envelopeHex": "ABCD" }),
+        owner_device_id,
+    )
+    .await
+    .expect_err("uppercase hex must be rejected");
+    assert_eq!(bad_hex.kind, PortErrorKind::InvalidInput);
+    assert_eq!(bad_hex.message, "invalid-format");
+}
