@@ -628,6 +628,10 @@ pub enum AcpInboundEvent {
     MessageChunk {
         text: String,
     },
+    PhasedMessageChunk {
+        text: String,
+        phase: String,
+    },
     ThoughtChunk {
         text: String,
     },

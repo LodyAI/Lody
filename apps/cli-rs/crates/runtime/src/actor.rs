@@ -397,11 +397,14 @@ impl AcpEventSink for ActorAcpSink {
         let generation = Generation(self.active_generation.load(Ordering::SeqCst));
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let mapped = match event {
-            AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
-                generation,
-                text,
-                observed_at_ms: now_ms,
-            }),
+            AcpInboundEvent::MessageChunk { text }
+            | AcpInboundEvent::PhasedMessageChunk { text, .. } => {
+                Some(KernelEvent::AgentOutputChunk {
+                    generation,
+                    text,
+                    observed_at_ms: now_ms,
+                })
+            }
             AcpInboundEvent::ThoughtChunk { text } => Some(KernelEvent::AgentThoughtChunk {
                 generation,
                 text,

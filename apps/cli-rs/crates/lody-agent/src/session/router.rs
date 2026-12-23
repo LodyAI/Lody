@@ -42,11 +42,28 @@ fn resolve_tool_name(update: &Value, meta: Option<&Value>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn parse_lody_message_phase(meta: Option<&Value>) -> Option<String> {
+    let meta = meta?.as_object()?;
+    let candidate = meta
+        .get("lody")
+        .and_then(Value::as_object)
+        .and_then(|l| l.get("messagePhase"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            meta.get("codex")
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("phase"))
+                .and_then(Value::as_str)
+        })?;
+    matches!(candidate, "commentary" | "final_answer").then(|| candidate.to_string())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ParsedSessionUpdate {
     MessageChunk {
         text: String,
         message_id: Option<String>,
+        phase: Option<String>,
     },
     ThoughtChunk {
         text: String,
@@ -132,9 +149,11 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                         message_id,
                     };
                 }
+                let phase = parse_lody_message_phase(update.get("_meta"));
                 return ParsedSessionUpdate::MessageChunk {
                     text: text.to_string(),
                     message_id,
+                    phase,
                 };
             }
             ParsedSessionUpdate::Other {
@@ -357,7 +376,11 @@ pub(crate) fn route_session_update(
     for update in transformed {
         let parsed = parse_session_update(&update);
         match parsed {
-            ParsedSessionUpdate::MessageChunk { text, message_id } => {
+            ParsedSessionUpdate::MessageChunk {
+                text,
+                message_id,
+                phase,
+            } => {
                 if is_v2 {
                     obs.v2_streamed_messages.record_chunk(
                         session_id,
@@ -366,7 +389,11 @@ pub(crate) fn route_session_update(
                         &text,
                     );
                 }
-                events.push(AcpInboundEvent::MessageChunk { text });
+                if let Some(phase) = phase {
+                    events.push(AcpInboundEvent::PhasedMessageChunk { text, phase });
+                } else {
+                    events.push(AcpInboundEvent::MessageChunk { text });
+                }
             }
             ParsedSessionUpdate::ThoughtChunk { text, message_id } => {
                 if is_v2 {
