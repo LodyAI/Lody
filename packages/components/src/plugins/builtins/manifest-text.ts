@@ -31,7 +31,7 @@ const BUILTIN_MANIFEST_TEXT: Readonly<Record<string, (t: TFunction) => BuiltinMa
         label: t('extensions.instabox.field.registrationToken', 'Machine pairing token'),
         description: t(
           'extensions.instabox.field.registrationTokenHelp',
-          'One-time lody_pair_ token from Add machine, used the first time a sandbox boots.'
+          'Optional override. Leave empty to pair automatically with the current workspace.'
         ),
       },
       templateId: { label: t('extensions.instabox.template', 'Template') },
