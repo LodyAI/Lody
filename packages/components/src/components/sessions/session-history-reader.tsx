@@ -693,7 +693,7 @@ export function SessionHistoryReader({
     meta?.awaitingUserSince
   );
   const exportAllowed = useWorkspaceFeature('export');
-  const { run, confirmation } = usePlaintextCopy(runtime, sessionId, exportAllowed);
+  const { run } = usePlaintextCopy(runtime, sessionId, exportAllowed);
   useEffect(() => {
     if (historyReady) onMobilePresented?.(rootSessionId);
   }, [onMobilePresented, historyReady, rootSessionId]);
@@ -931,7 +931,6 @@ export function SessionHistoryReader({
             });
         }}
       />
-      {confirmation}
     </>
   );
 }
