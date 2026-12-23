@@ -100,7 +100,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
     pub(crate) local_e2ee_control: Arc<RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
-    data_dir: Option<PathBuf>,
+    pub(crate) data_dir: Option<PathBuf>,
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
     history_sync_timeout: Arc<RwLock<Duration>>,
@@ -122,7 +122,8 @@ pub(crate) struct LoroSessionRunner {
     background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     next_background_task_id: Arc<AtomicU64>,
     pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
-    shutdown_token: CancellationToken,
+    pub(crate) native_archive: Arc<crate::native_session_archive::NativeArchiveSyncState>,
+    pub(crate) shutdown_token: CancellationToken,
 }
 
 impl LoroSessionRunner {
@@ -185,6 +186,9 @@ impl LoroSessionRunner {
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             next_background_task_id: Arc::new(AtomicU64::new(1)),
             diff_stats,
+            native_archive: Arc::new(
+                crate::native_session_archive::NativeArchiveSyncState::default(),
+            ),
             shutdown_token,
         }
     }
