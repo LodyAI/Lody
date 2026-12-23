@@ -212,8 +212,8 @@ pub use operations::{
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
 };
 pub use project_group::{
-    ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupSource,
-    ProjectGroupWorktree,
+    LocalWorktreeBaseNotice, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
+    ProjectGroupSource, ProjectGroupWorktree,
 };
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,

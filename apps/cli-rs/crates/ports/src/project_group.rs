@@ -29,11 +29,21 @@ pub struct ProjectGroupCheckout {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalWorktreeBaseNotice {
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectGroupWorktree {
     /// `None` for a detached HEAD.
     pub branch: Option<String>,
     /// The base to record. `None` keeps the recorded one.
     pub base: Option<String>,
+    /// `true` when the worktree directory already existed before this checkout.
+    pub existed: bool,
+    /// Optional agent warning when a local worktree base differed from its remote or fetch failed.
+    pub local_base_notice: Option<LocalWorktreeBaseNotice>,
 }
 
 /// State of a member directory before anything is created.

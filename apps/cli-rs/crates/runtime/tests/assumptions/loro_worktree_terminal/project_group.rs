@@ -311,3 +311,98 @@ async fn project_group_with_an_unavailable_member_creates_nothing() {
     );
     started.runtime.shutdown().await;
 }
+
+/// Each newly created member repository runs its setup script in order before the first Agent,
+/// and a local member whose upstream is strictly ahead starts from the refreshed remote ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_group_runs_member_setup_scripts_and_refreshes_local_base_branch() {
+    let fx = Fixture::new();
+    let (web_root, web) = fx.repository("web");
+    let (_api_root, api) = fx.repository("api");
+
+    // Advance origin/main ahead of local main on `web`.
+    let bare_web = fx.temp.path().join("bare-web.git");
+    std::fs::create_dir_all(&bare_web).expect("bare");
+    run_git(&bare_web, &["init", "--bare", "-b", "main"]);
+    run_git(
+        &web_root,
+        &["remote", "add", "origin", bare_web.to_str().unwrap()],
+    );
+    run_git(&web_root, &["push", "-u", "origin", "main"]);
+    let pusher = fx.temp.path().join("pusher");
+    run_git(
+        fx.temp.path(),
+        &["clone", bare_web.to_str().unwrap(), "pusher"],
+    );
+    run_git(&pusher, &["config", "user.email", "test@example.invalid"]);
+    run_git(&pusher, &["config", "user.name", "Test"]);
+    std::fs::write(pusher.join("from-remote.txt"), "fresh\n").expect("remote file");
+    run_git(&pusher, &["add", "from-remote.txt"]);
+    run_git(&pusher, &["commit", "-m", "remote ahead"]);
+    run_git(&pusher, &["push", "origin", "main"]);
+
+    // Save local setup scripts for both members.
+    let order_log = fx.temp.path().join("setup-order.log");
+    for (name, id) in [("web", &web), ("api", &api)] {
+        let dir = fx
+            .temp
+            .path()
+            .join("data")
+            .join("local-project-setup")
+            .join(&id.0);
+        std::fs::create_dir_all(&dir).expect("setup dir");
+        let cmd = format!(
+            "printf '%s\\n' '{name}' >> '{}' && printf '%s' \"$LODY_WORKTREE_BRANCH\" > setup-ran.txt",
+            order_log.display()
+        );
+        std::fs::write(
+            dir.join("setup.json"),
+            json!({ "scripts": { "bash": cmd } }).to_string(),
+        )
+        .expect("write setup.json");
+    }
+
+    fx.create_session(json!({
+        "web": local_member(0, "web", &web),
+        "api": local_member(1, "api", &api),
+    }));
+
+    let started = fx.start();
+    assert_eq!(fx.send(&started.runtime, "turn-1").await, "handled");
+    let dir = fx.group_dir();
+
+    // Base-branch refresh: `web` starts from the newer remote commit.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("web/from-remote.txt"))
+            .ok()
+            .as_deref(),
+        Some("fresh\n"),
+        "web worktree must start from refreshed origin/main"
+    );
+    assert_eq!(
+        fx.meta()["projectRun"]["members"]["web"]["base"],
+        "refs/remotes/origin/main"
+    );
+
+    // Setup scripts ran serially in order before the agent started.
+    assert_eq!(
+        std::fs::read_to_string(&order_log).unwrap_or_default(),
+        "web\napi\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("web/setup-ran.txt")).unwrap_or_default(),
+        "lody/0a1b2c3d-4e5"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("api/setup-ran.txt")).unwrap_or_default(),
+        "lody/0a1b2c3d-4e5"
+    );
+
+    // Second turn on resumed session must not re-run setup scripts.
+    assert_eq!(fx.send(&started.runtime, "turn-2").await, "handled");
+    assert_eq!(
+        std::fs::read_to_string(&order_log).unwrap_or_default(),
+        "web\napi\n"
+    );
+    started.runtime.shutdown().await;
+}

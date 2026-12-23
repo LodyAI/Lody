@@ -6,6 +6,7 @@
 
 use crate::DaemonDependencies;
 use crate::loro_workdir::{authorize_github_checkout, github_checkout_environment};
+use crate::worktree_setup::{ProjectGroupSetupMember, ProjectGroupSetupPlan, ScriptProject};
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LocalProjectId, LoroMetaSessionInfo, PortError,
     PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
@@ -330,6 +331,11 @@ async fn blocking<T: Send + 'static>(
         .map_err(|err| unavailable(err.message()))
 }
 
+pub(crate) struct ResolvedProjectGroupWorkdir {
+    pub cwd: PathBuf,
+    pub setup: Option<ProjectGroupSetupPlan>,
+}
+
 /// Resolves the session's group directory, creating what is missing of it.
 /// `None` when the session does not belong to a project group.
 pub(crate) async fn resolve_project_group_workdir(
@@ -338,7 +344,7 @@ pub(crate) async fn resolve_project_group_workdir(
     workspace_id: &WorkspaceId,
     meta: &LoroMetaSessionInfo,
     create: bool,
-) -> PortResult<Option<PathBuf>> {
+) -> PortResult<Option<ResolvedProjectGroupWorkdir>> {
     let Some(run) = read_project_run(data_plane, workspace_id, &meta.session_id).await? else {
         return Ok(None);
     };
@@ -348,7 +354,7 @@ pub(crate) async fn resolve_project_group_workdir(
         return blocking(move || port.project_group_dir(&run.root, &sid, false))
             .await?
             .ok_or_else(|| unavailable("Project group directory does not exist"))
-            .map(Some);
+            .map(|cwd| Some(ResolvedProjectGroupWorkdir { cwd, setup: None }));
     }
     let group = Group {
         deps: Arc::clone(deps),
@@ -396,7 +402,7 @@ struct Group {
 }
 
 impl Group {
-    async fn materialize(&self) -> PortResult<PathBuf> {
+    async fn materialize(&self) -> PortResult<ResolvedProjectGroupWorkdir> {
         // Read again: the previous holder of the lock may have finished the work.
         let mut run = read_project_run(&self.data_plane, &self.workspace_id, &self.session_id.0)
             .await?
@@ -408,7 +414,11 @@ impl Group {
             .ok_or_else(|| unavailable("Project group directory is unavailable"))?;
         // An existing group opens without its remotes and without the original projects.
         if self.refresh_existing(&dir, &mut run).await? {
-            return Ok(dir);
+            let setup = build_setup_plan(&self.meta, &run, &BTreeSet::new(), Vec::new());
+            return Ok(ResolvedProjectGroupWorkdir {
+                cwd: dir,
+                setup: Some(setup),
+            });
         }
 
         let targets = self.resolve_members(&mut run).await?;
@@ -418,6 +428,8 @@ impl Group {
         let mut waiting: Vec<_> = targets.into_iter().rev().collect();
         let mut running = JoinSet::new();
         let mut failures = Vec::new();
+        let mut newly_created = BTreeSet::new();
+        let mut base_refresh_notices = Vec::new();
         loop {
             while running.len() < PARALLEL_MEMBERS
                 && let Some((id, target)) = waiting.pop()
@@ -459,6 +471,17 @@ impl Group {
                 finished.map_err(|_| unavailable("Project group task failed"))?;
             match created {
                 Ok(worktree) => {
+                    if let Some(wt) = &worktree {
+                        if !wt.existed {
+                            newly_created.insert(id.clone());
+                        }
+                        if let Some(notice) = &wt.local_base_notice {
+                            base_refresh_notices.push((
+                                notice.source.clone(),
+                                format!("{path}: {}", notice.message),
+                            ));
+                        }
+                    }
                     if let Some(member) = run.members.get_mut(&id) {
                         record_member(member, worktree);
                     }
@@ -470,7 +493,11 @@ impl Group {
             }
         }
         if failures.is_empty() {
-            Ok(dir)
+            let setup = build_setup_plan(&self.meta, &run, &newly_created, base_refresh_notices);
+            Ok(ResolvedProjectGroupWorkdir {
+                cwd: dir,
+                setup: Some(setup),
+            })
         } else {
             Err(unavailable(format!(
                 "Project member preparation failed ({})",
@@ -752,6 +779,59 @@ impl Group {
             }
         }
         Ok(None)
+    }
+}
+
+fn build_setup_plan(
+    owner: &LoroMetaSessionInfo,
+    run: &ProjectRun,
+    newly_created: &BTreeSet<String>,
+    base_refresh_notices: Vec<(String, String)>,
+) -> ProjectGroupSetupPlan {
+    let members = run
+        .ordered()
+        .into_iter()
+        .filter(|(_, member)| member.is_git())
+        .map(|(id, member)| {
+            let local_project_id = match (&member.src, &member.repository_checkout) {
+                (
+                    MemberSource::Local {
+                        local_project_id, ..
+                    },
+                    _,
+                ) => Some(local_project_id.clone()),
+                (
+                    MemberSource::Github { .. },
+                    Some(RepositoryCheckout::Local {
+                        local_project_id, ..
+                    }),
+                ) => Some(local_project_id.clone()),
+                _ => None,
+            };
+            let script_project = match (&member.src, local_project_id) {
+                (_, Some(id)) => ScriptProject::Local(id),
+                (MemberSource::Github { repo_full_name, .. }, None) => {
+                    ScriptProject::Github(repo_full_name.clone())
+                }
+                _ => ScriptProject::None,
+            };
+            let repo_full_name = match &member.src {
+                MemberSource::Github { repo_full_name, .. } => Some(repo_full_name.clone()),
+                _ => member.repo_full_name.clone(),
+            };
+            ProjectGroupSetupMember {
+                path: member.path.clone(),
+                branch: member.branch.clone().unwrap_or_default(),
+                script_project,
+                repo_full_name,
+                existed: !newly_created.contains(id),
+            }
+        })
+        .collect();
+    ProjectGroupSetupPlan {
+        owner: owner.clone(),
+        members,
+        base_refresh_notices,
     }
 }
 

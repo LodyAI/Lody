@@ -6,7 +6,8 @@ use crate::session_history_sink::{
     resolve_loro_turn_config_with_profile,
 };
 use crate::worktree_setup::{
-    SessionWorktree, SetupOutcome, fail_worktree_setup, set_up_session_worktree,
+    ProjectGroupSetupPlan, SessionWorktree, SetupOutcome, fail_worktree_setup,
+    set_up_project_group_worktrees, set_up_session_worktree,
 };
 use lody_ports::{
     AgentConfigRecord, ClockPort, DataPlaneSyncPort, ErrorCode, LocalProjectId,
@@ -31,6 +32,7 @@ pub(crate) struct ResolvedLoroWorkdir {
     pub persist_base_branch: Option<String>,
     pub gitlab_config_entries: Vec<(String, String)>,
     pub session_worktree: Option<SessionWorktree>,
+    pub project_group_setup: Option<ProjectGroupSetupPlan>,
 }
 
 fn sanitize_safe_id_segment(raw: &str, label: &str) -> PortResult<String> {
@@ -152,6 +154,7 @@ fn resolved_lease(
         persist_base_branch,
         gitlab_config_entries: Vec::new(),
         session_worktree,
+        project_group_setup: None,
     }
 }
 
@@ -405,7 +408,7 @@ async fn resolve_loro_session_workdir_inner(
         return Ok(resolved);
     }
 
-    if let Some(cwd) = crate::project_group::resolve_project_group_workdir(
+    if let Some(group) = crate::project_group::resolve_project_group_workdir(
         deps,
         data_plane,
         workspace_id,
@@ -416,13 +419,14 @@ async fn resolve_loro_session_workdir_inner(
     {
         // The group records its own branches and bases per member.
         return Ok(ResolvedLoroWorkdir {
-            cwd,
+            cwd: group.cwd,
             worktree_lease: None,
             persist_is_worktree: false,
             persist_branch_name: None,
             persist_base_branch: None,
             gitlab_config_entries: Vec::new(),
             session_worktree: None,
+            project_group_setup: group.setup,
         });
     }
 
@@ -449,6 +453,7 @@ async fn resolve_loro_session_workdir_inner(
                 persist_base_branch: None,
                 gitlab_config_entries: Vec::new(),
                 session_worktree: None,
+                project_group_setup: None,
             });
         }
         for ts_key in ts_local_repo_keys(&project_root) {
@@ -467,6 +472,7 @@ async fn resolve_loro_session_workdir_inner(
                         branch: meta.branch_name.clone().unwrap_or_default(),
                         existed: true,
                     }),
+                    project_group_setup: None,
                 });
             }
         }
@@ -510,6 +516,7 @@ async fn resolve_loro_session_workdir_inner(
                     persist_base_branch: None,
                     gitlab_config_entries: Vec::new(),
                     session_worktree: None,
+                    project_group_setup: None,
                 });
             }
             return Err(PortError::with_code(
@@ -590,6 +597,7 @@ async fn resolve_loro_session_workdir_inner(
                 persist_base_branch: None,
                 gitlab_config_entries: Vec::new(),
                 session_worktree: None,
+                project_group_setup: None,
             });
         }
         return Err(PortError::with_code(
@@ -667,6 +675,7 @@ async fn resolve_loro_session_workdir_inner(
                 persist_base_branch: None,
                 gitlab_config_entries: transport.config_entries,
                 session_worktree: None,
+                project_group_setup: None,
             });
         }
         return Err(PortError::with_code(
@@ -717,6 +726,7 @@ async fn resolve_loro_session_workdir_inner(
             persist_base_branch: None,
             gitlab_config_entries: Vec::new(),
             session_worktree: None,
+            project_group_setup: None,
         });
     }
 
@@ -737,6 +747,7 @@ async fn resolve_loro_session_workdir_inner(
         persist_base_branch: None,
         gitlab_config_entries: Vec::new(),
         session_worktree: None,
+        project_group_setup: None,
     })
 }
 
@@ -886,6 +897,27 @@ async fn prepare_loro_session_workdir_for_start_result(
             data_dir,
             meta,
             worktree,
+            &resolved.cwd,
+            turn_id,
+            sink,
+            &cancel,
+        )
+        .await;
+        match outcome {
+            SetupOutcome::Ready | SetupOutcome::Cancelled => {}
+            SetupOutcome::Failed(message) => {
+                return Err(
+                    fail_worktree_setup(sink, deps, slot, turn_id, assistant_id, &message).await,
+                );
+            }
+        }
+    } else if let Some(plan) = &resolved.project_group_setup {
+        let cancel = arm_setup_cancel(slot, shutdown);
+        let outcome = set_up_project_group_worktrees(
+            deps,
+            data_dir,
+            meta,
+            plan,
             &resolved.cwd,
             turn_id,
             sink,

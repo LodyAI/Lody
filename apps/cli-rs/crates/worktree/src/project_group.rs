@@ -3,19 +3,25 @@
 //! Every operation can be repeated after an interruption at any point. Nothing here deletes a
 //! branch, a non-empty directory or a file the user may have written.
 
+use super::bounded_git::{GitRunOutcome, run_program_bounded};
 use super::github::next_branch_name;
 use super::{
     GitWorktreeManager, branch_exists, current_worktree_branch_name, inspect_git_summary,
     normalize_worktree_base_branch, resolve_common_git_repo_root, validate_restore_branch_name,
 };
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot,
-    ProjectGroupMemberState, ProjectGroupSource, ProjectGroupWorktree, SessionId,
+    LocalWorktreeBaseNotice, PortError, PortErrorKind, PortResult, ProjectGroupCheckout,
+    ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupSource, ProjectGroupWorktree,
+    SessionId,
 };
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const LOCAL_BASE_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const LOCAL_BASE_FETCH_MAX_BYTES: usize = 64 * 1024;
 
 fn conflict(message: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::Conflict, message)
@@ -314,6 +320,236 @@ fn resolve_local_base(root: &Path, base: Option<&str>) -> PortResult<(String, St
         })
 }
 
+/// Formats a full git ref name (`refs/heads/main`, `refs/remotes/origin/main`) to match TS `formatGitRefLabel`.
+fn format_git_ref_label(git_ref: &str) -> &str {
+    git_ref
+        .strip_prefix("refs/heads/")
+        .or_else(|| git_ref.strip_prefix("refs/remotes/"))
+        .unwrap_or(git_ref)
+}
+
+fn commits_label(count: u64) -> String {
+    if count == 1 {
+        "1 commit".to_owned()
+    } else {
+        format!("{count} commits")
+    }
+}
+
+/// Refreshes the remote-tracking ref for a local worktree's selected base branch, matching TS
+/// `refreshLocalProjectWorktreeBaseAtRootPathImpl` and `describeLocalWorktreeBaseRefresh`.
+/// A local branch yields to its remote only when the remote strictly contains it.
+fn refresh_local_worktree_base(
+    root: &Path,
+    selected_ref: &str,
+    selected_oid: &str,
+) -> (String, String, Option<LocalWorktreeBaseNotice>) {
+    let keep = |notice: Option<LocalWorktreeBaseNotice>| {
+        (selected_ref.to_owned(), selected_oid.to_owned(), notice)
+    };
+    let (is_remote, branch_name, remote_name, remote_branch_ref, tracking_ref) =
+        if let Some(rest) = selected_ref.strip_prefix("refs/remotes/") {
+            let Some((remote, branch)) = rest.split_once('/') else {
+                return keep(None);
+            };
+            (
+                true,
+                branch.to_owned(),
+                remote.to_owned(),
+                format!("refs/heads/{branch}"),
+                selected_ref.to_owned(),
+            )
+        } else {
+            let branch = selected_ref
+                .strip_prefix("refs/heads/")
+                .unwrap_or(selected_ref);
+            // Verify it is a local branch.
+            if git(
+                root,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .is_err()
+            {
+                return keep(None);
+            }
+            let Ok(upstream) = git(
+                root,
+                &[
+                    "rev-parse",
+                    "--symbolic-full-name",
+                    &format!("{branch}@{{u}}"),
+                ],
+            ) else {
+                return keep(None);
+            };
+            let Some(rest) = upstream.strip_prefix("refs/remotes/") else {
+                return keep(None);
+            };
+            let Some((remote, remote_branch)) = rest.split_once('/') else {
+                return keep(None);
+            };
+            (
+                false,
+                branch.to_owned(),
+                remote.to_owned(),
+                format!("refs/heads/{remote_branch}"),
+                upstream,
+            )
+        };
+
+    let refspec = format!("+{remote_branch_ref}:{tracking_ref}");
+    let fetch_outcome = run_program_bounded(
+        "git",
+        root,
+        &["fetch", "--no-tags", "--", &remote_name, &refspec],
+        None,
+        LOCAL_BASE_FETCH_MAX_BYTES,
+        LOCAL_BASE_FETCH_TIMEOUT,
+        None,
+    );
+    match fetch_outcome {
+        GitRunOutcome::Ok(_) | GitRunOutcome::OutputLimitExceeded(_) => {}
+        GitRunOutcome::TimedOut => {
+            return keep(Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseFetchFailed".to_owned(),
+                message: format!(
+                    "Refreshing from {} timed out. The worktree starts from the branch state already on this machine.",
+                    format_git_ref_label(&tracking_ref)
+                ),
+            }));
+        }
+        GitRunOutcome::Failed => {
+            return keep(Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseFetchFailed".to_owned(),
+                message: format!(
+                    "Refreshing from {} failed. The worktree starts from the branch state already on this machine.",
+                    format_git_ref_label(&tracking_ref)
+                ),
+            }));
+        }
+    }
+
+    let local_ref = format!("refs/heads/{branch_name}");
+    if git(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{local_ref}^{{commit}}"),
+        ],
+    )
+    .is_err()
+    {
+        // Local branch does not exist (remote-only selection): refresh succeeded silently.
+        let refreshed_oid = git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking_ref}^{{commit}}"),
+            ],
+        )
+        .unwrap_or_else(|_| selected_oid.to_owned());
+        return (selected_ref.to_owned(), refreshed_oid, None);
+    }
+
+    let Ok(counts) = git(
+        root,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{local_ref}...{tracking_ref}"),
+        ],
+    ) else {
+        return keep(None);
+    };
+    let mut parts = counts.split_whitespace();
+    let (Some(ahead), Some(behind)) = (
+        parts.next().and_then(|s| s.parse::<u64>().ok()),
+        parts.next().and_then(|s| s.parse::<u64>().ok()),
+    ) else {
+        return keep(None);
+    };
+
+    let local_label = format_git_ref_label(&local_ref);
+    let remote_label = format_git_ref_label(&tracking_ref);
+    if ahead == 0 && behind == 0 {
+        return keep(None);
+    }
+    if ahead == 0 {
+        let Ok(remote_oid) = git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking_ref}^{{commit}}"),
+            ],
+        ) else {
+            return keep(None);
+        };
+        return (
+            tracking_ref.clone(),
+            remote_oid,
+            Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseFromRemote".to_owned(),
+                message: format!(
+                    "Local {local_label} is {} behind {remote_label}. The worktree starts from {remote_label}.",
+                    commits_label(behind)
+                ),
+            }),
+        );
+    }
+    if is_remote {
+        let refreshed_oid = git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{tracking_ref}^{{commit}}"),
+            ],
+        )
+        .unwrap_or_else(|_| selected_oid.to_owned());
+        return (
+            selected_ref.to_owned(),
+            refreshed_oid,
+            Some(LocalWorktreeBaseNotice {
+                source: "localWorktreeBaseLocalUnused".to_owned(),
+                message: format!(
+                    "Local {local_label} has {} not on {remote_label}. The worktree starts from {remote_label} as selected, without them.",
+                    commits_label(ahead)
+                ),
+            }),
+        );
+    }
+    if behind > 0 {
+        return keep(Some(LocalWorktreeBaseNotice {
+            source: "localWorktreeBaseDiverged".to_owned(),
+            message: format!(
+                "Local {local_label} has {} not on {remote_label}, which has {} not on local. The worktree starts from local {local_label}.",
+                commits_label(ahead),
+                commits_label(behind)
+            ),
+        }));
+    }
+    keep(Some(LocalWorktreeBaseNotice {
+        source: "localWorktreeBaseLocalAhead".to_owned(),
+        message: format!(
+            "Local {local_label} is {} ahead of {remote_label}. The worktree starts from local {local_label}.",
+            commits_label(ahead)
+        ),
+    }))
+}
+
 /// The TypeScript daemon reads this file to find the repository behind a shared worktree.
 fn write_local_source(repo_dir: &Path, root: &Path, now_ms: i64) -> PortResult<()> {
     let target = repo_dir.join("meta.json");
@@ -371,6 +607,8 @@ impl GitWorktreeManager {
             return Ok(ProjectGroupWorktree {
                 branch: current_worktree_branch_name(&path),
                 base: recovered,
+                existed: true,
+                local_base_notice: None,
             });
         }
         match checkout.source {
@@ -394,6 +632,8 @@ impl GitWorktreeManager {
                 Ok(ProjectGroupWorktree {
                     branch: Some(lease.branch_name),
                     base,
+                    existed: false,
+                    local_base_notice: None,
                 })
             }
             ProjectGroupSource::Local { repo_id, root } => {
@@ -452,9 +692,13 @@ fn add_local_worktree(
         return Ok(ProjectGroupWorktree {
             branch: Some(saved),
             base,
+            existed: false,
+            local_base_notice: None,
         });
     }
-    let (base, oid) = resolve_local_base(root, base)?;
+    let (selected_base, selected_oid) = resolve_local_base(root, base)?;
+    let (base, oid, local_base_notice) =
+        refresh_local_worktree_base(root, &selected_base, &selected_oid);
     let branches = git(
         root,
         &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
@@ -467,6 +711,8 @@ fn add_local_worktree(
     Ok(ProjectGroupWorktree {
         branch: Some(branch),
         base: Some(base),
+        existed: false,
+        local_base_notice,
     })
 }
 
