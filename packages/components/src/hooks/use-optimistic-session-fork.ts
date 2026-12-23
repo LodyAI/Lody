@@ -13,10 +13,12 @@ import {
   buildOptimisticForkMeta,
   dismissOptimisticFork,
   failOptimisticFork,
+  getOptimisticForkError,
   hasForkOriginNotice,
   markOptimisticForkDocReady,
   markOptimisticForkMetaReady,
   optimisticForkRegistryAtom,
+  setOptimisticForkSyncError,
   startOptimisticFork,
   waitForOptimisticForkSettlement,
   type OptimisticForkPlacement,
@@ -30,6 +32,13 @@ import { useStableCallback } from '@/hooks/use-stable-callback';
 import { toast } from '@/lib/toast';
 
 type TranslateFn = (key: string, defaultValue: string) => string;
+
+/**
+ * Grace window before promoting a recoverable room sync `'error'` to a visible
+ * fork-open failure. Absorbs transient initial-join hiccups and Roost history
+ * startup while keeping persistent sync failures visible.
+ */
+export const OPTIMISTIC_FORK_SYNC_ERROR_GRACE_MS = 3_000;
 
 export function useOptimisticForkRecord(targetSessionId: SessionId): OptimisticForkRecord | null {
   const recordAtom = useMemo(
@@ -95,6 +104,8 @@ export function useOptimisticForkChatSurface({
   t,
 }: UseOptimisticForkChatSurfaceOptions): OptimisticForkChatSurface {
   const store = useStore();
+  const tRef = useRef(t);
+  tRef.current = t;
   const rawConversationVersion = useConversationVersion(rawConversationView);
   const hasRealForkHistory = useMemo(
     () => sessionDocReady && hasForkOriginNotice(rawConversationView, sessionId),
@@ -103,9 +114,11 @@ export function useOptimisticForkChatSurface({
     [rawConversationView, rawConversationVersion, sessionDocReady, sessionId]
   );
 
-  const sourceSessionId = optimisticFork && !hasRealForkHistory ? optimisticFork.sourceSessionId : null;
-  const peekedSourceHistory =
-    sourceSessionId ? (runtime?.peekSessionStore?.(sourceSessionId)?.history ?? null) : null;
+  const sourceSessionId =
+    optimisticFork && !hasRealForkHistory ? optimisticFork.sourceSessionId : null;
+  const peekedSourceHistory = sourceSessionId
+    ? (runtime?.peekSessionStore?.(sourceSessionId)?.history ?? null)
+    : null;
   const [acquiredSourceHistory, setAcquiredSourceHistory] = useState<{
     sessionId: SessionId;
     history: ConversationView;
@@ -168,44 +181,85 @@ export function useOptimisticForkChatSurface({
     };
   }, [forkPreviewConversationView]);
 
+  const parsedForkOperation = useMemo(
+    () => SessionForkOperationSchema.safeParse(sessionDoc.forkOperation),
+    [sessionDoc.forkOperation]
+  );
+  // Any schema-valid `forkOperation` suppresses `docReady` until the CLI clears it
+  // on commit or writes `state: 'failed'` on saga failure.
+  const hasActiveForkOperation = parsedForkOperation.success;
+  const failedForkOperationMessage =
+    parsedForkOperation.success && parsedForkOperation.data.state === 'failed'
+      ? (parsedForkOperation.data.error?.message ??
+        t('sessions.forkFailed', 'Unable to fork session'))
+      : null;
+
+  const isAwaitingDoc =
+    optimisticFork?.status.kind === 'awaiting-ready' && !optimisticFork.status.docReady;
+  const hasSyncError = isAwaitingDoc && optimisticFork.status.syncError !== null;
+
   useEffect(() => {
-    if (!optimisticFork || optimisticFork.status.kind !== 'awaiting-ready' || !sessionDocReady) {
+    if (!isAwaitingDoc || !sessionDocReady) {
       return;
     }
-    const parsedOp = SessionForkOperationSchema.safeParse(sessionDoc.forkOperation);
-    if (parsedOp.success && parsedOp.data.state === 'failed') {
-      const errorMessage =
-        parsedOp.data.error?.message ?? t('sessions.forkFailed', 'Unable to fork session');
+    if (failedForkOperationMessage !== null) {
       store.set(optimisticForkRegistryAtom, (prev) =>
-        failOptimisticFork(prev, sessionId, errorMessage, 'worktree-saga')
+        failOptimisticFork(prev, sessionId, failedForkOperationMessage, 'worktree-saga')
       );
-      toast.error(errorMessage);
+      toast.error(failedForkOperationMessage);
       return;
     }
-    if (!parsedOp.success && hasRealForkHistory) {
+    if (!hasActiveForkOperation && hasRealForkHistory) {
       store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkDocReady(prev, sessionId));
       return;
     }
-    if (sessionDocSyncState === 'error' && !hasRealForkHistory) {
-      const errorMessage = t(
-        'sessions.forkOpenFailed',
-        'Session forked, but its conversation could not be loaded'
-      );
+    if (hasSyncError && sessionDocSyncState !== 'error') {
       store.set(optimisticForkRegistryAtom, (prev) =>
-        failOptimisticFork(prev, sessionId, errorMessage, 'sync')
+        setOptimisticForkSyncError(prev, sessionId, null)
       );
-      toast.error(errorMessage);
     }
   }, [
+    failedForkOperationMessage,
+    hasActiveForkOperation,
     hasRealForkHistory,
-    optimisticFork,
-    sessionDoc.forkOperation,
+    hasSyncError,
+    isAwaitingDoc,
     sessionDocReady,
     sessionDocSyncState,
     sessionId,
     store,
-    t,
   ]);
+
+  // Isolated from synchronous state transitions so unrelated re-renders (e.g.
+  // `metaReady` flipping or `t` identity changing) never reset the grace timer.
+  const waitingOnSyncError =
+    isAwaitingDoc &&
+    !hasSyncError &&
+    sessionDocReady &&
+    sessionDocSyncState === 'error' &&
+    !hasRealForkHistory &&
+    failedForkOperationMessage === null;
+
+  useEffect(() => {
+    if (!waitingOnSyncError) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      const current = store.get(optimisticForkRegistryAtom).active[sessionId];
+      if (!current || current.status.kind !== 'awaiting-ready' || current.status.docReady) {
+        return;
+      }
+      const errorMessage = tRef.current(
+        'sessions.forkOpenFailed',
+        'Session forked, but its conversation could not be loaded'
+      );
+      store.set(optimisticForkRegistryAtom, (prev) =>
+        setOptimisticForkSyncError(prev, sessionId, errorMessage)
+      );
+      toast.error(errorMessage);
+    }, OPTIMISTIC_FORK_SYNC_ERROR_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [sessionId, store, waitingOnSyncError]);
 
   const abortControllerRef = useRef<AbortController | null>(null);
   const sessionDocReadyRef = useRef(sessionDocReady);
@@ -217,9 +271,6 @@ export function useOptimisticForkChatSurface({
     abortControllerRef.current = controller;
     return () => {
       controller.abort();
-      const waiters = [...docReadyWaitersRef.current];
-      docReadyWaitersRef.current.clear();
-      for (const resolve of waiters) resolve(false);
     };
   }, [sessionId]);
 
@@ -251,7 +302,7 @@ export function useOptimisticForkChatSurface({
   const gateSend = useStableCallback(async (): Promise<boolean> => {
     const current = store.get(optimisticForkRegistryAtom).active[sessionId];
     if (!current) return true;
-    if (current.status.kind === 'failed' || waitingForSendRef.current) return false;
+    if (getOptimisticForkError(current.status) !== null || waitingForSendRef.current) return false;
     const signal = abortControllerRef.current?.signal;
     if (!signal || signal.aborted) return false;
 
@@ -270,8 +321,7 @@ export function useOptimisticForkChatSurface({
   const isShowingPreview = !hasRealForkHistory && forkPreviewConversationView !== null;
   const conversationView = isShowingPreview ? forkPreviewConversationView : rawConversationView;
   const effectiveDocReady = sessionDocReady || isShowingPreview;
-  const failedErrorMessage =
-    optimisticFork?.status.kind === 'failed' ? optimisticFork.status.errorMessage : null;
+  const failedErrorMessage = optimisticFork ? getOptimisticForkError(optimisticFork.status) : null;
 
   return {
     conversationView,
@@ -334,43 +384,24 @@ export function useSessionForkController({
 
   const activeRouteSessionIdRef = useRef(rootSessionId);
   activeRouteSessionIdRef.current = rootSessionId;
+  const hasRealRootMetaRef = useRef(hasRealRootMeta);
+  hasRealRootMetaRef.current = hasRealRootMeta;
+  const realChildAndSideSessionIdsRef = useRef(realChildAndSideSessionIds);
+  realChildAndSideSessionIdsRef.current = realChildAndSideSessionIds;
+
+  const hasRealMetaForTarget = useCallback(
+    (placement: OptimisticForkPlacement, targetSessionId: SessionId): boolean =>
+      placement === 'worktree'
+        ? targetSessionId === activeRouteSessionIdRef.current && hasRealRootMetaRef.current
+        : realChildAndSideSessionIdsRef.current.has(targetSessionId),
+    []
+  );
 
   useEffect(() => {
     setDirtyForkConfirmation(null);
   }, [rootSessionId]);
 
   const activeRecords = useMemo(() => Object.values(registry.active), [registry.active]);
-
-  const activeWorktreeFork = useMemo(() => {
-    const entry = registry.active[rootSessionId];
-    return entry?.placement === 'worktree' ? entry : null;
-  }, [registry.active, rootSessionId]);
-
-  const optimisticTabSessions = useMemo(
-    () =>
-      activeRecords
-        .filter(
-          (record) =>
-            record.placement === 'tab' &&
-            record.sourceRootSessionId === rootSessionId &&
-            !realChildAndSideSessionIds.has(record.targetSessionId)
-        )
-        .map((record) => record.optimisticMeta),
-    [activeRecords, realChildAndSideSessionIds, rootSessionId]
-  );
-
-  const optimisticSideSessions = useMemo(
-    () =>
-      activeRecords
-        .filter(
-          (record) =>
-            record.placement === 'side-panel' &&
-            record.sourceRootSessionId === rootSessionId &&
-            !realChildAndSideSessionIds.has(record.targetSessionId)
-        )
-        .map((record) => record.optimisticMeta),
-    [activeRecords, realChildAndSideSessionIds, rootSessionId]
-  );
 
   const hasOptimisticSidePanelFork = useMemo(
     () =>
@@ -384,7 +415,7 @@ export function useSessionForkController({
   const forkingTurnIdBySource = useMemo(() => {
     const map = new Map<SessionId, string>();
     for (const record of activeRecords) {
-      if (record.status.kind !== 'failed' && !map.has(record.sourceSessionId)) {
+      if (getOptimisticForkError(record.status) === null && !map.has(record.sourceSessionId)) {
         map.set(record.sourceSessionId, record.sourceTurnId);
       }
     }
@@ -395,11 +426,7 @@ export function useSessionForkController({
     const readyTargets: SessionId[] = [];
     for (const record of activeRecords) {
       if (record.status.kind !== 'awaiting-ready' || record.status.metaReady) continue;
-      const metaArrived =
-        record.placement === 'worktree'
-          ? record.targetSessionId === rootSessionId && hasRealRootMeta
-          : realChildAndSideSessionIds.has(record.targetSessionId);
-      if (metaArrived) {
+      if (hasRealMetaForTarget(record.placement, record.targetSessionId)) {
         readyTargets.push(record.targetSessionId);
       }
     }
@@ -411,7 +438,14 @@ export function useSessionForkController({
       }
       return next;
     });
-  }, [activeRecords, hasRealRootMeta, realChildAndSideSessionIds, rootSessionId, setRegistry]);
+  }, [
+    activeRecords,
+    hasRealMetaForTarget,
+    hasRealRootMeta,
+    realChildAndSideSessionIds,
+    rootSessionId,
+    setRegistry,
+  ]);
 
   const startFork = useStableCallback(
     async (
@@ -430,7 +464,8 @@ export function useSessionForkController({
       if (!runtime || !userId || !canForkSession(source)) return;
       const currentActive = store.get(optimisticForkRegistryAtom).active;
       const hasInFlightFromSource = Object.values(currentActive).some(
-        (record) => record.sourceSessionId === source.id && record.status.kind !== 'failed'
+        (record) =>
+          record.sourceSessionId === source.id && getOptimisticForkError(record.status) === null
       );
       if (hasInFlightFromSource && !options.targetSessionId && !options.retry) return;
 
@@ -521,12 +556,13 @@ export function useSessionForkController({
         );
       }
 
-      const metaAlreadyPresent =
-        placement === 'worktree'
-          ? targetSessionId === activeRouteSessionIdRef.current && hasRealRootMeta
-          : realChildAndSideSessionIds.has(targetSessionId);
+      // Pre-register the forked target's owning machine before `acceptOptimisticFork`
+      // mounts `useSessionDoc`, so dual-homed runtimes route directly to its plane.
+      void runtime.prepareSessionTarget?.(targetSessionId, source.machineId)?.catch(() => {});
       setRegistry((prev) =>
-        acceptOptimisticFork(prev, targetSessionId, { metaReady: metaAlreadyPresent })
+        acceptOptimisticFork(prev, targetSessionId, {
+          metaReady: hasRealMetaForTarget(placement, targetSessionId),
+        })
       );
 
       if (
@@ -543,12 +579,21 @@ export function useSessionForkController({
   const retryFork = useStableCallback((targetSessionId: SessionId) => {
     const record = store.get(optimisticForkRegistryAtom).active[targetSessionId];
     if (!record) return;
+    if (record.status.kind === 'awaiting-ready' && record.status.syncError !== null) {
+      // Post-commit no-resend boundary: `session/fork` already committed this target
+      // on the CLI, so retrying must only clear `syncError` and trigger room-scoped
+      // sync (resending `session/fork` would collide with `TARGET_SESSION_CONFLICT`).
+      setRegistry((prev) => setOptimisticForkSyncError(prev, targetSessionId, null));
+      void runtime?.retrySessionSync?.(targetSessionId, record.source.machineId)?.catch(() => {});
+      return;
+    }
+    if (record.status.kind !== 'failed') return;
+
     if (record.placement === 'worktree') {
       // A worktree saga persists a durable `failed` receipt on the old target
       // doc, so retrying MUST mint a fresh targetSessionId and carry over any
       // composer draft text the user already typed.
-      const needsFreshId =
-        record.status.kind === 'failed' && record.status.origin === 'worktree-saga';
+      const needsFreshId = record.status.origin === 'worktree-saga';
       const nextTargetSessionId = needsFreshId
         ? (crypto.randomUUID() as SessionId)
         : targetSessionId;
@@ -625,9 +670,6 @@ export function useSessionForkController({
   );
 
   return {
-    activeWorktreeFork,
-    optimisticTabSessions,
-    optimisticSideSessions,
     hasOptimisticSidePanelFork,
     dirtyForkConfirmation,
     isOptimisticFork,

@@ -103,7 +103,7 @@ fn assert_owner_session_matches(
     Ok(())
 }
 
-async fn workspace_is_encrypted(
+pub(crate) async fn workspace_is_encrypted(
     service: &Arc<dyn lody_app::ApplicationService>,
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,

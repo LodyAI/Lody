@@ -1,9 +1,11 @@
 #[path = "e2ee_gateway_dispatch_ext.rs"]
 mod ext;
+#[path = "e2ee_gateway_dispatch_fork_conflicts.rs"]
+mod fork_conflicts;
 
 pub use ext::E2eeLocalProjectControlPort;
 
-use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
+use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor, E2eeWorkspaceTrustPort};
 use async_trait::async_trait;
 use lody_app::{
     AppCommand, AppQuery, AppResponse, ApplicationService, CodeCollabCallContext,
@@ -48,6 +50,7 @@ struct DispatchContext {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -102,6 +105,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             principal,
             CodeCollabAccess::Member,
+            None,
             workspace_id,
             method,
             params,
@@ -130,8 +134,15 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         } else {
             CodeCollabAccess::Owner
         };
-        self.execute_inner(&authorized.principal, access, workspace_id, method, params)
-            .await
+        self.execute_inner(
+            &authorized.principal,
+            access,
+            authorized.trust_port().cloned(),
+            workspace_id,
+            method,
+            params,
+        )
+        .await
     }
 }
 
@@ -140,6 +151,7 @@ impl DaemonE2eeBusinessRpcExecutor {
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
         method: &str,
         params: &Value,
@@ -161,6 +173,7 @@ impl DaemonE2eeBusinessRpcExecutor {
                     code_collab,
                     local_project_control,
                     agent_config_exchanges,
+                    trust,
                     machine_id,
                     data_dir,
                 },
@@ -351,6 +364,13 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/list-fork-conflicts" => fork_conflicts::handle_machine_list_fork_conflicts(
+            context.trust.as_ref(),
+            !matches!(access, CodeCollabAccess::Member),
+            workspace_id,
+            params,
+        ),
+        "machine/resolve-fork-claim" => fork_conflicts::handle_machine_resolve_fork_claim(params),
         "machine/agent-config" => ext::handle_machine_agent_config(
             &context.service,
             context.agent_config_exchanges.as_ref(),
@@ -359,6 +379,11 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/git-host-control" => {
+            context
+                .service
+                .control_machine_git_host(principal, workspace_id, params.clone())
+        }
         "machine/memory" => {
             if params
                 .get("providerId")
@@ -375,6 +400,10 @@ fn dispatch(
                 .memory_provider_rpc(principal, workspace_id, false, params)
         }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/session-create" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "plugin_session_create_unavailable",
+        )),
         "file/preview"
         | "file/download-chunk"
         | "code-collab/open-current-diff"
@@ -1528,6 +1557,7 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };
