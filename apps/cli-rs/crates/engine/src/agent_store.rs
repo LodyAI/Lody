@@ -84,13 +84,30 @@ fn valid_migrated_agent_config(c: &Value, id: &str, mid: &str) -> bool {
         })
 }
 
+/// Matches `MANAGED_BUILTIN_RUNTIMES` in `packages/shared/src/ai.ts`.
+fn managed_builtin_display_name(agent_type: &str) -> Option<&'static str> {
+    match agent_type {
+        "antigravity" => Some("Antigravity"),
+        "kimi" => Some("Kimi Code"),
+        "devin" => Some("Devin"),
+        "grok" => Some("Grok"),
+        "claude" => Some("Claude Code"),
+        "codex" => Some("Codex"),
+        "pi" => Some("Pi"),
+        _ => None,
+    }
+}
+
+fn managed_builtin_agent_type(c: &Value) -> Option<&str> {
+    if c["cliType"].as_str() != Some("builtin") {
+        return None;
+    }
+    let agent_type = c["agentType"].as_str()?;
+    managed_builtin_display_name(agent_type).map(|_| agent_type)
+}
+
 fn is_plain_local_agent(c: &Value) -> bool {
-    // Matches `MANAGED_BUILTIN_RUNTIMES` in `packages/shared/src/ai.ts`.
-    c["cliType"].as_str() == Some("builtin")
-        && matches!(
-            c["agentType"].as_str(),
-            Some("antigravity" | "kimi" | "devin" | "grok" | "claude" | "codex" | "pi")
-        )
+    managed_builtin_agent_type(c).is_some()
         && c["env"].as_object().is_some_and(|env| env.is_empty())
         && [
             "customAcp",
@@ -303,6 +320,9 @@ impl AgentStore {
         json!({"ok":true,"configs":configs,"preparing":preparing,"pendingReview":pending})
     }
     fn publish(&mut self, id: &str, c: Value, setup: bool) -> Value {
+        if let Some(agent_type) = managed_builtin_agent_type(&c).map(str::to_owned) {
+            self.remove("builtinAgentOptOut", &agent_type);
+        }
         self.sequence += 1;
         self.revisions.insert(id.into(), self.sequence);
         self.remove("providerSetup", id);
@@ -451,6 +471,13 @@ impl AgentStore {
             }
             _ => return conflict(),
         }
+        let deleted_builtin_type = if action == "delete" {
+            self.get("agentConfig", id)
+                .and_then(managed_builtin_agent_type)
+                .map(str::to_owned)
+        } else {
+            None
+        };
         self.revisions.remove(id);
         self.setup_revisions.remove(id);
         self.deleted.insert(id.into());
@@ -468,6 +495,19 @@ impl AgentStore {
                     )
                 )
         });
+        if let Some(agent_type) = deleted_builtin_type {
+            let remaining = self.rows.iter().any(|r| {
+                r["key"][0] == "agentConfig"
+                    && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+            });
+            if !remaining && self.get("builtinAgentOptOut", &agent_type).is_none() {
+                self.put(
+                    "builtinAgentOptOut",
+                    &agent_type,
+                    json!({"v": 1, "removedAt": now}),
+                );
+            }
+        }
         json!({"ok":true,"id":id})
     }
 }
@@ -766,7 +806,11 @@ impl LoroEngineHub {
         room: &RoomKey,
         keep_all: bool,
     ) -> PortResult<()> {
-        let can_migrate = keep_all || self.is_remote_room_bootstrapped(ws, room);
+        let can_migrate = if keep_all {
+            !self.is_remote_room_sync_pending(ws, room)
+        } else {
+            self.is_remote_room_bootstrapped(ws, room)
+        };
         if stores
             .get(ws)
             .is_some_and(|store| store.migrated || !can_migrate)
@@ -844,6 +888,23 @@ impl LoroEngineHub {
                     store.put("providerSetup", id, row);
                 }
             }
+            for (key, row) in self.flock_scan_prefix(ws, room, &["builtinAgentOptOut"])? {
+                let Some(agent_type) = key.get(1) else {
+                    continue;
+                };
+                if managed_builtin_display_name(agent_type).is_none()
+                    || store.get("builtinAgentOptOut", agent_type).is_some()
+                {
+                    continue;
+                }
+                let has_owner_config = store.rows.iter().any(|r| {
+                    r["key"][0] == "agentConfig"
+                        && managed_builtin_agent_type(&r["value"]) == Some(agent_type.as_str())
+                });
+                if !has_owner_config {
+                    store.put("builtinAgentOptOut", agent_type, row);
+                }
+            }
             store.migrated = true;
             store.persist(file)?;
         }
@@ -901,6 +962,64 @@ impl LoroEngineHub {
                     .and_then(|id| store.get("providerSetup", id))
                     .map(|s| s["attempt"].clone())
                     .unwrap_or(Value::Null));
+            }
+            Some("_ensure_defaults") => {
+                let is_local_ws = ws.0 == "local" || ws.0.starts_with("lw_");
+                let sync_ready = is_local_ws
+                    || (self.is_remote_room_bootstrapped(ws, &RoomKey::meta())
+                        && self.is_remote_room_bootstrapped(ws, &room));
+                if !sync_ready || !store.migrated {
+                    return Ok(json!({"ok": true, "created": []}));
+                }
+                let mut next = store.clone();
+                let mut created = Vec::new();
+                if let Some(entries) = op["defaults"].as_array() {
+                    for entry in entries {
+                        let Some(cli_type) = entry["cliType"].as_str() else {
+                            continue;
+                        };
+                        let Some(id) = entry["id"].as_str().filter(|s| !s.trim().is_empty()) else {
+                            continue;
+                        };
+                        let Some(display_name) = managed_builtin_display_name(cli_type) else {
+                            continue;
+                        };
+                        if next.get("builtinAgentOptOut", cli_type).is_some() {
+                            continue;
+                        }
+                        if cli_type == "pi"
+                            && next.rows.iter().any(|r| {
+                                r["key"][0] == "agentConfig"
+                                    && r["value"]["cliType"] == "registry"
+                                    && r["value"]["agentType"] == "pi-acp"
+                            })
+                        {
+                            continue;
+                        }
+                        if next.rows.iter().any(|r| {
+                            r["key"][0] == "agentConfig"
+                                && r["value"]["cliType"] == "builtin"
+                                && r["value"]["agentType"] == cli_type
+                        }) {
+                            continue;
+                        }
+                        let cfg = json!({
+                            "id": id,
+                            "machineId": mid,
+                            "name": display_name,
+                            "cliType": "builtin",
+                            "agentType": cli_type,
+                            "env": {}
+                        });
+                        next.publish(id, cfg, false);
+                        created.push(Value::String(id.to_string()));
+                    }
+                }
+                if !created.is_empty() {
+                    next.persist(&file)?;
+                    *store = next;
+                }
+                json!({"ok": true, "created": created})
             }
             Some("_jobs") => {
                 return Ok(json!(
@@ -999,6 +1118,31 @@ impl LoroEngineHub {
             for (id, v) in desired {
                 self.flock_put(ws, &room, &[family, &id], &v)?;
             }
+        }
+        let mut desired_opt_outs = Rows::new();
+        for r in &store.rows {
+            if r["key"][0] != "builtinAgentOptOut" {
+                continue;
+            }
+            let agent_type = r["key"][1].as_str().ok_or_else(unavailable)?;
+            desired_opt_outs.insert(agent_type.into(), r["value"].clone());
+        }
+        for (key, old) in self.flock_scan_prefix(ws, &room, &["builtinAgentOptOut"])? {
+            let Some(agent_type) = key.get(1) else {
+                continue;
+            };
+            match desired_opt_outs.remove(agent_type) {
+                Some(v) if old != v => {
+                    self.flock_put(ws, &room, &["builtinAgentOptOut", agent_type], &v)?
+                }
+                None if store.migrated => {
+                    self.flock_delete(ws, &room, &["builtinAgentOptOut", agent_type])?
+                }
+                _ => {}
+            }
+        }
+        for (agent_type, v) in desired_opt_outs {
+            self.flock_put(ws, &room, &["builtinAgentOptOut", &agent_type], &v)?;
         }
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;

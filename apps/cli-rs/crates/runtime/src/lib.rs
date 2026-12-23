@@ -95,6 +95,7 @@ pub use e2ee_gateway::{
     RealtimeJournal, RealtimeJournalStorePort, UnavailableE2eeWorkspaceTrust,
 };
 pub use github_poller::HttpGithubPollerClient;
+pub use machine_agent_config::detect_available_default_builtin_cli_types;
 pub use pty::PortablePtyManager;
 pub use sorbet_bridge::{
     DaemonStoreMirrorSink, SORBET_MIRROR_STAMP_RENEWAL_MS, assert_json_has_no_secret_fields,
@@ -255,6 +256,7 @@ pub struct DaemonRuntime {
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
     memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
     provider_setup_checker: Arc<RwLock<Option<ProviderSetupChecker>>>,
+    default_builtin_cli_types: Arc<RwLock<Option<Vec<String>>>>,
     provider_setup_workers:
         Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Notify>>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
@@ -392,6 +394,7 @@ impl DaemonRuntime {
             diff_stats,
             memory_providers: Arc::new(std::sync::OnceLock::new()),
             provider_setup_checker: Arc::new(RwLock::new(None)),
+            default_builtin_cli_types: Arc::new(RwLock::new(None)),
             provider_setup_workers: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             owned_tokio,
         }
