@@ -56,6 +56,8 @@ pub(super) struct ForkAcpState {
     /// While set, a prompt is accepted and never finishes.
     pub(super) hold_prompts: std::sync::atomic::AtomicBool,
     pub(super) fail_forks: std::sync::atomic::AtomicBool,
+    /// Holds the next agent interrupt, so a stop stays in progress until released.
+    pub(super) cancel_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 struct ForkAcpSession {
@@ -94,6 +96,10 @@ impl AcpSessionPort for ForkAcpSession {
         Ok(())
     }
     fn cancel_turn(&self) -> PortResult<()> {
+        let gate = self.state.cancel_gate.lock().expect("cancel gate").take();
+        if let Some(gate) = gate {
+            assert!(gate.recv().is_ok());
+        }
         Ok(())
     }
     fn process_id(&self) -> Option<u32> {

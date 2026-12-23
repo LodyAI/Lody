@@ -25,7 +25,11 @@ use std::time::Duration;
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.close_session_preview(workspace_id, session_id);
-        self.stop_session_runtime(workspace_id, session_id).await;
+        // Restored while it was stopping: what arrived then still has to run.
+        if self.stop_session_runtime(workspace_id, session_id).await {
+            self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                .await;
+        }
     }
 
     /// Cancels this Session's turn, stops its agent process and drops its runtime slot.
