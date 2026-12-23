@@ -16,9 +16,9 @@ type Rows = BTreeMap<String, Value>;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Receipt {
-    id: String,
-    result: Value,
+pub(crate) struct Receipt {
+    pub(crate) id: String,
+    pub(crate) result: Value,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -34,10 +34,10 @@ pub(crate) struct AgentStore {
     deleted: BTreeSet<String>,
     pending_review: Vec<Value>,
     #[serde(default)]
-    approved: Rows,
+    pub(crate) approved: Rows,
     #[serde(default)]
-    awaiting: Rows,
-    operations: VecDeque<Receipt>,
+    pub(crate) awaiting: Rows,
+    pub(crate) operations: VecDeque<Receipt>,
     // Long-lived requests can still be in the stream after a daemon restart.
     // Store only a digest and expiry, never an interaction or its parameters.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -106,7 +106,7 @@ fn is_plain_local_agent(c: &Value) -> bool {
         .all(|k| c.get(*k).is_none_or(Value::is_null))
 }
 
-fn unavailable() -> PortError {
+pub(crate) fn unavailable() -> PortError {
     PortError::new(
         PortErrorKind::Unavailable,
         "Private Agent store unavailable",
@@ -154,6 +154,29 @@ fn display(config: &Value) -> Value {
 }
 
 impl AgentStore {
+    fn validate_loaded(&self, mid: &str) -> PortResult<()> {
+        if self.version != 1 {
+            return Err(unavailable());
+        }
+        let mut seen = BTreeSet::new();
+        for row in &self.rows {
+            let c = match row["key"][0].as_str() {
+                Some("agentConfig") => &row["value"],
+                Some("providerSetup") => &row["value"]["config"],
+                _ => continue,
+            };
+            let id = row["key"][1].as_str().ok_or_else(unavailable)?;
+            if !seen.insert(id)
+                || c["machineId"] != mid
+                || c["id"] != id
+                || !c["env"].is_object()
+                || self.deleted.contains(id)
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(())
+    }
     fn load(root: &Path, ws: &WorkspaceId, mid: &str, path: &Path) -> PortResult<Self> {
         let store: Self = match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable())?,
@@ -189,29 +212,10 @@ impl AgentStore {
             }
             Err(_) => return Err(unavailable()),
         };
-        if store.version != 1 {
-            return Err(unavailable());
-        }
-        let mut seen = BTreeSet::new();
-        for row in &store.rows {
-            let c = match row["key"][0].as_str() {
-                Some("agentConfig") => &row["value"],
-                Some("providerSetup") => &row["value"]["config"],
-                _ => continue,
-            };
-            let id = row["key"][1].as_str().ok_or_else(unavailable)?;
-            if !seen.insert(id)
-                || c["machineId"] != mid
-                || c["id"] != id
-                || !c["env"].is_object()
-                || store.deleted.contains(id)
-            {
-                return Err(unavailable());
-            }
-        }
+        store.validate_loaded(mid)?;
         Ok(store)
     }
-    fn persist(&self, path: &Path) -> PortResult<()> {
+    pub(crate) fn persist(&self, path: &Path) -> PortResult<()> {
         let dir = path.parent().ok_or_else(unavailable)?;
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
@@ -310,7 +314,7 @@ impl AgentStore {
         }
         json!({"ok":true,"id":id,"revision":self.sequence})
     }
-    fn apply(&mut self, mut op: Value, mid: &str, now: u64) -> Value {
+    pub(crate) fn apply(&mut self, mut op: Value, mid: &str, now: u64) -> Value {
         let action = op["action"].as_str().unwrap_or_default().to_owned();
         if matches!(action.as_str(), "approve" | "revoke") {
             let Some(hash) = op["hash"]
@@ -468,7 +472,7 @@ impl AgentStore {
     }
 }
 impl LoroEngineHub {
-    fn owner_path(&self, ws: &WorkspaceId) -> PortResult<PathBuf> {
+    pub(crate) fn owner_path(&self, ws: &WorkspaceId) -> PortResult<PathBuf> {
         let dir = self
             .data_dir()
             .and_then(Path::parent)
@@ -753,7 +757,7 @@ impl LoroEngineHub {
         self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)
     }
 
-    fn load_and_migrate_store(
+    pub(crate) fn load_and_migrate_store(
         &self,
         stores: &mut BTreeMap<WorkspaceId, AgentStore>,
         ws: &WorkspaceId,

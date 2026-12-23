@@ -1569,6 +1569,14 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.control_agents_with_capabilities(workspace_id, operation, published_capabilities)
     }
 
+    fn check_shared_execution_approved(
+        &self,
+        workspace_id: &WorkspaceId,
+        item: Value,
+    ) -> PortResult<bool> {
+        self.check_execution_approval(workspace_id, item)
+    }
+
     fn ensure_machine_agent_store_migrated(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.ensure_encrypted_agent_store_migrated(workspace_id)
     }

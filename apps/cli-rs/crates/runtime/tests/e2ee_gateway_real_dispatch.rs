@@ -928,3 +928,281 @@ async fn fork_conflict_rpcs_return_empty_list_owner_code_and_not_found() {
     assert_eq!(bad_hex.kind, PortErrorKind::InvalidInput);
     assert_eq!(bad_hex.message, "invalid-format");
 }
+
+#[tokio::test]
+async fn encrypted_machine_agent_config_sealed_rpc_lists_approves_and_revokes_execution_approvals()
+{
+    use lody_agent::UnavailableSorbetControl;
+    use lody_app::RemoteE2eeRpcEnvelope;
+    use lody_core::execution_approval::{
+        WorktreeScriptPhase, script_approval_item, stdio_approval_item,
+    };
+    use lody_engine::{LoroEngineHub, RepoEngineClient};
+    use lody_ports::{ClockPort, DataPlaneSyncPort, EnginePort, VirtualClock};
+    use lody_runtime::{
+        DaemonStoreMirrorSink, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway,
+        E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
+    };
+    use loro_e2ee_core::ProtocolProfile;
+    use parking_lot::RwLock;
+    use std::collections::BTreeMap;
+
+    struct HubAgentConfigService {
+        hub: Arc<LoroEngineHub>,
+        clock: Arc<dyn ClockPort>,
+    }
+
+    impl ApplicationService for HubAgentConfigService {
+        fn execute(&self, _: &VerifiedPrincipal, _: AppCommand) -> PortResult<AppResponse> {
+            unreachable!()
+        }
+        fn query(&self, _: &VerifiedPrincipal, _: AppQuery) -> PortResult<AppResponse> {
+            unreachable!()
+        }
+        fn control_machine_agent_config(
+            &self,
+            _: &VerifiedPrincipal,
+            workspace_id: &WorkspaceId,
+            mut operation: serde_json::Value,
+        ) -> PortResult<serde_json::Value> {
+            operation["_now"] = json!(self.clock.now_epoch_ms().as_u64());
+            self.hub.control_machine_agents(workspace_id, operation)
+        }
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let machine_id = MachineId("machine-approval-rpc".to_string());
+    let ws = WorkspaceId("workspace-approval-rpc".to_string());
+    let genesis = [0x91u8; 32];
+    let machine_device_id = [0x92u8; 32];
+    let owner_mem = hex::encode([0x93u8; 16]);
+    let member_mem = hex::encode([0x94u8; 16]);
+    let owner_device_id = [0x31u8; 32];
+    let member_device_id = [0x32u8; 32];
+
+    let hub = LoroEngineHub::open_dir(temp.path(), machine_id.clone()).expect("open hub");
+    hub.configure_workspace_e2ee(&ws, genesis, [0x95u8; 32], &[])
+        .expect("configure encrypted workspace");
+    let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+    trust.set_workspace_trust(E2eeWorkspaceTrustState {
+        workspace_id: ws.clone(),
+        genesis,
+        owner_membership_id: owner_mem.clone(),
+        generation: hex::encode([0x96u8; 32]),
+        protocol_profile: ProtocolProfile::lody_v1(),
+    });
+    trust.set_local_machine_device_id(ws.clone(), machine_device_id);
+    for (device_id, membership_id, user_id, is_owner) in [
+        (owner_device_id, &owner_mem, "u-owner", true),
+        (member_device_id, &member_mem, "u-member", false),
+    ] {
+        trust.upsert_device(
+            ws.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id,
+                membership_id: membership_id.clone(),
+                user_id: UserId(user_id.to_string()),
+                is_owner,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: vec![0x04; 97],
+            },
+        );
+    }
+
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let service = Arc::new(HubAgentConfigService {
+        hub: Arc::clone(&hub),
+        clock: Arc::clone(&clock),
+    });
+    let executor = Arc::new(DaemonE2eeBusinessRpcExecutor::new(
+        service,
+        None,
+        machine_id.clone(),
+        None,
+    ));
+    let data_plane = Arc::new(RwLock::new(Some(
+        Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>
+    )));
+    let mirror = Arc::new(DaemonStoreMirrorSink::new(
+        machine_id.clone(),
+        Arc::clone(&clock),
+        Arc::new(RwLock::new(Default::default())),
+        Arc::clone(&data_plane),
+        Arc::new(RwLock::new(None)),
+    ));
+    let gateway = E2eeRemoteRpcGateway::new(
+        machine_id.clone(),
+        clock,
+        engine,
+        data_plane,
+        Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>,
+        Arc::new(UnavailableSorbetControl),
+        mirror,
+    );
+    gateway.set_business_rpc_executor(Arc::clone(&executor) as Arc<dyn E2eeBusinessRpcExecutor>);
+
+    // Record an awaiting stdio MCP server and an awaiting worktree setup script.
+    let stdio_item = stdio_approval_item(
+        "srv-1",
+        "npx",
+        &["-y".into(), "mcp-pkg".into()],
+        &BTreeMap::from([("TOKEN".into(), "secret".into())]),
+        &["PATH".into()],
+    );
+    let script_item = script_approval_item(
+        WorktreeScriptPhase::Setup,
+        "acme/repo",
+        &BTreeMap::from([("bash".into(), "pnpm install".into())]),
+        Some(60_000),
+    );
+    assert!(
+        !hub.check_shared_execution_approved(&ws, serde_json::to_value(&stdio_item).unwrap())
+            .expect("stdio check")
+    );
+    assert!(
+        !hub.check_shared_execution_approved(&ws, serde_json::to_value(&script_item).unwrap())
+            .expect("script check")
+    );
+
+    let owner_principal = VerifiedPrincipal::EncryptedMember {
+        profile_id: ProfileId("official".to_string()),
+        account_id: UserId("u-owner".to_string()),
+        execution_user_id: UserId("u-owner".to_string()),
+        device_pubkey_hex: hex::encode(owner_device_id),
+    };
+
+    // Shared non-owner member cannot query or approve via the E2EE gateway.
+    let member_prep_env = RemoteE2eeRpcEnvelope {
+        workspace_id: ws.clone(),
+        machine_id: machine_id.clone(),
+        request_id: format!("{:032x}", 10u8),
+        method: "machine/agent-config".to_string(),
+        params: json!({
+            "action": "prepare",
+            "exchangeId": "10000000-0000-4000-8000-000000000001",
+        }),
+        requester_device_id_hex: hex::encode(member_device_id),
+        e2ee_intent: None,
+    };
+    let member_err = gateway
+        .authorize_and_execute_async(member_prep_env)
+        .await
+        .expect_err("non-owner must be rejected");
+    assert_eq!(member_err.kind, PortErrorKind::Unauthorized);
+
+    let sealed_call = |exchange_id: &str, op: serde_json::Value| {
+        let ex = Arc::clone(&executor);
+        let principal = owner_principal.clone();
+        let ws_id = ws.clone();
+        let mid = machine_id.clone();
+        let ex_id = exchange_id.to_owned();
+        let requester_hex = hex::encode(owner_device_id);
+        async move {
+            let prep = ex
+                .execute(
+                    &principal,
+                    &ws_id,
+                    "machine/agent-config",
+                    &json!({ "action": "prepare", "exchangeId": ex_id }),
+                )
+                .await?;
+            let op_key: RpcSecretPublicKeyV2 =
+                serde_json::from_value(prep["operationKey"].clone()).expect("op key");
+            let op_ctx = agent_config_exchange_context(
+                "operation",
+                &ws_id.0,
+                &mid.0,
+                &requester_hex,
+                &ex_id,
+            )
+            .expect("op ctx");
+            let op_env = encrypt_rpc_secret_v2_with_max_chars(
+                &op_key,
+                &op.to_string(),
+                &op_ctx,
+                RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+            )
+            .expect("seal op");
+            let resp_recipient = RpcSecretRecipientV2::generate().expect("resp recipient");
+            let exec = ex
+                .execute(
+                    &principal,
+                    &ws_id,
+                    "machine/agent-config",
+                    &json!({
+                        "action": "execute",
+                        "exchangeId": ex_id,
+                        "operationEnvelope": op_env,
+                        "responseKey": resp_recipient.public_key(),
+                    }),
+                )
+                .await?;
+            let out_env: RpcSecretEnvelopeV2 =
+                serde_json::from_value(exec["outcomeEnvelope"].clone()).expect("out env");
+            let out_ctx =
+                agent_config_exchange_context("outcome", &ws_id.0, &mid.0, &requester_hex, &ex_id)
+                    .expect("out ctx");
+            let raw = resp_recipient
+                .decrypt_with_max_chars(
+                    &out_env,
+                    &out_ctx,
+                    RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS,
+                )
+                .expect("decrypt outcome");
+            Ok::<serde_json::Value, lody_ports::PortError>(
+                serde_json::from_str(&raw).expect("outcome json"),
+            )
+        }
+    };
+
+    // Owner lists awaiting approvals over sealed RPC.
+    let listed = sealed_call(
+        "10000000-0000-4000-8000-000000000002",
+        json!({ "action": "approvals" }),
+    )
+    .await
+    .expect("owner approvals list");
+    assert_eq!(listed["ok"], true);
+    assert_eq!(listed["approvals"]["awaiting"].as_array().unwrap().len(), 2);
+
+    // Owner approves the stdio server over sealed RPC.
+    let approved = sealed_call(
+        "10000000-0000-4000-8000-000000000003",
+        json!({
+            "action": "approve",
+            "operationId": "20000000-0000-4000-8000-000000000001",
+            "hash": stdio_item.hash,
+        }),
+    )
+    .await
+    .expect("owner approve");
+    assert_eq!(approved["ok"], true);
+    assert!(
+        hub.check_shared_execution_approved(&ws, serde_json::to_value(&stdio_item).unwrap())
+            .expect("approved stdio check")
+    );
+    assert!(
+        !hub.check_shared_execution_approved(&ws, serde_json::to_value(&script_item).unwrap())
+            .expect("unapproved script stays blocked")
+    );
+
+    // Owner revokes approval -> blocked again.
+    let revoked = sealed_call(
+        "10000000-0000-4000-8000-000000000004",
+        json!({
+            "action": "revoke",
+            "operationId": "20000000-0000-4000-8000-000000000002",
+            "hash": stdio_item.hash,
+        }),
+    )
+    .await
+    .expect("owner revoke");
+    assert_eq!(revoked["ok"], true);
+    assert!(
+        !hub.check_shared_execution_approved(&ws, serde_json::to_value(&stdio_item).unwrap())
+            .expect("revoked stdio check")
+    );
+}
