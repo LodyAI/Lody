@@ -44,16 +44,20 @@ import {
   stateTargetTurnId,
 } from '@loro-dev/roost/lody-history';
 import {
-  ROOST_STREAM_PROGRESS_VERSION,
   LORO_STREAMS_BUCKET_ID,
+  ROOST_STREAM_PROGRESS_VERSION,
   ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
   RoostCloudHistoryRequestError,
   RoostCloudHistoryTransportError,
   createLoroStreamUrl,
   createLoroStreamsWebSocketAuth,
+  decodeRoostDownloadCursor,
+  encodeRoostDownloadCursor,
   getLoroSessionHistoryStreamId,
   getLoroStreamsShardUrls,
+  isOutdatedRoostDownloadState,
   loroStreamsWebSocketOptions,
+  outdatedRoostCursorSawStream,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -66,6 +70,7 @@ import { closeRoostNativeClient } from './roost-native-client-close';
 import {
   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   RoostSyncDrainIncompleteError,
+  parseRoostDownloadRow,
   roostStreamsSyncRemoteId,
   type RoostStreamsSyncAuth,
 } from './roost-streams-sync';
@@ -85,6 +90,7 @@ const DEFAULT_SYNC_TIMEOUT_MS = 15_000;
 const DEFAULT_REFUSAL_COOLDOWN_MS = 30_000;
 const DEFAULT_REMOTE_WRITE_COHERENCE_MS = 60_000;
 const MAX_RECENT_REMOTE_WRITE_SESSIONS = 256;
+/** This client never writes; the owner only satisfies the constructor. */
 const READ_ONLY_CLIENT_OWNER = new Uint8Array(32).fill(1);
 
 const textEncoder = new TextEncoder();
@@ -382,38 +388,6 @@ async function casWriteIndexValue(
   throw new Error(`Roost remote replica index CAS exhausted (${table})`);
 }
 
-function decodeStoredCursor(
-  raw: Uint8Array | null,
-  expectedStreamUrl: string
-): { streamUrl: string; nextOffset: string; updatedAtMs: number } | null {
-  if (!raw || raw.byteLength === 0) return null;
-  try {
-    const parsed = JSON.parse(textDecoder.decode(raw)) as {
-      version?: number;
-      streamUrl?: string;
-      nextOffset?: string;
-      updatedAtMs?: number;
-    };
-    if (
-      parsed.version !== ROOST_STREAM_PROGRESS_VERSION ||
-      parsed.streamUrl !== expectedStreamUrl ||
-      typeof parsed.nextOffset !== 'string' ||
-      parsed.nextOffset.length === 0 ||
-      typeof parsed.updatedAtMs !== 'number' ||
-      !Number.isFinite(parsed.updatedAtMs)
-    ) {
-      return null;
-    }
-    return {
-      streamUrl: parsed.streamUrl,
-      nextOffset: parsed.nextOffset,
-      updatedAtMs: parsed.updatedAtMs,
-    };
-  } catch {
-    return null;
-  }
-}
-
 function decodeBackwardState(
   raw: Uint8Array | null,
   expectedStreamUrl: string
@@ -639,6 +613,8 @@ type RemoteReadRoom = {
   lastActivityAtMs: number;
   tailJoinPages: number;
   hadStoredCursorAtBoot: boolean;
+  /** This join reads the whole stream forward once more; see `ROOST_STREAM_PROGRESS_VERSION`. */
+  readonly recovering: boolean;
   everHealthy: boolean;
   initialReadySettled: boolean;
   closed: boolean;
@@ -1511,7 +1487,27 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
 
           let roomRef: RemoteReadRoom | undefined;
           let bootAborted = false;
-          let hadStoredCursorAtBoot = false;
+          const [cursorRow, backwardRow] = yield* restore(
+            Effect.tryPromise({
+              try: async (signal) =>
+                (
+                  await localStream.readIndex(
+                    [
+                      { table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId },
+                      { table: ROOST_REMOTE_BACKWARD_STATE_TABLE, key: remoteId },
+                    ],
+                    { signal: combineSignals(signal, closeAbortController.signal) }
+                  )
+                ).map(parseRoostDownloadRow),
+              catch: (error) => error,
+            })
+          );
+          // The backward row stays outdated until the whole stream was read forward again, so a
+          // recovery that was cut short is still known here and continues from its new cursor.
+          const recovering =
+            isOutdatedRoostDownloadState(cursorRow) || isOutdatedRoostDownloadState(backwardRow);
+          const outdatedCursorSawStream = outdatedRoostCursorSawStream(cursorRow, streamUrl);
+          let hadStoredCursorAtBoot = outdatedCursorSawStream;
           let pendingDependenciesDuringBoot = false;
           let tailJoinPages = 0;
 
@@ -1526,7 +1522,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                   [{ table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId }],
                   { signal: combineSignals(signal, closeAbortController.signal) }
                 );
-                const stored = decodeStoredCursor(raw ?? null, streamUrl);
+                const stored = decodeRoostDownloadCursor(parseRoostDownloadRow(raw), streamUrl);
                 if (stored) {
                   hadStoredCursorAtBoot = true;
                   if (roomRef) roomRef.hadStoredCursorAtBoot = true;
@@ -1540,14 +1536,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                   localStream,
                   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
                   remoteId,
-                  textEncoder.encode(
-                    JSON.stringify({
-                      version: ROOST_STREAM_PROGRESS_VERSION,
-                      streamUrl: cursor.streamUrl,
-                      nextOffset: cursor.nextOffset,
-                      updatedAtMs: cursor.updatedAtMs,
-                    })
-                  ),
+                  textEncoder.encode(JSON.stringify(encodeRoostDownloadCursor(cursor))),
                   combineSignals(signal, closeAbortController.signal)
                 );
               }),
@@ -1617,7 +1606,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                     stopBackward = true;
                   }
                 } else {
-                  if (!prevBackward.initialized) {
+                  if (!prevBackward.initialized && !recovering) {
                     if (closed || isStaleBootOrRoom()) return {};
                     await saveBackwardState(
                       localStream,
@@ -1687,8 +1676,8 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             restore(
               makeDurableStream<never>({
                 mode: 'explicit',
-                initialReadStrategy: 'tail-join',
-                allowMissingStream: true,
+                initialReadStrategy: recovering ? 'full' : 'tail-join',
+                allowMissingStream: !outdatedCursorSawStream,
                 streamUrl,
                 ...(shardUrls ? { shardUrls } : {}),
                 ...webSocketOptions,
@@ -1769,6 +1758,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             lastActivityAtMs: now,
             tailJoinPages,
             hadStoredCursorAtBoot,
+            recovering,
             everHealthy: false,
             initialReadySettled: false,
             closed: false,
@@ -2064,7 +2054,7 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
             if (closed || room.closed) {
               return yield* Effect.fail(closedFailure());
             }
-            if (!backState.initialized) {
+            if (room.recovering || !backState.initialized) {
               yield* Effect.uninterruptible(
                 Effect.tryPromise({
                   try: () => {
@@ -2076,8 +2066,10 @@ export const makeRoostRemoteReadSync = Effect.fnUntraced(function* (
                         version: ROOST_STREAM_PROGRESS_VERSION,
                         streamUrl: room.streamUrl,
                         initialized: true,
-                        reachedStart: !room.subscription.health.streamExists,
-                        ...(backState.beforeOffset ? { beforeOffset: backState.beforeOffset } : {}),
+                        reachedStart: room.recovering || !room.subscription.health.streamExists,
+                        ...(!room.recovering && backState.beforeOffset
+                          ? { beforeOffset: backState.beforeOffset }
+                          : {}),
                       },
                       room.closeAbortController.signal
                     );
