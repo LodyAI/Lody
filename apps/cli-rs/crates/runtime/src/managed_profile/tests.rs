@@ -1645,6 +1645,7 @@ async fn switching_providers_on_existing_session_slot_succeeds() {
             false,
             &sink,
             &slot,
+            &tokio_util::sync::CancellationToken::new(),
         )
         .await
         .unwrap_or_else(|e| panic!("turn {idx} ({cfg_id}) failed: {e}"));
