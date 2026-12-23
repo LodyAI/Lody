@@ -1243,6 +1243,27 @@ impl DaemonRuntime {
                         },
                     ));
                 }
+                let mut activity_patch = BTreeMap::new();
+                activity_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                activity_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                data_plane
+                    .update_loro_session_meta_fields(
+                        &req.workspace_id,
+                        &target_sid,
+                        &activity_patch,
+                    )
+                    .log_warn_if_err("mcp_orchestration.remote_steer_activity");
+                // Queue outbound doc + Meta sync before sending the RPC so the target can
+                // observe the pending_apply row when it handles `session/steer`.
+                if let Some(sink) = self.push_sink_slot.read().clone() {
+                    sink.notify_room_updated(
+                        &req.workspace_id.0,
+                        DataPlaneRoom::Doc {
+                            doc_id: format!("session-{target_sid}"),
+                        },
+                    );
+                    sink.notify_room_updated(&req.workspace_id.0, DataPlaneRoom::Meta);
+                }
                 let rpc_input = lody_ports::RemoteMachineRpcProxyInput {
                     workspace_id: req.workspace_id.0.clone(),
                     target_machine_id: target_meta.machine_id.clone(),
@@ -1282,10 +1303,9 @@ impl DaemonRuntime {
                             &req.workspace_id,
                             &target_sid,
                             false,
-                            &LoroSessionDocMutation::SetUserTurnStatus {
+                            &LoroSessionDocMutation::SetUserTurnStatusIfPendingApply {
                                 turn_id: user_turn_id.clone(),
                                 status: "processing".to_string(),
-                                mark_read: false,
                             },
                         )
                         .log_warn_if_err("mcp_orchestration.remote_steer_status");
@@ -1298,7 +1318,8 @@ impl DaemonRuntime {
                     };
                 } else {
                     // Remote steer was unconfirmed or unsupported: promote `pending_apply`
-                    // to ordinary `pending` so it is never orphaned, and report honestly.
+                    // to ordinary `pending` and advance session meta so the owner machine
+                    // picks it up via `latestUserMsgId != lastHandledUserMsgId`.
                     data_plane
                         .mutate_loro_session_doc(
                             &req.workspace_id,
@@ -1309,6 +1330,17 @@ impl DaemonRuntime {
                             },
                         )
                         .log_warn_if_err("mcp_orchestration.remote_steer_fallback");
+                    let mut meta_patch = BTreeMap::new();
+                    meta_patch.insert("latestUserMsgId".to_string(), json!(user_turn_id));
+                    meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                    meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                    data_plane
+                        .update_loro_session_meta_fields(
+                            &req.workspace_id,
+                            &target_sid,
+                            &meta_patch,
+                        )
+                        .log_warn_if_err("mcp_orchestration.remote_steer_fallback_meta");
                     delivery_label = if disposition == Some("no-active-turn") {
                         "dispatched".to_string()
                     } else {

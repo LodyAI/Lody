@@ -1307,6 +1307,48 @@ mod cases {
     }
 
     #[test]
+    fn set_user_turn_status_if_pending_apply_never_overwrites_other_status() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-1".to_string()));
+        let ws = WorkspaceId("ws-pa-guard".to_string());
+        for (sid, is_roost) in [("s-loro-guard", false), ("s-roost-guard", true)] {
+            let apply = |m: &LoroSessionDocMutation| {
+                mutate_loro_session_doc(&hub, &ws, sid, is_roost, m, None).unwrap()
+            };
+            let status = || {
+                let entries = if is_roost {
+                    roost_read_raw_entries(&hub, &ws, sid).unwrap()
+                } else {
+                    read_loro_session_history_entries(&hub, &ws, sid).unwrap()
+                };
+                entries[0]["status"].as_str().unwrap().to_string()
+            };
+            apply(&LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "t-1".into(),
+                user_id: "u-1".into(),
+                author: None,
+                status: "pending_apply".into(),
+                text: "steer me".into(),
+                items: None,
+                input_config: json!({}),
+                timestamp: "2026-12-23T00:00:00.000Z".into(),
+            });
+            let guard = LoroSessionDocMutation::SetUserTurnStatusIfPendingApply {
+                turn_id: "t-1".into(),
+                status: "processing".into(),
+            };
+            apply(&guard);
+            assert_eq!(status(), "processing", "{sid}");
+            apply(&LoroSessionDocMutation::SetUserTurnStatus {
+                turn_id: "t-1".into(),
+                status: "seen".into(),
+                mark_read: true,
+            });
+            apply(&guard);
+            assert_eq!(status(), "seen", "{sid}");
+        }
+    }
+
+    #[test]
     fn map_v2_err_distinguishes_storage_conflict_auth_and_unsupported_errors() {
         use crate::hub::map_v2_err;
         use loro_repo_types::RoostErrorKind;

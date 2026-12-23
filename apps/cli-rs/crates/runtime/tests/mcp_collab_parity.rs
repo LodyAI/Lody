@@ -791,6 +791,8 @@ struct BridgedSync {
     remote_hub: Arc<LoroEngineHub>,
     presence: Mutex<BTreeMap<String, RemoteMachinePresence>>,
     link_gen: AtomicU64,
+    steer_rpc_calls: std::sync::atomic::AtomicUsize,
+    steer_saw_pending_apply: std::sync::atomic::AtomicBool,
 }
 
 impl BridgedSync {
@@ -800,6 +802,8 @@ impl BridgedSync {
             remote_hub,
             presence: Mutex::default(),
             link_gen: AtomicU64::new(1),
+            steer_rpc_calls: std::sync::atomic::AtomicUsize::new(0),
+            steer_saw_pending_apply: std::sync::atomic::AtomicBool::new(false),
         }
     }
     fn sync_room_to_remote(&self, ws: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
@@ -820,7 +824,7 @@ impl BridgedSync {
 
 impl DataPlanePushSink for BridgedSync {
     fn notify_room_updated(&self, ws: &str, room: DataPlaneRoom) {
-        if matches!(room, DataPlaneRoom::Meta) {
+        if matches!(room, DataPlaneRoom::Meta | DataPlaneRoom::Doc { .. }) {
             drop(self.sync_room_to_remote(&WorkspaceId(ws.to_string()), &room));
         }
     }
@@ -843,6 +847,28 @@ impl DataPlanePushSink for BridgedSync {
 
 impl RemoteSyncHandle for BridgedSync {
     fn shutdown(&self) {}
+    fn proxy_remote_machine_rpc(
+        &self,
+        input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        if input.method == "session/steer" {
+            self.steer_rpc_calls.fetch_add(1, Ordering::SeqCst);
+            if let (Some(sid), Some(tid)) = (
+                input.params.get("sessionId").and_then(Value::as_str),
+                input.params.get("userTurnId").and_then(Value::as_str),
+            ) && let Ok(entries) = self
+                .remote_hub
+                .read_loro_session_history_entries(&WorkspaceId(input.workspace_id), sid)
+                && entries
+                    .iter()
+                    .any(|e| e["id"].as_str() == Some(tid) && e["status"] == "pending_apply")
+            {
+                self.steer_saw_pending_apply.store(true, Ordering::SeqCst);
+            }
+            return Err(PortError::retryable("steer RPC timeout", None));
+        }
+        Err(PortError::capability_unavailable("machineRpcProxy"))
+    }
     fn machine_presence(&self, _: &str, machine_id: &str) -> RemoteMachinePresence {
         self.presence
             .lock()
@@ -1844,6 +1870,15 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
             .expect("remote steer"),
     );
     assert_eq!(steer_snap["delivery"], "queued");
+    assert_eq!(
+        h.bridge.steer_rpc_calls.load(Ordering::SeqCst),
+        1,
+        "remote steer RPC must be attempted when active turn and handle exist"
+    );
+    assert!(
+        h.bridge.steer_saw_pending_apply.load(Ordering::SeqCst),
+        "pending_apply row must be pushed before session/steer RPC"
+    );
     let steered_turn_id = steer_snap["items"][0]["target"]["userTurnId"]
         .as_str()
         .unwrap()
@@ -1858,6 +1893,27 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
         .find(|e| e["id"].as_str() == Some(steered_turn_id.as_str()))
         .expect("steered entry reached remote hub");
     assert_eq!(steered_entry["status"], "pending");
+    let steered_meta = h
+        .remote_hub
+        .read_session_meta_fields_map(&h.ws, remote_sid)
+        .expect("remote meta fields")
+        .unwrap();
+    assert_eq!(
+        steered_meta.get("latestUserMsgId").and_then(Value::as_str),
+        Some(steered_turn_id.as_str())
+    );
+    assert!(
+        steered_meta
+            .get("lastMessageAt")
+            .and_then(Value::as_i64)
+            .is_some()
+    );
+    assert!(
+        steered_meta
+            .get("lastActivityAt")
+            .and_then(Value::as_i64)
+            .is_some()
+    );
 
     // 2. Cancel the remote operation -> remote Meta receives lastCanceledTurn!
     let cancel_snap = unwrap_json(
