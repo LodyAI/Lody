@@ -3669,6 +3669,8 @@
   "sessions.retryUpload": "Reintentar subida",
   "sessions.route.loadingDescription": "Preparando el historial de conversación.",
   "sessions.route.loadingTitle": "Cargando sesión",
+  "sessions.route.reconnectingDescription": "Esperando la conexión del espacio de trabajo antes de cargar esta sesión.",
+  "sessions.route.reconnectingTitle": "Reconectando…",
   "sessions.scrollToLatest": "Desplazarse al último mensaje",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",

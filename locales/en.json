@@ -3839,6 +3839,8 @@
   "sessions.retryUpload": "Retry upload",
   "sessions.route.loadingDescription": "Preparing conversation history.",
   "sessions.route.loadingTitle": "Loading session",
+  "sessions.route.reconnectingDescription": "Waiting for the workspace connection before loading this session.",
+  "sessions.route.reconnectingTitle": "Reconnecting…",
   "sessions.scrollToLatest": "Scroll to latest message",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",

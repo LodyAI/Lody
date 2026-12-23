@@ -3669,6 +3669,8 @@
   "sessions.retryUpload": "Réessayer l'envoi",
   "sessions.route.loadingDescription": "Préparation de l'historique de la conversation.",
   "sessions.route.loadingTitle": "Chargement de la session",
+  "sessions.route.reconnectingDescription": "En attente de la connexion à l'espace de travail avant de charger cette session.",
+  "sessions.route.reconnectingTitle": "Reconnexion…",
   "sessions.scrollToLatest": "Aller au dernier message",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
