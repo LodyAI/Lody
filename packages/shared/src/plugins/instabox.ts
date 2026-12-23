@@ -78,8 +78,18 @@ export const InstaboxProvisionInputSchema = z.object({
   name: z.string().min(1).optional(),
   autoSuspendSeconds: z.number().int().min(300).max(1800).optional(),
   deleteAfterHours: z.number().int().min(1).max(24).optional(),
+  /** Ephemeral one-time pairing credential issued for this boot; never stored in config. */
+  registrationToken: z.string().min(1).optional(),
 });
 export type InstaboxProvisionInput = z.infer<typeof InstaboxProvisionInputSchema>;
+
+export const InstaboxInstallDaemonInputSchema = z.object({
+  /** Ephemeral one-time pairing credential issued for this install; never stored in config. */
+  registrationToken: z.string().min(1).optional(),
+  /** Only wait for / read an already-launched bootstrap without starting a new install. */
+  attachOnly: z.boolean().optional(),
+});
+export type InstaboxInstallDaemonInput = z.infer<typeof InstaboxInstallDaemonInputSchema>;
 
 /**
  * Claiming a sandbox that already exists keeps whatever the box already has
