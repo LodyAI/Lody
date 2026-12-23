@@ -2652,6 +2652,7 @@ dependencies = [
  "loro-repo-client",
  "parking_lot",
  "percent-encoding",
+ "rustix",
  "serde",
  "serde_json",
  "sha1",
