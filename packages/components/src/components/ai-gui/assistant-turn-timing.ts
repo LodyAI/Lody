@@ -1,11 +1,31 @@
 import type { SessionHistoryParsed } from '@lody/shared';
 import type { SessionTurnTokenUsage } from '@lody/shared/session-data';
-import type { DurationUnitLabels } from '@/lib/format-duration';
+import { formatDurationCompact, type DurationUnitLabels } from '@/lib/format-duration';
 import { isSyncingRoomSyncState, type RoomSyncState } from '@/lib/room-sync-state';
 import {
   resolveLiveSessionHistoryDurationMs,
   resolveSessionHistoryDurationMs,
 } from '@/lib/session-history-duration';
+
+/**
+ * Elapsed durations shorter than one second would print as `0s` ("Worked for
+ * 0s"), which reads as a timing glitch on newly started or instantaneous turns.
+ */
+export const MIN_WORKED_DURATION_MS = 1_000;
+
+/**
+ * Formats an assistant turn's "Worked for …" duration, suppressing sub-second
+ * spans (`< 1s`) so live and finished labels never render `Worked for 0s`.
+ */
+export const formatWorkedDuration = (
+  durationMs: number | null,
+  units: DurationUnitLabels
+): string => {
+  if (durationMs === null || !Number.isFinite(durationMs) || durationMs < MIN_WORKED_DURATION_MS) {
+    return '';
+  }
+  return formatDurationCompact(durationMs, units);
+};
 
 /**
  * Silence on a live turn after which its "Last update" reads as a weak

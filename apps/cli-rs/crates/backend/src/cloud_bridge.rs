@@ -1,5 +1,6 @@
 mod agent_rpc;
 mod auth_reload;
+mod automation_rpc;
 mod bug_report;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
@@ -29,6 +30,7 @@ pub use auth_reload::{
     InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
     RecordUpgradePhaseHook,
 };
+pub use automation_rpc::RemoteAutomationControlHook;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 pub use daemon_upgrade::{PreparedManagedUpgrade, current_rust_daemon_platform};

@@ -126,6 +126,8 @@ pub(crate) struct SessionSlot {
     pub in_flight_turn_id: Option<String>,
     pub pre_submit_canceled_turn_id: Option<String>,
     pub ownership_lost: bool,
+    /// `stop_session_runtime` is cancelling this slot's turn and will evict it.
+    pub stopping: bool,
     pub retire_lock: Arc<tokio::sync::Mutex<()>>,
     pub worktree_lease: Option<WorktreeLease>,
     pub resolved_workdir: Option<PathBuf>,
@@ -171,6 +173,7 @@ impl SessionSlot {
             in_flight_turn_id: None,
             pre_submit_canceled_turn_id: None,
             ownership_lost: false,
+            stopping: false,
             retire_lock: Arc::new(tokio::sync::Mutex::new(())),
             worktree_lease: None,
             resolved_workdir: None,

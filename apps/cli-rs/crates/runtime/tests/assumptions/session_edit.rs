@@ -7,6 +7,7 @@ use super::*;
 use lody_app::ApplicationService as _;
 use lody_ports::{DataPlaneRoom, DataPlaneSyncPort as _, LoroSessionDocMutation};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 const USER: &str = "user-local";
 
@@ -162,6 +163,120 @@ async fn terminate_stops_only_that_agent_and_the_next_message_resumes_it() {
     send(&fx, "sess-term-a", "loro", "a-u2", "again").await;
     assert_eq!(fx.acp.fresh_launches.load(Ordering::SeqCst), launches + 1);
     assert_eq!(acp_session(&fx, "sess-term-a"), Some(acp_a));
+    fx.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminating_a_running_turn_does_not_continue_it() {
+    let fx = builtin_fixture();
+    let sid = "sess-term-running";
+    seed(&fx, sid, "loro");
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    post(&fx, sid, "loro", "u1", "keep working");
+    fx.wait_until("the prompt", || {
+        !fx.acp.prompts.lock().expect("prompts").is_empty()
+    })
+    .await;
+
+    control(&fx, "session/terminate", json!({ "sessionId": sid })).await;
+    fx.runtime.shutdown().await;
+
+    assert_eq!(user_turns(&fx, sid, "loro"), ["u1"]);
+    assert_eq!(history(&fx, sid, "loro")[0]["status"], "canceled");
+    assert_eq!(fx.acp.prompts.lock().expect("prompts").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_message_sent_while_an_archived_session_is_still_stopping_runs_afterwards() {
+    let fx = builtin_fixture();
+    // Meta scans visit Sessions by id: once the sentinel has run, the restored one was seen.
+    let (sid, sentinel) = ("sess-a-restored", "sess-z-sentinel");
+    seed(&fx, sid, "loro");
+    seed(&fx, sentinel, "loro");
+    let meta = |sid: &str, field: &str, value: Value| {
+        let fields = BTreeMap::from([(field.to_string(), value)]);
+        fx.hub
+            .update_loro_session_meta_fields(&fx.ws, sid, &fields)
+            .expect("meta");
+    };
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    post(&fx, sid, "loro", "u1", "keep working");
+    fx.wait_until("the prompt", || {
+        !fx.acp.prompts.lock().expect("prompts").is_empty()
+    })
+    .await;
+
+    let (release, gate) = std::sync::mpsc::channel();
+    *fx.acp.cancel_gate.lock().expect("cancel gate") = Some(gate);
+    meta(sid, "isArchived", json!(true));
+    let (runtime, ws) = (fx.runtime.clone(), fx.ws.clone());
+    // Archived the way an agent does it, not through the Meta watch.
+    let archive = tokio::spawn(async move {
+        let caller = VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: None,
+        };
+        let command = AppCommand::ArchiveSession {
+            workspace_id: ws,
+            session_id: SessionId(sid.to_string()),
+        };
+        runtime.execute_async(&caller, command).await
+    });
+    fx.wait_until("the stop", || {
+        fx.acp.cancel_gate.lock().expect("cancel gate").is_none()
+    })
+    .await;
+
+    fx.acp.hold_prompts.store(false, Ordering::SeqCst);
+    meta(sid, "isArchived", json!(false));
+    meta(sid, "latestUserMsgId", json!("u2"));
+    post(&fx, sid, "loro", "u2", "carry on");
+    post(&fx, sentinel, "loro", "s1", "hello");
+    meta(sentinel, "latestUserMsgId", json!("s1"));
+    fx.runtime
+        .notify_data_plane_room_changed(&fx.ws, &DataPlaneRoom::Meta);
+    fx.wait_roost_turn_handled(sentinel, "s1").await;
+    release.send(()).expect("release the stop");
+    archive.await.expect("join").expect("archive");
+
+    fx.wait_roost_turn_handled(sid, "u2").await;
+    fx.runtime.shutdown().await;
+}
+
+/// The machine page lists the agent processes of one Workspace and offers to end them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_monitor_lists_a_workspaces_agents_until_they_are_terminated() {
+    let fx = builtin_fixture();
+    let (idle, busy) = ("sess-idle", "sess-busy");
+    seed(&fx, idle, "loro");
+    seed(&fx, busy, "loro");
+    send(&fx, idle, "loro", "idle-u1", "hello").await;
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    post(&fx, busy, "loro", "busy-u1", "keep working");
+    let monitor = fx.runtime.machine_monitor_sampler().expect("monitor");
+    let listed = |workspace: &str| {
+        let mut sessions: Vec<(String, String)> = monitor
+            .sample(workspace)
+            .expect("sample")
+            .sessions
+            .into_iter()
+            .map(|session| (session.session_id, session.status))
+            .collect();
+        sessions.sort();
+        sessions
+    };
+    let row = |sid: &str, status: &str| (sid.to_string(), status.to_string());
+    fx.wait_until("both agents listed", || {
+        listed(&fx.ws.0) == [row(busy, "running"), row(idle, "idle")]
+    })
+    .await;
+    let snapshot = monitor.sample(&fx.ws.0).expect("sample");
+    assert!(snapshot.sessions[0].resource.memory_bytes > Some(0));
+    assert!(snapshot.sessions_aggregate.memory_bytes > Some(0));
+    assert!(listed("another-workspace").is_empty());
+
+    control(&fx, "session/terminate", json!({ "sessionId": idle })).await;
+    assert_eq!(listed(&fx.ws.0), [row(busy, "running")]);
     fx.runtime.shutdown().await;
 }
 

@@ -298,6 +298,7 @@ fn build_real_loro_runtime_with_hub_and_dp(
     )
     .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(dp);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
         .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
     (runtime, repo, push_sink)
@@ -1134,6 +1135,7 @@ async fn compound_child_archive_parent_worktree_lease_restore_permission_and_sta
     )
     .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
         .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
 
@@ -1605,6 +1607,7 @@ async fn loro_restore_recycled_worktree_attaches_recorded_ts_branch_at_original_
     )
     .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime
         .set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
 
