@@ -664,10 +664,12 @@ fn runner_with_no_pending_upgrade_runs_current_exe_after_reinstall() {
     .expect("seed stale release state");
 
     let run = |args: &[&str]| {
+        #[allow(clippy::disallowed_methods)]
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
         let mut cmd = Command::new(&installed_bin);
         cmd.args(args)
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", path_env)
             .env("HOME", temp.path())
             .env("LODY_DATA_DIR", &data_dir)
             .env("LODY_MCP_HTTP_DISABLED", "1");

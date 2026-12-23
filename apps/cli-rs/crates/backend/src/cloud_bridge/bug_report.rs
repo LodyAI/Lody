@@ -1345,12 +1345,13 @@ mod tests {
         assert_eq!(accepted["disposition"], "accepted");
         assert_eq!(accepted["currentVersion"], "0.124.0-nightly.1");
         assert_eq!(accepted["targetVersion"], "0.125.0-nightly.1");
-        let items = queued.lock();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].operation_id, "u_ok");
-        assert_eq!(items[0].sha256_hex, content_sha);
-        assert_eq!(items[0].switch_policy, "immediate");
-        drop(items);
+        {
+            let items = queued.lock();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].operation_id, "u_ok");
+            assert_eq!(items[0].sha256_hex, content_sha);
+            assert_eq!(items[0].switch_policy, "immediate");
+        }
 
         let dup = coord
             .handle_machine_upgrade(
