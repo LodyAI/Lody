@@ -627,17 +627,22 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             .await
         }
         None => {
-            launch_loro_acp_session_port_with_policy(
-                Arc::clone(req.deps),
-                req.cfg.clone(),
-                req.managed_profile.cloned(),
-                req.cwd.to_path_buf(),
-                mcp_mounts.clone(),
-                resume_owned.clone(),
-                req.session_config.clone(),
-                acp_sink,
-                !switching_agent && resume_owned.is_some(),
-                req.gitlab_config_entries.to_vec(),
+            crate::turn_robustness::retry_start_once(
+                || turn_cancel.is_cancelled() || req.shutdown_token.is_cancelled(),
+                || {
+                    launch_loro_acp_session_port_with_policy(
+                        Arc::clone(req.deps),
+                        req.cfg.clone(),
+                        req.managed_profile.cloned(),
+                        req.cwd.to_path_buf(),
+                        mcp_mounts.clone(),
+                        resume_owned.clone(),
+                        req.session_config.clone(),
+                        Arc::clone(&acp_sink),
+                        !switching_agent && resume_owned.is_some(),
+                        req.gitlab_config_entries.to_vec(),
+                    )
+                },
             )
             .await
         }

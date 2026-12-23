@@ -851,10 +851,7 @@ impl SessionHistorySink for LoroHistorySink {
                 "items": [{
                     "type": "system_notice",
                     "name": "chat_failed",
-                    "meta": {
-                        "reason": reason,
-                        "message": message,
-                    }
+                    "meta": crate::turn_robustness::build_chat_failed_meta_with_quota_reset(reason, message, None)
                 }]
             });
             match tokio::task::spawn_blocking(move || dp.roost_upsert_raw_entry(&ws, &sid, &entry))
@@ -900,10 +897,9 @@ impl SessionHistorySink for LoroHistorySink {
                     user_turn_id,
                     timestamp: self.clock.now_iso_utc(),
                     name: "chat_failed".to_string(),
-                    meta: json!({
-                        "reason": reason,
-                        "message": message,
-                    }),
+                    meta: crate::turn_robustness::build_chat_failed_meta_with_quota_reset(
+                        reason, message, None,
+                    ),
                 },
             )
             .await;
@@ -2208,6 +2204,7 @@ pub(crate) fn session_startup_config_from_turn(
     })
 }
 
+#[cfg(test)]
 pub(crate) async fn apply_turn_config_options(
     port: &Arc<dyn AcpSessionPort>,
     turn: &LoroPendingUserTurn,

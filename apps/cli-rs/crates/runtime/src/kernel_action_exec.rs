@@ -6,7 +6,7 @@ use crate::loro_prompt_blocks::{
 };
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
-    apply_turn_config_options, execute_native_completion_sink, map_native_activity,
+    execute_native_completion_sink, map_native_activity,
 };
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
@@ -612,22 +612,28 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     {
         Ok(mut prompt_blocks) => {
             prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
-            if let Err(err) = apply_turn_config_options(&port, turn).await {
-                Err(err)
-            } else {
-                let port_send = Arc::clone(&port);
-                let goal_control_owned = goal_control.cloned();
-                tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
-                    Some(control) => crate::session_goal::send_goal_prompt_to_port(
-                        &port_send,
-                        control,
-                        &prompt_blocks,
-                    ),
-                    None => port_send.send_prompt_blocks(&prompt_blocks),
-                })
-                .await
-                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            let rejected =
+                crate::turn_robustness::apply_turn_config_options_with_warnings(&port, turn).await;
+            if !rejected.is_empty() {
+                crate::turn_robustness::record_config_warning_notice(
+                    sink,
+                    &turn.turn_id,
+                    &rejected,
+                )
+                .await;
             }
+            let port_send = Arc::clone(&port);
+            let goal_control_owned = goal_control.cloned();
+            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
+                Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                    &port_send,
+                    control,
+                    &prompt_blocks,
+                ),
+                None => port_send.send_prompt_blocks(&prompt_blocks),
+            })
+            .await
+            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
         }
         Err(err) => Err(err),
     };

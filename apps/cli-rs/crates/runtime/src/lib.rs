@@ -84,6 +84,7 @@ mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
 mod turn_diff_stats;
 mod turn_execution_content;
+mod turn_robustness;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
