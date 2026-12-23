@@ -899,6 +899,12 @@ async fn handle_session_control(
             )
             .await
         }
+        "today/asset-store-local" => {
+            crate::today_assets_ipc::handle_today_asset_store_local(&st, &headers, &payload).await
+        }
+        "today/asset-resolve-local" => {
+            crate::today_assets_ipc::handle_today_asset_resolve_local(&st, &headers, &payload).await
+        }
         "session/attachment-prepare" => {
             crate::attachments_ipc::handle_session_attachment_prepare(
                 &st,
@@ -2878,7 +2884,7 @@ async fn serve_local_daemon_inner(
     Ok(())
 }
 
-fn build_control_router(shared: Arc<ServerState>) -> Router {
+pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
     Router::new()
         .route("/daemon-shutdown", post(handle_daemon_shutdown))
         .route(
