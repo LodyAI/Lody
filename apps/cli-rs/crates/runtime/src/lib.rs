@@ -45,6 +45,7 @@ mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
 pub(crate) mod memory_providers;
+mod plugin_worker;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -220,6 +221,7 @@ pub struct DaemonRuntime {
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
     archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
     preview_worker: Arc<web_preview::Supervisor>,
+    plugin_worker: Arc<plugin_worker::PluginWorkerSupervisor>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
@@ -344,6 +346,7 @@ impl DaemonRuntime {
             workspaces,
             archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             preview_worker: Arc::default(),
+            plugin_worker: Arc::default(),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             auto_title_in_flight: Arc::new(parking_lot::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -2426,6 +2429,7 @@ impl DaemonRuntime {
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.preview_worker.shutdown();
+        self.plugin_worker.shutdown();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;

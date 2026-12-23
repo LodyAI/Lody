@@ -13,6 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 const RUNNER_STATE_FILENAME: &str = "runner-state.json";
+const RUNNER_LOCK_FILENAME: &str = "runner.lock";
 const CLI_EXIT_CODE_AUTH_FAILURE: i32 = 2;
 const CLI_EXIT_CODE_REMOTE_RESTART: i32 = 42;
 const CLI_EXIT_CODE_RETRYABLE_STARTUP: i32 = 44;
@@ -77,6 +78,108 @@ pub struct RunnerStateRecord {
     pub pending_upgrade: Option<PendingUpgradeOp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_outcome: Option<UpgradeOutcomeRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_pid: Option<u32>,
+}
+
+fn runner_lock_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join(RUNNER_LOCK_FILENAME)
+}
+
+fn open_runner_lock_file(data_dir: &Path, create: bool) -> std::io::Result<File> {
+    let path = runner_lock_path(data_dir);
+    if create && let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).truncate(false);
+    if create {
+        opts.create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+    }
+    opts.open(&path)
+}
+
+/// Returns whether a live runner currently holds the exclusive `runner.lock` for `data_dir`.
+pub(crate) fn is_runner_lock_held(data_dir: &Path) -> bool {
+    let Ok(file) = open_runner_lock_file(data_dir, false) else {
+        return false;
+    };
+    let mut lock = fd_lock::RwLock::new(file);
+    matches!(lock.try_write(), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// Returns the PID recorded in `runner.lock` only while a live runner holds the exclusive lock.
+/// A stale PID left in `runner-state.json` after a crash or reboot never qualifies.
+pub fn live_runner_pid(data_dir: &Path) -> Option<u32> {
+    let path = runner_lock_path(data_dir);
+    let file = open_runner_lock_file(data_dir, false).ok()?;
+    let mut lock = fd_lock::RwLock::new(file);
+    match lock.try_write() {
+        Ok(_guard) => None,
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            let raw = fs::read_to_string(&path).ok()?;
+            let pid = raw.trim().parse::<u32>().ok().filter(|&p| p > 0)?;
+            crate::daemon_lifecycle::process_is_alive(pid).then_some(pid)
+        }
+        Err(_) => None,
+    }
+}
+
+fn clear_runner_pid_if_owned(data_dir: &Path, pid: u32) {
+    if let Ok(Some(mut state)) = load_runner_state(data_dir)
+        && state.supervisor_pid == Some(pid)
+    {
+        state.supervisor_pid = None;
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            save_runner_state(data_dir, &state),
+            "runner.clear_supervisor_pid",
+        );
+    }
+}
+
+pub(crate) fn stop_runner_pid(
+    data_dir: &Path,
+    pid: u32,
+    signal_immediately: bool,
+    clock: &dyn ClockPort,
+) -> Result<(), String> {
+    let wait_for_exit = |budget_ms: u64| {
+        let started = clock.now_monotonic_ms();
+        while clock.now_monotonic_ms().elapsed_since(started) < budget_ms {
+            if !crate::daemon_lifecycle::process_is_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        !crate::daemon_lifecycle::process_is_alive(pid)
+    };
+    let exited = if signal_immediately {
+        false
+    } else {
+        wait_for_exit(5_000)
+    };
+    if !exited {
+        #[cfg(unix)]
+        if let Some(raw_pid) = i32::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw)
+        {
+            lody_telemetry::ResultObserveExt::log_debug_if_err(
+                rustix::process::kill_process(raw_pid, rustix::process::Signal::TERM),
+                "runner.term_runner",
+            );
+        }
+        if !wait_for_exit(2_000) {
+            return Err("timed out waiting for lody daemon runner to stop".to_string());
+        }
+    }
+    clear_runner_pid_if_owned(data_dir, pid);
+    Ok(())
 }
 
 pub fn runner_state_path(data_dir: &Path) -> PathBuf {
@@ -185,6 +288,7 @@ fn spawn_release_child(spec: &ReleaseSpec, cfg: &RunnerLaunchConfig) -> PortResu
     } else {
         cmd.args(&cfg.extra_args);
     }
+    cmd.env_remove("LODY_ELECTRON_BOOTSTRAP");
     for (k, v) in &cfg.extra_env {
         cmd.env(k, v);
     }
@@ -754,21 +858,76 @@ pub fn run_daemon_runner_foreground(
     version: &str,
     clock: &dyn ClockPort,
 ) -> PortResult<()> {
+    // Hold an exclusive OS file lock for the runner's entire lifetime (never unlinked; Rust opens
+    // files with O_CLOEXEC so the daemon child and its agents do not inherit the lock).
+    let lock_file = open_runner_lock_file(data_dir, true)
+        .map_err(|e| PortError::from_source(PortErrorKind::Unavailable, "open runner lock", e))?;
+    let mut runner_lock = fd_lock::RwLock::new(lock_file);
+    let mut lock_guard = match runner_lock.try_write() {
+        Ok(guard) => guard,
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            lody_telemetry::tracing::info!(
+                "another lody daemon runner already holds runner.lock; exiting"
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            return Err(PortError::from_source(
+                PortErrorKind::Unavailable,
+                "acquire runner lock",
+                err,
+            ));
+        }
+    };
+    let supervisor_pid = std::process::id();
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        lock_guard
+            .set_len(0)
+            .and_then(|()| lock_guard.seek(SeekFrom::Start(0)))
+            .and_then(|_| lock_guard.write_all(supervisor_pid.to_string().as_bytes()))
+            .and_then(|()| lock_guard.flush())
+            .map_err(|e| {
+                PortError::from_source(PortErrorKind::Unavailable, "write runner lock pid", e)
+            })?;
+    }
+
     let sha256_hex = compute_file_sha256_hex(current_exe)?;
     let initial_release = ReleaseSpec {
         version: version.to_string(),
         executable_path: current_exe.to_path_buf(),
         sha256_hex,
     };
-    let mut state = load_runner_state(data_dir)?.unwrap_or(RunnerStateRecord {
-        current_release: initial_release.clone(),
-        last_healthy_release: Some(initial_release),
-        pending_upgrade: None,
-        last_outcome: None,
-    });
+    let mut state = match load_runner_state(data_dir)? {
+        Some(mut existing) => {
+            // Manual `install.sh` reruns replace `current_exe` in place without writing a
+            // `pending_upgrade`; keep `current_release` aligned with the binary now running.
+            if existing.pending_upgrade.is_none()
+                && existing.current_release.executable_path == current_exe
+                && (existing.current_release.sha256_hex != initial_release.sha256_hex
+                    || existing.current_release.version != initial_release.version)
+            {
+                existing.current_release = initial_release.clone();
+                if existing
+                    .last_healthy_release
+                    .as_ref()
+                    .is_some_and(|r| r.executable_path == current_exe)
+                {
+                    existing.last_healthy_release = Some(initial_release.clone());
+                }
+            }
+            existing
+        }
+        None => RunnerStateRecord {
+            current_release: initial_release.clone(),
+            last_healthy_release: Some(initial_release),
+            pending_upgrade: None,
+            last_outcome: None,
+            supervisor_pid: None,
+        },
+    };
+    state.supervisor_pid = Some(supervisor_pid);
     save_runner_state(data_dir, &state)?;
-
-    let supervisor_pid = std::process::id();
     let instance_id = format!("runner-{supervisor_pid}-{}", clock.now_epoch_ms().as_u64());
     let token = hex::encode(Sha256::digest(
         format!("{instance_id}:{}", data_dir.display()).as_bytes(),
@@ -795,8 +954,14 @@ pub fn run_daemon_runner_foreground(
         pid = std::process::id(),
         "daemon runner watchdog started"
     );
-    let initial_child = spawn_release_child(&state.current_release, &cfg)?;
-    supervise_daemon_loop(
+    let initial_child = match spawn_release_child(&state.current_release, &cfg) {
+        Ok(child) => child,
+        Err(err) => {
+            clear_runner_pid_if_owned(data_dir, supervisor_pid);
+            return Err(err);
+        }
+    };
+    let result = supervise_daemon_loop(
         data_dir,
         &mut state,
         initial_child,
@@ -807,7 +972,10 @@ pub fn run_daemon_runner_foreground(
             execute_managed_upgrade_step(&cfg, runner_state, active_child, op, clock)
         },
         std::thread::sleep,
-    )
+    );
+    clear_runner_pid_if_owned(data_dir, supervisor_pid);
+    drop(lock_guard);
+    result
 }
 
 #[cfg(test)]
@@ -846,6 +1014,7 @@ mod tests {
             last_healthy_release: Some(release),
             pending_upgrade: None,
             last_outcome: None,
+            supervisor_pid: None,
         }
     }
 
