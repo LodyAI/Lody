@@ -134,7 +134,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Unlimited turns per conversation',
           'Unlimited team members',
           'Seat billing for accepted members in this workspace',
-          'End-to-end encryption (coming soon)',
+          'End-to-end encryption (limited availability, not yet generally available)',
         ],
       },
       {
@@ -344,7 +344,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '每个会话的对话轮次不限',
           '团队成员不限',
           '仅已加入工作区的成员占用席位',
-          '端到端加密（即将推出）',
+          '端到端加密（受限开放，尚未全量推出）',
         ],
       },
       {
@@ -533,7 +533,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '每場對話無限輪次',
           '團隊成員人數無上限',
           '僅針對此工作區已接受邀請的成員計費',
-          '端對端加密（即將推出）',
+          '端對端加密（受限開放，尚未全面推出）',
         ],
       },
       {
@@ -727,7 +727,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '会話あたりのターン数無制限',
           'チームメンバー無制限',
           '参加承認済みメンバー数に応じたシート課金',
-          'エンドツーエンド暗号化（近日公開）',
+          'エンドツーエンド暗号化（限定公開、一般提供前）',
         ],
       },
       {
@@ -928,7 +928,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           '대화당 무제한 턴',
           '무제한 팀 멤버',
           '워크스페이스에 합류한 멤버 기준 시트 과금',
-          '종단 간 암호화(출시 예정)',
+          '종단 간 암호화(제한적 제공, 정식 출시 전)',
         ],
       },
       {
@@ -1124,7 +1124,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Turnos ilimitados por conversación',
           'Miembros del equipo ilimitados',
           'Facturación por puesto según miembros aceptados en el espacio',
-          'Cifrado de extremo a extremo (próximamente)',
+          'Cifrado de extremo a extremo (disponibilidad limitada, aún no general)',
         ],
       },
       {
@@ -1352,7 +1352,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Tours illimités par conversation',
           "Membres d'équipe illimités",
           'Facturation au siège pour les membres acceptés dans cet espace',
-          'Chiffrement de bout en bout (bientôt disponible)',
+          'Chiffrement de bout en bout (accès limité, pas encore général)',
         ],
       },
       {
@@ -1573,7 +1573,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           'Неограниченное число ходов в диалоге',
           'Неограниченное число участников команды',
           'Оплата только за принявших приглашение участников пространства',
-          'Сквозное шифрование (скоро)',
+          'Сквозное шифрование (ограниченный доступ, ещё не общедоступно)',
         ],
       },
       {
