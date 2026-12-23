@@ -87,6 +87,7 @@ impl ApplicationService for DaemonRuntime {
         method: &str,
         params: Value,
     ) -> PortResult<Value> {
+        self.ensure_connected_member_plaintext_workspace(caller, ws)?;
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
             "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),

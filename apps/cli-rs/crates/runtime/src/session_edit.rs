@@ -86,6 +86,7 @@ pub(crate) fn session_terminate(
     workspace_id: &WorkspaceId,
     params: Value,
 ) -> PortResult<Value> {
+    runtime.ensure_connected_member_plaintext_workspace(principal, workspace_id)?;
     let params: TerminateParams = parse(principal, params, "session/terminate")?;
     require_own_name(principal, params.user_id.as_deref())?;
     let session_id = params.session_id;
@@ -112,6 +113,7 @@ pub(crate) fn session_edit_and_resend(
     workspace_id: &WorkspaceId,
     params: Value,
 ) -> PortResult<Value> {
+    runtime.ensure_connected_member_plaintext_workspace(principal, workspace_id)?;
     let params: EditParams = parse(principal, params, "session/edit-and-resend")?;
     let named = params.user_id.as_deref();
     require_own_name(principal, named)?;
