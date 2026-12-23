@@ -632,12 +632,14 @@ pub enum AppQuery {
         root_path: Option<PathBuf>,
         skill_dirs: Vec<String>,
         known_fingerprint: Option<String>,
+        include_display_names: bool,
     },
     ListGlobalSkills {
         home_dir: PathBuf,
         known_fingerprint: Option<String>,
         data_dir: Option<PathBuf>,
         magpie_gateway_url: Option<String>,
+        include_display_names: bool,
     },
     ListWorktreeFiles {
         workspace_id: WorkspaceId,

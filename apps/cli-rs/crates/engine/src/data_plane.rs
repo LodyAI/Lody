@@ -398,7 +398,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectCreateDirectory": 1,
         "localProjectRemoval": 1,
         "localProjectFileSearch": 1,
-        "localProjectSkillsFingerprint": 1,
+        "localProjectSkillsFingerprint": 2,
         "localFileResources": 1,
         "localAttachmentDownload": 1,
         "fileDownload": 1,
