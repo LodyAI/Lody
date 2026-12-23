@@ -89,7 +89,7 @@ impl DaemonRuntime {
         let plugin_worker = Arc::downgrade(&self.plugin_worker);
         let plugin_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
         let plugin_dp = Arc::clone(&dp_for_hook);
-        let plugin_e2ee = Arc::clone(&self.e2ee_gateway);
+        let plugin_e2ee = Arc::downgrade(&self.e2ee_gateway);
         let plugin_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
         let plugin_machine_id = self.deps.machine_id.0.clone();
         let plugin_deps_for_interaction = Arc::clone(&self.deps);
@@ -100,7 +100,7 @@ impl DaemonRuntime {
                 };
                 let ctx = plugin_ctx.clone();
                 let dp = Arc::clone(&plugin_dp);
-                let e2ee = Arc::clone(&plugin_e2ee);
+                let e2ee = plugin_e2ee.upgrade();
                 let enc_roots = Arc::clone(&plugin_enc_roots);
                 let machine_id = plugin_machine_id.clone();
                 let daemon_account_id = plugin_deps_for_interaction
@@ -138,20 +138,22 @@ impl DaemonRuntime {
         ));
         let mcp_plugin_worker = Arc::downgrade(&self.plugin_worker);
         let mcp_plugin_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
-        let mcp_plugin_e2ee = Arc::clone(&self.e2ee_gateway);
+        let mcp_plugin_e2ee = Arc::downgrade(&self.e2ee_gateway);
         let mcp_plugin_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
         let mcp_plugin_worker_rel = Arc::downgrade(&self.plugin_worker);
         let mcp_plugin_ctx_rel = mcp_plugin_ctx.clone();
         let mcp_plugin_mid_rel = self.deps.machine_id.0.clone();
         runner.set_plugin_mcp_callbacks(
             Arc::new(move |req| {
-                let Some(worker) = mcp_plugin_worker.upgrade() else {
+                let (Some(worker), Some(e2ee)) =
+                    (mcp_plugin_worker.upgrade(), mcp_plugin_e2ee.upgrade())
+                else {
                     return Ok(Vec::new());
                 };
                 crate::plugin_mcp::resolve_plugin_mcp_for_runner_turn(
                     &worker,
                     &mcp_plugin_ctx,
-                    &mcp_plugin_e2ee,
+                    &e2ee,
                     &mcp_plugin_enc_roots,
                     &req,
                 )
