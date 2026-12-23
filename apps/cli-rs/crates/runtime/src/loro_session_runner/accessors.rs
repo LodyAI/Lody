@@ -385,6 +385,7 @@ impl LoroSessionRunner {
                         None => (None, String::new(), false),
                     }
                 };
+                let is_idle_update = active_aid.is_none();
                 if let Some(aid) = active_aid {
                     self.usage
                         .record_active_assistant(workspace_id, session_id, &aid);
@@ -406,15 +407,18 @@ impl LoroSessionRunner {
                     });
                 }
                 let usage = Arc::clone(&self.usage);
+                let usage_track = Arc::clone(&self.usage);
                 let dp = Arc::clone(&self.data_plane);
                 let engine = Arc::clone(&self.deps.engine);
                 let backend = self.deps.backend.clone();
                 let machine_id = self.deps.machine_id.0.clone();
                 let ws = workspace_id.clone();
+                let ws_track = workspace_id.clone();
                 let sid = session_id.to_owned();
+                let sid_track = session_id.to_owned();
                 let payload = payload.clone();
-                tokio::task::spawn_blocking(move || {
-                    usage.stage_cloud_usage_update(
+                let handle = tokio::task::spawn_blocking(move || {
+                    if let Some(key) = usage.stage_cloud_usage_update(
                         &dp,
                         &engine,
                         backend.as_ref(),
@@ -424,8 +428,12 @@ impl LoroSessionRunner {
                         &acp_sid,
                         is_roost,
                         &payload,
-                    );
+                    ) && is_idle_update
+                    {
+                        usage.spawn_cloud_flush_key(backend.as_ref(), &ws, &sid, key);
+                    }
                 });
+                usage_track.track_staging(&ws_track, &sid_track, handle);
                 true
             }
             _ => false,

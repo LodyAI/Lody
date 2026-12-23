@@ -5,7 +5,7 @@ use lody_ports::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// Matches `MessageHandler.CONTEXT_WINDOW_USAGE_THROTTLE_MS`.
@@ -268,14 +268,18 @@ struct UsageState {
     turn_tokens: HashMap<(String, String, String), TurnUsageDelta>,
     cloud_pending: HashMap<String, PendingCloudUsage>,
     session_cloud_keys: HashMap<SessionKey, Vec<String>>,
+    /// Pending keys with an active background cloud send (matches TS `state.inFlight`).
+    in_flight_cloud_keys: HashSet<String>,
+    /// In-flight local staging tasks per session so turn-end flush waits for them
+    /// before triggering background cloud sends.
+    staging_tasks: HashMap<SessionKey, Vec<tokio::task::JoinHandle<()>>>,
     last_assistant: HashMap<SessionKey, String>,
 }
 
 /// Manages context-window meter throttling, per-turn token usage accumulation,
-/// and cloud usage reporting for `LoroSessionRunner`.
+/// and non-blocking cloud usage reporting for `LoroSessionRunner`.
 pub(crate) struct SessionUsageCoordinator {
     state: Mutex<UsageState>,
-    flush_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for SessionUsageCoordinator {
@@ -288,7 +292,33 @@ impl SessionUsageCoordinator {
     pub(crate) fn new() -> Self {
         Self {
             state: Mutex::new(UsageState::default()),
-            flush_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn track_staging(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        handle: tokio::task::JoinHandle<()>,
+    ) {
+        let mut st = self.state.lock();
+        let list = st
+            .staging_tasks
+            .entry((workspace_id.0.clone(), session_id.to_owned()))
+            .or_default();
+        list.retain(|h| !h.is_finished());
+        list.push(handle);
+    }
+
+    async fn await_staging(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        let handles = self
+            .state
+            .lock()
+            .staging_tasks
+            .remove(&(workspace_id.0.clone(), session_id.to_owned()))
+            .unwrap_or_default();
+        for handle in handles {
+            drop(handle.await);
         }
     }
 
@@ -546,20 +576,14 @@ impl SessionUsageCoordinator {
         acp_session_id: &str,
         is_roost: bool,
         payload: &Value,
-    ) -> bool {
-        let Some(backend) = backend else {
-            return false;
-        };
-        if backend.usage_reporting().is_none() {
-            return false;
-        }
+    ) -> Option<String> {
+        let backend = backend?;
+        backend.usage_reporting()?;
         let Ok(Some(meta)) = data_plane.read_session_meta_fields_map(workspace_id, session_id)
         else {
-            return false;
+            return None;
         };
-        let Some(cli_type) = resolve_cli_type(&meta) else {
-            return false;
-        };
+        let cli_type = resolve_cli_type(&meta)?;
         let user_id = if is_roost {
             data_plane
                 .roost_read_raw_entries(workspace_id, session_id)
@@ -577,13 +601,15 @@ impl SessionUsageCoordinator {
                 session_id = %session_id,
                 "session_usage.skip_missing_user_id"
             );
-            return false;
+            return None;
         };
 
-        let is_encrypted = engine
-            .read_workspace_security_mode(workspace_id)
-            .ok()
-            .is_some_and(|m| matches!(m, WorkspaceSecurityMode::Encrypted { .. }));
+        // Fail closed when workspace security mode cannot be confirmed plaintext.
+        let is_encrypted = match engine.read_workspace_security_mode(workspace_id) {
+            Ok(WorkspaceSecurityMode::Plaintext) => false,
+            Ok(WorkspaceSecurityMode::Encrypted { .. }) => true,
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => return None,
+        };
         if is_encrypted {
             let signed_in = backend
                 .control_plane()
@@ -592,18 +618,14 @@ impl SessionUsageCoordinator {
                 .flatten()
                 .map(|u| u.0);
             if signed_in.as_deref() != Some(user_id.as_str()) {
-                return false;
+                return None;
             }
         }
 
-        let Some(raw_usage) = payload.get("usage").and_then(Value::as_object) else {
-            return false;
-        };
-        let Some(raw_model_usage) = payload.get("modelUsage").and_then(Value::as_object) else {
-            return false;
-        };
+        let raw_usage = payload.get("usage").and_then(Value::as_object)?;
+        let raw_model_usage = payload.get("modelUsage").and_then(Value::as_object)?;
         if raw_model_usage.is_empty() {
-            return false;
+            return None;
         }
 
         let mut priced_model_usage = Map::new();
@@ -613,7 +635,7 @@ impl SessionUsageCoordinator {
             }
         }
         if priced_model_usage.is_empty() {
-            return false;
+            return None;
         }
         calculate_model_usage_prices(&mut priced_model_usage, &cli_type);
         let usage = persisted_counters(raw_usage, true);
@@ -642,9 +664,106 @@ impl SessionUsageCoordinator {
             .entry((workspace_id.0.clone(), session_id.to_owned()))
             .or_default();
         if !list.contains(&pending_key) {
-            list.push(pending_key);
+            list.push(pending_key.clone());
         }
-        true
+        Some(pending_key)
+    }
+
+    /// Spawns a tracked background send for one pending key unless one is already
+    /// in flight for that key. Never blocks the caller or other sessions.
+    pub(crate) fn spawn_cloud_flush_key(
+        self: &Arc<Self>,
+        backend: Option<&Arc<dyn BackendPort>>,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        key: String,
+    ) {
+        let Some(backend_arc) = backend.filter(|b| b.usage_reporting().is_some()) else {
+            return;
+        };
+        {
+            let mut st = self.state.lock();
+            if !st.cloud_pending.contains_key(&key) || !st.in_flight_cloud_keys.insert(key.clone())
+            {
+                return;
+            }
+        }
+        let this = Arc::clone(self);
+        let backend_owned = Arc::clone(backend_arc);
+        let ws_key = workspace_id.0.clone();
+        let sid_owned = session_id.to_owned();
+        drop(tokio::spawn(async move {
+            this.drain_cloud_key(&backend_owned, &ws_key, &sid_owned, &key)
+                .await;
+        }));
+    }
+
+    async fn drain_cloud_key(
+        &self,
+        backend_arc: &Arc<dyn BackendPort>,
+        workspace_id: &str,
+        session_id: &str,
+        key: &str,
+    ) {
+        loop {
+            let next_payload = {
+                let mut st = self.state.lock();
+                let Some(entry) = st.cloud_pending.get_mut(key) else {
+                    break;
+                };
+                if entry.unacknowledged.is_none() {
+                    entry.unacknowledged = entry.staged.take();
+                }
+                match &entry.unacknowledged {
+                    Some(r) => r.clone(),
+                    None => {
+                        st.cloud_pending.remove(key);
+                        break;
+                    }
+                }
+            };
+            let b_send = Arc::clone(backend_arc);
+            let payload_send = next_payload.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                b_send
+                    .usage_reporting()
+                    .ok_or_else(|| PortError::capability_unavailable("usage_reporting"))?
+                    .upsert_session_usage(&payload_send)
+            })
+            .await
+            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, e.to_string())));
+            match res {
+                Ok(true) => {
+                    let mut st = self.state.lock();
+                    if let Some(entry) = st.cloud_pending.get_mut(key) {
+                        entry.unacknowledged = None;
+                        if entry.staged.is_none() {
+                            st.cloud_pending.remove(key);
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                Ok(false) | Err(_) => {
+                    lody_telemetry::tracing::debug!(
+                        session_id = %session_id,
+                        key = %key,
+                        "session_usage.cloud_flush_failed"
+                    );
+                    break;
+                }
+            }
+        }
+        let mut st = self.state.lock();
+        st.in_flight_cloud_keys.remove(key);
+        let sk = (workspace_id.to_owned(), session_id.to_owned());
+        if let Some(mut list) = st.session_cloud_keys.remove(&sk) {
+            list.retain(|k| st.cloud_pending.contains_key(k));
+            if !list.is_empty() {
+                st.session_cloud_keys.insert(sk, list);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -658,7 +777,10 @@ impl SessionUsageCoordinator {
         session_id: &str,
         is_roost: bool,
     ) {
-        let _guard = self.flush_lock.lock().await;
+        // Wait for any already-started local staging tasks so the last usage update
+        // of the turn is visible before we persist locally and kick off background sends.
+        self.await_staging(workspace_id, session_id).await;
+
         let now_ms = clock.now_epoch_ms().as_u64();
         if let Some(cw) = self.take_buffered_context_window(workspace_id, session_id, now_ms) {
             let this = Arc::clone(self);
@@ -673,7 +795,7 @@ impl SessionUsageCoordinator {
                 .await,
             );
         }
-        // Flush any remaining turn tokens for this session.
+        // Flush any remaining turn tokens for this session before settling.
         let dp_t = Arc::clone(data_plane);
         let ps_t = Arc::clone(push_sink);
         let ws_t = workspace_id.clone();
@@ -690,9 +812,7 @@ impl SessionUsageCoordinator {
             }
         }
 
-        let Some(backend_arc) = backend.filter(|b| b.usage_reporting().is_some()) else {
-            return;
-        };
+        // Dispatch cloud sends in the background per pending key; never wait for them.
         let keys = self
             .state
             .lock()
@@ -701,64 +821,7 @@ impl SessionUsageCoordinator {
             .cloned()
             .unwrap_or_default();
         for key in keys {
-            loop {
-                let next_payload = {
-                    let mut st = self.state.lock();
-                    let Some(entry) = st.cloud_pending.get_mut(&key) else {
-                        break;
-                    };
-                    if entry.unacknowledged.is_none() {
-                        entry.unacknowledged = entry.staged.take();
-                    }
-                    match &entry.unacknowledged {
-                        Some(r) => r.clone(),
-                        None => {
-                            st.cloud_pending.remove(&key);
-                            break;
-                        }
-                    }
-                };
-                let b_send = Arc::clone(backend_arc);
-                let payload_send = next_payload.clone();
-                let res = tokio::task::spawn_blocking(move || {
-                    b_send
-                        .usage_reporting()
-                        .ok_or_else(|| PortError::capability_unavailable("usage_reporting"))?
-                        .upsert_session_usage(&payload_send)
-                })
-                .await
-                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, e.to_string())));
-                match res {
-                    Ok(true) => {
-                        let mut st = self.state.lock();
-                        if let Some(entry) = st.cloud_pending.get_mut(&key) {
-                            entry.unacknowledged = None;
-                            if entry.staged.is_none() {
-                                st.cloud_pending.remove(&key);
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    Ok(false) | Err(_) => {
-                        lody_telemetry::tracing::debug!(
-                            session_id = %session_id,
-                            key = %key,
-                            "session_usage.cloud_flush_failed"
-                        );
-                        break;
-                    }
-                }
-            }
-        }
-        let mut st = self.state.lock();
-        let sk = (workspace_id.0.clone(), session_id.to_owned());
-        if let Some(mut list) = st.session_cloud_keys.remove(&sk) {
-            list.retain(|k| st.cloud_pending.contains_key(k));
-            if !list.is_empty() {
-                st.session_cloud_keys.insert(sk, list);
-            }
+            self.spawn_cloud_flush_key(backend, workspace_id, session_id, key);
         }
     }
 
@@ -1192,87 +1255,82 @@ mod tests {
                 .clone(),
         );
         let dp_dyn: Arc<dyn DataPlaneSyncPort> = dp.clone();
-        let ps: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>> = Arc::new(RwLock::new(None));
         let engine: Arc<dyn EnginePort> = Arc::new(MockEngine(WorkspaceSecurityMode::Encrypted {
             genesis_hash: "0xabc".to_owned(),
         }));
         let backend = Arc::new(MockBackend::new(Some("u-self")));
         let backend_dyn: Arc<Arc<dyn BackendPort>> =
             Arc::new(backend.clone() as Arc<dyn BackendPort>);
-        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
 
         // Other user in encrypted workspace is skipped.
         *dp.history.lock() = vec![json!({ "role": "assistant", "userId": "u-other" })];
-        assert!(!coord.stage_cloud_usage_update(
-            &dp_dyn,
-            &engine,
-            Some(backend_dyn.as_ref()),
-            "m-1",
-            &ws,
-            "s-1",
-            "acp-1",
-            false,
-            &json!({
-                "usage": { "inputTokens": 100, "outputTokens": 50, "cacheReadInputTokens": 0 },
-                "modelUsage": { "gpt-5.3-codex": { "inputTokens": 100, "outputTokens": 50, "cacheReadInputTokens": 0 } }
-            }),
-        ));
+        assert!(
+            coord
+                .stage_cloud_usage_update(
+                    &dp_dyn,
+                    &engine,
+                    Some(backend_dyn.as_ref()),
+                    "m-1",
+                    &ws,
+                    "s-1",
+                    "acp-1",
+                    false,
+                    &json!({
+                        "usage": { "inputTokens": 100, "outputTokens": 50, "cacheReadInputTokens": 0 },
+                        "modelUsage": { "gpt-5.3-codex": { "inputTokens": 100, "outputTokens": 50, "cacheReadInputTokens": 0 } }
+                    }),
+                )
+                .is_none()
+        );
 
         // Same user succeeds; codex price is computed and unknown fields stripped.
         *dp.history.lock() = vec![json!({ "role": "assistant", "userId": "u-self" })];
-        assert!(coord.stage_cloud_usage_update(
-            &dp_dyn,
-            &engine,
-            Some(backend_dyn.as_ref()),
-            "m-1",
-            &ws,
-            "s-1",
-            "acp-1",
-            false,
-            &json!({
-                "usage": { "inputTokens": 1000, "outputTokens": 100, "cacheReadInputTokens": 0, "extraIgnored": 99 },
-                "modelUsage": { "gpt-5.3-codex/high": { "inputTokens": 1000, "outputTokens": 100, "cacheReadInputTokens": 0, "extraIgnored": 99 } }
-            }),
-        ));
+        assert!(
+            coord
+                .stage_cloud_usage_update(
+                    &dp_dyn,
+                    &engine,
+                    Some(backend_dyn.as_ref()),
+                    "m-1",
+                    &ws,
+                    "s-1",
+                    "acp-1",
+                    false,
+                    &json!({
+                        "usage": { "inputTokens": 1000, "outputTokens": 100, "cacheReadInputTokens": 0, "extraIgnored": 99 },
+                        "modelUsage": { "gpt-5.3-codex/high": { "inputTokens": 1000, "outputTokens": 100, "cacheReadInputTokens": 0, "extraIgnored": 99 } }
+                    }),
+                )
+                .is_some()
+        );
         // Fail first flush -> retained as unacknowledged; newer update stages separately.
         backend.fail_next.store(true, Ordering::SeqCst);
+        let key = format!("{}:{}:{}:{}", ws.0, "s-1", "acp-1", "u-self");
         coord
-            .flush_session(
-                &dp_dyn,
-                &ps,
-                Some(backend_dyn.as_ref()),
-                &clock,
-                &ws,
-                "s-1",
-                false,
-            )
+            .drain_cloud_key(backend_dyn.as_ref(), &ws.0, "s-1", &key)
             .await;
         assert!(backend.sent.lock().is_empty());
 
-        assert!(coord.stage_cloud_usage_update(
-            &dp_dyn,
-            &engine,
-            Some(backend_dyn.as_ref()),
-            "m-1",
-            &ws,
-            "s-1",
-            "acp-1",
-            false,
-            &json!({
-                "usage": { "inputTokens": 2000, "outputTokens": 200, "cacheReadInputTokens": 0 },
-                "modelUsage": { "gpt-5.3-codex": { "inputTokens": 2000, "outputTokens": 200, "cacheReadInputTokens": 0 } }
-            }),
-        ));
+        assert!(
+            coord
+                .stage_cloud_usage_update(
+                    &dp_dyn,
+                    &engine,
+                    Some(backend_dyn.as_ref()),
+                    "m-1",
+                    &ws,
+                    "s-1",
+                    "acp-1",
+                    false,
+                    &json!({
+                        "usage": { "inputTokens": 2000, "outputTokens": 200, "cacheReadInputTokens": 0 },
+                        "modelUsage": { "gpt-5.3-codex": { "inputTokens": 2000, "outputTokens": 200, "cacheReadInputTokens": 0 } }
+                    }),
+                )
+                .is_some()
+        );
         coord
-            .flush_session(
-                &dp_dyn,
-                &ps,
-                Some(backend_dyn.as_ref()),
-                &clock,
-                &ws,
-                "s-1",
-                false,
-            )
+            .drain_cloud_key(backend_dyn.as_ref(), &ws.0, "s-1", &key)
             .await;
         let sent = backend.sent.lock();
         assert_eq!(sent.len(), 2);
@@ -1284,5 +1342,214 @@ mod tests {
             .expect("computed codex price");
         assert!((got_cost - expected_cost).abs() < 1e-12);
         assert_eq!(sent[1].usage["inputTokens"], json!(2000));
+    }
+
+    #[tokio::test]
+    async fn flush_returns_while_cloud_send_blocks_and_waits_for_inflight_staging() {
+        use tokio::sync::watch;
+
+        struct BlockingBackend {
+            profile: BackendProfile,
+            entered_tx: watch::Sender<bool>,
+            done_tx: watch::Sender<bool>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            sent: Mutex<Vec<SessionUsageReport>>,
+        }
+
+        impl ControlPlanePort for BlockingBackend {
+            fn register_machine(
+                &self,
+                _: &WorkspaceId,
+                _: &lody_ports::MachineId,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+            fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                Ok(MachineAccessDecision::Allowed)
+            }
+            fn mint_streams_sync_token(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<lody_ports::StreamsSyncToken> {
+                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+            }
+            fn verify_session_history_read(
+                &self,
+                _: &WorkspaceId,
+                _: &lody_ports::MachineId,
+                _: &SessionId,
+                _: &str,
+            ) -> PortResult<bool> {
+                Ok(false)
+            }
+        }
+
+        impl UsageReportingPort for BlockingBackend {
+            fn upsert_session_usage(&self, report: &SessionUsageReport) -> PortResult<bool> {
+                self.entered_tx.send(true).expect("entered");
+                if let Some(rx) = self.release_rx.lock().take() {
+                    rx.recv().expect("release");
+                }
+                self.sent.lock().push(report.clone());
+                self.done_tx.send(true).expect("done");
+                Ok(true)
+            }
+        }
+
+        impl BackendPort for BlockingBackend {
+            fn profile(&self) -> &BackendProfile {
+                &self.profile
+            }
+            fn control_plane(&self) -> &dyn ControlPlanePort {
+                self
+            }
+            fn usage_reporting(&self) -> Option<&dyn UsageReportingPort> {
+                Some(self)
+            }
+        }
+
+        struct FailingModeEngine;
+        impl EnginePort for FailingModeEngine {
+            fn is_connected(&self) -> bool {
+                false
+            }
+            fn read_workspace_security_mode(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<WorkspaceSecurityMode> {
+                Err(PortError::new(PortErrorKind::Unavailable, "mode unknown"))
+            }
+            fn read_session_meta(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<SessionMetaSnapshot>> {
+                Ok(None)
+            }
+            fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+                Ok(())
+            }
+            fn promote_next_queued_draft(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+                Ok(None)
+            }
+            fn set_message_queue_paused(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+                _: bool,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+            fn install_workspace_epoch_keys(
+                &self,
+                _: &WorkspaceId,
+                _: &[lody_ports::EpochKeyMaterial],
+            ) -> PortResult<()> {
+                Ok(())
+            }
+        }
+
+        let coord = Arc::new(SessionUsageCoordinator::new());
+        let ws = WorkspaceId("ws-plain".to_owned());
+        let dp = Arc::new(MockUsageDataPlane::default());
+        dp.metas.lock().insert(
+            (ws.0.clone(), "s-1".to_owned()),
+            json!({ "cliType": "builtin", "agentType": "claude" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        *dp.history.lock() = vec![json!({ "role": "assistant", "userId": "u-1" })];
+        let dp_dyn: Arc<dyn DataPlaneSyncPort> = dp.clone();
+        let ps: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>> = Arc::new(RwLock::new(None));
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (done_tx, mut done_rx) = watch::channel(false);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let blocking = Arc::new(BlockingBackend {
+            profile: MockBackend::new(Some("u-1")).profile,
+            entered_tx,
+            done_tx,
+            release_rx: Mutex::new(Some(release_rx)),
+            sent: Mutex::new(Vec::new()),
+        });
+        let backend_dyn: Arc<dyn BackendPort> = blocking.clone();
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
+
+        // Security-mode error fails closed and skips reporting.
+        let fail_engine: Arc<dyn EnginePort> = Arc::new(FailingModeEngine);
+        assert!(
+            coord
+                .stage_cloud_usage_update(
+                    &dp_dyn,
+                    &fail_engine,
+                    Some(&backend_dyn),
+                    "m-1",
+                    &ws,
+                    "s-1",
+                    "acp-1",
+                    false,
+                    &json!({
+                        "usage": { "inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 0 },
+                        "modelUsage": { "claude": { "inputTokens": 10, "outputTokens": 5, "cacheReadInputTokens": 0 } }
+                    }),
+                )
+                .is_none()
+        );
+
+        // Stage behind an explicit barrier, mimicking an update arriving right before turn end.
+        let (stage_go_tx, stage_go_rx) = std::sync::mpsc::channel();
+        let engine_ok: Arc<dyn EnginePort> = Arc::new(MockEngine(WorkspaceSecurityMode::Plaintext));
+        let c_s = Arc::clone(&coord);
+        let dp_s = Arc::clone(&dp_dyn);
+        let b_s = Arc::clone(&backend_dyn);
+        let ws_s = ws.clone();
+        let stage_handle = tokio::task::spawn_blocking(move || {
+            stage_go_rx.recv().expect("stage_go");
+            drop(c_s.stage_cloud_usage_update(
+                &dp_s,
+                &engine_ok,
+                Some(&b_s),
+                "m-1",
+                &ws_s,
+                "s-1",
+                "acp-1",
+                false,
+                &json!({
+                    "usage": { "inputTokens": 77, "outputTokens": 33, "cacheReadInputTokens": 0 },
+                    "modelUsage": { "claude": { "inputTokens": 77, "outputTokens": 33, "cacheReadInputTokens": 0 } }
+                }),
+            ));
+        });
+        coord.track_staging(&ws, "s-1", stage_handle);
+
+        let c_f = Arc::clone(&coord);
+        let dp_f = Arc::clone(&dp_dyn);
+        let ps_f = Arc::clone(&ps);
+        let b_f = Arc::clone(&backend_dyn);
+        let clk_f = Arc::clone(&clock);
+        let ws_f = ws.clone();
+        let flush_task = tokio::spawn(async move {
+            c_f.flush_session(&dp_f, &ps_f, Some(&b_f), &clk_f, &ws_f, "s-1", false)
+                .await;
+        });
+
+        stage_go_tx.send(()).expect("stage_go");
+        // flush_session finishes while the blocking backend call is still pending.
+        flush_task.await.unwrap();
+        drop(entered_rx.wait_for(|v| *v).await);
+        assert!(blocking.sent.lock().is_empty());
+
+        // Release the backend call: the update is delivered with no second turn.
+        release_tx.send(()).expect("release");
+        drop(done_rx.wait_for(|v| *v).await);
+        assert_eq!(blocking.sent.lock().len(), 1);
+        assert_eq!(blocking.sent.lock()[0].usage["inputTokens"], json!(77));
     }
 }
