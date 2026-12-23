@@ -1,6 +1,7 @@
 # 在公开 runner 上构建私有组合
 
 Status: implemented
+Archived: 2026-12-23
 Translation: current
 
 [English](2026-11-11-private-composition-public-runners.md) | 中文
