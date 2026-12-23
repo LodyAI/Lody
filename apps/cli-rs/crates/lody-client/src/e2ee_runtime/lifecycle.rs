@@ -842,6 +842,7 @@ impl LoroE2eeRuntimeEngine {
             // workspace unlocked=false, and fire the synchronous pre-logout hook (halting
             // session observers + purging decrypted caches & `local_owner_hex`).
             let logout_fence = LogoutFenceGuard::enter(self);
+            self.open_key_rounds.cancel_all();
             self.desktop_readers.write().clear();
             self.desktop_rpc_originals.write().clear();
             self.desktop_local_pairings.write().clear();
