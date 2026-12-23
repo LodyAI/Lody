@@ -51,6 +51,7 @@ void test('registration passes exactly what the ceremony needs and reports PRF a
     excludeCredentialIds: ['AQID']
   })
   assert.deepEqual(created, { credentialId: 'AQID', prfEnabled: false })
+  assert.equal(seen.preferLocalRegistration, false)
   assert.deepEqual(seen.excludeCredentialIds, [new Uint8Array([1, 2, 3])])
   assert.equal(seen.window.toString(), 'window')
 })

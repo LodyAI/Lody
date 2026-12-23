@@ -106,7 +106,7 @@ export function makeMacosPasskeyPort(input: {
 
 /** The desktop port. The packaged addon sits in Resources; see the native README. */
 export const desktopPasskeyPort = (input: {
-  readonly preferLocalRegistration: boolean
+  readonly preferLocalRegistration?: boolean
   readonly packaged: boolean
   readonly resourcesPath: string
   readonly appPath: string
