@@ -77,6 +77,7 @@ mod room_sync;
 mod roost_steer;
 mod rpc_turns;
 mod settlement;
+pub(crate) use accessors::resident_agents;
 use rpc_turns::{PreStartCanceledMap, RpcPendingTurnMap, TerminalTurnMap};
 pub(crate) use settlement::{LoroTurnSettlement, TurnSettlementHook, take_settled_turn_ids};
 

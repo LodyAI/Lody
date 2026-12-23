@@ -96,6 +96,9 @@ impl AcpSessionPort for ForkAcpSession {
     fn cancel_turn(&self) -> PortResult<()> {
         Ok(())
     }
+    fn process_id(&self) -> Option<u32> {
+        Some(std::process::id())
+    }
     fn terminate(&self) -> PortResult<()> {
         self.state
             .terminated

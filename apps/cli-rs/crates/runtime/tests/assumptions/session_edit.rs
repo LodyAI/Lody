@@ -165,6 +165,43 @@ async fn terminate_stops_only_that_agent_and_the_next_message_resumes_it() {
     fx.runtime.shutdown().await;
 }
 
+/// The machine page lists the agent processes of one Workspace and offers to end them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_monitor_lists_a_workspaces_agents_until_they_are_terminated() {
+    let fx = builtin_fixture();
+    let (idle, busy) = ("sess-idle", "sess-busy");
+    seed(&fx, idle, "loro");
+    seed(&fx, busy, "loro");
+    send(&fx, idle, "loro", "idle-u1", "hello").await;
+    fx.acp.hold_prompts.store(true, Ordering::SeqCst);
+    post(&fx, busy, "loro", "busy-u1", "keep working");
+    let monitor = fx.runtime.machine_monitor_sampler().expect("monitor");
+    let listed = |workspace: &str| {
+        let mut sessions: Vec<(String, String)> = monitor
+            .sample(workspace)
+            .expect("sample")
+            .sessions
+            .into_iter()
+            .map(|session| (session.session_id, session.status))
+            .collect();
+        sessions.sort();
+        sessions
+    };
+    let row = |sid: &str, status: &str| (sid.to_string(), status.to_string());
+    fx.wait_until("both agents listed", || {
+        listed(&fx.ws.0) == [row(busy, "running"), row(idle, "idle")]
+    })
+    .await;
+    let snapshot = monitor.sample(&fx.ws.0).expect("sample");
+    assert!(snapshot.sessions[0].resource.memory_bytes > Some(0));
+    assert!(snapshot.sessions_aggregate.memory_bytes > Some(0));
+    assert!(listed("another-workspace").is_empty());
+
+    control(&fx, "session/terminate", json!({ "sessionId": idle })).await;
+    assert_eq!(listed(&fx.ws.0), [row(busy, "running")]);
+    fx.runtime.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edit_replaces_the_last_message_and_forks_before_it() {
     for backend in ["loro", "roost"] {
