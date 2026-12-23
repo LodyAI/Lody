@@ -344,9 +344,9 @@ const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 pub const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION: u32 = 1;
 
 fn encrypted_machine_protocol_capabilities() -> Value {
-    let mut caps = default_machine_protocol_capabilities();
+    let mut caps =
+        crate::sorbet_capabilities::without_streams(default_machine_protocol_capabilities());
     caps["e2eeSessionEditAndResend"] = json!(1);
-    crate::sorbet_capabilities::withdraw_streams_control(&mut caps);
     caps
 }
 
@@ -372,7 +372,7 @@ fn e2ee_capabilities(
 }
 
 fn default_machine_protocol_capabilities() -> Value {
-    let mut caps = json!({
+    let mut caps = crate::sorbet_capabilities::with_sorbet(json!({
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
@@ -414,9 +414,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "iosSimulatorShutdown": 1,
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
-    });
-    caps["acpAuthenticationInteractions"] = json!(2);
-    crate::sorbet_capabilities::advertise(&mut caps);
+    }));
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -2986,8 +2984,6 @@ mod tests {
     fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(caps["sessionAgentSwitch"], 1);
-        // Settings disables every key and form sign-in without this.
-        assert_eq!(caps["acpAuthenticationInteractions"], 2);
         assert_eq!(caps["sessionTitleRegeneration"], 1);
         assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
         assert_eq!(
