@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "automation_compact.rs"]
+mod automation_compact;
+
 use crate::{SqliteDataLayout, map_sql_err, sha256_hex};
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationMatchResult,
@@ -2658,6 +2661,26 @@ impl AutomationStorePort for SqliteAutomationStore {
         write_receipt_tx(&tx, &receipt)?;
         tx.commit().map_err(map_sql_err)?;
         Ok(Some(receipt))
+    }
+
+    fn publish_compact_receipt(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        rule: &Value,
+        event: &Value,
+        intent: &Value,
+        not_before_ms: i64,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        automation_compact::publish_compact_receipt_impl(
+            self,
+            scope,
+            rule,
+            event,
+            intent,
+            not_before_ms,
+            now_ms,
+        )
     }
 
     fn read_source_checkpoint(

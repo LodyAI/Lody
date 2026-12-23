@@ -731,6 +731,9 @@ pub trait AcpSessionPort: Send + Sync {
     fn goal_capability(&self) -> Option<AcpGoalCapability> {
         None
     }
+    fn latest_usage(&self) -> Option<Value> {
+        None
+    }
     fn control_goal(&self, _action: &str) -> PortResult<AcpGoalControlResult> {
         Err(PortError::capability_unavailable("goalControl"))
     }

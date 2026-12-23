@@ -7,6 +7,10 @@ pub mod actor;
 mod agent_switch_handover;
 mod app_service;
 mod attachments;
+pub(crate) mod automation_compact;
+#[cfg(test)]
+#[path = "automation_compact_tests.rs"]
+mod automation_compact_tests;
 pub(crate) mod automation_dispatch;
 pub mod automation_runner;
 mod cloud_provider;

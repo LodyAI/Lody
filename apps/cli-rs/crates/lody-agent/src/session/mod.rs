@@ -1460,6 +1460,10 @@ impl AcpSessionPort for StdioAcpSession {
         self.rpc.state.lock().last_adapter_turn_id.clone()
     }
 
+    fn latest_usage(&self) -> Option<Value> {
+        self.rpc.state.lock().router_obs.latest_usage.clone()
+    }
+
     fn observed_capabilities(&self) -> Option<AcpObservedSessionCapabilities> {
         Some(self.observed_capabilities.clone())
     }
