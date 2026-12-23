@@ -358,6 +358,7 @@ fn e2ee_capabilities(
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if remote_control {
         caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        caps["e2eeAcpInteraction"] = json!(2);
     }
     if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
         caps["codeCollabV3E2eeSave"] = json!(1);
@@ -401,6 +402,8 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpModelOptionsRead": 1,
         "acpProtocolAuthentication": 2,
         "acpAuthenticationMethodSelection": 1,
+        "acpAuthenticationInteractions": 2,
+        "providerRateLimitsRefresh": 1,
         "machineAgentConfig": 1,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
@@ -1851,7 +1854,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
         mid: &str,
         id: &str,
     ) -> PortResult<Option<Value>> {
-        if mid != self.machine_id().0 || !self.is_ordinary_workspace(ws) {
+        if mid != self.machine_id().0 || !self.allows_agent_owner_store(ws) {
             return Ok(None);
         }
         Ok(self.owner_read(ws, id, true)?.flatten())
@@ -1864,7 +1867,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Option<Vec<Value>>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.allows_agent_owner_store(workspace_id)
         {
             return self.owner_list_agent_configs(workspace_id);
         }
@@ -1878,7 +1881,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Vec<Value>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.allows_agent_owner_store(workspace_id)
         {
             return self.owner_list_unmigrated_agent_configs(workspace_id);
         }
@@ -1892,12 +1895,12 @@ impl DataPlaneSyncPort for LoroEngineHub {
         config_id: &str,
     ) -> PortResult<Option<Value>> {
         let is_ordinary = self.is_ordinary_workspace(workspace_id);
-        if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
+        let can_use_owner_store = is_ordinary || self.workspace_e2ee_state(workspace_id).is_some();
+        if !can_use_owner_store {
             return Ok(None);
         }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && is_ordinary
             && let Some(config) = self.owner_read(workspace_id, config_id, false)?
         {
             return Ok(config);
@@ -2976,7 +2979,8 @@ mod tests {
         // Never advertise capabilities that the Rust daemon does not serve.
         assert_eq!(caps.get("machineIdentityRestore"), None);
         assert_eq!(caps.get("managedDaemonUpdates"), None);
-        assert_eq!(caps.get("acpAuthenticationInteractions"), None);
+        assert_eq!(caps["acpAuthenticationInteractions"], 2);
+        assert_eq!(caps["providerRateLimitsRefresh"], 1);
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["piExtensions"], 1);

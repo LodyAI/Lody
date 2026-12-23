@@ -2476,6 +2476,7 @@ mod wave_b_controls {
                 acknowledged_steer: self.acknowledged_steer,
                 session_title: true,
                 goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                rate_limits_query: false,
                 source_version: "custom-live-1.0".to_string(),
                 auth_methods: Vec::new(),
             })
@@ -2622,6 +2623,7 @@ mod wave_b_controls {
                 session_title: true,
                 acknowledged_steer: self.acknowledged_steer,
                 goal_actions: vec!["approve".to_string(), "reject".to_string()],
+                rate_limits_query: false,
                 error: None,
             })
         }

@@ -1,13 +1,16 @@
 use lody_app::{
-    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AppCommand, AppQuery, AppResponse,
-    ApplicationService, BranchListPage, CodeCollabEncodedTextPayload, CodeCollabFileIndexSnapshot,
-    CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcPort, CodeCollabRpcResult,
-    CodeCollabSearchFilesOk, LocalProjectGitSummary, PortError, PortErrorKind, PortResult,
-    SessionGoalDisposition, SessionGoalOutcome, SessionGoalRequest, SessionTitleGoalPort,
+    AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
+    AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
+    AppCommand, AppQuery, AppResponse, ApplicationService, BranchListPage,
+    CodeCollabEncodedTextPayload, CodeCollabFileIndexSnapshot, CodeCollabListDirOk,
+    CodeCollabOpenTextOk, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+    LocalProjectGitSummary, PortError, PortErrorKind, PortResult, SessionGoalDisposition,
+    SessionGoalOutcome, SessionGoalRequest, SessionTitleGoalPort,
 };
 use lody_core::e2ee::rpc_secret::{
     RPC_SECRET_AGENT_CONFIG_MAX_SEALED_CHARS, RpcSecretEnvelopeV2, RpcSecretPublicKeyV2,
-    RpcSecretRecipientV2, agent_config_exchange_context, encrypt_rpc_secret_v2_with_max_chars,
+    RpcSecretRecipientV2, agent_config_exchange_context, e2ee_acp_interaction_input_context,
+    e2ee_acp_interaction_response_context, encrypt_rpc_secret_v2_with_max_chars,
 };
 use lody_ports::{
     MachineDiskInfo, MachineId, MachineLifecycleCapability, MachineMonitorSampler,
@@ -28,6 +31,9 @@ struct RecordedCalls {
     goal: Option<SessionGoalRequest>,
     agent_config_ops: Vec<(WorkspaceId, serde_json::Value)>,
     installed_agent_types: Vec<String>,
+    rate_limit_refreshes: Vec<(WorkspaceId, String)>,
+    auth_submitted_inputs: Vec<(String, String)>,
+    auth_waiter: Option<std::sync::mpsc::Sender<String>>,
 }
 
 struct RecordingTitleGoal {
@@ -219,6 +225,109 @@ impl ApplicationService for RecordingService {
         params: serde_json::Value,
     ) -> PortResult<serde_json::Value> {
         Ok(json!([caller == &encrypted_principal(), method, params]))
+    }
+
+    fn refresh_provider_rate_limits(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        config_id: &str,
+    ) -> PortResult<bool> {
+        self.calls
+            .lock()
+            .rate_limit_refreshes
+            .push((workspace_id.clone(), config_id.to_string()));
+        Ok(true)
+    }
+
+    fn authenticate_acp(
+        &self,
+        _caller: &VerifiedPrincipal,
+        request: &AcpAuthenticateRequest,
+        on_progress: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+    ) -> PortResult<AcpAuthenticateOutcome> {
+        match &request.action {
+            AcpAuthenticateAction::Start { .. } => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.calls.lock().auth_waiter = Some(tx);
+                on_progress(AcpAuthenticationProgress {
+                    request_id: request.request_id.clone(),
+                    agent_type: "custom".to_string(),
+                    status: "input-required".to_string(),
+                    stream: None,
+                    authorization_url: None,
+                    user_code: None,
+                    accepts_authorization_code: None,
+                    auth_methods: None,
+                    interaction_id: Some("prompt-1".to_string()),
+                    message: Some("Enter token".to_string()),
+                    form: None,
+                    expires_in_seconds: None,
+                    runtime_name: None,
+                    runtime_phase: None,
+                    runtime_percent: None,
+                    output: None,
+                    error: None,
+                });
+                let got = rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|_| PortError::new(PortErrorKind::Timeout, "auth input timeout"))?;
+                let ok = got == "secret-token-xyz";
+                Ok(AcpAuthenticateOutcome {
+                    request_id: request.request_id.clone(),
+                    agent_type: "custom".to_string(),
+                    success: ok,
+                    disposition: if ok { "authenticated" } else { "error" }.to_string(),
+                    capabilities_refreshed: Some(ok),
+                    auth_required: Some(!ok),
+                    auth_methods: None,
+                    error: if ok {
+                        None
+                    } else {
+                        Some("bad token".to_string())
+                    },
+                })
+            }
+            AcpAuthenticateAction::SubmitInput {
+                interaction_id,
+                authentication_input,
+                ..
+            } => {
+                let mut g = self.calls.lock();
+                g.auth_submitted_inputs
+                    .push((interaction_id.clone(), authentication_input.clone()));
+                if let Some(tx) = g.auth_waiter.take() {
+                    let _sent = tx.send(authentication_input.clone());
+                }
+                Ok(AcpAuthenticateOutcome {
+                    request_id: request.request_id.clone(),
+                    agent_type: "custom".to_string(),
+                    success: true,
+                    disposition: "input-accepted".to_string(),
+                    capabilities_refreshed: None,
+                    auth_required: None,
+                    auth_methods: None,
+                    error: None,
+                })
+            }
+            AcpAuthenticateAction::Cancel { .. } => {
+                let _ = self.calls.lock().auth_waiter.take();
+                Ok(AcpAuthenticateOutcome {
+                    request_id: request.request_id.clone(),
+                    agent_type: "custom".to_string(),
+                    success: true,
+                    disposition: "cancelled".to_string(),
+                    capabilities_refreshed: None,
+                    auth_required: None,
+                    auth_methods: None,
+                    error: None,
+                })
+            }
+            AcpAuthenticateAction::SubmitCode { .. } => Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "unexpected submit-code in test",
+            )),
+        }
     }
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
@@ -706,4 +815,251 @@ async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_a
         .await
         .expect_err("unencrypted agent-config op must be rejected");
     assert_eq!(plain_err.kind, PortErrorKind::InvalidInput);
+}
+
+#[tokio::test]
+async fn encrypted_acp_interaction_and_rate_limits_refresh_dispatch() {
+    let calls = Arc::new(Mutex::new(RecordedCalls::default()));
+    let service: Arc<dyn ApplicationService> = Arc::new(RecordingService {
+        calls: Arc::clone(&calls),
+    });
+    let executor =
+        DaemonE2eeBusinessRpcExecutor::new(service, None, MachineId("machine-e".to_string()), None);
+    let workspace = WorkspaceId("ws-e".to_string());
+    let requester_device = "a".repeat(64);
+    let principal = VerifiedPrincipal::EncryptedMember {
+        profile_id: ProfileId("profile-e".to_string()),
+        account_id: UserId("user-owner".to_string()),
+        execution_user_id: UserId("user-owner".to_string()),
+        device_pubkey_hex: requester_device.clone(),
+    };
+
+    // 1. machine/provider-rate-limits-refresh must be dispatched (not CapabilityUnavailable).
+    let rl = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/provider-rate-limits-refresh",
+            &json!({ "configId": "cfg-1" }),
+        )
+        .await
+        .expect("rate limits refresh must be handled on E2EE route");
+    assert_eq!(rl["type"], "machine/provider-rate-limits-refresh_response");
+    assert_eq!(rl["machineId"], "machine-e");
+    assert_eq!(rl["configId"], "cfg-1");
+    assert_eq!(rl["success"], true);
+    assert_eq!(
+        calls.lock().rate_limit_refreshes,
+        vec![(workspace.clone(), "cfg-1".to_string())]
+    );
+
+    // 2. machine/acp-interaction start + cancel must be dispatched on E2EE route.
+    let client_recipient = RpcSecretRecipientV2::generate().expect("client response key");
+    let started = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-interaction",
+            &json!({
+                "action": "start",
+                "kind": "authenticate",
+                "configId": "cfg-1",
+                "responseKey": client_recipient.public_key(),
+            }),
+        )
+        .await
+        .expect("machine/acp-interaction start must be handled on E2EE route");
+    assert_eq!(started["type"], "machine/acp-interaction");
+    assert_eq!(started["state"], "running");
+    assert!(started["inputPublicKey"].is_object());
+    let interaction_id = started["interactionRequestId"]
+        .as_str()
+        .expect("interactionRequestId")
+        .to_string();
+
+    // Another device cannot poll or cancel the first device's interaction.
+    let other_principal = VerifiedPrincipal::EncryptedMember {
+        profile_id: ProfileId("profile-e".to_string()),
+        account_id: UserId("user-owner".to_string()),
+        execution_user_id: UserId("user-owner".to_string()),
+        device_pubkey_hex: "b".repeat(64),
+    };
+    let wrong_dev = executor
+        .execute(
+            &other_principal,
+            &workspace,
+            "machine/acp-interaction",
+            &json!({ "action": "poll", "interactionRequestId": interaction_id }),
+        )
+        .await
+        .expect_err("other device must not access interaction");
+    assert_eq!(wrong_dev.kind, PortErrorKind::NotFound);
+
+    let cancelled = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-interaction",
+            &json!({
+                "action": "cancel",
+                "interactionRequestId": interaction_id,
+            }),
+        )
+        .await
+        .expect("machine/acp-interaction cancel");
+    assert_eq!(cancelled["state"], "cancelled");
+
+    // 3. Full encrypted interactive auth roundtrip: start -> activate -> poll (progress) -> submit (sealed input) -> poll (completed).
+    let client_recipient2 = RpcSecretRecipientV2::generate().expect("client response key 2");
+    let started2 = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-interaction",
+            &json!({
+                "action": "start",
+                "kind": "authenticate",
+                "configId": "cfg-1",
+                "methodId": "oauth-interactive",
+                "responseKey": client_recipient2.public_key(),
+            }),
+        )
+        .await
+        .expect("start roundtrip");
+    let id2 = started2["interactionRequestId"]
+        .as_str()
+        .expect("id2")
+        .to_string();
+    let input_pk: RpcSecretPublicKeyV2 =
+        serde_json::from_value(started2["inputPublicKey"].clone()).expect("inputPublicKey");
+
+    let _activated = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-interaction",
+            &json!({ "action": "activate", "interactionRequestId": id2 }),
+        )
+        .await
+        .expect("activate");
+
+    // Poll until we decrypt the input-required progress envelope.
+    let mut progress_cursor = 0u64;
+    let mut seen_input_req = false;
+    for _ in 0..50 {
+        let polled = executor
+            .execute(
+                &principal,
+                &workspace,
+                "machine/acp-interaction",
+                &json!({ "action": "poll", "interactionRequestId": id2 }),
+            )
+            .await
+            .expect("poll progress");
+        if let Some(env_val) = polled.get("responseEnvelope") {
+            let env: RpcSecretEnvelopeV2 =
+                serde_json::from_value(env_val.clone()).expect("responseEnvelope");
+            let ctx = e2ee_acp_interaction_response_context(
+                &workspace.0,
+                "machine-e",
+                &requester_device,
+                &id2,
+                "0123456789abcdef0123456789abcdef",
+            )
+            .expect("response ctx");
+            let plain = client_recipient2
+                .decrypt(&env, &ctx)
+                .expect("decrypt progress");
+            let parsed: serde_json::Value = serde_json::from_str(&plain).expect("progress json");
+            if parsed["progress"]["status"] == "input-required" {
+                progress_cursor = parsed["progressCursor"].as_u64().expect("cursor");
+                seen_input_req = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(seen_input_req, "expected encrypted input-required progress");
+
+    // Seal user input under e2eeAcpInteractionInputContext and submit.
+    let input_ctx = e2ee_acp_interaction_input_context(
+        &workspace.0,
+        "machine-e",
+        &requester_device,
+        &id2,
+        "prompt-1",
+    )
+    .expect("input ctx");
+    let input_env = encrypt_rpc_secret_v2_with_max_chars(
+        &input_pk,
+        &json!({
+            "action": "submit-input",
+            "authenticationInput": "secret-token-xyz",
+        })
+        .to_string(),
+        &input_ctx,
+        128 * 1024,
+    )
+    .expect("seal input");
+    let _submitted = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-interaction",
+            &json!({
+                "action": "submit",
+                "interactionRequestId": id2,
+                "interactionId": "prompt-1",
+                "inputEnvelope": input_env,
+            }),
+        )
+        .await
+        .expect("submit sealed input");
+
+    // Poll with progressAck until completed and decrypt final authenticated result.
+    let mut completed_outcome = None;
+    for _ in 0..50 {
+        let polled = executor
+            .execute(
+                &principal,
+                &workspace,
+                "machine/acp-interaction",
+                &json!({
+                    "action": "poll",
+                    "interactionRequestId": id2,
+                    "progressAck": progress_cursor,
+                }),
+            )
+            .await
+            .expect("poll completion");
+        if polled["state"] == "completed" {
+            let env: RpcSecretEnvelopeV2 =
+                serde_json::from_value(polled["responseEnvelope"].clone()).expect("final env");
+            let ctx = e2ee_acp_interaction_response_context(
+                &workspace.0,
+                "machine-e",
+                &requester_device,
+                &id2,
+                "0123456789abcdef0123456789abcdef",
+            )
+            .expect("final ctx");
+            let plain = client_recipient2
+                .decrypt(&env, &ctx)
+                .expect("decrypt final");
+            completed_outcome = Some(serde_json::from_str::<serde_json::Value>(&plain).unwrap());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let final_val = completed_outcome.expect("completed encrypted outcome");
+    assert_eq!(final_val["result"]["kind"], "authenticate");
+    assert_eq!(final_val["result"]["response"]["success"], true);
+    assert_eq!(
+        final_val["result"]["response"]["disposition"],
+        "authenticated"
+    );
+    assert_eq!(
+        calls.lock().auth_submitted_inputs,
+        vec![("prompt-1".to_string(), "secret-token-xyz".to_string())]
+    );
 }

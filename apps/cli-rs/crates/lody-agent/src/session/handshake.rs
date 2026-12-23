@@ -42,6 +42,7 @@ pub struct NegotiatedAcpCapabilities {
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub archive_mode: Option<AcpSessionArchiveMode>,
     pub subagents_cancel: bool,
+    pub rate_limits_query: bool,
     pub raw_init_result: Value,
 }
 
@@ -202,6 +203,7 @@ pub fn extract_negotiated_capabilities(
             steer_capability: lody_ext.acknowledged_steer,
             archive_mode: lody_ext.archive_mode,
             subagents_cancel: lody_ext.subagents_cancel,
+            rate_limits_query: has_rate_limits_query_capability(meta),
             raw_init_result: init_res.clone(),
         };
     }
@@ -261,8 +263,17 @@ pub fn extract_negotiated_capabilities(
         steer_capability: lody_ext.acknowledged_steer,
         archive_mode: lody_ext.archive_mode,
         subagents_cancel: lody_ext.subagents_cancel,
+        rate_limits_query: has_rate_limits_query_capability(meta),
         raw_init_result: init_res.clone(),
     }
+}
+
+fn has_rate_limits_query_capability(meta: Option<&Value>) -> bool {
+    meta.and_then(|m| read_lody_extension_meta(m, lody_meta_keys::RATE_LIMITS, "rateLimits"))
+        .is_some_and(|rl| {
+            rl.get("version").and_then(Value::as_u64) == Some(1)
+                && rl.get("query").and_then(Value::as_bool) == Some(true)
+        })
 }
 
 /// Single unified V2-first handshake negotiation used by session startup,

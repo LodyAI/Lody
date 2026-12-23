@@ -211,6 +211,8 @@ pub struct AcpCapabilityRefreshOutcome {
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
+    #[serde(default)]
+    pub rate_limits_query: bool,
     pub source_version: String,
     pub auth_required: bool,
     pub auth_methods: Vec<AcpAuthMethodSummary>,
@@ -230,6 +232,8 @@ pub struct AcpObservedSessionCapabilities {
     pub acknowledged_steer: bool,
     pub session_title: bool,
     pub goal_actions: Vec<String>,
+    #[serde(default)]
+    pub rate_limits_query: bool,
     pub source_version: String,
     pub auth_methods: Vec<AcpAuthMethodSummary>,
 }
@@ -250,6 +254,7 @@ impl AcpObservedSessionCapabilities {
             acknowledged_steer: self.acknowledged_steer,
             session_title: self.session_title,
             goal_actions: self.goal_actions,
+            rate_limits_query: self.rate_limits_query,
             source_version: self.source_version,
             auth_required: false,
             auth_methods: self.auth_methods,
@@ -411,6 +416,13 @@ pub trait ArtifactRegistryPort: Send + Sync {
         _provider_env: Option<&BTreeMap<String, String>>,
     ) -> PortResult<PiExtensionDiscovery> {
         Err(PortError::capability_unavailable("piExtensions"))
+    }
+
+    fn query_acp_rate_limits(
+        &self,
+        _config: &AgentConfigRecord,
+    ) -> PortResult<Vec<serde_json::Value>> {
+        Err(PortError::capability_unavailable("acpRateLimits"))
     }
 }
 

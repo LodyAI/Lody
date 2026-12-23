@@ -105,13 +105,16 @@ fn verify_workspace_and_owner(
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
 ) -> PortResult<()> {
-    if matches!(
-        runtime
-            .deps
-            .engine
-            .read_workspace_security_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Encrypted { .. })
-    ) {
+    let allow_local_encrypted = matches!(caller, VerifiedPrincipal::LocalHost { .. });
+    if !allow_local_encrypted
+        && matches!(
+            runtime
+                .deps
+                .engine
+                .read_workspace_security_mode(workspace_id),
+            Ok(WorkspaceSecurityMode::Encrypted { .. })
+        )
+    {
         return Err(PortError::new(
             PortErrorKind::CapabilityUnavailable,
             "e2ee_feature_unavailable",
@@ -124,7 +127,8 @@ fn verify_workspace_and_owner(
             .get(workspace_id)
             .map(|mount| mount.security_mode().clone())
     };
-    if let Some(ref mode) = mounted
+    if !allow_local_encrypted
+        && let Some(ref mode) = mounted
         && !matches!(mode, WorkspaceSecurityMode::Plaintext)
     {
         return Err(PortError::new(
@@ -133,7 +137,7 @@ fn verify_workspace_and_owner(
         ));
     }
 
-    let mut known_active_plaintext = workspace_id.0 == LOCAL_WORKSPACE_ID || mounted.is_some();
+    let mut known_active = workspace_id.0 == LOCAL_WORKSPACE_ID || mounted.is_some();
     let mut catalog_owner: Option<String> = None;
 
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
@@ -156,7 +160,7 @@ fn verify_workspace_and_owner(
                         format!("workspace '{}' is not active", workspace_id.0),
                     ));
                 }
-                if row_has_e2ee_evidence(row) {
+                if !allow_local_encrypted && row_has_e2ee_evidence(row) {
                     return Err(PortError::new(
                         PortErrorKind::CapabilityUnavailable,
                         "e2ee_feature_unavailable",
@@ -173,12 +177,12 @@ fn verify_workspace_and_owner(
                         "workspace owner does not match local machine owner",
                     ));
                 }
-                known_active_plaintext = true;
+                known_active = true;
             }
         }
     }
 
-    if !known_active_plaintext {
+    if !known_active {
         return Err(PortError::new(
             PortErrorKind::NotFound,
             format!(
@@ -190,6 +194,7 @@ fn verify_workspace_and_owner(
 
     match runtime.resolve_workspace_mode(workspace_id)? {
         WorkspaceSecurityMode::Plaintext => {}
+        WorkspaceSecurityMode::Encrypted { .. } if allow_local_encrypted => {}
         WorkspaceSecurityMode::Encrypted { .. } => {
             return Err(PortError::new(
                 PortErrorKind::CapabilityUnavailable,

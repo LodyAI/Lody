@@ -15,6 +15,7 @@ pub(crate) mod delivery_runner;
 #[cfg(test)]
 #[path = "delivery_runner_tests.rs"]
 mod delivery_runner_tests;
+pub(crate) mod e2ee_acp_interaction;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
@@ -46,6 +47,7 @@ mod mcp_tools_extra;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
+mod rate_limits;
 mod remote_read_sync;
 pub mod remote_sync_runner;
 mod roost_history;
