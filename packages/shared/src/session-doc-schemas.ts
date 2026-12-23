@@ -520,6 +520,7 @@ export const sessionDocSchema = schema({
           scheduleName: schema.String({ required: false }),
           projectName: schema.String({ required: false }),
           pullRequestNumber: schema.Number({ required: false }),
+          replyPreview: schema.String({ required: false }),
         },
         { required: false }
       ),

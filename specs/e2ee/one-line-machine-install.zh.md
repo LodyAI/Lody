@@ -1,6 +1,6 @@
 # 加密工作区机器的一行安装与配对
 
-Status: draft
+Status: draft · 已实现的部分已批准（[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)）
 Translation: current
 
 [English](one-line-machine-install.md)

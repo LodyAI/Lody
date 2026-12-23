@@ -598,6 +598,8 @@ describe('LoroSidebar pinned section', () => {
         .map((button) => button.getAttribute('aria-label'))
     ).toEqual(['Help', 'Leave Archive', 'Settings']);
     expect(exit?.getAttribute('aria-current')).toBe('page');
+    // Keep the active Archive icon steady without a hover-swap back arrow.
+    expect(exit?.querySelectorAll('svg')).toHaveLength(1);
 
     // No history to return to in the test window: leaving goes Home.
     flushSync(() => {

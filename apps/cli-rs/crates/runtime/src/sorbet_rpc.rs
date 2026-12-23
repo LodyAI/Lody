@@ -14,6 +14,8 @@ use serde_json::Value;
 fn failure_message(method: &str) -> &'static str {
     if method.starts_with("sorbet/host-settings-") {
         "Sorbet host settings operation failed"
+    } else if method.starts_with("sorbet/plugins-") {
+        "Sorbet plugins operation failed"
     } else if method == "sorbet/credentials-list" {
         "Sorbet credentials operation failed"
     } else {

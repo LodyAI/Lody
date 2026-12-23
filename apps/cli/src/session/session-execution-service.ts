@@ -3702,6 +3702,7 @@ export class SessionExecutionService {
 
   /** Capture a handle bound to the currently active Turn so delayed permission settles cannot affect a successor Turn. */
   capturePermissionWaitHandle(sessionId: SessionId): {
+    stopSignal: AbortSignal;
     isCurrentTurn: () => boolean;
     beginPermissionWait: (requestId: string) => void;
     endPermissionWait: (requestId: string) => void;
@@ -3711,6 +3712,7 @@ export class SessionExecutionService {
     const isCurrentTurn = () =>
       !captured.isReleased && this.turnControl.get(sessionId) === captured;
     return {
+      stopSignal: captured.stopSignal,
       isCurrentTurn,
       beginPermissionWait: (requestId: string) => {
         if (!isCurrentTurn()) return;
@@ -3788,7 +3790,8 @@ export class SessionExecutionService {
     if (!session || !client || session.hasLiveAgentProcess?.() === false) return undefined;
     const readPending = (): 'running' | null => {
       try {
-        return client.getNativeWork() === 'running' ? 'running' : null;
+        const work = client.getNativeWork();
+        return work === 'running' || work === 'requires_action' ? 'running' : null;
       } catch (cause) {
         this.deps.logger.debug(
           `[${sessionId}] Native agent work unreadable at release: ${formatErrorMessage(cause)}`

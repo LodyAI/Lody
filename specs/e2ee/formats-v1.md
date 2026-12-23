@@ -1,6 +1,6 @@
 # E2EE v1 Wire and Persisted Formats (Post-Quantum Revision)
 
-Status: draft · Phase 1 byte-level format specification for whitepaper 0.21 ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [whitepaper](whitepaper.md))
+Status: approved · Phase 1 byte-level format specification for whitepaper 0.21 ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [whitepaper](whitepaper.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23)
 Translation: current
 
 [中文](formats-v1.zh.md)

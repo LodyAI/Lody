@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use lody_ports::{PortError, PortResult};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use zeroize::Zeroizing;
@@ -306,6 +307,30 @@ pub enum SorbetControlCommand {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         include_tools: bool,
     },
+
+    /// Scans the external and Pi plugins this machine can load.
+    #[serde(rename = "sorbet/plugins-scan", rename_all = "camelCase")]
+    PluginsScan {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skip_pi_preflight: Option<bool>,
+    },
+
+    /// Reads the machine-wide plugin configuration.
+    #[serde(rename = "sorbet/plugins-config-get")]
+    PluginsConfigGet,
+
+    /// Merges `patch` into the machine-wide plugin configuration. Sorbet owns its schema.
+    #[serde(rename = "sorbet/plugins-config-update")]
+    PluginsConfigUpdate { patch: Value },
+
+    /// Changes one plugin entry, machine-wide or for one workspace directory.
+    #[serde(rename = "sorbet/plugins-entry-configure")]
+    PluginsEntryConfigure {
+        #[serde(flatten)]
+        entry: serde_json::Map<String, Value>,
+    },
 }
 
 /// Typed result corresponding to each [`SorbetControlCommand`] variant.
@@ -357,6 +382,22 @@ pub enum SorbetControlResult {
     /// Result for [`SorbetControlCommand::HostSettingsUpdate`].
     #[serde(rename = "sorbet/host-settings-update", rename_all = "camelCase")]
     HostSettingsUpdate { settings: SorbetHostSettings },
+
+    /// Result for [`SorbetControlCommand::PluginsScan`].
+    #[serde(rename = "sorbet/plugins-scan")]
+    PluginsScan { scan: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsConfigGet`].
+    #[serde(rename = "sorbet/plugins-config-get")]
+    PluginsConfigGet { config: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsConfigUpdate`].
+    #[serde(rename = "sorbet/plugins-config-update")]
+    PluginsConfigUpdate { config: Value },
+
+    /// Result for [`SorbetControlCommand::PluginsEntryConfigure`].
+    #[serde(rename = "sorbet/plugins-entry-configure")]
+    PluginsEntryConfigure { config: Value },
 }
 
 /// Non-secret machine-level snapshot of Sorbet's store for Flock mirroring.
@@ -590,6 +631,22 @@ mod tests {
                     };
                     Ok(SorbetControlResult::HostSettingsUpdate { settings })
                 }
+                SorbetControlCommand::PluginsScan { .. } => {
+                    Ok(SorbetControlResult::PluginsScan { scan: Value::Null })
+                }
+                SorbetControlCommand::PluginsConfigGet => {
+                    Ok(SorbetControlResult::PluginsConfigGet {
+                        config: Value::Null,
+                    })
+                }
+                SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                    Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+                }
+                SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                    Ok(SorbetControlResult::PluginsEntryConfigure {
+                        config: Value::Object(entry),
+                    })
+                }
             }
         }
 
@@ -667,9 +724,23 @@ mod tests {
                 include_locale: true,
                 include_tools: true,
             },
+            SorbetControlCommand::PluginsScan {
+                workspace: Some("/work".to_string()),
+                skip_pi_preflight: Some(true),
+            },
+            SorbetControlCommand::PluginsConfigGet,
+            SorbetControlCommand::PluginsConfigUpdate {
+                patch: serde_json::json!({ "discovery": { "piUser": true } }),
+            },
+            SorbetControlCommand::PluginsEntryConfigure {
+                entry: serde_json::Map::from_iter([
+                    ("entryId".to_string(), Value::from("directory:lint")),
+                    ("enabled".to_string(), Value::Null),
+                ]),
+            },
         ];
 
-        assert_eq!(commands.len(), 10);
+        assert_eq!(commands.len(), 14);
         for cmd in commands {
             let raw = serde_json::to_string(&cmd).expect("serialize command");
             assert!(

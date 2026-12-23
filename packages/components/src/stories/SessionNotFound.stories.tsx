@@ -1,8 +1,22 @@
+import { useState, type ReactNode } from 'react';
 import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import type { Meta, StoryObj } from '@storybook/react';
+import { createStore, Provider } from 'jotai';
+import { zenLayoutModeAtom } from '@/atoms/layout-state';
 import { SessionNotFound } from '@/components/sessions/session-not-found';
 import { fn } from 'storybook/test';
+
+function CollapsedSidebarStoryProvider({ children }: { children: ReactNode }) {
+  const [store] = useState(() => {
+    const next = createStore();
+    // Use the in-memory zen override so viewing this story does not persist
+    // `lody-sidebar-collapsed` into localStorage and affect sibling stories.
+    next.set(zenLayoutModeAtom, true);
+    return next;
+  });
+  return <Provider store={store}>{children}</Provider>;
+}
 const storyLayout = stylex.create({
   frame: {
     height: '100vh',
@@ -50,6 +64,23 @@ export const Default: Story = {
   args: {
     onBack: fn(),
   },
+};
+
+/**
+ * Collapsed sidebar state - preserves the top shell header with Toggle Sidebar
+ * and history navigation controls so the user is never trapped in a dead end.
+ */
+export const CollapsedSidebar: Story = {
+  args: {
+    onBack: fn(),
+  },
+  decorators: [
+    (Story) => (
+      <CollapsedSidebarStoryProvider>
+        <Story />
+      </CollapsedSidebarStoryProvider>
+    ),
+  ],
 };
 
 /**

@@ -27,7 +27,7 @@ import * as stylex from '@stylexjs/stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
+import { control, duration, ease, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import {
   messageActionButtonTheme,
   messageActionInkTheme,
@@ -155,7 +155,10 @@ import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/sha
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
-import { EngineConversationScroller } from './conversation-list/engine-conversation-scroller';
+import {
+  EngineConversationScroller,
+  prefersReducedMotion,
+} from './conversation-list/engine-conversation-scroller';
 import type {
   ConversationListHandle,
   ConversationRowComponentProps,
@@ -562,15 +565,26 @@ const viewStyles = stylex.create({
     borderColor: 'hsl(var(--border) / 1)',
     backgroundColor: {
       default: 'var(--color-white)',
-      '@media (hover: hover)': { default: null, ':hover': 'var(--color-white)' },
+      '@media (hover: hover)': { default: null, ':hover': themeColors.secondary },
     },
     color: 'hsl(var(--foreground) / 1)',
     boxShadow: '0 0.5px 1px 1px rgba(0, 0, 0, 0.04)',
+    transitionProperty: {
+      default: 'background-color, border-color, color, transform',
+      '@media (prefers-reduced-motion: reduce)': 'background-color, border-color, color',
+    },
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+    transform: {
+      default: null,
+      ':active': 'scale(0.96)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
   },
   scrollLatestDark: {
     backgroundColor: {
-      default: 'hsl(var(--secondary) / 1)',
-      '@media (hover: hover)': { default: null, ':hover': 'var(--color-white)' },
+      default: themeColors.secondary,
+      '@media (hover: hover)': { default: null, ':hover': themeColors.hover },
     },
     color: 'hsl(var(--secondary-foreground) / 1)',
     boxShadow: 'none',
@@ -794,6 +808,32 @@ const viewStyles = stylex.create({
     left: 0,
     right: 0,
     bottom: themeSpace[4],
+    zIndex: 6,
+  },
+  scrollToLatestMotion: {
+    display: 'inline-flex',
+    transformOrigin: 'center bottom',
+    transitionProperty: {
+      default: 'opacity, transform',
+      '@media (prefers-reduced-motion: reduce)': 'opacity',
+    },
+    transitionTimingFunction: ease.standard,
+  },
+  scrollToLatestVisible: {
+    opacity: 1,
+    transform: {
+      default: 'translate3d(0, 0, 0) scale(1)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    transitionDuration: duration.regular,
+  },
+  scrollToLatestHidden: {
+    opacity: 0,
+    transform: {
+      default: 'translate3d(0, 6px, 0) scale(0.95)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    transitionDuration: duration.fast,
   },
   justifyEnd: { display: 'flex', justifyContent: 'flex-end' },
 
@@ -3389,6 +3429,156 @@ const CONVERSATION_VIEWPORT_STYLE = {
   paddingTop: 'calc(var(--conversation-top-inset, 0px) + 1.5rem)',
 } as const;
 
+export const SCROLL_TO_LATEST_THRESHOLD_PX = 120;
+
+const SCROLL_TO_LATEST_EXIT_MS = 140;
+const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
+
+/**
+ * Shows the scroll-to-bottom FAB only when the viewport has genuine scrollable
+ * content beyond the threshold (excluding any synthetic reply-room spacer) AND
+ * either the reader has scrolled meaningfully away from the bottom or temporary
+ * disclosure-collapse reply room is holding follow open near the end of a long
+ * conversation.
+ */
+export function shouldShowScrollToLatestFab({
+  scrollHeight,
+  clientHeight,
+  scrollTop,
+  replyRoomHeight = 0,
+  isSticky,
+}: {
+  scrollHeight: number;
+  clientHeight: number;
+  scrollTop: number;
+  replyRoomHeight?: number;
+  isSticky: boolean;
+}): boolean {
+  if (isSticky) return false;
+  if (
+    !Number.isFinite(scrollHeight) ||
+    !Number.isFinite(clientHeight) ||
+    !Number.isFinite(scrollTop) ||
+    clientHeight <= 0
+  ) {
+    return false;
+  }
+  const safeReplyRoom =
+    Number.isFinite(replyRoomHeight) && replyRoomHeight > 0 ? replyRoomHeight : 0;
+  const effectiveScrollHeight = Math.max(0, scrollHeight - safeReplyRoom);
+  if (effectiveScrollHeight <= clientHeight + SCROLL_TO_LATEST_THRESHOLD_PX) {
+    return false;
+  }
+  if (safeReplyRoom > 0) {
+    return true;
+  }
+  const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
+  return distanceFromBottom > SCROLL_TO_LATEST_THRESHOLD_PX;
+}
+
+function ScrollToLatestFab({
+  visible,
+  isDark,
+  working,
+  ariaLabel,
+  onClick,
+}: {
+  visible: boolean;
+  isDark: boolean;
+  working: boolean;
+  ariaLabel: string;
+  onClick: () => void;
+}) {
+  const [mounted, setMounted] = useState(visible);
+  const [shown, setShown] = useState(visible);
+
+  if (visible && !mounted) {
+    setMounted(true);
+  }
+
+  useEffect(() => {
+    if (!visible) {
+      setShown(false);
+      return undefined;
+    }
+    if (prefersReducedMotion() || typeof requestAnimationFrame === 'undefined') {
+      setShown(true);
+      return undefined;
+    }
+    let innerFrame: number | null = null;
+    const outerFrame = requestAnimationFrame(() => {
+      innerFrame = requestAnimationFrame(() => setShown(true));
+    });
+    return () => {
+      cancelAnimationFrame(outerFrame);
+      if (innerFrame !== null) cancelAnimationFrame(innerFrame);
+    };
+  }, [visible]);
+
+  useEffect(() => {
+    if (visible || !mounted) return undefined;
+    const exitMs = prefersReducedMotion()
+      ? SCROLL_TO_LATEST_REDUCED_EXIT_MS
+      : SCROLL_TO_LATEST_EXIT_MS;
+    const timer = window.setTimeout(() => setMounted(false), exitMs);
+    return () => window.clearTimeout(timer);
+  }, [mounted, visible]);
+
+  if (!mounted) return null;
+
+  return (
+    /* Full-bleed overlay; ConversationColumn carries the shared
+       horizontal gutter so the button lines up with the composer. */
+    <div inert={!visible || undefined} {...stylex.props(viewStyles.scrollToLatestOverlay)}>
+      <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
+        <div
+          data-scroll-to-latest-state={visible && shown ? 'visible' : 'hidden'}
+          onTransitionEnd={(event) => {
+            if (
+              !visible &&
+              event.target === event.currentTarget &&
+              event.propertyName === 'opacity'
+            ) {
+              setMounted(false);
+            }
+          }}
+          {...stylex.props(
+            viewStyles.scrollToLatestMotion,
+            visible && shown ? viewStyles.scrollToLatestVisible : viewStyles.scrollToLatestHidden
+          )}
+        >
+          <Button
+            variant="secondary"
+            icon
+            data-scroll-to-latest={visible ? '' : undefined}
+            xstyle={[
+              stylex.defaultMarker(),
+              viewStyles.scrollLatest,
+              isDark && viewStyles.scrollLatestDark,
+            ]}
+            onClick={onClick}
+            aria-label={ariaLabel}
+          >
+            {working ? (
+              <Spinner
+                {...stylex.props(scrollToLatestStyles.icon, scrollToLatestStyles.workingSpinner)}
+                aria-hidden="true"
+              />
+            ) : null}
+            <ArrowDown
+              {...stylex.props(
+                scrollToLatestStyles.icon,
+                working && scrollToLatestStyles.workingArrow
+              )}
+              aria-hidden="true"
+            />
+          </Button>
+        </div>
+      </ConversationColumn>
+    </div>
+  );
+}
+
 const INITIAL_SCROLLER_STATE: ConversationScrollerState = {
   scrollElement: null,
   revealed: false,
@@ -4090,19 +4280,38 @@ export const SessionChatStreamView = forwardRef<
     // conversation content continues past the bottom edge. The reply room under
     // an anchored message is blank space, not content, so it does not count.
     const [hasContentBelow, setHasContentBelow] = useState(false);
+    const [canShowScrollToLatest, setCanShowScrollToLatest] = useState(false);
+    const replyRoomRef = useRef<HTMLElement | null>(null);
+    const isStickyRef = useLatestRef(isSticky);
     const syncHasContentBelow = useCallback(() => {
       const viewport = scrollViewportElement;
-      if (!viewport) return;
-      const replyRoom = viewport.querySelector<HTMLElement>(
-        ':scope > [data-conversation-reply-room]'
-      );
-      const below =
-        viewport.scrollHeight -
-        viewport.scrollTop -
-        viewport.clientHeight -
-        (replyRoom?.offsetHeight ?? 0);
+      if (!viewport) {
+        replyRoomRef.current = null;
+        setHasContentBelow(false);
+        setCanShowScrollToLatest(false);
+        return;
+      }
+      let replyRoom = replyRoomRef.current;
+      if (!replyRoom || replyRoom.parentElement !== viewport) {
+        replyRoom = viewport.querySelector<HTMLElement>(':scope > [data-conversation-reply-room]');
+        replyRoomRef.current = replyRoom;
+      }
+      const scrollHeight = viewport.scrollHeight;
+      const clientHeight = viewport.clientHeight;
+      const scrollTop = viewport.scrollTop;
+      const replyRoomHeight = replyRoom?.offsetHeight ?? 0;
+      const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
-    }, [scrollViewportElement]);
+      setCanShowScrollToLatest(
+        shouldShowScrollToLatestFab({
+          scrollHeight,
+          clientHeight,
+          scrollTop,
+          replyRoomHeight,
+          isSticky: isStickyRef.current,
+        })
+      );
+    }, [isStickyRef, scrollViewportElement]);
 
     // Sticky summary bar for expanded work groups ("Working" / "Worked for …" and
     // expanded tool/thought activity groups). Computed purely from row metadata
@@ -4292,8 +4501,24 @@ export const SessionChatStreamView = forwardRef<
     );
 
     const syncStickyWorkGroupRef = useLatestRef(syncStickyWorkGroup);
+    // Content also grows or shrinks without a scroll (a streaming reply under
+    // an anchored message, a resized window, a reply-room change, or a sticky
+    // transition); re-measure on both desktop and mobile so the scroll-to-latest
+    // FAB and bottom fade stay accurate. Scroll updates themselves flow through
+    // `EngineConversationScroller`'s `onScroll` (`handleStreamScroll`).
+    useLayoutEffect(() => {
+      syncHasContentBelow();
+    }, [isSticky, syncHasContentBelow, virtualRows.length]);
+
     useEffect(() => {
-      if (!scrollViewportElement) return undefined;
+      if (!scrollViewportElement) {
+        replyRoomRef.current = null;
+        return undefined;
+      }
+      const replyRoom = scrollViewportElement.querySelector<HTMLElement>(
+        ':scope > [data-conversation-reply-room]'
+      );
+      replyRoomRef.current = replyRoom;
       const syncMetrics = () => {
         if (typeof window !== 'undefined') {
           const parsedRoot = parseFloat(getComputedStyle(document.documentElement).fontSize);
@@ -4309,23 +4534,22 @@ export const SessionChatStreamView = forwardRef<
         syncStickyWorkGroupRef.current();
       };
       syncMetrics();
-      const observer = new ResizeObserver(syncMetrics);
+      syncHasContentBelow();
+      const observer = new ResizeObserver((entries) => {
+        syncHasContentBelow();
+        if (entries.some((entry) => entry.target !== replyRoom)) {
+          syncMetrics();
+        }
+      });
       observer.observe(scrollViewportElement);
       const content = scrollViewportElement.firstElementChild;
       if (content) observer.observe(content);
-      return () => observer.disconnect();
-    }, [scrollViewportElement, syncStickyWorkGroupRef]);
-
-    // Content also grows or shrinks without a scroll (a streaming reply under
-    // an anchored message, a resized window); re-measure on those too.
-    useEffect(() => {
-      if (isMobile || !scrollViewportElement) return undefined;
-      const observer = new ResizeObserver(syncHasContentBelow);
-      observer.observe(scrollViewportElement);
-      const content = scrollViewportElement.firstElementChild;
-      if (content) observer.observe(content);
-      return () => observer.disconnect();
-    }, [isMobile, scrollViewportElement, syncHasContentBelow]);
+      if (replyRoom) observer.observe(replyRoom);
+      return () => {
+        observer.disconnect();
+        replyRoomRef.current = null;
+      };
+    }, [scrollViewportElement, syncHasContentBelow, syncStickyWorkGroupRef]);
 
     const handleOutlinePreview = useCallback(
       (outlineIndex: number) => {
@@ -5057,47 +5281,13 @@ export const SessionChatStreamView = forwardRef<
                         enableArrivalIntent
                       />
                     )}
-                    {showScrollToLatest && !isSticky && (
-                      /* Full-bleed overlay; ConversationColumn carries the shared
-                 horizontal gutter so the button lines up with the composer. */
-                      <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
-                        <ConversationColumn
-                          className={stylex.props(viewStyles.justifyEnd).className}
-                        >
-                          <Button
-                            variant="secondary"
-                            icon
-                            data-scroll-to-latest=""
-                            xstyle={[
-                              stylex.defaultMarker(),
-                              viewStyles.scrollLatest,
-                              resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
-                            ]}
-                            onClick={scrollToBottom}
-                            aria-label={t('sessions.scrollToLatest')}
-                          >
-                            {agentActivityLabel && agentActivityShimmer ? (
-                              <Spinner
-                                {...stylex.props(
-                                  scrollToLatestStyles.icon,
-                                  scrollToLatestStyles.workingSpinner
-                                )}
-                                aria-hidden="true"
-                              />
-                            ) : null}
-                            <ArrowDown
-                              {...stylex.props(
-                                scrollToLatestStyles.icon,
-                                !!agentActivityLabel &&
-                                  agentActivityShimmer &&
-                                  scrollToLatestStyles.workingArrow
-                              )}
-                              aria-hidden="true"
-                            />
-                          </Button>
-                        </ConversationColumn>
-                      </div>
-                    )}
+                    <ScrollToLatestFab
+                      visible={showScrollToLatest && !isSticky && canShowScrollToLatest}
+                      isDark={resolvedTheme === 'dark'}
+                      working={Boolean(agentActivityLabel && agentActivityShimmer)}
+                      ariaLabel={t('sessions.scrollToLatest')}
+                      onClick={scrollToBottom}
+                    />
                     <ImagePreviewDialog
                       open={
                         findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !==

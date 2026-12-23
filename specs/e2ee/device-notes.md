@@ -1,6 +1,6 @@
 # Encrypted workspace device notes
 
-Status: draft
+Status: approved · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23)
 Translation: current
 
 [中文](device-notes.zh.md)
