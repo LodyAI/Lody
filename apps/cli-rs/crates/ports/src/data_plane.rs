@@ -1550,6 +1550,16 @@ pub trait DataPlanePushSink: Send + Sync {
     ) -> PortResult<()> {
         Err(PortError::capability_unavailable("push_room_blocking"))
     }
+
+    /// Pulls a workspace-bundle room (`Meta`, `Doc`, or `FlockDoc`) from remote before export.
+    fn sync_bundle_room_for_read_blocking(
+        &self,
+        _workspace_id: &str,
+        _room: DataPlaneRoom,
+        _timeout_ms: u64,
+    ) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 /// Atomic snapshot of a TS schedule document's authorization records and Loro causal fence.
@@ -2308,6 +2318,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
             PortErrorKind::Unavailable,
             "raw workspace bundle export is not supported by this data plane",
         ))
+    }
+
+    fn list_workspace_bundle_sync_rooms(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<DataPlaneRoom>> {
+        Ok(Vec::new())
     }
 
     /// Plans a workspace bundle import on detached copies without mutating the target workspace.

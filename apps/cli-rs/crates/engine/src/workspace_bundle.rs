@@ -8,8 +8,8 @@ use base64::engine::general_purpose::STANDARD;
 use flock::{ExportBundle, Flock, FormatConfig, ScanOptions};
 use lody_ports::attachments::is_safe_session_file_segment;
 use lody_ports::{
-    BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleRoomClass, PortError, PortErrorKind,
-    PortResult, WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef,
+    BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleRoomClass, DataPlaneRoom, PortError,
+    PortErrorKind, PortResult, WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef,
     WorkspaceBundleEngineExport, WorkspaceBundleExportRoom, WorkspaceBundleGap,
     WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult, WorkspaceBundlePlan,
     WorkspaceBundlePlanRoom, WorkspaceBundlePlannedRoom, WorkspaceBundleRoomModel, WorkspaceId,
@@ -675,6 +675,50 @@ impl LoroEngineHub {
             );
         }
         Ok(())
+    }
+
+    pub(crate) fn list_workspace_bundle_sync_rooms_impl(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<DataPlaneRoom>> {
+        self.require_plaintext_bundle_workspace(workspace_id)?;
+        let meta_bytes = self.export_flock_bytes_or_empty(workspace_id, &RoomKey::meta())?;
+        let mut meta_flock = open_flock_from_bytes(Some(&meta_bytes), &self.machine_id().0)?;
+        let live_meta = scan_live_flock_rows(&mut meta_flock)?;
+        let mut rooms = Vec::new();
+        for (key, val) in live_meta.values() {
+            if key.len() != 2 || val.as_bool() != Some(true) {
+                continue;
+            }
+            let Some(family) = key.first().and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(room_id) = key.get(1).and_then(Value::as_str) else {
+                continue;
+            };
+            match (family, classify_bundle_room(room_id, &workspace_id.0)) {
+                (
+                    "e",
+                    BundleRoomClass::Room {
+                        model: WorkspaceBundleRoomModel::Loro,
+                        ..
+                    },
+                ) => rooms.push(DataPlaneRoom::Doc {
+                    doc_id: room_id.to_string(),
+                }),
+                (
+                    "ef",
+                    BundleRoomClass::Room {
+                        model: WorkspaceBundleRoomModel::Flock,
+                        ..
+                    },
+                ) => rooms.push(DataPlaneRoom::FlockDoc {
+                    flock_doc_id: room_id.to_string(),
+                }),
+                _ => {}
+            }
+        }
+        Ok(rooms)
     }
 
     pub(crate) fn export_workspace_bundle_rooms_impl(
@@ -1414,7 +1458,9 @@ impl LoroEngineHub {
                         .then_some(&map_meta as &dyn Fn(&[Value]) -> Vec<Value>),
                 };
                 let bundle = filter_flock_export_bundle(request.bytes, &peer_id, &policy)?;
-                self.import_flock_bundle_into_engine(workspace_id, &RoomKey::meta(), bundle)
+                self.import_flock_bundle_into_engine(workspace_id, &RoomKey::meta(), bundle)?;
+                self.notify_push_sink(target_ws, DataPlaneRoom::Meta);
+                Ok(())
             }
             WorkspaceBundleRoomModel::Loro => {
                 let room = RoomKey::doc(request.target_id.to_string());
@@ -1465,8 +1511,15 @@ impl LoroEngineHub {
                             &["m", request.target_id, "importFence"],
                             &merged,
                         )?;
+                        self.notify_push_sink(target_ws, DataPlaneRoom::Meta);
                     }
                 }
+                self.notify_push_sink(
+                    target_ws,
+                    DataPlaneRoom::Doc {
+                        doc_id: request.target_id.to_string(),
+                    },
+                );
                 Ok(())
             }
             WorkspaceBundleRoomModel::Flock => {
@@ -1479,10 +1532,25 @@ impl LoroEngineHub {
                     map_key: None,
                 };
                 let bundle = filter_flock_export_bundle(request.bytes, &peer_id, &policy)?;
-                self.import_flock_bundle_into_engine(workspace_id, &room, bundle)
+                self.import_flock_bundle_into_engine(workspace_id, &room, bundle)?;
+                self.notify_push_sink(
+                    target_ws,
+                    DataPlaneRoom::FlockDoc {
+                        flock_doc_id: request.target_id.to_string(),
+                    },
+                );
+                Ok(())
             }
             WorkspaceBundleRoomModel::Roost => {
-                roost_import::apply_roost_turns_import(self, workspace_id, request)
+                roost_import::apply_roost_turns_import(self, workspace_id, request)?;
+                self.notify_push_sink(
+                    target_ws,
+                    DataPlaneRoom::Doc {
+                        doc_id: request.target_id.to_string(),
+                    },
+                );
+                self.notify_push_sink(target_ws, DataPlaneRoom::Meta);
+                Ok(())
             }
         }
     }

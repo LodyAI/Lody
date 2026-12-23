@@ -4,12 +4,12 @@ mod zip;
 use chrono::DateTime;
 use lody_ports::attachments::is_safe_session_file_segment;
 use lody_ports::{
-    BUNDLE_META_ROOM_ID, ClockPort, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
-    WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef, WorkspaceBundleExportSummary,
-    WorkspaceBundleGap, WorkspaceBundleImportCounts, WorkspaceBundleImportOutcome,
-    WorkspaceBundleImportPlanRequest, WorkspaceBundleImportRoomInput, WorkspaceBundlePort,
-    WorkspaceBundleRoomModel, WorkspaceId, WorkspaceSecurityMode, bundle_codec_traits,
-    bundle_room_matches_id,
+    BUNDLE_META_ROOM_ID, ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, PortError,
+    PortErrorKind, PortResult, WorkspaceBundleApplyRoomRequest, WorkspaceBundleAttachmentRef,
+    WorkspaceBundleExportSummary, WorkspaceBundleGap, WorkspaceBundleImportCounts,
+    WorkspaceBundleImportOutcome, WorkspaceBundleImportPlanRequest, WorkspaceBundleImportRoomInput,
+    WorkspaceBundlePort, WorkspaceBundleRoomModel, WorkspaceId, WorkspaceSecurityMode,
+    bundle_codec_traits, bundle_room_matches_id,
 };
 use manifest::{BundleSource, BundleWriter, OpenBundle, sha256_hex};
 use parking_lot::RwLock;
@@ -25,20 +25,28 @@ use uuid::Uuid;
 const DEFAULT_ACTOR_USER_ID: &str = "local-oss";
 const MAX_BLOB_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const SESSION_FILE_REF_PREFIX: &str = "session-file:";
+const BUNDLE_SYNC_CONCURRENCY: usize = 4;
+const BUNDLE_ROOM_SYNC_TIMEOUT_MS: u64 = 30_000;
 
 pub(crate) struct LocalWorkspaceBundleService {
     machine_id: String,
     clock: Arc<dyn ClockPort>,
     data_plane: RwLock<Option<Arc<dyn DataPlaneSyncPort>>>,
+    push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     data_dir: RwLock<Option<PathBuf>>,
 }
 
 impl LocalWorkspaceBundleService {
-    pub(crate) fn new(machine_id: String, clock: Arc<dyn ClockPort>) -> Self {
+    pub(crate) fn new(
+        machine_id: String,
+        clock: Arc<dyn ClockPort>,
+        push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
+    ) -> Self {
         Self {
             machine_id,
             clock,
             data_plane: RwLock::new(None),
+            push_sink,
             data_dir: RwLock::new(None),
         }
     }
@@ -419,6 +427,16 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
         out_path: &Path,
         actor_user_id: &str,
     ) -> PortResult<WorkspaceBundleExportSummary> {
+        self.export_bundle_with_options(workspace_id, out_path, actor_user_id, false)
+    }
+
+    fn export_bundle_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        out_path: &Path,
+        actor_user_id: &str,
+        offline: bool,
+    ) -> PortResult<WorkspaceBundleExportSummary> {
         if !out_path.is_absolute() {
             return Err(PortError::new(
                 PortErrorKind::InvalidInput,
@@ -433,6 +451,64 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             ));
         }
 
+        let mut sync_failures = std::collections::BTreeMap::<String, String>::new();
+        if !offline && let Some(sink) = self.push_sink.read().clone() {
+            sink.sync_bundle_room_for_read_blocking(
+                &workspace_id.0,
+                DataPlaneRoom::Meta,
+                BUNDLE_ROOM_SYNC_TIMEOUT_MS,
+            )?;
+            let candidates = dp.list_workspace_bundle_sync_rooms(workspace_id)?;
+            for chunk in candidates.chunks(BUNDLE_SYNC_CONCURRENCY) {
+                let results: Vec<(String, PortResult<()>)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|room| {
+                            let sink = Arc::clone(&sink);
+                            let ws = workspace_id.0.clone();
+                            let room_id = match room {
+                                DataPlaneRoom::Meta => BUNDLE_META_ROOM_ID.to_string(),
+                                DataPlaneRoom::Doc { doc_id } => doc_id.clone(),
+                                DataPlaneRoom::FlockDoc { flock_doc_id } => flock_doc_id.clone(),
+                                DataPlaneRoom::RoostStream { session_id } => {
+                                    format!("roost:session-{session_id}")
+                                }
+                            };
+                            let room_owned = room.clone();
+                            scope.spawn(move || {
+                                let res = sink.sync_bundle_room_for_read_blocking(
+                                    &ws,
+                                    room_owned,
+                                    BUNDLE_ROOM_SYNC_TIMEOUT_MS,
+                                );
+                                (room_id, res)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| match h.join() {
+                            Ok(pair) => pair,
+                            Err(_) => (
+                                String::new(),
+                                Err(PortError::new(
+                                    PortErrorKind::Internal,
+                                    "room sync worker panicked",
+                                )),
+                            ),
+                        })
+                        .collect()
+                });
+                for (room_id, res) in results {
+                    if !room_id.is_empty()
+                        && let Err(err) = res
+                    {
+                        sync_failures.insert(room_id, err.message);
+                    }
+                }
+            }
+        }
+
         let started_at = self.current_iso_timestamp();
         let exported = dp.export_workspace_bundle_rooms(workspace_id)?;
         let mut writer = BundleWriter::create(out_path)?;
@@ -441,7 +517,17 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
         for gap in exported.gaps {
             writer.add_gap(gap);
         }
+        for (room_id, reason) in &sync_failures {
+            writer.add_gap(WorkspaceBundleGap {
+                id: room_id.clone(),
+                kind: "unreadable".to_string(),
+                reason: reason.clone(),
+            });
+        }
         for room in exported.rooms {
+            if sync_failures.contains_key(&room.id) {
+                continue;
+            }
             writer.add_room(
                 &room.id,
                 room.model,
@@ -682,6 +768,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
         let skipped = planned.ordered_rooms.len() - merges.len();
         let mut imported = 0usize;
         let mut resumed = 0usize;
+        let mut changed_push_rooms: Vec<(String, DataPlaneRoom)> = Vec::new();
 
         for room in merges {
             if done.contains(&room.plan.id) {
@@ -716,6 +803,20 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                     actor_user_id: actor,
                 },
             )?;
+            if room.plan.state.as_deref() != Some("unchanged") {
+                let dp_room = match room.model {
+                    WorkspaceBundleRoomModel::Meta => DataPlaneRoom::Meta,
+                    WorkspaceBundleRoomModel::Loro | WorkspaceBundleRoomModel::Roost => {
+                        DataPlaneRoom::Doc {
+                            doc_id: room.target_id.clone(),
+                        }
+                    }
+                    WorkspaceBundleRoomModel::Flock => DataPlaneRoom::FlockDoc {
+                        flock_doc_id: room.target_id.clone(),
+                    },
+                };
+                changed_push_rooms.push((room.target_id.clone(), dp_room));
+            }
             if let Some(path) = journal_path.as_deref() {
                 append_journal_room(path, &room.plan.id)?;
             }
@@ -738,6 +839,44 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             restore_session_file_blobs(&mut bundle, root, &workspace_id.0, &imported_session_ids)?;
         }
 
+        let mut upload_pending = Vec::new();
+        if !changed_push_rooms.is_empty()
+            && let Some(sink) = self.push_sink.read().clone()
+        {
+            for chunk in changed_push_rooms.chunks(BUNDLE_SYNC_CONCURRENCY) {
+                let results: Vec<(String, bool)> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|(target_id, dp_room)| {
+                            let sink = Arc::clone(&sink);
+                            let ws = workspace_id.0.clone();
+                            let tid = target_id.clone();
+                            let room_owned = dp_room.clone();
+                            scope.spawn(move || {
+                                let ok = sink
+                                    .push_room_blocking(
+                                        &ws,
+                                        room_owned,
+                                        BUNDLE_ROOM_SYNC_TIMEOUT_MS,
+                                    )
+                                    .is_ok();
+                                (tid, ok)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_else(|_| (String::new(), false)))
+                        .collect()
+                });
+                for (tid, ok) in results {
+                    if !ok && !tid.is_empty() {
+                        upload_pending.push(tid);
+                    }
+                }
+            }
+        }
+
         Ok(WorkspaceBundleImportOutcome {
             plan: planned.plan,
             result: Some(WorkspaceBundleImportCounts {
@@ -745,7 +884,7 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
                 skipped,
                 resumed,
             }),
-            upload_pending: Vec::new(),
+            upload_pending,
         })
     }
 }
@@ -775,7 +914,11 @@ mod tests {
             LoroEngineHub::open_dir(dir, MachineId(machine_id.to_string())).expect("open hub");
         let clock = Arc::new(VirtualClock::default());
         clock.set_epoch_ms(1_732_000_000_000);
-        let svc = LocalWorkspaceBundleService::new(machine_id.to_string(), clock);
+        let svc = LocalWorkspaceBundleService::new(
+            machine_id.to_string(),
+            clock,
+            Arc::new(RwLock::new(None)),
+        );
         svc.attach_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
         svc.set_data_dir(dir.to_path_buf());
         (hub, svc)
@@ -1786,6 +1929,7 @@ mod tests {
         let no_dir_svc = LocalWorkspaceBundleService::new(
             "m-nodir".to_string(),
             Arc::new(VirtualClock::default()),
+            Arc::new(RwLock::new(None)),
         );
         no_dir_svc.attach_data_plane(Arc::clone(&_dst_hub) as Arc<dyn DataPlaneSyncPort>);
         let dry_nodir = no_dir_svc
@@ -2143,6 +2287,306 @@ mod tests {
                 .iter()
                 .any(|g| g.id == "session-att-nodoc" && g.kind == "images")
         );
+    }
+
+    #[test]
+    fn pre_export_sync_gaps_offline_push_upload_pending_and_no_auto_dispatch() {
+        use base64::Engine as _;
+        use loro::LoroDoc;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct RecordingPushSink {
+            synced: Mutex<Vec<DataPlaneRoom>>,
+            pushed: Mutex<Vec<DataPlaneRoom>>,
+            fail_sync_doc: Option<String>,
+            fail_push_doc: Option<String>,
+            active_sync: AtomicUsize,
+            max_sync_concurrency: AtomicUsize,
+        }
+
+        impl DataPlanePushSink for RecordingPushSink {
+            fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
+            fn push_session_presence(&self, _ws: &str, _sid: &str, _status: Option<Value>) {}
+
+            fn sync_bundle_room_for_read_blocking(
+                &self,
+                _ws: &str,
+                room: DataPlaneRoom,
+                _timeout_ms: u64,
+            ) -> PortResult<()> {
+                let cur = self.active_sync.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_sync_concurrency.fetch_max(cur, Ordering::SeqCst);
+                self.synced.lock().unwrap().push(room.clone());
+                self.active_sync.fetch_sub(1, Ordering::SeqCst);
+                if let DataPlaneRoom::Doc { doc_id } = &room
+                    && self.fail_sync_doc.as_deref() == Some(doc_id.as_str())
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "sync failed for test",
+                    ));
+                }
+                Ok(())
+            }
+
+            fn push_room_blocking(
+                &self,
+                _ws: &str,
+                room: DataPlaneRoom,
+                _timeout_ms: u64,
+            ) -> PortResult<()> {
+                self.pushed.lock().unwrap().push(room.clone());
+                if let DataPlaneRoom::Doc { doc_id } = &room
+                    && self.fail_push_doc.as_deref() == Some(doc_id.as_str())
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "upload failed for test",
+                    ));
+                }
+                Ok(())
+            }
+        }
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let dst_dir = tempfile::tempdir().unwrap();
+        let ws_src = WorkspaceId("ws_src_pr1".to_string());
+        let ws_dst = WorkspaceId("ws_dst_pr1".to_string());
+        let src_hub = LoroEngineHub::open_dir(src_dir.path(), MachineId("m-src".into())).unwrap();
+        let dst_hub = LoroEngineHub::open_dir(dst_dir.path(), MachineId("m-dst".into())).unwrap();
+        let dp_src: &dyn DataPlaneSyncPort = src_hub.as_ref();
+
+        // Seed two sessions: one ok with unhandled latestUserMsgId != lastHandledUserMsgId + queued mq entry,
+        // and one whose pre-export sync fails.
+        let s_ok = LoroDoc::new();
+        let hist = s_ok.get_list("history");
+        let turn = hist.push_container(loro::LoroMap::new()).unwrap();
+        turn.insert("id", "u-unhandled").unwrap();
+        turn.insert("role", "user").unwrap();
+        turn.insert("status", "pending").unwrap();
+        let mq = s_ok.get_movable_list("mq");
+        let q = mq.insert_container(0, loro::LoroMap::new()).unwrap();
+        q.insert("userTurnId", "q-1").unwrap();
+        s_ok.commit();
+        let s_ok_b64 = base64::engine::general_purpose::STANDARD
+            .encode(s_ok.export(loro::ExportMode::Snapshot).unwrap());
+        dp_src
+            .import_room_delta(
+                &ws_src,
+                &DataPlaneRoom::Doc {
+                    doc_id: "session-ok".into(),
+                },
+                lody_ports::DataPlaneDelta::DocUpdate {
+                    data_base64: s_ok_b64.clone(),
+                },
+            )
+            .unwrap();
+        dp_src
+            .import_room_delta(
+                &ws_src,
+                &DataPlaneRoom::Doc {
+                    doc_id: "session-bad-sync".into(),
+                },
+                lody_ports::DataPlaneDelta::DocUpdate {
+                    data_base64: s_ok_b64,
+                },
+            )
+            .unwrap();
+        dp_src
+            .flock_put_batch(
+                &ws_src,
+                &DataPlaneRoom::Meta,
+                &[
+                    (&["e", "session-ok"], &serde_json::json!(true)),
+                    (
+                        &["m", "session-ok", "machineId"],
+                        &serde_json::json!("m-src"),
+                    ),
+                    (
+                        &["m", "session-ok", "latestUserMsgId"],
+                        &serde_json::json!("u-unhandled"),
+                    ),
+                    (
+                        &["m", "session-ok", "lastHandledUserMsgId"],
+                        &serde_json::json!("u-old"),
+                    ),
+                    (&["e", "session-bad-sync"], &serde_json::json!(true)),
+                    (
+                        &["m", "session-bad-sync", "machineId"],
+                        &serde_json::json!("m-src"),
+                    ),
+                ],
+            )
+            .unwrap();
+
+        let sink = Arc::new(RecordingPushSink {
+            synced: Mutex::new(Vec::new()),
+            pushed: Mutex::new(Vec::new()),
+            fail_sync_doc: Some("session-bad-sync".into()),
+            fail_push_doc: Some("session-ok".into()),
+            active_sync: AtomicUsize::new(0),
+            max_sync_concurrency: AtomicUsize::new(0),
+        });
+        let sink_slot: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>> = Arc::new(RwLock::new(
+            Some(Arc::clone(&sink) as Arc<dyn DataPlanePushSink>),
+        ));
+
+        let src_svc = LocalWorkspaceBundleService::new(
+            "m-src".into(),
+            Arc::new(VirtualClock::default()),
+            Arc::clone(&sink_slot),
+        );
+        src_svc.attach_data_plane(Arc::clone(&src_hub) as Arc<dyn DataPlaneSyncPort>);
+        src_svc.set_data_dir(src_dir.path().to_path_buf());
+
+        // 1. Export with sync: Meta synced first, session-bad-sync becomes unreadable gap.
+        let out_sync = src_dir.path().join("synced.lodybundle");
+        let summary = src_svc
+            .export_bundle_with_options(&ws_src, &out_sync, "owner-1", false)
+            .unwrap();
+        assert!(
+            summary
+                .gaps
+                .iter()
+                .any(|g| g.id == "session-bad-sync" && g.kind == "unreadable"),
+            "sync failure must be recorded as unreadable gap: {:?}",
+            summary.gaps
+        );
+        assert!(sink.max_sync_concurrency.load(Ordering::SeqCst) <= BUNDLE_SYNC_CONCURRENCY);
+        {
+            let synced = sink.synced.lock().unwrap();
+            assert_eq!(synced.first(), Some(&DataPlaneRoom::Meta));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_sync).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "bundle file must be created 0600");
+        }
+
+        // 2. Offline export skips remote sync completely.
+        sink.synced.lock().unwrap().clear();
+        let out_offline = src_dir.path().join("offline.lodybundle");
+        let offline_summary = src_svc
+            .export_bundle_with_options(&ws_src, &out_offline, "owner-1", true)
+            .unwrap();
+        assert!(sink.synced.lock().unwrap().is_empty());
+        assert_eq!(offline_summary.gaps.len(), 0);
+
+        // 3. Import into ws_dst notifies push sink, reports failed upload in upload_pending,
+        //    and fences unhandled message + queued item so no agent starts.
+        let dst_svc = LocalWorkspaceBundleService::new(
+            "m-dst".into(),
+            Arc::new(VirtualClock::default()),
+            Arc::clone(&sink_slot),
+        );
+        dst_svc.attach_data_plane(Arc::clone(&dst_hub) as Arc<dyn DataPlaneSyncPort>);
+        dst_svc.set_data_dir(dst_dir.path().to_path_buf());
+        let outcome = dst_svc
+            .import_bundle_with_actor(&ws_dst, &out_sync, false, "owner-1")
+            .unwrap();
+        assert!(
+            outcome.upload_pending.iter().any(|id| id == "session-ok"),
+            "failed upload must appear in uploadPending: {:?}",
+            outcome.upload_pending
+        );
+        assert!(
+            sink.pushed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|r| matches!(r, DataPlaneRoom::Doc { doc_id } if doc_id == "session-ok"))
+        );
+        let fence = dst_hub
+            .flock_get_value(
+                &ws_dst,
+                &DataPlaneRoom::Meta,
+                &["m", "session-ok", "importFence"],
+            )
+            .unwrap()
+            .expect("importFence must be written on cross-workspace import");
+        assert_eq!(fence["workspaceId"], "ws_dst_pr1");
+        assert!(
+            fence["turnIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "u-unhandled")
+        );
+        assert!(
+            fence["turnIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "q-1")
+        );
+        assert!(
+            !fence["queueItemIds"].as_array().unwrap().is_empty(),
+            "queueItemIds must fence the imported mq container id"
+        );
+        // Dispatch admission must skip the fenced unhandled turn and queued item.
+        let meta_entry = dst_hub
+            .read_session_meta_entry(&ws_dst, "ok")
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta_entry.machine_id, "m-src");
+        assert!(
+            !dst_hub
+                .list_machine_sessions_needing_dispatch(&ws_dst, "m-dst")
+                .unwrap()
+                .iter()
+                .any(|s| s.session_id == "ok"),
+            "imported session must never dispatch on target machine"
+        );
+        assert!(
+            dst_hub
+                .read_pending_loro_session_turns(&ws_dst, "ok")
+                .unwrap()
+                .is_empty(),
+            "imported unhandled turn and queued item must be fenced and never admitted"
+        );
+
+        // 4. Unknown security mode refuses before creating output file.
+        struct UnknownModeDp(Arc<dyn DataPlaneSyncPort>);
+        impl DataPlaneSyncPort for UnknownModeDp {
+            fn export_room_delta(
+                &self,
+                ws: &WorkspaceId,
+                room: &DataPlaneRoom,
+                have: Option<&str>,
+            ) -> PortResult<lody_ports::DataPlaneSyncResult> {
+                self.0.export_room_delta(ws, room, have)
+            }
+            fn import_room_delta(
+                &self,
+                ws: &WorkspaceId,
+                room: &DataPlaneRoom,
+                delta: lody_ports::DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                self.0.import_room_delta(ws, room, delta)
+            }
+            fn workspace_bundle_security_mode(
+                &self,
+                _ws: &WorkspaceId,
+            ) -> PortResult<WorkspaceSecurityMode> {
+                Ok(WorkspaceSecurityMode::Unknown)
+            }
+        }
+        let refused_path = src_dir.path().join("must-not-exist.lodybundle");
+        let unknown_svc = LocalWorkspaceBundleService::new(
+            "m-src".into(),
+            Arc::new(VirtualClock::default()),
+            Arc::new(RwLock::new(None)),
+        );
+        unknown_svc.attach_data_plane(Arc::new(UnknownModeDp(
+            Arc::clone(&src_hub) as Arc<dyn DataPlaneSyncPort>
+        )));
+        let err = unknown_svc
+            .export_bundle_with_options(&ws_src, &refused_path, "owner-1", true)
+            .expect_err("unknown security mode must refuse export");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        assert!(!refused_path.exists(), "refused export must create no file");
     }
 }
 

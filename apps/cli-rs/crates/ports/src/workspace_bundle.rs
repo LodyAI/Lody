@@ -87,6 +87,17 @@ pub trait WorkspaceBundlePort: Send + Sync {
         self.export_bundle(workspace_id, out_path)
     }
 
+    /// Exports a workspace bundle to `out_path`, optionally skipping pre-export room sync (`offline`).
+    fn export_bundle_with_options(
+        &self,
+        workspace_id: &WorkspaceId,
+        out_path: &Path,
+        actor_user_id: &str,
+        _offline: bool,
+    ) -> PortResult<WorkspaceBundleExportSummary> {
+        self.export_bundle_with_actor(workspace_id, out_path, actor_user_id)
+    }
+
     /// Imports (or dry-run plans) a workspace bundle from `file_path` using the default local actor.
     fn import_bundle(
         &self,

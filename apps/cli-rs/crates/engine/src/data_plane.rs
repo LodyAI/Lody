@@ -2382,6 +2382,13 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.export_workspace_bundle_rooms_impl(workspace_id)
     }
 
+    fn list_workspace_bundle_sync_rooms(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Vec<DataPlaneRoom>> {
+        self.list_workspace_bundle_sync_rooms_impl(workspace_id)
+    }
+
     fn plan_workspace_bundle_import(
         &self,
         workspace_id: &WorkspaceId,

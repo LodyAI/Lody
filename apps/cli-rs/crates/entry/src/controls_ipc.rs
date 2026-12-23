@@ -461,6 +461,16 @@ pub(crate) async fn handle_workspace_bundle(
     };
     let workspace_id = WorkspaceId(ws_str.to_string());
 
+    if matches!(operation, "export" | "import")
+        && let Err(err) = crate::workspace_bundle_cli::authorize_bundle_workspace_role(
+            &st.data_dir,
+            ws_str,
+            operation,
+        )
+    {
+        return error_map::ok_false_envelope(&err);
+    }
+
     match operation {
         "export" => {
             let Some(out_str) = payload
@@ -471,10 +481,19 @@ pub(crate) async fn handle_workspace_bundle(
             else {
                 return control_err(StatusCode::BAD_REQUEST, "out path is required");
             };
+            let offline = payload
+                .get("offline")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let out_path = PathBuf::from(out_str);
             let actor_user_id = st.current_local_user_id();
             let res = tokio::task::spawn_blocking(move || {
-                bundle_port.export_bundle_with_actor(&workspace_id, &out_path, &actor_user_id)
+                bundle_port.export_bundle_with_options(
+                    &workspace_id,
+                    &out_path,
+                    &actor_user_id,
+                    offline,
+                )
             })
             .await;
             match res {

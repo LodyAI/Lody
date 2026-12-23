@@ -354,6 +354,7 @@ impl DaemonRuntime {
         let workspace_bundle = Arc::new(workspace_bundle::LocalWorkspaceBundleService::new(
             deps.machine_id.0.clone(),
             Arc::clone(&deps.clock),
+            Arc::clone(&push_sink_slot),
         ));
         let store_mirror_sink = Arc::new(DaemonStoreMirrorSink::new(
             deps.machine_id.clone(),
