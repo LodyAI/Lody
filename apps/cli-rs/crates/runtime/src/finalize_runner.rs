@@ -56,6 +56,7 @@ pub(crate) type StageFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 pub(crate) struct FinalizationHooks<'a> {
     pub cancel_pending_permissions: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub drain_acp_turn: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
+    pub capture_turn_diff: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub release_turn_slot: Option<Box<dyn FnOnce() + Send + 'a>>,
     pub await_native_work: Option<Box<dyn FnMut() -> StageFuture<'a> + Send + 'a>>,
     pub notify_completion: Option<Box<dyn FnMut(bool) -> StageFuture<'a> + Send + 'a>>,
@@ -348,7 +349,11 @@ pub(crate) async fn run_finalization_pipeline<'a>(
                 }
             }
             FinalizationStage::CaptureTurnDiff => {
-                if let Some(dir) = input.workdir.clone() {
+                if let Some(cb) = hooks.capture_turn_diff.as_mut() {
+                    tokio::time::timeout(budget, cb())
+                        .await
+                        .map_err(|_| "stage_timeout")
+                } else if let Some(dir) = input.workdir.clone() {
                     let diff_store = Arc::clone(input.diff_store);
                     let ws = input.workspace_id.clone();
                     let sid = SessionId(input.session_id.to_string());

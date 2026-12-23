@@ -84,6 +84,10 @@ mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
 mod turn_diff_stats;
 mod turn_execution_content;
+mod turn_file_diff;
+#[cfg(test)]
+#[path = "turn_file_diff_tests.rs"]
+mod turn_file_diff_tests;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;

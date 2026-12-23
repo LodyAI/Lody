@@ -95,6 +95,25 @@ impl LoroSessionRunner {
             }
         };
 
+        let (baseline_for_diff, fallback_diff_scope) = {
+            let mut guard = slot.lock();
+            let scope = match &guard.worktree_lease {
+                Some(lease) => lody_ports::DiffCaptureScope::WorktreeBranch {
+                    base_branch: lease.base_branch.clone(),
+                },
+                None => DiffCaptureScopeFallback::default_scope(),
+            };
+            (guard.turn_diff_baseline.take(), scope)
+        };
+        let sink_for_diff = sink.clone();
+        let diff_store_for_hook = Arc::clone(&self.deps.diff_store);
+        let clock_for_diff = Arc::clone(&self.deps.clock);
+        let slot_for_diff = Arc::clone(slot);
+        let ws_for_diff = workspace_id.clone();
+        let sid_for_diff = session_id.to_string();
+        let aid_for_diff = assistant_id.to_string();
+        let workdir_for_diff = workdir.clone();
+        let scope_for_diff = fallback_diff_scope.clone();
         let sink_ref: &dyn SessionHistorySink = sink;
         let hooks = FinalizationHooks {
             cancel_pending_permissions: if pending_perms.is_empty() {
@@ -135,6 +154,24 @@ impl LoroSessionRunner {
                     })
                 }))
             },
+            capture_turn_diff: Some(Box::new(move || {
+                let diff_store = Arc::clone(&diff_store_for_hook);
+                let ws = ws_for_diff.clone();
+                let sid = sid_for_diff.clone();
+                let aid = aid_for_diff.clone();
+                let workdir = workdir_for_diff.clone();
+                let baseline = baseline_for_diff.clone();
+                let scope = scope_for_diff.clone();
+                let clock = Arc::clone(&clock_for_diff);
+                let sink = sink_for_diff.clone();
+                let slot = Arc::clone(&slot_for_diff);
+                Box::pin(async move {
+                    crate::turn_file_diff::capture_and_persist_turn_file_diff(
+                        diff_store, ws, sid, aid, workdir, baseline, scope, clock, sink, slot,
+                    )
+                    .await;
+                })
+            })),
             release_turn_slot: Some(Box::new(move || {
                 let started_mono = deps_owned.clock.now_monotonic_ms().as_u64();
                 let mut guard = slot_for_release.lock();
@@ -179,7 +216,7 @@ impl LoroSessionRunner {
                 finalization_ctx,
                 error_text,
                 workdir,
-                diff_scope: DiffCaptureScopeFallback::default_scope(),
+                diff_scope: fallback_diff_scope,
                 diff_store: &self.deps.diff_store,
                 clock: &self.deps.clock,
                 sink: sink_ref,

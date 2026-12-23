@@ -10,6 +10,7 @@ mod magpie_skills;
 pub mod project_fs;
 pub mod scan;
 pub mod turn_diff;
+mod turn_file_diff;
 
 pub use git_meta::{
     extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,

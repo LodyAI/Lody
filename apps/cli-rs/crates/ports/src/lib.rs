@@ -233,10 +233,10 @@ pub use storage::{
     NonGitCurrentDiffDescriptor, PendingInboxInputSummary, PrPollerRepoCooldown,
     PrPollerScopeBucket, PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord,
     ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode,
-    StorageLeasePort, SubmissionStage, TurnDiffCompression, TurnDiffEventInput,
-    TurnDiffFileDescriptor, TurnDiffSummary, TurnFileRawBytes, TurnFileTexts,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnreadCompletedItemSummary,
+    StorageLeasePort, SubmissionStage, TurnDiffBaseline, TurnDiffBaselineFile, TurnDiffCompression,
+    TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffRoot, TurnDiffRootBaseline,
+    TurnDiffSummary, TurnFileRawBytes, TurnFileTexts, UnavailableAutomationStore,
+    UnavailablePrPollerStore, UnavailableScheduleLedger, UnreadCompletedItemSummary,
 };
 pub use workspace_bundle::{
     BUNDLE_META_ROOM_ID, BUNDLE_ROOST_ROOM_PREFIX, BundleCodecTraits, BundleRoomClass,

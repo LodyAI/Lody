@@ -453,6 +453,38 @@ pub struct TurnDiffSummary {
     pub files: Vec<DiffFileEntry>,
 }
 
+/// One root directory scanned for per-turn file changes (`"main"` or `"member:<id>"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffRoot {
+    pub root_id: String,
+    pub path: PathBuf,
+}
+
+/// On-disk state of a file that was already dirty before a turn started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnDiffBaselineFile {
+    Text(String),
+    Missing,
+    Opaque,
+}
+
+/// Pre-turn Git baseline captured for a single root directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffRootBaseline {
+    pub root_id: String,
+    pub dir: PathBuf,
+    pub is_git: bool,
+    pub show_prefix: String,
+    pub head_oid: Option<String>,
+    pub pre_dirty: BTreeMap<String, TurnDiffBaselineFile>,
+}
+
+/// Pre-turn baselines across all writable roots belonging to a session turn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnDiffBaseline {
+    pub roots: Vec<TurnDiffRootBaseline>,
+}
+
 /// One file's stored old/new texts for a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnFileTexts {
@@ -676,6 +708,34 @@ pub trait DiffStorePort: Send + Sync {
     }
     fn erase_workspace_diffs(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
+    }
+    /// Captures a lightweight pre-turn Git baseline across `roots`.
+    fn capture_turn_baseline(&self, _roots: &[TurnDiffRoot]) -> TurnDiffBaseline {
+        TurnDiffBaseline::default()
+    }
+    /// Records and returns file changes between `baseline` and end-of-turn disk/HEAD state.
+    fn capture_turn_snapshot_with_baseline(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        baseline: &TurnDiffBaseline,
+        scope: &DiffCaptureScope,
+        now_ms: i64,
+    ) -> PortResult<TurnDiffSummary> {
+        let Some(root) = baseline
+            .roots
+            .iter()
+            .find(|r| r.root_id == "main")
+            .or_else(|| baseline.roots.first())
+        else {
+            return Ok(TurnDiffSummary {
+                session_id: session_id.clone(),
+                turn_id: turn_id.clone(),
+                files: Vec::new(),
+            });
+        };
+        self.capture_turn_snapshot(workspace_id, session_id, turn_id, &root.dir, scope, now_ms)
     }
 }
 

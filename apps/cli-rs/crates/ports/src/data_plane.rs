@@ -1174,6 +1174,11 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         acp_turn_id: String,
     },
+    /// Updates an assistant entry's `fileDiff` list in place without replacing `items`.
+    SetAssistantFileDiff {
+        assistant_id: String,
+        file_diff: Vec<Value>,
+    },
     /// Atomically replaces the history from user turn `from_turn_id` to the end with a
     /// new pending user turn.
     ReplaceEditableTail {

@@ -554,6 +554,7 @@ use roost::{
 
 mod admission;
 pub(crate) mod external_history;
+mod file_diff;
 mod late_repair;
 mod meta_scan;
 pub(crate) use meta_scan::LifecycleScans;
@@ -910,6 +911,20 @@ fn mutate_roost_session_entries_locked(
                             != Some(acp_turn_id)
                     })
                 },
+                doc_guard,
+            )?;
+            Ok(None)
+        }
+        LoroSessionDocMutation::SetAssistantFileDiff {
+            assistant_id,
+            file_diff,
+        } => {
+            file_diff::set_assistant_file_diff_in_roost(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                file_diff,
                 doc_guard,
             )?;
             Ok(None)
@@ -1825,6 +1840,12 @@ pub(crate) fn mutate_loro_session_doc(
                 map.insert("acpTurnId", acp_turn_id.as_str())
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             }
+        }
+        LoroSessionDocMutation::SetAssistantFileDiff {
+            assistant_id,
+            file_diff,
+        } => {
+            file_diff::set_assistant_file_diff_in_loro(&history, assistant_id, file_diff)?;
         }
         LoroSessionDocMutation::ReplaceEditableTail {
             from_turn_id,
