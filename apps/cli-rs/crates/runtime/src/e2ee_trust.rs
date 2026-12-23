@@ -17,7 +17,7 @@ use lody_ports::{
     PortResult, UserId, WorkspaceId,
 };
 use loro_e2ee_core::protocol::ledger::{
-    DeviceKind, DeviceStatus, LedgerStateSnapshot, LedgerTip, LedgerView, Role,
+    DeviceKind, DeviceStatus, LedgerStateSnapshot, LedgerView, Role,
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
@@ -106,6 +106,11 @@ pub trait MachineSharingReadPort: Send + Sync {
     /// Returns the controller's latest authenticated server wall-clock epoch ms, if observed.
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         None
+    }
+
+    /// Performs one authenticated ledger sync for `workspace_id`, matching TS `refreshLedger`.
+    async fn refresh_workspace_ledger(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
     }
 }
 
@@ -331,19 +336,38 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         ledger_position: u64,
         ledger_head: &[u8; 32],
     ) -> PortResult<bool> {
+        Ok(
+            self.classify_ledger_claim(workspace_id, ledger_position, ledger_head)?
+                != crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict,
+        )
+    }
+
+    fn classify_ledger_claim(
+        &self,
+        workspace_id: &WorkspaceId,
+        ledger_position: u64,
+        ledger_head: &[u8; 32],
+    ) -> PortResult<crate::e2ee_gateway::E2eeLedgerClaimStatus> {
         if ledger_position > EXECUTION_INTENT_MAX_LEDGER_POSITION {
-            return Ok(false);
+            return Ok(crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict);
         }
-        let Some(length) = ledger_position.checked_add(1) else {
-            return Ok(false);
-        };
         let Some(context) = self.current_context(workspace_id)? else {
-            return Ok(false);
+            return Ok(crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict);
         };
-        Ok(context.ledger.has_verified_tip(LedgerTip {
-            head: *ledger_head,
-            length,
-        }))
+        let classification = context
+            .ledger
+            .classify_ledger_claim(ledger_position, ledger_head);
+        Ok(match classification {
+            loro_e2ee_core::protocol::ledger::LedgerClaimClassification::Match { .. } => {
+                crate::e2ee_gateway::E2eeLedgerClaimStatus::Match
+            }
+            loro_e2ee_core::protocol::ledger::LedgerClaimClassification::Unknown { .. } => {
+                crate::e2ee_gateway::E2eeLedgerClaimStatus::Unknown
+            }
+            loro_e2ee_core::protocol::ledger::LedgerClaimClassification::Conflict { .. } => {
+                crate::e2ee_gateway::E2eeLedgerClaimStatus::Conflict
+            }
+        })
     }
 
     fn local_machine_device_id(&self, workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
@@ -405,6 +429,31 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
             .and_then(|reader| reader.authenticated_wall_clock_ms())
     }
 
+    async fn refresh_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let Ok(reader) = self.sharing_reader() else {
+            return Ok(());
+        };
+        reader.refresh_workspace_ledger(workspace_id).await
+    }
+
+    fn is_device_guest(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<bool> {
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(false);
+        };
+        let Some(device) = context.ledger.active_device(device_id) else {
+            return Ok(false);
+        };
+        Ok(context
+            .snapshot
+            .members
+            .get(&device.membership_id)
+            .is_some_and(|member| member.role == Role::Guest))
+    }
+
     fn sign_machine_input(
         &self,
         workspace_id: &WorkspaceId,
@@ -413,12 +462,6 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         user_turn_id: &str,
         content_digest: [u8; 32],
     ) -> PortResult<String> {
-        if target_machine_id != &self.local_machine_id {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "e2ee_machine_input_target_mismatch: machine input must target this daemon",
-            ));
-        }
         let (context, device, scalar) = self.p384_signing_material(workspace_id)?;
         let subject = intent_subject(
             workspace_id,

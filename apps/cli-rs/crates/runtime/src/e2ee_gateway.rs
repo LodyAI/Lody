@@ -88,6 +88,19 @@ pub struct E2eeLedgerDeviceRecord {
     pub signing_public_key: Vec<u8>,
 }
 
+/// Outcome of classifying a signer's `(ledger_position, ledger_head)` claim against the local
+/// verified ledger view (`specs/e2ee/whitepaper.md` Fork claims / `LedgerView::classify_ledger_claim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E2eeLedgerClaimStatus {
+    /// Claimed head matches the local verified ledger at `ledger_position`.
+    Match,
+    /// Position is ahead of the local tip (`Behind`) or older than the checkpoint anchor
+    /// (`BeforeAnchor`); per the E2EE spec, unknown claims proceed rather than failing closed.
+    Unknown,
+    /// Claimed head disagrees with the local verified ledger at `ledger_position`.
+    Conflict,
+}
+
 /// Port supplying verified E2EE ledger trust state, `rpc-secret` v2 seeds, and
 /// `MachineSharingV4` policy head/version reads to the daemon gateway.
 #[async_trait]
@@ -115,14 +128,29 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         Ok(None)
     }
 
-    /// Verifies that `(ledger_position, ledger_head)` matches a verified entry in the
-    /// workspace ledger and is not stale/forged/out-of-range.
+    /// Verifies that `(ledger_position, ledger_head)` does not conflict with the verified
+    /// workspace ledger (`Match` or `Unknown` returns `true`; `Conflict` returns `false`).
     fn verify_ledger_position(
         &self,
         workspace_id: &WorkspaceId,
         ledger_position: u64,
         ledger_head: &[u8; 32],
     ) -> PortResult<bool>;
+
+    /// Classifies `(ledger_position, ledger_head)` as `Match`, `Unknown` (ahead of local tip or
+    /// before checkpoint anchor), or `Conflict`. Defaults to `verify_ledger_position`.
+    fn classify_ledger_claim(
+        &self,
+        workspace_id: &WorkspaceId,
+        ledger_position: u64,
+        ledger_head: &[u8; 32],
+    ) -> PortResult<E2eeLedgerClaimStatus> {
+        if self.verify_ledger_position(workspace_id, ledger_position, ledger_head)? {
+            Ok(E2eeLedgerClaimStatus::Match)
+        } else {
+            Ok(E2eeLedgerClaimStatus::Conflict)
+        }
+    }
 
     /// Returns the local machine's active device identifier from the verified ledger.
     fn local_machine_device_id(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
@@ -161,6 +189,22 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
     /// Returns the controller's latest authenticated server wall-clock epoch ms, if observed.
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         None
+    }
+
+    /// Performs one authenticated ledger refresh for `workspace_id`, matching TS `refreshLedger`.
+    /// Returns `Err(...)` when the backend cannot answer so callers keep turns pending rather than
+    /// refusing an unknown signer while offline.
+    async fn refresh_ledger(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Returns whether `device_id` belongs to a `Role::Guest` membership in the verified ledger.
+    fn is_device_guest(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _device_id: &[u8; 32],
+    ) -> PortResult<bool> {
+        Ok(false)
     }
 
     /// Signs a machine-authored `ExecutionIntentV2` (`IntentKind::MachineDerived`) at the live
@@ -256,6 +300,7 @@ impl E2eeWorkspaceTrustPort for UnavailableE2eeWorkspaceTrust {
 type RpcSecretSeedMap = BTreeMap<(WorkspaceId, String), Zeroizing<[u8; 32]>>;
 type EpochKeyMap = BTreeMap<(WorkspaceId, u32), Zeroizing<[u8; 32]>>;
 type LocalSigningKeyMap = BTreeMap<WorkspaceId, (Zeroizing<[u8; 48]>, u64, [u8; 32])>;
+type RefreshLedgerHook = Arc<dyn Fn(&WorkspaceId) -> PortResult<()> + Send + Sync>;
 
 /// In-memory [`E2eeWorkspaceTrustPort`] backed by verified E2EE ledger entries,
 /// X-Wing `rpc-secret` v2 seeds, workspace epoch keys, and `MachineSharingV4` policy records.
@@ -263,13 +308,17 @@ type LocalSigningKeyMap = BTreeMap<WorkspaceId, (Zeroizing<[u8; 48]>, u64, [u8; 
 pub struct InMemoryE2eeWorkspaceTrust {
     workspaces: RwLock<BTreeMap<WorkspaceId, E2eeWorkspaceTrustState>>,
     devices: RwLock<BTreeMap<(WorkspaceId, [u8; 32]), E2eeLedgerDeviceRecord>>,
+    guest_devices: RwLock<BTreeSet<(WorkspaceId, [u8; 32])>>,
     local_device_ids: RwLock<BTreeMap<WorkspaceId, [u8; 32]>>,
     local_signing_keys: RwLock<LocalSigningKeyMap>,
     ledger_heads: RwLock<BTreeMap<(WorkspaceId, u64), [u8; 32]>>,
     rpc_secret_seeds: RwLock<RpcSecretSeedMap>,
     epoch_keys: RwLock<EpochKeyMap>,
     sharing_heads: RwLock<BTreeMap<String, MachineSharingReadHeadReply>>,
+    sharing_head_error: RwLock<Option<PortErrorKind>>,
     sharing_versions: RwLock<BTreeMap<(String, u64), MachineSharingV4>>,
+    refresh_calls: std::sync::atomic::AtomicUsize,
+    refresh_hook: RwLock<Option<RefreshLedgerHook>>,
 }
 
 impl InMemoryE2eeWorkspaceTrust {
@@ -285,11 +334,42 @@ impl InMemoryE2eeWorkspaceTrust {
             .insert(state.workspace_id.clone(), state);
     }
 
+    /// Removes the verified trust anchor for `workspace_id` (simulating an unread/locked ledger).
+    pub fn clear_workspace_trust(&self, workspace_id: &WorkspaceId) {
+        self.workspaces.write().remove(workspace_id);
+    }
+
     /// Registers or updates a ledger device entry for `workspace_id`.
     pub fn upsert_device(&self, workspace_id: WorkspaceId, record: E2eeLedgerDeviceRecord) {
         self.devices
             .write()
             .insert((workspace_id, record.device_id), record);
+    }
+
+    /// Marks whether `device_id` belongs to a `Role::Guest` membership.
+    pub fn set_device_guest(&self, workspace_id: WorkspaceId, device_id: [u8; 32], is_guest: bool) {
+        if is_guest {
+            self.guest_devices.write().insert((workspace_id, device_id));
+        } else {
+            self.guest_devices
+                .write()
+                .remove(&(workspace_id, device_id));
+        }
+    }
+
+    /// Installs a hook invoked on `refresh_ledger` calls in tests.
+    pub fn set_refresh_hook(&self, hook: Option<RefreshLedgerHook>) {
+        *self.refresh_hook.write() = hook;
+    }
+
+    /// Returns how many times `refresh_ledger` was called on this trust instance.
+    pub fn refresh_call_count(&self) -> usize {
+        self.refresh_calls.load(Ordering::SeqCst)
+    }
+
+    /// Forces `read_machine_sharing_head` to return an error of `kind` (e.g. `Unavailable`).
+    pub fn set_sharing_head_error(&self, kind: Option<PortErrorKind>) {
+        *self.sharing_head_error.write() = kind;
     }
 
     /// Registers or updates the local machine's active device identifier for `workspace_id`.
@@ -492,6 +572,12 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
         &self,
         scope: &MachineSharingScope,
     ) -> PortResult<MachineSharingReadHeadReply> {
+        if let Some(kind) = *self.sharing_head_error.read() {
+            return Err(PortError::new(
+                kind,
+                "machine sharing head temporarily unavailable",
+            ));
+        }
         let key = scope.resource_key()?;
         Ok(self
             .sharing_heads
@@ -517,6 +603,48 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
                     format!("machine sharing version {revision} not found"),
                 )
             })
+    }
+
+    async fn refresh_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        let hook = self.refresh_hook.read().clone();
+        if let Some(hook) = hook {
+            return hook(workspace_id);
+        }
+        Ok(())
+    }
+
+    fn is_device_guest(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<bool> {
+        Ok(self
+            .guest_devices
+            .read()
+            .contains(&(workspace_id.clone(), *device_id)))
+    }
+}
+
+/// Typed authorization failure for synced turns and permission responses, preserving
+/// backend-unavailability vs definite sharing/membership denials without string matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MachineAuthFailure {
+    Unavailable,
+    MachineNotShared,
+    MachineNotMember,
+    SenderNotAuthorized,
+}
+
+fn classify_port_error_to_auth_failure(err: &PortError) -> MachineAuthFailure {
+    if err.disposition() == lody_ports::ErrorDisposition::AuthRevoked {
+        return MachineAuthFailure::MachineNotMember;
+    }
+    match err.kind {
+        PortErrorKind::Unavailable
+        | PortErrorKind::Timeout
+        | PortErrorKind::CapabilityUnavailable => MachineAuthFailure::Unavailable,
+        _ => MachineAuthFailure::SenderNotAuthorized,
     }
 }
 
@@ -793,6 +921,68 @@ impl E2eeRemoteRpcGateway {
         Arc::clone(&self.trust.read())
     }
 
+    /// Authorizes whether `device` (resolved from verified ledger) may run a turn or permission
+    /// response targeting this machine (and optional `local_project_id`), preserving typed denial
+    /// vs backend-unavailability outcomes without string matching.
+    pub(crate) async fn authorize_turn_signer(
+        &self,
+        workspace_id: &WorkspaceId,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        local_project_id: Option<&LocalProjectId>,
+    ) -> Result<MachineExecutionAllowReason, MachineAuthFailure> {
+        if device.revoked || device.is_recovery {
+            return Err(MachineAuthFailure::SenderNotAuthorized);
+        }
+        if device.is_owner {
+            if device.membership_id != trust_state.owner_membership_id {
+                return Err(MachineAuthFailure::SenderNotAuthorized);
+            }
+            return Ok(MachineExecutionAllowReason::Owner);
+        }
+        let trust = self.trust_port();
+        match trust.is_device_guest(workspace_id, &device.device_id) {
+            Ok(true) => return Err(MachineAuthFailure::SenderNotAuthorized),
+            Ok(false) => {}
+            Err(err) => return Err(classify_port_error_to_auth_failure(&err)),
+        }
+        let target = match local_project_id {
+            Some(project_id) => E2eeFeatureTarget::Project {
+                local_project_id: project_id.0.clone(),
+            },
+            None => E2eeFeatureTarget::Machine,
+        };
+        let policy = if local_project_id.is_some() {
+            e2ee_rpc_policy("local-project/control")
+        } else {
+            e2ee_rpc_policy("machine/agent-config")
+        }
+        .ok_or(MachineAuthFailure::Unavailable)?;
+        let ms_scope = MachineSharingScope {
+            workspace_id: workspace_id.clone(),
+            genesis_hash: hex::encode(trust_state.genesis),
+            machine_id: self.machine_id.clone(),
+            owner_membership_id: trust_state.owner_membership_id.clone(),
+            generation: trust_state.generation.clone(),
+        };
+        let effective_clock = EffectiveGatewayClock {
+            inner: self.clock.as_ref(),
+            server_ms: trust.authenticated_wall_clock_ms(),
+        };
+        self.evaluate_machine_sharing_for_project_typed(
+            &trust,
+            trust_state,
+            device,
+            policy,
+            &target,
+            workspace_id,
+            local_project_id.cloned(),
+            &ms_scope,
+            &effective_clock,
+        )
+        .await
+    }
+
     /// Authorizes whether `device` (resolved from verified ledger) may sign schedule declarations
     /// targeting this machine (and optional `local_project_id`).
     pub(crate) async fn authorize_schedule_signer(
@@ -858,6 +1048,47 @@ impl E2eeRemoteRpcGateway {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn evaluate_machine_sharing_for_project_typed(
+        &self,
+        trust: &Arc<dyn E2eeWorkspaceTrustPort>,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        policy: E2eeRpcPolicy,
+        target: &E2eeFeatureTarget,
+        workspace_id: &WorkspaceId,
+        local_project_id: Option<LocalProjectId>,
+        ms_scope: &MachineSharingScope,
+        effective_clock: &EffectiveGatewayClock<'_>,
+    ) -> Result<MachineExecutionAllowReason, MachineAuthFailure> {
+        let decision = self
+            .evaluate_machine_sharing_decision(
+                trust,
+                trust_state,
+                device,
+                policy,
+                target,
+                workspace_id,
+                local_project_id,
+                ms_scope,
+                effective_clock,
+            )
+            .await
+            .map_err(|err| classify_port_error_to_auth_failure(&err))?;
+        match decision {
+            MachineExecutionDecision::Allowed { reason } => Ok(reason),
+            MachineExecutionDecision::Denied {
+                reason: MachineExecutionDenialReason::PolicyUnavailable,
+            } => Err(MachineAuthFailure::Unavailable),
+            MachineExecutionDecision::Denied {
+                reason:
+                    MachineExecutionDenialReason::MachineNotShared
+                    | MachineExecutionDenialReason::ProjectNotShared,
+            } => Err(MachineAuthFailure::MachineNotShared),
+            MachineExecutionDecision::Denied { .. } => Err(MachineAuthFailure::SenderNotAuthorized),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_machine_sharing_for_project(
         &self,
         trust: &Arc<dyn E2eeWorkspaceTrustPort>,
@@ -870,6 +1101,41 @@ impl E2eeRemoteRpcGateway {
         ms_scope: &MachineSharingScope,
         effective_clock: &EffectiveGatewayClock<'_>,
     ) -> PortResult<MachineExecutionAllowReason> {
+        match self
+            .evaluate_machine_sharing_decision(
+                trust,
+                trust_state,
+                device,
+                policy,
+                target,
+                workspace_id,
+                local_project_id,
+                ms_scope,
+                effective_clock,
+            )
+            .await?
+        {
+            MachineExecutionDecision::Allowed { reason } => Ok(reason),
+            MachineExecutionDecision::Denied { reason } => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("machine sharing denied remote E2EE RPC: {reason:?}"),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_machine_sharing_decision(
+        &self,
+        trust: &Arc<dyn E2eeWorkspaceTrustPort>,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        policy: E2eeRpcPolicy,
+        target: &E2eeFeatureTarget,
+        workspace_id: &WorkspaceId,
+        local_project_id: Option<LocalProjectId>,
+        ms_scope: &MachineSharingScope,
+        effective_clock: &EffectiveGatewayClock<'_>,
+    ) -> PortResult<MachineExecutionDecision> {
         let cached_decision = {
             let host = self.machine_sharing.lock();
             host.authorize_from_cache(
@@ -898,6 +1164,11 @@ impl E2eeRemoteRpcGateway {
                     let mut host = self.machine_sharing.lock();
                     host.plan_read_from_head(ms_scope, &reply)?
                 };
+                if plan.is_none() && matches!(reply, MachineSharingReadHeadReply::Absent) {
+                    return Ok(MachineExecutionDecision::Denied {
+                        reason: MachineExecutionDenialReason::MachineNotShared,
+                    });
+                }
                 if let Some(plan) = plan {
                     let original = match plan {
                         OriginalFetchPlan::UsePinnedOriginal(orig)
@@ -980,7 +1251,9 @@ impl E2eeRemoteRpcGateway {
         };
 
         match final_decision {
-            MachineExecutionDecision::Allowed { reason } => Ok(reason),
+            MachineExecutionDecision::Allowed { reason } => {
+                Ok(MachineExecutionDecision::Allowed { reason })
+            }
             MachineExecutionDecision::Denied { reason } => {
                 if policy.scope == E2eeRpcScope::SessionRead
                     && let E2eeFeatureTarget::SessionRead { session_id } = target
@@ -1004,13 +1277,12 @@ impl E2eeRemoteRpcGateway {
                             &device.user_id,
                         )
                     {
-                        return Ok(MachineExecutionAllowReason::Team);
+                        return Ok(MachineExecutionDecision::Allowed {
+                            reason: MachineExecutionAllowReason::Team,
+                        });
                     }
                 }
-                Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!("machine sharing denied remote E2EE RPC: {reason:?}"),
-                ))
+                Ok(MachineExecutionDecision::Denied { reason })
             }
         }
     }

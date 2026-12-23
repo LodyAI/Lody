@@ -757,22 +757,17 @@ impl DaemonRuntime {
             target_raw_fields,
             Some(&input_config),
         );
-        let local_derived_from = if is_remote {
-            Ok(None)
-        } else {
-            self.resolve_encrypted_delegation_derived_from(
+        let local_derived_from = self
+            .resolve_encrypted_delegation_derived_from(
                 &data_plane,
                 &req.workspace_id,
                 &req.invoking_session_id.0,
                 trusted_source_turn_id.as_deref(),
+                &target_machine_id,
                 &target_local_projects,
             )
-            .await
-        };
+            .await;
         let sign_local_turn_intent = || -> PortResult<(Option<String>, Option<Value>)> {
-            if is_remote {
-                return Ok((None, None));
-            }
             let derived_from = local_derived_from.as_ref().map_err(Clone::clone)?.clone();
             let trust = self.e2ee_gateway.trust_port();
             let intent = crate::machine_input_intent::maybe_sign_machine_turn_input(

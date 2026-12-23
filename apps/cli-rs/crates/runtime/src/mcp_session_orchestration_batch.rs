@@ -740,18 +740,16 @@ impl DaemonRuntime {
                             Some(&p.meta_fields),
                             None,
                         );
-                    let local_derived_from = if target_machine_id == self.deps.machine_id.0 {
-                        self.resolve_encrypted_delegation_derived_from(
+                    let local_derived_from = self
+                        .resolve_encrypted_delegation_derived_from(
                             &data_plane,
                             &req.workspace_id,
                             &req.invoking_session_id.0,
                             trusted_source_turn_id.as_deref(),
+                            &target_machine_id,
                             &target_local_projects,
                         )
-                        .await
-                    } else {
-                        Ok(None)
-                    };
+                        .await;
                     let mat_res: PortResult<()> = (|| {
                         let derived_from = local_derived_from?;
                         data_plane.create_loro_session_meta(
@@ -773,8 +771,8 @@ impl DaemonRuntime {
                         });
                         if !already_has_turn {
                             let input_config = Value::Object(p.cfg_obj.clone());
-                            let e2ee_intent = if target_machine_id == self.deps.machine_id.0 {
-                                let trust = self.e2ee_gateway.trust_port();
+                            let trust = self.e2ee_gateway.trust_port();
+                            let e2ee_intent =
                                 crate::machine_input_intent::maybe_sign_machine_turn_input(
                                     self.deps.engine.as_ref(),
                                     trust.as_ref(),
@@ -787,10 +785,7 @@ impl DaemonRuntime {
                                     derived_from.as_ref(),
                                     None,
                                     None,
-                                )?
-                            } else {
-                                None
-                            };
+                                )?;
                             data_plane.mutate_loro_session_doc(
                                 &req.workspace_id,
                                 &p.target_sid,
@@ -1736,38 +1731,39 @@ impl DaemonRuntime {
                             target_meta_fields.as_ref(),
                             Some(&p.input_config),
                         );
-                    let local_derived_from = if !p.is_remote {
-                        self.resolve_encrypted_delegation_derived_from(
+                    let target_mid_for_sign = target_meta_fields
+                        .as_ref()
+                        .and_then(|m| m.get("machineId"))
+                        .and_then(Value::as_str)
+                        .unwrap_or(&self.deps.machine_id.0)
+                        .to_owned();
+                    let local_derived_from = self
+                        .resolve_encrypted_delegation_derived_from(
                             &data_plane,
                             &req.workspace_id,
                             &req.invoking_session_id.0,
                             trusted_source_turn_id.as_deref(),
+                            &target_mid_for_sign,
                             &target_local_projects,
                         )
-                        .await
-                    } else {
-                        Ok(None)
-                    };
+                        .await;
                     let write_res: PortResult<()> = (|| -> PortResult<()> {
                         let derived_from = local_derived_from?;
-                        let e2ee_intent = if !p.is_remote {
-                            let trust = self.e2ee_gateway.trust_port();
+                        let trust = self.e2ee_gateway.trust_port();
+                        let e2ee_intent =
                             crate::machine_input_intent::maybe_sign_machine_turn_input(
                                 self.deps.engine.as_ref(),
                                 trust.as_ref(),
                                 &req.workspace_id,
                                 &self.deps.machine_id,
-                                &self.deps.machine_id.0,
+                                &target_mid_for_sign,
                                 &p.target_sid,
                                 &p.user_turn_id,
                                 &p.input_config,
                                 derived_from.as_ref(),
                                 None,
                                 None,
-                            )?
-                        } else {
-                            None
-                        };
+                            )?;
                         if p.delivery_mode == "steer" && target_busy && !has_ready_mq {
                             if local_runner_opt.is_some() {
                                 data_plane.mutate_loro_session_doc(

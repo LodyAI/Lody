@@ -1175,6 +1175,11 @@ impl MachineSharingReadPort for ControllerLedgerTrustAdapter {
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         self.controller.authenticated_server_time_ms()
     }
+
+    async fn refresh_workspace_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.controller.sync_workspace_e2ee(&workspace_id.0).await?;
+        Ok(())
+    }
 }
 
 pub struct ControllerLocalControlAdapter {

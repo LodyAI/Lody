@@ -19,7 +19,7 @@ use futures_util::future::join_all;
 use lody_kernel::{Generation, KernelAction, KernelEvent, SessionPhase};
 use lody_ports::{
     AcpGoalPromptControl, AcpInboundEvent, AcpSessionPort, DataPlanePushSink, DataPlaneRoom,
-    DataPlaneSyncPort, PermissionDecision, WorkspaceId,
+    DataPlaneSyncPort, PermissionDecision, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
@@ -154,6 +154,23 @@ impl LoroSessionRunner {
             slot.lock()
                 .history_sync_tx
                 .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
+    }
+
+    pub(super) fn resolve_workspace_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        match self.deps.engine.read_workspace_security_mode(workspace_id) {
+            Ok(mode) => Ok(mode),
+            Err(err)
+                if err.kind == lody_ports::PortErrorKind::Unavailable
+                    && !self.deps.engine.is_connected()
+                    && workspace_id.0 == "local" =>
+            {
+                Ok(WorkspaceSecurityMode::Plaintext)
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -363,6 +380,7 @@ impl LoroSessionRunner {
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn_id: &str,
+        is_roost: bool,
     ) -> (
         Option<serde_json::Value>,
         Option<serde_json::Map<String, serde_json::Value>>,
@@ -381,11 +399,13 @@ impl LoroSessionRunner {
                             .is_some_and(|id| id == tid)
                 })
             };
-            let raw_entry = dp
-                .read_loro_session_history_entries(&ws, &sid)
-                .ok()
-                .and_then(find_in)
-                .or_else(|| dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in));
+            let raw_entry = if is_roost {
+                dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in)
+            } else {
+                dp.read_loro_session_history_entries(&ws, &sid)
+                    .ok()
+                    .and_then(find_in)
+            };
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
             (raw_entry, meta_fields)
         })

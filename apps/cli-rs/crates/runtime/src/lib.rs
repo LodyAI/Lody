@@ -659,6 +659,27 @@ impl DaemonRuntime {
         }
     }
 
+    pub(crate) fn ensure_connected_member_plaintext_workspace(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        if !matches!(caller, VerifiedPrincipal::ConnectedMember { .. }) {
+            return Ok(());
+        }
+        match self.resolve_workspace_mode(workspace_id) {
+            Ok(WorkspaceSecurityMode::Plaintext) => Ok(()),
+            Ok(WorkspaceSecurityMode::Encrypted { .. }) => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+            )),
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "WORKSPACE_SECURITY_MODE_UNKNOWN",
+            )),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_host_admitted_turn(
         &self,
@@ -1638,6 +1659,7 @@ impl DaemonRuntime {
                 session_id,
                 decision,
             } => {
+                self.ensure_connected_member_plaintext_workspace(caller, &workspace_id)?;
                 let request_id = decision.request_id.clone();
                 self.tonbo_hold.mark_activity("permission-resolved");
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {

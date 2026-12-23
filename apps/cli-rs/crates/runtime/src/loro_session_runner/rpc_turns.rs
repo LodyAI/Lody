@@ -23,6 +23,7 @@ pub(super) struct RpcOffer {
     turn: LoroPendingUserTurn,
     expires_at: u64,
     accept_seq: u64,
+    rpc_verified_e2ee: bool,
 }
 
 pub(super) type RpcPendingTurnMap = BTreeMap<(String, String), VecDeque<RpcOffer>>;
@@ -843,7 +844,7 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
-    ) -> PortResult<Option<LoroPendingUserTurn>> {
+    ) -> PortResult<Option<(LoroPendingUserTurn, bool)>> {
         let key = (workspace_id.0.clone(), session_id.to_owned());
         loop {
             let Some((id, expires_at)) = self
@@ -925,7 +926,7 @@ impl LoroSessionRunner {
                     }
                     continue;
                 }
-                return Ok(Some(offer.turn));
+                return Ok(Some((offer.turn, offer.rpc_verified_e2ee)));
             }
         }
     }
@@ -950,21 +951,23 @@ impl LoroSessionRunner {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn offer_rpc_turn(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn: LoroPendingUserTurn,
     ) -> PortResult<String> {
-        self.offer_rpc_turn_with_origin(workspace_id, session_id, turn, None)
+        self.offer_rpc_turn_with_verification(workspace_id, session_id, turn, None, false)
     }
 
-    pub(crate) fn offer_rpc_turn_with_origin(
+    pub(crate) fn offer_rpc_turn_with_verification(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn: LoroPendingUserTurn,
         input_origin: Option<&str>,
+        rpc_verified_e2ee: bool,
     ) -> PortResult<String> {
         self.note_known_workspace(workspace_id);
         if self.shutdown_token.is_cancelled() {
@@ -1023,6 +1026,7 @@ impl LoroSessionRunner {
                             turn,
                             expires_at: now.saturating_add(OFFER_LIFETIME_MS),
                             accept_seq,
+                            rpc_verified_e2ee,
                         });
                         "accepted"
                     }

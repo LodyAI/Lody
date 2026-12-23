@@ -1007,6 +1007,108 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         })
     }));
     runtime.set_data_plane_push_sink(Arc::new(SignalPushSink(Arc::clone(&push_sig))));
+    let enc_genesis = [0x42u8; 32];
+    let enc_ledger_head = [0x33u8; 32];
+    let enc_local_device_id = [0x11u8; 32];
+    let enc_member_device_id = [0x12u8; 32];
+    let enc_owner_mem = hex::encode([0x22u8; 16]);
+    let enc_profile = loro_e2ee_core::ProtocolProfile::lody_v1();
+    let enc_machine_key =
+        loro_e2ee_core::pq_sig::derive_device_p384_key(&[0x55u8; 32], &enc_profile);
+    let enc_member_key =
+        loro_e2ee_core::pq_sig::derive_device_p384_key(&[0x56u8; 32], &enc_profile);
+    let enc_trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::new());
+    enc_trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: ws_enc.clone(),
+        genesis: enc_genesis,
+        owner_membership_id: enc_owner_mem.clone(),
+        generation: hex::encode([0x66u8; 32]),
+        protocol_profile: enc_profile,
+    });
+    enc_trust.set_local_machine_device_id(ws_enc.clone(), enc_local_device_id);
+    enc_trust.insert_ledger_head(ws_enc.clone(), 1, enc_ledger_head);
+    enc_trust.upsert_device(
+        ws_enc.clone(),
+        lody_runtime::E2eeLedgerDeviceRecord {
+            device_id: enc_local_device_id,
+            membership_id: enc_owner_mem.clone(),
+            user_id: UserId("u_host".to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: enc_machine_key.public_key().to_vec(),
+        },
+    );
+    enc_trust.upsert_device(
+        ws_enc.clone(),
+        lody_runtime::E2eeLedgerDeviceRecord {
+            device_id: enc_member_device_id,
+            membership_id: enc_owner_mem,
+            user_id: UserId("u_host".to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: enc_member_key.public_key().to_vec(),
+        },
+    );
+    runtime
+        .e2ee_gateway()
+        .set_trust_port(Arc::clone(&enc_trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
+    let append_signed_roost_enc_turn = |sid: &str,
+                                        turn_id: &str,
+                                        prompt: &str,
+                                        agent_config_id: Option<&str>,
+                                        mcp_ids: &[&str]| {
+        let mut input_cfg = serde_json::Map::new();
+        input_cfg.insert("prompt".to_string(), json!(prompt));
+        if let Some(cfg_id) = agent_config_id {
+            input_cfg.insert("agentConfigId".to_string(), json!(cfg_id));
+        }
+        if !mcp_ids.is_empty() {
+            input_cfg.insert("mcpServerIds".to_string(), json!(mcp_ids));
+        }
+        let cfg_val = Value::Object(input_cfg);
+        use sha2::Digest as _;
+        let canon = lody_core::turn_execution_content(&cfg_val, None, None).expect("canon");
+        let digest: [u8; 32] = sha2::Sha256::digest(canon.as_bytes()).into();
+        let sig = lody_core::ExecutionIntentSubject {
+            kind: lody_core::IntentKind::MemberMessage,
+            genesis: enc_genesis,
+            workspace_id: ws_enc.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: sid.to_string(),
+            message_id: turn_id.to_string(),
+            content_digest: digest,
+            ledger_position: 1,
+            ledger_head: enc_ledger_head,
+        }
+        .sign_with_p384_scalar(enc_member_key.private_scalar())
+        .expect("sign enc roost turn");
+        let intent = lody_core::ExecutionIntentV2::new(
+            lody_core::IntentKind::MemberMessage,
+            enc_member_device_id,
+            1,
+            enc_ledger_head,
+            sig,
+        )
+        .encode_base64url()
+        .expect("encode enc roost intent");
+        hub.roost_upsert_raw_entry(
+            &ws_enc,
+            sid,
+            &json!({
+                "id": turn_id,
+                "role": "user",
+                "userId": "u_host",
+                "status": "pending",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "items": [{ "type": "text", "text": prompt }],
+                "inputConfig": cfg_val,
+                "e2eeIntent": intent,
+            }),
+        )
+        .expect("upsert signed enc roost turn");
+    };
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: None,
@@ -1535,14 +1637,12 @@ async fn loro_runner_switches_same_provider_agent_configs_and_enforces_encryptio
         Some("acp-enc-a"),
         Some("t_enc_1"),
     );
-    append_roost_user_turn(&hub, &ws_enc, sid_enc, "t_enc_1", "enc 1", None, &[]);
+    append_signed_roost_enc_turn(sid_enc, "t_enc_1", "enc 1", None, &[]);
     runtime.notify_data_plane_room_changed(&ws_enc, &DataPlaneRoom::Meta);
     complete_prompt_n(&acp_state, 7, "enc reply 1").await;
     wait_for_turn_settled(&hub, &push_sig, &ws_enc, sid_enc, "t_enc_1").await;
 
-    append_roost_user_turn(
-        &hub,
-        &ws_enc,
+    append_signed_roost_enc_turn(
         sid_enc,
         "t_enc_2",
         "enc 2 switch B",

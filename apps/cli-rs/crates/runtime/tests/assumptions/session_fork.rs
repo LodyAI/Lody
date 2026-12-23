@@ -62,6 +62,10 @@ pub(super) struct ForkAcpState {
     pub(super) cancel_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// Conversations the agent held before Lody knew it.
     pub(super) history: Mutex<Vec<(AgentHistorySession, Vec<Value>)>>,
+    /// When set, the next prompt emits a permission request `(request_id, tool_call_id)`
+    /// and waits for `reply_permission` before finishing.
+    pub(super) permission_prompts: Mutex<std::collections::VecDeque<(String, String)>>,
+    pub(super) permission_replies: Mutex<Vec<PermissionDecision>>,
 }
 
 struct ForkAcpSession {
@@ -83,6 +87,28 @@ impl AcpSessionPort for ForkAcpSession {
         if self.state.hold_prompts.load(Ordering::SeqCst) {
             return Ok(());
         }
+        if let Some((request_id, tool_call_id)) = self
+            .state
+            .permission_prompts
+            .lock()
+            .expect("permission_prompts")
+            .pop_front()
+        {
+            let sink = Arc::clone(&self.sink);
+            tokio::spawn(async move {
+                sink.on_acp_event(AcpInboundEvent::PermissionRequest {
+                    request_id,
+                    tool_call_id,
+                    title: "Run shell command".to_string(),
+                    options: vec![json!({
+                        "optionId": "allow_once",
+                        "name": "Allow once",
+                        "kind": "allow_once",
+                    })],
+                });
+            });
+            return Ok(());
+        }
         let sink = Arc::clone(&self.sink);
         let reply = format!("ok:{prompt}");
         tokio::spawn(async move {
@@ -96,7 +122,21 @@ impl AcpSessionPort for ForkAcpSession {
     fn steer(&self, _prompt: &str) -> PortResult<SteerVerdict> {
         Ok(SteerVerdict::Applied)
     }
-    fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+    fn reply_permission(&self, decision: &PermissionDecision) -> PortResult<()> {
+        self.state
+            .permission_replies
+            .lock()
+            .expect("permission_replies")
+            .push(decision.clone());
+        let sink = Arc::clone(&self.sink);
+        tokio::spawn(async move {
+            sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: "permission-accepted".to_string(),
+            });
+            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        });
         Ok(())
     }
     fn cancel_turn(&self) -> PortResult<()> {

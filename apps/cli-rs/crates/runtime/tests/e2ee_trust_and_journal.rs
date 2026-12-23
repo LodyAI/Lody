@@ -1708,3 +1708,85 @@ async fn shared_member_plugin_scope_authorization_matches_ts_policy() {
         assert_eq!(err.kind, PortErrorKind::Forbidden);
     }
 }
+
+#[test]
+fn ledger_trust_allows_unknown_ahead_or_before_anchor_positions_and_refuses_conflicts() {
+    let fixture = trust_fixture();
+    let (trust, snapshots) = make_trust(&fixture);
+
+    // 1. Exact known position matches.
+    assert!(
+        trust
+            .verify_ledger_position(
+                &fixture.workspace_id,
+                fixture.ledger.position(),
+                &fixture.ledger.head(),
+            )
+            .expect("match")
+    );
+
+    // 2. Position ahead of our local tip (Unknown/Behind) must proceed, not be refused.
+    let ahead_pos = fixture.ledger.position() + 1;
+    assert!(
+        trust
+            .verify_ledger_position(&fixture.workspace_id, ahead_pos, &[0xAB; 32])
+            .expect("ahead position must not be refused as conflict")
+    );
+
+    // 3. Conflicting head at a known position must be refused.
+    let mut bad_head = fixture.ledger.head();
+    bad_head[0] ^= 0xFF;
+    assert!(
+        !trust
+            .verify_ledger_position(&fixture.workspace_id, fixture.ledger.position(), &bad_head)
+            .expect("conflict must return false")
+    );
+
+    // 4. Position before a checkpoint anchor (Unknown/BeforeAnchor) must proceed.
+    let retained = fixture
+        .ledger
+        .export_retained_state(None)
+        .expect("export retained");
+    let decoded = loro_e2ee_core::protocol::ledger::state_v7::decode_retained_state_v7(
+        &retained.bytes,
+        &loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation {
+            genesis: fixture.ledger.genesis(),
+            position: fixture.ledger.position(),
+            head: fixture.ledger.head(),
+            state_digest: Some(retained.state_digest),
+            supported_capabilities: None,
+        },
+        None,
+        &ProtocolProfile::lody_v1(),
+    )
+    .expect("decode retained");
+    let anchored = LedgerView::from_snapshot_tables(
+        decoded.tables,
+        loro_e2ee_core::protocol::ledger::state_v7::RetainedVerificationSource::CheckpointJoin {
+            anchor_position: fixture.ledger.position(),
+            anchor_head: fixture.ledger.head(),
+            anchor_state_digest: retained.state_digest,
+        },
+        fixture.ledger.position(),
+        vec![fixture.ledger.head()],
+        decoded.epoch_publications,
+        &ProtocolProfile::lody_v1(),
+    )
+    .expect("anchored view");
+    assert!(
+        anchored.position() >= 2,
+        "fixture ledger must have at least 2 records after genesis"
+    );
+    snapshots.set(
+        fixture.workspace_id.clone(),
+        VerifiedLedgerSnapshot {
+            ledger: anchored,
+            lifecycle: VerifiedWorkspaceLifecycle::Ready,
+        },
+    );
+    assert!(
+        trust
+            .verify_ledger_position(&fixture.workspace_id, 1, &[0xCD; 32])
+            .expect("position before checkpoint anchor must not be refused")
+    );
+}
