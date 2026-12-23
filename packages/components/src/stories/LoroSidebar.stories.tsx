@@ -758,13 +758,13 @@ function buildDemoUpdatedItems(
 export const Default: Story = {
   render: (args) => <WithProjectsLayout {...args} />,
   args: {
-    workspaceName: 'Loro',
+    workspaceName: 'Lody',
     userEmail: 'zixuan@loro.dev',
     repoSections: [],
     chats: [],
     workspaces: [
-      { id: 'ws-1', name: 'Loro', planTier: 'plus', memberCount: 3 },
-      { id: 'ws-2', name: 'Lody' },
+      { id: 'ws-1', name: 'Lody', planTier: 'plus', memberCount: 3 },
+      { id: 'ws-2', name: 'Acme Studio' },
       { id: 'ws-3', name: 'Demo', planTier: 'enterprise' },
     ],
     currentWorkspaceId: 'ws-1',
@@ -784,8 +784,8 @@ export const EncryptedWorkspace: Story = {
     workspaceName: 'Cipher Lab',
     workspaces: [
       { id: 'ws-e2ee', name: 'Cipher Lab', memberCount: 3, encrypted: true },
-      { id: 'ws-1', name: 'Loro', planTier: 'plus' },
-      { id: 'ws-2', name: 'Lody' },
+      { id: 'ws-1', name: 'Lody', planTier: 'plus' },
+      { id: 'ws-2', name: 'Acme Studio' },
     ],
     currentWorkspaceId: 'ws-e2ee',
   },

@@ -172,12 +172,40 @@ const sampleFileItems: ChatComposerFileItem[] = [
   },
 ];
 
+const forkItem = (
+  title: string,
+  estimatedTokens: number,
+  overBudget = false
+): ChatComposerFileItem => ({
+  id: 'f-fork',
+  name: `${title}.md`,
+  sizeLabel: '152 KB',
+  status: 'draft',
+  progress: 0,
+  forkedConversation: {
+    title,
+    estimatedTokens,
+    overBudget,
+    sizeBytes: 152_000,
+    readText: async () => `# ${title}\n\n## User\n\nThe login page redirects twice.`,
+  },
+});
+
 /**
  * Desktop landing — the actual `ChatLandingView` (which renders
  * `WebChatLandingScreen` → `ChatComposer`) with attachments populated.
  */
-function DesktopLandingDemo() {
-  const [prompt, setPrompt] = useState('Review the attached spec and screenshots.');
+function DesktopLandingDemo({
+  files = sampleFileItems,
+  images = sampleImageItems,
+  initialPrompt = 'Review the attached spec and screenshots.',
+}: {
+  files?: ChatComposerFileItem[];
+  images?: ChatComposerImageItem[];
+  initialPrompt?: string;
+}) {
+  const [prompt, setPrompt] = useState(initialPrompt);
+  const [fileItems, setFileItems] = useState(files);
   return (
     <StoryPlatform>
       <div {...stylex.props(storyLayout.frame)}>
@@ -191,12 +219,12 @@ function DesktopLandingDemo() {
           onSubmit={noop}
           submitLabel="Send"
           submittingLabel="Sending…"
-          imageItems={sampleImageItems}
+          imageItems={images}
           onAttachmentAddClick={noop}
           onImageRemove={noop}
           onImageRetry={noop}
-          fileItems={sampleFileItems}
-          onFileRemove={noop}
+          fileItems={fileItems}
+          onFileRemove={(id) => setFileItems((items) => items.filter((item) => item.id !== id))}
           onFileRetry={noop}
         />
       </div>
@@ -206,6 +234,30 @@ function DesktopLandingDemo() {
 
 export const DesktopLanding: Story = {
   render: () => <DesktopLandingDemo />,
+};
+
+/** Fork state: the next conversation continues from another one. Removing the card leaves it. */
+export const ForkedConversation: Story = {
+  render: () => (
+    <DesktopLandingDemo
+      files={[forkItem('修复登录重定向', 38_000), ...sampleFileItems.slice(1, 2)]}
+      images={[]}
+      initialPrompt=""
+    />
+  ),
+};
+
+/** Message text alone exceeds the export budget, and a long title is cut before the count. */
+export const ForkedConversationOverBudget: Story = {
+  render: () => (
+    <DesktopLandingDemo
+      files={[
+        forkItem('Investigate why agent tool calls fail after the workspace switch', 214_000, true),
+      ]}
+      images={[]}
+      initialPrompt=""
+    />
+  ),
 };
 
 /**

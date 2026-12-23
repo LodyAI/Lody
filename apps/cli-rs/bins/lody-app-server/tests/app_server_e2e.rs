@@ -2792,9 +2792,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
         encrypt_rpc_secret_v2,
     };
     use lody_engine::LoroEngineHub;
-    use lody_ports::{
-        DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, UserId,
-    };
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId, PortResult, UserId};
     use lody_runtime::{
         E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
         sorbet_rpc_secret_context,
@@ -2974,7 +2972,7 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
 
     let workspace_id = WorkspaceId("ws-m1b-t10".to_string());
     let machine_id = MachineId("machine-m1b-1".to_string());
-    let hub = LoroEngineHub::in_memory(machine_id.clone());
+    let hub = LoroEngineHub::open_dir(dir.path(), machine_id.clone()).expect("open hub");
     let genesis = [0x11u8; 32];
     hub.configure_workspace_e2ee(&workspace_id, genesis, [0x09u8; 32], &[])
         .expect("configure workspace e2ee");
@@ -3443,31 +3441,27 @@ async fn assembled_four_layer_agent_subsystem_toggle_and_t10_sorbet_gateway_e2e(
     assert_eq!(file_resp.result.expect("res")["exists"], json!(true));
 
     // 8. Verify live T10 E2eeRemoteRpcGateway + rpc-secret v2 unseal inside AppServerState!
-    // Seed cfg-sorbet-1 directly into Machine Flock via `state.agent_subsystem.active_runtime()`.
-    let mut seed_flock =
-        flock::Flock::create(flock::FormatConfig::v1(), "seed-peer").expect("flock");
-    seed_flock
-        .put(
-            vec![json!("agentConfig"), json!("cfg-sorbet-1")],
+    // Save cfg-sorbet-1 into the encrypted workspace's private machine Agent store.
+    let saved_sorbet = hub
+        .control_machine_agents(
+            &workspace_id,
             json!({
-                "id": "cfg-sorbet-1",
-                "machineId": machine_id.0,
-                "cliType": "builtin",
-                "agentType": "sorbet",
-                "name": "Sorbet",
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000901",
+                "expectedRevision": null,
+                "_now": 1_000,
+                "config": {
+                    "id": "cfg-sorbet-1",
+                    "machineId": machine_id.0,
+                    "cliType": "builtin",
+                    "agentType": "sorbet",
+                    "name": "Sorbet",
+                    "env": {},
+                },
             }),
-            None,
         )
-        .expect("put");
-    let bundle_val = serde_json::to_value(seed_flock.export_json(None, None, None)).expect("val");
-    hub.import_room_delta(
-        &workspace_id,
-        &DataPlaneRoom::FlockDoc {
-            flock_doc_id: format!("{}:mf:{}", workspace_id.0, machine_id.0),
-        },
-        DataPlaneDelta::FlockJson { bundle: bundle_val },
-    )
-    .expect("seed cfg-sorbet-1");
+        .expect("seed cfg-sorbet-1 in private store");
+    assert_eq!(saved_sorbet["ok"], json!(true), "{saved_sorbet}");
 
     let req_id = "req-m1b-sorbet-1";
     let method = "sorbet/providers-create";

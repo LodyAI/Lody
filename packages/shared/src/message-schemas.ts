@@ -16,6 +16,10 @@ import { AgentRoleProposalMetaSchema } from './agent-role-proposal';
 import { isMagpieGatewayUrl } from './magpie-import';
 import { MemoryBindingSchema } from './memory-provider';
 import { AgentRoleSnapshotSchema } from './message-author';
+import {
+  ForkedConversationContextSchema,
+  readForkedConversationContext,
+} from './forked-conversation';
 import { z } from 'zod';
 import { SessionHistoryContentPatchSchema } from './session-data/history-patches';
 import { BugReportClientLogSchema } from './bug-report';
@@ -476,6 +480,7 @@ export const SessionHistoryInputConfigSchema = ACPTurnConfigSchema.partial()
     _lodyDeliveryKind: SessionHistoryDeliveryKindSchema.optional(),
     _lodyAutomation: automationOriginSchema.optional(),
     _lodyStandaloneCreate: z.literal(true).optional(),
+    forkContext: ForkedConversationContextSchema.optional(),
   })
   .strip();
 
@@ -626,6 +631,11 @@ export const normalizeSessionTurnInputConfig = (
 
   if (record._lodyStandaloneCreate === true) {
     normalized._lodyStandaloneCreate = true;
+  }
+
+  const forkContext = readForkedConversationContext(record.forkContext);
+  if (forkContext) {
+    normalized.forkContext = forkContext;
   }
 
   const looseParsed = LooseSessionTurnInputConfigSchema.safeParse(record);

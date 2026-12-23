@@ -12,8 +12,8 @@ import {
 } from '@lody/ui/tokens/scales.stylex';
 
 /**
- * Opacity-only entrance under reduced motion so the surface appears without
- * spatial translation.
+ * Opacity-only entrance under reduced motion so the mobile docked surface
+ * appears without spatial translation.
  */
 const fade = stylex.keyframes({
   from: { opacity: 0 },
@@ -21,14 +21,12 @@ const fade = stylex.keyframes({
 });
 
 /**
- * The rise every `@lody/ui` popup makes: one step further from what opened it,
- * into place. The desktop content states the direction in `--mention-rise` from
- * the side it actually landed on, since a composer near the window's bottom
- * opens the menu above the caret; the docked mobile panel sits above the
- * composer and rises from below.
+ * Mobile docked strip entrance: rises from below toward the composer it sits
+ * on. Desktop floating popups drive interruptible open and close transitions
+ * via Framer Motion in `mention-content.tsx` instead of CSS keyframes.
  */
-const rise = stylex.keyframes({
-  from: { opacity: 0, transform: 'translateY(var(--mention-rise, 4px))' },
+const mobileRise = stylex.keyframes({
+  from: { opacity: 0, transform: 'translateY(4px)' },
   to: { opacity: 1, transform: 'none' },
 });
 
@@ -54,9 +52,11 @@ export const mentionSurface = stylex.create({
     fontWeight: 400,
     letterSpacing: text.controlTracking,
     outlineStyle: 'none',
+  },
+  mobileEnter: {
     animationName: {
       default: fade,
-      '@media (prefers-reduced-motion: no-preference)': rise,
+      '@media (prefers-reduced-motion: no-preference)': mobileRise,
     },
     animationDuration: duration.regular,
     animationTimingFunction: ease.standard,

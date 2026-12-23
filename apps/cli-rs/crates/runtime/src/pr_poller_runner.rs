@@ -44,7 +44,11 @@ pub struct PrPollPassSummary {
     pub next_due_at_ms: Option<i64>,
 }
 
-fn target_storage_key(workspace_id: &WorkspaceId, session_id: &SessionId, pr_url: &str) -> String {
+pub(crate) fn target_storage_key(
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    pr_url: &str,
+) -> String {
     format!("{}:{}:{}", workspace_id.0, session_id.0, pr_url)
 }
 
@@ -118,7 +122,7 @@ pub async fn resolve_ambient_github_token(runtime: &DaemonRuntime) -> Option<Str
     token
 }
 
-fn inherit_parent_pull_requests(
+pub(crate) fn inherit_parent_pull_requests(
     sessions: &mut [MachinePrPollSessionMeta],
 ) -> HashMap<String, Vec<SessionId>> {
     let parent_prs: HashMap<String, (Vec<lody_ports::SessionPullRequestLink>, Vec<String>)> =
@@ -427,7 +431,7 @@ pub async fn collect_workspace_pr_poll_targets(
     targets
 }
 
-fn record_poll_failure_cooldown(
+pub(crate) fn record_poll_failure_cooldown(
     deps: &crate::DaemonDependencies,
     lane_key: &str,
     scope_key: &str,
@@ -473,12 +477,16 @@ fn lifecycle_status_rank(status: &str) -> u8 {
     PrStatus::parse(status).map_or(0, PrStatus::lifecycle_rank)
 }
 
-fn reconcile_session_pr_meta(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconcile_session_pr_meta_with_key(
     runtime: &DaemonRuntime,
     workspace_id: &WorkspaceId,
     session_id: &SessionId,
-    pr_snap: &GithubPullRequestSnapshot,
+    key: &str,
+    canonical_url: &str,
     effective_status: &str,
+    updated_at_ms: i64,
+    matches_url: impl Fn(&str) -> bool,
 ) -> bool {
     let Some(runner) = runtime.loro_runner.as_ref() else {
         return false;
@@ -497,8 +505,7 @@ fn reconcile_session_pr_meta(
         return false;
     };
 
-    let key = canonical_github_pr_key(&pr_snap.repository, pr_snap.pr_number);
-    if is_pr_unlinked_in_raw_meta(&raw_fields, &key) {
+    if is_pr_unlinked_in_raw_meta(&raw_fields, key) {
         return false;
     }
     let is_explicitly_linked = raw_fields
@@ -516,8 +523,7 @@ fn reconcile_session_pr_meta(
     let mut matched_idx = None;
     for (idx, item) in existing_prs.iter().enumerate() {
         if let Some(url) = item.get("url").and_then(Value::as_str)
-            && let Some((repo, num)) = parse_github_pr_url(url)
-            && canonical_github_pr_key(&repo, num) == key
+            && matches_url(url)
         {
             matched_idx = Some(idx);
             break;
@@ -533,13 +539,13 @@ fn reconcile_session_pr_meta(
         }
     } else if is_explicitly_linked {
         existing_prs.push(json!({
-            "url": canonical_github_pr_url(&pr_snap.repository, pr_snap.pr_number),
+            "url": canonical_url,
             "status": effective_status,
         }));
         patch.insert("pullRequests".to_string(), Value::Array(existing_prs));
     }
 
-    if pr_snap.updated_at_ms > 0 {
+    if updated_at_ms > 0 {
         let machine_field = format!("prLifecycle:machine:{key}");
         let webhook_field = format!("prLifecycle:webhook:{key}");
         let webhook_u = raw_fields
@@ -557,10 +563,9 @@ fn reconcile_session_pr_meta(
             .and_then(Value::as_str)
             .unwrap_or("");
         let newest_u = webhook_u.max(existing_u);
-        let should_write = if newest_u > pr_snap.updated_at_ms || existing_u > pr_snap.updated_at_ms
-        {
+        let should_write = if newest_u > updated_at_ms || existing_u > updated_at_ms {
             false
-        } else if existing_u == pr_snap.updated_at_ms {
+        } else if existing_u == updated_at_ms {
             existing_s != effective_status
                 && lifecycle_status_rank(effective_status) >= lifecycle_status_rank(existing_s)
         } else {
@@ -569,7 +574,7 @@ fn reconcile_session_pr_meta(
         if should_write {
             patch.insert(
                 machine_field,
-                json!({ "s": effective_status, "u": pr_snap.updated_at_ms }),
+                json!({ "s": effective_status, "u": updated_at_ms }),
             );
         }
     }
@@ -579,6 +584,30 @@ fn reconcile_session_pr_meta(
     }
     dp.update_loro_session_meta_fields(workspace_id, &session_id.0, &patch)
         .is_ok()
+}
+
+fn reconcile_session_pr_meta(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    pr_snap: &GithubPullRequestSnapshot,
+    effective_status: &str,
+) -> bool {
+    let key = canonical_github_pr_key(&pr_snap.repository, pr_snap.pr_number);
+    let canonical_url = canonical_github_pr_url(&pr_snap.repository, pr_snap.pr_number);
+    reconcile_session_pr_meta_with_key(
+        runtime,
+        workspace_id,
+        session_id,
+        &key,
+        &canonical_url,
+        effective_status,
+        pr_snap.updated_at_ms,
+        |url| {
+            parse_github_pr_url(url)
+                .is_some_and(|(repo, num)| canonical_github_pr_key(&repo, num) == key)
+        },
+    )
 }
 
 pub async fn poll_github_targets(

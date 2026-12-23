@@ -111,6 +111,7 @@ import {
 import { findSessionSearchOccurrences } from '@/lib/session-chat-search';
 import type { ConversationFontSize } from '@/atoms/settings';
 import { MarkdownFencedCodeBlock } from './markdown-code-block';
+import { GenuiHtmlSurface } from './genui/genui-html-surface';
 import { GenuiSurface } from './genui/genui-surface';
 import { GenuiSurfaceScopeContext } from './genui/genui-surface-scope-context';
 import {
@@ -231,7 +232,7 @@ const transformMdastChildren = (tree: unknown, transform: MdastChildTransformer)
 };
 
 const markdownStyles = stylex.create({
-  root: { maxWidth: 'none', color: conversation.reading },
+  root: { minWidth: 0, maxWidth: '100%', color: conversation.reading },
   paragraph: {
     marginTop: 0,
     marginBottom: { default: conversation.paragraphGap, ':has(+ ul)': space[2], ':last-child': 0 },
@@ -1444,6 +1445,88 @@ const CACHED_INLINE_MATH_REMARK_PLUGINS = [
   createMarkdownParseCache(),
 ] satisfies StreamdownProps['remarkPlugins'];
 
+const STREAM_INLINE_CODE_TAG = 'lody-inline-code';
+const STREAM_CHAR_FADE_DURATION_MS = 180;
+
+type HastNodeLike = {
+  type?: string;
+  tagName?: string;
+  children?: unknown[];
+  data?: {
+    streamdown?: {
+      text?: string;
+      items?: ReadonlyArray<string | { birth?: number | null }>;
+    };
+  };
+};
+
+/**
+ * `@lobehub/streamdown`'s `rehypeStreamAnimated` skips `<code>` so fenced code
+ * blocks do not fade per character, which also caused inline `<code>` pills to
+ * snap in at full opacity ahead of preceding invisible/fading words. Rewriting
+ * non-`<pre>` inline `<code>` elements to a custom tag before
+ * `rehypeStreamAnimated` lets their text receive sequential births and lets
+ * `StreamingInlineCode` synchronize the pill's fade with its first character.
+ */
+const rehypeStreamInlineCode = () => (tree: unknown) => {
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    const current = node as HastNodeLike;
+    if (current.type === 'element') {
+      if (current.tagName === 'pre') return;
+      if (current.tagName === 'code') current.tagName = STREAM_INLINE_CODE_TAG;
+    }
+    if (!Array.isArray(current.children)) return;
+    for (const child of current.children) walk(child);
+  };
+  walk(tree);
+};
+
+function readFirstStreamBirth(node: unknown): number | null {
+  if (!node || typeof node !== 'object') return null;
+  const children = (node as HastNodeLike).children;
+  if (!Array.isArray(children)) return null;
+  for (const child of children) {
+    if (!child || typeof child !== 'object') continue;
+    const elem = child as HastNodeLike;
+    if (elem.tagName !== 'streamdown-tail') continue;
+    const data = elem.data?.streamdown;
+    if (!data) continue;
+    if (typeof data.text === 'string' && data.text.length > 0) return null;
+    if (!Array.isArray(data.items) || data.items.length === 0) continue;
+    for (const item of data.items) {
+      if (typeof item === 'string') return null;
+      if (item.birth === null) return null;
+      if (typeof item.birth === 'number') return item.birth;
+    }
+  }
+  return null;
+}
+
+function StreamingInlineCode(props: MarkdownCodeProps) {
+  const { className, children, style: _style, node, ...rest } = props;
+  const firstBirth = readFirstStreamBirth(node);
+  const animationStyle = useMemo<CSSProperties | undefined>(() => {
+    if (firstBirth === null) return undefined;
+    const now = typeof performance === 'undefined' ? Date.now() : performance.now();
+    const elapsed = now - firstBirth;
+    return elapsed >= STREAM_CHAR_FADE_DURATION_MS
+      ? undefined
+      : { animationDelay: `${-elapsed}ms` };
+  }, [firstBirth]);
+  const animateClass = animationStyle ? 'stream-char' : undefined;
+  const base = stylex.props(markdownStyles.inlineCode);
+  return (
+    <code
+      {...rest}
+      className={cn(base.className, animateClass, className)}
+      style={animationStyle ? { ...base.style, ...animationStyle } : base.style}
+    >
+      {children}
+    </code>
+  );
+}
+
 const KATEX_REHYPE_PLUGIN = [
   rehypeKatex,
   { errorColor: 'var(--color-muted-foreground)' },
@@ -1455,6 +1538,17 @@ const ANCHORED_HTML_MARKDOWN_REHYPE_PLUGINS = [
   ...HTML_MARKDOWN_REHYPE_PLUGINS,
   rehypeHeadingAnchors,
 ];
+const STREAMING_REHYPE_PLUGINS_BY_BASE = new Map<
+  StreamdownProps['rehypePlugins'],
+  StreamdownProps['rehypePlugins']
+>(
+  [
+    MARKDOWN_REHYPE_PLUGINS,
+    HTML_MARKDOWN_REHYPE_PLUGINS,
+    ANCHORED_MARKDOWN_REHYPE_PLUGINS,
+    ANCHORED_HTML_MARKDOWN_REHYPE_PLUGINS,
+  ].map((base) => [base, [...base, rehypeStreamInlineCode]] as const)
+);
 
 const STREAMING_HANDOFF_DELAY_MS = 1000;
 
@@ -1540,6 +1634,19 @@ function MarkdownPre({
         streaming={block.isIncomplete}
         surfaceId={surfaceId}
         fallback={<MarkdownFencedCodeBlock {...block} />}
+      />
+    );
+  }
+  if (block.language === 'genui-html') {
+    const offset = node?.position?.start.offset;
+    const localId = offset === undefined ? `html:${block.code}` : `genui-html@${offset}`;
+    const surfaceId = genuiScope ? `${genuiScope}/${localId}` : localId;
+    return (
+      <GenuiHtmlSurface
+        code={block.code}
+        streaming={block.isIncomplete}
+        surfaceId={surfaceId}
+        fallback={<MarkdownFencedCodeBlock {...block} language="html" />}
       />
     );
   }
@@ -1737,6 +1844,7 @@ function AgentFileLinkCandidate({
   fileCard,
   inlineCode,
   sourcePath,
+  node,
   ...props
 }: {
   href: string;
@@ -1744,12 +1852,17 @@ function AgentFileLinkCandidate({
   fileCard: boolean;
   inlineCode?: string;
   sourcePath?: string;
+  node?: MarkdownCodeProps['node'];
 } & Omit<ComponentPropsWithoutRef<typeof AgentFileLink>, 'fileCard' | 'href' | 'children'>) {
   const { matched: liveMatched, valid } = useAgentFileLinkMatch(href);
   const matched = useSelectionStableValue(liveMatched);
   if (!matched) {
     if (inlineCode !== undefined)
-      return <code {...stylex.props(markdownStyles.inlineCode)}>{inlineCode}</code>;
+      return (
+        <StreamingInlineCode node={node}>
+          {inlineCode === href ? children : inlineCode}
+        </StreamingInlineCode>
+      );
     return <>{fileCard ? (sourcePath ?? href) : children}</>;
   }
   const link = (
@@ -1936,6 +2049,9 @@ const createMarkdownComponents = ({
       </code>
     );
   },
+  ...({
+    [STREAM_INLINE_CODE_TAG]: StreamingInlineCode,
+  } as Partial<Components>),
   table: (props) => <MarkdownTable {...props} />,
   a: function MarkdownLink(props: MarkdownLinkProps) {
     const fileIndex = useContext(AgentFileLinkIndexContext);
@@ -1997,6 +2113,7 @@ const createMarkdownComponents = ({
           partStyles={partStyles}
           inlineCode={typeof inlineCode === 'string' ? inlineCode : undefined}
           sourcePath={typeof sourcePath === 'string' ? sourcePath : undefined}
+          node={_node}
           onFilePathClick={onAgentFileLinkClick}
           copyAgentFileLabel={copyAgentFileLabel}
           openAgentFileLabel={openAgentFileLabel}
@@ -2416,6 +2533,8 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
     : allowHtml
       ? HTML_MARKDOWN_REHYPE_PLUGINS
       : MARKDOWN_REHYPE_PLUGINS;
+  const streamingRehypePlugins =
+    STREAMING_REHYPE_PLUGINS_BY_BASE.get(rehypePlugins) ?? rehypePlugins;
   const normalizedSize = normalizeMarkdownRendererSize(size);
   // The engine keeps revealing its buffered tail after the stream ends. Staying
   // mounted briefly lets that reveal finish instead of jumping to the full text.
@@ -2616,7 +2735,7 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({
               remend={STREAMING_REMEND_OPTIONS}
               components={components}
               remarkPlugins={remarkPlugins}
-              rehypePlugins={rehypePlugins}
+              rehypePlugins={streamingRehypePlugins}
               urlTransform={markdownUrlTransform}
             />
           </Suspense>

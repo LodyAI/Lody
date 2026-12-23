@@ -11,6 +11,7 @@ use crate::loro_session_lifecycle::{
     workspace_slot_session_ids,
 };
 use crate::loro_workdir::ts_local_repo_keys;
+use crate::session_history_sink::active_turn_id;
 use lody_kernel::{KernelEvent, SessionPhase};
 use lody_ports::{
     DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, SessionId, WorkspaceId, WorktreeLease,
@@ -25,6 +26,12 @@ use std::time::Duration;
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.close_session_preview(workspace_id, session_id);
+        self.stop_session_runtime(workspace_id, session_id).await;
+    }
+
+    /// Cancels this Session's turn, stops its agent process and drops its runtime slot.
+    /// The next message starts them again.
+    pub(crate) async fn stop_session_runtime(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.clear_all_rpc_pending_turns(&workspace_id.0, session_id);
         self.clear_startup_recovery_for_session(&workspace_id.0, session_id);
         let slot_opt = self
@@ -33,8 +40,9 @@ impl LoroSessionRunner {
             .get(&(workspace_id.0.clone(), session_id.to_string()))
             .cloned();
         if let Some(slot) = slot_opt {
-            let (is_roost, port) = {
+            let (is_roost, port, turn_id) = {
                 let mut guard = slot.lock();
+                let turn_id = active_turn_id(&guard.state).map(ToOwned::to_owned);
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
@@ -42,8 +50,18 @@ impl LoroSessionRunner {
                 (
                     guard.is_roost,
                     guard.warm.as_ref().map(|w| Arc::clone(&w.port)),
+                    turn_id,
                 )
             };
+            // The agent is retired before the interrupted reply settles: keep its boundary.
+            if let (Some(turn_id), Some(acp_turn_id)) = (
+                turn_id,
+                port.as_ref().and_then(|port| port.last_adapter_turn_id()),
+            ) {
+                self.history_sink_for(workspace_id, session_id, is_roost)
+                    .record_adapter_turn_id(&format!("assistant-{turn_id}"), &acp_turn_id)
+                    .await;
+            }
             let actions = self.step_slot(
                 &slot,
                 session_id,
@@ -173,6 +191,13 @@ impl LoroSessionRunner {
                         );
                     }
                     process_delete_local_project_commands(self, &workspace_id).await;
+                    crate::managed_profile::schedule_workspace_profile_reconcile_parts(
+                        Arc::clone(&self.data_plane),
+                        Arc::clone(&self.deps),
+                        self.data_dir.clone(),
+                        workspace_id.clone(),
+                        self.shutdown_token.clone(),
+                    );
                 } else if flock_doc_id == expected_wf {
                     process_delete_local_project_commands(self, &workspace_id).await;
                 }
@@ -745,9 +770,23 @@ fn parse_deleted_meta_info(
     let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
     let branch_name = non_empty_trimmed_str(fields.get("branchName"));
     let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
-    let repo_full_name = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("repoFullName")))
-        .or_else(|| non_empty_trimmed_str(fields.get("repoFullName")));
+    let is_gitlab_project = project_kind.as_deref() == Some("gitlab");
+    let repo_full_name = if is_gitlab_project {
+        None
+    } else {
+        project_obj
+            .and_then(|p| non_empty_trimmed_str(p.get("repoFullName")))
+            .or_else(|| non_empty_trimmed_str(fields.get("repoFullName")))
+    };
+    let gitlab_remote = is_gitlab_project
+        .then(|| {
+            project_obj
+                .and_then(|p| p.get("remoteRepo"))
+                .and_then(Value::as_object)
+        })
+        .flatten();
+    let gitlab_base_url = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("baseUrl")));
+    let gitlab_repo_path = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("repoPath")));
     LoroMetaSessionInfo {
         session_id: session_id.to_string(),
         machine_id: fields
@@ -777,6 +816,8 @@ fn parse_deleted_meta_info(
         branch_name,
         parent_session_id,
         repo_full_name,
+        gitlab_base_url,
+        gitlab_repo_path,
         acp_session_id: None,
         history_backend: non_empty_trimmed_str(fields.get("historyBackend")),
         message_queue_updated_at: None,

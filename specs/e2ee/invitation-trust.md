@@ -5,7 +5,7 @@ Translation: current
 
 > **GA scope note (2026-11-24):** Unattended automatic email admission is disabled for GA (both email and link invitations enter the pending approval list and require explicit Owner/Admin approval). Persistent "unverified" email badges and 128-bit fragment-secret self-delivered link auto-admission are deferred Post-GA and do not change ledger v1 format.
 
-> **Current state:** Part of section 2 is implemented. A generated link carries the fragment secret, the invitee's request carries the authentication code, and the pending-request list of the device that generated the link shows whether the code verifies. On that device, the TypeScript interface and the Rust client refuse a request whose code is missing or wrong. Every request still needs explicit approval. The persistent "unverified" marks in sections 1–3, automatic admission of single-recipient links and the recording of comparisons are not implemented.
+> **Current state:** Part of section 2 is implemented. A generated link carries the fragment secret, the invitee's request carries the authentication code, and the pending-request list of the device that generated the link shows whether the code verifies. On that device, the TypeScript interface and the Rust client refuse a request whose code is missing or wrong. An approval names the exact key package that was reviewed, and the host refuses any other. Every request still needs explicit approval. The persistent "unverified" marks in sections 1–3, automatic admission of single-recipient links and the recording of comparisons are not implemented.
 
 [中文](invitation-trust.zh.md)
 

@@ -1752,6 +1752,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1790,6 +1792,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1926,6 +1930,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -1997,6 +2003,8 @@ async fn loro_runner_handles_crash_recovery_silent_no_output_and_permission_canc
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -2402,15 +2410,15 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
     let hub = lody_engine::LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
     hub.configure_workspace_e2ee(&ws_e2ee, [1u8; 32], [2u8; 32], &[])
         .expect("configure e2ee workspace");
-    assert!(
-        hub.control_machine_agents(&ws_e2ee, json!({"action": "list"}))
-            .is_err(),
-        "encrypted workspace must stay isolated from ordinary private agent store"
-    );
-    assert!(
+    let e2ee_list = hub
+        .control_machine_agents(&ws_e2ee, json!({"action": "list"}))
+        .expect("unlocked encrypted workspace uses its own isolated private store");
+    assert_eq!(e2ee_list["ok"], json!(true));
+    assert_eq!(e2ee_list["configs"], json!([]));
+    assert_eq!(
         hub.read_private_machine_agent_configs(&ws_e2ee, &mid.0)
-            .expect("e2ee read returns None")
-            .is_none()
+            .expect("unlocked e2ee owns its private store rows"),
+        Some(Vec::new())
     );
 
     let saved = hub

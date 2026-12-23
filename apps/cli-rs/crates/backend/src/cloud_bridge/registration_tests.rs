@@ -2599,17 +2599,27 @@ async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
     let (coord, _handle) = make_coordinator(&origin, tmp.path(), "test", &["ws"], Arc::default());
     assert!(coord.try_bootstrap_workspace_once("ws").await.unwrap());
     let link = coord.workspace_links.lock()["ws"].clone();
-    for (index, method) in ["session/cancel", "session/steer", "session/withdraw-input"]
-        .iter()
-        .enumerate()
+    for (index, method) in [
+        "session/cancel",
+        "session/steer",
+        "session/withdraw-input",
+        "session/terminate",
+        "session/edit-and-resend",
+    ]
+    .iter()
+    .enumerate()
     {
         let params = match index {
             0 => json!({"sessionId":"target","turnId":"current"}),
             1 => {
                 json!({"sessionId":"target","expectedTurnId":"current","userTurnId":"next","userId":"u_reg","timestamp":"time","inputConfig":{"prompt":"new"}})
             }
-            _ => {
+            2 => {
                 json!({"sessionId":"target","userTurnId":"queued","userId":"u_reg","requesterSessionId":"author"})
+            }
+            3 => json!({"sessionId":"target"}),
+            _ => {
+                json!({"sessionId":"target","expectedUserTurnId":"current","replacementUserTurnId":"next","requestedByUserId":"u_reg","timestamp":"time","inputConfig":{"prompt":"new"}})
             }
         };
         let mut req = json!({"id":format!("rpc-{index}"),"workspaceId":"ws","machineId":"m_reg","method":method,"expiresAt":1_760_000_030_000u64,"replyTo":"ws:rpc:res:a","params":params});
@@ -2651,6 +2661,14 @@ async fn ordinary_controls_bind_caller_target_and_turn_before_durable_claim() {
         assert!(
             coord
                 .run_owner_session_control(&link, &spoof)
+                .await
+                .is_none()
+        );
+        let mut spoofed_author = plain.clone();
+        spoofed_author["params"]["requestedByUserId"] = json!("other");
+        assert!(
+            coord
+                .run_owner_session_control(&link, &spoofed_author)
                 .await
                 .is_none()
         );

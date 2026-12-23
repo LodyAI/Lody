@@ -1,4 +1,7 @@
-use super::auth_reload::InMemoryCredentialReloader;
+use super::auth_reload::{
+    InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
+    RecordUpgradePhaseHook, RemoteLifecycleState, RemoteRestartHook,
+};
 use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
@@ -32,6 +35,7 @@ pub struct CloudSyncBridge {
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     in_memory_credentials: bool,
     in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
 }
 
 impl CloudSyncBridge {
@@ -66,6 +70,7 @@ impl CloudSyncBridge {
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             in_memory_credentials: false,
             in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }))
     }
 
@@ -110,6 +115,7 @@ impl CloudSyncBridge {
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             in_memory_credentials: true,
             in_memory_reloader: reloader,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }))
     }
 
@@ -144,7 +150,38 @@ impl CloudSyncBridge {
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             in_memory_credentials: false,
             in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         })))
+    }
+
+    pub fn set_remote_lifecycle(
+        &self,
+        launch_mode: impl Into<String>,
+        on_restart: Option<RemoteRestartHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.launch_mode = launch_mode.into();
+        guard.on_restart = on_restart;
+    }
+
+    pub fn set_remote_upgrade_hook(
+        &self,
+        hook: Option<PrepareManagedUpgradeHook>,
+        cli_version: Option<String>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.prepare_upgrade = hook;
+        guard.cli_version = cli_version;
+    }
+
+    pub fn set_remote_upgrade_status_hooks(
+        &self,
+        read_status: Option<ReadDaemonUpdateStatusHook>,
+        record_phase: Option<RecordUpgradePhaseHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.read_upgrade_status = read_status;
+        guard.record_upgrade_phase = record_phase;
     }
 
     /// Attaches an [`E2eeWorkspaceAccessProvider`] so encrypted workspaces route CRDT + Roost `:sh:`
@@ -390,6 +427,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             self.data_dir.clone(),
             self.in_memory_credentials,
             self.in_memory_reloader.clone(),
+            Arc::clone(&self.remote_lifecycle),
         );
         let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
         let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);

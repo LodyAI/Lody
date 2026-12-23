@@ -89,7 +89,8 @@ pub use lody_ports::{
     PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
     PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
-    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
+    ProjectFileReadResult, ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider,
+    ProjectHistoryRequest, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
     RemoteCloudDiagnostics, RemoteMachinePresence, RemoteRegistrationState, RemoteSyncBridge,
     RemoteSyncContext, RemoteSyncHandle, RemoteWorkspaceDiagnostic, ResolveLocalAttachmentRequest,
@@ -582,6 +583,10 @@ pub enum AppQuery {
         local_project_id: Option<LocalProjectId>,
         root_path: Option<PathBuf>,
     },
+    ProbeLocalProjectMember {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
+    },
     ListProjectBranches {
         workspace_id: WorkspaceId,
         local_project_id: Option<LocalProjectId>,
@@ -625,6 +630,8 @@ pub enum AppQuery {
     ListGlobalSkills {
         home_dir: PathBuf,
         known_fingerprint: Option<String>,
+        data_dir: Option<PathBuf>,
+        magpie_gateway_url: Option<String>,
     },
     ListWorktreeFiles {
         workspace_id: WorkspaceId,
@@ -738,6 +745,7 @@ impl AppQuery {
     pub fn target_workspace(&self) -> Option<&WorkspaceId> {
         match self {
             Self::InspectProjectGitSummary { workspace_id, .. }
+            | Self::ProbeLocalProjectMember { workspace_id, .. }
             | Self::PreflightProjectRemoval { workspace_id, .. }
             | Self::ListWorkspaceProjects { workspace_id }
             | Self::ListProjectBranches { workspace_id, .. }
@@ -855,6 +863,7 @@ pub enum AppResponse {
         projects: Vec<LocalProjectRecord>,
     },
     ProjectGitSummary(LocalProjectGitSummary),
+    ProjectLocalMemberProbe(lody_ports::ProjectLocalMemberProbe),
     ProjectBranchesListed(BranchListPage),
     ProjectBranchCheckedOut(CheckoutBranchOutcome),
     ProjectFilesSearched(FileSearchResult),
@@ -1375,6 +1384,7 @@ pub trait ApplicationService: Send + Sync {
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
@@ -1395,6 +1405,21 @@ pub trait ApplicationService: Send + Sync {
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
     }
+    fn list_machine_pi_extensions(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _config_id: Option<&str>,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("piExtensions"))
+    }
+    fn proxy_remote_machine_rpc(
+        &self,
+        _input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("machineRpcProxy"))
+    }
+    fn refresh_local_project_git_metadata(&self) {}
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
@@ -1406,6 +1431,16 @@ pub trait ApplicationService: Send + Sync {
         _auth: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("cloudProviderCheck"))
+    }
+    /// Handles `machine/memory` RPCs (local, E2EE, or relayed over plaintext Streams).
+    fn memory_provider_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _relayed: bool,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("memoryProviders"))
     }
     fn refresh_acp_capabilities(
         &self,
@@ -1482,6 +1517,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<String> {
         Ok("not-owned".to_string())
     }
+    fn dispatch_session_turn_with_origin(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn: LoroPendingUserTurn,
+        _input_origin: Option<&str>,
+    ) -> PortResult<String> {
+        self.dispatch_session_turn(caller, workspace_id, session_id, turn)
+    }
     /// Handles a daemon `session/steer` RPC with optional Roost recovery ownership.
     fn steer_session_rpc(
         &self,
@@ -1516,6 +1561,9 @@ pub trait ApplicationService: Send + Sync {
     }
     /// `session/fork` service; `None` answers every fork with `FORK_UNAVAILABLE`.
     fn session_fork(&self) -> Option<Arc<dyn SessionForkPort>> {
+        None
+    }
+    fn project_history(&self) -> Option<Arc<dyn ProjectHistoryPort>> {
         None
     }
     fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {
@@ -1644,7 +1692,19 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
-    /// Ordinary cloud control after request-bound authorization by the sync bridge.
+    /// Verifies whether `requester_user_id` may access `session_id` on this machine, passing
+    /// the session's `local_project_id` when present (matching TS `verifySessionMachineAccess`).
+    fn verify_session_machine_access(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _requester_user_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// JSON session controls (cancel, steer, withdraw, terminate, edit-and-resend) for a
+    /// caller the transport already authorized.
     fn verified_session_control(
         &self,
         _caller: &VerifiedPrincipal,
@@ -1703,6 +1763,27 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
+    /// Runs one `sorbet/*` machine RPC against this machine's Sorbet store.
+    fn control_sorbet(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("sorbetControl"))
+    }
+
+    /// Executes machine-scoped Git host control operations (`machine/git-host-control`).
+    fn control_machine_git_host(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("gitHostControl"))
+    }
+
     /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
     fn today_read(
         &self,
@@ -1723,6 +1804,40 @@ pub trait ApplicationService: Send + Sync {
         _args: Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("lody_today_edit"))
+    }
+
+    /// Dispatches a `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+
+    /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _machine_owner: bool,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+    /// Dispatches a local CLI `POST /plugin/control` request through the lazy plugin worker.
+    fn plugin_control_http(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _body: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
     }
 
     /// Submits concise product feedback from an MCP agent session (`lody_feedback`).
@@ -1747,6 +1862,28 @@ pub trait ApplicationService: Send + Sync {
         _command: Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("lody_simulator_preview"))
+    }
+
+    /// Handles `ios-simulator/control` and `ios-simulator/agent-control` RPCs.
+    fn ios_simulator_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+        _path: DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("iosSimulator"))
+    }
+
+    /// Handles `android-emulator/control` and `android-emulator/agent-control` RPCs.
+    fn android_emulator_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+        _path: DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("androidEmulator"))
     }
 
     /// Proposes a schedule with optional `destination` and `target` routing fields.
@@ -1783,6 +1920,16 @@ pub trait ApplicationService: Send + Sync {
         }
     }
 
+    /// Lists local builtin DeepSeek Harness (`deepseek`) agent configs across mounted workspaces
+    /// for `machine/dsh-providers`, returning `(id, name)` sorted by name then id.
+    fn list_dsh_providers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     /// Handles extended Code Collab and File Preview v3 RPCs (`file/list-dir`, `file/preview`,
     /// `file/download-chunk`, `code-collab/open-{current,all-changes,turn}-diff`).
     fn code_collab_extended_rpc(
@@ -1795,4 +1942,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("codeCollabRpc"))
     }
+}
+
+/// Explicit caller transport path for device preview RPCs (`ios-simulator/*`, `android-emulator/*`).
+/// Callers must pass this explicitly rather than inferring authority from request payload fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePreviewCallerPath {
+    /// Local host (`/machine-rpc` or MCP tool).
+    Local { from_agent: bool },
+    /// Plaintext remote Streams RPC; requires a verified `proof` from the control plane.
+    PlaintextRemote,
+    /// Encrypted E2EE gateway RPC; already authorized by the E2EE gateway.
+    EncryptedRemote,
 }

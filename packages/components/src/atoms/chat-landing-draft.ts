@@ -10,7 +10,14 @@ import {
 } from '@/lib/acp-session-config-selection';
 import { atom } from 'jotai';
 import { atomFamily } from 'jotai/utils';
-import type { AgentRoleId, SessionFilePayload, SessionId, SessionImagePayload } from '@lody/shared';
+import {
+  SESSION_FILE_MAX_COUNT,
+  type AgentRoleId,
+  type ForkedConversationContext,
+  type SessionFilePayload,
+  type SessionId,
+  type SessionImagePayload,
+} from '@lody/shared';
 import type { SessionFileTransferPhase } from '@/lib/session-file-upload';
 
 /**
@@ -57,6 +64,8 @@ export type PendingFile = {
   progress: number;
   error?: string;
   uploaded?: SessionFilePayload;
+  /** Set on the one file holding a conversation the next Session forks as text. */
+  forkContext?: ForkedConversationContext;
   localAttachment?: Extract<import('@lody/shared').SessionInputBlock, { type: 'local_attachment' }>;
   abort?: AbortController;
 };
@@ -101,6 +110,39 @@ export const chatLandingPendingImagesAtomFamily = atomFamily((_draftKey: string)
 
 export const chatLandingPendingFilesAtomFamily = atomFamily((_draftKey: string) =>
   atom<PendingFile[]>([])
+);
+
+/** Draft key of a landing that must show its composer; mobile keeps it in a sheet. */
+export const chatLandingOpenRequestAtom = atom<string | null>(null);
+
+/**
+ * Attach a forked conversation to a landing draft. A new Session forks from one
+ * conversation, so this replaces an earlier fork and keeps everything else the
+ * user has drafted. Returns false when the draft has no room for another file.
+ */
+export const attachForkedConversationAtom = atom(
+  null,
+  (
+    get,
+    set,
+    fork: { draftKey: string; localId: string; file: File; context: ForkedConversationContext }
+  ): boolean => {
+    const filesAtom = chatLandingPendingFilesAtomFamily(fork.draftKey);
+    const others = get(filesAtom).filter((entry) => !entry.forkContext);
+    if (others.length >= SESSION_FILE_MAX_COUNT) return false;
+    set(filesAtom, [
+      {
+        localId: fork.localId,
+        file: fork.file,
+        status: 'draft',
+        progress: 0,
+        forkContext: fork.context,
+      },
+      ...others,
+    ]);
+    set(chatLandingOpenRequestAtom, fork.draftKey);
+    return true;
+  }
 );
 
 export const chatLandingDraftSessionIdAtomFamily = atomFamily((_draftKey: string) =>

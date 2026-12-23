@@ -13,6 +13,7 @@ import {
 import {
   recoveryFetchEnvelope,
   recoveryWorkspaceStatus,
+  type OwnRecoveryRevocation,
   type RecoveryVaultMethodsSummary,
   type RecoveryWorkspaceStatus,
   type VaultReplacementWorkspace,
@@ -734,7 +735,7 @@ export function makeRecoveryWorkspaces(options: RecoveryWorkspacesOptions) {
   ): Effect.Effect<
     readonly {
       readonly name: string;
-      readonly revokeOwnRecoveryDevice: () => Effect.Effect<{ readonly outcome: string }, unknown>;
+      readonly revokeOwnRecoveryDevice: () => Effect.Effect<OwnRecoveryRevocation, unknown>;
     }[],
     unknown
   > =>

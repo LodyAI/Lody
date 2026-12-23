@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   developerModeEnabledAtom,
@@ -20,6 +20,7 @@ import { PlatformContext } from '@lody/platform/react';
 import { useVisibleSettingsTabs } from '../src/components/settings/settings-tabs';
 import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 import { initI18n } from '../src/i18n';
+import { setElectronIpcBridgeOverride } from '../src/lib/electron-ipc-client';
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -88,6 +89,8 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  setElectronIpcBridgeOverride(null);
+  vi.unstubAllGlobals();
 });
 
 describe('MobileAboutSettings developer mode', () => {
@@ -209,6 +212,43 @@ describe('MobileAboutSettings developer mode', () => {
 
     expect(store.get(inboxFeatureEnabledAtom)).toBe(true);
     expect(switchLabelled('Inbox')?.getAttribute('aria-checked')).toBe('true');
+  });
+
+  it('ignores Electron runtime version from updater and surfaces Runtime diagnostics under Developer mode', async () => {
+    vi.stubGlobal('__APP_VERSION__', '0.113.1');
+    vi.stubGlobal('__LODY_ELECTRON__', true);
+    vi.stubGlobal('__LODY_PLATFORM__', {
+      os: 'darwin',
+      homeDir: '/Users/dev',
+      electronVersion: '44.12.1',
+      chromiumVersion: '134.0.6998.205',
+    });
+    setElectronIpcBridgeOverride({
+      async invoke(channel) {
+        if (channel === 'updater.getState') {
+          return {
+            phase: 'disabled',
+            currentVersion: '44.12.1',
+            disabledReason: 'updater_disabled_in_dev',
+          };
+        }
+        return { ok: true };
+      },
+    });
+
+    const store = createStore();
+    render(store);
+    await act(async () => {});
+
+    expect(container.textContent).toContain('0.113.1');
+    expect(container.textContent).not.toContain('44.12.1');
+    expect(container.textContent).not.toContain('Runtime');
+
+    for (let i = 0; i < 7; i += 1) act(() => revealRow().click());
+    act(() => switchLabelled('Developer mode')?.click());
+
+    expect(container.textContent).toContain('Runtime');
+    expect(container.textContent).toContain('Electron 44.12.1 · Chromium 134.0.6998.205');
   });
 });
 

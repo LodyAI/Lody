@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 use crate::code_collab::{
     CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
     CodeCollabOpenTextOk, CodeCollabRpcError, CodeCollabRpcResult, CodeCollabSearchFilesOk,
@@ -38,6 +39,15 @@ pub struct InstalledArtifact {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpRuntimeUpdate {
+    pub target_version: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpBinaryStatus {
     pub agent_type: String,
     pub status: String,
@@ -45,6 +55,8 @@ pub struct AcpBinaryStatus {
     pub install_path: Option<String>,
     pub platform_arch: Option<String>,
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_update: Option<AcpRuntimeUpdate>,
     pub current: Option<String>,
     pub required: Option<String>,
     pub error: Option<String>,
@@ -321,6 +333,23 @@ pub struct AcpAuthenticateOutcome {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiExtensionEntry {
+    pub path: String,
+    pub name: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiExtensionDiscovery {
+    pub version: u32,
+    pub agent_dir: String,
+    pub extensions: Vec<PiExtensionEntry>,
+    pub warnings: Vec<String>,
+}
+
 pub trait ArtifactRegistryPort: Send + Sync {
     /// Only accept remote launches present in the bundled launch catalog.
     fn is_builtin(&self, _agent: &str) -> bool {
@@ -337,6 +366,7 @@ pub trait ArtifactRegistryPort: Send + Sync {
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
@@ -356,6 +386,33 @@ pub trait ArtifactRegistryPort: Send + Sync {
             version: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
+    }
+
+    fn acp_binary_install_cancellable(
+        &self,
+        agent_type: &str,
+        _cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        self.acp_binary_install(agent_type, on_progress)
+    }
+
+    /// Returns `(runtime_name, target_version)` for each already-installed
+    /// managed runtime whose pinned manifest version is newer and host-compatible.
+    fn list_available_managed_runtime_updates(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Removes superseded cached versions for a managed runtime while keeping
+    /// the pinned target, current installation, most-recent reusable fallback,
+    /// repair trees (`.gen-*`), and unreadable directories intact.
+    fn prune_superseded_managed_runtime_versions(&self, _agent_type: &str) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Best-effort startup cache cleanup across all managed runtimes.
+    fn prepare_managed_runtime_cache(&self) -> PortResult<()> {
+        Ok(())
     }
 
     fn probe_acp_capabilities(
@@ -383,6 +440,17 @@ pub trait ArtifactRegistryPort: Send + Sync {
         _mcp_mounts: Vec<McpServerMount>,
     ) -> PortResult<AcpSpawnSpec> {
         Err(PortError::capability_unavailable("acpLaunchResolver"))
+    }
+
+    fn pi_extensions_supported(&self) -> bool {
+        false
+    }
+
+    fn discover_pi_extensions(
+        &self,
+        _provider_env: Option<&BTreeMap<String, String>>,
+    ) -> PortResult<PiExtensionDiscovery> {
+        Err(PortError::capability_unavailable("piExtensions"))
     }
 }
 
@@ -609,6 +677,9 @@ pub enum AcpInboundEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
+    SubagentEvent {
+        event: Value,
+    },
     PromptFinished {
         stop_reason: String,
     },
@@ -751,6 +822,22 @@ pub trait AcpLauncherPort: Send + Sync {
     ) -> PortResult<AcpSessionArchiveOutcome> {
         Ok(AcpSessionArchiveOutcome::Unsupported)
     }
+    /// Lists the conversations the agent stored for `spec.cwd`.
+    fn list_history_sessions(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        Err(PortError::capability_unavailable("agentHistory"))
+    }
+    /// Replays one stored conversation without continuing it.
+    fn read_history_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        Err(PortError::capability_unavailable("agentHistory"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -764,11 +851,33 @@ pub struct WorktreeLease {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitHostInstanceDescriptor {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRepoRef {
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalProjectGitSummary {
     pub git: bool,
     pub current_branch: Option<String>,
     pub default_branch: Option<String>,
     pub github_repo_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_repo: Option<RemoteRepoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmatched_remote_host: Option<String>,
 }
 
 impl LocalProjectGitSummary {
@@ -778,6 +887,8 @@ impl LocalProjectGitSummary {
             current_branch: None,
             default_branch: None,
             github_repo_full_name: None,
+            remote_repo: None,
+            unmatched_remote_host: None,
         }
     }
 }
@@ -1012,6 +1123,17 @@ pub struct ProjectSkillsListing {
 pub struct GithubCheckout {
     pub repository: String,
     pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
+}
+
+/// Secret-free origin URL plus an isolated git environment scoped to one GitLab instance.
+pub struct GitLabCheckout {
+    pub repo_id: String,
+    pub clone_url: String,
+    pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
 }
 
 pub trait WorktreePort: Send + Sync {
@@ -1043,6 +1165,16 @@ pub trait WorktreePort: Send + Sync {
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("githubPrivateCheckout"))
     }
+    /// Managed GitLab checkout with host-scoped env config entries and a secret-free origin URL.
+    fn checkout_gitlab(
+        &self,
+        _checkout: GitLabCheckout,
+        _session: &SessionId,
+        _base: Option<&str>,
+        _restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        Err(PortError::capability_unavailable("gitlabCheckout"))
+    }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
@@ -1050,6 +1182,13 @@ pub trait WorktreePort: Send + Sync {
     }
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        _git_hosts: &[GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        self.inspect_git_summary(root)
     }
     fn probe_local_project_member(&self, _root: &Path) -> ProjectLocalMemberProbe {
         ProjectLocalMemberProbe::non_git()
@@ -1151,6 +1290,8 @@ pub trait WorktreePort: Send + Sync {
         &self,
         _home_dir: &Path,
         _known_fingerprint: Option<&str>,
+        _data_dir: Option<&Path>,
+        _magpie_gateway_url: Option<&str>,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),
@@ -1648,3 +1789,106 @@ pub const CHILD_CREDENTIAL_ENV_BLOCKLIST: [&str; 14] = [
     "GH_TOKEN",
     "GITHUB_TOKEN",
 ];
+
+/// Legacy launch guard sentinels matching `packages/shared/src/agent-account-profile.ts`
+/// and `packages/shared/src/codex-auth-profile.ts`.
+pub const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD: &str = "\0lody-account-profile-v1";
+pub const CODEX_PROFILE_LEGACY_LAUNCH_GUARD: &str = "\0lody-codex-profile-v1";
+
+enum LegacyGuardKind {
+    RuntimeOverride(&'static str, &'static str),
+    Env(&'static str, &'static str),
+}
+
+fn managed_profile_legacy_guard(raw: &Value) -> Option<LegacyGuardKind> {
+    if raw.get("codexAuth").is_some_and(|v| !v.is_null()) {
+        return Some(LegacyGuardKind::RuntimeOverride(
+            "codexPath",
+            CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
+        ));
+    }
+    if raw.get("accountProfile").is_some_and(|v| !v.is_null()) {
+        return match raw.get("agentType").and_then(Value::as_str) {
+            Some("claude") => Some(LegacyGuardKind::RuntimeOverride(
+                "claudeCodeExecutable",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            Some("grok") => Some(LegacyGuardKind::RuntimeOverride(
+                "grokPath",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            Some("minimax") => Some(LegacyGuardKind::Env(
+                "MINIMAX_CODE_PATH",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Strips TS `encodeAgentAccountProfileConfig` legacy launch guards when reading a raw
+/// provider config row, matching `stripManagedProfileLegacyGuards`.
+pub fn strip_managed_profile_legacy_guards(raw: &Value) -> Value {
+    let Some(guard) = managed_profile_legacy_guard(raw) else {
+        return raw.clone();
+    };
+    let mut out = raw.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    match guard {
+        LegacyGuardKind::RuntimeOverride(key, sentinel) => {
+            if let Some(ro) = obj
+                .get_mut("runtimeOverrides")
+                .and_then(Value::as_object_mut)
+                && ro.get(key).and_then(Value::as_str) == Some(sentinel)
+            {
+                ro.remove(key);
+                if ro.is_empty() {
+                    obj.remove("runtimeOverrides");
+                }
+            }
+        }
+        LegacyGuardKind::Env(key, sentinel) => {
+            if let Some(env) = obj.get_mut("env").and_then(Value::as_object_mut)
+                && env.get(key).and_then(Value::as_str) == Some(sentinel)
+            {
+                env.remove(key);
+            }
+        }
+    }
+    out
+}
+
+/// Encodes legacy launch guards onto a persisted provider config row so older clients
+/// refuse to launch an isolated account on the default account, matching
+/// `encodeAgentAccountProfileConfig`.
+pub fn encode_managed_profile_legacy_guards(raw: &Value) -> Value {
+    let Some(guard) = managed_profile_legacy_guard(raw) else {
+        return raw.clone();
+    };
+    let mut out = raw.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    match guard {
+        LegacyGuardKind::RuntimeOverride(key, sentinel) => {
+            let ro = obj
+                .entry("runtimeOverrides")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = ro.as_object_mut() {
+                map.insert(key.to_string(), Value::String(sentinel.to_string()));
+            }
+        }
+        LegacyGuardKind::Env(key, sentinel) => {
+            let env = obj
+                .entry("env")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = env.as_object_mut() {
+                map.insert(key.to_string(), Value::String(sentinel.to_string()));
+            }
+        }
+    }
+    out
+}

@@ -16,7 +16,8 @@ authentication flows, and launch resolution for Rust Lody.
   codes via `to_string()`.
 - `sorbet` launch resolution only provides the connector launch spec; internal
   control and credential/provider management remain exclusively behind
-  `SorbetControlPort`.
+  `SorbetControlPort`. `NodeSorbetControl` must never read or write Sorbet's
+  files itself; it goes through Sorbet's control library or service.
 
 ## Launch and quirks invariants
 

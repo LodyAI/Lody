@@ -208,6 +208,7 @@ export function useKeyboardNavigation(): void {
           title: t(`commands.session.switchToVisible${slot}`, `Switch to Session ${slot}`),
           category: 'Navigation',
           keybindings: getCommandKeybindings(id),
+          paletteVisibility: 'searchOnly',
           when: () => canNavigateToVisibleSlotRef.current(slot),
           run: () => navigateToVisibleSlotRef.current(slot),
         })

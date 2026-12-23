@@ -66,6 +66,7 @@ function ForkTrigger({
         onOpenChange={setOpen}
         worktreeAvailability={worktreeAvailability}
         nativeForkAvailable={nativeForkAvailable}
+        onForkAsText={() => setLastChoice('forked as text')}
         onCopyContext={() => setLastChoice('copied')}
         onSelect={(destination) => setLastChoice(destination)}
       >
@@ -96,7 +97,8 @@ export const CheckingGit: Story = {
   args: { worktreeAvailability: 'checking' },
 };
 
-export const CopyOnly: Story = {
+/** An agent without a native fork still offers the two text forms. */
+export const TextOnly: Story = {
   args: { nativeForkAvailable: false, worktreeAvailability: 'hidden' },
 };
 

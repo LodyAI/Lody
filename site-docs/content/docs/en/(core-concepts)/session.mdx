@@ -26,6 +26,7 @@ Lody offers several ways to branch work, add parallel views, or bring someone el
 | --- | --- | --- | --- |
 | **Fork to new tab** | Yes (up to that reply) | Yes (same uncommitted changes) | Trying an alternative prompt or follow-up on the current edits |
 | **Fork to new worktree** | Yes (up to that reply) | No (fresh worktree from `HEAD`) | Exploring a divergent implementation without touching current files |
+| **Fork as text** | Yes, as text (up to that message) | You choose the project | Continuing with a different Agent, project, or machine |
 | **Edit in a New Tab** | Yes (up to previous reply) | Yes (same current files) | Rewriting an earlier prompt while keeping the original thread intact |
 | **Side Chat** | Yes (latest eligible reply) | Yes (same directory) | Asking a quick review or explanation question beside the main chat |
 | **Child Chat Tab (`+`)** | Fresh conversation | Yes (same worktree & files) | Running a second Agent Role (e.g., reviewer) on the same live edits |
@@ -42,6 +43,7 @@ When the active Agent supports native session forking, the latest completed Agen
   - **Fork to new worktree:** creates an independent session in a fresh worktree checked out from the latest committed `HEAD` (uncommitted and untracked files remain on the source).
   - If **Fork to new worktree** is not offered, forking stays on the current workspace. Side Chat always uses the shared workspace.
 - **Edit in a new tab:** On an earlier plain-text prompt you sent, open the fork menu and choose **Edit in a new tab** when available. The new tab keeps history up to the preceding reply and preloads your prompt as an editable draft; sending leaves the original thread untouched while both tabs share current files.
+- **Fork as text (any Agent):** open the fork menu under any message and choose **Fork conversation as text**. The new-conversation page opens with the history up to that message attached as **Fork this conversation**, with its name and approximate token count. Pick a different project, machine, Agent, or model, add your own message and files, then send; remove the attachment to stop forking. The new session links back to its source. File changes are not carried over, and anyone who can read the new session can read the attached history.
 
 ## Session tabs, side panels & detached windows
 

@@ -49,7 +49,7 @@ test('Browser Preview stories render, complete their interactions and expose rec
           ).__STORYBOOK_PREVIEW__;
           return preview?.currentRender?.phase === 'finished';
         });
-        await expect(page.locator('#storybook-root input')).toBeVisible();
+        await expect(page.locator('#storybook-root input').first()).toBeVisible();
         if (/--(machine-offline|owner-required|archived-session)$/.test(id)) {
           await expect(page.getByRole('button', { name: 'Restore preview' })).toBeDisabled();
         }
