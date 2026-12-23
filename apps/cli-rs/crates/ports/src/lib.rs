@@ -43,10 +43,11 @@ pub use backend::{
     CANONICAL_LODY_CLOUD_ORIGIN, CloudMachineWakeDecision, CloudMachineWakeRequest,
     CloudScheduleAlarmDeleteRequest, CloudScheduleAlarmDeleteResult,
     CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
-    ControlPlanePort, E2eeControlPort, EntitlementPort, EntitlementStatus, IceServerConfig,
-    IrohRelaySet, MachineAccessCheck, MachineAccessDecision, PullRequestAssociation,
-    ScmProviderKind, ScmProviderPort, ScmRepoCredential, SessionUsageReport, StreamsSyncToken,
-    TunnelProviderPort, UsageReportingPort, WellKnownDiscoveryDocument,
+    ControlPlanePort, E2eeControlPort, EntitlementPort, EntitlementStatus,
+    GithubCredentialCandidate, IceServerConfig, IrohRelaySet, MachineAccessCheck,
+    MachineAccessDecision, PullRequestAssociation, ScmProviderKind, ScmProviderPort,
+    ScmRepoCredential, SessionUsageReport, StreamsSyncToken, TunnelProviderPort,
+    UsageReportingPort, WellKnownDiscoveryDocument, WorkspaceUserProfile,
     derive_recovery_service_locator,
 };
 pub use code_collab::{

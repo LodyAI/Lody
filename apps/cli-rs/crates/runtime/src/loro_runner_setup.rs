@@ -25,7 +25,9 @@ impl DaemonRuntime {
         .with_data_dir(self.project_catalog_data_dir.clone())
         .with_diff_stats(Arc::clone(&self.diff_stats))
         .with_local_e2ee_control(Arc::clone(&self.local_e2ee_control))
-        .with_tonbo_hold(Arc::clone(&self.tonbo_hold));
+        .with_tonbo_hold(Arc::clone(&self.tonbo_hold))
+        .with_git_identity_cache(Arc::clone(&self.git_identity_cache))
+        .with_git_cred_brokers(Arc::clone(&self.git_cred_brokers));
         runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
         // Weak: the data plane holds the sampler.
         let (slots, data_plane) = (Arc::downgrade(&runner.slots), Arc::downgrade(&dp_for_hook));

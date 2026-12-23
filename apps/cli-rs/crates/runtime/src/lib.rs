@@ -21,6 +21,9 @@ mod delivery_runner_tests;
 pub(crate) mod e2ee_acp_interaction;
 pub mod e2ee_gateway;
 mod finalize_runner;
+pub mod gh_shim;
+pub mod git_credential_broker;
+pub mod git_identity;
 pub mod github_poller;
 pub mod gitlab_mr_poller;
 pub mod history_import;
@@ -71,6 +74,7 @@ pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
+mod prompt_provenance;
 pub mod pty;
 mod rate_limits;
 mod remote_read_sync;
@@ -277,6 +281,8 @@ pub struct DaemonRuntime {
     gh_token_cache: AmbientGhTokenCache,
     pub(crate) provider_quota_updates: rate_limits::ProviderQuotaRevisions,
     pub(crate) gitlab_mr_poller: Arc<gitlab_mr_poller::GitLabMrPollerClient>,
+    pub(crate) git_identity_cache: Arc<git_identity::GitIdentityCache>,
+    pub(crate) git_cred_brokers: Arc<git_credential_broker::WorkspaceBrokerRegistry>,
     pub(crate) refreshed_project_git_workspaces:
         Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
     settling_timeout: Duration,
@@ -414,6 +420,8 @@ impl DaemonRuntime {
             fallback_dispatch_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             gh_token_cache: Arc::new(parking_lot::Mutex::new(None)),
             gitlab_mr_poller: Arc::new(gitlab_mr_poller::GitLabMrPollerClient::default()),
+            git_identity_cache: Arc::new(git_identity::GitIdentityCache::default()),
+            git_cred_brokers: Arc::new(git_credential_broker::WorkspaceBrokerRegistry::default()),
             refreshed_project_git_workspaces: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashSet::new(),
             )),
@@ -656,6 +664,27 @@ impl DaemonRuntime {
                 Ok(WorkspaceSecurityMode::Plaintext)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn ensure_connected_member_plaintext_workspace(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        if !matches!(caller, VerifiedPrincipal::ConnectedMember { .. }) {
+            return Ok(());
+        }
+        match self.resolve_workspace_mode(workspace_id) {
+            Ok(WorkspaceSecurityMode::Plaintext) => Ok(()),
+            Ok(WorkspaceSecurityMode::Encrypted { .. }) => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+            )),
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "WORKSPACE_SECURITY_MODE_UNKNOWN",
+            )),
         }
     }
 
@@ -1638,6 +1667,7 @@ impl DaemonRuntime {
                 session_id,
                 decision,
             } => {
+                self.ensure_connected_member_plaintext_workspace(caller, &workspace_id)?;
                 let request_id = decision.request_id.clone();
                 self.tonbo_hold.mark_activity("permission-resolved");
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
@@ -2189,9 +2219,39 @@ impl DaemonRuntime {
                 cols,
                 rows,
             } => {
-                let cwd = self.resolve_terminal_cwd(&session_id).await?;
+                let (cwd, target_meta) = self.resolve_terminal_target(&session_id).await?;
                 let (shell_program, shell_args) = self.deps.shell_command.clone();
-                let env = (self.deps.terminal_env_builder)(&session_id.0);
+                let mut env = (self.deps.terminal_env_builder)(&session_id.0);
+                let patch = match self.git_identity_cache.session_patch(&session_id.0) {
+                    Some(cached) => cached,
+                    None => match (target_meta, &self.data_plane) {
+                        (Some((ws, meta)), Some(dp)) => {
+                            let workspace_encrypted = !matches!(
+                                self.deps.engine.read_workspace_security_mode(&ws),
+                                Ok(WorkspaceSecurityMode::Plaintext)
+                            );
+                            let patch = git_identity::resolve_session_git_identity_patch(
+                                &self.git_identity_cache,
+                                &self.deps.clock,
+                                dp,
+                                self.deps.backend.as_ref(),
+                                self.project_catalog_data_dir.as_deref(),
+                                &ws,
+                                meta.owner_user_id.as_deref(),
+                                workspace_encrypted,
+                                Some(&cwd),
+                            )
+                            .await;
+                            self.git_identity_cache
+                                .record_session_patch(&session_id.0, patch.clone());
+                            patch
+                        }
+                        _ => git_identity::GitIdentityEnvPatch::from_identity(
+                            &git_identity::resolve_session_git_identity(None, false, None, None),
+                        ),
+                    },
+                };
+                patch.apply_to_map(&mut env);
                 let out = self.deps.pty.open_terminal(TerminalOpenSpec {
                     session_id,
                     cwd,
@@ -2304,6 +2364,7 @@ impl DaemonRuntime {
             drop(tokio::time::timeout(budget, runner.shutdown()).await);
         }
         self.deps.pty.close_all_terminals();
+        self.git_cred_brokers.shutdown_all();
         let (drained, in_flight) = self.workspaces.write().drain_all();
         shutdown_drained_workspaces(&self.deps, drained, in_flight, budget).await;
         let root_scope = self.root_scope.lock().take();

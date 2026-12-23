@@ -63,8 +63,8 @@ pub(super) struct UnsealedWorkspaceCustody {
     pub(super) credential_hex: Zeroizing<String>,
     pub(super) secrets: NodeDeviceSecrets,
     pub(super) checkpoint: Option<([u8; 32], u64)>,
-    container: CustodyContainer,
-    dek: Zeroizing<[u8; 32]>,
+    pub(super) container: CustodyContainer,
+    pub(super) dek: Zeroizing<[u8; 32]>,
 }
 
 impl UnsealedWorkspaceCustody {
@@ -151,6 +151,16 @@ pub(super) async fn unseal_custody_blob(
     loaded: &GroupLocalState,
     open_secrets: bool,
 ) -> PortResult<RawUnsealedCustody> {
+    unseal_custody_blob_with_bridge(&engine.host_bridge, kek_ws, scope, loaded, open_secrets).await
+}
+
+pub(super) async fn unseal_custody_blob_with_bridge(
+    host_bridge: &std::sync::Arc<dyn crate::host_bridge::ClientHostBridge>,
+    kek_ws: &WorkspaceId,
+    scope: &CustodyScope,
+    loaded: &GroupLocalState,
+    open_secrets: bool,
+) -> PortResult<RawUnsealedCustody> {
     let container = CustodyContainer::decode(&loaded.custody_blob)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     if container.wiped {
@@ -160,11 +170,14 @@ pub(super) async fn unseal_custody_blob(
         ));
     }
     let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
-    let dek = engine
-        .kek_adapter(kek_ws, "lody-host-kek")
-        .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
-        .await
-        .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
+    let dek = crate::e2ee_adapter::HostBridgeKekAdapter::new(
+        std::sync::Arc::clone(host_bridge),
+        kek_ws.0.clone(),
+        "lody-host-kek",
+    )
+    .unwrap_kek(&container.key_id, &aad, &container.wrapped_dek)
+    .await
+    .map_err(|e| map_runtime_err(&RuntimeError::Kek(e)))?;
 
     let credential_hex = container
         .encrypted_credential_blob

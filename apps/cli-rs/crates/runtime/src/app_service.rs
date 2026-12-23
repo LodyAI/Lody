@@ -87,6 +87,7 @@ impl ApplicationService for DaemonRuntime {
         method: &str,
         params: Value,
     ) -> PortResult<Value> {
+        self.ensure_connected_member_plaintext_workspace(caller, ws)?;
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
             "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
@@ -523,33 +524,32 @@ impl ApplicationService for DaemonRuntime {
 
     fn dispatch_session_turn(
         &self,
-        _caller: &VerifiedPrincipal,
+        caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<String> {
-        self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
-        if let Some(runner) = &self.loro_runner {
-            return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
-        }
-        Ok("not-owned".to_string())
+        self.dispatch_session_turn_with_origin(caller, workspace_id, session_id, turn, None)
     }
 
     fn dispatch_session_turn_with_origin(
         &self,
-        _caller: &VerifiedPrincipal,
+        caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         turn: lody_ports::LoroPendingUserTurn,
         input_origin: Option<&str>,
     ) -> PortResult<String> {
         self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
+        let rpc_verified_e2ee = matches!(caller, VerifiedPrincipal::EncryptedMember { .. });
         if let Some(runner) = &self.loro_runner {
-            return runner.offer_rpc_turn_with_origin(
+            return runner.offer_rpc_turn_with_verification(
                 workspace_id,
                 &session_id.0,
                 turn,
                 input_origin,
+                rpc_verified_e2ee,
             );
         }
         Ok("not-owned".to_string())

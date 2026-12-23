@@ -17,6 +17,7 @@ mod desktop_reset;
 mod intent;
 mod lifecycle;
 mod member_admission;
+mod open_key_round;
 mod ops;
 mod pairing;
 mod pins;
@@ -178,7 +179,7 @@ pub struct LoroE2eeRuntimeEngine {
     pub(super) pre_logout_hook: RwLock<Option<PreLogoutHook>>,
     pub(super) last_unlocked_epoch: RwLock<BTreeMap<WorkspaceId, Option<u32>>>,
     pub(super) pins: WorkspaceModePins,
-    pub(super) workspaces: RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>,
+    pub(super) workspaces: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceE2eeSlot>>>,
     pub(super) pending_machine_offers:
         AsyncMutex<BTreeMap<String, pairing::PendingMachineOfferState>>,
     pub(super) pending_link_secrets: AsyncMutex<BTreeMap<String, ops::StoredLinkSecret>>,
@@ -189,14 +190,15 @@ pub struct LoroE2eeRuntimeEngine {
     cached_vault_state: AsyncMutex<Option<custody::PersistedVaultState>>,
     pub(super) cached_recovery_vault: AsyncMutex<Option<RecoveryVault>>,
     pub(super) seed_lock: AsyncMutex<()>,
-    pub(super) logout_gen: AtomicU64,
+    pub(super) logout_gen: Arc<AtomicU64>,
     pub(super) logout_in_progress: AtomicUsize,
     pub(super) last_bound_account_id: RwLock<Option<String>>,
     pub(super) pending_seed_delete_accounts: RwLock<BTreeSet<String>>,
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
-    pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>>>,
+    pub(super) desktop_readers: Arc<RwLock<open_key_round::ReadersMap>>,
+    open_key_rounds: Arc<open_key_round::OpenKeyRoundState>,
     pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
     pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
     pub(super) desktop_reset_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
@@ -255,7 +257,7 @@ impl LoroE2eeRuntimeEngine {
             pre_logout_hook: RwLock::new(None),
             last_unlocked_epoch: RwLock::new(BTreeMap::new()),
             pins: WorkspaceModePins::new(),
-            workspaces: RwLock::new(BTreeMap::new()),
+            workspaces: Arc::new(RwLock::new(BTreeMap::new())),
             pending_machine_offers: AsyncMutex::new(BTreeMap::new()),
             pending_link_secrets: AsyncMutex::new(BTreeMap::new()),
             pending_auto_pairs: AsyncMutex::new(BTreeMap::new()),
@@ -265,14 +267,15 @@ impl LoroE2eeRuntimeEngine {
             cached_vault_state: AsyncMutex::new(None),
             cached_recovery_vault: AsyncMutex::new(None),
             seed_lock: AsyncMutex::new(()),
-            logout_gen: AtomicU64::new(0),
+            logout_gen: Arc::new(AtomicU64::new(0)),
             logout_in_progress: AtomicUsize::new(0),
             last_bound_account_id: RwLock::new(None),
             pending_seed_delete_accounts: RwLock::new(BTreeSet::new()),
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
-            desktop_readers: RwLock::new(desktop_lifecycle::desktop_readers_map()),
+            desktop_readers: Arc::new(RwLock::new(desktop_lifecycle::desktop_readers_map())),
+            open_key_rounds: Arc::new(open_key_round::OpenKeyRoundState::new()),
             desktop_creation_locks: RwLock::new(BTreeMap::new()),
             desktop_workspace_locks: RwLock::new(BTreeMap::new()),
             desktop_reset_locks: RwLock::new(BTreeMap::new()),
@@ -487,6 +490,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         for (ws, _) in &mounted {
             self.mark_workspace_unlocked(ws, false);
         }
+        self.open_key_rounds.cancel_all();
         self.desktop_readers.write().clear();
         self.desktop_rpc_originals.write().clear();
         self.desktop_local_pairings.write().clear();

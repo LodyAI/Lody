@@ -39,7 +39,7 @@ pub use execution_intent::{
     canonical_intent_digest, canonical_intent_json, canonicalize_permission_response_prompt,
     format_ecma_number, has_unsafe_proto_key, is_js_whitespace, is_member_signable_input, js_trim,
     js_trim_start, permission_prompt_binding, permission_response_content, strip_mirror_metadata,
-    turn_execution_content,
+    turn_execution_content, turn_execution_input_value,
 };
 #[cfg(any(test, feature = "dev-custody"))]
 pub use machine_custody::DeterministicDevCustody;

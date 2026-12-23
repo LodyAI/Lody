@@ -486,6 +486,7 @@ pub(crate) async fn build_loro_prompt_blocks(
     .await
 }
 
+#[cfg(test)]
 pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     attachments: &Arc<dyn SessionAttachmentPort>,
     workspace_id: &WorkspaceId,
@@ -495,10 +496,49 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     machine_owner_user_id: Option<&str>,
     trusted_local_paths: &std::collections::BTreeSet<PathBuf>,
 ) -> PortResult<Vec<AcpPromptBlock>> {
+    build_loro_prompt_blocks_with_decorations(
+        attachments,
+        workspace_id,
+        session_id,
+        turn,
+        workspace_encrypted,
+        machine_owner_user_id,
+        trusted_local_paths,
+        &crate::prompt_provenance::TurnPromptDecorations::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn build_loro_prompt_blocks_with_decorations(
+    attachments: &Arc<dyn SessionAttachmentPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    turn: &LoroPendingUserTurn,
+    workspace_encrypted: bool,
+    machine_owner_user_id: Option<&str>,
+    trusted_local_paths: &std::collections::BTreeSet<PathBuf>,
+    decorations: &crate::prompt_provenance::TurnPromptDecorations,
+) -> PortResult<Vec<AcpPromptBlock>> {
     if turn.input_blocks.is_empty() {
-        return Ok(vec![AcpPromptBlock::Text {
-            text: turn.prompt.clone(),
-        }]);
+        let mut parts = Vec::new();
+        if let Some(header) = decorations.sender_header.as_deref() {
+            parts.push(header.to_owned());
+        }
+        if !turn.prompt.is_empty() {
+            parts.push(turn.prompt.clone());
+        }
+        let with_mentions = crate::prompt_provenance::append_issue_pr_mentions_to_prompt(
+            &parts.join("\n\n"),
+            decorations.issue_pr_mentions.as_ref(),
+        );
+        let text = if decorations.sender_header.is_some() || decorations.issue_pr_mentions.is_some()
+        {
+            with_mentions.trim().to_owned()
+        } else {
+            turn.prompt.clone()
+        };
+        return Ok(vec![AcpPromptBlock::Text { text }]);
     }
     let attachments = Arc::clone(attachments);
     let ws = workspace_id.clone();
@@ -508,6 +548,8 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
     let turn_user_id = turn.user_id.clone();
     let machine_owner = machine_owner_user_id.map(ToOwned::to_owned);
     let trusted_local_paths = trusted_local_paths.clone();
+    let sender_header = decorations.sender_header.clone();
+    let issue_pr_mentions = decorations.issue_pr_mentions.clone();
 
     tokio::task::spawn_blocking(move || -> PortResult<Vec<AcpPromptBlock>> {
         let mut local_attachment_blocks = Vec::new();
@@ -603,8 +645,14 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
             raw_text_parts
         };
 
-        let mut prefix_parts =
-            Vec::with_capacity(comment_ref_texts.len() + visual_annotation_ref_texts.len());
+        let mut prefix_parts = Vec::with_capacity(
+            usize::from(sender_header.is_some())
+                + comment_ref_texts.len()
+                + visual_annotation_ref_texts.len(),
+        );
+        if let Some(header) = sender_header {
+            prefix_parts.push(header);
+        }
         prefix_parts.extend(comment_ref_texts);
         prefix_parts.extend(visual_annotation_ref_texts);
 
@@ -612,7 +660,10 @@ pub(crate) async fn build_loro_prompt_blocks_with_trusted(
         all_text_parts.extend(prefix_parts.iter().cloned());
         all_text_parts.extend(text_parts.iter().cloned());
 
-        let untrimmed_text_prompt = all_text_parts.join("\n\n");
+        let untrimmed_text_prompt = crate::prompt_provenance::append_issue_pr_mentions_to_prompt(
+            &all_text_parts.join("\n\n"),
+            issue_pr_mentions.as_ref(),
+        );
         let text_prompt = untrimmed_text_prompt.trim();
 
         if let Some(interleaved) = try_interleave_inline_attachment_spans(

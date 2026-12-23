@@ -751,7 +751,7 @@ pub(crate) fn launch_acp_session_with_profile<F>(
     cwd: &Path,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
     profile: Option<&ResolvedManagedProfile>,
-    customize_spec: impl FnOnce(&mut lody_ports::AcpSpawnSpec),
+    customize_spec: impl FnOnce(&mut lody_ports::AcpSpawnSpec) -> PortResult<()>,
     launch_fn: F,
 ) -> PortResult<Box<dyn lody_ports::AcpSessionPort>>
 where
@@ -788,7 +788,7 @@ where
         .resolve_acp_launch_spec(&effective_cfg, cwd, mcp_mounts)?;
     let host_env = (deps.agent_env_builder)(&spec.command);
     spec.env = crate::acp_helpers::merge_agent_spawn_env(&effective_cfg, host_env, spec.env);
-    customize_spec(&mut spec);
+    customize_spec(&mut spec)?;
 
     let Some(p) = profile else {
         return launch_fn(&spec);

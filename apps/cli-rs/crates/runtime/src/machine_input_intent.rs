@@ -5,18 +5,50 @@
 
 use crate::DaemonRuntime;
 use crate::e2ee_gateway::e2ee_trust::ContinuationSourceTurn;
-use crate::e2ee_gateway::{E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort};
+use crate::e2ee_gateway::{
+    E2eeLedgerClaimStatus, E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort,
+    MachineAuthFailure,
+};
 use lody_core::{
     ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MachineExecutionAllowReason,
 };
 use lody_ports::{
-    DataPlaneSyncPort, EnginePort, LocalProjectId, MachineId, PortError, PortErrorKind, PortResult,
-    WorkspaceId, WorkspaceSecurityMode,
+    DataPlaneSyncPort, EnginePort, LocalProjectId, LoroPendingUserTurn, MachineId, PortError,
+    PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+pub(crate) const E2EE_REFUSAL_SIGNATURE_MISSING: &str = "e2ee_signature_missing: This encrypted turn has no signature, so it will not run. Send it again.";
+pub(crate) const E2EE_REFUSAL_SIGNATURE_INVALID: &str =
+    "e2ee_signature_invalid: This encrypted turn does not match its signature, so it will not run.";
+pub(crate) const E2EE_REFUSAL_MACHINE_NOT_SHARED: &str =
+    "e2ee_machine_not_shared: 机器或本地项目未共享，请联系机器所有者。";
+pub(crate) const E2EE_REFUSAL_MACHINE_NOT_MEMBER: &str = "e2ee_machine_not_member: This machine is no longer a member of this encrypted workspace, so it cannot run this turn.";
+pub(crate) const E2EE_REFUSAL_SENDER_NOT_AUTHORIZED: &str = "e2ee_sender_not_authorized: The sender is not authorized to run turns in this encrypted workspace now, so this turn will not run.";
+
+/// Structured decision for synced encrypted turn authorization, matching TS
+/// `makeVerifiedExecutionIntent` (`Authorized` / `PendingEvidence` / `Refused`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TurnAuthDecision {
+    Authorized {
+        requester_user_id: String,
+        signed_input: Option<Value>,
+    },
+    PendingEvidence,
+    Refused {
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
+impl TurnAuthDecision {
+    fn refused(code: &'static str, message: &'static str) -> Self {
+        Self::Refused { code, message }
+    }
+}
 
 /// Validated `derivedFrom` pointer matching TS `derivedFromSchema` (`{ sessionId, userTurnId }`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +83,7 @@ pub struct VerifiedStoredTurnIntent {
     pub is_self_device: bool,
     pub derived_from: Option<DerivationOriginRef>,
     pub schedule_run: Option<ScheduleRunRef>,
+    pub signed_input: Value,
 }
 
 fn is_hex_64(value: &str) -> bool {
@@ -165,9 +198,6 @@ pub fn verify_stored_turn_intent(
 
     let is_self_device =
         trust.local_machine_device_id(workspace_id)? == Some(record.signer_device_id);
-    if record.kind == IntentKind::MachineDerived && !is_self_device {
-        return Ok(None);
-    }
 
     let raw_derived_from = turn_entry.get("derivedFrom").filter(|v| !v.is_null());
     let derived_from = match raw_derived_from {
@@ -203,10 +233,15 @@ pub fn verify_stored_turn_intent(
     if device.revoked || device.is_recovery {
         return Ok(None);
     }
-    if !trust.verify_ledger_position(workspace_id, record.ledger_position, &record.ledger_head)? {
+    if trust.classify_ledger_claim(workspace_id, record.ledger_position, &record.ledger_head)?
+        == E2eeLedgerClaimStatus::Conflict
+    {
         return Ok(None);
     }
     let Some(input_config) = turn_entry.get("inputConfig").filter(|v| v.is_object()) else {
+        return Ok(None);
+    };
+    let Ok(signed_input) = lody_core::turn_execution_input_value(input_config) else {
         return Ok(None);
     };
     let Ok(content_digest) =
@@ -234,6 +269,7 @@ pub fn verify_stored_turn_intent(
         is_self_device,
         derived_from,
         schedule_run,
+        signed_input,
     }))
 }
 
@@ -295,16 +331,28 @@ fn read_user_turn_entry_sync(
                     .is_some_and(|id| id == user_turn_id)
         })
     };
-    data_plane
-        .read_loro_session_history_entries(workspace_id, session_id)
+    let is_roost = data_plane
+        .read_session_meta_fields_map(workspace_id, session_id)
         .ok()
-        .and_then(find_in)
-        .or_else(|| {
-            data_plane
-                .roost_read_raw_entries(workspace_id, session_id)
-                .ok()
-                .and_then(find_in)
+        .flatten()
+        .and_then(|fields| {
+            fields
+                .get("historyBackend")
+                .and_then(Value::as_str)
+                .map(|b| b == "roost")
         })
+        .unwrap_or(false);
+    if is_roost {
+        data_plane
+            .roost_read_raw_entries(workspace_id, session_id)
+            .ok()
+            .and_then(find_in)
+    } else {
+        data_plane
+            .read_loro_session_history_entries(workspace_id, session_id)
+            .ok()
+            .and_then(find_in)
+    }
 }
 
 async fn authorize_device_for_targets(
@@ -361,16 +409,17 @@ pub(crate) fn maybe_sign_machine_turn_input(
             "e2ee_signature_unavailable",
         )),
         WorkspaceSecurityMode::Encrypted { .. } => {
-            if target_machine_id != local_machine_id.0 {
+            if target_machine_id != local_machine_id.0 && derived_from.is_some() {
                 return Err(PortError::new(
                     PortErrorKind::Forbidden,
-                    "e2ee_machine_input_target_mismatch",
+                    "e2ee_derivation_cross_machine_unsupported",
                 ));
             }
+            let target_mid = MachineId(target_machine_id.to_owned());
             let digest = turn_execution_digest(input_config, derived_from, schedule_run)?;
             let encoded = trust.sign_machine_input(
                 workspace_id,
-                local_machine_id,
+                &target_mid,
                 session_id,
                 user_turn_id,
                 digest,
@@ -385,10 +434,324 @@ pub(crate) fn maybe_sign_machine_turn_input(
     }
 }
 
+async fn authorize_device_for_targets_typed(
+    gateway: &E2eeRemoteRpcGateway,
+    workspace_id: &WorkspaceId,
+    trust_state: &crate::e2ee_gateway::E2eeWorkspaceTrustState,
+    device: &E2eeLedgerDeviceRecord,
+    local_project_ids: &[LocalProjectId],
+) -> Result<MachineExecutionAllowReason, MachineAuthFailure> {
+    if local_project_ids.is_empty() {
+        return gateway
+            .authorize_turn_signer(workspace_id, trust_state, device, None)
+            .await;
+    }
+    let mut reason = MachineExecutionAllowReason::Owner;
+    for project_id in local_project_ids {
+        let project_reason = gateway
+            .authorize_turn_signer(workspace_id, trust_state, device, Some(project_id))
+            .await?;
+        if !matches!(project_reason, MachineExecutionAllowReason::Owner) {
+            reason = project_reason;
+        }
+    }
+    Ok(reason)
+}
+
+enum StoredTurnAuthStep {
+    Verified(Box<VerifiedStoredTurnIntent>),
+    PendingEvidence,
+    Refused {
+        code: &'static str,
+        message: &'static str,
+    },
+}
+
+fn classify_trust_read_err(err: &PortError) -> StoredTurnAuthStep {
+    if err.disposition() == lody_ports::ErrorDisposition::AuthRevoked {
+        StoredTurnAuthStep::Refused {
+            code: "e2ee_machine_not_member",
+            message: E2EE_REFUSAL_MACHINE_NOT_MEMBER,
+        }
+    } else {
+        StoredTurnAuthStep::PendingEvidence
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_stored_turn_intent_with_refresh(
+    trust: &dyn E2eeWorkspaceTrustPort,
+    workspace_id: &WorkspaceId,
+    mut trust_state: crate::e2ee_gateway::E2eeWorkspaceTrustState,
+    local_machine_id: &MachineId,
+    session_id: &str,
+    user_turn_id: &str,
+    turn_entry: &Value,
+    require_member_message: bool,
+    refreshed: &mut bool,
+) -> (
+    crate::e2ee_gateway::E2eeWorkspaceTrustState,
+    StoredTurnAuthStep,
+) {
+    let Some(encoded) = turn_entry
+        .get("e2eeIntent")
+        .or_else(|| turn_entry.get("e2ee_intent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_missing",
+                message: E2EE_REFUSAL_SIGNATURE_MISSING,
+            },
+        );
+    };
+    let Ok(record) = ExecutionIntentV2::decode_base64url(encoded) else {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_invalid",
+                message: E2EE_REFUSAL_SIGNATURE_INVALID,
+            },
+        );
+    };
+    if !matches!(
+        record.kind,
+        IntentKind::MemberMessage | IntentKind::MachineDerived
+    ) || (require_member_message && record.kind != IntentKind::MemberMessage)
+    {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_invalid",
+                message: E2EE_REFUSAL_SIGNATURE_INVALID,
+            },
+        );
+    }
+
+    let local_device_id = match trust.local_machine_device_id(workspace_id) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return (
+                trust_state,
+                StoredTurnAuthStep::Refused {
+                    code: "e2ee_machine_not_member",
+                    message: E2EE_REFUSAL_MACHINE_NOT_MEMBER,
+                },
+            );
+        }
+        Err(err) => return (trust_state, classify_trust_read_err(&err)),
+    };
+    let is_self_device = local_device_id == record.signer_device_id;
+
+    let raw_derived_from = turn_entry.get("derivedFrom").filter(|v| !v.is_null());
+    let derived_from = match raw_derived_from {
+        None => None,
+        Some(raw) => {
+            if !is_self_device || record.kind != IntentKind::MachineDerived {
+                return (
+                    trust_state,
+                    StoredTurnAuthStep::Refused {
+                        code: "e2ee_signature_invalid",
+                        message: E2EE_REFUSAL_SIGNATURE_INVALID,
+                    },
+                );
+            }
+            let Some(parsed) = parse_derived_from(raw) else {
+                return (
+                    trust_state,
+                    StoredTurnAuthStep::Refused {
+                        code: "e2ee_signature_invalid",
+                        message: E2EE_REFUSAL_SIGNATURE_INVALID,
+                    },
+                );
+            };
+            Some(parsed)
+        }
+    };
+
+    let raw_schedule_run = turn_entry.get("scheduleRun").filter(|v| !v.is_null());
+    let schedule_run = match raw_schedule_run {
+        None => None,
+        Some(raw) => {
+            if derived_from.is_some() {
+                return (
+                    trust_state,
+                    StoredTurnAuthStep::Refused {
+                        code: "e2ee_signature_invalid",
+                        message: E2EE_REFUSAL_SIGNATURE_INVALID,
+                    },
+                );
+            }
+            let Some(parsed) = parse_schedule_run(raw, user_turn_id) else {
+                return (
+                    trust_state,
+                    StoredTurnAuthStep::Refused {
+                        code: "e2ee_signature_invalid",
+                        message: E2EE_REFUSAL_SIGNATURE_INVALID,
+                    },
+                );
+            };
+            Some(parsed)
+        }
+    };
+
+    let mut device = match trust.resolve_device(workspace_id, &record.signer_device_id) {
+        Ok(dev) => dev,
+        Err(err) => return (trust_state, classify_trust_read_err(&err)),
+    };
+    if device.is_none() && !*refreshed {
+        *refreshed = true;
+        if let Err(err) = trust.refresh_ledger(workspace_id).await {
+            return (trust_state, classify_trust_read_err(&err));
+        }
+        trust_state = match trust.workspace_trust(workspace_id) {
+            Ok(Some(state)) => state,
+            Ok(None) => return (trust_state, StoredTurnAuthStep::PendingEvidence),
+            Err(err) => return (trust_state, classify_trust_read_err(&err)),
+        };
+        device = match trust.resolve_device(workspace_id, &record.signer_device_id) {
+            Ok(dev) => dev,
+            Err(err) => return (trust_state, classify_trust_read_err(&err)),
+        };
+    }
+    let Some(device) = device else {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_sender_not_authorized",
+                message: E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
+            },
+        );
+    };
+    if device.revoked || device.is_recovery {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_sender_not_authorized",
+                message: E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
+            },
+        );
+    }
+    match trust.is_device_guest(workspace_id, &device.device_id) {
+        Ok(true) => {
+            return (
+                trust_state,
+                StoredTurnAuthStep::Refused {
+                    code: "e2ee_sender_not_authorized",
+                    message: E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
+                },
+            );
+        }
+        Ok(false) => {}
+        Err(err) => return (trust_state, classify_trust_read_err(&err)),
+    }
+
+    let mut claim_status = match trust.classify_ledger_claim(
+        workspace_id,
+        record.ledger_position,
+        &record.ledger_head,
+    ) {
+        Ok(status) => status,
+        Err(err) => return (trust_state, classify_trust_read_err(&err)),
+    };
+    if claim_status == E2eeLedgerClaimStatus::Unknown && !*refreshed {
+        *refreshed = true;
+        if let Err(err) = trust.refresh_ledger(workspace_id).await {
+            return (trust_state, classify_trust_read_err(&err));
+        }
+        trust_state = match trust.workspace_trust(workspace_id) {
+            Ok(Some(state)) => state,
+            Ok(None) => return (trust_state, StoredTurnAuthStep::PendingEvidence),
+            Err(err) => return (trust_state, classify_trust_read_err(&err)),
+        };
+        claim_status = match trust.classify_ledger_claim(
+            workspace_id,
+            record.ledger_position,
+            &record.ledger_head,
+        ) {
+            Ok(status) => status,
+            Err(err) => return (trust_state, classify_trust_read_err(&err)),
+        };
+    }
+    if claim_status == E2eeLedgerClaimStatus::Conflict {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_invalid",
+                message: E2EE_REFUSAL_SIGNATURE_INVALID,
+            },
+        );
+    }
+
+    let Some(input_config) = turn_entry.get("inputConfig").filter(|v| v.is_object()) else {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_invalid",
+                message: E2EE_REFUSAL_SIGNATURE_INVALID,
+            },
+        );
+    };
+    let Ok(signed_input) = lody_core::turn_execution_input_value(input_config) else {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_invalid",
+                message: E2EE_REFUSAL_SIGNATURE_INVALID,
+            },
+        );
+    };
+    let Ok(content_digest) =
+        turn_execution_digest(input_config, raw_derived_from, raw_schedule_run)
+    else {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_invalid",
+                message: E2EE_REFUSAL_SIGNATURE_INVALID,
+            },
+        );
+    };
+    let subject = ExecutionIntentSubject {
+        kind: record.kind,
+        genesis: trust_state.genesis,
+        workspace_id: workspace_id.0.clone(),
+        target_machine_id: local_machine_id.0.clone(),
+        scope: session_id.to_owned(),
+        message_id: user_turn_id.to_owned(),
+        content_digest,
+        ledger_position: record.ledger_position,
+        ledger_head: record.ledger_head,
+    };
+    if record.verify(&device.signing_public_key, &subject).is_err() {
+        return (
+            trust_state,
+            StoredTurnAuthStep::Refused {
+                code: "e2ee_signature_invalid",
+                message: E2EE_REFUSAL_SIGNATURE_INVALID,
+            },
+        );
+    }
+    (
+        trust_state,
+        StoredTurnAuthStep::Verified(Box::new(VerifiedStoredTurnIntent {
+            kind: record.kind,
+            device,
+            is_self_device,
+            derived_from,
+            schedule_run,
+            signed_input,
+        })),
+    )
+}
+
 /// Verifies a synced encrypted user turn's stored `e2eeIntent`, validates `derivedFrom` /
-/// `scheduleRun` rules, resolves any `derivedFrom` root to its verified human signer, and
-/// checks that the effective signer is currently authorized to use this machine and every
-/// touched local project via `E2eeRemoteRpcGateway::authorize_schedule_signer`.
+/// `scheduleRun` rules, resolves any `derivedFrom` root to its verified human signer, refreshes
+/// the ledger once on an unknown signer, and checks that the effective signer is currently
+/// authorized to use this machine and every touched local project.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn verify_synced_turn_intent(
     gateway: &E2eeRemoteRpcGateway,
@@ -399,25 +762,44 @@ pub(crate) async fn verify_synced_turn_intent(
     user_turn_id: &str,
     turn_entry: &Value,
     meta_fields: Option<&serde_json::Map<String, Value>>,
-) -> bool {
+) -> TurnAuthDecision {
     let trust = gateway.trust_port();
-    let Ok(Some(trust_state)) = trust.workspace_trust(workspace_id) else {
-        return false;
+    let trust_state = match trust.workspace_trust(workspace_id) {
+        Ok(Some(state)) => state,
+        Ok(None) => return TurnAuthDecision::PendingEvidence,
+        Err(err) => {
+            return match classify_trust_read_err(&err) {
+                StoredTurnAuthStep::Refused { code, message } => {
+                    TurnAuthDecision::refused(code, message)
+                }
+                _ => TurnAuthDecision::PendingEvidence,
+            };
+        }
     };
-    let Ok(Some(verified)) = verify_stored_turn_intent(
+
+    let mut refreshed = false;
+    let (trust_state, step) = verify_stored_turn_intent_with_refresh(
         trust.as_ref(),
         workspace_id,
-        trust_state.genesis,
+        trust_state,
         local_machine_id,
         session_id,
         user_turn_id,
         turn_entry,
         false,
-    ) else {
-        return false;
+        &mut refreshed,
+    )
+    .await;
+    let verified = match step {
+        StoredTurnAuthStep::Verified(v) => v,
+        StoredTurnAuthStep::PendingEvidence => return TurnAuthDecision::PendingEvidence,
+        StoredTurnAuthStep::Refused { code, message } => {
+            return TurnAuthDecision::refused(code, message);
+        }
     };
 
-    let authority_device = if let Some(origin) = &verified.derived_from {
+    let signed_input = verified.signed_input.clone();
+    let (trust_state, authority_device) = if let Some(origin) = &verified.derived_from {
         let dp = Arc::clone(data_plane);
         let ws = workspace_id.clone();
         let root_sid = origin.session_id.clone();
@@ -428,35 +810,273 @@ pub(crate) async fn verify_synced_turn_intent(
         .await
         .ok()
         .flatten() else {
-            return false;
+            return TurnAuthDecision::refused(
+                "e2ee_sender_not_authorized",
+                E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
+            );
         };
-        let Ok(Some(root)) = verify_stored_turn_intent(
+        let (trust_state, root_step) = verify_stored_turn_intent_with_refresh(
             trust.as_ref(),
             workspace_id,
-            trust_state.genesis,
+            trust_state,
             local_machine_id,
             &origin.session_id,
             &origin.user_turn_id,
             &root_entry,
             true,
-        ) else {
-            return false;
+            &mut refreshed,
+        )
+        .await;
+        let root = match root_step {
+            StoredTurnAuthStep::Verified(v) => v,
+            StoredTurnAuthStep::PendingEvidence => return TurnAuthDecision::PendingEvidence,
+            StoredTurnAuthStep::Refused { code, message } => {
+                return TurnAuthDecision::refused(code, message);
+            }
         };
         if root.derived_from.is_some() || root.schedule_run.is_some() || root.is_self_device {
-            return false;
+            return TurnAuthDecision::refused(
+                "e2ee_signature_invalid",
+                E2EE_REFUSAL_SIGNATURE_INVALID,
+            );
         }
-        root.device
+        (trust_state, root.device)
     } else {
-        verified.device
+        (trust_state, verified.device)
     };
 
     let touched_projects =
         extract_touched_local_project_ids(meta_fields, turn_entry.get("inputConfig"));
-    authorize_device_for_targets(
+    match authorize_device_for_targets_typed(
         gateway,
         workspace_id,
         &trust_state,
         &authority_device,
+        &touched_projects,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(MachineAuthFailure::Unavailable) => return TurnAuthDecision::PendingEvidence,
+        Err(MachineAuthFailure::MachineNotShared) => {
+            return TurnAuthDecision::refused(
+                "e2ee_machine_not_shared",
+                E2EE_REFUSAL_MACHINE_NOT_SHARED,
+            );
+        }
+        Err(MachineAuthFailure::MachineNotMember) => {
+            return TurnAuthDecision::refused(
+                "e2ee_machine_not_member",
+                E2EE_REFUSAL_MACHINE_NOT_MEMBER,
+            );
+        }
+        Err(MachineAuthFailure::SenderNotAuthorized) => {
+            return TurnAuthDecision::refused(
+                "e2ee_sender_not_authorized",
+                E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
+            );
+        }
+    }
+
+    let verified_requester = authority_device.user_id.0.clone();
+
+    TurnAuthDecision::Authorized {
+        requester_user_id: verified_requester,
+        signed_input: Some(signed_input),
+    }
+}
+
+/// Rebuilds an encrypted pending turn strictly from the cryptographically verified `signed_input`
+/// object (returned by `lody_core::turn_execution_input_value`) and verified signer identity so
+/// unsigned history `items`, `text`, or `userId` can never alter what runs.
+pub(crate) fn apply_verified_encrypted_turn(
+    turn: &mut LoroPendingUserTurn,
+    requester_user_id: &str,
+    signed_input: Option<&Value>,
+) {
+    turn.user_id = Some(requester_user_id.to_owned());
+    let Some(obj) = signed_input.and_then(Value::as_object) else {
+        return;
+    };
+    let blocks = obj
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let prompt = obj
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    let mut config_option_values = BTreeMap::new();
+    if let Some(values) = obj.get("configOptionValues").and_then(Value::as_object) {
+        for (key, value) in values {
+            if !value.is_null() {
+                config_option_values.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    let string_field = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+    turn.prompt = prompt;
+    turn.input_blocks = blocks;
+    turn.mcp_server_ids = lody_ports::read_turn_mcp_server_ids(Some(&Value::Object(obj.clone())));
+    turn.agent_config_id = lody_ports::read_turn_agent_config_id(Some(&Value::Object(obj.clone())));
+    turn.cli_type = string_field("cliType");
+    turn.agent_type = string_field("agentType");
+    turn.mode_id = string_field("modeId");
+    turn.model_id = string_field("modelId");
+    turn.config_option_values = config_option_values;
+}
+
+/// Verifies a synced `PermissionResponse` (`IntentKind::PermissionResponse`) stored on a tool
+/// call's `permissionRequest.outcome` in an encrypted workspace, matching TS
+/// `makeVerifiedPermissionResponse`.
+///
+/// Returns `true` only when the outcome carries a valid P-384 `ExecutionIntentV2` over the
+/// canonical prompt binding + outcome, signed by an active non-recovery, non-guest member device
+/// (refreshing the ledger once if the signer is unknown) that is authorized for this machine and
+/// every touched local project. Any unverified or unavailable response returns `false` so the
+/// prompt stays open.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_synced_permission_response(
+    gateway: &E2eeRemoteRpcGateway,
+    workspace_id: &WorkspaceId,
+    local_machine_id: &MachineId,
+    session_id: &str,
+    request_id: &str,
+    outcome: &Value,
+    tool_item: &Value,
+    meta_fields: Option<&serde_json::Map<String, Value>>,
+) -> bool {
+    let trust = gateway.trust_port();
+    let mut trust_state = match trust.workspace_trust(workspace_id) {
+        Ok(Some(state)) => state,
+        _ => return false,
+    };
+    if trust
+        .local_machine_device_id(workspace_id)
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return false;
+    }
+    let Some(encoded) = outcome
+        .get("e2eeIntent")
+        .or_else(|| outcome.get("e2ee_intent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let Ok(record) = ExecutionIntentV2::decode_base64url(encoded) else {
+        return false;
+    };
+    if record.kind != IntentKind::PermissionResponse {
+        return false;
+    }
+    let Ok(prompt_binding) = lody_core::permission_prompt_binding(tool_item) else {
+        return false;
+    };
+    let Ok(canonical) = lody_core::permission_response_content(outcome, &prompt_binding) else {
+        return false;
+    };
+    let content_digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+
+    let mut refreshed = false;
+    let mut device = match trust.resolve_device(workspace_id, &record.signer_device_id) {
+        Ok(dev) => dev,
+        Err(_) => return false,
+    };
+    if device.is_none() {
+        refreshed = true;
+        if trust.refresh_ledger(workspace_id).await.is_err() {
+            return false;
+        }
+        trust_state = match trust.workspace_trust(workspace_id) {
+            Ok(Some(state)) => state,
+            _ => return false,
+        };
+        if trust
+            .local_machine_device_id(workspace_id)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return false;
+        }
+        device = match trust.resolve_device(workspace_id, &record.signer_device_id) {
+            Ok(dev) => dev,
+            Err(_) => return false,
+        };
+    }
+    let Some(device) = device else {
+        return false;
+    };
+    if device.revoked || device.is_recovery {
+        return false;
+    }
+    if trust
+        .is_device_guest(workspace_id, &device.device_id)
+        .unwrap_or(true)
+    {
+        return false;
+    }
+
+    let mut claim_status = trust
+        .classify_ledger_claim(workspace_id, record.ledger_position, &record.ledger_head)
+        .unwrap_or(E2eeLedgerClaimStatus::Conflict);
+    if claim_status == E2eeLedgerClaimStatus::Unknown && !refreshed {
+        if trust.refresh_ledger(workspace_id).await.is_err() {
+            return false;
+        }
+        trust_state = match trust.workspace_trust(workspace_id) {
+            Ok(Some(state)) => state,
+            _ => return false,
+        };
+        claim_status = trust
+            .classify_ledger_claim(workspace_id, record.ledger_position, &record.ledger_head)
+            .unwrap_or(E2eeLedgerClaimStatus::Conflict);
+    }
+    if claim_status == E2eeLedgerClaimStatus::Conflict {
+        return false;
+    }
+
+    let subject = ExecutionIntentSubject {
+        kind: IntentKind::PermissionResponse,
+        genesis: trust_state.genesis,
+        workspace_id: workspace_id.0.clone(),
+        target_machine_id: local_machine_id.0.clone(),
+        scope: session_id.to_owned(),
+        message_id: request_id.to_owned(),
+        content_digest,
+        ledger_position: record.ledger_position,
+        ledger_head: record.ledger_head,
+    };
+    if record.verify(&device.signing_public_key, &subject).is_err() {
+        return false;
+    }
+    let touched_projects = extract_touched_local_project_ids(meta_fields, None);
+    authorize_device_for_targets_typed(
+        gateway,
+        workspace_id,
+        &trust_state,
+        &device,
         &touched_projects,
     )
     .await
@@ -486,8 +1106,28 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         invoking_session_id: &str,
         driving_turn_id: Option<&str>,
+        target_machine_id: &str,
         target_local_projects: &[LocalProjectId],
     ) -> PortResult<Option<Value>> {
+        let is_remote_target = target_machine_id != self.deps.machine_id.0;
+        let finalize_origin = |reason: MachineExecutionAllowReason,
+                               local_origin: Option<Value>|
+         -> PortResult<Option<Value>> {
+            if is_remote_target {
+                if matches!(reason, MachineExecutionAllowReason::Owner) {
+                    // Cross-machine owner delegation uses machine-signed turns without `derivedFrom`
+                    // (matching TS `classifyEncryptedDerivation`).
+                    Ok(None)
+                } else {
+                    Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_derivation_cross_machine_unsupported",
+                    ))
+                }
+            } else {
+                Ok(local_origin)
+            }
+        };
         match self
             .deps
             .engine
@@ -566,21 +1206,28 @@ impl DaemonRuntime {
                         "e2ee_derivation_root_unverified",
                     ));
                 }
-                authorize_device_for_targets(
+                let reason = authorize_device_for_targets(
                     &self.e2ee_gateway,
                     workspace_id,
                     &trust_state,
                     &root_verified.device,
-                    target_local_projects,
+                    if is_remote_target {
+                        &[]
+                    } else {
+                        target_local_projects
+                    },
                 )
                 .await?;
-                return Ok(Some(
-                    DerivationOriginRef {
-                        session_id: root.session_id,
-                        user_turn_id: root.turn_id,
-                    }
-                    .to_json(),
-                ));
+                return finalize_origin(
+                    reason,
+                    Some(
+                        DerivationOriginRef {
+                            session_id: root.session_id,
+                            user_turn_id: root.turn_id,
+                        }
+                        .to_json(),
+                    ),
+                );
             }
         }
 
@@ -612,6 +1259,12 @@ impl DaemonRuntime {
         .ok_or_else(|| {
             PortError::new(PortErrorKind::Forbidden, "e2ee_derivation_root_unverified")
         })?;
+
+        let auth_projects: &[LocalProjectId] = if is_remote_target {
+            &[]
+        } else {
+            target_local_projects
+        };
 
         if let Some(origin) = driving.derived_from {
             let dp = Arc::clone(data_plane);
@@ -645,42 +1298,45 @@ impl DaemonRuntime {
                     "e2ee_derivation_root_unverified",
                 ));
             }
-            authorize_device_for_targets(
+            let reason = authorize_device_for_targets(
                 &self.e2ee_gateway,
                 workspace_id,
                 &trust_state,
                 &root.device,
-                target_local_projects,
+                auth_projects,
             )
             .await?;
-            return Ok(Some(origin.to_json()));
+            return finalize_origin(reason, Some(origin.to_json()));
         }
 
         if driving.kind == IntentKind::MemberMessage && !driving.is_self_device {
-            authorize_device_for_targets(
-                &self.e2ee_gateway,
-                workspace_id,
-                &trust_state,
-                &driving.device,
-                target_local_projects,
-            )
-            .await?;
-            return Ok(Some(
-                DerivationOriginRef {
-                    session_id: invoking_session_id.to_owned(),
-                    user_turn_id: driving_tid.to_owned(),
-                }
-                .to_json(),
-            ));
-        }
-
-        if driving.is_self_device {
             let reason = authorize_device_for_targets(
                 &self.e2ee_gateway,
                 workspace_id,
                 &trust_state,
                 &driving.device,
-                target_local_projects,
+                auth_projects,
+            )
+            .await?;
+            return finalize_origin(
+                reason,
+                Some(
+                    DerivationOriginRef {
+                        session_id: invoking_session_id.to_owned(),
+                        user_turn_id: driving_tid.to_owned(),
+                    }
+                    .to_json(),
+                ),
+            );
+        }
+
+        if driving.is_self_device || driving.kind == IntentKind::MachineDerived {
+            let reason = authorize_device_for_targets(
+                &self.e2ee_gateway,
+                workspace_id,
+                &trust_state,
+                &driving.device,
+                auth_projects,
             )
             .await?;
             if matches!(reason, MachineExecutionAllowReason::Owner) {
@@ -899,7 +1555,7 @@ mod tests {
             .into_iter()
             .find(|e| e["id"] == "sched-turn-1")
             .expect("stored sched-turn-1");
-        assert!(
+        assert!(matches!(
             verify_synced_turn_intent(
                 gateway.as_ref(),
                 &dp,
@@ -910,14 +1566,15 @@ mod tests {
                 &stored,
                 None,
             )
-            .await
-        );
+            .await,
+            TurnAuthDecision::Authorized { .. }
+        ));
 
         // Tampering with mcpServerIds invalidates verification.
         let mut tampered = stored.clone();
         tampered["inputConfig"]["mcpServerIds"] = json!(["evil-mcp"]);
-        assert!(
-            !verify_synced_turn_intent(
+        assert!(matches!(
+            verify_synced_turn_intent(
                 gateway.as_ref(),
                 &dp,
                 &ws,
@@ -927,14 +1584,18 @@ mod tests {
                 &tampered,
                 None,
             )
-            .await
-        );
+            .await,
+            TurnAuthDecision::Refused {
+                code: "e2ee_signature_invalid",
+                ..
+            }
+        ));
 
-        // Unsigned turn fails verification.
+        // Unsigned turn fails verification with e2ee_signature_missing.
         let mut unsigned = stored.clone();
         unsigned.as_object_mut().unwrap().remove("e2eeIntent");
-        assert!(
-            !verify_synced_turn_intent(
+        assert!(matches!(
+            verify_synced_turn_intent(
                 gateway.as_ref(),
                 &dp,
                 &ws,
@@ -944,8 +1605,12 @@ mod tests {
                 &unsigned,
                 None,
             )
-            .await
-        );
+            .await,
+            TurnAuthDecision::Refused {
+                code: "e2ee_signature_missing",
+                ..
+            }
+        ));
 
         // scheduleRun with mismatched turnId or invalid definitionFingerprint is rejected even if signed.
         let bad_sched_run = json!({
@@ -976,17 +1641,23 @@ mod tests {
             "e2eeIntent": bad_sched_intent,
         });
         assert!(
-            !verify_synced_turn_intent(
-                gateway.as_ref(),
-                &dp,
-                &ws,
-                &mid,
-                "sess-sched-1",
-                "sched-bad-turn",
-                &bad_sched_entry,
-                None,
-            )
-            .await,
+            matches!(
+                verify_synced_turn_intent(
+                    gateway.as_ref(),
+                    &dp,
+                    &ws,
+                    &mid,
+                    "sess-sched-1",
+                    "sched-bad-turn",
+                    &bad_sched_entry,
+                    None,
+                )
+                .await,
+                TurnAuthDecision::Refused {
+                    code: "e2ee_signature_invalid",
+                    ..
+                }
+            ),
             "scheduleRun with turnId != user_turn_id must be rejected"
         );
 
@@ -1063,7 +1734,7 @@ mod tests {
             Some(member_intent.as_str()),
             "existing member e2eeIntent must be preserved verbatim"
         );
-        assert!(
+        assert!(matches!(
             verify_synced_turn_intent(
                 gateway.as_ref(),
                 &dp,
@@ -1074,8 +1745,9 @@ mod tests {
                 &stored_member,
                 None,
             )
-            .await
-        );
+            .await,
+            TurnAuthDecision::Authorized { .. }
+        ));
 
         // 3. A MemberMessage carrying derivedFrom MUST be rejected even when validly signed.
         let forged_derived = json!({ "sessionId": "sess-member-1", "userTurnId": "member-turn-1" });
@@ -1112,22 +1784,28 @@ mod tests {
             .unwrap(),
         });
         assert!(
-            !verify_synced_turn_intent(
-                gateway.as_ref(),
-                &dp,
-                &ws,
-                &mid,
-                "sess-member-1",
-                "member-derived-1",
-                &member_with_derived_entry,
-                None,
-            )
-            .await,
+            matches!(
+                verify_synced_turn_intent(
+                    gateway.as_ref(),
+                    &dp,
+                    &ws,
+                    &mid,
+                    "sess-member-1",
+                    "member-derived-1",
+                    &member_with_derived_entry,
+                    None,
+                )
+                .await,
+                TurnAuthDecision::Refused {
+                    code: "e2ee_signature_invalid",
+                    ..
+                }
+            ),
             "MemberMessage carrying derivedFrom must be rejected"
         );
 
         // 4. Validly signed MemberMessage from a non-owner member this machine is NOT shared with
-        //    is rejected by verify_synced_turn_intent (signature alone does not grant authority).
+        //    is rejected with e2ee_machine_not_shared (signature alone does not grant authority).
         let unshared_subject = ExecutionIntentSubject {
             kind: IntentKind::MemberMessage,
             genesis,
@@ -1172,7 +1850,31 @@ mod tests {
             "crypto signature itself is valid"
         );
         assert!(
-            !verify_synced_turn_intent(
+            matches!(
+                verify_synced_turn_intent(
+                    gateway.as_ref(),
+                    &dp,
+                    &ws,
+                    &mid,
+                    "sess-unshared",
+                    "unshared-turn-1",
+                    &unshared_entry,
+                    None,
+                )
+                .await,
+                TurnAuthDecision::Refused {
+                    code: "e2ee_machine_not_shared",
+                    ..
+                }
+            ),
+            "member without machine sharing must be refused with e2ee_machine_not_shared"
+        );
+
+        // 4b. When sharing backend is unreachable for a non-owner member, return PendingEvidence
+        //     instead of refusing; owner still authorizes offline without touching the backend.
+        trust.set_sharing_head_error(Some(PortErrorKind::Unavailable));
+        assert_eq!(
+            verify_synced_turn_intent(
                 gateway.as_ref(),
                 &dp,
                 &ws,
@@ -1183,55 +1885,346 @@ mod tests {
                 None,
             )
             .await,
-            "member without machine sharing must be refused by verify_synced_turn_intent"
+            TurnAuthDecision::PendingEvidence,
+            "unreachable sharing backend must keep non-owner turn pending"
         );
+        assert!(
+            matches!(
+                verify_synced_turn_intent(
+                    gateway.as_ref(),
+                    &dp,
+                    &ws,
+                    &mid,
+                    "sess-member-1",
+                    "member-turn-1",
+                    &stored_member,
+                    None,
+                )
+                .await,
+                TurnAuthDecision::Authorized { .. }
+            ),
+            "owner turn must authorize offline even when sharing backend is unreachable"
+        );
+        trust.set_sharing_head_error(None);
 
-        // 5. MachineDerived signature from a foreign device is rejected, and signing for another
-        // target machine is refused.
-        let foreign_subject = ExecutionIntentSubject {
-            kind: IntentKind::MachineDerived,
+        // 4c. Unknown signer refreshes the ledger ONCE:
+        //     - refresh failure -> PendingEvidence
+        //     - refresh succeeds, still unknown -> Refused(e2ee_sender_not_authorized)
+        //     - refresh succeeds and loads new owner device -> Authorized
+        let unknown_dev_id = [0x19u8; 32];
+        let unknown_key = derive_device_p384_key(&[0x69u8; 32], &ProtocolProfile::lody_v1());
+        let unknown_sig = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
             genesis,
             workspace_id: ws.0.clone(),
             target_machine_id: mid.0.clone(),
-            scope: "sess-member-1".to_string(),
-            message_id: "foreign-turn-1".to_string(),
+            scope: "sess-refresh".to_string(),
+            message_id: "refresh-turn-1".to_string(),
             content_digest: member_digest,
             ledger_position: 1,
             ledger_head,
-        };
-        let foreign_sig = foreign_subject
-            .sign_with_p384_scalar(&member_scalar)
-            .expect("sign foreign machine derived");
-        let foreign_intent = ExecutionIntentV2::new(
-            IntentKind::MachineDerived,
-            member_device_id,
-            1,
-            ledger_head,
-            foreign_sig,
-        )
-        .encode_base64url()
-        .expect("encode foreign intent");
-        let foreign_entry = json!({
-            "id": "foreign-turn-1",
+        }
+        .sign_with_p384_scalar(unknown_key.private_scalar())
+        .expect("sign unknown");
+        let unknown_entry = json!({
+            "id": "refresh-turn-1",
             "role": "user",
             "inputConfig": stored_member["inputConfig"],
-            "e2eeIntent": foreign_intent,
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MemberMessage,
+                unknown_dev_id,
+                1,
+                ledger_head,
+                unknown_sig,
+            )
+            .encode_base64url()
+            .unwrap(),
         });
-        assert!(
-            !verify_synced_turn_intent(
+        trust.set_refresh_hook(Some(Arc::new(|_| {
+            Err(PortError::new(PortErrorKind::Unavailable, "offline"))
+        })));
+        let before_calls = trust.refresh_call_count();
+        assert_eq!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-refresh",
+                "refresh-turn-1",
+                &unknown_entry,
+                None,
+            )
+            .await,
+            TurnAuthDecision::PendingEvidence
+        );
+        assert_eq!(trust.refresh_call_count(), before_calls + 1);
+
+        trust.set_refresh_hook(None);
+        assert!(matches!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-refresh",
+                "refresh-turn-1",
+                &unknown_entry,
+                None,
+            )
+            .await,
+            TurnAuthDecision::Refused {
+                code: "e2ee_sender_not_authorized",
+                ..
+            }
+        ));
+        assert_eq!(trust.refresh_call_count(), before_calls + 2);
+
+        let trust_for_hook = Arc::clone(&trust);
+        let ws_for_hook = ws.clone();
+        let pk_for_hook = unknown_key.public_key().to_vec();
+        trust.set_refresh_hook(Some(Arc::new(move |_| {
+            trust_for_hook.upsert_device(
+                ws_for_hook.clone(),
+                E2eeLedgerDeviceRecord {
+                    device_id: unknown_dev_id,
+                    membership_id: hex::encode([0x22u8; 16]),
+                    user_id: UserId("user-1".to_string()),
+                    is_owner: true,
+                    is_recovery: false,
+                    revoked: false,
+                    signing_public_key: pk_for_hook.clone(),
+                },
+            );
+            Ok(())
+        })));
+        assert!(matches!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-refresh",
+                "refresh-turn-1",
+                &unknown_entry,
+                None,
+            )
+            .await,
+            TurnAuthDecision::Authorized { .. }
+        ));
+        assert_eq!(trust.refresh_call_count(), before_calls + 3);
+        trust.set_refresh_hook(None);
+
+        // 4d. Guest device is refused even if validly signed.
+        trust.set_device_guest(ws.clone(), unshared_member_device_id, true);
+        assert!(matches!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-unshared",
+                "unshared-turn-1",
+                &unshared_entry,
+                None,
+            )
+            .await,
+            TurnAuthDecision::Refused {
+                code: "e2ee_sender_not_authorized",
+                ..
+            }
+        ));
+        trust.set_device_guest(ws.clone(), unshared_member_device_id, false);
+
+        // 4e. Unreadable workspace trust (ledger not loaded yet) returns PendingEvidence.
+        trust.clear_workspace_trust(&ws);
+        assert_eq!(
+            verify_synced_turn_intent(
                 gateway.as_ref(),
                 &dp,
                 &ws,
                 &mid,
                 "sess-member-1",
-                "foreign-turn-1",
-                &foreign_entry,
+                "member-turn-1",
+                &stored_member,
                 None,
             )
-            .await
+            .await,
+            TurnAuthDecision::PendingEvidence
         );
+        trust.set_workspace_trust(E2eeWorkspaceTrustState {
+            workspace_id: ws.clone(),
+            genesis,
+            owner_membership_id: hex::encode([0x22u8; 16]),
+            generation: hex::encode([0x77u8; 32]),
+            protocol_profile: ProtocolProfile::lody_v1(),
+        });
 
-        let mismatch_err = maybe_sign_machine_turn_input(
+        // 5. Cross-machine delegation:
+        //    - Another machine in the owner's membership signing MachineDerived without derivedFrom
+        //      is authorized on this target machine (owner delegation).
+        //    - A foreign machine's MachineDerived carrying derivedFrom is still refused.
+        //    - An unshared foreign machine's MachineDerived is refused with e2ee_machine_not_shared.
+        //    - Source machine signing for another target machine succeeds without derivedFrom and
+        //      refuses derivedFrom on cross-machine turns.
+        let other_owner_machine_dev = [0x18u8; 32];
+        let other_owner_machine_key =
+            derive_device_p384_key(&[0x68u8; 32], &ProtocolProfile::lody_v1());
+        trust.upsert_device(
+            ws.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id: other_owner_machine_dev,
+                membership_id: hex::encode([0x22u8; 16]),
+                user_id: UserId("user-1".to_string()),
+                is_owner: false,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: other_owner_machine_key.public_key().to_vec(),
+            },
+        );
+        let remote_owner_subject = ExecutionIntentSubject {
+            kind: IntentKind::MachineDerived,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-member-1".to_string(),
+            message_id: "remote-owner-turn-1".to_string(),
+            content_digest: member_digest,
+            ledger_position: 1,
+            ledger_head,
+        };
+        let remote_owner_sig = remote_owner_subject
+            .sign_with_p384_scalar(other_owner_machine_key.private_scalar())
+            .expect("sign remote owner machine derived");
+        let remote_owner_entry = json!({
+            "id": "remote-owner-turn-1",
+            "role": "user",
+            "inputConfig": stored_member["inputConfig"],
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MachineDerived,
+                other_owner_machine_dev,
+                1,
+                ledger_head,
+                remote_owner_sig,
+            )
+            .encode_base64url()
+            .expect("encode remote owner intent"),
+        });
+        assert!(matches!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-member-1",
+                "remote-owner-turn-1",
+                &remote_owner_entry,
+                None,
+            )
+            .await,
+            TurnAuthDecision::Authorized {
+                requester_user_id,
+                ..
+            } if requester_user_id == "user-1"
+        ));
+
+        let foreign_derived =
+            json!({ "sessionId": "sess-member-1", "userTurnId": "member-turn-1" });
+        let foreign_derived_digest =
+            turn_execution_digest(&stored_member["inputConfig"], Some(&foreign_derived), None)
+                .expect("foreign derived digest");
+        let foreign_derived_sig = ExecutionIntentSubject {
+            kind: IntentKind::MachineDerived,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-member-1".to_string(),
+            message_id: "foreign-derived-turn-1".to_string(),
+            content_digest: foreign_derived_digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(other_owner_machine_key.private_scalar())
+        .expect("sign foreign derived");
+        let foreign_derived_entry = json!({
+            "id": "foreign-derived-turn-1",
+            "role": "user",
+            "inputConfig": stored_member["inputConfig"],
+            "derivedFrom": foreign_derived,
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MachineDerived,
+                other_owner_machine_dev,
+                1,
+                ledger_head,
+                foreign_derived_sig,
+            )
+            .encode_base64url()
+            .expect("encode foreign derived"),
+        });
+        assert!(matches!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-member-1",
+                "foreign-derived-turn-1",
+                &foreign_derived_entry,
+                None,
+            )
+            .await,
+            TurnAuthDecision::Refused {
+                code: "e2ee_signature_invalid",
+                ..
+            }
+        ));
+
+        let unshared_machine_sig = ExecutionIntentSubject {
+            kind: IntentKind::MachineDerived,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-member-1".to_string(),
+            message_id: "unshared-machine-turn-1".to_string(),
+            content_digest: member_digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(&unshared_member_scalar)
+        .expect("sign unshared machine");
+        let unshared_machine_entry = json!({
+            "id": "unshared-machine-turn-1",
+            "role": "user",
+            "inputConfig": stored_member["inputConfig"],
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MachineDerived,
+                unshared_member_device_id,
+                1,
+                ledger_head,
+                unshared_machine_sig,
+            )
+            .encode_base64url()
+            .expect("encode unshared machine"),
+        });
+        assert!(matches!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-member-1",
+                "unshared-machine-turn-1",
+                &unshared_machine_entry,
+                None,
+            )
+            .await,
+            TurnAuthDecision::Refused {
+                code: "e2ee_machine_not_shared",
+                ..
+            }
+        ));
+
+        let remote_signed = maybe_sign_machine_turn_input(
             engine,
             trust.as_ref(),
             &ws,
@@ -1244,7 +2237,215 @@ mod tests {
             None,
             None,
         )
-        .expect_err("target machine mismatch must be refused");
-        assert_eq!(mismatch_err.kind, PortErrorKind::Forbidden);
+        .expect("cross-machine owner signing without derivedFrom must succeed")
+        .expect("must emit signature");
+        let remote_decoded =
+            ExecutionIntentV2::decode_base64url(&remote_signed).expect("decode remote sig");
+        assert_eq!(remote_decoded.kind, IntentKind::MachineDerived);
+
+        let cross_derived_err = maybe_sign_machine_turn_input(
+            engine,
+            trust.as_ref(),
+            &ws,
+            &mid,
+            "other-machine",
+            "sess-member-1",
+            "t-other-derived",
+            &stored_member["inputConfig"],
+            Some(&foreign_derived),
+            None,
+            None,
+        )
+        .expect_err("cross-machine signing with derivedFrom must be refused");
+        assert_eq!(cross_derived_err.kind, PortErrorKind::Forbidden);
+
+        // 6. Compacted plain-text TS/web turn (no inputBlocks) and image+file turn both verify
+        //    and preserve their signed content via apply_verified_encrypted_turn.
+        let compacted_cfg = json!({
+            "prompt": "plain text from web",
+            "cliType": "builtin",
+            "agentType": "claude"
+        });
+        let compacted_digest = turn_execution_digest(&compacted_cfg, None, None).expect("digest");
+        let compacted_sig = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-media".to_string(),
+            message_id: "t-compacted".to_string(),
+            content_digest: compacted_digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(&member_scalar)
+        .expect("sign compacted");
+        let compacted_entry = json!({
+            "id": "t-compacted",
+            "role": "user",
+            "items": [{ "type": "text", "text": "TAMPERED" }],
+            "inputConfig": compacted_cfg,
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MemberMessage,
+                member_device_id,
+                1,
+                ledger_head,
+                compacted_sig,
+            )
+            .encode_base64url()
+            .expect("encode"),
+        });
+        let TurnAuthDecision::Authorized {
+            requester_user_id: req_uid,
+            signed_input: compacted_signed,
+        } = verify_synced_turn_intent(
+            gateway.as_ref(),
+            &dp,
+            &ws,
+            &mid,
+            "sess-media",
+            "t-compacted",
+            &compacted_entry,
+            None,
+        )
+        .await
+        else {
+            panic!("compacted TS/web plain-text message must authorize");
+        };
+        let mut compacted_turn = LoroPendingUserTurn {
+            turn_id: "t-compacted".to_string(),
+            user_id: Some("spoofed".to_string()),
+            prompt: "TAMPERED".to_string(),
+            input_blocks: vec![json!({ "type": "text", "text": "TAMPERED" })],
+            mcp_server_ids: vec![],
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+        apply_verified_encrypted_turn(&mut compacted_turn, &req_uid, compacted_signed.as_ref());
+        assert_eq!(compacted_turn.prompt, "plain text from web");
+        assert_eq!(
+            compacted_turn.input_blocks,
+            vec![json!({ "type": "text", "text": "plain text from web" })]
+        );
+        assert_eq!(compacted_turn.user_id.as_deref(), Some("user-1"));
+
+        let media_cfg = json!({
+            "prompt": "inspect these",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "inputBlocks": [
+                {
+                    "type": "image",
+                    "imageId": "img-1",
+                    "transport": "r2",
+                    "mimeType": "image/png",
+                    "fileName": "img-1.png",
+                    "sizeBytes": 1234
+                },
+                {
+                    "type": "file",
+                    "fileId": "file-1",
+                    "fileName": "doc-1.pdf",
+                    "mimeType": "application/pdf",
+                    "sizeBytes": 5678,
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "textPreview": false,
+                    "transport": "r2",
+                    "uploadedAt": 1_700_000_000_000i64
+                },
+                { "type": "text", "text": "inspect these" }
+            ]
+        });
+        let media_digest = turn_execution_digest(&media_cfg, None, None).expect("media digest");
+        let media_sig = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-media".to_string(),
+            message_id: "t-media".to_string(),
+            content_digest: media_digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(&member_scalar)
+        .expect("sign media");
+        let media_entry = json!({
+            "id": "t-media",
+            "role": "user",
+            "items": [{ "type": "text", "text": "TAMPERED ITEMS" }],
+            "inputConfig": media_cfg,
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MemberMessage,
+                member_device_id,
+                1,
+                ledger_head,
+                media_sig,
+            )
+            .encode_base64url()
+            .expect("encode media"),
+        });
+        let TurnAuthDecision::Authorized {
+            requester_user_id: media_uid,
+            signed_input: media_signed,
+        } = verify_synced_turn_intent(
+            gateway.as_ref(),
+            &dp,
+            &ws,
+            &mid,
+            "sess-media",
+            "t-media",
+            &media_entry,
+            None,
+        )
+        .await
+        else {
+            panic!("signed message with image and file must authorize");
+        };
+        let mut media_turn = LoroPendingUserTurn {
+            turn_id: "t-media".to_string(),
+            user_id: None,
+            prompt: "TAMPERED".to_string(),
+            input_blocks: vec![json!({ "type": "text", "text": "TAMPERED" })],
+            mcp_server_ids: vec![],
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+        apply_verified_encrypted_turn(&mut media_turn, &media_uid, media_signed.as_ref());
+        assert_eq!(media_turn.prompt, "inspect these");
+        assert!(
+            media_turn
+                .input_blocks
+                .iter()
+                .any(|b| b["type"] == "image" && b["imageId"] == "img-1"),
+            "signed image block must be preserved: {:?}",
+            media_turn.input_blocks
+        );
+        assert!(
+            media_turn
+                .input_blocks
+                .iter()
+                .any(|b| b["type"] == "file" && b["fileId"] == "file-1"),
+            "signed file block must be preserved: {:?}",
+            media_turn.input_blocks
+        );
+        assert!(
+            media_turn
+                .input_blocks
+                .iter()
+                .all(|b| b["text"] != "TAMPERED" && b["text"] != "TAMPERED ITEMS"),
+            "tampered items must not leak into verified media turn: {:?}",
+            media_turn.input_blocks
+        );
     }
 }
