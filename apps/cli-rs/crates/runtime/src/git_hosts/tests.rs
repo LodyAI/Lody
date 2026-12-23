@@ -473,4 +473,111 @@ mod suite {
 
         server_task.abort();
     }
+
+    #[test]
+    fn glab_null_tagged_tokens_match_ts_yaml_behavior() {
+        let yaml = "\
+hosts:
+  tagged-val.example.com:
+    token: !!null glpat-tagged-123
+  tagged-empty.example.com:
+    token: !!null \"\"
+  tagged-bare.example.com:
+    token: !!null
+  plain.example.com:
+    token: glpat-plain-456
+";
+        let hosts = parse_glab_config_yaml(yaml);
+        assert_eq!(hosts.len(), 4);
+        let by_host: BTreeMap<&str, Option<&str>> = hosts
+            .iter()
+            .map(|h| (h.raw_host.as_str(), h.inline_token.as_deref()))
+            .collect();
+        assert_eq!(by_host["tagged-val.example.com"], Some("glpat-tagged-123"));
+        assert_eq!(by_host["tagged-empty.example.com"], None);
+        assert_eq!(by_host["tagged-bare.example.com"], None);
+        assert_eq!(by_host["plain.example.com"], Some("glpat-plain-456"));
+    }
+
+    #[tokio::test]
+    async fn discovery_keeps_finished_candidates_and_marks_unfinished_unreachable_on_budget() {
+        use super::super::discovery::discover_gitlab_host_candidates_with_budget;
+        use super::super::transport::GitLabTransport;
+        use super::super::types::DiscoveredGitHostProbeStatus;
+
+        let (fast_url, fast_task) = spawn_fake_server(move |method, path, _auth| {
+            let json_hdr = vec![("Content-Type", "application/json".to_owned())];
+            match (method, path) {
+                ("GET", "/api/v4/version") => (200, json_hdr, r#"{"version":"17.7.0"}"#.to_owned()),
+                _ => (404, json_hdr, String::new()),
+            }
+        })
+        .await;
+
+        // Stalling server: accepts TCP connection and never replies until dropped.
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
+        let stall_port = stall_listener.local_addr().expect("stall addr").port();
+        let stall_url = format!("http://127.0.0.1:{stall_port}");
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = stall_listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let glab_dir = tmp.path().join("glab");
+        fs::create_dir_all(&glab_dir).expect("mkdir glab");
+        let fast_host = fast_url.trim_start_matches("http://");
+        let stall_host = stall_url.trim_start_matches("http://");
+        fs::write(
+            glab_dir.join("config.yml"),
+            format!(
+                "hosts:\n  {fast_host}:\n    api_protocol: http\n    api_host: {fast_host}\n  {stall_host}:\n    api_protocol: http\n    api_host: {stall_host}\n"
+            ),
+        )
+        .expect("write glab config");
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let env = BTreeMap::from([(
+            lody_env::keys::GLAB_CONFIG_DIR.to_owned(),
+            glab_dir.display().to_string(),
+        )]);
+        let store = GitHostStore::new(tmp.path().to_path_buf(), clock).with_overrides(
+            env,
+            tmp.path().to_path_buf(),
+            true,
+        );
+        let transport = GitLabTransport::new();
+
+        let candidates =
+            discover_gitlab_host_candidates_with_budget(&store, &transport, &[], true, 5_000, 150)
+                .await;
+        assert_eq!(
+            candidates.len(),
+            2,
+            "must retain both fast and stalled hosts"
+        );
+        let fast = candidates
+            .iter()
+            .find(|c| c.base_url == fast_url)
+            .expect("fast host retained");
+        assert_eq!(
+            fast.probe_status,
+            DiscoveredGitHostProbeStatus::GitlabAuthRequired
+        );
+        assert_eq!(fast.server_version.as_deref(), Some("17.7.0"));
+
+        let stalled = candidates
+            .iter()
+            .find(|c| c.base_url == stall_url)
+            .expect("stalled host retained");
+        assert_eq!(
+            stalled.probe_status,
+            DiscoveredGitHostProbeStatus::Unreachable
+        );
+
+        fast_task.abort();
+        stall_task.abort();
+    }
 }

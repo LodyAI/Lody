@@ -11,6 +11,7 @@ use futures_util::stream::{self, StreamExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_PROBE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_DISCOVERY_BUDGET_MS: u64 = 15_000;
@@ -245,6 +246,25 @@ pub async fn discover_gitlab_host_candidates(
     local_projects: &[LocalProjectDiscoveryHint],
     probe: bool,
 ) -> Vec<DiscoveredGitHostCandidate> {
+    discover_gitlab_host_candidates_with_budget(
+        store,
+        transport,
+        local_projects,
+        probe,
+        DEFAULT_PROBE_TIMEOUT_MS,
+        DEFAULT_DISCOVERY_BUDGET_MS,
+    )
+    .await
+}
+
+pub async fn discover_gitlab_host_candidates_with_budget(
+    store: &GitHostStore,
+    transport: &GitLabTransport,
+    local_projects: &[LocalProjectDiscoveryHint],
+    probe: bool,
+    probe_timeout_ms: u64,
+    total_budget_ms: u64,
+) -> Vec<DiscoveredGitHostCandidate> {
     let ssh_text = match store.home_dir() {
         Some(home) => fs::read_to_string(home.join(".ssh").join("config")).unwrap_or_default(),
         None => String::new(),
@@ -373,12 +393,22 @@ pub async fn discover_gitlab_host_candidates(
         .collect();
 
     let all_candidates: Vec<CandidateAccumulator> = candidates.into_values().collect();
-    let budget = Duration::from_millis(DEFAULT_DISCOVERY_BUDGET_MS);
+    let budget_cancel = CancellationToken::new();
+    let budget_timer = if probe {
+        let cancel = budget_cancel.clone();
+        Some(tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(total_budget_ms)).await;
+            cancel.cancel();
+        }))
+    } else {
+        None
+    };
 
-    let probe_fut = stream::iter(all_candidates.into_iter())
+    let mut resolved: Vec<DiscoveredGitHostCandidate> = stream::iter(all_candidates)
         .map(|acc| {
             let already_configured = manual_ids.contains(&acc.id);
             let existing = stored_by_id.get(&acc.id).cloned();
+            let cancel = budget_cancel.clone();
             async move {
                 let instance_config = match existing.as_ref() {
                     Some(e) => e.config.clone(),
@@ -408,13 +438,27 @@ pub async fn discover_gitlab_host_candidates(
                 let mut error = None;
 
                 if probe {
-                    let result = transport
-                        .test_connection(
-                            &instance_config,
-                            raw_token.as_deref(),
-                            Some(DEFAULT_PROBE_TIMEOUT_MS),
-                        )
-                        .await;
+                    let result = if cancel.is_cancelled() {
+                        GitLabConnectionTestResult::Unreachable {
+                            reason: GitLabUnreachableReason::NetworkOrHttp,
+                            server_version: None,
+                            error: "Discovery probe timed out.".to_owned(),
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => GitLabConnectionTestResult::Unreachable {
+                                reason: GitLabUnreachableReason::NetworkOrHttp,
+                                server_version: None,
+                                error: "Discovery probe timed out.".to_owned(),
+                            },
+                            res = transport.test_connection(
+                                &instance_config,
+                                raw_token.as_deref(),
+                                Some(probe_timeout_ms),
+                            ) => res,
+                        }
+                    };
                     server_version = result.server_version().map(ToOwned::to_owned);
                     match result {
                         GitLabConnectionTestResult::Connected { account: acct, .. } => {
@@ -475,13 +519,15 @@ pub async fn discover_gitlab_host_candidates(
             }
         })
         .buffer_unordered(4)
-        .collect::<Vec<Option<DiscoveredGitHostCandidate>>>();
+        .collect::<Vec<Option<DiscoveredGitHostCandidate>>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
 
-    let mut resolved: Vec<DiscoveredGitHostCandidate> =
-        match tokio::time::timeout(budget, probe_fut).await {
-            Ok(items) => items.into_iter().flatten().collect(),
-            Err(_) => Vec::new(),
-        };
+    if let Some(timer) = budget_timer {
+        timer.abort();
+    }
 
     resolved.sort_by(|a, b| {
         a.already_configured

@@ -778,7 +778,15 @@ async fn fetch_glab_cli_token(host: &str) -> Option<String> {
 }
 
 fn unquote_yaml_scalar(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("!!null")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        trimmed = rest.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+    }
     if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
             || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
@@ -833,9 +841,9 @@ pub fn parse_glab_config_yaml(content: &str) -> Vec<DiscoveredGlabHost> {
         };
         if indent == expected_host_indent {
             flush(&mut current_host, &mut current_props, &mut raw_entries);
-            if let Some((raw_key, rest)) = trimmed_start.split_once(':') {
+            if let Some(raw_key) = trimmed_start.trim_end().strip_suffix(':') {
                 let host_key = unquote_yaml_scalar(raw_key);
-                if !host_key.is_empty() && rest.trim().is_empty() {
+                if !host_key.is_empty() {
                     current_host = Some(host_key);
                 }
             }

@@ -1118,33 +1118,6 @@ pub fn env_var_trimmed(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// Captures the subset of environment variables used by machine-local GitLab host discovery
-/// and credential resolution (`glab` config dirs and default `GITLAB_*` tokens).
-pub fn gitlab_host_env_snapshot() -> BTreeMap<String, String> {
-    const KEYS: [&str; 13] = [
-        keys::HOME,
-        keys::USERPROFILE,
-        keys::GLAB_CONFIG_DIR,
-        keys::XDG_CONFIG_HOME,
-        keys::APPDATA,
-        keys::LOCALAPPDATA,
-        keys::GITLAB_HOST,
-        keys::GITLAB_API_HOST,
-        keys::GITLAB_TOKEN,
-        keys::GITLAB_ACCESS_TOKEN,
-        keys::OAUTH_TOKEN,
-        keys::GL_TOKEN,
-        keys::LODY_DATA_DIR,
-    ];
-    let mut out = BTreeMap::new();
-    for key in KEYS {
-        if let Some(val) = env_var_trimmed(key) {
-            out.insert(key.to_owned(), val);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

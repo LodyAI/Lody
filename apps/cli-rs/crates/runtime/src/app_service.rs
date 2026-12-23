@@ -707,10 +707,14 @@ impl ApplicationService for DaemonRuntime {
     ) -> PortResult<Value> {
         let data_dir = match self.project_catalog_data_dir.clone() {
             Some(dir) => dir,
-            None => match lody_env::HostEnv::from_process() {
-                Ok(env) => env.data_dir,
-                Err(_) => std::env::temp_dir().join("lody-git-hosts"),
-            },
+            None => lody_env::HostEnv::from_process()
+                .map(|env| env.data_dir)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("Lody data directory is not configured: {err}"),
+                    )
+                })?,
         };
         let service = git_host_service_for_dir(data_dir, Arc::clone(&self.deps.clock));
         let local_projects = match self.query(caller, AppQuery::ListProjects {}) {
