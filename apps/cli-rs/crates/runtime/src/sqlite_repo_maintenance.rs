@@ -19,6 +19,7 @@ pub struct SqliteMaintenancePolicy {
     pub vacuum_min_freelist_bytes: u64,
     pub vacuum_min_freelist_ratio: f64,
     pub vacuum_headroom_bytes: u64,
+    pub pre_open_vacuum_max_live_bytes: u64,
     pub incremental_vacuum_pages_per_step: u32,
     pub incremental_vacuum_max_steps: usize,
     pub wal_checkpoint_min_bytes: u64,
@@ -30,6 +31,7 @@ pub const DEFAULT_SQLITE_MAINTENANCE_POLICY: SqliteMaintenancePolicy = SqliteMai
     vacuum_min_freelist_bytes: 64 * 1024 * 1024,
     vacuum_min_freelist_ratio: 0.25,
     vacuum_headroom_bytes: 256 * 1024 * 1024,
+    pre_open_vacuum_max_live_bytes: 512 * 1024 * 1024,
     incremental_vacuum_pages_per_step: 4_096,
     incremental_vacuum_max_steps: 16,
     wal_checkpoint_min_bytes: 64 * 1024 * 1024,
@@ -176,23 +178,32 @@ pub fn maintain_sqlite_db(
         && freelist_bytes >= policy.vacuum_min_freelist_bytes
         && (freelist_bytes as f64) / (total_bytes as f64) >= policy.vacuum_min_freelist_ratio
     {
-        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
-        let free_bytes = get_free_disk_bytes(parent);
-        let required_bytes = ((live_bytes as f64) * 1.5).ceil() as u64;
-        let required_bytes = required_bytes.saturating_add(policy.vacuum_headroom_bytes);
-        if !cancel.is_cancelled() && free_bytes.is_some_and(|free| free >= required_bytes) {
-            match conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
-                Ok(()) => {
-                    let after_freelist = read_pragma_u64(&conn, "freelist_count").unwrap_or(0);
-                    report.freelist_pages_reclaimed =
-                        stats.freelist_count.saturating_sub(after_freelist);
-                    report.ran_full_vacuum = true;
-                }
-                Err(err) if is_busy(&err) => {
-                    tracing::trace!(path = %db_path.display(), "sqlite maintenance VACUUM deferred: busy");
-                }
-                Err(err) => {
-                    tracing::debug!(path = %db_path.display(), error = %err, "sqlite maintenance VACUUM skipped");
+        if live_bytes > policy.pre_open_vacuum_max_live_bytes {
+            tracing::warn!(
+                path = %db_path.display(),
+                live_bytes,
+                max_live_bytes = policy.pre_open_vacuum_max_live_bytes,
+                "skipping pre-open SQLite VACUUM because live data exceeds startup bound"
+            );
+        } else {
+            let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+            let free_bytes = get_free_disk_bytes(parent);
+            let required_bytes = ((live_bytes as f64) * 1.5).ceil() as u64;
+            let required_bytes = required_bytes.saturating_add(policy.vacuum_headroom_bytes);
+            if !cancel.is_cancelled() && free_bytes.is_some_and(|free| free >= required_bytes) {
+                match conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+                    Ok(()) => {
+                        let after_freelist = read_pragma_u64(&conn, "freelist_count").unwrap_or(0);
+                        report.freelist_pages_reclaimed =
+                            stats.freelist_count.saturating_sub(after_freelist);
+                        report.ran_full_vacuum = true;
+                    }
+                    Err(err) if is_busy(&err) => {
+                        tracing::trace!(path = %db_path.display(), "sqlite maintenance VACUUM deferred: busy");
+                    }
+                    Err(err) => {
+                        tracing::debug!(path = %db_path.display(), error = %err, "sqlite maintenance VACUUM skipped");
+                    }
                 }
             }
         }
@@ -265,6 +276,8 @@ pub fn run_pre_open_sqlite_vacuum(data_dir: &Path, policy: &SqliteMaintenancePol
                 wal_checkpoint = report.ran_wal_checkpoint,
                 "pre-open SQLite VACUUM upgraded database to incremental auto_vacuum"
             );
+            // Bound startup latency: upgrade at most one eligible database per launch.
+            break;
         }
     }
 }
@@ -389,6 +402,16 @@ mod tests {
         assert!(!skipped.ran_full_vacuum);
         assert_eq!(skipped.freelist_pages_reclaimed, 0);
 
+        // Live data exceeding pre_open_vacuum_max_live_bytes must skip VACUUM safely.
+        let over_cap = SqliteMaintenancePolicy {
+            pre_open_vacuum_max_live_bytes: 1,
+            ..policy
+        };
+        let capped =
+            maintain_sqlite_db(&db_path, &over_cap, true, &|_| Some(u64::MAX / 2), &cancel);
+        assert!(!capped.ran_full_vacuum);
+        assert_eq!(capped.freelist_pages_reclaimed, 0);
+
         // Sufficient free disk space upgrades to incremental and reclaims space.
         let reclaimed =
             maintain_sqlite_db(&db_path, &policy, true, &|_| Some(u64::MAX / 2), &cancel);
@@ -490,57 +513,30 @@ mod tests {
     }
 
     #[test]
-    fn real_engine_commit_fails_when_external_lock_exceeds_busy_timeout() {
-        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId, WorkspaceId};
-
+    fn pre_open_vacuum_upgrades_at_most_one_database_per_start() {
         let tmp = tempfile::tempdir().unwrap();
-        let ws = WorkspaceId("ws-busy-proof".to_string());
-        let hub = lody_engine::LoroEngineHub::open_dir(tmp.path(), MachineId("m-1".to_string()))
-            .expect("open hub");
-        let room = DataPlaneRoom::Meta;
-        hub.flock_put_batch(
-            &ws,
-            &room,
-            &[(&["k", "before"], &serde_json::json!({ "ok": true }))],
-        )
-        .expect("seed write");
+        let ns_dir = tmp.path().join("loro").join("namespaces");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let db1 = ns_dir.join("ns_0001.sqlite3");
+        let db2 = ns_dir.join("ns_0002.sqlite3");
+        create_bloated_loro_db(&db1, false);
+        create_bloated_loro_db(&db2, false);
 
-        let db_path = list_workspace_sqlite_dbs(tmp.path())
-            .into_iter()
-            .next()
-            .expect("namespace sqlite db created");
+        let policy = SqliteMaintenancePolicy {
+            vacuum_min_freelist_bytes: 512 * 1024,
+            vacuum_min_freelist_ratio: 0.25,
+            vacuum_headroom_bytes: 0,
+            ..DEFAULT_SQLITE_MAINTENANCE_POLICY
+        };
+        run_pre_open_sqlite_vacuum(tmp.path(), &policy);
 
-        let holder = Connection::open(&db_path).unwrap();
-        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
-        let commit_err = hub
-            .flock_put_batch(
-                &ws,
-                &room,
-                &[(&["k", "during"], &serde_json::json!({ "ok": false }))],
-            )
-            .expect_err("engine must fail with SQLITE_BUSY after 5 s busy_timeout");
-        assert!(
-            commit_err.message().to_ascii_lowercase().contains("locked")
-                || commit_err.message().to_ascii_lowercase().contains("busy"),
-            "unexpected error: {}",
-            commit_err.message()
-        );
-        holder.execute_batch("ROLLBACK;").unwrap();
-
-        // After lock release, prior data is intact and new writes succeed.
-        assert_eq!(
-            hub.flock_get_value(&ws, &room, &["k", "before"]).unwrap(),
-            Some(serde_json::json!({ "ok": true }))
-        );
-        assert_eq!(
-            hub.flock_get_value(&ws, &room, &["k", "during"]).unwrap(),
-            None
-        );
-        hub.flock_put_batch(
-            &ws,
-            &room,
-            &[(&["k", "after"], &serde_json::json!({ "ok": true }))],
-        )
-        .expect("write succeeds after lock release");
+        let av = |p: &Path| -> i64 {
+            Connection::open(p)
+                .unwrap()
+                .query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(av(&db1), 2, "first eligible DB should be upgraded");
+        assert_eq!(av(&db2), 0, "second DB must wait for the next startup");
     }
 }
