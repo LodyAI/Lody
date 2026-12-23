@@ -574,6 +574,7 @@ fn check_target_settled(
         r.id != excluding_receipt_id
             && !r.state.is_terminal()
             && r.session_id.as_ref().is_some_and(|s| s.0 == target_id)
+            && r.intent.pointer("/action/kind").and_then(Value::as_str) != Some("session.archive")
     });
     if has_other_receipt {
         return Some("automation_work_pending");

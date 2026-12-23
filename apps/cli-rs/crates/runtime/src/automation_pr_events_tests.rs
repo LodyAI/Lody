@@ -378,19 +378,22 @@ async fn enabling_archive_after_merge_with_existing_merged_checkpoint_admits_rec
     );
     *runtime.data_plane_slot.write() = Some(hub as Arc<dyn DataPlaneSyncPort>);
 
-    crate::delivery_runner::configure_session_settings_with_delivery(
-        &runtime,
-        scope.clone(),
-        sid.clone(),
-        uid,
-        json!({ "archiveAfterMerge": true }),
-        2_000,
-    )
-    .await
-    .unwrap();
+    // Off and on again leaves two archive receipts, which must not wait for each other.
+    for (enabled, now_ms) in [(true, 1_000), (false, 1_500), (true, 2_000)] {
+        crate::delivery_runner::configure_session_settings_with_delivery(
+            &runtime,
+            scope.clone(),
+            sid.clone(),
+            uid.clone(),
+            json!({ "archiveAfterMerge": enabled }),
+            now_ms,
+        )
+        .await
+        .unwrap();
+    }
 
     let receipts = store.actionable_receipts(&scope, i64::MAX, 16).unwrap();
-    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts.len(), 2);
     assert_eq!(
         receipts[0].event.get("type").and_then(Value::as_str),
         Some("session.archive.enabled_with_merged_pr")
@@ -399,8 +402,14 @@ async fn enabling_archive_after_merge_with_existing_merged_checkpoint_admits_rec
     crate::automation_dispatch::dispatch_actionable_receipts(&runtime, &scope, 2_000)
         .await
         .unwrap();
-    let settled = store.get_receipt(&scope, &receipts[0].id).unwrap().unwrap();
-    assert_eq!(settled.state, AutomationReceiptState::Settled);
+    assert!(receipts.iter().any(|receipt| {
+        store
+            .get_receipt(&scope, &receipt.id)
+            .unwrap()
+            .unwrap()
+            .state
+            == AutomationReceiptState::Settled
+    }));
     assert_eq!(
         engine.read_session_meta(&ws, &sid).unwrap().unwrap().status,
         SessionRunStatus::Archived
