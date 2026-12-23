@@ -226,6 +226,12 @@ it('preserves a terminal projection when a pre-notification client edits the ses
     recipientId: 'user',
     turnId: 'turn',
     outcome: 'failed',
+    presentation: {
+      kind: 'conversation' as const,
+      conversationTitle: 'Fix notifications',
+      projectName: 'lody',
+      replyPreview: 'Aligned desktop notification content with mobile.',
+    },
     createdAt: 100,
   };
   current.setState({ notification });
