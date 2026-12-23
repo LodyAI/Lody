@@ -370,13 +370,11 @@ fn e2ee_capabilities(
 }
 
 fn default_machine_protocol_capabilities() -> Value {
-    json!({
-        "machineIdentityRestore": 1,
+    let mut caps = json!({
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
         "machineDiskStatus": 1,
-        "managedDaemonUpdates": 1,
         "sessionInputWithdraw": 1,
         "verifiedSessionControl": 1,
         "sessionInputAcceptance": 1,
@@ -387,6 +385,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionCancelPolicy": 1,
         "projectFolderSelection": 1,
         "projectFileRoots": 1,
+        "projectRepositoryMembers": 1,
         "localProjectBranchListing": 1,
         "localProjectCreateDirectory": 1,
         "localProjectRemoval": 1,
@@ -401,12 +400,22 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpCapabilityRefreshCache": 1,
         "acpModelOptionsRead": 1,
         "acpProtocolAuthentication": 2,
-        "acpAuthenticationInteractions": 2,
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
-    })
+        "bugReportClientLog": 1,
+    });
+    if serde_json::from_str::<Value>(include_str!(
+        "../../../../cli/src/agent/pi-runtime-manifest.json"
+    ))
+    .ok()
+    .and_then(|v| v["piExtensionsProtocolVersion"].as_u64())
+        == Some(1)
+    {
+        caps["piExtensions"] = json!(1);
+    }
+    caps
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2947,44 +2956,29 @@ mod tests {
             .expect("some version");
         let merged = decode_flock_vv(Some(&merged_str)).expect("decode merged");
         assert_eq!(merged.len(), 3);
-        assert_eq!(
-            merged
-                .get("peer-a")
-                .map(|h| (h.physical_time, h.logical_counter)),
-            Some((1_000, 1))
-        );
-        assert_eq!(
-            merged
-                .get("peer-b")
-                .map(|h| (h.physical_time, h.logical_counter)),
-            Some((2_000, 0))
-        );
-        assert_eq!(
-            merged
-                .get("peer-existing")
-                .map(|h| (h.physical_time, h.logical_counter)),
-            Some((5_000, 2))
-        );
+        let hlc_pair = |k: &str| merged.get(k).map(|h| (h.physical_time, h.logical_counter));
+        assert_eq!(hlc_pair("peer-a"), Some((1_000, 1)));
+        assert_eq!(hlc_pair("peer-b"), Some((2_000, 0)));
+        assert_eq!(hlc_pair("peer-existing"), Some((5_000, 2)));
         let _ = room;
     }
 
     #[test]
     fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
-        assert_eq!(
-            caps.get("sessionAgentSwitch").and_then(Value::as_i64),
-            Some(1)
-        );
-        // Desktop offers on-demand title regeneration only when this is >= 1.
-        assert_eq!(
-            caps.get("sessionTitleRegeneration").and_then(Value::as_i64),
-            Some(1)
-        );
-        // Clients offer editing on an encrypted remote machine only when it says so.
+        assert_eq!(caps["sessionAgentSwitch"], 1);
+        assert_eq!(caps["sessionTitleRegeneration"], 1);
         assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
         assert_eq!(
             encrypted_machine_protocol_capabilities()["e2eeSessionEditAndResend"],
             1
         );
+        // Never advertise capabilities that the Rust daemon does not serve.
+        assert_eq!(caps.get("machineIdentityRestore"), None);
+        assert_eq!(caps.get("managedDaemonUpdates"), None);
+        assert_eq!(caps.get("acpAuthenticationInteractions"), None);
+        assert_eq!(caps["projectRepositoryMembers"], 1);
+        assert_eq!(caps["bugReportClientLog"], 1);
+        assert_eq!(caps["piExtensions"], 1);
     }
 }

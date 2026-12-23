@@ -858,7 +858,7 @@ fn main() -> ExitCode {
             backend,
             remote_sync,
         },
-        cloud_bridge,
+        mut cloud_bridge,
     ) = if matches!(
         plan,
         Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
@@ -1194,6 +1194,20 @@ fn main() -> ExitCode {
                 #[cfg(feature = "connected")]
                 let daemon_shutdown = tokio_util::sync::CancellationToken::new();
                 #[cfg(feature = "connected")]
+                let remote_restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                #[cfg(feature = "connected")]
+                if let Some(ref bridge) = cloud_bridge {
+                    let flag = Arc::clone(&remote_restart_requested);
+                    let cancel = daemon_shutdown.clone();
+                    bridge.set_remote_lifecycle(
+                        "daemon",
+                        Some(Arc::new(move || {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            cancel.cancel();
+                        })),
+                    );
+                }
+                #[cfg(feature = "connected")]
                 let rpc_supervisor = match e2ee_bundle.start_streams_rpc_supervisor(
                     Arc::clone(&runtime),
                     lody_backend::E2eeRpcLiveMode::Sse,
@@ -1256,14 +1270,43 @@ fn main() -> ExitCode {
                         "failed to suspend engine storage during daemon shutdown"
                     );
                 }
+                #[cfg(feature = "connected")]
+                {
+                    if let Some(bridge) = cloud_bridge.take() {
+                        bridge.set_e2ee_provider(None);
+                        bridge.set_remote_lifecycle("daemon", None);
+                        drop(bridge);
+                    }
+                    drop(e2ee_bundle);
+                }
                 drop(engine_hub);
                 drop(runtime);
-                serve_res
+                #[cfg(feature = "connected")]
+                let restart = remote_restart_requested.load(std::sync::atomic::Ordering::SeqCst);
+                #[cfg(not(feature = "connected"))]
+                let restart = false;
+                serve_res.map(|()| restart)
             });
             // Bound runtime teardown so a wedged blocking thread cannot stall process exit.
             tokio_rt.shutdown_timeout(std::time::Duration::from_secs(1));
             match exit_res {
-                Ok(()) => {
+                Ok(true) => {
+                    let supervised = host_env.local_supervisor_identity().is_some();
+                    if supervised {
+                        record_daemon_exit(42, Some("remote restart"));
+                        ExitCode::from(42)
+                    } else if let Err(err) =
+                        start_daemon_detached(&effective_data_dir, clock.as_ref())
+                    {
+                        record_daemon_exit(1, Some(&format!("remote restart failed: {err}")));
+                        eprintln!("remote restart failed: {err}");
+                        ExitCode::FAILURE
+                    } else {
+                        record_daemon_exit(0, Some("remote restart respawned"));
+                        ExitCode::SUCCESS
+                    }
+                }
+                Ok(false) => {
                     record_daemon_exit(0, None);
                     ExitCode::SUCCESS
                 }

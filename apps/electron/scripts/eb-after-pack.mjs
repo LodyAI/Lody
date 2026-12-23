@@ -766,6 +766,7 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     path.join('dist', 'acp-service.js'),
     path.join('dist', 'build-id'),
     path.join('dist', 'filesystem-worker.js'),
+    path.join('dist', 'image-worker.js'),
     path.join('dist', 'isolate-worker.mjs'),
     path.join('dist', 'plugin', 'codemode.js'),
     path.join('dist', 'plugin', 'runtime.js'),

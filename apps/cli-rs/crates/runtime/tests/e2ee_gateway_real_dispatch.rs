@@ -11,8 +11,8 @@ use lody_core::e2ee::rpc_secret::{
 };
 use lody_ports::{
     MachineDiskInfo, MachineId, MachineLifecycleCapability, MachineMonitorSampler,
-    MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot, ProfileId, SessionId,
-    UserId, VerifiedPrincipal, WorkspaceId,
+    MachineMonitorSnapshot, MachineResourceInfo, MachineStatusSnapshot, ProfileId,
+    ProjectLocalMemberProbe, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_runtime::e2ee_gateway::{DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor};
 use parking_lot::Mutex;
@@ -24,6 +24,7 @@ use std::sync::Arc;
 struct RecordedCalls {
     code_collab: Option<(VerifiedPrincipal, String, String, String)>,
     cancel: Option<(VerifiedPrincipal, String, String, Option<String>)>,
+    pi_config_id: Option<Option<String>>,
     goal: Option<SessionGoalRequest>,
     agent_config_ops: Vec<(WorkspaceId, serde_json::Value)>,
     installed_agent_types: Vec<String>,
@@ -116,6 +117,18 @@ impl ApplicationService for RecordingService {
 
     fn query(&self, _caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
         match query {
+            AppQuery::ProbeLocalProjectMember {
+                local_project_id, ..
+            } => {
+                assert_eq!(local_project_id.0, "lp-42");
+                Ok(AppResponse::ProjectLocalMemberProbe(
+                    ProjectLocalMemberProbe {
+                        is_git: true,
+                        repo_full_name: Some("LodyAI/Lody".to_string()),
+                        submodules: Vec::new(),
+                    },
+                ))
+            }
             AppQuery::InspectProjectGitSummary {
                 local_project_id, ..
             } => {
@@ -178,6 +191,24 @@ impl ApplicationService for RecordingService {
             }
             _ => Err(PortError::capability_unavailable("test query")),
         }
+    }
+
+    fn list_machine_pi_extensions(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        config_id: Option<&str>,
+    ) -> PortResult<serde_json::Value> {
+        self.calls.lock().pi_config_id = Some(config_id.map(ToOwned::to_owned));
+        Ok(json!({
+            "success": true,
+            "discovery": {
+                "version": 1,
+                "agentDir": "/tmp/pi",
+                "extensions": [],
+                "warnings": []
+            }
+        }))
     }
 
     fn verified_session_control(
@@ -431,6 +462,31 @@ async fn wired_executor_dispatches_code_collab_machine_status_and_session_cancel
             .expect("session control dispatch");
         assert_eq!(reply, json!([true, method, params]));
     }
+
+    let probe = executor
+        .execute(
+            &principal,
+            &workspace,
+            "project/probe-local-member",
+            &json!({ "localProjectId": "lp-42" }),
+        )
+        .await
+        .expect("probe local member dispatch");
+    assert_eq!(probe["type"], "project/probe-local-member");
+    assert_eq!(probe["isGit"], true);
+    assert_eq!(probe["repoFullName"], "LodyAI/Lody");
+
+    // Non-owner (`execute` defaults to Member access) must be denied for machine/pi-extensions.
+    let denied_pi = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/pi-extensions",
+            &json!({ "configId": "cfg-pi" }),
+        )
+        .await
+        .expect_err("non-owner machine/pi-extensions must be denied");
+    assert_eq!(denied_pi.kind, PortErrorKind::Forbidden);
 }
 
 #[tokio::test]
