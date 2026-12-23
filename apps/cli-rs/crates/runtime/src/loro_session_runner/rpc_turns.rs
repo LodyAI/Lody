@@ -149,8 +149,8 @@ impl LoroSessionRunner {
             .as_deref()
             .map(str::trim)
             .filter(|uid| !uid.is_empty());
-        let owner_matches = trimmed_uid
-            .is_some_and(|uid| meta.owner_user_id.as_deref().is_none_or(|o| o == uid));
+        let owner_matches =
+            trimmed_uid.is_some_and(|uid| meta.owner_user_id.as_deref().is_none_or(|o| o == uid));
         // Local encrypted desktop turns skip redundant `session/dispatch-turn` RPC and arrive via
         // the E2EE-authenticated Loro session doc. Verified workspace trust (`mcp_workspace_trust`)
         // plus owner verification (`SystemMcpCredentialResolver::authenticated_user_id`) still gate
