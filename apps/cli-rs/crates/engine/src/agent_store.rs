@@ -529,6 +529,10 @@ impl LoroEngineHub {
         )
     }
 
+    fn is_local_only_workspace(ws: &WorkspaceId) -> bool {
+        ws.0 == "local" || ws.0.starts_with("lw_")
+    }
+
     pub(crate) fn is_unlocked_encrypted_workspace(&self, ws: &WorkspaceId) -> bool {
         matches!(
             self.workspace_security_mode(ws),
@@ -605,6 +609,22 @@ impl LoroEngineHub {
             stores.insert(ws.clone(), store);
         }
         let store = stores.get(ws).ok_or_else(unavailable)?;
+        if !store.migrated {
+            if store.deleted.contains(id) || store.has_pending_review(id) {
+                return Ok(Some(None));
+            }
+            if let Some(cfg) = store.get("agentConfig", id) {
+                return Ok(Some(Some(lody_ports::strip_managed_profile_legacy_guards(
+                    cfg,
+                ))));
+            }
+            if setup && let Some(ps) = store.get("providerSetup", id) {
+                return Ok(Some(Some(lody_ports::strip_managed_profile_legacy_guards(
+                    &ps["config"],
+                ))));
+            }
+            return if encrypted { Ok(Some(None)) } else { Ok(None) };
+        }
         let config = store.get("agentConfig", id).or_else(|| {
             if setup {
                 store.get("providerSetup", id).map(|r| &r["config"])
@@ -807,7 +827,7 @@ impl LoroEngineHub {
         keep_all: bool,
     ) -> PortResult<()> {
         let can_migrate = if keep_all {
-            !self.is_remote_room_sync_pending(ws, room)
+            Self::is_local_only_workspace(ws) || self.is_remote_room_bootstrapped(ws, room)
         } else {
             self.is_remote_room_bootstrapped(ws, room)
         };
@@ -859,6 +879,7 @@ impl LoroEngineHub {
                     || store.revisions.contains_key(&id)
                     || store.has_pending_review(&id)
                     || store.get("agentConfig", &id).is_some()
+                    || store.get("providerSetup", &id).is_some()
                 {
                     continue;
                 }
@@ -964,8 +985,7 @@ impl LoroEngineHub {
                     .unwrap_or(Value::Null));
             }
             Some("_ensure_defaults") => {
-                let is_local_ws = ws.0 == "local" || ws.0.starts_with("lw_");
-                let sync_ready = is_local_ws
+                let sync_ready = Self::is_local_only_workspace(ws)
                     || (self.is_remote_room_bootstrapped(ws, &RoomKey::meta())
                         && self.is_remote_room_bootstrapped(ws, &room));
                 if !sync_ready || !store.migrated {
@@ -1259,5 +1279,289 @@ mod republish_tests {
         );
         // Second call is a no-op.
         assert!(!hub.republish_machine_agents(&ws).expect("idempotent 2"));
+    }
+
+    fn save_op(op_id: &str, id: &str, name: &str, mid: &str, expected_rev: Value) -> Value {
+        json!({
+            "action": "save",
+            "operationId": op_id,
+            "expectedRevision": expected_rev,
+            "_now": 1000,
+            "config": {
+                "id": id,
+                "name": name,
+                "cliType": "builtin",
+                "agentType": "claude",
+                "machineId": mid,
+                "env": {}
+            }
+        })
+    }
+
+    fn seed_remote_config(hub: &LoroEngineHub, ws: &WorkspaceId, mid: &str, id: &str, name: &str) {
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        hub.flock_put(
+            ws,
+            &mf_room,
+            &["agentConfig", id],
+            &json!({
+                "id": id,
+                "machineId": mid,
+                "name": name,
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": {}
+            }),
+        )
+        .expect("seed remote config");
+    }
+
+    #[test]
+    fn cloud_list_before_first_sync_does_not_hide_synced_configs() {
+        use lody_ports::DataPlaneSyncPort as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-list-sync";
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
+        let ws = WorkspaceId("ws_cloud_list".into());
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+
+        // User opens Agent settings before cloud_bridge even marks the room pending.
+        let pre = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list before sync");
+        assert_eq!(pre["ok"], true);
+        assert_eq!(pre["configs"], json!([]));
+        assert!(
+            !hub.owner_path(&ws).expect("owner path").exists(),
+            "list before first sync must not persist an empty migrated store"
+        );
+
+        // First sync delivers a remote config and marks the room bootstrapped.
+        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
+        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+
+        let post = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list after sync");
+        let configs = post["configs"].as_array().expect("configs");
+        assert!(
+            configs.iter().any(|c| c["id"] == "cfg-cloud"),
+            "synced config missing after list-before-sync: {post}"
+        );
+        assert!(
+            hub.read_agent_config(&ws, mid, "cfg-cloud")
+                .expect("read config")
+                .is_some(),
+            "synced config must be launchable"
+        );
+    }
+
+    #[test]
+    fn cloud_save_before_first_sync_keeps_local_config_and_imports_missing_synced_configs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-save-sync";
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
+        let ws = WorkspaceId("ws_cloud_save".into());
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+
+        // User saves two configs before first sync arrives.
+        let r1 = hub
+            .control_agents(
+                &ws,
+                save_op(
+                    "22222222-2222-4222-8222-222222222222",
+                    "cfg-local",
+                    "Local Only",
+                    mid,
+                    Value::Null,
+                ),
+            )
+            .expect("save local");
+        assert_eq!(r1["ok"], true);
+        let r2 = hub
+            .control_agents(
+                &ws,
+                save_op(
+                    "33333333-3333-4333-8333-333333333333",
+                    "cfg-same",
+                    "User Edited",
+                    mid,
+                    Value::Null,
+                ),
+            )
+            .expect("save same");
+        assert_eq!(r2["ok"], true);
+
+        // First sync delivers an older version of cfg-same plus a missing cfg-cloud.
+        seed_remote_config(&hub, &ws, mid, "cfg-same", "Stale Synced");
+        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
+        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+
+        let post = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list after sync");
+        let configs = post["configs"].as_array().expect("configs");
+        assert_eq!(
+            configs
+                .iter()
+                .find(|c| c["id"] == "cfg-local")
+                .map(|c| &c["name"]),
+            Some(&json!("Local Only")),
+            "local save must survive sync: {post}"
+        );
+        assert_eq!(
+            configs
+                .iter()
+                .find(|c| c["id"] == "cfg-same")
+                .map(|c| &c["name"]),
+            Some(&json!("User Edited")),
+            "user save must not be overwritten by synced row: {post}"
+        );
+        assert_eq!(
+            configs
+                .iter()
+                .find(|c| c["id"] == "cfg-cloud")
+                .map(|c| &c["name"]),
+            Some(&json!("Cloud Claude")),
+            "missing synced config must be imported once after sync: {post}"
+        );
+    }
+
+    #[test]
+    fn cloud_delete_before_first_sync_does_not_resurrect_deleted_config() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-del-sync";
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
+        let ws = WorkspaceId("ws_cloud_del".into());
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+
+        let saved = hub
+            .control_agents(
+                &ws,
+                save_op(
+                    "44444444-4444-4444-8444-444444444444",
+                    "cfg-del",
+                    "To Delete",
+                    mid,
+                    Value::Null,
+                ),
+            )
+            .expect("save cfg-del");
+        assert_eq!(saved["ok"], true);
+        let rev = saved["revision"].clone();
+        let deleted = hub
+            .control_agents(
+                &ws,
+                json!({
+                    "action": "delete",
+                    "operationId": "55555555-5555-4555-8555-555555555555",
+                    "id": "cfg-del",
+                    "expectedRevision": rev,
+                    "_now": 1001
+                }),
+            )
+            .expect("delete cfg-del");
+        assert_eq!(deleted["ok"], true);
+
+        // First sync brings back cfg-del alongside another config cfg-cloud.
+        seed_remote_config(&hub, &ws, mid, "cfg-del", "Resurrected");
+        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
+        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+
+        let post = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list after sync");
+        let configs = post["configs"].as_array().expect("configs");
+        assert!(
+            !configs.iter().any(|c| c["id"] == "cfg-del"),
+            "deleted config must not be resurrected by sync: {post}"
+        );
+        assert!(
+            configs.iter().any(|c| c["id"] == "cfg-cloud"),
+            "missing synced config must still be imported: {post}"
+        );
+    }
+
+    #[test]
+    fn local_only_workspace_migrates_without_waiting_for_remote_sync() {
+        for ws_id in ["local", "lw_solo_workspace"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mid = "m-local-only";
+            let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
+            let ws = WorkspaceId(ws_id.into());
+            seed_remote_config(&hub, &ws, mid, "cfg-existing", "Local Existing");
+
+            let listed = hub
+                .control_agents(&ws, json!({ "action": "list" }))
+                .expect("list local-only");
+            let configs = listed["configs"].as_array().expect("configs");
+            assert!(
+                configs.iter().any(|c| c["id"] == "cfg-existing"),
+                "local-only workspace {ws_id} must migrate immediately without remote sync: {listed}"
+            );
+            assert!(
+                hub.owner_path(&ws).expect("owner path").exists(),
+                "local-only workspace {ws_id} should persist migrated store immediately"
+            );
+        }
+    }
+
+    #[test]
+    fn cloud_list_before_sync_then_read_agent_config_before_next_list_still_sees_synced_config() {
+        use lody_ports::DataPlaneSyncPort as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-read-sync";
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
+        let ws = WorkspaceId("ws_cloud_read".into());
+
+        // Pre-sync list caches the unmigrated store in memory.
+        let pre = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("pre list");
+        assert_eq!(pre["configs"], json!([]));
+
+        // First sync delivers cfg-cloud; session launch reads before list runs again.
+        seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
+        let cfg = hub
+            .read_agent_config(&ws, mid, "cfg-cloud")
+            .expect("read config");
+        assert!(
+            cfg.is_some(),
+            "cached unmigrated store must not hide synced config from read_agent_config"
+        );
+    }
+
+    #[test]
+    fn offline_reopen_with_existing_migrated_store_keeps_configs_without_sync() {
+        use lody_ports::DataPlaneSyncPort as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-offline";
+        let ws = WorkspaceId("ws_cloud_offline".into());
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        {
+            let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 1");
+            seed_remote_config(&hub, &ws, mid, "cfg-cloud", "Cloud Claude");
+            hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+            let listed = hub
+                .control_agents(&ws, json!({ "action": "list" }))
+                .expect("migrate online");
+            assert_eq!(listed["configs"].as_array().unwrap().len(), 1);
+        }
+
+        // Reopen offline (remote_bootstrapped_rooms is empty).
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 2");
+        assert!(!hub.is_remote_room_bootstrapped(&ws, &mf_room));
+        let listed = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list offline");
+        assert_eq!(listed["configs"][0]["id"], "cfg-cloud");
+        assert!(
+            hub.read_agent_config(&ws, mid, "cfg-cloud")
+                .expect("read offline")
+                .is_some()
+        );
     }
 }
