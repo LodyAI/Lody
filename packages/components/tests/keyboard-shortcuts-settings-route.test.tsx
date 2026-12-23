@@ -311,6 +311,19 @@ describe('KeyboardShortcutsSetting session range and row interactions', () => {
       });
       expect(commandRegistry.hasUserOverride('sidebar.toggle')).toBe(true);
 
+      // The containing shortcut row keeps its recorder trigger findable even while
+      // the inline Reset button is rendered in the helper column.
+      const toggleLabel = [...container.querySelectorAll('p')].find(
+        (node) => node.textContent === 'Toggle Sidebar'
+      );
+      expect(toggleLabel).toBeDefined();
+      const toggleRow = toggleLabel?.closest('[data-shortcut-row]');
+      expect(
+        toggleRow?.querySelector('button[title="Click to record a new shortcut"]')
+      ).not.toBeNull();
+      const nearestTitledButtonAncestor = toggleLabel?.parentElement?.parentElement;
+      expect(nearestTitledButtonAncestor?.querySelector('button[title]')).toBeNull();
+
       const editButtons = [
         ...container.querySelectorAll<HTMLButtonElement>(
           'button[title="Click to record a new shortcut"]'

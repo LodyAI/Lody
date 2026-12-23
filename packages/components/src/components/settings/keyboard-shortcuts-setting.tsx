@@ -637,6 +637,7 @@ function ShortcutRowFrame({
         />
       ) : null}
       <div
+        data-shortcut-row=""
         {...stylex.props(
           surface.row,
           styles.rowBody,
@@ -1109,7 +1110,7 @@ function UnboundKeycap({ label }: { label: string }) {
 /** Pairs the overridden default hint with a quiet single-row Reset action on the same baseline. */
 function DefaultHintWithReset({ hint, onReset }: { hint: string; onReset: () => void }) {
   const { t } = useTranslation();
-  const tooltip = t('settings.keyboardShortcuts.resetTooltip', 'Reset to default');
+  const label = t('settings.keyboardShortcuts.resetTooltip', 'Reset to default');
   return (
     <span {...stylex.props(styles.helperWithAction)}>
       <span>{hint}</span>
@@ -1119,8 +1120,7 @@ function DefaultHintWithReset({ hint, onReset }: { hint: string; onReset: () => 
       <button
         type="button"
         onClick={onReset}
-        aria-label={tooltip}
-        title={tooltip}
+        aria-label={label}
         {...stylex.props(styles.inlineResetButton)}
       >
         {t('settings.keyboardShortcuts.reset', 'Reset')}
