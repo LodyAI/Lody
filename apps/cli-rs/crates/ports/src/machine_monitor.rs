@@ -119,7 +119,7 @@ pub struct MachineLifecycleCapability {
 }
 
 impl MachineLifecycleCapability {
-    /// Constructs a non-remote-manageable capability descriptor for the given launch mode.
+    /// Constructs the honest remote restart/upgrade capability descriptor for the given launch mode.
     pub fn unsupported_for_mode(launch_mode: &str) -> Self {
         let mode = match launch_mode {
             "daemon" | "foreground" | "electron" => launch_mode,
@@ -132,7 +132,7 @@ impl MachineLifecycleCapability {
         };
         Self {
             launch_mode: mode.to_string(),
-            can_remote_restart: false,
+            can_remote_restart: mode == "daemon",
             can_remote_upgrade: false,
             reason: Some(reason.to_string()),
         }

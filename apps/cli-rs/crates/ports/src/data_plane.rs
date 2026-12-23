@@ -2393,6 +2393,17 @@ pub struct RemoteCloudDiagnostics {
     pub workspaces: Vec<RemoteWorkspaceDiagnostic>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteMachineRpcProxyInput {
+    pub workspace_id: String,
+    pub target_machine_id: String,
+    pub requester_user_id: String,
+    pub verified_session_control: bool,
+    pub method: String,
+    pub params: Value,
+    pub timeout_ms: u64,
+}
+
 pub trait RemoteSyncHandle: DataPlanePushSink {
     fn shutdown(&self);
 
@@ -2424,6 +2435,10 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 
     fn flush_today_doc(&self, _workspace_id: &str, _doc_id: &str) -> PortResult<()> {
         Err(PortError::capability_unavailable("todaySync"))
+    }
+
+    fn proxy_remote_machine_rpc(&self, _input: RemoteMachineRpcProxyInput) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("machineRpcProxy"))
     }
 
     /// Bootstraps and subscribes to a remote machine's read-only `{ws}:mf:{machine_id}` flock.

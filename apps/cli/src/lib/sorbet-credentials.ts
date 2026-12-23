@@ -1,6 +1,11 @@
 import { join } from 'node:path';
 import '@/agent/sorbet-oauth-flows';
-import { openSorbetControl, type SorbetHostSettings } from '@sorbetai/control';
+import {
+  openSorbetControl,
+  type PluginScanDiagnostic,
+  type PluginScanResult,
+  type SorbetHostSettings,
+} from '@sorbetai/control';
 import type { AgentConfigId, MachineId } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import {
@@ -66,6 +71,59 @@ function settingsReply(
       : {}),
     ...(options.includeLocale && locale !== undefined ? { locale } : {}),
     ...(options.includeTools && tools !== undefined ? { tools } : {}),
+  };
+}
+
+function projectPluginDiagnostic(diagnostic: PluginScanDiagnostic) {
+  return {
+    severity: diagnostic.severity,
+    code: diagnostic.code,
+    message: diagnostic.message,
+    ...(diagnostic.sourceId !== undefined ? { sourceId: diagnostic.sourceId } : {}),
+    ...(diagnostic.entryId !== undefined ? { entryId: diagnostic.entryId } : {}),
+    ...(diagnostic.path !== undefined ? { path: diagnostic.path } : {}),
+  };
+}
+
+// Project Sorbet's plugin scan onto the strict wire schema so newer control metadata
+// (such as Pi `compatibility` reports or `'degraded'` status) never breaks older clients.
+function projectPluginScanResult(scan: PluginScanResult) {
+  return {
+    dataDirectory: scan.dataDirectory,
+    ...(scan.workspace !== undefined ? { workspace: scan.workspace } : {}),
+    config: scan.config,
+    sources: scan.sources.map((source) => ({
+      id: source.id,
+      kind: source.kind,
+      ecosystem: source.ecosystem,
+      entryPrefix: source.entryPrefix,
+      path: source.path,
+      canonicalPath: source.canonicalPath,
+      enabled: source.enabled,
+      exists: source.exists,
+      ...(source.deduplicatedBy !== undefined ? { deduplicatedBy: source.deduplicatedBy } : {}),
+    })),
+    entries: scan.entries.map((entry) => ({
+      entryId: entry.entryId,
+      sourceId: entry.sourceId,
+      ecosystem: entry.ecosystem,
+      format: entry.format,
+      name: entry.name,
+      version: entry.version,
+      ...(entry.description !== undefined ? { description: entry.description } : {}),
+      path: entry.path,
+      entrypoints: [...entry.entrypoints],
+      skillDirectories: [...entry.skillDirectories],
+      hasLocalNodeModules: entry.hasLocalNodeModules,
+      ...(entry.configuredEnabled !== undefined
+        ? { configuredEnabled: entry.configuredEnabled }
+        : {}),
+      effectiveEnabled: entry.effectiveEnabled,
+      ...(entry.config !== undefined ? { config: entry.config } : {}),
+      status: entry.status === 'invalid' ? ('invalid' as const) : ('ready' as const),
+      diagnostics: entry.diagnostics.map(projectPluginDiagnostic),
+    })),
+    diagnostics: scan.diagnostics.map(projectPluginDiagnostic),
   };
 }
 
@@ -317,13 +375,15 @@ export function createSorbetCredentialsHandler(
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
         return SorbetPluginScanResultSchema.parse(
-          await control.plugins.scan({
-            ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
-            ...(options?.skipPiPreflight !== undefined
-              ? { skipPiPreflight: options.skipPiPreflight }
-              : {}),
-            signal,
-          })
+          projectPluginScanResult(
+            await control.plugins.scan({
+              ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
+              ...(options?.skipPiPreflight !== undefined
+                ? { skipPiPreflight: options.skipPiPreflight }
+                : {}),
+              signal,
+            })
+          )
         );
       } finally {
         await control.close();
