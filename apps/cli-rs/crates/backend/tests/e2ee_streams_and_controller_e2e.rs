@@ -1527,11 +1527,12 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_export_local_frames(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         _sid: &str,
         after_cursor: u64,
         _max_bytes: usize,
     ) -> PortResult<RoostExportFramesBatch> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         let local = self.local_frames.lock();
         let idx = after_cursor as usize;
         if idx >= local.len() {
@@ -1550,10 +1551,11 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_import_remote_frames(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         _sid: &str,
         frames: &[Vec<u8>],
     ) -> PortResult<RoostImportFramesOutcome> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         let mut guard = self.imported_frames.lock();
         guard.extend(frames.iter().cloned());
         Ok(RoostImportFramesOutcome {
@@ -1566,11 +1568,12 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_read_sync_index(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         sid: &str,
         table: &str,
         key: &[u8],
     ) -> PortResult<Option<Vec<u8>>> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         Ok(self
             .indexes
             .lock()
@@ -1580,13 +1583,14 @@ impl DataPlaneSyncPort for MockRoostSyncPort {
 
     fn roost_cas_sync_index(
         &self,
-        _ws: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         sid: &str,
         table: &str,
         key: &[u8],
         expected: Option<&[u8]>,
         new_value: &[u8],
     ) -> PortResult<bool> {
+        assert!(matches!(scope, lody_ports::RoostSyncScope::Encrypted(_)));
         let mut guard = self.indexes.lock();
         let k = (sid.to_string(), table.to_string(), key.to_vec());
         if guard.get(&k).map(Vec::as_slice) != expected {
