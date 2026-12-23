@@ -52,6 +52,7 @@ mod plugin_worker;
 mod session_inbox_deliver;
 #[cfg(test)]
 mod session_inbox_deliver_tests;
+pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;

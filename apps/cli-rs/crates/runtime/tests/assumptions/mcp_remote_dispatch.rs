@@ -798,23 +798,35 @@ impl BridgedRemoteSyncHandle {
     }
 
     fn sync_roost_to_remote(&self, ws: &WorkspaceId, session_id: &str) -> PortResult<()> {
-        let batch = self
-            .caller_hub
-            .roost_export_local_frames(ws, session_id, 0, 1024 * 1024)?;
+        let batch = self.caller_hub.roost_export_local_frames(
+            lody_ports::RoostSyncScope::Plaintext(ws),
+            session_id,
+            0,
+            1024 * 1024,
+        )?;
         if !batch.frames.is_empty() {
-            self.remote_hub
-                .roost_import_remote_frames(ws, session_id, &batch.frames)?;
+            self.remote_hub.roost_import_remote_frames(
+                lody_ports::RoostSyncScope::Plaintext(ws),
+                session_id,
+                &batch.frames,
+            )?;
         }
         Ok(())
     }
 
     fn sync_roost_from_remote(&self, ws: &WorkspaceId, session_id: &str) -> PortResult<()> {
-        let batch = self
-            .remote_hub
-            .roost_export_local_frames(ws, session_id, 0, 1024 * 1024)?;
+        let batch = self.remote_hub.roost_export_local_frames(
+            lody_ports::RoostSyncScope::Plaintext(ws),
+            session_id,
+            0,
+            1024 * 1024,
+        )?;
         if !batch.frames.is_empty() {
-            self.caller_hub
-                .roost_import_remote_frames(ws, session_id, &batch.frames)?;
+            self.caller_hub.roost_import_remote_frames(
+                lody_ports::RoostSyncScope::Plaintext(ws),
+                session_id,
+                &batch.frames,
+            )?;
         }
         Ok(())
     }

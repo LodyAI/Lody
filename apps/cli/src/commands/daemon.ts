@@ -10,6 +10,12 @@ import {
   inspectLocalCliHost,
   type LocalCliHostRecord,
 } from '@lody/shared/node/local-cli-host-lease';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+  requestRustDaemonShutdown,
+  type RunningRustDaemon,
+} from '@/lib/rust-daemon-detect';
 import { isLocalCliWorkerAlive } from '@lody/shared/node/local-cli-worker-lease';
 import { version } from '@/pkg';
 import {
@@ -56,12 +62,16 @@ type StartResult =
 
 type StartReadinessResult =
   | { status: 'ready' }
+  | { status: 'rust_running'; daemon: RunningRustDaemon }
   | { status: 'host_running'; host: LocalCliHostRecord }
   | { status: 'probe_running'; existingPid: number; phase: string };
 
 async function checkDaemonStartReadiness(): Promise<StartReadinessResult> {
   const existingHost = await inspectLocalCliHost();
   if (existingHost) return { status: 'host_running', host: existingHost };
+
+  const rustDaemon = await detectRunningRustDaemon();
+  if (rustDaemon) return { status: 'rust_running', daemon: rustDaemon };
 
   const existingState = await fetchCliRuntimeState({ timeoutMs: 1000 });
   if (existingState) {
@@ -304,6 +314,11 @@ async function reportDaemonStartBlocked(
   readiness: StartReadinessResult,
   opts: { restart: boolean }
 ): Promise<boolean> {
+  if (readiness.status === 'rust_running') {
+    console.error(formatRustDaemonOwnershipMessage(readiness.daemon));
+    await exitDaemonCommand(1);
+    return true;
+  }
   if (readiness.status === 'host_running') {
     const subject = opts.restart ? 'Another daemon' : 'Daemon';
     console.log(
@@ -376,6 +391,31 @@ export const daemonCommand = new Command('daemon')
   .addCommand(
     new Command('stop').description('Stop the running lody daemon').action(async () => {
       captureDaemonEvent('daemon_stop_requested');
+      const rustDaemon = await detectRunningRustDaemon();
+      if (rustDaemon) {
+        if (rustDaemon.kind === 'app-server') {
+          console.error(formatRustDaemonOwnershipMessage(rustDaemon));
+          await exitDaemonCommand(1);
+          return;
+        }
+        const shutdown = await requestRustDaemonShutdown(rustDaemon);
+        if (shutdown.status === 'stopped') {
+          const pidText = rustDaemon.pid ? ` (PID ${rustDaemon.pid})` : '';
+          console.log(`Rust daemon${pidText} stopped successfully.`);
+          await exitDaemonCommand(0);
+          return;
+        }
+        if (shutdown.status === 'timeout') {
+          console.error(
+            `Rust daemon${rustDaemon.pid ? ` (PID ${rustDaemon.pid})` : ''} did not finish stopping in time.`
+          );
+          await exitDaemonCommand(1);
+          return;
+        }
+        console.error(`Failed to stop Rust daemon: ${shutdown.message}`);
+        await exitDaemonCommand(1);
+        return;
+      }
       const result = await stopDaemonProcess();
       captureDaemonEvent('daemon_stop_result', { result: result.status });
       if (result.status === 'not_running') {
@@ -416,7 +456,30 @@ export const daemonCommand = new Command('daemon')
   .addCommand(
     new Command('status').description('Show daemon status').action(async () => {
       const host = await inspectLocalCliHost();
+      const rustDaemon = host ? null : await detectRunningRustDaemon();
       const runtimeState = await fetchCliRuntimeState();
+      if (rustDaemon) {
+        captureDaemonEvent('daemon_status_checked', {
+          daemon_status: 'running',
+          phase: runtimeState?.phase ?? 'running',
+        });
+        if (rustDaemon.kind === 'app-server') {
+          console.log(chalk.green('● Rust desktop engine (lody-app-server) is running'));
+          if (rustDaemon.pid) console.log(`  PID:          ${rustDaemon.pid}`);
+          console.log('  Owner:        Lody desktop app');
+        } else {
+          console.log(chalk.green('● Rust daemon is running'));
+          if (rustDaemon.pid) console.log(`  PID:          ${rustDaemon.pid}`);
+          if (rustDaemon.version) console.log(`  Version:      ${rustDaemon.version}`);
+          if (runtimeState?.phase) console.log(`  Phase:        ${runtimeState.phase}`);
+          if (runtimeState?.machineId) console.log(`  Machine ID:   ${runtimeState.machineId}`);
+          if (runtimeState?.activeSessionCount !== undefined) {
+            console.log(`  Sessions:     ${runtimeState.activeSessionCount}`);
+          }
+        }
+        await exitDaemonCommand(0);
+        return;
+      }
       const runtimeBelongsToDaemon =
         host?.mode === 'daemon' &&
         runtimeState?.supervisor?.instanceId === host.instanceId &&
@@ -543,6 +606,16 @@ export const daemonCommand = new Command('daemon')
     addDaemonStartOptions(
       new Command('restart').description('Restart the lody daemon (stop if running, then start)')
     ).action(async (options: DaemonStartOptions, cmd: Command) => {
+      const rustDaemon = await detectRunningRustDaemon();
+      if (rustDaemon) {
+        console.error(
+          rustDaemon.kind === 'app-server'
+            ? formatRustDaemonOwnershipMessage(rustDaemon)
+            : `Cannot restart: a standalone Rust daemon${rustDaemon.pid ? ` (PID ${rustDaemon.pid})` : ''} owns this data directory. Restart it with the Rust \`lody\` binary instead.`
+        );
+        await exitDaemonCommand(1);
+        return;
+      }
       const priorPidRecord = readPidFileRecord();
       const hasExplicitStartArgs =
         options.machineName !== undefined ||

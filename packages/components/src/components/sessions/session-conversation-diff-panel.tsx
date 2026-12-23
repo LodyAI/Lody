@@ -19,12 +19,10 @@ import {
   type GitHubReviewComment,
   type GitHubReviewThread,
   type FileDiff,
-  type CodeCollabAllChangesScope,
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
-import { Toggle } from '@lody/ui/toggle';
-import { ToggleGroup } from '@lody/ui/toggle-group';
+import { Tabs } from '@lody/ui/tabs';
 import { useAtom, useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { toast } from '@/lib/toast';
@@ -71,6 +69,7 @@ import {
   getSessionGitHubState,
 } from '@/lib/session-github-state';
 import { GitHubReviewErrorNotice } from './github-review-error-notice';
+import { DiffFileViewModeTabs, panelSegmentedTabsStyles } from './session-panel-segmented-tabs';
 import { SessionFileDiffNoticeCard } from './session-file-diff-notice-card';
 import { DiffFileHeaderActions } from '@/ui/diff-viewer/diff-file-header-actions';
 import type { SessionFileProvider } from '@/lib/session-file-provider';
@@ -142,26 +141,55 @@ const styles = stylex.create({
   },
   root: { display: 'flex', height: '100%', minHeight: 0, flexDirection: 'column' },
   baseHeader: {
+    containerName: 'diff-header',
+    containerType: 'inline-size',
     display: 'flex',
-    flexWrap: 'wrap',
+    width: '100%',
+    height: '36px',
+    minHeight: '36px',
+    flexShrink: 0,
     alignItems: 'center',
-    gap: space[2],
+    gap: space[3],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
-    paddingBlock: space[2],
+    backgroundColor: 'hsl(var(--background))',
     paddingInline: space[3],
   },
+  baseHeaderMeta: {
+    display: 'flex',
+    minWidth: 0,
+    flex: '1 1 0%',
+    alignItems: 'center',
+    gap: '6px',
+    overflow: 'hidden',
+    whiteSpace: 'nowrap',
+  },
   baseHeaderLabel: {
+    flexShrink: 0,
     color: 'hsl(var(--muted-foreground))',
     fontSize: '12px',
     lineHeight: '16px',
   },
+  baseHeaderLabelCompactable: {
+    display: {
+      default: 'inline',
+      '@container diff-header (width < 460px)': 'none',
+    },
+  },
   baseHeaderValue: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
     color: 'hsl(var(--foreground))',
     fontSize: '12px',
     fontVariantNumeric: 'tabular-nums',
     lineHeight: '16px',
+  },
+  baseHeaderScope: {
+    marginInlineStart: 'auto',
+    flexShrink: 0,
   },
   fileBlock: { width: '100%' },
   deferredBody: { height: '160px' },
@@ -1253,32 +1281,70 @@ function SessionConversationDiffPanelImpl({
           ? `HEAD · ${allChangesUi.base.ref}`
           : `${allChangesUi.base.branchName ?? t('sessions.fileDiff.baseBranchFallback', 'Branch base')} · ${allChangesUi.base.ref}`;
 
+  const normalizedFocusFilePath = focusFilePath?.trim() ? focusFilePath : null;
+  const toggleFilePath =
+    focusedLoadPath ??
+    normalizedFocusFilePath ??
+    (normalizedPaths.length === 1 ? (normalizedPaths[0] ?? null) : null);
+
+  const viewModeToggle =
+    onOpenFile && toggleFilePath ? (
+      <DiffFileViewModeTabs value="diff" onSelectFile={() => onOpenFile(toggleFilePath)} />
+    ) : null;
+
   const baseHeader = isBaseMode ? (
     <div {...stylex.props(styles.baseHeader)}>
-      {allChangesUi.canToggleScope ? (
-        <ToggleGroup<CodeCollabAllChangesScope>
-          size="mini"
-          shape="pill"
-          aria-label={t('sessions.fileDiff.scopeLabel', 'Comparison scope')}
-          value={[allChangesUi.requestScope]}
-          onValueChange={(value) => {
-            const next = value[0];
-            if (next) setPreferredAllChangesScope(next);
-          }}
+      {viewModeToggle}
+      <div
+        {...stylex.props(styles.baseHeaderMeta)}
+        title={`${t('sessions.fileDiff.baseLabel', 'Compared with')} ${allChangesBaseLabel}`}
+      >
+        <span
+          {...stylex.props(
+            styles.baseHeaderLabel,
+            allChangesUi.canToggleScope && styles.baseHeaderLabelCompactable
+          )}
         >
-          <Toggle value="branch">{t('sessions.fileDiff.scopeBranch', 'Branch')}</Toggle>
-          <Toggle value="uncommitted">
-            {t('sessions.fileDiff.scopeUncommitted', 'Uncommitted')}
-          </Toggle>
-        </ToggleGroup>
+          {t('sessions.fileDiff.baseLabel', 'Compared with')}
+        </span>
+        <span {...stylex.props(styles.baseHeaderValue)}>{allChangesBaseLabel}</span>
+        {allChangesDiffData.refreshing && (
+          <span role="status" {...stylex.props(styles.baseHeaderLabel)}>
+            {t('sessions.fileDiff.loadingChanges', 'Loading changes…')}
+          </span>
+        )}
+      </div>
+      {allChangesUi.canToggleScope ? (
+        <Tabs.Root
+          value={allChangesUi.requestScope}
+          onValueChange={(value) => {
+            if (value === 'branch' || value === 'uncommitted') {
+              setPreferredAllChangesScope(value);
+            }
+          }}
+          xstyle={styles.baseHeaderScope}
+        >
+          <Tabs.List
+            size="small"
+            aria-label={t('sessions.fileDiff.scopeLabel', 'Comparison scope')}
+            xstyle={panelSegmentedTabsStyles.track}
+          >
+            <Tabs.Tab value="branch" xstyle={panelSegmentedTabsStyles.scopeTab}>
+              {t('sessions.fileDiff.scopeBranch', 'Branch')}
+            </Tabs.Tab>
+            <Tabs.Tab value="uncommitted" xstyle={panelSegmentedTabsStyles.scopeTab}>
+              {t('sessions.fileDiff.scopeUncommitted', 'Uncommitted')}
+            </Tabs.Tab>
+          </Tabs.List>
+        </Tabs.Root>
       ) : null}
-      <span {...stylex.props(styles.baseHeaderLabel)}>
-        {t('sessions.fileDiff.baseLabel', 'Compared with')}
+    </div>
+  ) : viewModeToggle ? (
+    <div {...stylex.props(styles.baseHeader)}>
+      {viewModeToggle}
+      <span {...stylex.props(styles.baseHeaderValue)} title={toggleFilePath!}>
+        {toggleFilePath}
       </span>
-      <span {...stylex.props(styles.baseHeaderValue)}>{allChangesBaseLabel}</span>
-      {allChangesDiffData.refreshing && (
-        <span role="status">{t('sessions.fileDiff.loadingChanges', 'Loading changes…')}</span>
-      )}
     </div>
   ) : null;
 
@@ -1333,8 +1399,11 @@ function SessionConversationDiffPanelImpl({
 
   if (isDiffUnavailable) {
     return (
-      <div {...withClassName(stylex.props(styles.emptyMessage), className)}>
-        {t('sessions.fileDiff.unavailable', 'Diff unavailable')}
+      <div {...withClassName(stylex.props(styles.root), className)}>
+        {baseHeader}
+        <div {...stylex.props(styles.emptyMessage)}>
+          {t('sessions.fileDiff.unavailable', 'Diff unavailable')}
+        </div>
       </div>
     );
   }
@@ -1431,19 +1500,17 @@ function SessionConversationDiffPanelImpl({
 
   return (
     <div {...withClassName(stylex.props(styles.root), className)}>
+      {baseHeader}
       {mode === 'base' ? (
-        <>
-          {baseHeader}
-          <div {...stylex.props(styles.baseScrollFrame)}>
-            <ScrollArea
-              viewportRef={setScrollAreaViewport}
-              className={stylex.props(styles.baseScrollArea).className}
-              visibility="always"
-            >
-              <div {...stylex.props(styles.baseScrollContent)}>{panelContent}</div>
-            </ScrollArea>
-          </div>
-        </>
+        <div {...stylex.props(styles.baseScrollFrame)}>
+          <ScrollArea
+            viewportRef={setScrollAreaViewport}
+            className={stylex.props(styles.baseScrollArea).className}
+            visibility="always"
+          >
+            <div {...stylex.props(styles.baseScrollContent)}>{panelContent}</div>
+          </ScrollArea>
+        </div>
       ) : (
         <div
           ref={setConversationScroll}

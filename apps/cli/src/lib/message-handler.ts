@@ -4165,10 +4165,15 @@ export class MessageHandler {
       this.userId,
       (id) => this.logger.warn(`[${id}] Plugin turn event unavailable`)
     );
+    this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.sessionActivePresence = new SessionActivePresenceControllerLegacy(
       this.workspaceDocument,
       this.machineId,
-      this.logger
+      this.logger,
+      {
+        tonboHold: this.tonboHold,
+        workspaceId: this.workspaceId,
+      }
     );
     this.supportRegistryAgentTypes = config.supportRegistryAgentTypes ?? [];
     this.closeSessionTerminals = config.closeSessionTerminals;
@@ -4201,7 +4206,6 @@ export class MessageHandler {
       `[machine-lifecycle] launchMode=${this.machineLifecycleCapability.launchMode} canRestart=${this.machineLifecycleCapability.canRemoteRestart} canUpgrade=${this.machineLifecycleCapability.canRemoteUpgrade}`
     );
     this.cloudPort = config.cloudPort;
-    this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.notificationService = this.cloudPort.notifications;
     this.liveActivitySyncCoordinator = new LiveActivitySyncCoordinator({
       buildSummary: (userId, previousItems) => this.buildLiveActivitySummary(userId, previousItems),
@@ -5568,7 +5572,9 @@ export class MessageHandler {
 
     this.sessionManager.on('onNativeWorkChanged', (sessionId, work) => {
       this.sessionActivePresence.native.setNativeWork(sessionId, work);
-      if (work !== 'running') this.automationSessionAuthority?.notifyNativeIdle(sessionId);
+      if (work !== 'running' && work !== 'requires_action') {
+        this.automationSessionAuthority?.notifyNativeIdle(sessionId);
+      }
     });
 
     this.sessionManager.on('onSessionTitleUpdate', (sessionId, title) => {
@@ -13459,7 +13465,7 @@ export class MessageHandler {
     request: RequestPermissionRequest,
     _model?: ModelInfo,
     agentClient?: Pick<AgentClient, 'getAutomaticToolPermissionOutcome' | 'subscribeConfigOptions'>,
-    signal?: AbortSignal
+    agentSignal?: AbortSignal
   ): Promise<RequestPermissionResponse> {
     // Follow the same target authority as ACP tool_call updates so deferred
     // turns (`ownsACPUpdates: false`) and background continuations attach
@@ -13484,7 +13490,18 @@ export class MessageHandler {
     };
     const initialOwner = readPermissionOwner();
     const permissionAssistantEntryId = initialOwner.historyTarget?.assistantEntryId;
-    const permissionHold = this.executionService.capturePermissionWaitHandle(sessionId);
+    // An adapter can finish the cancelled prompt without cancelling its permission RPC.
+    // A late background request belongs to the finalized entry, never to its successor.
+    const permissionHold =
+      initialOwner.acpTarget?.source === 'finalized_turn'
+        ? null
+        : this.executionService.capturePermissionWaitHandle(sessionId);
+    const stopSignal = permissionHold?.stopSignal;
+    const signal =
+      stopSignal && agentSignal
+        ? AbortSignal.any([stopSignal, agentSignal])
+        : (stopSignal ?? agentSignal);
+    const abortSource = () => (stopSignal?.aborted ? 'turn_stopped' : 'agent_aborted');
     const isAskUserQuestionRequest = isAskUserQuestionPermissionRequest(request);
     const askUserQuestionMeta = isAskUserQuestionRequest
       ? parseAskUserQuestionPermissionMeta(request._meta)
@@ -13546,7 +13563,7 @@ export class MessageHandler {
 
     if (signal?.aborted) {
       capturePermissionResolved('cancelled', {
-        resolutionSource: 'agent_aborted',
+        resolutionSource: abortSource(),
       });
       return { outcome: { outcome: 'cancelled' } };
     }
@@ -13633,7 +13650,7 @@ export class MessageHandler {
     if (signal?.aborted) {
       await persistCancellationIfNeeded();
       capturePermissionResolved('cancelled', {
-        resolutionSource: 'agent_aborted',
+        resolutionSource: abortSource(),
       });
       return { outcome: { outcome: 'cancelled' } };
     }
@@ -13688,6 +13705,10 @@ export class MessageHandler {
         this.logger.error(
           `[${sessionId}] Failed to persist automatic permission outcome: ${formatErrorMessage(error)}`
         );
+        return { outcome: { outcome: 'cancelled' } };
+      }
+      if (stopSignal?.aborted) {
+        capturePermissionResolved('cancelled', { resolutionSource: 'turn_stopped' });
         return { outcome: { outcome: 'cancelled' } };
       }
       capturePermissionResolved('allow', { resolutionSource: 'run_config_auto_approve' });
@@ -13831,7 +13852,7 @@ export class MessageHandler {
       let resolving = false;
       const onSignalAbort = () => {
         if (resolved) return;
-        void resolveWithOutcome({ outcome: 'cancelled' }, 'agent_aborted', true);
+        void resolveWithOutcome({ outcome: 'cancelled' }, abortSource(), true);
       };
 
       const cleanup = () => {
@@ -13871,7 +13892,7 @@ export class MessageHandler {
               backend.adoptPermissionOutcome &&
               this.workspaceDocument.isEncryptedWorkspace?.()
             ) {
-              const storedOutcome = await readStoredOutcome();
+              const storedOutcome = stopSignal?.aborted ? undefined : await readStoredOutcome();
               if (storedOutcome) {
                 effectiveOutcome = stripPermissionOutcomeE2eeIntent(
                   storedOutcome as PermissionOutcome
@@ -13885,7 +13906,7 @@ export class MessageHandler {
                 this.logger,
                 backend
               );
-              if (!applied) {
+              if (!applied && !stopSignal?.aborted) {
                 // A user decision may have committed while the automatic path was
                 // awaiting its history read. The history writer is conditional;
                 // adopt the already-persisted outcome instead of returning the
@@ -14029,7 +14050,9 @@ export class MessageHandler {
           );
         }
 
-        resolve({ outcome: effectiveOutcome });
+        // A decision can finish persisting concurrently with Stop. Never release
+        // an approval to the adapter once its owning turn has been stopped.
+        resolve({ outcome: stopSignal?.aborted ? { outcome: 'cancelled' } : effectiveOutcome });
       };
 
       // Check if outcome already exists (e.g., from a previous device). Reads the
@@ -15734,8 +15757,10 @@ export class MessageHandler {
         this.pendingPermissionRequests.has(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
-      nativeActivity: (sessionId) =>
-        this.getNativeWork(sessionId) === 'running' ? 'running' : 'idle',
+      nativeActivity: (sessionId) => {
+        const work = this.getNativeWork(sessionId);
+        return work === 'running' || work === 'requires_action' ? 'running' : 'idle';
+      },
       author: (sessionId) =>
         this.executionService.getActiveInvocationContext(sessionId)?.requesterUserId,
       canEdit: (sessionId, userId) => this.verifyAutomationEditAccess(sessionId, userId),

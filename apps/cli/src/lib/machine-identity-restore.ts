@@ -10,6 +10,7 @@ import {
   inspectLocalCliHost,
   type LocalCliHostRecord,
 } from '@lody/shared/node/local-cli-host-lease';
+import { detectRunningRustDaemon, formatRustDaemonOwnershipMessage } from './rust-daemon-detect';
 import {
   CLI_EXIT_CODE_AUTH_FAILURE,
   CLI_EXIT_CODE_RETRYABLE_STARTUP,
@@ -300,6 +301,12 @@ export async function restoreLocalMachineId(
     if (runningHost) {
       throw new Error(formatRunningHostError(runningHost));
     }
+  }
+  const rustDaemon = await detectRunningRustDaemon({ dataDir });
+  if (rustDaemon) {
+    throw new Error(
+      `Cannot restore machine identity: ${formatRustDaemonOwnershipMessage(rustDaemon)}`
+    );
   }
 
   const rawMachineId = readOptionalSync(getMachineIdFilePath(dataDir));
