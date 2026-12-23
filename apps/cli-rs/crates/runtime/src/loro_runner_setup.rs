@@ -86,6 +86,8 @@ impl DaemonRuntime {
             };
             worker.close_session_with_ctx(&ctx, ws, sid, reason, runtime_base_url);
         }));
+        let deps_for_compact = Arc::clone(&self.deps);
+        let wake_for_compact = wake.clone();
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,
@@ -113,6 +115,11 @@ impl DaemonRuntime {
                     &settlement,
                 );
             }
+            crate::automation_compact::on_turn_settled(
+                &deps_for_compact,
+                wake_for_compact.as_ref(),
+                &settlement,
+            );
             crate::title_generator::maybe_spawn_auto_title_with_ctx(&auto_title_ctx, &settlement);
             if let Some(bf) = backfill_for_settlement.upgrade() {
                 bf.enqueue_session_scan(&settlement.workspace_id, &settlement.session_id);

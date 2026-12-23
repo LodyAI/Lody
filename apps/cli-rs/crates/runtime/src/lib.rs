@@ -8,6 +8,10 @@ mod agent_switch_handover;
 mod app_service;
 mod attachment_backfill;
 mod attachments;
+pub(crate) mod automation_compact;
+#[cfg(test)]
+#[path = "automation_compact_tests.rs"]
+mod automation_compact_tests;
 pub(crate) mod automation_dispatch;
 pub(crate) mod automation_pr_events;
 #[cfg(test)]

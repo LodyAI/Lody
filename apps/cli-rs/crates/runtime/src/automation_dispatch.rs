@@ -1152,6 +1152,10 @@ async fn dispatch_single_receipt(
         )
         .await;
     }
+    if action_kind == Some("session.compact") {
+        return crate::automation_compact::execute_compact_receipt(runtime, scope, receipt, now_ms)
+            .await;
+    }
     let target_kind = receipt
         .intent
         .pointer("/action/parameters/target/kind")

@@ -1473,6 +1473,17 @@ pub trait AutomationStorePort: Send + Sync {
     ) -> PortResult<Option<AutomationReceiptRecord>> {
         Ok(None)
     }
+    fn publish_compact_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _rule: &Value,
+        _event: &Value,
+        _intent: &Value,
+        _not_before_ms: i64,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
     fn has_pending_supervisor_work(
         &self,
         _scope: &AutomationWorkspaceScope,
