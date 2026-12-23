@@ -9599,5 +9599,9 @@
   "prs.toast.archivedSessions": "연결된 대화 {{count}}개를 보관했습니다",
   "prs.toast.archiveFailed": "대화 보관에 실패했습니다",
   "sidebar.repo.viewPullRequests": "Pull Requests 보기",
-  "prs.row.openLinkedSession": "연결된 대화 열기"
+  "prs.row.openLinkedSession": "연결된 대화 열기",
+  "commands.palette.recentSessions": "최근 채팅",
+  "commands.palette.emptyTitle": "일치하는 결과 없음",
+  "commands.palette.emptyForQuery": "“{{query}}”과(와) 일치하는 명령이나 채팅이 없습니다.",
+  "commands.palette.clearSearch": "검색 지우기"
 }
