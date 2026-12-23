@@ -479,6 +479,27 @@ impl FleetWorkspaceTable {
         out
     }
 
+    pub(crate) fn is_revoked(&self, workspace_id: &WorkspaceId) -> bool {
+        self.get(workspace_id)
+            .and_then(WorkspaceMount::remote_sync_state)
+            .is_some_and(|s| s.lock().revoked)
+    }
+
+    pub(crate) fn has_pending_initial_sync(&self) -> bool {
+        self.mounts.values().any(|m| {
+            if m.is_draining() {
+                return false;
+            }
+            if matches!(m.security_mode, WorkspaceSecurityMode::Unknown) {
+                return true;
+            }
+            m.remote_sync_state().is_some_and(|s| {
+                let g = s.lock();
+                !g.revoked && g.last_health.is_none()
+            })
+        })
+    }
+
     pub fn all_sessions(&self) -> Vec<(SessionId, SessionHandle)> {
         let mut out = Vec::new();
         for mount in self.mounts.values() {

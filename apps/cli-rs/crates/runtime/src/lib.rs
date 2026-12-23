@@ -50,6 +50,8 @@ mod mcp_tools_extra;
 pub(crate) mod memory_providers;
 mod plugin_worker;
 mod session_inbox_deliver;
+#[cfg(test)]
+mod session_inbox_deliver_tests;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;

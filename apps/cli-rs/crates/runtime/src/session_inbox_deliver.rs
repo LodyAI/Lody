@@ -5,11 +5,22 @@ use lody_app::{
     SessionInboxDeliverMetadata, SessionInboxDeliverOutcome, SessionInboxDeliverRequest,
 };
 use lody_ports::{
-    DataPlaneRoom, LoroSessionDocMutation, PortError, PortErrorKind, PortResult, TurnId,
-    VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    DataPlaneRoom, LocalProjectId, LoroSessionDocMutation, MachineAccessCheck,
+    MachineAccessDecision, PortError, PortErrorKind, PortResult, TurnId, UserId, VerifiedPrincipal,
+    WorkspaceId, WorkspaceSecurityMode,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+
+fn is_local_workspace(ws: &WorkspaceId) -> bool {
+    ws.0 == "local" || ws.0.starts_with("lw_")
+}
+
+fn format_iso_utc(epoch_ms: i64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(epoch_ms)
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
 
 fn deterministic_turn_id_from_digest(hex_digest: &str) -> String {
     let mut bytes = [0u8; 16];
@@ -89,6 +100,12 @@ fn candidate_workspaces(rt: &DaemonRuntime) -> Vec<WorkspaceId> {
     out
 }
 
+enum EditAccessOutcome {
+    Allowed,
+    Denied,
+    Unknown,
+}
+
 impl DaemonRuntime {
     pub(crate) async fn deliver_session_inbox_async(
         &self,
@@ -103,6 +120,89 @@ impl DaemonRuntime {
         tokio::task::spawn_blocking(move || rt.deliver_session_inbox_blocking(&owner_user_id, req))
             .await
             .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
+    }
+
+    fn has_unattached_active_catalog_workspace(&self) -> bool {
+        let Some(dir) = self.project_catalog_data_dir.as_deref() else {
+            return false;
+        };
+        let Ok(raw) = std::fs::read_to_string(dir.join("workspace-catalog.json")) else {
+            return false;
+        };
+        let Ok(catalog) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        let Some(rows) = catalog["workspaces"].as_array() else {
+            return false;
+        };
+        let attached: std::collections::BTreeSet<String> = self
+            .workspaces
+            .read()
+            .list_views()
+            .into_iter()
+            .map(|v| v.workspace_id.0)
+            .collect();
+        rows.iter().any(|row| {
+            let Some(id) = row["workspaceId"].as_str().filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if is_local_workspace(&WorkspaceId(id.to_string())) {
+                return false;
+            }
+            let active = row["state"].as_str().is_none_or(|s| s == "active");
+            active && !attached.contains(id)
+        })
+    }
+
+    fn is_inbox_startup_sync_pending(&self) -> bool {
+        if self.workspaces.read().has_pending_initial_sync() {
+            return true;
+        }
+        if self.has_unattached_active_catalog_workspace() {
+            return true;
+        }
+        if let Some(backend) = self.deps.backend.as_ref()
+            && backend.control_plane().has_authenticated_session() == Some(true)
+        {
+            let has_cloud_mount = self
+                .workspaces
+                .read()
+                .list_views()
+                .iter()
+                .any(|v| !is_local_workspace(&v.workspace_id));
+            if !has_cloud_mount {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn verify_inbox_edit_access(
+        &self,
+        ws: &WorkspaceId,
+        owner_user_id: &str,
+        local_project_id: Option<LocalProjectId>,
+    ) -> EditAccessOutcome {
+        if is_local_workspace(ws) {
+            return EditAccessOutcome::Allowed;
+        }
+        let Some(backend) = self.deps.backend.as_ref() else {
+            return EditAccessOutcome::Unknown;
+        };
+        if backend.control_plane().has_authenticated_session() == Some(false) {
+            return EditAccessOutcome::Unknown;
+        }
+        let check = MachineAccessCheck {
+            workspace_id: ws.clone(),
+            requester_user_id: UserId(owner_user_id.to_string()),
+            machine_id: Some(self.deps.machine_id.clone()),
+            local_project_id,
+        };
+        match backend.control_plane().verify_machine_access(&check) {
+            Ok(MachineAccessDecision::Allowed) => EditAccessOutcome::Allowed,
+            Ok(MachineAccessDecision::Denied { .. }) => EditAccessOutcome::Denied,
+            Err(_) => EditAccessOutcome::Unknown,
+        }
     }
 
     pub(crate) fn deliver_session_inbox_blocking(
@@ -120,25 +220,51 @@ impl DaemonRuntime {
         let now = self.deps.clock.now_epoch_ms().as_i64();
 
         let mut matched = None;
+        let mut had_read_error = false;
         for ws in candidate_workspaces(self) {
-            if let Ok(Some(meta)) = dp.read_session_meta_entry(&ws, &sid) {
-                let raw_fields = dp
-                    .list_workspace_session_meta_fields(&ws)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|(id, _)| id == &sid)
-                    .map(|(_, fields)| fields)
-                    .unwrap_or_default();
-                matched = Some((ws, meta, raw_fields));
-                break;
+            match dp.read_session_meta_entry(&ws, &sid) {
+                Ok(Some(meta)) => {
+                    let Ok(all_fields) = dp.list_workspace_session_meta_fields(&ws) else {
+                        return Ok(SessionInboxDeliverOutcome::Retry {
+                            reason: "session_inbox_deliver_failed".to_string(),
+                        });
+                    };
+                    let Some((_, raw_fields)) = all_fields.into_iter().find(|(id, _)| id == &sid)
+                    else {
+                        return Ok(SessionInboxDeliverOutcome::Retry {
+                            reason: "session_inbox_deliver_failed".to_string(),
+                        });
+                    };
+                    matched = Some((ws, meta, raw_fields));
+                    break;
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    had_read_error = true;
+                }
             }
         }
 
         let Some((ws, meta, raw_fields)) = matched else {
+            if had_read_error {
+                return Ok(SessionInboxDeliverOutcome::Retry {
+                    reason: "session_inbox_deliver_failed".to_string(),
+                });
+            }
+            if self.is_inbox_startup_sync_pending() {
+                return Ok(SessionInboxDeliverOutcome::Retry {
+                    reason: "workspace_syncing".to_string(),
+                });
+            }
             return Ok(SessionInboxDeliverOutcome::Unsubscribe {
                 reason: "session_not_found".to_string(),
             });
         };
+        if self.workspaces.read().is_revoked(&ws) {
+            return Ok(SessionInboxDeliverOutcome::Unsubscribe {
+                reason: "workspace_unavailable".to_string(),
+            });
+        }
         if meta.is_deleted || raw_fields.get("isDeleted").and_then(Value::as_bool) == Some(true) {
             return Ok(SessionInboxDeliverOutcome::Unsubscribe {
                 reason: "session_deleted".to_string(),
@@ -162,6 +288,32 @@ impl DaemonRuntime {
             return Ok(SessionInboxDeliverOutcome::Unsubscribe {
                 reason: "session_stopped".to_string(),
             });
+        }
+
+        let effective_user_id = if !owner_user_id.trim().is_empty() {
+            owner_user_id.to_string()
+        } else {
+            meta.owner_user_id.clone().unwrap_or_default()
+        };
+        let local_project_id = raw_fields
+            .get("project")
+            .and_then(|p| p.get("localProjectId"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| LocalProjectId(s.to_string()));
+        match self.verify_inbox_edit_access(&ws, &effective_user_id, local_project_id) {
+            EditAccessOutcome::Allowed => {}
+            EditAccessOutcome::Denied => {
+                return Ok(SessionInboxDeliverOutcome::Unsubscribe {
+                    reason: "permission_denied".to_string(),
+                });
+            }
+            EditAccessOutcome::Unknown => {
+                return Ok(SessionInboxDeliverOutcome::Retry {
+                    reason: "permission_unconfirmed".to_string(),
+                });
+            }
         }
 
         // Fail closed for encrypted workspaces until machine-signed encrypted inbox
@@ -267,28 +419,29 @@ impl DaemonRuntime {
             }
         }
 
-        let effective_user_id = if !owner_user_id.trim().is_empty() {
-            owner_user_id.to_string()
-        } else {
-            meta.owner_user_id.clone().unwrap_or_default()
-        };
         let author = build_external_author(&req.source, req.metadata.as_ref());
+        let now_iso = format_iso_utc(now);
+        let mut item_map = Map::new();
+        item_map.insert("task".to_string(), json!(req.message));
+        item_map.insert("userTurnId".to_string(), json!(user_turn_id));
+        item_map.insert("operationId".to_string(), json!(operation_id));
+        item_map.insert("userId".to_string(), json!(effective_user_id));
+        item_map.insert("author".to_string(), author);
+        item_map.insert("acpSessionConfig".to_string(), config);
+        item_map.insert("isEditing".to_string(), json!(false));
+        item_map.insert("paused".to_string(), json!(false));
+        item_map.insert("timestamp".to_string(), json!(now_iso));
+        item_map.insert("createdAt".to_string(), json!(now));
+        if let Some(project) = raw_fields.get("project").filter(|v| !v.is_null()) {
+            item_map.insert("project".to_string(), project.clone());
+        }
 
         dp.mutate_loro_session_doc(
             &ws,
             &sid,
             is_roost,
             &LoroSessionDocMutation::EnqueueMqMessage {
-                item: json!({
-                    "task": req.message,
-                    "userTurnId": user_turn_id,
-                    "operationId": operation_id,
-                    "userId": effective_user_id,
-                    "author": author,
-                    "acpSessionConfig": config,
-                    "paused": false,
-                    "createdAt": now,
-                }),
+                item: Value::Object(item_map),
             },
         )?;
         dp.update_loro_session_meta_fields(
