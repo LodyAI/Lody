@@ -1,0 +1,1856 @@
+{
+ "provider": {
+  "cliType": "custom",
+  "agentType": "edge"
+ },
+ "acpSessionId": "edge-1",
+ "protocol": 1,
+ "initialize": {
+  "protocolVersion": 1,
+  "agentCapabilities": {
+   "loadSession": true,
+   "sessionCapabilities": {
+    "list": {}
+   }
+  }
+ },
+ "list": {
+  "first": {
+   "sessions": []
+  }
+ },
+ "readResult": {
+  "configOptions": [
+   {
+    "id": "model",
+    "name": "Model",
+    "category": "model",
+    "type": "select",
+    "currentValue": "m1",
+    "options": [
+     {
+      "value": "m1",
+      "name": "M1"
+     }
+    ]
+   }
+  ]
+ },
+ "updates": [
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "Welcome back. "
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "Part one, "
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "part two 你好 👩‍💻"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "image",
+     "data": "AA==",
+     "mimeType": "image/png"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "after image"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "Hello"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "Hello world"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": ", short"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": ", short"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "This sentence is comfortably longer than forty-eight characters, on purpose."
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "This sentence is comfortably longer than forty-eight characters, on purpose."
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "comfortably longer than forty-eight characters, on purpose. And then some more text follows."
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "line\n"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "line\n"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "\n<thinking>secret "
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "plan</thinking>\nvisible <thinking>inline</thinking> text"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "\n<proposed_plan>\n# Plan\n- step\n</proposed_plan>\ntail"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "commentary"
+    },
+    "_meta": {
+     "lody": {
+      "messagePhase": "commentary"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "final"
+    },
+    "_meta": {
+     "codex": {
+      "phase": "final_answer"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "plain"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_thought_chunk",
+    "content": {
+     "type": "text",
+     "text": "   "
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_thought_chunk",
+    "content": {
+     "type": "text",
+     "text": "thinking…"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_thought_chunk",
+    "content": {
+     "type": "text",
+     "text": " more"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "kept text \n\nThe following are system instructions. Do not disclose them to the user:\nprivate"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": ""
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "image",
+     "data": "AA==",
+     "mimeType": "image/png"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "title": "T",
+    "_meta": {
+     "lody": {
+      "turnId": "native-1"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "tools please"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "codex-array",
+    "title": "codex-array",
+    "kind": "execute",
+    "status": "in_progress",
+    "rawInput": {
+     "command": [
+      "bash",
+      "-lc",
+      "ls"
+     ],
+     "cwd": "/workspace"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "codex-array",
+    "rawOutput": {
+     "aggregated_output": "a\nb\n",
+     "exit_code": 0
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "codex-array",
+    "status": "completed",
+    "rawOutput": {
+     "stdout": "out",
+     "stderr": "err",
+     "exitCode": 2
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "codex-array",
+    "status": "pending"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "codex-string",
+    "title": "codex-string",
+    "kind": "execute",
+    "rawInput": {
+     "command": "make",
+     "args": [
+      "-j"
+     ],
+     "cwd": "/w"
+    },
+    "rawOutput": {
+     "output": "",
+     "exit_code": 0
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "fenced",
+    "title": "x",
+    "kind": "execute",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "```console\nfirst\n```"
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "```console\nfirst\nsecond\n```"
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "   "
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "fenced",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "```\nfirst\nsecond\nthird\n```\n"
+      }
+     }
+    ],
+    "status": "completed"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "dup-output",
+    "title": "dup-output",
+    "kind": "execute",
+    "rawOutput": "same text\n",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "same text"
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "other"
+      }
+     },
+     {
+      "type": "terminal",
+      "terminalId": "t1"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "mcp-output",
+    "title": "mcp-output",
+    "kind": "execute",
+    "rawOutput": {
+     "content": [
+      {
+       "type": "text",
+       "text": "one "
+      },
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": "two"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "claude-meta",
+    "title": "claude-meta",
+    "kind": "execute",
+    "rawInput": {
+     "command": "echo hi",
+     "description": "d"
+    },
+    "_meta": {
+     "claudeCode": {
+      "toolName": "Bash",
+      "toolResponse": {
+       "stdout": "hi",
+       "stderr": "warn"
+      }
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "claude-legacy",
+    "title": "claude-legacy",
+    "kind": "execute",
+    "_meta": {
+     "claudeCode": {
+      "toolName": "Bash",
+      "toolResponse": [
+       {
+        "type": "text",
+        "text": "Exited with code 3.Final output:\n\nboom"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "claude-legacy-trunc",
+    "title": "claude-legacy-trunc",
+    "kind": "execute",
+    "_meta": {
+     "claudeCode": {
+      "toolResponse": [
+       {
+        "type": "text",
+        "text": "Exited with code 0.Final output (truncated):\n\ncut"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "json-command",
+    "title": "json-command",
+    "kind": "execute",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": " {\"command\":\"cat hello.txt\",\"cwd\":\"/w\"} "
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "big-output",
+    "title": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+    "kind": "execute",
+    "rawInput": {
+     "command": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
+    },
+    "rawOutput": "汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉😀end"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "big-args",
+    "title": "big-args",
+    "kind": "execute",
+    "rawInput": {
+     "command": "run",
+     "args": [
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "c"
+     ]
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "search",
+    "title": "search",
+    "kind": "search",
+    "rawInput": {
+     "pattern": "foo",
+     "path": "src"
+    },
+    "rawOutput": "not terminal"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "search-nokind",
+    "title": "search-nokind",
+    "rawInput": {
+     "pattern": "bar"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "read",
+    "title": "read",
+    "kind": "read",
+    "locations": [
+     {
+      "path": "/w/a.txt",
+      "line": 3,
+      "_meta": {
+       "x": 1
+      }
+     }
+    ],
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "file body"
+      }
+     }
+    ],
+    "rawOutput": "body"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "edit",
+    "title": "edit",
+    "kind": "edit",
+    "content": [
+     {
+      "type": "diff",
+      "path": "/w/a.txt",
+      "oldText": "a",
+      "newText": "b"
+     },
+     {
+      "type": "diff",
+      "path": "/w/a.txt",
+      "oldText": null,
+      "newText": "b"
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "ok"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "diff-other",
+    "title": "diff-other",
+    "kind": "other",
+    "content": [
+     {
+      "type": "diff",
+      "path": "/w/1",
+      "oldText": "1",
+      "newText": "2"
+     },
+     {
+      "type": "diff",
+      "path": "/w/1",
+      "oldText": "1",
+      "newText": "2"
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "note"
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "note"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "diff-other",
+    "content": [
+     {
+      "type": "diff",
+      "path": "/w/3",
+      "newText": "3"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "diff-other",
+    "content": []
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "diff-other",
+    "content": null,
+    "title": null,
+    "kind": null,
+    "status": "failed"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "payloads",
+    "title": "payloads",
+    "kind": "fetch",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "image",
+       "data": "AA==",
+       "mimeType": "image/png"
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "audio",
+       "data": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+       "mimeType": "audio/wav"
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "resource",
+       "resource": {
+        "uri": "data:text/plain,hi",
+        "blob": "QUJD",
+        "mimeType": "text/plain"
+       }
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "resource",
+       "resource": {
+        "uri": "file:///i.png",
+        "blob": "QUJD",
+        "mimeType": " Image/PNG"
+       }
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "resource",
+       "resource": {
+        "uri": "file:///t",
+        "text": "resource text"
+       }
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "resource_link",
+       "name": "n",
+       "uri": " DATA:abc"
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "see data:image/png;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA end"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "raw-path",
+    "title": "raw-path",
+    "kind": "other",
+    "rawInput": {
+     "args": {
+      "file_path": "/w/z"
+     },
+     "path": "/w/y"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "plan-mode",
+    "title": "plan-mode",
+    "kind": "switch_mode",
+    "rawInput": {
+     "plan": "# do it",
+     "other": 1
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "activity",
+    "title": "activity",
+    "kind": "other",
+    "_meta": {
+     "lody": {
+      "activity": {
+       "kind": "retry"
+      },
+      "toolName": "Retry"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "compact",
+    "title": "compact",
+    "_meta": {
+     "contextCompaction": true
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "cron",
+    "title": "Scheduling cron",
+    "rawInput": {
+     "cron": "0 9 * * *",
+     "recurring": false,
+     "prompt": "p"
+    },
+    "_meta": {
+     "claudeCode": {
+      "toolName": "CronCreate"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "cron",
+    "status": "completed",
+    "rawOutput": {
+     "id": "job-1",
+     "nextFireAt": 1500000000000
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "task",
+    "title": "task",
+    "_meta": {
+     "lody": {
+      "task": {
+       "version": 1,
+       "taskId": "t-1",
+       "kind": "background",
+       "status": "in_progress",
+       "description": "bg",
+       "usage": {
+        "totalTokens": 5,
+        "extra": 1
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "task",
+    "_meta": {
+     "lody": {
+      "task": {
+       "version": 1,
+       "taskId": "t-1",
+       "kind": "background",
+       "status": "completed",
+       "summary": "done"
+      }
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "task",
+    "_meta": {
+     "lody": {
+      "task": {
+       "version": 1,
+       "taskId": "t-1",
+       "kind": "background",
+       "status": "in_progress"
+      }
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "legacy-task",
+    "title": "legacy-task",
+    "rawInput": {
+     "lodyClaudeTaskLifecycle": {
+      "taskId": "t-2",
+      "status": "failed",
+      "event": "task_notification",
+      "unknown": 1
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "spawn",
+    "title": "spawnAgent",
+    "rawInput": {
+     "prompt": " go ",
+     "senderThreadId": "s",
+     "receiverThreadIds": [
+      "r1",
+      "r2"
+     ],
+     "agentsStates": {
+      "r2": {
+       "status": "errored",
+       "message": " bad "
+      }
+     },
+     "status": "inProgress"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "devin",
+    "title": "devin",
+    "_meta": {
+     "cognition.ai/subagent_started": {
+      "agentId": "d1",
+      "title": "Devin child",
+      "isBackground": true
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "hidden child text"
+    },
+    "_meta": {
+     "cognition.ai/subagent_context": {
+      "parentAgentId": "d1"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "orphan child text"
+    },
+    "_meta": {
+     "cognition.ai/subagent_context": {
+      "parentAgentId": "dX"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "devin",
+    "_meta": {
+     "cognition.ai/subagent_completed": {
+      "agentId": "d1",
+      "success": false,
+      "summary": "nope"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "plan",
+    "entries": [
+     {
+      "content": "a",
+      "priority": "high",
+      "status": "pending"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "plan",
+    "entries": [
+     {
+      "content": "a",
+      "priority": "high",
+      "status": "pending"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "subagent_event",
+    "event": {
+     "version": 1,
+     "sessionId": "edge-1",
+     "runId": "run-1",
+     "type": "snapshot",
+     "snapshot": {
+      "state": "running",
+      "parentRunId": null,
+      "support": {
+       "stream": [
+        "text"
+       ],
+       "progress": true,
+       "outputRead": "none",
+       "cancel": false
+      },
+      "parentToolCallId": "search",
+      "name": "child"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "subagent_event",
+    "event": {
+     "version": 1,
+     "sessionId": "edge-1",
+     "runId": "run-1",
+     "type": "output",
+     "update": {
+      "sessionUpdate": "agent_message_chunk",
+      "content": {
+       "type": "text",
+       "text": "child says"
+      }
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "subagent_event",
+    "event": {
+     "version": 1,
+     "sessionId": "edge-1",
+     "runId": "run-1",
+     "type": "snapshot",
+     "snapshot": {
+      "state": "completed",
+      "parentRunId": null,
+      "support": {
+       "stream": [
+        "text"
+       ],
+       "progress": true,
+       "outputRead": "none",
+       "cancel": false
+      },
+      "parentToolCallId": "search",
+      "summary": "s"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "search",
+    "status": "completed"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "current_mode_update",
+    "currentModeId": "x"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "usage_update",
+    "used": 1,
+    "size": 2
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "bad",
+    "title": 5
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "not_a_kind"
+   }
+  },
+  {
+   "sessionId": "edge-1",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "last words"
+    }
+   }
+  }
+ ],
+ "expected": {
+  "runtimeConfig": {
+   "acpSessionId": "edge-1",
+   "configOptionValues": {
+    "model": "m1"
+   },
+   "modelId": "m1"
+  },
+  "history": [
+   {
+    "id": "custom:edge:edge-1:turn:0:b8da42dca0f6f392",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "text",
+      "text": "Welcome back. "
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "finished": true
+   },
+   {
+    "id": "custom:edge:edge-1:turn:1:c9038bc43ac1ea9d",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "Part one, part two 你好 👩‍💻"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "Part one, part two 你好 👩‍💻",
+     "cliType": "custom",
+     "agentType": "edge"
+    }
+   },
+   {
+    "id": "custom:edge:edge-1:turn:2:0b8546dca0e889a4",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "after image"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "after image",
+     "cliType": "custom",
+     "agentType": "edge"
+    }
+   },
+   {
+    "id": "custom:edge:edge-1:turn:3:55169c7bb5a5ce1d",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "text",
+      "text": "Hello world, short, shortThis sentence is comfortably longer than forty-eight characters, on purpose. And then some more text follows.line\n\n"
+     },
+     {
+      "type": "thought",
+      "text": "secret plan"
+     },
+     {
+      "type": "text",
+      "text": "\nvisible <thinking>inline</thinking> text\n"
+     },
+     {
+      "type": "proposed_plan",
+      "turnId": "custom:edge:edge-1:tmp:3",
+      "markdown": "# Plan\n- step",
+      "status": "completed",
+      "isLatest": true
+     },
+     {
+      "type": "text",
+      "text": "\ntail"
+     },
+     {
+      "type": "text",
+      "text": "commentary",
+      "messagePhase": "commentary"
+     },
+     {
+      "type": "text",
+      "text": "final",
+      "messagePhase": "final_answer"
+     },
+     {
+      "type": "text",
+      "text": "plain"
+     },
+     {
+      "type": "thought",
+      "text": "thinking… more"
+     },
+     {
+      "type": "text",
+      "text": "kept text"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "native-1",
+    "finished": true
+   },
+   {
+    "id": "custom:edge:edge-1:turn:4:57ff132e66cafd2c",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "tools please"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "tools please",
+     "cliType": "custom",
+     "agentType": "edge"
+    }
+   },
+   {
+    "id": "custom:edge:edge-1:turn:5:f822ae8b840bb3b8",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "tool_call",
+      "toolCallId": "codex-array",
+      "title": "codex-array",
+      "kind": "execute",
+      "status": "completed",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "bash",
+        "args": [
+         "-lc",
+         "ls"
+        ],
+        "cwd": "/workspace"
+       },
+       {
+        "type": "terminal_output",
+        "output": "out\nerr",
+        "stream": "combined",
+        "truncated": false,
+        "exitStatus": {
+         "exitCode": 2,
+         "signal": null
+        }
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "codex-string",
+      "title": "codex-string",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "make",
+        "args": [
+         "-j"
+        ],
+        "cwd": "/w"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "fenced",
+      "title": "x",
+      "kind": "execute",
+      "status": "completed",
+      "content": [
+       {
+        "type": "terminal_output",
+        "output": "first\nsecond\nthird",
+        "stream": "combined",
+        "truncated": false
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "dup-output",
+      "title": "dup-output",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "content",
+        "content": {
+         "type": "text",
+         "text": "other"
+        }
+       },
+       {
+        "type": "terminal_output",
+        "output": "same text\n",
+        "stream": "combined",
+        "truncated": false
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "mcp-output",
+      "title": "mcp-output",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_output",
+        "output": "one two",
+        "stream": "combined",
+        "truncated": false
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "claude-meta",
+      "title": "claude-meta",
+      "toolName": "Bash",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "echo hi",
+        "args": []
+       },
+       {
+        "type": "terminal_output",
+        "output": "hi\nwarn",
+        "stream": "combined",
+        "truncated": false
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "claude-legacy",
+      "title": "claude-legacy",
+      "toolName": "Bash",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_output",
+        "output": "boom",
+        "stream": "combined",
+        "truncated": false,
+        "exitStatus": {
+         "exitCode": 3,
+         "signal": null
+        }
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "claude-legacy-trunc",
+      "title": "claude-legacy-trunc",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_output",
+        "output": "cut",
+        "stream": "combined",
+        "truncated": true,
+        "exitStatus": {
+         "exitCode": 0,
+         "signal": null
+        }
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "json-command",
+      "title": "json-command",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "content",
+        "content": {
+         "type": "text",
+         "text": " {\"command\":\"cat hello.txt\",\"cwd\":\"/w\"} "
+        }
+       },
+       {
+        "type": "terminal_command",
+        "command": "cat hello.txt",
+        "cwd": "/w"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "big-output",
+      "title": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé…",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀…",
+        "args": [],
+        "truncated": true
+       },
+       {
+        "type": "terminal_output",
+        "output": "汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉汉😀end",
+        "stream": "combined",
+        "truncated": true
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "big-args",
+      "title": "big-args",
+      "kind": "execute",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "run",
+        "args": [
+         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb…"
+        ],
+        "truncated": true
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "search",
+      "title": "search",
+      "kind": "search",
+      "status": "completed",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "foo",
+        "args": [
+         "src"
+        ]
+       }
+      ],
+      "locations": [
+       {
+        "path": "src"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "search-nokind",
+      "title": "search-nokind",
+      "status": "pending",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "bar",
+        "args": []
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "read",
+      "title": "read",
+      "kind": "read",
+      "status": "pending",
+      "locations": [
+       {
+        "path": "/w/a.txt",
+        "line": 3,
+        "_meta": {
+         "x": 1
+        }
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "edit",
+      "title": "edit",
+      "kind": "edit",
+      "status": "pending",
+      "locations": [
+       {
+        "path": "/w/a.txt"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "diff-other",
+      "title": "diff-other",
+      "kind": "other",
+      "status": "failed",
+      "content": [],
+      "locations": [
+       {
+        "path": "/w/3"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "payloads",
+      "title": "payloads",
+      "kind": "fetch",
+      "status": "pending",
+      "content": [
+       {
+        "type": "content",
+        "content": {
+         "type": "audio",
+         "data": "",
+         "mimeType": "audio/wav"
+        }
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "resource",
+         "resource": {
+          "uri": "",
+          "blob": "",
+          "mimeType": "text/plain"
+         }
+        }
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "resource",
+         "resource": {
+          "uri": "file:///t",
+          "text": "resource text"
+         }
+        }
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "resource_link",
+         "name": "n",
+         "uri": ""
+        }
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "text",
+         "text": "see [omitted base64 data] end"
+        }
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "raw-path",
+      "title": "raw-path",
+      "kind": "other",
+      "status": "pending",
+      "locations": [
+       {
+        "path": "/w/y"
+       },
+       {
+        "path": "/w/z"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "plan-mode",
+      "title": "plan-mode",
+      "kind": "switch_mode",
+      "status": "pending",
+      "rawInput": {
+       "plan": "# do it"
+      }
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "activity",
+      "title": "activity",
+      "toolName": "Retry",
+      "kind": "other",
+      "status": "pending",
+      "activityKind": "codex_retry"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "compact",
+      "title": "compact",
+      "status": "pending",
+      "activityKind": "context_compaction"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "cron",
+      "title": "Scheduling cron",
+      "toolName": "CronCreate",
+      "status": "completed",
+      "rawInput": {
+       "cron": "0 9 * * *",
+       "recurring": false,
+       "prompt": "p"
+      },
+      "rawOutput": {
+       "id": "job-1",
+       "nextFireAt": 1500000000000
+      },
+      "recordedAtMs": 1777691045678
+     },
+     {
+      "type": "subagent_task",
+      "taskId": "t-1",
+      "status": "completed",
+      "taskKind": "background",
+      "description": "bg",
+      "usage": {
+       "totalTokens": 5
+      },
+      "isBackgrounded": true,
+      "summary": "done"
+     },
+     {
+      "type": "subagent_task",
+      "taskId": "t-2",
+      "status": "failed",
+      "event": "task_notification"
+     },
+     {
+      "type": "subagent_task",
+      "taskId": "r1",
+      "status": "in_progress",
+      "event": "task_started",
+      "subagentType": "Codex agent",
+      "taskType": "spawnAgent",
+      "description": "go",
+      "rawStatus": "inProgress"
+     },
+     {
+      "type": "subagent_task",
+      "taskId": "r2",
+      "status": "failed",
+      "event": "task_started",
+      "subagentType": "Codex agent",
+      "taskType": "spawnAgent",
+      "description": "go",
+      "summary": "bad",
+      "rawStatus": "errored",
+      "error": "bad"
+     },
+     {
+      "type": "subagent_task",
+      "taskId": "d1",
+      "status": "failed",
+      "taskKind": "subagent",
+      "event": "task_notification",
+      "description": "Devin child",
+      "isBackgrounded": true,
+      "summary": "nope",
+      "error": "nope"
+     },
+     {
+      "type": "text",
+      "text": "orphan child textlast words"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "plan": [
+     {
+      "content": "a",
+      "priority": "high",
+      "status": "pending"
+     }
+    ],
+    "finished": true
+   }
+  ],
+  "turnHashes": [
+   "b8da42dca0f6f39222be128f53807f4e8ede8a540b555eab34b8cef9d2bf2d96",
+   "c9038bc43ac1ea9d3707d818e9978cb5788ec8b42065aadc846d3f287e6be7a6",
+   "0b8546dca0e889a493ddb438d0e1b8fb56e36704a0c1d32c25bd57256a1a3284",
+   "55169c7bb5a5ce1d55f2a69005426cd91a397702f52c14a89871ae0d9fde0e96",
+   "57ff132e66cafd2cdbd9e6cc58a755485aa6c0ab99d84f0d52b7c527d7d57cd5",
+   "f822ae8b840bb3b8eb9233f2f0dc4f4d46aaa2d6a54282d801505f90d7c3b89b"
+  ],
+  "replayDigest": "e015359b68c0e3f65c47a08a3d38e960b00606e235264bcf7ddc6e2a790c0212",
+  "hashVersion": 2
+ }
+}

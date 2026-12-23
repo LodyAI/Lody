@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use crate::agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 use crate::code_collab::{
     CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
     CodeCollabOpenTextOk, CodeCollabRpcError, CodeCollabRpcResult, CodeCollabSearchFilesOk,
@@ -750,6 +751,22 @@ pub trait AcpLauncherPort: Send + Sync {
         _archived: bool,
     ) -> PortResult<AcpSessionArchiveOutcome> {
         Ok(AcpSessionArchiveOutcome::Unsupported)
+    }
+    /// Lists the conversations the agent stored for `spec.cwd`.
+    fn list_history_sessions(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        Err(PortError::capability_unavailable("agentHistory"))
+    }
+    /// Replays one stored conversation without continuing it.
+    fn read_history_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        Err(PortError::capability_unavailable("agentHistory"))
     }
 }
 

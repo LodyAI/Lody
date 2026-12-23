@@ -1,0 +1,367 @@
+{
+ "provider": {
+  "cliType": "builtin",
+  "agentType": "codex"
+ },
+ "acpSessionId": "22222222-2222-7222-8222-222222222222",
+ "protocol": 1,
+ "initialize": {
+  "protocolVersion": 1,
+  "agentInfo": {
+   "name": "acp-extension-codex",
+   "title": "Codex",
+   "version": "1.12.0"
+  },
+  "agentCapabilities": {
+   "auth": {
+    "logout": {},
+    "status": {}
+   },
+   "providers": {},
+   "quota": {},
+   "loadSession": true,
+   "promptCapabilities": {
+    "embeddedContext": true,
+    "image": true
+   },
+   "sessionCapabilities": {
+    "resume": {},
+    "list": {},
+    "close": {},
+    "delete": {},
+    "fork": {},
+    "options": {},
+    "title": {},
+    "additionalDirectories": {},
+    "systemPrompt": {}
+   },
+   "mcpCapabilities": {
+    "acp": true,
+    "http": true,
+    "sse": false
+   },
+   "_meta": {
+    "lody": {
+     "promptSuggestions": {
+      "version": 1
+     },
+     "subagentEvents": {
+      "version": 1
+     },
+     "usage": {
+      "version": 1
+     },
+     "rateLimits": {
+      "version": 1,
+      "query": true
+     },
+     "forkAtTurn": {
+      "version": 1
+     },
+     "steering": {
+      "version": 1,
+      "transport": "request",
+      "upstreamTurn": "same",
+      "configPolicy": "active"
+     },
+     "tasks": {
+      "version": 1,
+      "background": true
+     },
+     "subagents": {
+      "version": 1,
+      "lifecycle": true
+     },
+     "goal": {
+      "version": 1,
+      "actions": [
+       "set",
+       "pause",
+       "resume",
+       "clear"
+      ],
+      "controlActions": [
+       "pause",
+       "clear"
+      ],
+      "promptActions": [
+       "set",
+       "pause",
+       "resume",
+       "clear"
+      ]
+     },
+     "compaction": {
+      "version": 1
+     },
+     "sessionHistory": {
+      "version": 1
+     },
+     "sessionArchive": {
+      "version": 1,
+      "mode": "native"
+     },
+     "worktreeProject": {
+      "version": 1
+     },
+     "mcpApps": {
+      "version": 1
+     }
+    },
+    "authStatus": {}
+   }
+  },
+  "_meta": {
+   "steering": {
+    "supported": true
+   },
+   "sessionRead": {
+    "supported": true
+   }
+  }
+ },
+ "list": {
+  "first": {
+   "sessions": [
+    {
+     "sessionId": "22222222-2222-7222-8222-222222222222",
+     "cwd": "/workspace/project",
+     "title": "List the files and add a note",
+     "updatedAt": "2026-12-23T04:09:28.000Z"
+    }
+   ],
+   "nextCursor": null
+  }
+ },
+ "readResult": {},
+ "updates": [
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "title": "List the files and add a note",
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "titleSource": "fallback"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "item-1",
+    "content": {
+     "type": "text",
+     "text": "List the files and add a note"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_thought_chunk",
+    "messageId": "item-2",
+    "content": {
+     "type": "text",
+     "text": "**Planning** the listing"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "item-3",
+    "content": {
+     "type": "text",
+     "text": "I will list the files."
+    },
+    "_meta": {
+     "lody": {
+      "turnId": "turn-1",
+      "messagePhase": "commentary"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "tool_call",
+    "toolCallId": "call_patch",
+    "kind": "edit",
+    "title": "Editing files",
+    "status": "completed",
+    "content": [
+     {
+      "type": "diff",
+      "oldText": null,
+      "newText": "a note\n",
+      "path": "/workspace/project/note.txt",
+      "_meta": {
+       "kind": "add"
+      }
+     }
+    ],
+    "locations": [
+     {
+      "path": "/workspace/project/note.txt"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "item-4",
+    "content": {
+     "type": "text",
+     "text": "Added the note."
+    },
+    "_meta": {
+     "lody": {
+      "turnId": "turn-1",
+      "messagePhase": "final_answer"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "item-5",
+    "content": {
+     "type": "text",
+     "text": "Thanks"
+    }
+   }
+  },
+  {
+   "sessionId": "22222222-2222-7222-8222-222222222222",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "item-6",
+    "content": {
+     "type": "text",
+     "text": "You are welcome."
+    },
+    "_meta": {
+     "lody": {
+      "turnId": "turn-2",
+      "messagePhase": "final_answer"
+     }
+    }
+   }
+  }
+ ],
+ "expected": {
+  "runtimeConfig": null,
+  "history": [
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:0:6759bd0266db7d4e",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "List the files and add a note"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "List the files and add a note",
+     "cliType": "builtin",
+     "agentType": "codex"
+    }
+   },
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:1:31b7f3016f8e4716",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "thought",
+      "text": "**Planning** the listing"
+     },
+     {
+      "type": "text",
+      "text": "I will list the files.",
+      "messagePhase": "commentary"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "call_patch",
+      "title": "Editing files",
+      "kind": "edit",
+      "status": "completed",
+      "locations": [
+       {
+        "path": "/workspace/project/note.txt"
+       }
+      ]
+     },
+     {
+      "type": "text",
+      "text": "Added the note.",
+      "messagePhase": "final_answer"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "turn-1",
+    "finished": true
+   },
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:2:f45459506b54b22c",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "Thanks"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "Thanks",
+     "cliType": "builtin",
+     "agentType": "codex"
+    }
+   },
+   {
+    "id": "builtin:codex:22222222-2222-7222-8222-222222222222:turn:3:073cee19807420e2",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "text",
+      "text": "You are welcome.",
+      "messagePhase": "final_answer"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "turn-2",
+    "finished": true
+   }
+  ],
+  "turnHashes": [
+   "6759bd0266db7d4e0da82adf51536d3cf7ce0c2733cb42572bd6b56a6ba81b72",
+   "31b7f3016f8e4716adaf981a1a288ee6ebc6c4320dbd774e146f3a713c626ef9",
+   "f45459506b54b22c4f03d39bcfe5e3d1ff5a8a7d184defc64fffdf5267ce6002",
+   "073cee19807420e23e0808a64cc70b0f5363fee8adbb7d997a20d76e0bcc43c5"
+  ],
+  "replayDigest": "01dedbcb38bf0430bc8d9cb9718aa874005ca3569703a7522f492105f4fdbd32",
+  "hashVersion": 2
+ }
+}

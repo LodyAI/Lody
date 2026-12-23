@@ -1265,6 +1265,7 @@ fn run_protocol_auth(
         ReaderCallbacks {
             on_elicitation: Some(on_elicitation),
             on_remote_cancel: Some(on_remote_cancel),
+            on_history_update: None,
         },
     ));
 

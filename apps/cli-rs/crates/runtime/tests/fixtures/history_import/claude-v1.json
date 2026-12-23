@@ -1,0 +1,973 @@
+{
+ "provider": {
+  "cliType": "builtin",
+  "agentType": "claude"
+ },
+ "acpSessionId": "11111111-1111-4111-8111-111111111111",
+ "protocol": 1,
+ "initialize": {
+  "protocolVersion": 1,
+  "agentCapabilities": {
+   "_meta": {
+    "lody": {
+     "promptSuggestions": {
+      "version": 1
+     },
+     "sessionTitle": {
+      "version": 1
+     },
+     "usage": {
+      "version": 1
+     },
+     "rateLimits": {
+      "version": 1,
+      "query": true
+     },
+     "forkAtTurn": {
+      "version": 1
+     },
+     "steering": {
+      "version": 1,
+      "transport": "request",
+      "upstreamTurn": "same",
+      "configPolicy": "apply"
+     },
+     "tasks": {
+      "version": 1,
+      "background": true
+     },
+     "subagents": {
+      "version": 1,
+      "lifecycle": true
+     },
+     "subagentEvents": {
+      "version": 1
+     },
+     "goal": {
+      "version": 1,
+      "actions": [
+       "set",
+       "clear"
+      ]
+     },
+     "compaction": {
+      "version": 1
+     },
+     "sessionActivity": {
+      "version": 1
+     },
+     "sessionArchive": {
+      "version": 1,
+      "mode": "native"
+     }
+    },
+    "claudeCode": {
+     "promptQueueing": true
+    },
+    "authStatus": {}
+   },
+   "promptCapabilities": {
+    "image": true,
+    "embeddedContext": true
+   },
+   "mcpCapabilities": {
+    "http": true,
+    "sse": true,
+    "acp": true
+   },
+   "auth": {
+    "logout": {},
+    "status": {}
+   },
+   "providers": {},
+   "loadSession": true,
+   "sessionCapabilities": {
+    "additionalDirectories": {},
+    "close": {},
+    "delete": {},
+    "fork": {},
+    "list": {},
+    "options": {},
+    "resume": {},
+    "status": {},
+    "systemPrompt": {
+     "mode": {
+      "override": {}
+     }
+    },
+    "title": {}
+   }
+  },
+  "agentInfo": {
+   "name": "acp-extension-claude",
+   "title": "Claude Agent",
+   "version": "0.79.0"
+  },
+  "_meta": {
+   "sessionRead": {
+    "supported": true
+   },
+   "steering": {
+    "supported": true
+   }
+  }
+ },
+ "list": {
+  "first": {
+   "sessions": [
+    {
+     "sessionId": "11111111-1111-4111-8111-111111111111",
+     "cwd": "/workspace/project",
+     "title": "Add a greeting file and list the directory",
+     "updatedAt": "2026-12-23T04:09:39.272Z"
+    }
+   ]
+  }
+ },
+ "readResult": {
+  "configOptions": [
+   {
+    "id": "model",
+    "name": "Model",
+    "description": "AI model to use",
+    "category": "model",
+    "type": "select",
+    "currentValue": "sonnet",
+    "options": [
+     {
+      "value": "default",
+      "name": "Default (recommended)",
+      "description": "Opus"
+     },
+     {
+      "value": "opus",
+      "name": "Opus 5.6",
+      "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok"
+     }
+    ]
+   },
+   {
+    "id": "effort",
+    "name": "Effort",
+    "description": "Available effort levels for this model",
+    "category": "thought_level",
+    "type": "select",
+    "currentValue": "default",
+    "options": [
+     {
+      "value": "default",
+      "name": "Default"
+     },
+     {
+      "value": "low",
+      "name": "Low"
+     }
+    ]
+   },
+   {
+    "id": "ultracode",
+    "name": "Ultracode",
+    "description": "Dynamic workflows on every task, at any effort level",
+    "category": "model_config",
+    "type": "select",
+    "currentValue": "off",
+    "options": [
+     {
+      "value": "on",
+      "name": "On"
+     },
+     {
+      "value": "off",
+      "name": "Off"
+     }
+    ]
+   },
+   {
+    "id": "mode",
+    "name": "Mode",
+    "description": "Session permission mode",
+    "category": "mode",
+    "type": "select",
+    "currentValue": "auto",
+    "options": [
+     {
+      "value": "default",
+      "name": "Manual",
+      "description": "Always ask before making changes"
+     },
+     {
+      "value": "acceptEdits",
+      "name": "Accept edits",
+      "description": "Automatically accept all file edits"
+     }
+    ]
+   }
+  ],
+  "sessionId": "11111111-1111-4111-8111-111111111111"
+ },
+ "updates": [
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "Add a greeting file and list the directory"
+    },
+    "messageId": "00000000-0000-4000-8000-000000000001"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "agent_thought_chunk",
+    "content": {
+     "type": "text",
+     "text": "I should create the file first."
+    },
+    "messageId": "msg_1"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000002"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "I will create the file."
+    },
+    "messageId": "msg_2"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000003"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Write"
+     },
+     "claudeCode": {
+      "toolName": "Write"
+     }
+    },
+    "toolCallId": "toolu_write",
+    "sessionUpdate": "tool_call",
+    "name": "Write",
+    "rawInput": {
+     "file_path": "/workspace/project/greeting.txt",
+     "content": "hello\nworld\n"
+    },
+    "status": "pending",
+    "title": "Write greeting.txt",
+    "kind": "edit",
+    "content": [
+     {
+      "type": "diff",
+      "path": "/workspace/project/greeting.txt",
+      "oldText": null,
+      "newText": "hello\nworld\n"
+     }
+    ],
+    "locations": [
+     {
+      "path": "/workspace/project/greeting.txt"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000004"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Write"
+     },
+     "claudeCode": {
+      "toolName": "Write"
+     }
+    },
+    "toolCallId": "toolu_write",
+    "sessionUpdate": "tool_call_update",
+    "status": "completed",
+    "rawOutput": "File created successfully"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Edit"
+     },
+     "claudeCode": {
+      "toolName": "Edit"
+     }
+    },
+    "toolCallId": "toolu_edit",
+    "sessionUpdate": "tool_call",
+    "name": "Edit",
+    "rawInput": {
+     "file_path": "/workspace/project/greeting.txt",
+     "old_string": "world",
+     "new_string": "there"
+    },
+    "status": "pending",
+    "title": "Edit greeting.txt",
+    "kind": "edit",
+    "content": [
+     {
+      "type": "diff",
+      "path": "/workspace/project/greeting.txt",
+      "oldText": "world",
+      "newText": "there"
+     }
+    ],
+    "locations": [
+     {
+      "path": "/workspace/project/greeting.txt"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000006"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Edit"
+     },
+     "claudeCode": {
+      "toolName": "Edit"
+     }
+    },
+    "toolCallId": "toolu_edit",
+    "sessionUpdate": "tool_call_update",
+    "status": "completed",
+    "rawOutput": "The file has been updated."
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Bash"
+     },
+     "claudeCode": {
+      "toolName": "Bash",
+      "title": "List files"
+     }
+    },
+    "toolCallId": "toolu_bash",
+    "sessionUpdate": "tool_call",
+    "name": "Bash",
+    "rawInput": {
+     "command": "ls -la",
+     "description": "List files"
+    },
+    "status": "pending",
+    "title": "ls -la",
+    "kind": "execute",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "List files"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000008"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Bash"
+     },
+     "claudeCode": {
+      "toolName": "Bash"
+     }
+    },
+    "toolCallId": "toolu_bash",
+    "sessionUpdate": "tool_call_update",
+    "status": "completed",
+    "rawOutput": "greeting.txt\nREADME.md",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "```console\ngreeting.txt\nREADME.md\n```"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Read"
+     },
+     "claudeCode": {
+      "toolName": "Read"
+     }
+    },
+    "toolCallId": "toolu_read",
+    "sessionUpdate": "tool_call",
+    "name": "Read",
+    "rawInput": {
+     "file_path": "/workspace/project/greeting.txt"
+    },
+    "status": "pending",
+    "title": "Read greeting.txt",
+    "kind": "read",
+    "content": [],
+    "locations": [
+     {
+      "path": "/workspace/project/greeting.txt",
+      "line": 1
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000010"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Read"
+     },
+     "claudeCode": {
+      "toolName": "Read"
+     }
+    },
+    "toolCallId": "toolu_read",
+    "sessionUpdate": "tool_call_update",
+    "status": "completed",
+    "rawOutput": "1\thello\n2\tthere",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "```\n1\thello\n2\tthere\n```"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Grep"
+     },
+     "claudeCode": {
+      "toolName": "Grep"
+     }
+    },
+    "toolCallId": "toolu_grep",
+    "sessionUpdate": "tool_call",
+    "name": "Grep",
+    "rawInput": {
+     "pattern": "hello",
+     "path": "/workspace/project",
+     "output_mode": "files_with_matches"
+    },
+    "status": "pending",
+    "title": "grep -l \"hello\" /workspace/project",
+    "kind": "search",
+    "content": []
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000012"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Grep"
+     },
+     "claudeCode": {
+      "toolName": "Grep"
+     }
+    },
+    "toolCallId": "toolu_grep",
+    "sessionUpdate": "tool_call_update",
+    "status": "completed",
+    "rawOutput": "Found 1 file\ngreeting.txt",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "Found 1 file\ngreeting.txt"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "plan",
+    "entries": [
+     {
+      "content": "Create file",
+      "status": "completed",
+      "priority": "medium"
+     },
+     {
+      "content": "Listing",
+      "status": "in_progress",
+      "priority": "medium"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000014"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "Done. The file says hello there."
+    },
+    "messageId": "msg_15"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000016"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "What is in this picture?"
+    },
+    "messageId": "00000000-0000-4000-8000-000000000017"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "content": {
+     "type": "image",
+     "data": "iVBORw0KGgo=",
+     "mimeType": "image/png"
+    },
+    "messageId": "00000000-0000-4000-8000-000000000017"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Bash"
+     },
+     "claudeCode": {
+      "toolName": "Bash"
+     }
+    },
+    "toolCallId": "toolu_fail",
+    "sessionUpdate": "tool_call",
+    "name": "Bash",
+    "rawInput": {
+     "command": "false"
+    },
+    "status": "pending",
+    "title": "false",
+    "kind": "execute",
+    "content": []
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000018"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "_meta": {
+     "lody": {
+      "toolName": "Bash"
+     },
+     "claudeCode": {
+      "toolName": "Bash"
+     }
+    },
+    "toolCallId": "toolu_fail",
+    "sessionUpdate": "tool_call_update",
+    "status": "failed",
+    "rawOutput": "Exit code 1",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "text",
+       "text": "```\nExit code 1\n```"
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "content": {
+     "type": "text",
+     "text": "A tiny **dot**."
+    },
+    "messageId": "msg_19"
+   }
+  },
+  {
+   "sessionId": "11111111-1111-4111-8111-111111111111",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "_meta": {
+     "lody": {
+      "turnId": "00000000-0000-4000-8000-000000000020"
+     }
+    }
+   }
+  }
+ ],
+ "expected": {
+  "runtimeConfig": {
+   "acpSessionId": "11111111-1111-4111-8111-111111111111",
+   "configOptionValues": {
+    "model": "sonnet",
+    "effort": "default",
+    "ultracode": "off",
+    "mode": "auto"
+   },
+   "modeId": "auto",
+   "modelId": "sonnet"
+  },
+  "history": [
+   {
+    "id": "builtin:claude:11111111-1111-4111-8111-111111111111:turn:0:bfc7a5303ef66e99",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "Add a greeting file and list the directory"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "Add a greeting file and list the directory",
+     "cliType": "builtin",
+     "agentType": "claude"
+    }
+   },
+   {
+    "id": "builtin:claude:11111111-1111-4111-8111-111111111111:turn:1:b0c8774af813fdc4",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "thought",
+      "text": "I should create the file first."
+     },
+     {
+      "type": "text",
+      "text": "I will create the file."
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "toolu_write",
+      "title": "Write greeting.txt",
+      "toolName": "Write",
+      "kind": "edit",
+      "status": "completed",
+      "locations": [
+       {
+        "path": "/workspace/project/greeting.txt"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "toolu_edit",
+      "title": "Edit greeting.txt",
+      "toolName": "Edit",
+      "kind": "edit",
+      "status": "completed",
+      "locations": [
+       {
+        "path": "/workspace/project/greeting.txt"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "toolu_bash",
+      "title": "ls -la",
+      "toolName": "Bash",
+      "kind": "execute",
+      "status": "completed",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "ls -la",
+        "args": []
+       },
+       {
+        "type": "terminal_output",
+        "output": "greeting.txt\nREADME.md",
+        "stream": "combined",
+        "truncated": false
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "toolu_read",
+      "title": "Read greeting.txt",
+      "toolName": "Read",
+      "kind": "read",
+      "status": "completed",
+      "content": [],
+      "locations": [
+       {
+        "path": "/workspace/project/greeting.txt",
+        "line": 1
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "toolu_grep",
+      "title": "grep -l \"hello\" /workspace/project",
+      "toolName": "Grep",
+      "kind": "search",
+      "status": "completed",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "hello",
+        "args": [
+         "/workspace/project"
+        ]
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "text",
+         "text": "Found 1 file\ngreeting.txt"
+        }
+       }
+      ],
+      "locations": [
+       {
+        "path": "/workspace/project"
+       }
+      ]
+     },
+     {
+      "type": "text",
+      "text": "Done. The file says hello there."
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "00000000-0000-4000-8000-000000000016",
+    "plan": [
+     {
+      "content": "Create file",
+      "priority": "medium",
+      "status": "completed"
+     },
+     {
+      "content": "Listing",
+      "priority": "medium",
+      "status": "in_progress"
+     }
+    ],
+    "finished": true
+   },
+   {
+    "id": "builtin:claude:11111111-1111-4111-8111-111111111111:turn:2:d10543e4518df7dd",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "What is in this picture?"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "What is in this picture?",
+     "cliType": "builtin",
+     "agentType": "claude"
+    }
+   },
+   {
+    "id": "builtin:claude:11111111-1111-4111-8111-111111111111:turn:3:9d7ff130163e220e",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "tool_call",
+      "toolCallId": "toolu_fail",
+      "title": "false",
+      "toolName": "Bash",
+      "kind": "execute",
+      "status": "failed",
+      "content": [
+       {
+        "type": "terminal_command",
+        "command": "false",
+        "args": []
+       },
+       {
+        "type": "terminal_output",
+        "output": "Exit code 1",
+        "stream": "combined",
+        "truncated": false
+       }
+      ]
+     },
+     {
+      "type": "text",
+      "text": "A tiny **dot**."
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "00000000-0000-4000-8000-000000000020",
+    "finished": true
+   }
+  ],
+  "turnHashes": [
+   "bfc7a5303ef66e99307567f75432782df50d8ea2dfb1e6e1aa09929cd25f5cf0",
+   "b0c8774af813fdc463a4c9c2f95074894b89368cd74a7bb6c14872f14b07219d",
+   "d10543e4518df7dd109f420cb5986cc72163130926787fd94dbdecddad7cf381",
+   "9d7ff130163e220eabd1e5d4a17f1f2026e0d8d464d0a7b8e91fb5c9da0d0cef"
+  ],
+  "replayDigest": "ca2a1bc42549efdc1707a11d0f2dbf2ea811d2c8dfe0382fca84efb79312f967",
+  "hashVersion": 2
+ }
+}

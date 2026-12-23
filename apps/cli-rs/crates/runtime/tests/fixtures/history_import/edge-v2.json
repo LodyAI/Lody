@@ -1,0 +1,1103 @@
+{
+ "provider": {
+  "cliType": "custom",
+  "agentType": "edge"
+ },
+ "acpSessionId": "edge-2",
+ "protocol": 2,
+ "initialize": {
+  "protocolVersion": 2,
+  "info": {
+   "name": "fake",
+   "version": "1.0.0"
+  },
+  "capabilities": {
+   "session": {}
+  },
+  "authMethods": []
+ },
+ "list": {
+  "first": {
+   "sessions": []
+  }
+ },
+ "readResult": {},
+ "updates": [
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "user_message",
+    "messageId": "u1",
+    "content": [
+     {
+      "type": "text",
+      "text": "whole "
+     },
+     {
+      "type": "text",
+      "text": "message"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "user_message",
+    "messageId": "u1",
+    "content": [
+     {
+      "type": "text",
+      "text": "whole message"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "user_message",
+    "messageId": "u2",
+    "content": null
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "u2",
+    "content": {
+     "type": "skill",
+     "name": "review"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "u2",
+    "content": {
+     "type": "mystery"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "m1",
+    "content": {
+     "type": "text",
+     "text": "a"
+    },
+    "_meta": {
+     "lody": {
+      "turnId": "n1",
+      "messagePhase": "commentary"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "m1",
+    "content": {
+     "type": "text",
+     "text": "b"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "m1",
+    "content": {
+     "type": "text",
+     "text": "c"
+    },
+    "_meta": {
+     "lody": null
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_message",
+    "messageId": "m1",
+    "content": [
+     {
+      "type": "text",
+      "text": "abc"
+     }
+    ],
+    "_meta": null
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_message",
+    "messageId": "m1",
+    "content": [
+     {
+      "type": "text",
+      "text": "ab"
+     },
+     {
+      "type": "text",
+      "text": "c"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_message",
+    "messageId": "m1",
+    "content": [
+     {
+      "type": "text",
+      "text": "abcd"
+     },
+     {
+      "type": "image",
+      "data": "AA==",
+      "mimeType": "image/png"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_thought",
+    "messageId": "th",
+    "content": [
+     {
+      "type": "text",
+      "text": "deep"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "session_message",
+    "messageId": "sm",
+    "content": [
+     {
+      "type": "text",
+      "text": "peer"
+     }
+    ],
+    "senderSessionId": "x"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "no-title",
+    "name": "lookup",
+    "status": "running-late",
+    "kind": "telepathy"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "no-title",
+    "name": null,
+    "status": null,
+    "kind": null,
+    "title": "Named"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "mcp-kind",
+    "title": "M",
+    "kind": "mcp",
+    "status": "pending"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "mcp-kind",
+    "kind": "other",
+    "status": "completed",
+    "rawOutput": {
+     "ok": true
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "paused",
+    "title": "P",
+    "kind": "execute",
+    "status": "paused"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "paused",
+    "status": "completed",
+    "rawOutput": "late output"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "patch",
+    "title": "Patch",
+    "kind": "other",
+    "status": "completed",
+    "content": [
+     {
+      "type": "diff",
+      "changes": [
+       {
+        "operation": "modify",
+        "path": "/w/a"
+       },
+       {
+        "operation": "move",
+        "oldPath": "/w/b",
+        "path": "/w/c"
+       },
+       {
+        "operation": "copy",
+        "path": "/w/d"
+       }
+      ],
+      "patch": {
+       "format": "git_patch",
+       "text": "diff"
+      }
+     },
+     {
+      "type": "mystery"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "exact",
+    "title": "Exact",
+    "kind": "other",
+    "status": "completed",
+    "content": [
+     {
+      "type": "diff",
+      "changes": [
+       {
+        "operation": "add",
+        "path": "/w/n"
+       }
+      ]
+     }
+    ],
+    "rawOutput": {
+     "details": {
+      "path": "/w/n",
+      "oldText": null,
+      "newText": "new"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "blob",
+    "title": "Blob",
+    "kind": "fetch",
+    "status": "pending"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "blob",
+    "status": "completed",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "resource",
+       "resource": {
+        "uri": "file:///b",
+        "blob": "QQ=="
+       }
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "textres",
+    "title": "Text resource",
+    "kind": "fetch",
+    "content": [
+     {
+      "type": "content",
+      "content": {
+       "type": "resource",
+       "resource": {
+        "uri": "file:///t",
+        "text": "tt",
+        "mimeType": "text/plain"
+       }
+      },
+      "_meta": {
+       "gone": 1
+      }
+     },
+     {
+      "type": "content",
+      "content": {
+       "type": "resource_link",
+       "name": "l",
+       "uri": "https://e.invalid",
+       "title": null,
+       "size": null
+      }
+     }
+    ],
+    "locations": [
+     {
+      "path": "/w/t",
+      "line": null,
+      "_meta": {
+       "k": 1
+      }
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "textres",
+    "locations": null,
+    "rawInput": {
+     "path": "/w/raw"
+    },
+    "_meta": {
+     "a": 1,
+     "b": 2
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "textres",
+    "_meta": {
+     "a": null
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_content_chunk",
+    "toolCallId": "chunked",
+    "content": {
+     "type": "content",
+     "content": {
+      "type": "text",
+      "text": "chunk 1"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_content_chunk",
+    "toolCallId": "chunked",
+    "content": {
+     "type": "content",
+     "content": {
+      "type": "text",
+      "text": "chunk 2"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "chunked",
+    "title": "Chunked",
+    "status": "completed"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "solo",
+    "command": "watch"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "terminal_output_chunk",
+    "terminalId": "solo",
+    "data": "ww=="
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "terminal_output_chunk",
+    "terminalId": "solo",
+    "data": "qea8og=="
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "solo",
+    "exitStatus": {
+     "exitCode": 1
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "compaction_update",
+    "compactionId": "c1",
+    "status": "started"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "compaction_summary_chunk",
+    "compactionId": "c1",
+    "content": {
+     "type": "text",
+     "text": "sum"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "compaction_update",
+    "compactionId": "c1",
+    "status": "cancelled",
+    "_meta": {
+     "lody": {
+      "x": 1
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+     "type": "items",
+     "planId": "p",
+     "entries": [
+      {
+       "content": "one",
+       "priority": "urgent",
+       "status": "blocked"
+      },
+      {
+       "content": "two",
+       "priority": "low",
+       "status": "completed",
+       "_meta": {
+        "z": 1
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+     "type": "markdown",
+     "planId": "md",
+     "content": "# md"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "plan_removed",
+    "planId": "md"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+     "type": "file",
+     "planId": "f",
+     "uri": "file:///p"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "spawn",
+    "title": "Spawn",
+    "kind": "other",
+    "status": "in_progress"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "subagent_update",
+    "sessionId": "child",
+    "title": "Kid",
+    "description": "does things",
+    "state": {
+     "state": "running"
+    },
+    "capabilities": {
+     "cancel": {}
+    }
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "k1",
+    "content": {
+     "type": "text",
+     "text": "kid text"
+    }
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "user_message_chunk",
+    "messageId": "k0",
+    "content": {
+     "type": "text",
+     "text": "kid prompt"
+    }
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "kt",
+    "command": "ls"
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "ktool",
+    "title": "ls",
+    "kind": "execute",
+    "status": "in_progress",
+    "content": [
+     {
+      "type": "terminal",
+      "terminalId": "kt"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "terminal_update",
+    "terminalId": "kt",
+    "output": {
+     "data": "a2lkIG91dAo="
+    },
+    "exitStatus": {
+     "exitCode": 0
+    }
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "tool_call_update",
+    "toolCallId": "ktool",
+    "status": "completed"
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "plan_update",
+    "plan": {
+     "type": "items",
+     "planId": "kp",
+     "entries": [
+      {
+       "content": "k",
+       "priority": "low",
+       "status": "pending"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "subagent_update",
+    "sessionId": "grandchild",
+    "title": "GK",
+    "state": {
+     "state": "running"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "subagent_update",
+    "sessionId": "child",
+    "state": {
+     "state": "idle",
+     "stopReason": "error",
+     "error": {
+      "code": 1,
+      "message": "broke"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "child",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "k2",
+    "content": {
+     "type": "text",
+     "text": "too late"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "subagent_update",
+    "sessionId": "child",
+    "state": {
+     "state": "running"
+    }
+   }
+  },
+  {
+   "sessionId": "unknown-session",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "stray",
+    "content": {
+     "type": "text",
+     "text": "stray session text"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "config_option_update",
+    "configOptions": [
+     {
+      "configId": "g",
+      "name": "G",
+      "type": "select",
+      "currentValue": "v",
+      "options": [
+       {
+        "groupId": "gg",
+        "name": "GG",
+        "options": [
+         {
+          "value": "v",
+          "name": "V"
+         }
+        ]
+       },
+       {
+        "value": "w",
+        "name": "W"
+       }
+      ]
+     },
+     {
+      "configId": "bo",
+      "name": "B",
+      "type": "boolean",
+      "currentValue": true
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "available_commands_update",
+    "availableCommands": [
+     {
+      "type": "command",
+      "name": "c",
+      "description": "d",
+      "input": {
+       "type": "text",
+       "hint": "h"
+      }
+     },
+     {
+      "type": "skill",
+      "name": "s",
+      "description": "sd",
+      "path": "/p"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "usage_update",
+    "used": 5,
+    "size": 10,
+    "cost": {
+     "amount": 0.5,
+     "currency": "USD"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "notice",
+    "level": "info",
+    "message": "n"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "cursor_update",
+    "cursorId": "c"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "mystery_update"
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "session_info_update",
+    "title": "t",
+    "_meta": {
+     "lody": {
+      "turnId": "n2"
+     }
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "agent_message_chunk",
+    "messageId": "end",
+    "content": {
+     "type": "text",
+     "text": "done"
+    }
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
+    "sessionUpdate": "replay_complete"
+   }
+  }
+ ],
+ "expected": {
+  "runtimeConfig": {
+   "acpSessionId": "edge-2",
+   "configOptionValues": {}
+  },
+  "history": [
+   {
+    "id": "custom:edge:edge-2:turn:0:83b082aff8a4f6c8",
+    "role": "user",
+    "items": [
+     {
+      "type": "text",
+      "text": "whole message"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "status": "handled",
+    "read": true,
+    "userId": "user-1",
+    "finished": true,
+    "fileDiff": [],
+    "inputConfig": {
+     "prompt": "whole message",
+     "cliType": "custom",
+     "agentType": "edge"
+    }
+   },
+   {
+    "id": "custom:edge:edge-2:turn:1:e57c4c34d96f5b19",
+    "role": "assistant",
+    "items": [
+     {
+      "type": "text",
+      "text": "ab",
+      "messagePhase": "commentary"
+     },
+     {
+      "type": "text",
+      "text": "cabcd"
+     },
+     {
+      "type": "thought",
+      "text": "deep"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "no-title",
+      "title": "Named",
+      "toolName": "lookup",
+      "kind": "other",
+      "status": "in_progress"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "mcp-kind",
+      "title": "M",
+      "kind": "other",
+      "status": "completed"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "paused",
+      "title": "P",
+      "kind": "execute",
+      "status": "completed",
+      "content": [
+       {
+        "type": "terminal_output",
+        "output": "late output",
+        "stream": "combined",
+        "truncated": false
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "patch",
+      "title": "Patch",
+      "kind": "other",
+      "status": "completed"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "exact",
+      "title": "Exact",
+      "kind": "other",
+      "status": "completed",
+      "content": [
+       {
+        "type": "diff",
+        "path": "/w/n",
+        "oldText": null,
+        "newText": "new"
+       }
+      ],
+      "locations": [
+       {
+        "path": "/w/n"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "blob",
+      "title": "Blob",
+      "kind": "fetch",
+      "status": "pending"
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "textres",
+      "title": "Text resource",
+      "kind": "fetch",
+      "status": "pending",
+      "content": [
+       {
+        "type": "content",
+        "content": {
+         "type": "resource",
+         "resource": {
+          "uri": "file:///t",
+          "text": "tt",
+          "mimeType": "text/plain",
+          "kind": "text"
+         }
+        }
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "resource_link",
+         "name": "l",
+         "uri": "https://e.invalid",
+         "size": null
+        }
+       }
+      ],
+      "locations": [
+       {
+        "path": "/w/raw"
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "chunked",
+      "title": "Chunked",
+      "status": "completed",
+      "content": [
+       {
+        "type": "content",
+        "content": {
+         "type": "text",
+         "text": "chunk 1"
+        }
+       },
+       {
+        "type": "content",
+        "content": {
+         "type": "text",
+         "text": "chunk 2"
+        }
+       }
+      ]
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "compaction:c1",
+      "title": "Context compaction",
+      "status": "failed",
+      "content": [
+       {
+        "type": "content",
+        "content": {
+         "type": "text",
+         "text": "sum"
+        }
+       }
+      ],
+      "activityKind": "context_compaction"
+     },
+     {
+      "type": "proposed_plan",
+      "turnId": "md",
+      "markdown": "",
+      "status": "cleared",
+      "isLatest": false
+     },
+     {
+      "type": "tool_call",
+      "toolCallId": "spawn",
+      "title": "Spawn",
+      "kind": "other",
+      "status": "in_progress"
+     },
+     {
+      "type": "text",
+      "text": "stray session textdone"
+     }
+    ],
+    "timestamp": "2026-05-02T03:04:05.678Z",
+    "fileDiff": [],
+    "acpTurnId": "n2",
+    "plan": [
+     {
+      "content": "one",
+      "priority": "medium",
+      "status": "pending"
+     },
+     {
+      "content": "two",
+      "priority": "low",
+      "status": "completed",
+      "meta": {
+       "z": 1
+      }
+     }
+    ],
+    "finished": true
+   }
+  ],
+  "turnHashes": [
+   "83b082aff8a4f6c89dbd4fcc4f2032d1cf545d203c731649297e04eecde72b87",
+   "e57c4c34d96f5b19645b07bd7cc39397f27e2351ae5c388d05666cebead09473"
+  ],
+  "replayDigest": "4c884b6be87673321696c22d9d74abcebccc4fdce6d9c0f62d6f4131cdba71dc",
+  "hashVersion": 2
+ }
+}
