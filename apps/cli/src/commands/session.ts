@@ -202,6 +202,7 @@ import {
 import { LoroDocumentManager, type SessionDocument } from '@/lib/loro/doc';
 import {
   archiveLocalSessionViaRustIpc,
+  assertSupportedLocalIpcOptions,
   cancelLocalSessionViaRustIpc,
   chatLocalSessionViaRustIpc,
   createLocalSessionViaRustIpc,
@@ -6231,18 +6232,28 @@ const sessionCreateCommand = new Command('create')
       try {
         const rustTarget = await resolveRustLocalControlTarget(options.workspace);
         if (rustTarget) {
-          if (shouldWaitForSessionCompletion(options) || options.agentRole) {
-            throw new Error(
-              'Local workspace is owned by a running Rust daemon; --wait and --agent-role are not supported on the local IPC path. Omit them or use the desktop app.'
-            );
-          }
+          assertSupportedLocalIpcOptions('session create', [
+            ['--wait', shouldWaitForSessionCompletion(options)],
+            ['--agent-role', Boolean(options.agentRole)],
+            ['--machine', Boolean(options.machine)],
+            ['--parent', Boolean(options.parent)],
+            ['--use-current-session-as-parent', options.useCurrentSessionAsParent === true],
+            ['--repo', Boolean(options.repo)],
+            ['--gitlab-repo', Boolean(options.gitlabRepo)],
+            ['--gitlab-base-url', Boolean(options.gitlabBaseUrl)],
+            ['--config-option', Boolean(options.configOption?.length)],
+            ['--env', Boolean(options.env?.length)],
+            ['--attach', Boolean(options.attach?.length)],
+            ['--history-backend', Boolean(options.historyBackend)],
+          ]);
           const prompt = await readPromptText(options, promptArg);
           const mcpServerIds =
             options.mcpServerIds !== undefined
               ? parseCliMcpServerIds(options.mcpServerIds)
               : undefined;
           const response = await createLocalSessionViaRustIpc(rustTarget, prompt, {
-            agent: normalizeCliValue(options.agentConfig),
+            agent: normalizeCliValue(options.agent),
+            agentConfig: normalizeCliValue(options.agentConfig),
             localProject: normalizeCliValue(options.localProject),
             worktree: options.worktree,
             branch: normalizeCliValue(options.branch),
@@ -6484,15 +6495,15 @@ const sessionChatCommand = new Command('chat')
             }),
         });
         const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
-        const rustTarget = await resolveRustLocalControlTarget(
-          options.workspace ?? linkWorkspaceId
-        );
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+          linkWorkspaceId,
+        });
         if (rustTarget) {
-          if (shouldWaitForSessionCompletion(options) || options.attach?.length) {
-            throw new Error(
-              'Local workspace is owned by a running Rust daemon; --wait and --attach are not supported on the local IPC path. Omit them or use the desktop app.'
-            );
-          }
+          assertSupportedLocalIpcOptions('session chat', [
+            ['--wait', shouldWaitForSessionCompletion(options)],
+            ['--attach', Boolean(options.attach?.length)],
+            ['--config-option', Boolean(options.configOption?.length)],
+          ]);
           const prompt = await readPromptText(options, positionalPrompt, stdinState);
           const mcpServerIds =
             options.mcpServerIds !== undefined
@@ -7105,7 +7116,9 @@ const sessionHistoryCommand = new Command('history')
       }
 
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
-      const rustTarget = await resolveRustLocalControlTarget(options.workspace ?? linkWorkspaceId);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+        linkWorkspaceId,
+      });
       if (rustTarget) {
         const { workspaceId, total, hasMore, entries } = await historyLocalSessionViaRustIpc(
           rustTarget,
@@ -7242,7 +7255,9 @@ const sessionStatusCommand = new Command('status')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
-      const rustTarget = await resolveRustLocalControlTarget(options.workspace ?? linkWorkspaceId);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace, {
+        linkWorkspaceId,
+      });
       if (rustTarget) {
         const result = await statusLocalSessionViaRustIpc(rustTarget, sessionId);
         if (options.json) {

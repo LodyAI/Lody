@@ -7,6 +7,7 @@ import type { MachineId, SessionId, SessionMeta } from '@lody/shared';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { getCliPlatformKind } from '@/lib/cli-platform';
 import { detectRunningRustDaemon } from '@/lib/rust-daemon-detect';
+import { getSessionCommandEnvironment } from '@/lib/session-command-environment';
 import type { WorkspaceSummary } from '@/lib/workspace';
 
 export type RustLocalControlTarget = {
@@ -22,22 +23,69 @@ export function isLocalOnlyWorkspaceId(workspaceId: string | undefined): boolean
   return trimmed === 'local' || trimmed.startsWith('lw_');
 }
 
-export function shouldRouteLocalWorkspaceToRustIpc(
-  requestedWorkspace?: string,
-  dataDir?: string
-): boolean {
-  const trimmed = requestedWorkspace?.trim();
-  if (trimmed) return isLocalOnlyWorkspaceId(trimmed);
+function isLocalPlatform(): boolean {
   if (process.env.LODY_PLATFORM?.trim().toLowerCase() === 'local') {
     return true;
   }
   try {
-    if (getCliPlatformKind() === 'local') return true;
+    return getCliPlatformKind() === 'local';
   } catch {
-    // ignore
+    return false;
   }
-  const resolvedDataDir = dataDir ?? getLodyDataDir();
-  return !fs.existsSync(path.join(resolvedDataDir, 'credentials.json'));
+}
+
+/**
+ * Resolves whether a CLI command targets a local-only workspace (`local` / `lw_*`).
+ *
+ * Precedence matches `resolveWorkspaceSelectorEnv`:
+ *   1. `--workspace`
+ *   2. workspace embedded in a session link
+ *   3. `LODY_WORKSPACE` / `LODY_WORKSPACE_ID`
+ * If any selector is set, routes ONLY when it is `local` or `lw_*`.
+ * With no selector set, routes ONLY when the platform is `local`.
+ * Never routes when `getSessionCommandEnvironment()` binds a cloud workspace.
+ */
+export function resolveEffectiveLocalWorkspaceId(
+  requestedWorkspace?: string,
+  linkWorkspaceId?: string
+): string | null {
+  const sessionEnv = getSessionCommandEnvironment();
+  if (sessionEnv && !isLocalOnlyWorkspaceId(sessionEnv.workspace.id)) {
+    return null;
+  }
+
+  const explicit =
+    requestedWorkspace?.trim() ||
+    linkWorkspaceId?.trim() ||
+    process.env.LODY_WORKSPACE?.trim() ||
+    process.env.LODY_WORKSPACE_ID?.trim();
+  if (explicit) {
+    return isLocalOnlyWorkspaceId(explicit) ? explicit : null;
+  }
+
+  return isLocalPlatform() ? 'local' : null;
+}
+
+export function shouldRouteLocalWorkspaceToRustIpc(
+  requestedWorkspace?: string,
+  linkWorkspaceId?: string
+): boolean {
+  return resolveEffectiveLocalWorkspaceId(requestedWorkspace, linkWorkspaceId) !== null;
+}
+
+/**
+ * Shared guard so no CLI option is silently dropped on the Rust local IPC path.
+ */
+export function assertSupportedLocalIpcOptions(
+  commandName: string,
+  unsupported: ReadonlyArray<readonly [flag: string, present: boolean]>
+): void {
+  const used = unsupported.filter(([, present]) => present).map(([flag]) => flag);
+  if (used.length > 0) {
+    throw new Error(
+      `Local workspace is owned by a running Rust daemon; ${used.join(', ')} ${used.length === 1 ? 'is' : 'are'} not supported on the local IPC path for \`lody ${commandName}\`. Use the Rust \`lody\` binary or the desktop app instead.`
+    );
+  }
 }
 
 function canConnectSocket(socketPath: string, timeoutMs = 400): Promise<boolean> {
@@ -138,12 +186,13 @@ function sendUnixHttp(
 
 export async function resolveRustLocalControlTarget(
   requestedWorkspace?: string,
-  options: { dataDir?: string } = {}
+  options: { dataDir?: string; linkWorkspaceId?: string } = {}
 ): Promise<RustLocalControlTarget | null> {
-  const dataDir = options.dataDir ?? getLodyDataDir();
-  if (!shouldRouteLocalWorkspaceToRustIpc(requestedWorkspace, dataDir)) {
+  const workspaceId = resolveEffectiveLocalWorkspaceId(requestedWorkspace, options.linkWorkspaceId);
+  if (!workspaceId) {
     return null;
   }
+  const dataDir = options.dataDir ?? getLodyDataDir();
   const rustDaemon = await detectRunningRustDaemon({
     dataDir,
     skipTsHostCheck: options.dataDir !== undefined,
@@ -164,7 +213,7 @@ export async function resolveRustLocalControlTarget(
   return {
     controlSocketPath,
     token,
-    workspaceId: requestedWorkspace?.trim() || 'local',
+    workspaceId,
     machineId,
   };
 }
@@ -208,6 +257,89 @@ export async function postRustSessionControl(
     );
   }
   return inner;
+}
+
+async function resolveLocalProjectIdViaRustIpc(
+  target: RustLocalControlTarget,
+  selector: string
+): Promise<string> {
+  try {
+    const res = await sendUnixHttp(
+      target.controlSocketPath,
+      'POST',
+      '/project-control',
+      target.token,
+      {
+        type: 'local-project/list',
+        workspaceId: target.workspaceId,
+        ...(target.machineId ? { machineId: target.machineId } : {}),
+      }
+    );
+    if (res.status < 200 || res.status >= 300) return selector;
+    const parsed = JSON.parse(res.body) as {
+      result?: {
+        workspaces?: Array<{
+          projects?: Array<{ localProjectId?: string; name?: string; rootPath?: string }>;
+        }>;
+      };
+    };
+    const resolvedPath = path.resolve(selector);
+    for (const ws of parsed.result?.workspaces ?? []) {
+      for (const proj of ws.projects ?? []) {
+        if (!proj.localProjectId) continue;
+        if (
+          proj.localProjectId === selector ||
+          proj.name === selector ||
+          proj.rootPath === selector ||
+          (proj.rootPath && path.resolve(proj.rootPath) === resolvedPath)
+        ) {
+          return proj.localProjectId;
+        }
+      }
+    }
+  } catch {
+    // Fall back to passing the selector through if project lookup is unavailable.
+  }
+  return selector;
+}
+
+async function resolveAgentConfigViaRustIpc(
+  target: RustLocalControlTarget,
+  selector: string
+): Promise<{ agentConfigId: string; cliType?: string; agentType?: string }> {
+  try {
+    const res = await sendUnixHttp(target.controlSocketPath, 'POST', '/machine-rpc', target.token, {
+      method: 'machine/agent-config',
+      workspaceId: target.workspaceId,
+      ...(target.machineId ? { machineId: target.machineId } : {}),
+      params: { action: 'list' },
+    });
+    if (res.status >= 200 && res.status < 300) {
+      const parsed = JSON.parse(res.body) as {
+        result?: {
+          configs?: Array<{
+            id?: string;
+            name?: string;
+            cliType?: string;
+            agentType?: string;
+          }>;
+        };
+      };
+      const configs = parsed.result?.configs ?? [];
+      const exactId = configs.find((c) => c.id === selector);
+      const match = exactId ?? configs.find((c) => c.name === selector);
+      if (match?.id) {
+        return {
+          agentConfigId: match.id,
+          cliType: match.cliType,
+          agentType: match.agentType,
+        };
+      }
+    }
+  } catch {
+    // Fall back to passing selector as agentConfigId.
+  }
+  return { agentConfigId: selector };
 }
 
 function mapRustListItemToSessionMeta(item: Record<string, unknown>): SessionMeta {
@@ -307,6 +439,7 @@ export async function createLocalSessionViaRustIpc(
   prompt: string,
   options: {
     agent?: string;
+    agentConfig?: string;
     localProject?: string;
     worktree?: boolean;
     branch?: string;
@@ -325,6 +458,16 @@ export async function createLocalSessionViaRustIpc(
   const sessionId = `sess_${crypto.randomUUID().replace(/-/g, '')}` as SessionId;
   const userTurnId = `turn_${crypto.randomUUID().replace(/-/g, '')}`;
   const acpSessionConfig: Record<string, unknown> = { prompt };
+
+  if (options.agentConfig) {
+    const resolved = await resolveAgentConfigViaRustIpc(target, options.agentConfig);
+    acpSessionConfig.agentConfigId = resolved.agentConfigId;
+    if (resolved.cliType) acpSessionConfig.cliType = resolved.cliType;
+    if (resolved.agentType) acpSessionConfig.agentType = resolved.agentType;
+  } else if (options.agent) {
+    acpSessionConfig.cliType = options.agent;
+  }
+
   if (options.mode) acpSessionConfig.modeId = options.mode;
   if (options.model) acpSessionConfig.modelId = options.model;
   if (options.mcpServerIds) acpSessionConfig.mcpServerIds = options.mcpServerIds;
@@ -337,15 +480,17 @@ export async function createLocalSessionViaRustIpc(
     acpSessionConfig,
   };
   if (target.machineId) req.machineId = target.machineId;
-  if (options.agent) req.agentConfigId = options.agent;
   if (options.title) req.title = options.title;
-  if (options.localProject) {
-    req.project = {
-      type: 'local',
-      localProjectId: options.localProject,
-      ...(options.worktree ? { worktree: true } : {}),
-      ...(options.branch ? { branch: options.branch } : {}),
-    };
+
+  const localProjectId = options.localProject
+    ? await resolveLocalProjectIdViaRustIpc(target, options.localProject)
+    : undefined;
+  if (localProjectId || options.branch || options.worktree) {
+    const project: Record<string, unknown> = {};
+    if (localProjectId) project.localProjectId = localProjectId;
+    if (options.branch) project.branch = options.branch;
+    if (options.worktree) project.useWorktree = true;
+    req.project = project;
   }
 
   await postRustSessionControl(target, req);
@@ -376,6 +521,12 @@ export async function chatLocalSessionViaRustIpc(
   userTurnId: string;
   delivery?: string;
 }> {
+  if (options.deliveryMode === 'steer') {
+    throw new Error(
+      'Local workspace is owned by a running Rust daemon; --delivery-mode steer is not supported on the local IPC path. Use queue or interrupt, or use the desktop app.'
+    );
+  }
+
   const userTurnId = `turn_${crypto.randomUUID().replace(/-/g, '')}`;
   const acpSessionConfig: Record<string, unknown> = { prompt };
   if (options.mode) acpSessionConfig.modeId = options.mode;
@@ -390,18 +541,69 @@ export async function chatLocalSessionViaRustIpc(
     acpSessionConfig,
   };
   if (target.machineId) req.machineId = target.machineId;
-  await postRustSessionControl(target, req);
 
-  let delivery: string | undefined;
-  if (options.deliveryMode === 'interrupt') {
+  if (options.deliveryMode !== 'interrupt') {
+    await postRustSessionControl(target, req);
+    return {
+      ok: true,
+      sessionId,
+      workspaceId: target.workspaceId,
+      machineId: (target.machineId ?? '') as MachineId,
+      userTurnId,
+    };
+  }
+
+  // Bind cancellation target before admission, matching Rust `session_cli::submit_chat`.
+  const statusResp = await postRustSessionControl(target, {
+    type: 'session/status',
+    workspaceId: target.workspaceId,
+    sessionId,
+  });
+  const value = (statusResp.value ?? {}) as Record<string, unknown>;
+  const execution = (value.execution ?? {}) as Record<string, unknown>;
+  const rawActiveTurnId =
+    typeof execution.activeTurnId === 'string'
+      ? execution.activeTurnId
+      : typeof value.activeTurnId === 'string'
+        ? value.activeTurnId
+        : undefined;
+  const activeTurnId = rawActiveTurnId?.trim() || undefined;
+
+  const ack = await postRustSessionControl(target, req);
+  if (ack.sessionId !== sessionId || ack.userTurnId !== userTurnId || ack.success === false) {
+    throw new Error('Session chat admission unconfirmed');
+  }
+
+  if (!activeTurnId) {
+    return {
+      ok: true,
+      sessionId,
+      workspaceId: target.workspaceId,
+      machineId: (target.machineId ?? '') as MachineId,
+      userTurnId,
+      delivery: 'dispatched',
+    };
+  }
+
+  let delivery: 'interrupt_requested' | 'queued' = 'queued';
+  try {
     const cancelResp = await postRustSessionControl(target, {
       type: 'session/cancel',
       workspaceId: target.workspaceId,
       sessionId,
+      turnId: activeTurnId,
       pauseInbox: false,
       ...(target.machineId ? { machineId: target.machineId } : {}),
     });
-    delivery = cancelResp.applied === true ? 'interrupt_requested' : 'queued';
+    if (
+      cancelResp.sessionId === sessionId &&
+      cancelResp.success === true &&
+      cancelResp.applied === true
+    ) {
+      delivery = 'interrupt_requested';
+    }
+  } catch {
+    delivery = 'queued';
   }
 
   return {
@@ -410,7 +612,7 @@ export async function chatLocalSessionViaRustIpc(
     workspaceId: target.workspaceId,
     machineId: (target.machineId ?? '') as MachineId,
     userTurnId,
-    ...(delivery ? { delivery } : {}),
+    delivery,
   };
 }
 
@@ -616,11 +818,14 @@ export async function archiveLocalSessionViaRustIpc(
   target: RustLocalControlTarget,
   sessionId: SessionId
 ): Promise<{ ok: true; sessionId: SessionId; archivedChildSessionIds: SessionId[] }> {
-  await postRustSessionControl(target, {
+  const resp = await postRustSessionControl(target, {
     type: 'session/archive',
     workspaceId: target.workspaceId,
     sessionId,
     ...(target.machineId ? { machineId: target.machineId } : {}),
   });
-  return { ok: true, sessionId, archivedChildSessionIds: [] };
+  const archivedChildSessionIds = Array.isArray(resp.archivedChildSessionIds)
+    ? resp.archivedChildSessionIds.filter((id): id is SessionId => typeof id === 'string')
+    : [];
+  return { ok: true, sessionId, archivedChildSessionIds };
 }

@@ -6,6 +6,7 @@ import type { SessionId } from '@lody/shared';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   archiveLocalSessionViaRustIpc,
+  assertSupportedLocalIpcOptions,
   cancelLocalSessionViaRustIpc,
   chatLocalSessionViaRustIpc,
   createLocalSessionViaRustIpc,
@@ -276,5 +277,214 @@ describe('rust-local-session-ipc', () => {
       })
     );
     expect(await resolveRustLocalControlTarget('local', { dataDir: dir })).toBeNull();
+  });
+
+  it('honours LODY_WORKSPACE_ID and never treats missing credentials.json as local in cloud mode', async () => {
+    const dir = makeTempDir();
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    const ctrlSock = path.join(runDir, 'c.sock');
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => server.listen(ctrlSock, resolve));
+    fs.writeFileSync(
+      path.join(runDir, 'daemon.json'),
+      JSON.stringify({ pid: process.pid, controlSocketPath: ctrlSock, socketPath: ctrlSock })
+    );
+
+    const prevWsId = process.env.LODY_WORKSPACE_ID;
+    const prevPlatform = process.env.LODY_PLATFORM;
+    try {
+      // Cloud LODY_WORKSPACE_ID with no credentials.json must NOT route to local.
+      process.env.LODY_PLATFORM = 'cloud';
+      process.env.LODY_WORKSPACE_ID = 'ws-cloud-1';
+      expect(await resolveRustLocalControlTarget(undefined, { dataDir: dir })).toBeNull();
+
+      // Cloud platform with no workspace selector and no credentials.json must NOT route to local.
+      delete process.env.LODY_WORKSPACE_ID;
+      expect(await resolveRustLocalControlTarget(undefined, { dataDir: dir })).toBeNull();
+
+      // Explicit LODY_WORKSPACE_ID=local routes to local even when platform is cloud.
+      process.env.LODY_WORKSPACE_ID = 'local';
+      const localTarget = await resolveRustLocalControlTarget(undefined, { dataDir: dir });
+      expect(localTarget?.workspaceId).toBe('local');
+    } finally {
+      if (prevWsId === undefined) delete process.env.LODY_WORKSPACE_ID;
+      else process.env.LODY_WORKSPACE_ID = prevWsId;
+      if (prevPlatform === undefined) delete process.env.LODY_PLATFORM;
+      else process.env.LODY_PLATFORM = prevPlatform;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('interrupt reads activeTurnId before chat, skips cancel when idle, cancels prior turnId when busy, and rejects steer', async () => {
+    const dir = makeTempDir();
+    const ctrlSock = path.join(dir, 'c.sock');
+    let activeTurnId: string | null = null;
+    const requests: Array<Record<string, unknown>> = [];
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        requests.push(body);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (body.type === 'session/status') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              responses: [
+                {
+                  type: 'session/status_response',
+                  workspaceId: 'local',
+                  sessionId: body.sessionId,
+                  value: {
+                    execution: activeTurnId ? { activeTurnId } : {},
+                  },
+                },
+              ],
+            })
+          );
+          return;
+        }
+        if (body.type === 'session/chat') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              responses: [
+                {
+                  type: 'session/chat_ack',
+                  sessionId: body.sessionId,
+                  userTurnId: body.userTurnId,
+                },
+              ],
+            })
+          );
+          return;
+        }
+        if (body.type === 'session/cancel') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              responses: [
+                {
+                  type: 'session/cancel_response',
+                  sessionId: body.sessionId,
+                  success: true,
+                  applied: true,
+                },
+              ],
+            })
+          );
+          return;
+        }
+        res.end(JSON.stringify({ ok: true, responses: [] }));
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(ctrlSock, resolve));
+
+    try {
+      const target = { controlSocketPath: ctrlSock, workspaceId: 'local', machineId: 'mach-1' };
+
+      // 1. Idle session: no cancel sent, delivery === 'dispatched'
+      const idleRes = await chatLocalSessionViaRustIpc(target, 'sess-1' as SessionId, 'hi', {
+        deliveryMode: 'interrupt',
+      });
+      expect(idleRes.delivery).toBe('dispatched');
+      expect(requests.map((r) => r.type)).toEqual(['session/status', 'session/chat']);
+
+      // 2. Busy session: cancels ONLY the prior activeTurnId
+      requests.length = 0;
+      activeTurnId = 'turn-prior-99';
+      const busyRes = await chatLocalSessionViaRustIpc(target, 'sess-1' as SessionId, 'urgent', {
+        deliveryMode: 'interrupt',
+      });
+      expect(busyRes.delivery).toBe('interrupt_requested');
+      expect(requests.map((r) => r.type)).toEqual([
+        'session/status',
+        'session/chat',
+        'session/cancel',
+      ]);
+      expect(requests[2]?.turnId).toBe('turn-prior-99');
+
+      // 3. Steer must be rejected clearly instead of silently treated as queue
+      await expect(
+        chatLocalSessionViaRustIpc(target, 'sess-1' as SessionId, 'steer me', {
+          deliveryMode: 'steer',
+        })
+      ).rejects.toThrow(/steer/i);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('rejects unsupported options naming the option and resolves --local-project by name', async () => {
+    expect(() =>
+      assertSupportedLocalIpcOptions('session create', [
+        ['--attach', true],
+        ['--config-option', true],
+        ['--repo', false],
+      ])
+    ).toThrow(/--attach, --config-option/);
+
+    const dir = makeTempDir();
+    const ctrlSock = path.join(dir, 'c.sock');
+    let createReq: Record<string, unknown> | undefined;
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (req.url === '/project-control') {
+          res.end(
+            JSON.stringify({
+              ok: true,
+              type: 'local-project/list',
+              result: {
+                workspaces: [
+                  {
+                    workspaceId: 'local',
+                    workspaceName: 'Local Workspace',
+                    projects: [
+                      {
+                        localProjectId: 'proj-resolved-id',
+                        name: 'my-app',
+                        rootPath: '/tmp/my-app',
+                      },
+                    ],
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+        createReq = body;
+        res.end(
+          JSON.stringify({
+            ok: true,
+            responses: [{ type: 'session/create_ack', sessionId: body.sessionId }],
+          })
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(ctrlSock, resolve));
+    try {
+      const target = { controlSocketPath: ctrlSock, workspaceId: 'local', machineId: 'mach-1' };
+      await createLocalSessionViaRustIpc(target, 'hello', {
+        localProject: 'my-app',
+        worktree: true,
+      });
+      expect(createReq?.project).toEqual({
+        localProjectId: 'proj-resolved-id',
+        useWorktree: true,
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

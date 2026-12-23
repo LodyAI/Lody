@@ -63,7 +63,7 @@ function setDebugIfEnabled(options: CommonOptions): void {
 }
 
 async function resolveProjectMachineIdOrExit(workspace?: string): Promise<MachineId> {
-  const rustTarget = await resolveRustLocalControlTarget(workspace).catch(() => null);
+  const rustTarget = await resolveRustLocalControlTarget(workspace);
   if (rustTarget?.machineId) {
     return rustTarget.machineId as MachineId;
   }
