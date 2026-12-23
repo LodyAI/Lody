@@ -132,6 +132,13 @@ impl DaemonRuntime {
         }
     }
 
+    /// How long a turn offered ahead of its message waits for that message.
+    pub fn set_offered_message_wait(&self, wait: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_offered_message_wait(wait);
+        }
+    }
+
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
         self.attachments.set_data_dir(data_dir.clone());
         self.workspace_bundle.set_data_dir(data_dir.clone());

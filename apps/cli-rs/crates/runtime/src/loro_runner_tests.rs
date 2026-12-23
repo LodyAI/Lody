@@ -1079,6 +1079,7 @@ fn setup_handoff_runner_with_dp(
         Duration::from_millis(60),
     )
     .with_data_dir(Some(data_dir.to_path_buf()));
+    runner.set_offered_message_wait(std::time::Duration::ZERO);
     runner.set_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
     (
         hub, runner, acp_state, prompt_rx, term_rx, push_sink, meta_rx, ws,

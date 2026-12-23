@@ -69,6 +69,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
+// Match the TS daemon's bound on holding history writes for the user's message.
+const DEFAULT_OFFERED_MESSAGE_WAIT: Duration = Duration::from_secs(60);
 
 mod accessors;
 mod room_sync;
@@ -104,6 +106,7 @@ pub(crate) struct LoroSessionRunner {
     settling_timeout: Duration,
     permission_timeout: Arc<RwLock<Duration>>,
     history_sync_timeout: Arc<RwLock<Duration>>,
+    offered_message_wait: Arc<RwLock<Duration>>,
     cancel_drain_timeout: Duration,
     pub(crate) slots: Arc<Mutex<SessionSlotMap>>,
     steer_locks: SteerLockMap,
@@ -165,6 +168,7 @@ impl LoroSessionRunner {
             settling_timeout,
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
             history_sync_timeout: Arc::new(RwLock::new(DEFAULT_HISTORY_SYNC_TIMEOUT)),
+            offered_message_wait: Arc::new(RwLock::new(DEFAULT_OFFERED_MESSAGE_WAIT)),
             cancel_drain_timeout,
             slots: Arc::new(Mutex::new(BTreeMap::new())),
             steer_locks: Arc::new(Mutex::new(BTreeMap::new())),
@@ -197,6 +201,10 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
         *self.history_sync_timeout.write() = timeout;
+    }
+
+    pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
+        *self.offered_message_wait.write() = wait;
     }
 
     fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {

@@ -995,6 +995,7 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                 },
             })
         }));
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
 
     dp.mcp_catalog.lock().expect("catalog").extend([
         ("stdio".to_owned(), json!({ "name": "docs", "transport": "stdio", "connection": {
@@ -1221,6 +1222,7 @@ async fn permission_replies_stay_on_the_original_turn_and_tool_across_replay_and
             Duration::from_secs(60),
         );
         let runtime = runtime.with_data_plane(Arc::clone(&dp) as Arc<dyn DataPlaneSyncPort>);
+        runtime.set_offered_message_wait(std::time::Duration::ZERO);
         let changes = Arc::new(DocChanges(WatchSignal::default()));
         runtime.set_data_plane_push_sink(changes.clone());
         let prompt = acp.prompt_notify.subscribe_next();
@@ -2507,6 +2509,7 @@ async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start
         Duration::from_secs(60),
     );
     let runtime = runtime.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     let prompt_sent = acp.prompt_notify.subscribe_next();
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
@@ -2663,6 +2666,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
         Duration::from_secs(60),
     );
     let runtime = runtime.with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: None,
@@ -2819,6 +2823,7 @@ async fn unmigrated_private_only_turn_launches_and_migrated_empty_store_rejects_
     );
     let runtime_reopen =
         runtime_reopen.with_data_plane(Arc::clone(&reopened) as Arc<dyn DataPlaneSyncPort>);
+    runtime_reopen.set_offered_message_wait(std::time::Duration::ZERO);
     let prompt_sent_3 = acp_reopen.prompt_notify.subscribe_next();
     runtime_reopen
         .dispatch_session_turn(
