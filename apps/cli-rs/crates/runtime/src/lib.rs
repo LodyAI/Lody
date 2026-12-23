@@ -39,6 +39,9 @@ mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
 mod machine_input_intent;
+pub mod machine_metadata_prefs;
+#[cfg(test)]
+mod machine_metadata_prefs_tests;
 pub mod machine_monitor;
 pub mod managed_profile;
 mod managed_runtime_updates;
@@ -729,6 +732,7 @@ impl DaemonRuntime {
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
         self.maybe_start_wake_resume_monitor();
+        self.maybe_publish_machine_dotlody_path(workspace_id);
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
