@@ -1096,9 +1096,21 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned);
+            let magpie_gateway_url = match payload.get("magpieGatewayUrl") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(raw.clone()),
+                Some(_) => {
+                    return Err(invalid_request_error(
+                        "local-project/list-global-skills",
+                        "magpieGatewayUrl must be a string",
+                    ));
+                }
+            };
             let q = AppQuery::ListGlobalSkills {
                 home_dir,
                 known_fingerprint,
+                data_dir: Some(st.data_dir.clone()),
+                magpie_gateway_url,
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await

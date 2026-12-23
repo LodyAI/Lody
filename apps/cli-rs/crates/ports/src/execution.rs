@@ -1248,6 +1248,8 @@ pub trait WorktreePort: Send + Sync {
         &self,
         _home_dir: &Path,
         _known_fingerprint: Option<&str>,
+        _data_dir: Option<&Path>,
+        _magpie_gateway_url: Option<&str>,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),
