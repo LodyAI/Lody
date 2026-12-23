@@ -269,3 +269,26 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 1. **[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md) 第 6 节**与**[对话内容搜索 Spec](../../../../specs/conversation-search.zh.md)**：本地存储与搜索索引（含加密工作区）均保留在 Time Machine 等系统备份中，不做排除。
 2. **代码与路线图清理**：移除 PR #3885 中新增的 macOS Time Machine 排除机制（保留 PR #3885 中独立的 `session/file-send-local` 明文传递拦截），并取消为备份排除设立的目录拆分后续项（`loro-dev/loro-repo` 的 `M6.20` 及定时任务/自动化目录拆分）。
 
+## 2026-12-23 的已实现状态
+
+2026-12-23，owner（以 zxch3n 身份）在[来源会话](lody://session/25c32936-7ad5-4bf6-971e-1aadd8078b05)批准了当前已实现的 E2EE 设计。在被问及仍待确认的记录时，owner 答复：“就按照最新的吧，反正现在实现的就都是审批了”。对话分享是另外问的，owner 答复已经上线。
+
+批准范围是 `main` 在 `1fa79d4bd2679963dc2ec848bd9abde352534dfa` 已经实现、并由当时的 Spec 描述的内容：
+
+1. **[白皮书](../../../../specs/e2ee/whitepaper.zh.md)**：此前仍待确认的 2026-11-11、2026-12-03 和 2026-12-22 三次修订。
+2. **[格式规范](../../../../specs/e2ee/formats-v1.zh.md)**：字节布局，包括云机器（账本 tag 14–16，§4.8）。
+3. **[检查点加入](../../../../specs/e2ee/snapshot-join.zh.md)**、**[设备备注](../../../../specs/e2ee/device-notes.zh.md)**和**[对话分享](../../../../specs/session-sharing.zh.md)**。
+4. **[恢复保险库](../../../../specs/e2ee/recovery-vault.zh.md)**：密钥派生和换新流程按代码更正后，2026-10-31 的批准继续有效。
+5. **[一行安装机器](../../../../specs/e2ee/one-line-machine-install.zh.md)**和**[原生引擎 Spec](../../../../specs/native-engine-cloud-e2ee.zh.md)**：仅限已实现的部分。两篇还描述了未完成的工作，所以仍是草案。
+
+| Spec | 英文 blob | 中文 blob |
+| --- | --- | --- |
+| `specs/e2ee/formats-v1.md` | `2b4ddbae` | `c2939df0` |
+| `specs/e2ee/snapshot-join.md` | `852847e2` | `3478d76d` |
+| `specs/e2ee/device-notes.md` | `97439b2b` | `e45816e3` |
+| `specs/e2ee/recovery-vault.md` | `edd714ba` | `7bf9178b` |
+| `specs/e2ee/one-line-machine-install.md` | `03718458` | `d534f74a` |
+| `specs/native-engine-cloud-e2ee.md` | `4a672000` | `f49417ba` |
+| `specs/session-sharing.md` | `b253fb58` | `bf524455` |
+
+不包括：未实现的步骤、未决问题，以及 Spec 中标为已知缺口的内容。已知缺口仍是不符合 Spec 的缺陷，不会因此成为已批准的行为。本次批准不代表做过内部安全评审、外部审计或真机验收。

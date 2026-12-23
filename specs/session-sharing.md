@@ -1,6 +1,6 @@
 # Static conversation sharing
 
-Status: draft
+Status: approved · [approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23)
 Translation: current
 
 [中文](session-sharing.zh.md)
@@ -245,7 +245,8 @@ Typed resources are copied; arbitrary Markdown/ACP resource URIs remain text and
 are disclosed before confirmation, never fetched with workspace authority.
 Reader production-build browser checks cover layout, pinned deployments,
 credential changes, revocation and inert media. Service integration is validated
-separately; no hosted deployment or native-device acceptance is asserted here.
+separately. Hosted sharing is live in production (owner-confirmed on 2026-12-23);
+no native-device acceptance is asserted here.
 
 The conversation header reads the same management row read-only to state
 publication; it is capability-gated, so a local build makes no such request.
@@ -256,5 +257,4 @@ publication; it is capability-gated, so a local build makes no such request.
 [Settings surface](../packages/components/src/components/settings/share-management-setting.tsx).
 Shares are static copies rather than grants on the source stream
 ([decision](../.agents/notes/implemented/architecture/2026-09-12-static-session-sharing.md)).
-Service authorization and deployment acceptance cannot be established by this
-public repository alone. This revision has no linked human spec approval.
+Service authorization cannot be verified from this public repository alone.

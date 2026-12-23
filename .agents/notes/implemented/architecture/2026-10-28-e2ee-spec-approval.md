@@ -269,3 +269,26 @@ The approved scope covers:
 1. **§6 of the [native engine Spec](../../../../specs/native-engine-cloud-e2ee.md)** and **[conversation search Spec](../../../../specs/conversation-search.md)**: local stores and search indexes (including encrypted workspaces) are not excluded from OS system backups such as Time Machine.
 2. **Code and roadmap cleanup**: removing the macOS Time Machine exclusion mechanism added in PR #3885 (while retaining PR #3885's separate `session/file-send-local` plaintext handoff guard) and cancelling the per-namespace backup-exclusion layout follow-ups (`M6.20` in `loro-dev/loro-repo`, plus schedules/automations backup-exclusion splits).
 
+## Implemented state as of 2026-12-23
+
+On 2026-12-23, the owner, working as zxch3n, approved the E2EE design as it is implemented, in the [source session](lody://session/25c32936-7ad5-4bf6-971e-1aadd8078b05). Asked about the records still waiting for confirmation, the owner answered: “就按照最新的吧，反正现在实现的就都是审批了” (go with the latest; whatever is implemented now is approved). Asked separately about conversation sharing, the owner answered that it is already live.
+
+The approved scope is what `main` implemented at `1fa79d4bd2679963dc2ec848bd9abde352534dfa`, as the Specs describe it there:
+
+1. **[Whitepaper](../../../../specs/e2ee/whitepaper.md)**: the revisions of 2026-11-11, 2026-12-03 and 2026-12-22, which were still waiting for confirmation.
+2. **[Formats](../../../../specs/e2ee/formats-v1.md)**: the byte layouts, including cloud machines (ledger tags 14–16, §4.8).
+3. **[Checkpoint joins](../../../../specs/e2ee/snapshot-join.md)**, **[device notes](../../../../specs/e2ee/device-notes.md)** and **[conversation sharing](../../../../specs/session-sharing.md)**.
+4. **[Recovery vault](../../../../specs/e2ee/recovery-vault.md)**: the 2026-10-31 approval continues to apply after the key derivation and replacement flow were corrected to match the code.
+5. **[One-line machine install](../../../../specs/e2ee/one-line-machine-install.md)** and the **[native engine Spec](../../../../specs/native-engine-cloud-e2ee.md)**: only the implemented parts. Both stay drafts because they also describe unfinished work.
+
+| Spec | English blob | Chinese blob |
+| --- | --- | --- |
+| `specs/e2ee/formats-v1.md` | `2b4ddbae` | `c2939df0` |
+| `specs/e2ee/snapshot-join.md` | `852847e2` | `3478d76d` |
+| `specs/e2ee/device-notes.md` | `97439b2b` | `e45816e3` |
+| `specs/e2ee/recovery-vault.md` | `edd714ba` | `7bf9178b` |
+| `specs/e2ee/one-line-machine-install.md` | `03718458` | `d534f74a` |
+| `specs/native-engine-cloud-e2ee.md` | `4a672000` | `f49417ba` |
+| `specs/session-sharing.md` | `b253fb58` | `bf524455` |
+
+Not covered: unimplemented steps, open questions, and anything a Spec marks as a known gap. A known gap stays a defect against the Spec and does not become approved behavior. The approval does not establish an internal security review, an external audit or real-device acceptance.
