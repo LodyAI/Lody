@@ -386,6 +386,25 @@ async fn handle_session_control(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mode_id = acp_cfg
+                .and_then(|c| c.get("modeId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let model_id = acp_cfg
+                .and_then(|c| c.get("modelId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
             let cmd = AppCommand::CreateSession {
                 workspace_id,
                 session_id,
@@ -397,6 +416,9 @@ async fn handle_session_control(
                 custom_acp,
                 mcp_server_ids: lody_ports::read_turn_mcp_server_ids(acp_cfg),
                 prompt,
+                title,
+                mode_id,
+                model_id,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {

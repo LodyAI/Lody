@@ -32,6 +32,9 @@ async fn d04_session_actor_ignores_stale_turn_id_dedups_cancel_id_and_honors_pau
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "run B".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -239,6 +242,9 @@ async fn d04_session_actor_subagent_cancel_validates_parent_turn_without_pausing
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "parent run".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2154,6 +2160,9 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor base".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

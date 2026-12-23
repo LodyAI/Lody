@@ -1040,6 +1040,9 @@ async fn both_execution_paths_mount_only_the_current_turns_selected_mcp_servers(
                 custom_acp: None,
                 mcp_server_ids: selected.clone(),
                 prompt: "hello".to_owned(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1486,6 +1489,9 @@ async fn cancel_replies_permission_cancelled_strictly_before_cancel_turn() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "run tool".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1599,6 +1605,9 @@ async fn permission_timeout_auto_cancels_via_configured_deadline_and_auto_resolv
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "ask".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1667,6 +1676,9 @@ async fn silent_no_output_records_failed_with_agent_no_output_notice() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "empty?".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2136,6 +2148,9 @@ async fn blocking_steer_runs_off_worker_and_does_not_block_cancel_session() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "initial turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

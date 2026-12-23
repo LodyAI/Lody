@@ -61,6 +61,7 @@ struct ControlledAcpState {
     first_terminate_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     terminate_count: AtomicUsize,
     terminated_sessions: Mutex<Vec<usize>>,
+    spawned_session_configs: Mutex<Vec<Option<lody_ports::AcpSessionStartupConfig>>>,
 }
 
 struct ControlledAcpSession {
@@ -139,9 +140,14 @@ impl AcpLauncherPort for ControlledAcpLauncher {
 
     fn launch_session(
         &self,
-        _spec: &AcpSpawnSpec,
+        spec: &AcpSpawnSpec,
         sink: Arc<dyn AcpEventSink>,
     ) -> PortResult<Box<dyn AcpSessionPort>> {
+        self.state
+            .spawned_session_configs
+            .lock()
+            .expect("spawned_session_configs")
+            .push(spec.session_config.clone());
         let idx = self.state.launch_count.fetch_add(1, Ordering::SeqCst);
         if idx == 0 && self.state.panic_on_first_launch.load(Ordering::SeqCst) {
             panic!("simulated launch panic for DrainActiveGuard test");
@@ -907,6 +913,9 @@ async fn l02_actor_steer_applied_persists_assistant_output_to_replacement_turn()
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "initial".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1146,6 +1155,9 @@ async fn l04_actor_cancel_isolation_does_not_poison_next_inbox_turn() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "turn 1".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1291,6 +1303,9 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "initial".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1353,6 +1368,9 @@ async fn l05_archive_tombstone_persists_when_engine_disconnected_and_blocks_revi
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "revive active?".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1399,6 +1417,9 @@ async fn l07_failed_history_persistence_does_not_mark_user_turn_durable() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "fail history".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1555,6 +1576,9 @@ async fn c01_session_handle_concurrent_evict_preserves_rebuilt_live_actor() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "panic first".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await;
@@ -1919,6 +1943,9 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
                     adapter_id: "ok".to_string(),
                     custom_acp: None,
                     prompt: "must not lose reply".to_string(),
+                    title: None,
+                    mode_id: None,
+                    model_id: None,
                 },
             )
             .await
@@ -2050,6 +2077,9 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "shutdown bounded".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2109,4 +2139,80 @@ async fn p0_roost_write_failure_retains_dirty_blocks_inbox_settlement_and_bounds
     );
 
     let _released = unblock_tx.send(());
+}
+
+#[tokio::test]
+async fn create_session_persists_title_and_forwards_mode_and_model_to_acp_launch() {
+    let acp_state = Arc::new(ControlledAcpState::default());
+    let engine = Arc::new(TestEngine::default());
+    let history = Arc::new(MemoryHistory::default());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        build_deps(
+            Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            Arc::clone(&engine) as Arc<dyn EnginePort>,
+            Arc::clone(&history) as Arc<dyn HistoryPort>,
+            Arc::new(MemoryInbox::default()),
+            Arc::new(RecordingDiff::default()),
+            Arc::new(VirtualClock::new(20_000)),
+        ),
+        Duration::from_millis(50),
+    );
+    let caller = local_caller();
+    let ws = WorkspaceId("ws_create_opts".to_string());
+    let sid = SessionId("s_create_opts".to_string());
+
+    let prompt_1 = acp_state.prompt_notify.subscribe_next();
+    runtime
+        .execute_async(
+            &caller,
+            AppCommand::CreateSession {
+                mcp_server_ids: Vec::new(),
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                turn_id: TurnId("t_opts".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                use_worktree: false,
+                adapter_id: "ok".to_string(),
+                custom_acp: None,
+                prompt: "initial with options".to_string(),
+                title: Some("Release checklist".to_string()),
+                mode_id: Some("plan".to_string()),
+                model_id: Some("claude-sonnet-4-5".to_string()),
+            },
+        )
+        .await
+        .expect("create session with title/mode/model");
+    tokio::time::timeout(Duration::from_secs(2), prompt_1)
+        .await
+        .expect("first turn prompt sent");
+
+    let meta = engine
+        .read_session_meta(&ws, &sid)
+        .expect("read session meta")
+        .expect("created session meta present");
+    assert_eq!(meta.title.as_deref(), Some("Release checklist"));
+
+    let configs = acp_state
+        .spawned_session_configs
+        .lock()
+        .expect("spawned_session_configs")
+        .clone();
+    assert_eq!(configs.len(), 1);
+    let cfg = configs[0].as_ref().expect("startup session_config passed");
+    assert_eq!(cfg.mode_id.as_deref(), Some("plan"));
+    assert_eq!(cfg.model_id.as_deref(), Some("claude-sonnet-4-5"));
+
+    let sink = acp_state
+        .sinks_by_idx
+        .lock()
+        .expect("sinks")
+        .get(&0)
+        .cloned()
+        .expect("sink");
+    sink.on_acp_event(AcpInboundEvent::PromptFinished {
+        stop_reason: "end_turn".to_string(),
+    });
 }

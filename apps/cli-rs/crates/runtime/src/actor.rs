@@ -539,6 +539,7 @@ pub struct SessionSpawnOptions {
     pub base_branch: Option<String>,
     pub use_worktree: bool,
     pub custom_acp: Option<CustomCommandSpec>,
+    pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub settling_timeout: Duration,
     pub permission_timeout: Duration,
     pub cancel_drain_timeout: Duration,
@@ -2106,7 +2107,7 @@ impl SessionActor {
                     env,
                     mcp_mounts,
                     resume_session_id: None,
-                    session_config: None,
+                    session_config: self.opts.session_config.clone(),
                 };
                 let spec_for_launch = spec.clone();
                 let data_plane = self.data_plane.clone();

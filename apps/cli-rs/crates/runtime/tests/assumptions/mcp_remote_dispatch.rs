@@ -1139,6 +1139,9 @@ async fn activate_seed_parent_session(
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Seed parent session turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

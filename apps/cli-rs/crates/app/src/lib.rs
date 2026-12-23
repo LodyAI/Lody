@@ -251,6 +251,12 @@ pub enum AppCommand {
         #[serde(default)]
         mcp_server_ids: Vec<String>,
         prompt: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        mode_id: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
     },
     SendChat {
         workspace_id: WorkspaceId,

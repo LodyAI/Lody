@@ -787,6 +787,9 @@ async fn session_actor_concurrent_managed_run_holds_until_both_finish() {
                 }),
                 mcp_server_ids: Vec::new(),
                 prompt: "actor prompt".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

@@ -925,6 +925,30 @@ impl DaemonRuntime {
         use_worktree: bool,
         custom_acp: Option<CustomCommandSpec>,
     ) -> PortResult<SessionHandle> {
+        self.ensure_session_actor_with_config(
+            workspace_id,
+            session_id,
+            local_project_id,
+            explicit_project_root,
+            explicit_base_branch,
+            use_worktree,
+            custom_acp,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_session_actor_with_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        local_project_id: Option<LocalProjectId>,
+        explicit_project_root: Option<PathBuf>,
+        explicit_base_branch: Option<String>,
+        use_worktree: bool,
+        custom_acp: Option<CustomCommandSpec>,
+        session_config: Option<lody_ports::AcpSessionStartupConfig>,
+    ) -> PortResult<SessionHandle> {
         if let Some(existing) = self.session_handle(workspace_id, session_id)
             && !existing.is_closed()
         {
@@ -1035,6 +1059,7 @@ impl DaemonRuntime {
                 base_branch,
                 use_worktree,
                 custom_acp,
+                session_config,
                 settling_timeout: self.settling_timeout,
                 permission_timeout: self.permission_timeout,
                 cancel_drain_timeout: self.cancel_drain_timeout,
@@ -1072,6 +1097,9 @@ impl DaemonRuntime {
         custom_acp: Option<CustomCommandSpec>,
         mcp_server_ids: Vec<String>,
         prompt: String,
+        title: Option<String>,
+        mode_id: Option<String>,
+        model_id: Option<String>,
     ) -> PortResult<AppResponse> {
         if self.is_session_archived(&workspace_id, &session_id) {
             return Err(PortError::session_archived(&session_id.0));
@@ -1103,6 +1131,20 @@ impl DaemonRuntime {
         let custom_acp_persist = custom_acp.clone();
         let local_project_id_persist = local_project_id.clone();
         let explicit_base_branch_persist = explicit_base_branch.clone();
+        let title_persist = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let session_config = if mode_id.is_some() || model_id.is_some() {
+            Some(lody_ports::AcpSessionStartupConfig {
+                model_id,
+                mode_id,
+                config_option_values: BTreeMap::new(),
+            })
+        } else {
+            None
+        };
         tokio::task::spawn_blocking(move || -> PortResult<()> {
             deps.inbox.admit_turn(&AdmittedTurnInput {
                 workspace_id: ws_persist.clone(),
@@ -1151,6 +1193,9 @@ impl DaemonRuntime {
                         if meta.base_branch.is_none() {
                             meta.base_branch = explicit_base_branch_persist;
                         }
+                        if meta.title.is_none() {
+                            meta.title = title_persist;
+                        }
                         deps.engine
                             .upsert_session_meta(&meta)
                             .log_warn_if_err("runtime.upsert_session_meta");
@@ -1178,7 +1223,7 @@ impl DaemonRuntime {
                                 deleted: false,
                                 local_project_id: local_project_id_persist,
                                 base_branch: explicit_base_branch_persist,
-                                title: None,
+                                title: title_persist,
                                 status: lody_ports::SessionRunStatus::Running,
                                 queue_paused: false,
                                 queued_count: 0,
@@ -1198,7 +1243,7 @@ impl DaemonRuntime {
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-        let handle = self.ensure_session_actor(
+        let handle = self.ensure_session_actor_with_config(
             &workspace_id,
             &session_id,
             local_project_id,
@@ -1206,6 +1251,7 @@ impl DaemonRuntime {
             explicit_base_branch,
             use_worktree,
             custom_acp,
+            session_config,
         )?;
         handle.wake_inbox().await?;
         self.wake_workspace_supervisor(&workspace_id);
@@ -1335,6 +1381,9 @@ impl DaemonRuntime {
                 custom_acp,
                 mcp_server_ids,
                 prompt,
+                title,
+                mode_id,
+                model_id,
             } => {
                 self.admit_turn_and_wake(
                     caller,
@@ -1349,6 +1398,9 @@ impl DaemonRuntime {
                     custom_acp,
                     mcp_server_ids,
                     prompt,
+                    title,
+                    mode_id,
+                    model_id,
                 )
                 .await
             }
@@ -1401,6 +1453,9 @@ impl DaemonRuntime {
                         custom_acp,
                         mcp_server_ids,
                         prompt,
+                        None,
+                        mode_id,
+                        model_id,
                     )
                     .await
                 }

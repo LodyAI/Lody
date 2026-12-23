@@ -1156,6 +1156,9 @@ async fn setup_harness(encrypted: bool, with_backend: bool) -> CollabHarness {
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Seed parent session turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
