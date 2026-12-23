@@ -169,6 +169,7 @@ pub(crate) trait SessionHistorySink: Send + Sync {
     );
 
     async fn flush(&self) -> bool;
+    async fn sync_workspace_git_state(&self, _dir: &Path) {}
 }
 
 pub(crate) type RoostMutatedCallback = Arc<dyn Fn(&WorkspaceId, &str) + Send + Sync>;
@@ -1019,6 +1020,9 @@ impl SessionHistorySink for LoroHistorySink {
 
     async fn flush(&self) -> bool {
         !self.has_unconfirmed_write_error()
+    }
+    async fn sync_workspace_git_state(&self, dir: &Path) {
+        crate::workspace_git_state::sync_sink(self, dir).await;
     }
 }
 
