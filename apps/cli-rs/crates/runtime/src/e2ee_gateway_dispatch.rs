@@ -295,6 +295,12 @@ fn dispatch(
             params.clone(),
             lody_app::DevicePreviewCallerPath::EncryptedRemote,
         ),
+        "android-emulator/control" => context.service.android_emulator_control(
+            principal,
+            workspace_id,
+            params.clone(),
+            lody_app::DevicePreviewCallerPath::EncryptedRemote,
+        ),
         "project/probe-local-member" => {
             let local_project_id = params
                 .get("localProjectId")
@@ -468,12 +474,41 @@ fn dispatch(
         | "code-collab/open-current-diff"
         | "code-collab/open-all-changes-diff"
         | "code-collab/open-turn-diff" => {
+            if method == "file/preview"
+                && params.get("resolveMarkdownLink").and_then(Value::as_bool) == Some(true)
+            {
+                let path = params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Ok(crate::code_collab_rpc::encrypted_markdown_link_error(path));
+            }
             let sid = session_id(
                 params
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             )?;
+            let rewritten_params = if method == "file/download-chunk"
+                && let Some(raw_attachment) = params.get("attachment").filter(|v| !v.is_null())
+            {
+                let Some(attachment) =
+                    crate::code_collab_rpc::parse_local_attachment(raw_attachment)
+                else {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                };
+                if attachment.machine_id != context.machine_id.0 {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                }
+                let mut cloned = params.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.remove("attachment");
+                    obj.insert("path".to_string(), Value::String(attachment.path));
+                }
+                Some(cloned)
+            } else {
+                None
+            };
             let scoped_caller =
                 scoped_code_collab_principal(principal, workspace_id, &context.machine_id, &sid)?;
             context.service.code_collab_extended_rpc(
@@ -481,7 +516,7 @@ fn dispatch(
                 workspace_id,
                 None,
                 method,
-                params,
+                rewritten_params.as_ref().unwrap_or(params),
             )
         }
         method if method.starts_with("code-collab/") => {
@@ -699,6 +734,8 @@ struct SessionDispatchTurnParams {
     timestamp: String,
     input_config: Value,
     #[serde(default)]
+    input_origin: Option<String>,
+    #[serde(default)]
     #[allow(dead_code)]
     e2ee_intent: Option<Value>,
 }
@@ -762,7 +799,7 @@ fn build_pending_user_turn(
     })
 }
 
-fn session_dispatch_turn(
+pub(crate) fn session_dispatch_turn(
     service: &dyn ApplicationService,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -773,6 +810,13 @@ fn session_dispatch_turn(
     let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
     require_non_empty(params.user_id, "userId")?;
     require_non_empty(params.timestamp, "timestamp")?;
+    if let Some(origin) = params.input_origin.as_deref()
+        && !matches!(origin, "human" | "agent")
+    {
+        return Err(invalid_input(
+            "params.inputOrigin must be 'human' or 'agent'",
+        ));
+    }
     let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
     let disposition = service.dispatch_session_turn(principal, workspace_id, &session_id, turn)?;
     let accepted = matches!(

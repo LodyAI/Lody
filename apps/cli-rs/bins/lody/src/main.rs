@@ -1364,6 +1364,7 @@ fn main() -> ExitCode {
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
                 runtime.tonbo_hold().mark_activity("daemon-start");
+                runtime.start_managed_runtime_updates();
                 #[cfg(feature = "connected")]
                 let external_shutdown = Some(daemon_shutdown.clone());
                 #[cfg(not(feature = "connected"))]

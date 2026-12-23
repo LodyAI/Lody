@@ -11,6 +11,7 @@ mod registration;
 mod remote_dispatch;
 mod schedule_sync;
 mod session_control;
+mod sorbet_rpc;
 mod sync_bridge;
 mod today_pending;
 use crate::cloud_link::{
