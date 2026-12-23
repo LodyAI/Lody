@@ -344,6 +344,8 @@ export function startApplication(
             LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
           },
       getCutoverSwitch: () => appServerCutover,
+      probeDaemonState: () => cliService.probeLocalDaemonState(),
+      resetDaemonE2eeIdentity: (message) => cliService.resetLocalE2eeIdentity(message),
       onAgentSubsystemStateChanged: () => {
         cliService.syncExternalCliState()
         if (

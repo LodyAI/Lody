@@ -543,6 +543,7 @@ async fn resolve_embedded_remote_sync(
                 &cloud_env,
                 &config.data_dir,
             ) {
+                bridge.set_remote_lifecycle("electron", None);
                 let disk_token = lody_backend::load_server_bearer_token(&config.data_dir, profile);
                 attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, disk_token).await;
                 return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
@@ -552,6 +553,7 @@ async fn resolve_embedded_remote_sync(
             &config.data_dir,
             ca_from_env.clone(),
         ) {
+            bridge.set_remote_lifecycle("electron", None);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, None).await;
             return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
         }
@@ -714,6 +716,7 @@ async fn resolve_embedded_remote_sync(
         Some(reloader),
     ) {
         Ok(bridge) => {
+            bridge.set_remote_lifecycle("electron", None);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, cli_token).await;
             Some((
                 bridge as Arc<dyn lody_ports::RemoteSyncBridge>,

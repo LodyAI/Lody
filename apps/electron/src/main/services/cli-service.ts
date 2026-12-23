@@ -1911,6 +1911,17 @@ export class CliService {
     return extractIncompatibleE2eeWorkspaces(this.cliState)
   }
 
+  async probeLocalDaemonState(): Promise<CliRuntimeState | null> {
+    if (!this.localProbeClient) return null
+    try {
+      return await Effect.runPromise(
+        this.localProbeClient.state({ timeoutMs: LOCAL_PROBE_TIMEOUT_MS })
+      )
+    } catch {
+      return null
+    }
+  }
+
   async refreshRuntimeState(): Promise<CliRuntimeState | null> {
     if (!this.cliAutoStartEnabled || !this.localProbeClient) return null
     try {
