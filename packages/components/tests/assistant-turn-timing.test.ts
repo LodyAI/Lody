@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   buildAssistantTurnTimingRows,
   formatAssistantTurnOutputTpsNumber,
+  formatWorkedDuration,
   LIVE_SYNC_SETTLE_MS,
   MIN_TURN_TPS_DURATION_MS,
+  MIN_WORKED_DURATION_MS,
   resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
@@ -145,5 +147,16 @@ describe('assistant turn output TPS', () => {
     expect(formatAssistantTurnOutputTpsNumber(149.33, 'en')).toBe('149.3');
     expect(formatAssistantTurnOutputTpsNumber(50, 'zh-CN')).toBe('50');
     expect(formatAssistantTurnOutputTpsNumber(1250.4, 'en')).toBe('1,250');
+  });
+});
+
+describe('formatWorkedDuration', () => {
+  it('suppresses sub-second durations so live and finished labels never print 0s', () => {
+    expect(formatWorkedDuration(null, UNITS)).toBe('');
+    expect(formatWorkedDuration(-50, UNITS)).toBe('');
+    expect(formatWorkedDuration(0, UNITS)).toBe('');
+    expect(formatWorkedDuration(MIN_WORKED_DURATION_MS - 1, UNITS)).toBe('');
+    expect(formatWorkedDuration(MIN_WORKED_DURATION_MS, UNITS)).toBe('1s');
+    expect(formatWorkedDuration(65_000, UNITS)).toBe('1m 05s');
   });
 });

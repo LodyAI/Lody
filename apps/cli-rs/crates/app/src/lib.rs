@@ -1517,6 +1517,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<String> {
         Ok("not-owned".to_string())
     }
+    fn dispatch_session_turn_with_origin(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn: LoroPendingUserTurn,
+        _input_origin: Option<&str>,
+    ) -> PortResult<String> {
+        self.dispatch_session_turn(caller, workspace_id, session_id, turn)
+    }
     /// Handles a daemon `session/steer` RPC with optional Roost recovery ownership.
     fn steer_session_rpc(
         &self,

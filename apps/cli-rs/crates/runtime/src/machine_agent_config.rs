@@ -177,6 +177,7 @@ pub(crate) fn control_machine_agent_config(
     if !matches!(action.as_str(), "list" | "approvals")
         && outcome.get("ok").and_then(Value::as_bool) == Some(true)
     {
+        runtime.schedule_workspace_profile_reconcile(workspace_id);
         notify_agent_config_rooms_changed(runtime, workspace_id);
         if has_setup_checker
             && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))

@@ -818,7 +818,13 @@ pub(crate) fn session_dispatch_turn(
         ));
     }
     let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
-    let disposition = service.dispatch_session_turn(principal, workspace_id, &session_id, turn)?;
+    let disposition = service.dispatch_session_turn_with_origin(
+        principal,
+        workspace_id,
+        &session_id,
+        turn,
+        params.input_origin.as_deref(),
+    )?;
     let accepted = matches!(
         disposition.as_str(),
         "accepted" | "duplicate" | "already-terminal"

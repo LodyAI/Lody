@@ -1,0 +1,1659 @@
+use super::*;
+use crate::managed_profile::process_lease::{
+    reconcile_profile_processes, register_profile_process,
+};
+use crate::managed_profile::storage::{ProfileOwner, owner_identity, write_json_atomic};
+use lody_ports::AgentConfigRecord;
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+
+fn claude_cfg(id: &str) -> AgentConfigRecord {
+    AgentConfigRecord {
+        id: id.to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "claude".to_string(),
+        name: format!("Claude {id}"),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    }
+}
+
+fn codex_cfg(id: &str) -> AgentConfigRecord {
+    AgentConfigRecord {
+        id: id.to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "codex".to_string(),
+        name: format!("Codex {id}"),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    }
+}
+
+#[cfg(unix)]
+fn write_fake_claude_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write fake claude script");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    path
+}
+
+#[test]
+fn owner_identity_matches_ts_sha256_contract() {
+    let owner = ProfileOwner {
+        workspace_id: "ws-1".to_string(),
+        machine_id: "m-1".to_string(),
+        config_id: "cfg-1".to_string(),
+    };
+    let hash = owner_identity(&owner);
+    use sha2::{Digest, Sha256};
+    let expected = hex::encode(Sha256::digest(br#"["ws-1","m-1","cfg-1"]"#));
+    assert_eq!(hash, expected);
+    assert_eq!(hash.len(), 64);
+}
+
+#[test]
+fn claude_profile_lifecycle_isolation_and_fail_closed_logout() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id_a = "11111111-1111-4111-8111-111111111111";
+    let profile_id_b = "22222222-2222-4222-8222-222222222222";
+
+    let raw_a = json!({
+        "id": "cfg-claude-a",
+        "cliType": "builtin",
+        "agentType": "claude",
+        "profileSharedAssets": false,
+        "accountProfile": {
+            "mode": "oauth",
+            "profileId": profile_id_a
+        }
+    });
+    let raw_b = json!({
+        "id": "cfg-claude-b",
+        "cliType": "builtin",
+        "agentType": "claude",
+        "accountProfile": {
+            "mode": "oauth",
+            "profileId": profile_id_b
+        }
+    });
+    let raw_default = json!({
+        "id": "cfg-claude-default",
+        "cliType": "builtin",
+        "agentType": "claude"
+    });
+
+    let cfg_a = claude_cfg("cfg-claude-a");
+    let cfg_b = claude_cfg("cfg-claude-b");
+    let cfg_default = claude_cfg("cfg-claude-default");
+
+    let binding_a = parse_provider_account_binding(&raw_a).expect("parse binding a");
+    let binding_b = parse_provider_account_binding(&raw_b).expect("parse binding b");
+    let binding_default =
+        parse_provider_account_binding(&raw_default).expect("parse binding default");
+
+    // 1. Default account provider resolves to None (uses default account).
+    assert!(
+        resolve_profile_for_provider(
+            &data_dir,
+            "local",
+            "m1",
+            &cfg_default,
+            &binding_default,
+            false
+        )
+        .expect("default resolves")
+        .is_none()
+    );
+
+    // 2. Bound provider cannot launch a session before sign-in (allow_pending = false).
+    let err = resolve_profile_for_provider(&data_dir, "local", "m1", &cfg_a, &binding_a, false)
+        .expect_err("pending profile must fail closed for session launch");
+    assert!(
+        err.message.contains("not been authenticated") || err.message.contains("Sign in"),
+        "unexpected pending error: {}",
+        err.message
+    );
+
+    // 3. Auth / probe path (allow_pending = true) provisions the isolated profile.
+    let ResolvedManagedProfile::AgentOauth(profile_a) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg_a, &binding_a, true)
+            .expect("provision a")
+            .expect("profile a");
+    assert!(profile_a.home.is_dir());
+    let store = AgentProfileStore::from_data_dir(&data_dir);
+    assert!(!store.is_ready(&profile_a).expect("is_ready a"));
+
+    // Also provision and mark ready a second bound profile B to verify deletion of A preserves B.
+    let ResolvedManagedProfile::AgentOauth(profile_b) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg_b, &binding_b, true)
+            .expect("provision b")
+            .expect("profile b");
+    store.mark_ready(&profile_b).expect("mark b ready");
+    fs::write(profile_b.home.join(".credentials.json"), r#"{"token":"b"}"#)
+        .expect("write fake cred b");
+
+    // 4. Mark A ready after sign-in -> now session launch succeeds.
+    store.mark_ready(&profile_a).expect("mark a ready");
+    assert!(store.is_ready(&profile_a).expect("is_ready a after mark"));
+    fs::write(profile_a.home.join(".credentials.json"), r#"{"token":"a"}"#)
+        .expect("write fake cred a");
+
+    let ResolvedManagedProfile::AgentOauth(ready_a) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg_a, &binding_a, false)
+            .expect("ready profile a resolves")
+            .expect("profile a");
+    assert_eq!(ready_a.home, profile_a.home);
+
+    // 5. Isolated environment strips inherited Claude/Anthropic auth vars and dangerous loader vars,
+    // sets CLAUDE_CONFIG_DIR to the profile home, and preserves CLAUDE_CODE_EXECUTABLE & PATH.
+    let mut inherited = BTreeMap::new();
+    inherited.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    inherited.insert("ANTHROPIC_API_KEY".to_string(), "sk-ant-host".to_string());
+    inherited.insert(
+        "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+        "tok-host".to_string(),
+    );
+    inherited.insert(
+        "DYLD_INSERT_LIBRARIES".to_string(),
+        "/tmp/evil.dylib".to_string(),
+    );
+    inherited.insert("NODE_OPTIONS".to_string(), "--require=/tmp/x".to_string());
+    inherited.insert(
+        "CLAUDE_CODE_EXECUTABLE".to_string(),
+        "/opt/claude/bin/claude".to_string(),
+    );
+    let isolated = prepare_profile_env(&ready_a, &inherited);
+    assert_eq!(
+        isolated.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+        Some(ready_a.home_string().as_str())
+    );
+    assert!(!isolated.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!isolated.contains_key("CLAUDE_CODE_OAUTH_TOKEN"));
+    assert!(!isolated.contains_key("DYLD_INSERT_LIBRARIES"));
+    assert!(!isolated.contains_key("NODE_OPTIONS"));
+    assert_eq!(
+        isolated.get("CLAUDE_CODE_EXECUTABLE").map(String::as_str),
+        Some("/opt/claude/bin/claude")
+    );
+    assert_eq!(
+        isolated.get("PATH").map(String::as_str),
+        Some("/usr/bin:/bin")
+    );
+
+    // 6. Fail-closed logout: if logout callback returns an error, home/ stays intact.
+    let logout_err = store
+        .remove_with_logout(&profile_a, |_, _| {
+            Err(PortError::new(
+                PortErrorKind::Internal,
+                "fake logout failed",
+            ))
+        })
+        .expect_err("logout failure must fail closed");
+    assert!(logout_err.message.contains("fake logout failed"));
+    assert!(profile_a.home.join(".credentials.json").exists());
+
+    // 7. Succeeding fake `claude auth logout` wipes A's home/ and marks credentialsRemoved,
+    // while leaving B's credentials untouched.
+    #[cfg(unix)]
+    {
+        let log_file = tmp.path().join("logout.log");
+        let fake_claude = write_fake_claude_script(
+            tmp.path(),
+            "fake-claude",
+            &format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$CLAUDE_CONFIG_DIR\" \"$*\" > '{}'\nexit 0\n",
+                log_file.display()
+            ),
+        );
+        let removed = store
+            .remove_with_logout(&profile_a, |p, lease| {
+                let mut env = BTreeMap::new();
+                env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+                run_claude_profile_logout(Some(&fake_claude), &env, p, lease)
+            })
+            .expect("logout succeeds");
+        assert!(removed);
+        let logged = fs::read_to_string(&log_file).expect("read logout log");
+        assert!(
+            logged.contains(&profile_a.home_string()),
+            "logout must receive profile CLAUDE_CONFIG_DIR: {logged}"
+        );
+        assert!(
+            logged.contains("auth logout"),
+            "logout must invoke `auth logout`: {logged}"
+        );
+        assert!(!profile_a.home.exists(), "profile A home must be wiped");
+        assert!(
+            profile_b.home.join(".credentials.json").exists(),
+            "profile B credentials must remain intact"
+        );
+    }
+}
+
+#[test]
+fn process_lease_blocks_removal_while_live_and_allows_after_exit() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id = "33333333-3333-4333-8333-333333333333";
+    let raw = json!({
+        "id": "cfg-lease",
+        "cliType": "builtin",
+        "agentType": "claude",
+        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+    });
+    let cfg = claude_cfg("cfg-lease");
+    let binding = parse_provider_account_binding(&raw).expect("binding");
+    let ResolvedManagedProfile::AgentOauth(profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+            .expect("resolve")
+            .expect("profile");
+    let store = AgentProfileStore::from_data_dir(&data_dir);
+    store.mark_ready(&profile).expect("mark ready");
+
+    // Register a live lease with our own PID -> removal is deferred.
+    let mut lease = register_profile_process(&profile.profile_dir, false, false, "agent account")
+        .expect("register lease");
+    lease.record_native_pid(std::process::id());
+    assert!(
+        !reconcile_profile_processes(&profile.profile_dir).expect("reconcile"),
+        "live PID lease must keep profile non-idle"
+    );
+
+    let removed_while_live = store
+        .remove_with_logout(&profile, |_, _| Ok(()))
+        .expect("removal deferred while active");
+    assert!(!removed_while_live);
+    assert!(profile.home.exists());
+
+    // Simulate the process exiting by abandoning the live test lease and recording an exited child PID.
+    lease.abandon_before_spawn();
+    let mut child = Command::new("sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .expect("spawn short-lived child");
+    let exited_pid = child.id();
+    child.wait().expect("wait short-lived child");
+    let mut exited_lease =
+        register_profile_process(&profile.profile_dir, true, true, "agent account")
+            .expect("register exited lease");
+    exited_lease.record_native_pid(exited_pid);
+    exited_lease.release();
+
+    assert!(
+        reconcile_profile_processes(&profile.profile_dir).expect("reconcile after"),
+        "exited PID lease must leave profile idle"
+    );
+
+    let removed_after = store
+        .remove_with_logout(&profile, |_, _| Ok(()))
+        .expect("removal succeeds after exit");
+    assert!(removed_after);
+    assert!(!profile.home.exists());
+}
+
+#[test]
+fn missing_bound_account_reference_fails_closed_with_ts_error() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id = "44444444-4444-4444-8444-444444444444";
+
+    let raw_bound = json!({
+        "id": "cfg-bound",
+        "cliType": "builtin",
+        "agentType": "claude",
+        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+    });
+    let cfg = claude_cfg("cfg-bound");
+    let binding_bound = parse_provider_account_binding(&raw_bound).expect("binding");
+    resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding_bound, true)
+        .expect("provision");
+
+    // Now the provider config arrives WITHOUT `accountProfile` (e.g. stripped/corrupted).
+    let empty_binding = ProviderAccountBinding::default();
+    let err = resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &empty_binding, false)
+        .expect_err("missing account reference must fail closed");
+    assert_eq!(
+        err.message,
+        "This provider account reference is missing; restore its configuration"
+    );
+
+    // Also verify missing Codex account reference via codex-profiles binding marker.
+    let codex = codex_cfg("cfg-codex-bound");
+    let codex_owner = ProfileOwner {
+        workspace_id: "local".to_string(),
+        machine_id: "m1".to_string(),
+        config_id: "cfg-codex-bound".to_string(),
+    };
+    let codex_dir = data_dir.join("codex-profiles");
+    fs::create_dir_all(&codex_dir).expect("create codex-profiles");
+    write_json_atomic(
+        &codex_dir,
+        &format!("binding-{}.json", owner_identity(&codex_owner)),
+        &json!({
+            "version": 1,
+            "workspaceId": "local",
+            "machineId": "m1",
+            "configId": "cfg-codex-bound",
+            "profileId": "55555555-5555-4555-8555-555555555555",
+            "boundAt": 1700000000000i64
+        }),
+    )
+    .expect("write codex binding marker");
+    let err = resolve_profile_for_provider(&data_dir, "local", "m1", &codex, &empty_binding, false)
+        .expect_err("missing codex reference must fail closed");
+    assert_eq!(
+        err.message,
+        "This Codex provider account reference is missing; restore its configuration"
+    );
+}
+
+#[test]
+fn codex_auth_provider_fails_closed_and_never_uses_default_account() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let codex = codex_cfg("cfg-codex-chatgpt");
+
+    let raw_chatgpt = json!({
+        "id": "cfg-codex-chatgpt",
+        "cliType": "builtin",
+        "agentType": "codex",
+        "codexAuth": {
+            "mode": "chatgpt",
+            "profileId": "66666666-6666-4666-8666-666666666666"
+        }
+    });
+    let binding_chatgpt = parse_provider_account_binding(&raw_chatgpt).expect("parse chatgpt");
+    let err =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &codex, &binding_chatgpt, false)
+            .expect_err("codexAuth chatgpt must fail closed");
+    assert_eq!(err.code, PortErrorKind::CapabilityUnavailable.into());
+
+    let raw_apikey = json!({
+        "id": "cfg-codex-chatgpt",
+        "cliType": "builtin",
+        "agentType": "codex",
+        "codexAuth": {
+            "mode": "api-key",
+            "profileId": "77777777-7777-4777-8777-777777777777",
+            "baseUrl": "https://api.example.invalid/v1"
+        }
+    });
+    let binding_apikey = parse_provider_account_binding(&raw_apikey).expect("parse api-key");
+    let err = resolve_profile_for_provider(&data_dir, "local", "m1", &codex, &binding_apikey, true)
+        .expect_err("codexAuth api-key must fail closed even with allow_pending=true");
+    assert_eq!(err.code, PortErrorKind::CapabilityUnavailable.into());
+}
+
+#[test]
+fn ts_and_rust_on_disk_profile_interop() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id = "88888888-8888-4888-8888-888888888888";
+    let workspace_id = "e2ee_ws_interop";
+    let machine_id = "machine-interop";
+    let config_id = "cfg-ts-created";
+
+    // Simulate TS `AgentProfileStore` writing a ready profile on disk (exact `ProfileRecordSchema` + `BindingSchema`).
+    let profiles_root = data_dir.join("agent-profiles");
+    let agent_root = profiles_root.join("claude");
+    let profile_dir = agent_root.join(profile_id);
+    let home_dir = profile_dir.join("home");
+    fs::create_dir_all(&home_dir).expect("create ts home");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&profiles_root, fs::Permissions::from_mode(0o700)).expect("chmod root");
+        fs::set_permissions(&agent_root, fs::Permissions::from_mode(0o700)).expect("chmod agent");
+        fs::set_permissions(&profile_dir, fs::Permissions::from_mode(0o700))
+            .expect("chmod profile");
+        fs::set_permissions(&home_dir, fs::Permissions::from_mode(0o700)).expect("chmod home");
+    }
+
+    let owner = ProfileOwner {
+        workspace_id: workspace_id.to_string(),
+        machine_id: machine_id.to_string(),
+        config_id: config_id.to_string(),
+    };
+    write_json_atomic(
+        &profile_dir,
+        "profile.json",
+        &json!({
+            "version": 1,
+            "workspaceId": workspace_id,
+            "machineId": machine_id,
+            "configId": config_id,
+            "agentType": "claude",
+            "profile": {
+                "mode": "oauth",
+                "profileId": profile_id
+            },
+            "state": "ready"
+        }),
+    )
+    .expect("write ts profile.json");
+    write_json_atomic(
+        &profiles_root,
+        &format!("binding-{}.json", owner_identity(&owner)),
+        &json!({
+            "agentType": "claude",
+            "profileId": profile_id
+        }),
+    )
+    .expect("write ts binding marker");
+
+    // Rust resolves the TS-created profile in an encrypted workspace without re-signing in.
+    let raw = json!({
+        "id": config_id,
+        "cliType": "builtin",
+        "agentType": "claude",
+        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+    });
+    let cfg = claude_cfg(config_id);
+    let binding = parse_provider_account_binding(&raw).expect("binding");
+    let ResolvedManagedProfile::AgentOauth(resolved) =
+        resolve_profile_for_provider(&data_dir, workspace_id, machine_id, &cfg, &binding, false)
+            .expect("rust resolves ts profile")
+            .expect("profile");
+    assert_eq!(resolved.profile.profile_id, profile_id);
+    assert_eq!(
+        resolved.home,
+        fs::canonicalize(&home_dir).unwrap_or(home_dir)
+    );
+
+    // Verify Rust-written profile.json schema is readable by TS (`ProfileRecordSchema`).
+    let profile_id_rust = "99999999-9999-4999-8999-999999999999";
+    let raw_rust = json!({
+        "id": "cfg-rust-created",
+        "cliType": "builtin",
+        "agentType": "claude",
+        "accountProfile": { "mode": "oauth", "profileId": profile_id_rust }
+    });
+    let cfg_rust = claude_cfg("cfg-rust-created");
+    let binding_rust = parse_provider_account_binding(&raw_rust).expect("binding rust");
+    let ResolvedManagedProfile::AgentOauth(rust_profile) = resolve_profile_for_provider(
+        &data_dir,
+        "local",
+        machine_id,
+        &cfg_rust,
+        &binding_rust,
+        true,
+    )
+    .expect("rust creates profile")
+    .expect("rust profile");
+    let store = AgentProfileStore::from_data_dir(&data_dir);
+    store
+        .mark_ready(&rust_profile)
+        .expect("mark rust profile ready");
+
+    let on_disk: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(agent_root.join(profile_id_rust).join("profile.json"))
+            .expect("read rust profile.json"),
+    )
+    .expect("parse rust profile.json");
+    assert_eq!(on_disk["version"], 1);
+    assert_eq!(on_disk["profile"]["mode"], "oauth");
+    assert_eq!(on_disk["profile"]["profileId"], profile_id_rust);
+    assert_eq!(on_disk["workspaceId"], "local");
+    assert_eq!(on_disk["machineId"], machine_id);
+    assert_eq!(on_disk["configId"], "cfg-rust-created");
+    assert_eq!(on_disk["agentType"], "claude");
+    assert_eq!(on_disk["state"], "ready");
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_host_assets_sync_and_cleanup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let host_home = tmp.path().join("host-home");
+    fs::create_dir_all(host_home.join(".claude").join("skills")).expect("create host skills");
+    fs::write(host_home.join(".claude").join("CLAUDE.md"), "# host rules")
+        .expect("write CLAUDE.md");
+
+    let profile_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let raw = json!({
+        "id": "cfg-assets",
+        "cliType": "builtin",
+        "agentType": "claude",
+        "profileSharedAssets": true,
+        "accountProfile": {
+            "mode": "oauth",
+            "profileId": profile_id
+        }
+    });
+    let cfg = claude_cfg("cfg-assets");
+    let binding = parse_provider_account_binding(&raw).expect("binding");
+    let ResolvedManagedProfile::AgentOauth(mut profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+            .expect("provision")
+            .expect("profile");
+
+    sync_claude_shared_assets(&profile, &host_home);
+    assert!(profile.home.join("CLAUDE.md").is_symlink());
+    assert!(profile.home.join("skills").is_symlink());
+    assert!(!profile.home.join("commands").exists());
+
+    // Disabling shareHostAssets cleans up the Lody symlinks.
+    profile.share_host_assets = false;
+    sync_claude_shared_assets(&profile, &host_home);
+    assert!(!profile.home.exists() || !profile.home.join("CLAUDE.md").exists());
+    assert!(!profile.home.join("skills").exists());
+}
+
+#[tokio::test]
+async fn synced_turn_config_refuses_codex_auth_provider() {
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, MachineId,
+        WorkspaceId,
+    };
+    use std::sync::Arc;
+
+    let temp = TempDir::new().expect("tempdir");
+    let ws = WorkspaceId("local".to_string());
+    let mid = MachineId("m1".to_string());
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "agent-cfg-codex-synced"], &json!(true)),
+            (
+                &["m", "agent-cfg-codex-synced"],
+                &json!({
+                    "id": "cfg-codex-synced",
+                    "machineId": mid.0,
+                    "name": "Codex Bound",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "codexAuth": {
+                        "mode": "chatgpt",
+                        "profileId": "66666666-6666-4666-8666-666666666666"
+                    }
+                }),
+            ),
+        ],
+    )
+    .expect("seed codex provider");
+    let dp: Arc<dyn DataPlaneSyncPort> = hub;
+    let meta = LoroMetaSessionInfo {
+        session_id: "s1".to_string(),
+        machine_id: mid.0.clone(),
+        owner_user_id: None,
+        agent_config_id: Some("cfg-codex-synced".to_string()),
+        cli_type: "builtin".to_string(),
+        agent_type: "codex".to_string(),
+        project_kind: None,
+        local_project_id: None,
+        local_project_path: None,
+        use_worktree: false,
+        is_worktree: false,
+        project_branch: None,
+        base_branch: None,
+        branch_name: None,
+        parent_session_id: None,
+        repo_full_name: None,
+        gitlab_base_url: None,
+        gitlab_repo_path: None,
+        acp_session_id: None,
+        history_backend: None,
+        message_queue_updated_at: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        processing_user_msg_id: None,
+        last_canceled_turn: None,
+        is_archived: false,
+        is_deleted: false,
+    };
+    let turn = LoroPendingUserTurn {
+        turn_id: "t1".to_string(),
+        user_id: None,
+        prompt: "hi".to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: None,
+        agent_type: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let err = crate::session_history_sink::resolve_loro_turn_config(&dp, &mid.0, &ws, &meta, &turn)
+        .await
+        .expect_err("synced turn resolution must refuse codexAuth provider");
+    assert_eq!(err.code, PortErrorKind::CapabilityUnavailable.into());
+}
+
+#[test]
+fn grok_and_minimax_profile_env_isolation_and_runtime_locator_restore() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+
+    // Grok
+    let grok_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let grok_cfg = AgentConfigRecord {
+        id: "cfg-grok".to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "grok".to_string(),
+        name: "Grok".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    };
+    let grok_binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": grok_id }
+    }))
+    .expect("grok binding");
+    let ResolvedManagedProfile::AgentOauth(grok_profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &grok_cfg, &grok_binding, true)
+            .expect("grok resolve")
+            .expect("grok profile");
+
+    let mut grok_inherited = BTreeMap::new();
+    grok_inherited.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    grok_inherited.insert("GROK_API_KEY".to_string(), "grok-secret".to_string());
+    grok_inherited.insert("XAI_API_KEY".to_string(), "xai-secret".to_string());
+    grok_inherited.insert("DYLD_INSERT_LIBRARIES".to_string(), "/tmp/x".to_string());
+    grok_inherited.insert("GROK_PATH".to_string(), "/opt/grok/bin/grok".to_string());
+    grok_inherited.insert("GROK_DISABLE_AUTOUPDATER".to_string(), "1".to_string());
+
+    let grok_env = prepare_profile_env(&grok_profile, &grok_inherited);
+    assert_eq!(
+        grok_env.get("GROK_HOME").map(String::as_str),
+        Some(grok_profile.home_string().as_str())
+    );
+    assert!(!grok_env.contains_key("CLAUDE_CONFIG_DIR"));
+    assert!(!grok_env.contains_key("GROK_API_KEY"));
+    assert!(!grok_env.contains_key("XAI_API_KEY"));
+    assert!(!grok_env.contains_key("DYLD_INSERT_LIBRARIES"));
+    assert_eq!(
+        grok_env.get("GROK_PATH").map(String::as_str),
+        Some("/opt/grok/bin/grok")
+    );
+    assert_eq!(
+        grok_env.get("GROK_DISABLE_AUTOUPDATER").map(String::as_str),
+        Some("1")
+    );
+
+    // MiniMax
+    let mm_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let mm_cfg = AgentConfigRecord {
+        id: "cfg-minimax".to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "minimax".to_string(),
+        name: "MiniMax".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    };
+    let mm_binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": mm_id }
+    }))
+    .expect("minimax binding");
+    let ResolvedManagedProfile::AgentOauth(mm_profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &mm_cfg, &mm_binding, true)
+            .expect("minimax resolve")
+            .expect("minimax profile");
+
+    let mut mm_inherited = BTreeMap::new();
+    mm_inherited.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    mm_inherited.insert("MINIMAX_API_KEY".to_string(), "mm-secret".to_string());
+    mm_inherited.insert(
+        "MCODE_PROVIDER_API_KEY".to_string(),
+        "mcode-secret".to_string(),
+    );
+    mm_inherited.insert("NODE_OPTIONS".to_string(), "--require=x".to_string());
+    mm_inherited.insert("MINIMAX_CODE_PATH".to_string(), "/opt/mm/mcode".to_string());
+    mm_inherited.insert(
+        "MCODE_PATH".to_string(),
+        lody_ports::AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD.to_string(),
+    );
+    mm_inherited.insert("MCODE_INSTALL_DIR".to_string(), "/opt/mm".to_string());
+
+    let mm_env = prepare_profile_env(&mm_profile, &mm_inherited);
+    assert_eq!(
+        mm_env.get("MINIMAX_DATA_DIR").map(String::as_str),
+        Some(mm_profile.home_string().as_str())
+    );
+    assert!(!mm_env.contains_key("CLAUDE_CONFIG_DIR"));
+    assert!(!mm_env.contains_key("MINIMAX_API_KEY"));
+    assert!(!mm_env.contains_key("MCODE_PROVIDER_API_KEY"));
+    assert!(!mm_env.contains_key("NODE_OPTIONS"));
+    assert_eq!(
+        mm_env.get("MINIMAX_CODE_PATH").map(String::as_str),
+        Some("/opt/mm/mcode")
+    );
+    assert!(
+        !mm_env.contains_key("MCODE_PATH"),
+        "legacy launch guard sentinel must not be restored"
+    );
+    assert_eq!(
+        mm_env.get("MCODE_INSTALL_DIR").map(String::as_str),
+        Some("/opt/mm")
+    );
+}
+
+#[tokio::test]
+async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit() {
+    use crate::test_support::{
+        NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
+    };
+    use lody_ports::{
+        AcpEventSink, AcpForkRequest, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
+        ManagedArtifactSource, PermissionDecision, SteerVerdict,
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    struct RecordingPort {
+        pid: Option<u32>,
+    }
+    impl AcpSessionPort for RecordingPort {
+        fn acp_session_id(&self) -> &str {
+            "acp-s1"
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn process_id(&self) -> Option<u32> {
+            self.pid
+        }
+    }
+
+    struct RecordingAcp {
+        captured_envs: Mutex<Vec<(&'static str, BTreeMap<String, String>)>>,
+        spawn_pid: Mutex<Option<u32>>,
+    }
+    impl AcpLauncherPort for RecordingAcp {
+        fn max_concurrent_starts(&self) -> usize {
+            2
+        }
+        fn launch_session(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.captured_envs.lock().push(("start", spec.env.clone()));
+            Ok(Box::new(RecordingPort {
+                pid: *self.spawn_pid.lock(),
+            }))
+        }
+        fn launch_session_strict_resume(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.captured_envs.lock().push(("resume", spec.env.clone()));
+            Ok(Box::new(RecordingPort {
+                pid: *self.spawn_pid.lock(),
+            }))
+        }
+        fn launch_session_fork(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: &AcpForkRequest,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.captured_envs.lock().push(("fork", spec.env.clone()));
+            Ok(Box::new(RecordingPort {
+                pid: *self.spawn_pid.lock(),
+            }))
+        }
+    }
+
+    struct NoopSink;
+    impl AcpEventSink for NoopSink {
+        fn on_acp_event(&self, _: lody_ports::AcpInboundEvent) {}
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    let cfg = claude_cfg("cfg-synced-claude");
+    let binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+    }))
+    .expect("binding");
+    let ResolvedManagedProfile::AgentOauth(profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+            .expect("provision")
+            .expect("profile");
+    let store = AgentProfileStore::from_data_dir(&data_dir);
+    store.mark_ready(&profile).expect("mark ready");
+
+    let acp = Arc::new(RecordingAcp {
+        captured_envs: Mutex::new(Vec::new()),
+        spawn_pid: Mutex::new(None),
+    });
+    let mid = lody_ports::MachineId("m1".to_string());
+    let hub =
+        lody_engine::LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
+            .expect("open hub");
+    let deps = crate::DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| {
+            BTreeMap::from([
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                (
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "sk-ant-host-leak".to_string(),
+                ),
+                (
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                    "tok-host-leak".to_string(),
+                ),
+            ])
+        }),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(hub)),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(crate::SystemClock::new()),
+        ids: Arc::new(crate::SystemIdGenerator::new()),
+        storage_lease: None,
+    };
+
+    // 1. Spawn a real short-lived child (`sleep`) to simulate a live agent holding a lease.
+    #[cfg(unix)]
+    let mut live_child = Command::new("sh")
+        .args(["-c", "sleep 30"])
+        .spawn()
+        .expect("spawn live child");
+    #[cfg(unix)]
+    {
+        *acp.spawn_pid.lock() = Some(live_child.id());
+    }
+
+    let deps = Arc::new(deps);
+    let sink: Arc<dyn AcpEventSink> = Arc::new(NoopSink);
+
+    // Start
+    let start_port = crate::kernel_action_exec::launch_loro_acp_session_port_with_policy(
+        Arc::clone(&deps),
+        cfg.clone(),
+        Some(profile.clone()),
+        tmp.path().to_path_buf(),
+        Vec::new(),
+        None,
+        None,
+        Arc::clone(&sink),
+        false,
+        Vec::new(),
+    )
+    .await
+    .expect("start launches");
+
+    // While live_child is alive, deleting the provider via reconciliation defers removal and keeps home/.
+    #[cfg(unix)]
+    {
+        let needs_retry = reconcile_workspace_agent_profiles(
+            &data_dir,
+            "local",
+            "m1",
+            || Ok(BTreeMap::new()),
+            |_, _| Ok(()),
+        )
+        .expect("reconcile while live");
+        assert!(
+            needs_retry,
+            "deletion during live session must defer removal"
+        );
+        assert!(
+            profile.home.exists(),
+            "home must stay intact while agent is live"
+        );
+
+        // Kill the live child, wait for exit, drop port -> next reconcile removes home/.
+        live_child.kill().expect("kill live child");
+        live_child.wait().expect("wait killed child");
+        drop(start_port);
+
+        let needs_retry_after = reconcile_workspace_agent_profiles(
+            &data_dir,
+            "local",
+            "m1",
+            || Ok(BTreeMap::new()),
+            |_, _| Ok(()),
+        )
+        .expect("reconcile after exit");
+        assert!(
+            !needs_retry_after,
+            "reconcile after exit must complete removal"
+        );
+        assert!(
+            !profile.home.exists(),
+            "home must be removed after agent exits"
+        );
+    }
+
+    // Re-provision a fresh profile for resume + fork checks.
+    let profile_id_2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    let cfg_2 = claude_cfg("cfg-synced-claude-2");
+    let binding_2 = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": profile_id_2 }
+    }))
+    .expect("binding 2");
+    let ResolvedManagedProfile::AgentOauth(profile_2) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg_2, &binding_2, true)
+            .expect("provision 2")
+            .expect("profile 2");
+    store.mark_ready(&profile_2).expect("mark ready 2");
+    *acp.spawn_pid.lock() = None;
+
+    // Resume
+    let resume_port = crate::kernel_action_exec::launch_loro_acp_session_port_with_policy(
+        Arc::clone(&deps),
+        cfg_2.clone(),
+        Some(profile_2.clone()),
+        tmp.path().to_path_buf(),
+        Vec::new(),
+        Some("acp-prev".to_string()),
+        None,
+        Arc::clone(&sink),
+        true,
+        Vec::new(),
+    )
+    .await
+    .expect("resume launches");
+    drop(resume_port);
+
+    // Fork
+    let fork_port = crate::session_fork::launch_pending_fork_port(
+        Arc::clone(&deps),
+        cfg_2.clone(),
+        Some(profile_2.clone()),
+        tmp.path().to_path_buf(),
+        Vec::new(),
+        AcpForkRequest {
+            source_session_id: "acp-parent".to_string(),
+            fork_at_turn_id: None,
+        },
+        None,
+        Arc::clone(&sink),
+        Vec::new(),
+    )
+    .await
+    .expect("fork launches");
+    drop(fork_port);
+
+    let captured = acp.captured_envs.lock();
+    assert_eq!(captured.len(), 3);
+    for (kind, env) in captured.iter() {
+        let expected_home = if *kind == "start" {
+            profile.home_string()
+        } else {
+            profile_2.home_string()
+        };
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(expected_home.as_str()),
+            "{kind} must launch with isolated CLAUDE_CONFIG_DIR"
+        );
+        assert!(
+            !env.contains_key("ANTHROPIC_API_KEY"),
+            "{kind} must strip host ANTHROPIC_API_KEY"
+        );
+        assert!(
+            !env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"),
+            "{kind} must strip host CLAUDE_CODE_OAUTH_TOKEN"
+        );
+    }
+}
+
+#[test]
+fn rpc_authenticate_works_for_bound_provider_with_host_env() {
+    use crate::test_support::{NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree};
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
+        AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpLauncherPort, AcpSessionPort,
+        AcpSpawnSpec, ArtifactRegistryPort, DataPlaneSyncPort, InstalledArtifact, MachineId,
+        ManagedArtifactSource, WorkspaceId,
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    struct FakeAuthArtifacts {
+        seen_claude_config_dir: Mutex<Option<String>>,
+    }
+    impl ArtifactRegistryPort for FakeAuthArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn is_builtin(&self, agent: &str) -> bool {
+            agent == "claude"
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            _: &AgentConfigRecord,
+            cwd: &Path,
+            _: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            Ok(AcpSpawnSpec {
+                adapter_id: "claude".to_string(),
+                command: PathBuf::from("true"),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: cwd.to_path_buf(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+        }
+        fn authenticate_acp(
+            &self,
+            config: Option<&AgentConfigRecord>,
+            request: &AcpAuthenticateRequest,
+            _: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+        ) -> PortResult<AcpAuthenticateOutcome> {
+            *self.seen_claude_config_dir.lock() =
+                config.and_then(|c| c.env.get("CLAUDE_CONFIG_DIR")).cloned();
+            Ok(AcpAuthenticateOutcome {
+                request_id: request.request_id.clone(),
+                agent_type: "claude".to_string(),
+                success: true,
+                disposition: "authenticated".to_string(),
+                auth_methods: None,
+                auth_required: Some(false),
+                capabilities_refreshed: None,
+                error: None,
+            })
+        }
+        fn probe_acp_capabilities(
+            &self,
+            cfg: &AgentConfigRecord,
+            _: bool,
+            _: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        ) -> PortResult<AcpCapabilityRefreshOutcome> {
+            Ok(AcpCapabilityRefreshOutcome {
+                config_id: cfg.id.clone(),
+                cli_type: "builtin".to_string(),
+                agent_type: "claude".to_string(),
+                success: true,
+                auth_required: false,
+                auth_methods: Vec::new(),
+                modes: Vec::new(),
+                models: Vec::new(),
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                session_fork: false,
+                acknowledged_steer: false,
+                session_title: false,
+                goal_actions: Vec::new(),
+                source_version: "1".to_string(),
+                error: None,
+            })
+        }
+    }
+
+    struct DummyAcp;
+    impl AcpLauncherPort for DummyAcp {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            _: Arc<dyn lody_ports::AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws = WorkspaceId("ws-ordinary".to_string());
+    let mid = MachineId("m1".to_string());
+    let profile_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+
+    let hub = LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
+        .expect("open hub");
+    let saved_res = hub
+        .control_machine_agents_with_capabilities(
+            &ws,
+            json!({
+                "action": "save",
+                "expectedRevision": null,
+                "operationId": "00000000-0000-4000-8000-000000000001",
+                "config": {
+                    "id": "cfg-rpc-auth",
+                    "machineId": mid.0,
+                    "name": "Claude Bound RPC",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {},
+                    "accountProfile": { "mode": "oauth", "profileId": profile_id }
+                },
+                "_now": 1700000000000u64
+            }),
+            &["machineAgentConfig"],
+        )
+        .expect("save provider");
+    assert_eq!(saved_res["ok"], true, "save provider failed: {saved_res}");
+
+    let artifacts = Arc::new(FakeAuthArtifacts {
+        seen_claude_config_dir: Mutex::new(None),
+    });
+    let deps = crate::DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::clone(&artifacts) as Arc<dyn ArtifactRegistryPort>,
+        acp: Arc::new(DummyAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(crate::SystemClock::new()),
+        ids: Arc::new(crate::SystemIdGenerator::new()),
+        storage_lease: None,
+    };
+    let mut rt = crate::DaemonRuntime::new(deps).with_data_plane(hub as Arc<dyn DataPlaneSyncPort>);
+    rt.project_catalog_data_dir = Some(data_dir.clone());
+
+    let host_env = BTreeMap::from([
+        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+        (
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        ),
+    ]);
+    let resp = rt
+        .provider_rpc(
+            &ws,
+            "machine/acp-authenticate",
+            &json!({
+                "requestId": "req-1",
+                "action": "start",
+                "configId": "cfg-rpc-auth"
+            }),
+            &host_env,
+            &|_| {},
+            &|_| {},
+        )
+        .expect("rpc authenticate must succeed for bound provider with host env");
+    assert_eq!(resp["disposition"], "authenticated");
+    assert_eq!(resp["capabilitiesRefreshed"], true);
+    let seen_dir = artifacts
+        .seen_claude_config_dir
+        .lock()
+        .clone()
+        .expect("authenticate_acp must receive CLAUDE_CONFIG_DIR");
+    assert!(
+        seen_dir.contains(profile_id),
+        "CLAUDE_CONFIG_DIR must point to bound profile: {seen_dir}"
+    );
+}
+
+#[test]
+fn ts_encoded_legacy_guards_are_stripped_on_read_for_all_four_agents() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+
+    // Exact rows produced by TS `encodeAgentAccountProfileConfig` (`packages/shared/src/agent-account-profile.ts`).
+    let fixtures = [
+        (
+            "cfg-ts-claude",
+            json!({
+                "id": "cfg-ts-claude",
+                "machineId": "m1",
+                "name": "TS Claude",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": {},
+                "accountProfile": { "mode": "oauth", "profileId": "10101010-1010-4010-8010-101010101010" },
+                "runtimeOverrides": { "claudeCodeExecutable": "\0lody-account-profile-v1" }
+            }),
+        ),
+        (
+            "cfg-ts-grok",
+            json!({
+                "id": "cfg-ts-grok",
+                "machineId": "m1",
+                "name": "TS Grok",
+                "cliType": "builtin",
+                "agentType": "grok",
+                "env": {},
+                "accountProfile": { "mode": "oauth", "profileId": "20202020-2020-4020-8020-202020202020" },
+                "runtimeOverrides": { "grokPath": "\0lody-account-profile-v1" }
+            }),
+        ),
+        (
+            "cfg-ts-minimax",
+            json!({
+                "id": "cfg-ts-minimax",
+                "machineId": "m1",
+                "name": "TS MiniMax",
+                "cliType": "builtin",
+                "agentType": "minimax",
+                "env": { "MINIMAX_CODE_PATH": "\0lody-account-profile-v1" },
+                "accountProfile": { "mode": "oauth", "profileId": "30303030-3030-4030-8030-303030303030" }
+            }),
+        ),
+        (
+            "cfg-ts-codex",
+            json!({
+                "id": "cfg-ts-codex",
+                "machineId": "m1",
+                "name": "TS Codex",
+                "cliType": "builtin",
+                "agentType": "codex",
+                "env": {},
+                "codexAuth": { "mode": "chatgpt", "profileId": "40404040-4040-4040-8040-404040404040" },
+                "runtimeOverrides": { "codexPath": "\0lody-codex-profile-v1" }
+            }),
+        ),
+    ];
+
+    for (id, raw) in fixtures {
+        let cfg = crate::acp_helpers::parse_agent_config_record(id, &raw);
+        assert!(
+            cfg.runtime_overrides.is_none(),
+            "{id}: legacy guard must be stripped from runtime_overrides"
+        );
+        assert!(
+            cfg.env.is_empty(),
+            "{id}: legacy guard must be stripped from env"
+        );
+        if cfg.agent_type != "codex" {
+            let binding = parse_provider_account_binding(&raw).expect("binding");
+            let resolved =
+                resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+                    .expect("TS-encoded guarded row must resolve cleanly");
+            assert!(resolved.is_some(), "{id}: expected resolved profile");
+        }
+        let stripped = lody_ports::strip_managed_profile_legacy_guards(&raw);
+        let re_encoded = lody_ports::encode_managed_profile_legacy_guards(&stripped);
+        match cfg.agent_type.as_str() {
+            "claude" => assert_eq!(
+                re_encoded["runtimeOverrides"]["claudeCodeExecutable"],
+                "\0lody-account-profile-v1"
+            ),
+            "grok" => assert_eq!(
+                re_encoded["runtimeOverrides"]["grokPath"],
+                "\0lody-account-profile-v1"
+            ),
+            "minimax" => assert_eq!(
+                re_encoded["env"]["MINIMAX_CODE_PATH"],
+                "\0lody-account-profile-v1"
+            ),
+            "codex" => assert_eq!(
+                re_encoded["runtimeOverrides"]["codexPath"],
+                "\0lody-codex-profile-v1"
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn reconcile_preserves_pending_setup_and_unparseable_account_profile_rows() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id = "50505050-5050-4050-8050-505050505050";
+    let cfg = claude_cfg("cfg-unparseable");
+    let binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+    }))
+    .expect("binding");
+    let ResolvedManagedProfile::AgentOauth(profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+            .expect("provision")
+            .expect("profile");
+    AgentProfileStore::from_data_dir(&data_dir)
+        .mark_ready(&profile)
+        .expect("mark ready");
+
+    // Live config row exists for cfg-unparseable, but its accountProfile is malformed/unparseable:
+    // reconciliation MUST leave the account alone instead of logging out/deleting it.
+    let needs_retry = reconcile_workspace_agent_profiles(
+        &data_dir,
+        "local",
+        "m1",
+        || {
+            Ok(BTreeMap::from([(
+                "cfg-unparseable".to_string(),
+                json!({
+                    "id": "cfg-unparseable",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "accountProfile": { "mode": "future-mode-v2", "profileId": profile_id }
+                }),
+            )]))
+        },
+        |_, _| Ok(()),
+    )
+    .expect("reconcile");
+    assert!(!needs_retry);
+    assert!(
+        profile.home.exists(),
+        "unparseable accountProfile row must never cause account deletion"
+    );
+
+    // Pending providerSetup rows in Machine Flock must also be preserved.
+    let setup_bundle = json!({
+        "entries": {
+            "[\"providerSetup\",\"cfg-pending-setup\"]": {
+                "d": {
+                    "id": "cfg-pending-setup",
+                    "config": {
+                        "id": "cfg-pending-setup",
+                        "cliType": "builtin",
+                        "agentType": "claude",
+                        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+                    }
+                }
+            }
+        }
+    });
+    let live_from_flock =
+        crate::session_history_sink::session_config_resolution::machine_flock_live_provider_configs(
+            &setup_bundle,
+        )
+        .expect("parse flock bundle");
+    assert!(
+        live_from_flock.contains_key("cfg-pending-setup"),
+        "pending providerSetup row must be included in live configs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_with_logout_fails_closed_when_home_removal_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id = "60606060-6060-4060-8060-606060606060";
+    let cfg = AgentConfigRecord {
+        id: "cfg-grok-rm".to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "grok".to_string(),
+        name: "Grok".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    };
+    let binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+    }))
+    .expect("binding");
+    let ResolvedManagedProfile::AgentOauth(profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+            .expect("provision")
+            .expect("profile");
+    let store = AgentProfileStore::from_data_dir(&data_dir);
+    store.mark_ready(&profile).expect("mark ready");
+    fs::write(profile.home.join("creds.json"), "{}").expect("write creds");
+
+    // Make home/ read-only (0500) so removing creds.json inside home/ fails with EACCES.
+    fs::set_permissions(&profile.home, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+    let res = store.remove_with_logout(&profile, |_, _| Ok(()));
+    fs::set_permissions(&profile.home, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+    assert!(
+        res.is_err(),
+        "remove_with_logout must fail closed when removing home/ fails"
+    );
+    let record: Value = serde_json::from_str(
+        &fs::read_to_string(profile.profile_dir.join("profile.json")).expect("read profile.json"),
+    )
+    .expect("parse profile.json");
+    assert_ne!(
+        record.get("credentialsRemoved").and_then(Value::as_bool),
+        Some(true),
+        "credentialsRemoved must NOT be true when home/ removal failed"
+    );
+}
+
+#[tokio::test]
+async fn switching_providers_on_existing_session_slot_succeeds() {
+    use crate::test_support::{
+        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
+    };
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, MachineId,
+        ManagedArtifactSource, WorkspaceId,
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws = WorkspaceId("local".to_string());
+    let mid = MachineId("m1".to_string());
+    let workdir = tmp.path().join("repo");
+    fs::create_dir_all(&workdir).expect("create repo");
+
+    let profile_a_id = "70707070-7070-4070-8070-707070707070";
+    let profile_b_id = "80808080-8080-4080-8080-808080808080";
+    let store = AgentProfileStore::from_data_dir(&data_dir);
+    for (cid, pid) in [
+        ("cfg-switch-a", profile_a_id),
+        ("cfg-switch-b", profile_b_id),
+    ] {
+        let c = claude_cfg(cid);
+        let b = parse_provider_account_binding(&json!({
+            "accountProfile": { "mode": "oauth", "profileId": pid }
+        }))
+        .expect("binding");
+        let ResolvedManagedProfile::AgentOauth(p) =
+            resolve_profile_for_provider(&data_dir, &ws.0, &mid.0, &c, &b, true)
+                .expect("provision")
+                .expect("profile");
+        store.mark_ready(&p).expect("mark ready");
+    }
+
+    let hub = LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
+        .expect("open hub");
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "agent-cfg-switch-a"], &json!(true)),
+            (
+                &["m", "agent-cfg-switch-a"],
+                &json!({
+                    "id": "cfg-switch-a", "machineId": mid.0, "name": "Claude A",
+                    "cliType": "builtin", "agentType": "claude",
+                    "accountProfile": { "mode": "oauth", "profileId": profile_a_id }
+                }),
+            ),
+            (&["e", "agent-cfg-switch-b"], &json!(true)),
+            (
+                &["m", "agent-cfg-switch-b"],
+                &json!({
+                    "id": "cfg-switch-b", "machineId": mid.0, "name": "Claude B",
+                    "cliType": "builtin", "agentType": "claude",
+                    "accountProfile": { "mode": "oauth", "profileId": profile_b_id }
+                }),
+            ),
+            (&["e", "agent-cfg-switch-default"], &json!(true)),
+            (
+                &["m", "agent-cfg-switch-default"],
+                &json!({
+                    "id": "cfg-switch-default", "machineId": mid.0, "name": "Claude Default",
+                    "cliType": "builtin", "agentType": "claude"
+                }),
+            ),
+        ],
+    )
+    .expect("seed providers");
+
+    let deps = Arc::new(crate::DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(lody_ports::StaticMachineIdentity(mid.clone())),
+        default_cwd: workdir.clone(),
+        shell_command: ("sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(crate::SystemClock::new()),
+        ids: Arc::new(crate::SystemIdGenerator::new()),
+        storage_lease: None,
+    });
+    let dp: Arc<dyn DataPlaneSyncPort> = hub;
+    let slot = Arc::new(Mutex::new(crate::kernel_action_exec::SessionSlot::new(
+        "s-switch", false, 30_000,
+    )));
+    let sink = crate::session_history_sink::LoroHistorySink {
+        data_plane: Arc::clone(&dp),
+        push_sink: Arc::new(parking_lot::RwLock::new(None)),
+        roost_mutated: Arc::new(parking_lot::RwLock::new(None)),
+        clock: Arc::clone(&deps.clock),
+        workspace_id: ws.clone(),
+        session_id: "s-switch".to_string(),
+        is_roost: false,
+        writer: None,
+        unconfirmed_write_error: Arc::new(Mutex::new(None)),
+    };
+    let meta = LoroMetaSessionInfo {
+        session_id: "s-switch".to_string(),
+        machine_id: mid.0.clone(),
+        owner_user_id: None,
+        agent_config_id: Some("cfg-switch-a".to_string()),
+        cli_type: "builtin".to_string(),
+        agent_type: "claude".to_string(),
+        project_kind: None,
+        local_project_id: None,
+        local_project_path: Some(workdir.to_string_lossy().into_owned()),
+        use_worktree: false,
+        is_worktree: false,
+        project_branch: None,
+        base_branch: None,
+        branch_name: None,
+        parent_session_id: None,
+        repo_full_name: None,
+        gitlab_base_url: None,
+        gitlab_repo_path: None,
+        acp_session_id: None,
+        history_backend: None,
+        message_queue_updated_at: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        processing_user_msg_id: None,
+        last_canceled_turn: None,
+        is_archived: false,
+        is_deleted: false,
+    };
+
+    // Turn 1: A (with account) -> Turn 2: B (with another account) -> Turn 3: default (no account) -> Turn 4: back to A.
+    for (idx, (cfg_id, expected_profile_id)) in [
+        ("cfg-switch-a", Some(profile_a_id)),
+        ("cfg-switch-b", Some(profile_b_id)),
+        ("cfg-switch-default", None),
+        ("cfg-switch-a", Some(profile_a_id)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turn = LoroPendingUserTurn {
+            turn_id: format!("t-{idx}"),
+            user_id: None,
+            prompt: "hi".to_string(),
+            input_blocks: Vec::new(),
+            mcp_server_ids: Vec::new(),
+            agent_config_id: Some(cfg_id.to_string()),
+            cli_type: Some("builtin".to_string()),
+            agent_type: Some("claude".to_string()),
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+        let prepared = crate::loro_workdir::prepare_loro_turn_start(
+            &deps,
+            &dp,
+            Some(&data_dir),
+            &ws,
+            &meta,
+            &turn,
+            &turn.turn_id,
+            &format!("a-{idx}"),
+            false,
+            false,
+            &sink,
+            &slot,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("turn {idx} ({cfg_id}) failed: {e}"));
+        assert_eq!(
+            prepared
+                .managed_profile
+                .as_ref()
+                .map(|p| p.profile.profile_id.as_str()),
+            expected_profile_id
+        );
+    }
+}

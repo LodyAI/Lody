@@ -19,6 +19,10 @@ export type PermissionRecord =
   | { kind: 'withdrawn' }
   | { kind: 'settled'; allowed: boolean; optionName: string | null };
 
+export const isPendingPermissionRequest = (
+  permission: PermissionRequest | null | undefined
+): boolean => permission != null && !permission.outcome;
+
 export const resolvePermissionRecord = (permission: PermissionRequest): PermissionRecord => {
   const outcome = permission.outcome;
   if (!outcome) return { kind: 'pending' };
