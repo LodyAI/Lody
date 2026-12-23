@@ -1447,44 +1447,67 @@ impl LoroSessionRunner {
             roost_steer::clear_slot_active_assistant_id(slot);
             return TurnExecOutcome::Completed;
         }
+        let mut turn = turn;
         let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
         let (raw_turn_entry, meta_fields) = self
-            .read_turn_entry_and_meta(workspace_id, session_id, &turn_id)
+            .read_turn_entry_and_meta(workspace_id, session_id, &turn_id, is_roost)
             .await;
-        let raw_turn_input_cfg = raw_turn_entry
+        let mut raw_turn_input_cfg = raw_turn_entry
             .as_ref()
             .and_then(|entry| entry.get("inputConfig").cloned());
         let turn_verified = if workspace_encrypted {
-            let decision = match (
-                raw_turn_entry.as_ref(),
-                self.e2ee_gateway
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade),
-            ) {
-                (None, _) if rpc_verified_e2ee => {
-                    crate::machine_input_intent::TurnAuthDecision::Authorized
+            let decision = if rpc_verified_e2ee {
+                crate::machine_input_intent::TurnAuthDecision::Authorized {
+                    requester_user_id: turn
+                        .user_id
+                        .clone()
+                        .unwrap_or_else(|| "local-host".to_string()),
+                    signed_input: None,
                 }
-                (Some(entry), Some(gateway)) => {
-                    crate::machine_input_intent::verify_synced_turn_intent(
-                        gateway.as_ref(),
-                        &self.data_plane,
-                        workspace_id,
-                        &self.deps.machine_id,
-                        session_id,
-                        &turn_id,
-                        entry,
-                        meta_fields.as_ref(),
-                    )
-                    .await
+            } else {
+                match (
+                    raw_turn_entry.as_ref(),
+                    self.e2ee_gateway
+                        .as_ref()
+                        .and_then(std::sync::Weak::upgrade),
+                ) {
+                    (Some(entry), Some(gateway)) => {
+                        crate::machine_input_intent::verify_synced_turn_intent(
+                            gateway.as_ref(),
+                            &self.data_plane,
+                            workspace_id,
+                            &self.deps.machine_id,
+                            session_id,
+                            &turn_id,
+                            entry,
+                            meta_fields.as_ref(),
+                        )
+                        .await
+                    }
+                    (None, _) => crate::machine_input_intent::TurnAuthDecision::Refused {
+                        code: "e2ee_signature_missing",
+                        message: crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+                    },
+                    (Some(_), None) => {
+                        crate::machine_input_intent::TurnAuthDecision::PendingEvidence
+                    }
                 }
-                (None, _) => crate::machine_input_intent::TurnAuthDecision::Refused {
-                    code: "e2ee_signature_missing",
-                    message: crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
-                },
-                (Some(_), None) => crate::machine_input_intent::TurnAuthDecision::PendingEvidence,
             };
             match decision {
-                crate::machine_input_intent::TurnAuthDecision::Authorized => true,
+                crate::machine_input_intent::TurnAuthDecision::Authorized {
+                    requester_user_id,
+                    signed_input,
+                } => {
+                    crate::machine_input_intent::apply_verified_encrypted_turn(
+                        &mut turn,
+                        &requester_user_id,
+                        signed_input.as_ref(),
+                    );
+                    if let Some(signed_cfg) = signed_input {
+                        raw_turn_input_cfg = Some(signed_cfg);
+                    }
+                    true
+                }
                 crate::machine_input_intent::TurnAuthDecision::PendingEvidence => {
                     lody_telemetry::tracing::debug!(
                         workspace_id = %workspace_id.0,

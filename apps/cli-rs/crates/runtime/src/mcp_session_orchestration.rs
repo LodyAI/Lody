@@ -2000,18 +2000,16 @@ impl DaemonRuntime {
                 Some(&meta_fields),
                 None,
             );
-        let local_derived_from = if target_machine_id == self.deps.machine_id.0 {
-            self.resolve_encrypted_delegation_derived_from(
+        let local_derived_from = self
+            .resolve_encrypted_delegation_derived_from(
                 &data_plane,
                 &req.workspace_id,
                 &req.invoking_session_id.0,
                 trusted_source_turn_id.as_deref(),
+                &target_machine_id,
                 &target_local_projects,
             )
-            .await
-        } else {
-            Ok(None)
-        };
+            .await;
         let materialize_res = (|| -> PortResult<()> {
             let derived_from = local_derived_from?;
             if existing_target_meta.is_none() {
@@ -2033,24 +2031,20 @@ impl DaemonRuntime {
             });
             if !already_has_turn {
                 let input_config = Value::Object(cfg_obj);
-                let e2ee_intent = if target_machine_id == self.deps.machine_id.0 {
-                    let trust = self.e2ee_gateway.trust_port();
-                    crate::machine_input_intent::maybe_sign_machine_turn_input(
-                        self.deps.engine.as_ref(),
-                        trust.as_ref(),
-                        &req.workspace_id,
-                        &self.deps.machine_id,
-                        &target_machine_id,
-                        &target_sid,
-                        &user_turn_id,
-                        &input_config,
-                        derived_from.as_ref(),
-                        None,
-                        None,
-                    )?
-                } else {
-                    None
-                };
+                let trust = self.e2ee_gateway.trust_port();
+                let e2ee_intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
+                    self.deps.engine.as_ref(),
+                    trust.as_ref(),
+                    &req.workspace_id,
+                    &self.deps.machine_id,
+                    &target_machine_id,
+                    &target_sid,
+                    &user_turn_id,
+                    &input_config,
+                    derived_from.as_ref(),
+                    None,
+                    None,
+                )?;
                 data_plane.mutate_loro_session_doc(
                     &req.workspace_id,
                     &target_sid,

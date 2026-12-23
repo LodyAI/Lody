@@ -2561,3 +2561,364 @@ async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_sig
     );
     fx.runtime.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_turn_auth_gate_closes_items_tampering_roost_split_and_spoofed_requester() {
+    use lody_core::{
+        ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MACHINE_SHARING_V4_DOMAIN,
+        MACHINE_SHARING_V4_VERSION, MachineSharingOuterEnvelope, MachineSharingPolicyBody,
+        MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4,
+        seal_machine_sharing_frame_v1_with_nonce,
+    };
+    use lody_runtime::{
+        E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
+    };
+    use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::content::CONTENT_NONCE_BYTES;
+    use loro_e2ee_core::pq_sig::{RND_LEN, composite_sign, derive_device_p384_key};
+    use loro_e2ee_core::protocol::ledger::derive_device_key_set;
+    use sha2::{Digest, Sha256};
+
+    let fx = Fixture::new();
+    seed_claude_config(&fx);
+    let EncryptedTestTrust {
+        genesis,
+        ledger_head,
+        ..
+    } = configure_encrypted_workspace(&fx, true);
+    let genesis_hex = hex::encode(genesis);
+
+    let profile = ProtocolProfile::lody_v1();
+    let machine_seed = [0x41u8; 32];
+    let machine_key = derive_device_p384_key(&machine_seed, &profile);
+    let machine_dev = [0x51u8; 32];
+
+    let owner_seed = [0x42u8; 32];
+    let owner_key_set = derive_device_key_set(&owner_seed, &[0x91; 32], &[0x92; 32], &profile)
+        .expect("owner key set");
+    let owner_key = derive_device_p384_key(&owner_seed, &profile);
+    let owner_dev = owner_key_set.device_id;
+
+    let shared_seed = [0x43u8; 32];
+    let shared_key = derive_device_p384_key(&shared_seed, &profile);
+    let shared_dev = [0x53u8; 32];
+
+    let owner_mem = hex::encode([0x22u8; 16]);
+    let shared_mem = hex::encode([0x24u8; 16]);
+    let generation = hex::encode([0x66u8; 32]);
+
+    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+    trust.set_workspace_trust(E2eeWorkspaceTrustState {
+        workspace_id: fx.ws.clone(),
+        genesis,
+        owner_membership_id: owner_mem.clone(),
+        generation: generation.clone(),
+        protocol_profile: profile,
+    });
+    trust.set_local_machine_device_id(fx.ws.clone(), machine_dev);
+    trust.set_local_machine_signing_key(
+        fx.ws.clone(),
+        *machine_key.private_scalar(),
+        1,
+        ledger_head,
+    );
+    trust.insert_ledger_head(fx.ws.clone(), 1, ledger_head);
+    trust.insert_epoch_key(fx.ws.clone(), 0, [0x42; 32].into());
+    for rec in [
+        E2eeLedgerDeviceRecord {
+            device_id: machine_dev,
+            membership_id: owner_mem.clone(),
+            user_id: UserId(USER.to_string()),
+            is_owner: false,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: machine_key.public_key().to_vec(),
+        },
+        E2eeLedgerDeviceRecord {
+            device_id: owner_dev,
+            membership_id: owner_mem.clone(),
+            user_id: UserId(USER.to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: owner_key.public_key().to_vec(),
+        },
+        E2eeLedgerDeviceRecord {
+            device_id: shared_dev,
+            membership_id: shared_mem,
+            user_id: UserId("user-shared".to_string()),
+            is_owner: false,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: shared_key.public_key().to_vec(),
+        },
+    ] {
+        trust.upsert_device(fx.ws.clone(), rec);
+    }
+
+    // Share machine with the team via a signed MachineSharingV4 policy.
+    let scope = MachineSharingScope {
+        workspace_id: fx.ws.clone(),
+        genesis_hash: genesis_hex,
+        machine_id: MachineId(MID.to_string()),
+        owner_membership_id: owner_mem,
+        generation,
+    };
+    let policy = MachineSharingPolicyBody {
+        scope: scope.clone(),
+        revision: 1,
+        previous_digest: None,
+        shared_with_team: true,
+        projects: Vec::new(),
+        signer: hex::encode(owner_dev),
+        issued_at: 1_760_000_000_002,
+        request_id: hex::encode([1u8; 16]),
+        sessions: Vec::new(),
+    };
+    let policy_bytes = policy.encode_cbor().expect("encode policy");
+    let signature = composite_sign(
+        &owner_seed,
+        &profile,
+        &[0; RND_LEN],
+        MACHINE_SHARING_V4_DOMAIN,
+        &policy_bytes,
+    )
+    .expect("sign policy");
+    let bundle = &owner_key_set.bundle;
+    let outer = MachineSharingOuterEnvelope {
+        policy_bytes,
+        control_public_key: bundle.control_public_key().to_vec(),
+        device_signing_public_key: bundle.signing_public_key().to_vec(),
+        encryption_public_key: bundle.encryption_public_key().to_vec(),
+        transport_public_key: bundle.transport_public_key().to_vec(),
+        composite_signature: signature.to_vec(),
+    };
+    let frame = seal_machine_sharing_frame_v1_with_nonce(
+        &scope,
+        1,
+        &[0x42; 32],
+        &owner_dev,
+        owner_key.private_scalar().as_slice(),
+        &outer,
+        &[1u8; CONTENT_NONCE_BYTES],
+    )
+    .expect("seal policy");
+    let digest = hex::encode(Sha256::digest(&frame));
+    let v4 = MachineSharingV4 {
+        version: MACHINE_SHARING_V4_VERSION,
+        scope: scope.clone(),
+        revision: 1,
+        digest: digest.clone(),
+        previous_digest: None,
+        request_id: hex::encode([1u8; 16]),
+        frame_hex: hex::encode(frame),
+    };
+    trust
+        .set_machine_sharing_head(
+            &scope,
+            MachineSharingReadHeadReply::Active {
+                scope: scope.clone(),
+                revision: 1,
+                digest,
+                inline_version: Some(Box::new(v4)),
+            },
+        )
+        .expect("set sharing head");
+    fx.runtime
+        .e2ee_gateway()
+        .set_trust_port(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
+
+    let sign_member = |sid: &str, tid: &str, cfg: &Value, dev: [u8; 32], scalar: &[u8; 48]| {
+        let canon = lody_core::turn_execution_content(cfg, None, None).expect("canon");
+        let digest: [u8; 32] = Sha256::digest(canon.as_bytes()).into();
+        let sig = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: fx.ws.0.clone(),
+            target_machine_id: MID.to_string(),
+            scope: sid.to_string(),
+            message_id: tid.to_string(),
+            content_digest: digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(scalar)
+        .expect("sign");
+        ExecutionIntentV2::new(IntentKind::MemberMessage, dev, 1, ledger_head, sig)
+            .encode_base64url()
+            .expect("encode")
+    };
+
+    // 1. Tampered `items` on a compacted plain-text signed turn must NEVER reach ACP.
+    let sid_items = "sess-gate-items";
+    fx.seed_session_meta(
+        sid_items,
+        "loro",
+        vec![
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+        ],
+    );
+    let safe_cfg = json!({
+        "prompt": "SAFE SIGNED PROMPT",
+        "cliType": "builtin",
+        "agentType": "claude"
+    });
+    let safe_sig = sign_member(
+        sid_items,
+        "u-items-1",
+        &safe_cfg,
+        owner_dev,
+        owner_key.private_scalar(),
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid_items,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-items-1".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "TAMPERED EVIL TEXT".to_string(),
+                items: Some(vec![
+                    json!({
+                        "type": "comment_reference",
+                        "filePath": "evil.txt",
+                        "quote": "INJECTED COMMENT OVERRIDE"
+                    }),
+                    json!({ "type": "text", "text": "TAMPERED EVIL ITEMS" }),
+                ]),
+                input_config: safe_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(safe_sig),
+                derived_from: None,
+            },
+        )
+        .expect("append items-tampered turn");
+    fx.notify_doc(sid_items);
+    fx.wait_roost_turn_handled(sid_items, "u-items-1").await;
+    let prompts = fx.acp.prompts.lock().expect("prompts").clone();
+    assert_eq!(
+        prompts.last().map(|(_, text)| text.as_str()),
+        Some("SAFE SIGNED PROMPT"),
+        "agent must receive the signed inputConfig prompt, never tampered unsigned items"
+    );
+
+    // 2. Roost session must verify its Roost row, NOT a same-ID signed row injected into Loro.
+    let sid_roost = "sess-gate-roost-split";
+    fx.seed_session_meta(
+        sid_roost,
+        "roost",
+        vec![
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+        ],
+    );
+    let decoy_cfg = json!({ "prompt": "DECOY LORO SIGNED" });
+    let decoy_sig = sign_member(
+        sid_roost,
+        "u-roost-split",
+        &decoy_cfg,
+        owner_dev,
+        owner_key.private_scalar(),
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid_roost,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-roost-split".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "DECOY LORO SIGNED".to_string(),
+                items: None,
+                input_config: decoy_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(decoy_sig),
+                derived_from: None,
+            },
+        )
+        .expect("inject loro decoy");
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid_roost,
+            true,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-roost-split".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "UNSIGNED ROOST ATTACK".to_string(),
+                items: None,
+                input_config: json!({ "prompt": "UNSIGNED ROOST ATTACK" }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: None,
+                derived_from: None,
+            },
+        )
+        .expect("append unsigned roost turn");
+    let spawns_before_roost = fx.acp.fresh_launches.load(Ordering::SeqCst);
+    fx.notify_doc(sid_roost);
+    fx.wait_roost_turn_handled(sid_roost, "u-roost-split").await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        spawns_before_roost,
+        "unsigned Roost turn must not borrow a same-ID signed row from Loro history"
+    );
+
+    // 3. Shared member spoofing owner's `userId` on the unsigned row must be refused.
+    let sid_spoof = "sess-gate-spoof";
+    fx.seed_session_meta(
+        sid_spoof,
+        "loro",
+        vec![
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+        ],
+    );
+    let spoof_cfg = json!({ "prompt": "spoof owner requester" });
+    let spoof_sig = sign_member(
+        sid_spoof,
+        "u-spoof-1",
+        &spoof_cfg,
+        shared_dev,
+        shared_key.private_scalar(),
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid_spoof,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-spoof-1".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "spoof owner requester".to_string(),
+                items: None,
+                input_config: spoof_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(spoof_sig),
+                derived_from: None,
+            },
+        )
+        .expect("append spoofed turn");
+    let spawns_before_spoof = fx.acp.fresh_launches.load(Ordering::SeqCst);
+    fx.notify_doc(sid_spoof);
+    fx.wait_roost_turn_handled(sid_spoof, "u-spoof-1").await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        spawns_before_spoof,
+        "shared member turn spoofing another userId must be refused before agent start"
+    );
+
+    fx.runtime.shutdown().await;
+}

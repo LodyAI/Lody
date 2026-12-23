@@ -88,6 +88,19 @@ pub struct E2eeLedgerDeviceRecord {
     pub signing_public_key: Vec<u8>,
 }
 
+/// Outcome of classifying a signer's `(ledger_position, ledger_head)` claim against the local
+/// verified ledger view (`specs/e2ee/whitepaper.md` Fork claims / `LedgerView::classify_ledger_claim`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum E2eeLedgerClaimStatus {
+    /// Claimed head matches the local verified ledger at `ledger_position`.
+    Match,
+    /// Position is ahead of the local tip (`Behind`) or older than the checkpoint anchor
+    /// (`BeforeAnchor`); per the E2EE spec, unknown claims proceed rather than failing closed.
+    Unknown,
+    /// Claimed head disagrees with the local verified ledger at `ledger_position`.
+    Conflict,
+}
+
 /// Port supplying verified E2EE ledger trust state, `rpc-secret` v2 seeds, and
 /// `MachineSharingV4` policy head/version reads to the daemon gateway.
 #[async_trait]
@@ -105,14 +118,29 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         device_id: &[u8; 32],
     ) -> PortResult<Option<E2eeLedgerDeviceRecord>>;
 
-    /// Verifies that `(ledger_position, ledger_head)` matches a verified entry in the
-    /// workspace ledger and is not stale/forged/out-of-range.
+    /// Verifies that `(ledger_position, ledger_head)` does not conflict with the verified
+    /// workspace ledger (`Match` or `Unknown` returns `true`; `Conflict` returns `false`).
     fn verify_ledger_position(
         &self,
         workspace_id: &WorkspaceId,
         ledger_position: u64,
         ledger_head: &[u8; 32],
     ) -> PortResult<bool>;
+
+    /// Classifies `(ledger_position, ledger_head)` as `Match`, `Unknown` (ahead of local tip or
+    /// before checkpoint anchor), or `Conflict`. Defaults to `verify_ledger_position`.
+    fn classify_ledger_claim(
+        &self,
+        workspace_id: &WorkspaceId,
+        ledger_position: u64,
+        ledger_head: &[u8; 32],
+    ) -> PortResult<E2eeLedgerClaimStatus> {
+        if self.verify_ledger_position(workspace_id, ledger_position, ledger_head)? {
+            Ok(E2eeLedgerClaimStatus::Match)
+        } else {
+            Ok(E2eeLedgerClaimStatus::Conflict)
+        }
+    }
 
     /// Returns the local machine's active device identifier from the verified ledger.
     fn local_machine_device_id(&self, _workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
