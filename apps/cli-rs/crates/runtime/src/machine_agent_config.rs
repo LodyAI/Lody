@@ -311,6 +311,14 @@ pub(crate) fn settle_provider_setup_after_auth(
     }
 }
 
+impl DaemonRuntime {
+    /// Triggers encrypted private agent store migration and resumes any pending
+    /// provider setup jobs once the workspace is unlocked (gated on first Machine Flock sync).
+    pub fn notify_e2ee_workspace_unlocked(&self, workspace_id: &WorkspaceId) {
+        resume_pending_provider_setups(self, workspace_id);
+    }
+}
+
 pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_id: &WorkspaceId) {
     if runtime.root_cancel.is_cancelled() {
         return;

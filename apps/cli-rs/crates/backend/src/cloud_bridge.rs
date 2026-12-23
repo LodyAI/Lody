@@ -2576,6 +2576,14 @@ impl CloudCoordinator {
                 return Err(err);
             }
         };
+        if let Err(err) = self
+            .ctx
+            .sync_port
+            .mark_remote_room_bootstrapped(&WorkspaceId(workspace_id.to_string()), &mf_room)
+        {
+            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_mf_bootstrapped");
+        }
+        (self.ctx.room_changed_notifier)(&WorkspaceId(workspace_id.to_string()), &mf_room);
 
         let live_effects = self
             .sync_machines

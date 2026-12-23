@@ -85,24 +85,11 @@ fn valid_migrated_agent_config(c: &Value, id: &str, mid: &str) -> bool {
 }
 
 fn is_plain_local_agent(c: &Value) -> bool {
+    // Matches `MANAGED_BUILTIN_RUNTIMES` in `packages/shared/src/ai.ts`.
     c["cliType"].as_str() == Some("builtin")
         && matches!(
             c["agentType"].as_str(),
-            Some(
-                "claude"
-                    | "codex"
-                    | "gemini"
-                    | "opencode"
-                    | "kimi"
-                    | "antigravity"
-                    | "pi"
-                    | "deepseek"
-                    | "minimax"
-                    | "dimcode"
-                    | "bub"
-                    | "devin"
-                    | "sorbet"
-            )
+            Some("antigravity" | "kimi" | "devin" | "grok" | "claude" | "codex" | "pi")
         )
         && c["env"].as_object().is_some_and(|env| env.is_empty())
         && [
@@ -737,8 +724,11 @@ impl LoroEngineHub {
             return Ok(());
         }
         let mid = &self.machine_id().0;
-        let file = self.owner_path(ws)?;
         let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        if !self.is_remote_room_bootstrapped(ws, &room) {
+            return Ok(());
+        }
+        let file = self.owner_path(ws)?;
         let mut stores = self.agents.lock();
         self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)
     }
@@ -752,12 +742,27 @@ impl LoroEngineHub {
         room: &RoomKey,
         keep_all: bool,
     ) -> PortResult<()> {
-        if stores.contains_key(ws) {
+        let can_migrate = keep_all || self.is_remote_room_bootstrapped(ws, room);
+        if stores
+            .get(ws)
+            .is_some_and(|store| store.migrated || !can_migrate)
+        {
             return Ok(());
         }
-        let mut initial =
-            AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, file)?;
-        if !file.try_exists().map_err(|_| unavailable())? || !initial.migrated {
+        let existed = file.try_exists().map_err(|_| unavailable())?;
+        if !stores.contains_key(ws) {
+            let mut initial =
+                AgentStore::load(self.data_dir().ok_or_else(unavailable)?, ws, mid, file)?;
+            if !existed && !can_migrate {
+                initial.migrated = false;
+            }
+            stores.insert(ws.clone(), initial);
+        }
+        if !can_migrate {
+            return Ok(());
+        }
+        let store = stores.get_mut(ws).ok_or_else(unavailable)?;
+        if !existed || !store.migrated {
             let mut migrated = if keep_all {
                 self.collect_legacy_meta_agent_configs(ws, mid)?
             } else {
@@ -782,19 +787,19 @@ impl LoroEngineHub {
                 }
             }
             for (id, cfg) in migrated {
-                if initial.deleted.contains(&id)
-                    || initial.revisions.contains_key(&id)
-                    || initial.has_pending_review(&id)
-                    || initial.get("agentConfig", &id).is_some()
+                if store.deleted.contains(&id)
+                    || store.revisions.contains_key(&id)
+                    || store.has_pending_review(&id)
+                    || store.get("agentConfig", &id).is_some()
                 {
                     continue;
                 }
-                initial.sequence += 1;
-                initial.revisions.insert(id.clone(), initial.sequence);
+                store.sequence += 1;
+                store.revisions.insert(id.clone(), store.sequence);
                 if keep_all || is_plain_local_agent(&cfg) {
-                    initial.put("agentConfig", &id, cfg);
+                    store.put("agentConfig", &id, cfg);
                 } else {
-                    initial
+                    store
                         .pending_review
                         .push(json!({ "key": ["agentConfig", &id], "value": cfg }));
                 }
@@ -802,23 +807,22 @@ impl LoroEngineHub {
             if keep_all {
                 for (key, row) in self.flock_scan_prefix(ws, room, &["providerSetup"])? {
                     let Some(id) = key.get(1) else { continue };
-                    if initial.deleted.contains(id)
-                        || initial.revisions.contains_key(id)
-                        || initial.has_pending_review(id)
-                        || initial.get("agentConfig", id).is_some()
-                        || initial.get("providerSetup", id).is_some()
+                    if store.deleted.contains(id)
+                        || store.revisions.contains_key(id)
+                        || store.has_pending_review(id)
+                        || store.get("agentConfig", id).is_some()
+                        || store.get("providerSetup", id).is_some()
                         || row.get("needsReview").and_then(Value::as_bool) == Some(true)
                         || !valid_migrated_agent_config(&row["config"], id, mid)
                     {
                         continue;
                     }
-                    initial.put("providerSetup", id, row);
+                    store.put("providerSetup", id, row);
                 }
             }
-            initial.migrated = true;
-            initial.persist(file)?;
+            store.migrated = true;
+            store.persist(file)?;
         }
-        stores.insert(ws.clone(), initial);
         Ok(())
     }
 
