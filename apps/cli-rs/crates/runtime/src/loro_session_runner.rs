@@ -89,6 +89,12 @@ pub(crate) type PreviewCleanupCallback = Arc<
 >;
 pub(crate) type InteractionResolvedCallback =
     Arc<dyn Fn(&WorkspaceId, &str, Option<&str>, &str, &[Value], Option<&str>, bool) + Send + Sync>;
+pub(crate) type PluginMcpResolveCallback = Arc<
+    dyn Fn(crate::plugin_mcp::PluginMcpTurnBindingRequest) -> PortResult<Vec<McpServerMount>>
+        + Send
+        + Sync,
+>;
+pub(crate) type PluginMcpReleaseCallback = Arc<dyn Fn(&WorkspaceId, &str, bool) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
@@ -101,6 +107,8 @@ pub(crate) struct LoroSessionRunner {
     supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     preview_cleanup: Arc<RwLock<Option<PreviewCleanupCallback>>>,
     interaction_resolved: Arc<RwLock<Option<InteractionResolvedCallback>>>,
+    plugin_mcp_resolve: Arc<RwLock<Option<PluginMcpResolveCallback>>>,
+    plugin_mcp_release: Arc<RwLock<Option<PluginMcpReleaseCallback>>>,
     pub(crate) host_instance: Arc<RwLock<Option<String>>>,
     pub(crate) lifecycle_tracker: Arc<Mutex<crate::session_cleanup::SessionLifecycleTracker>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -189,6 +197,8 @@ impl LoroSessionRunner {
             supervisor_wake: Arc::new(RwLock::new(None)),
             preview_cleanup: Arc::new(RwLock::new(None)),
             interaction_resolved: Arc::new(RwLock::new(None)),
+            plugin_mcp_resolve: Arc::new(RwLock::new(None)),
+            plugin_mcp_release: Arc::new(RwLock::new(None)),
             host_instance: Arc::new(RwLock::new(None)),
             lifecycle_tracker: Arc::new(Mutex::new(
                 crate::session_cleanup::SessionLifecycleTracker::default(),
@@ -1557,7 +1567,7 @@ impl LoroSessionRunner {
         } else {
             false
         };
-        let external_mcp_mounts = resolve_external_mcp_for_turn(
+        let mut external_mcp_mounts = resolve_external_mcp_for_turn(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
             &SessionId(session_id.to_owned()),
@@ -1570,6 +1580,69 @@ impl LoroSessionRunner {
             ),
         )
         .await;
+        let resolve_plugin_mcp = self.plugin_mcp_resolve.read().clone();
+        if let Some(resolve_plugin_mcp) = resolve_plugin_mcp {
+            let plugin_req = crate::plugin_mcp::PluginMcpTurnBindingRequest {
+                workspace_id: workspace_id.clone(),
+                machine_id: self.deps.machine_id.0.clone(),
+                session_id: session_id.to_owned(),
+                owner_user_id: meta_fields
+                    .as_ref()
+                    .and_then(|m| m.get("userId").and_then(Value::as_str))
+                    .map(ToOwned::to_owned),
+                requester_user_id: turn
+                    .user_id
+                    .clone()
+                    .unwrap_or_else(|| "local-host".to_string()),
+                project_id: meta_fields.as_ref().and_then(|m| {
+                    let proj = m.get("project")?;
+                    if proj.get("kind").and_then(Value::as_str) == Some("local") {
+                        proj.get("localProjectId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                }),
+                agent_role_id: meta_fields
+                    .as_ref()
+                    .and_then(|m| m.get("agentRoleId").and_then(Value::as_str))
+                    .map(ToOwned::to_owned),
+                mcp_server_ids: turn.mcp_server_ids.clone(),
+                turn_id: assistant_id.clone(),
+                source_turn_id: turn_id.clone(),
+                is_child_session: meta_fields
+                    .as_ref()
+                    .and_then(|m| m.get("parentSessionId").and_then(Value::as_str))
+                    .is_some(),
+            };
+            let plugin_mounts = tokio::task::spawn_blocking(move || resolve_plugin_mcp(plugin_req))
+                .await
+                .map_err(|err| {
+                    lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::Internal,
+                        format!("Plugin MCP binding task failed: {err}"),
+                    )
+                })
+                .and_then(|r| r);
+            match plugin_mounts {
+                Ok(mounts) => external_mcp_mounts.extend(mounts),
+                Err(err) => {
+                    self.finish_simple_failure(
+                        workspace_id,
+                        session_id,
+                        &turn_id,
+                        &assistant_id,
+                        &err.message,
+                        slot,
+                        &sink,
+                    )
+                    .await;
+                    roost_steer::clear_slot_active_assistant_id(slot);
+                    return;
+                }
+            }
+        }
         let mut mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
         if let Err(err) = crate::memory_providers::apply_turn_memory_binding(
             raw_turn_input_cfg.as_ref(),

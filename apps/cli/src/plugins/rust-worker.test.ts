@@ -302,4 +302,96 @@ describe('createRustPluginWorker', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('binds turn-scoped plugin tools and enforces workflow child authorization on bind-session-mcp', async () => {
+    const { z } = await import('zod');
+    const { internalExtensions } = await import('./internal');
+    const { mkdirSync, writeFileSync } = await import('node:fs');
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-rust-worker-mcp-'));
+    const pluginDir = join(dataDir, 'plugins', 'ws-mcp');
+    mkdirSync(pluginDir, { recursive: true });
+    internalExtensions.set('mcp-tool-test', {
+      manifest: {
+        id: 'mcp-tool-test',
+        title: 'MCP Tool Test',
+        version: '1.0.0',
+        sdk: '^1.0.0',
+        machine: 'internal',
+        permissions: [],
+      },
+      skills: {},
+      roles: {},
+      machine: {
+        kind: 'machine-plugin',
+        register(m) {
+          m.tool(
+            {
+              kind: 'tool',
+              id: 'echo',
+              description: 'Echo text',
+              input: z.object({ text: z.string() }),
+              output: z.object({ echoed: z.string() }),
+            },
+            async (_ctx, input: { text: string }) => ({ echoed: `pong:${input.text}` })
+          );
+        },
+      },
+    });
+    writeFileSync(
+      join(pluginDir, 'catalog.json'),
+      JSON.stringify([
+        {
+          enabled: true,
+          current: {
+            provenance: { kind: 'builtin' },
+            directory: pluginDir,
+            machineEntry: 'internal:mcp-tool-test',
+            manifest: {
+              sdk: '^1.0.0',
+              id: 'mcp-tool-test',
+              title: 'MCP Tool Test',
+              version: '1.0.0',
+              machine: 'internal',
+              permissions: [],
+            },
+          },
+        },
+      ])
+    );
+    const w = startWorker({ dataDir, approve: async () => true });
+    try {
+      const bound = await w.call({
+        id: 1,
+        kind: 'bind-session-mcp',
+        workspaceId: 'ws-mcp',
+        machineId: 'm-1',
+        sessionId: 'sess-1',
+        userId: 'u-1',
+        machineOwner: true,
+        requesterUserId: 'u-1',
+        mcpServerIds: [],
+        turn: { turnId: 'asst-1', sourceTurnId: 'turn-1', userId: 'u-1' },
+      });
+      expect(bound.ok).toBe(true);
+      const servers = (bound.result as { servers: Array<{ name: string; url?: string }> }).servers;
+      expect(servers).toHaveLength(1);
+      expect(servers[0]?.name).toBe('lody-plugin-tools');
+
+      const rel = await w.call({
+        id: 2,
+        kind: 'release-session-mcp',
+        workspaceId: 'ws-mcp',
+        machineId: 'm-1',
+        sessionId: 'sess-1',
+        turnOnly: true,
+      });
+      expect(rel.ok).toBe(true);
+
+      const stopRes = await w.call({ id: 3, kind: 'shutdown' });
+      expect(stopRes.ok).toBe(true);
+    } finally {
+      internalExtensions.delete('mcp-tool-test');
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

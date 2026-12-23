@@ -126,6 +126,45 @@ impl DaemonRuntime {
                 }
             },
         ));
+        let mcp_plugin_worker = Arc::downgrade(&self.plugin_worker);
+        let mcp_plugin_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
+        let mcp_plugin_e2ee = Arc::clone(&self.e2ee_gateway);
+        let mcp_plugin_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
+        let mcp_plugin_worker_rel = Arc::downgrade(&self.plugin_worker);
+        let mcp_plugin_ctx_rel = mcp_plugin_ctx.clone();
+        let mcp_plugin_mid_rel = self.deps.machine_id.0.clone();
+        runner.set_plugin_mcp_callbacks(
+            Arc::new(move |req| {
+                let Some(worker) = mcp_plugin_worker.upgrade() else {
+                    return Ok(Vec::new());
+                };
+                crate::plugin_mcp::resolve_plugin_mcp_for_runner_turn(
+                    &worker,
+                    &mcp_plugin_ctx,
+                    &mcp_plugin_e2ee,
+                    &mcp_plugin_enc_roots,
+                    &req,
+                )
+            }),
+            Arc::new(move |ws, sid, turn_only| {
+                let Some(worker) = mcp_plugin_worker_rel.upgrade() else {
+                    return;
+                };
+                let ctx = mcp_plugin_ctx_rel.clone();
+                let ws_owned = ws.clone();
+                let mid = mcp_plugin_mid_rel.clone();
+                let sid_owned = sid.to_owned();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || {
+                        worker.release_session_mcp_mounts(
+                            &ctx, &ws_owned, &mid, &sid_owned, turn_only,
+                        );
+                    }));
+                } else {
+                    worker.release_session_mcp_mounts(&ctx, &ws_owned, &mid, &sid_owned, turn_only);
+                }
+            }),
+        );
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,
@@ -155,6 +194,13 @@ impl DaemonRuntime {
                 let machine_id = plugin_machine_id_for_settlement.clone();
                 let settlement_owned = settlement.clone();
                 drop(handle.spawn_blocking(move || {
+                    worker.release_session_mcp_mounts(
+                        &ctx,
+                        &settlement_owned.workspace_id,
+                        &machine_id,
+                        &settlement_owned.session_id,
+                        true,
+                    );
                     crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
                         &worker,
                         &ctx,

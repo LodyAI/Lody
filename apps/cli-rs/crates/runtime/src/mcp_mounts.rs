@@ -615,7 +615,7 @@ pub(crate) fn load_external_mcp(
     let mut names = BTreeSet::from(["lody".to_owned()]);
     let mut mounts = Vec::new();
     for id in selected.iter().map(|id| id.trim()) {
-        if id.is_empty() || !ids.insert(id) {
+        if id.is_empty() || id.starts_with("plugin:") || !ids.insert(id) {
             continue;
         }
         let mut name = id.to_owned();

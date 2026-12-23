@@ -832,6 +832,21 @@ impl LoroSessionRunner {
         *self.interaction_resolved.write() = Some(cb);
     }
 
+    pub(crate) fn set_plugin_mcp_callbacks(
+        &self,
+        resolve: super::PluginMcpResolveCallback,
+        release: super::PluginMcpReleaseCallback,
+    ) {
+        *self.plugin_mcp_resolve.write() = Some(resolve);
+        *self.plugin_mcp_release.write() = Some(release);
+    }
+
+    pub(crate) fn release_session_plugin_mcp(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        if let Some(cb) = self.plugin_mcp_release.read().clone() {
+            cb(workspace_id, session_id, false);
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn invoke_settlement_hook_for_test(&self, settlement: super::LoroTurnSettlement) {
         if let Some(hook) = self.settlement_hook.read().clone() {

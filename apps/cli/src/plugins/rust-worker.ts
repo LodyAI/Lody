@@ -19,6 +19,11 @@ import {
 } from './plugin-control-approval';
 import { makePluginRuntime, Registry, type PluginRuntime } from './plugin-runtime';
 import { PluginHost } from './workflow/plugin-host';
+import {
+  createSessionMcpManager,
+  type BindSessionMcpFrame,
+  type ReleaseSessionMcpFrame,
+} from './rust-worker-mcp';
 
 type MachineRpcFrame = {
   id: number;
@@ -82,6 +87,8 @@ type SessionEventFrame = {
 type WorkerFrame =
   | MachineRpcFrame
   | PluginControlFrame
+  | BindSessionMcpFrame
+  | ReleaseSessionMcpFrame
   | StopWorkspaceFrame
   | EraseIdentityPluginsFrame
   | SessionEventFrame
@@ -108,6 +115,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
 
   const send = (value: unknown) => outStream.write(JSON.stringify(value) + '\n');
   const runtimes = new Map<string, Promise<PluginRuntime>>();
+  const sessionMcp = createSessionMcpManager();
   const inFlight = new Set<Promise<void>>();
   const pendingHostRpc = new Map<
     string,
@@ -214,6 +222,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       entry.reject(new Error('Plugin worker is shutting down'));
       pendingHostRpc.delete(id);
     }
+    await sessionMcp.releaseAllMcp();
     const pending = [...runtimes.values()];
     runtimes.clear();
     await Promise.allSettled(
@@ -225,6 +234,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
   };
 
   const disposeMatching = async (workspaceId: string, root?: string) => {
+    await sessionMcp.releaseWorkspaceMcp(workspaceId);
     const targetRoot = root ? path.resolve(root) : undefined;
     const matched: Promise<PluginRuntime>[] = [];
     for (const [key, promise] of runtimes.entries()) {
@@ -428,6 +438,76 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
   };
 
+  const handleBindSessionMcp = async (frame: BindSessionMcpFrame) => {
+    const workflowSelected =
+      (frame.mcpServerIds ?? []).some((id) => id.startsWith('plugin:')) ||
+      !!frame.agentRoleId?.startsWith('plugin:');
+    if (isSafeMode() || shuttingDown) {
+      if (workflowSelected) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Workflow server forbidden',
+        });
+      } else {
+        send({ id: frame.id, ok: true, result: { servers: [] } });
+      }
+      return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+    }
+    const root =
+      encRoot ?? path.join(resolveDataDir(), 'plugins', encodeURIComponent(frame.workspaceId));
+    try {
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
+      const servers = await sessionMcp.bindSessionMcp(
+        runtime,
+        root,
+        frame,
+        () => shuttingDown
+      );
+      send({ id: frame.id, ok: true, result: { servers } });
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string'
+          ? err.code
+          : 'internal';
+      send({
+        id: frame.id,
+        ok: false,
+        code,
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
+  const handleReleaseSessionMcp = async (frame: ReleaseSessionMcpFrame) => {
+    try {
+      await sessionMcp.releaseSessionMcp(frame);
+      send({ id: frame.id, ok: true, result: { released: true } });
+    } catch (err) {
+      send({
+        id: frame.id,
+        ok: false,
+        code: 'internal',
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
   const rl = createInterface({ input: inStream, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -472,6 +552,14 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
     if (frame.kind === 'plugin-control') {
       track(handlePluginControl(frame));
+      return;
+    }
+    if (frame.kind === 'bind-session-mcp') {
+      track(handleBindSessionMcp(frame));
+      return;
+    }
+    if (frame.kind === 'release-session-mcp') {
+      track(handleReleaseSessionMcp(frame));
       return;
     }
     if (frame.kind === 'stop-workspace') {
