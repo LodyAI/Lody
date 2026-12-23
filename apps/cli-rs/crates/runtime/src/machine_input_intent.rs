@@ -799,7 +799,6 @@ pub(crate) async fn verify_synced_turn_intent(
     };
 
     let signed_input = verified.signed_input.clone();
-    let is_self_device = verified.is_self_device;
     let (trust_state, authority_device) = if let Some(origin) = &verified.derived_from {
         let dp = Arc::clone(data_plane);
         let ws = workspace_id.clone();
@@ -848,7 +847,7 @@ pub(crate) async fn verify_synced_turn_intent(
 
     let touched_projects =
         extract_touched_local_project_ids(meta_fields, turn_entry.get("inputConfig"));
-    let allow_reason = match authorize_device_for_targets_typed(
+    match authorize_device_for_targets_typed(
         gateway,
         workspace_id,
         &trust_state,
@@ -857,7 +856,7 @@ pub(crate) async fn verify_synced_turn_intent(
     )
     .await
     {
-        Ok(reason) => reason,
+        Ok(_) => {}
         Err(MachineAuthFailure::Unavailable) => return TurnAuthDecision::PendingEvidence,
         Err(MachineAuthFailure::MachineNotShared) => {
             return TurnAuthDecision::refused(
@@ -877,30 +876,9 @@ pub(crate) async fn verify_synced_turn_intent(
                 E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
             );
         }
-    };
+    }
 
     let verified_requester = authority_device.user_id.0.clone();
-    // Derive requester from the verified signer and refuse row-level spoofing on non-owner turns
-    // (matches TS `expectedRequester` in `agent-execution.ts:496`).
-    if !is_self_device
-        && !matches!(allow_reason, MachineExecutionAllowReason::Owner)
-        && let Some(row_uid) = turn_entry
-            .get("userId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let matches_verified = row_uid == verified_requester
-            || row_uid
-                .strip_prefix("e2ee-member:")
-                .is_some_and(|stripped| stripped == verified_requester);
-        if !matches_verified {
-            return TurnAuthDecision::refused(
-                "e2ee_sender_not_authorized",
-                E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
-            );
-        }
-    }
 
     TurnAuthDecision::Authorized {
         requester_user_id: verified_requester,

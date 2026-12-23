@@ -69,7 +69,37 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
-const PENDING_EVIDENCE_RECHECK_DELAY: Duration = Duration::from_secs(2);
+const PENDING_EVIDENCE_RECHECK_INITIAL_DELAY: Duration = Duration::from_secs(1);
+// Cap at 30s because ledger unlock does not currently push a wake to waiting sessions.
+const PENDING_EVIDENCE_RECHECK_MAX_DELAY: Duration = Duration::from_secs(30);
+
+fn pending_evidence_backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(5);
+    let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+    PENDING_EVIDENCE_RECHECK_INITIAL_DELAY
+        .saturating_mul(factor)
+        .min(PENDING_EVIDENCE_RECHECK_MAX_DELAY)
+}
+
+#[derive(Debug, Default)]
+struct PendingEvidenceBackoffState {
+    turn_id: String,
+    attempts: u32,
+    seq: u64,
+}
+
+impl PendingEvidenceBackoffState {
+    fn next_delay(&mut self, turn_id: &str) -> (Duration, u64) {
+        if self.turn_id != turn_id {
+            self.turn_id = turn_id.to_string();
+            self.attempts = 0;
+        }
+        let delay = pending_evidence_backoff_delay(self.attempts);
+        self.attempts = self.attempts.saturating_add(1);
+        self.seq = self.seq.wrapping_add(1);
+        (delay, self.seq)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnExecOutcome {
@@ -129,6 +159,7 @@ pub(crate) struct LoroSessionRunner {
     rpc_offer_seq: Arc<AtomicU64>,
     background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     next_background_task_id: Arc<AtomicU64>,
+    pending_evidence_backoff: Arc<Mutex<BTreeMap<(String, String), PendingEvidenceBackoffState>>>,
     pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
     shutdown_token: CancellationToken,
 }
@@ -193,6 +224,7 @@ impl LoroSessionRunner {
             rpc_offer_seq: Arc::new(AtomicU64::new(0)),
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             next_background_task_id: Arc::new(AtomicU64::new(1)),
+            pending_evidence_backoff: Arc::new(Mutex::new(BTreeMap::new())),
             diff_stats,
             shutdown_token,
         }
@@ -223,6 +255,23 @@ impl LoroSessionRunner {
 
     fn current_permission_timeout_ms(&self) -> u64 {
         u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn resolve_workspace_mode(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<WorkspaceSecurityMode> {
+        match self.deps.engine.read_workspace_security_mode(workspace_id) {
+            Ok(mode) => Ok(mode),
+            Err(err)
+                if err.kind == lody_ports::PortErrorKind::Unavailable
+                    && !self.deps.engine.is_connected()
+                    && workspace_id.0 == "local" =>
+            {
+                Ok(WorkspaceSecurityMode::Plaintext)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn is_workspace_encrypted(&self, workspace_id: &WorkspaceId) -> bool {
@@ -1208,6 +1257,7 @@ impl LoroSessionRunner {
                 if self.shutdown_token.is_cancelled() {
                     break;
                 }
+                let turn_id = turn.turn_id.clone();
                 let exec_outcome = self
                     .execute_turn(
                         &workspace_id,
@@ -1222,9 +1272,11 @@ impl LoroSessionRunner {
                     self.schedule_delayed_pending_evidence_recheck(
                         workspace_id.clone(),
                         session_id.clone(),
+                        turn_id,
                     );
                     break;
                 }
+                self.clear_pending_evidence_backoff(&workspace_id, &session_id);
                 wake_guard.ran_any_turn = true;
                 let (was_cancelled, was_interrupt) = {
                     let mut guard = slot.lock();
@@ -1254,6 +1306,7 @@ impl LoroSessionRunner {
             {
                 continue;
             }
+            self.clear_pending_evidence_backoff(&workspace_id, &session_id);
 
             // Atomically verify no new work landed and clear `drain_active` while holding `slot`.
             let (should_continue, exited_archived, rescan_req) = {
@@ -1379,23 +1432,51 @@ impl LoroSessionRunner {
         .await
     }
 
+    fn next_pending_evidence_recheck_delay(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> (Duration, u64) {
+        let mut map = self.pending_evidence_backoff.lock();
+        map.entry((workspace_id.0.clone(), session_id.to_string()))
+            .or_default()
+            .next_delay(turn_id)
+    }
+
+    fn clear_pending_evidence_backoff(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        self.pending_evidence_backoff
+            .lock()
+            .remove(&(workspace_id.0.clone(), session_id.to_string()));
+    }
+
     fn schedule_delayed_pending_evidence_recheck(
         &self,
         workspace_id: WorkspaceId,
         session_id: String,
+        turn_id: String,
     ) {
         if self.shutdown_token.is_cancelled() {
             return;
         }
+        let (delay, expected_seq) =
+            self.next_pending_evidence_recheck_delay(&workspace_id, &session_id, &turn_id);
         let runner = self.clone();
         let shutdown = self.shutdown_token.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             self.spawn_tracked_task(&handle, async move {
                 tokio::select! {
                     () = shutdown.cancelled() => return,
-                    () = tokio::time::sleep(PENDING_EVIDENCE_RECHECK_DELAY) => {}
+                    () = tokio::time::sleep(delay) => {}
                 }
-                runner.schedule_session_drain(workspace_id, session_id);
+                let still_current = runner
+                    .pending_evidence_backoff
+                    .lock()
+                    .get(&(workspace_id.0.clone(), session_id.clone()))
+                    .is_some_and(|e| e.seq == expected_seq);
+                if still_current {
+                    runner.schedule_session_drain(workspace_id, session_id);
+                }
             });
         }
     }
@@ -1448,7 +1529,20 @@ impl LoroSessionRunner {
             return TurnExecOutcome::Completed;
         }
         let mut turn = turn;
-        let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
+        let workspace_encrypted = match self.resolve_workspace_mode(workspace_id) {
+            Ok(WorkspaceSecurityMode::Plaintext) => false,
+            Ok(WorkspaceSecurityMode::Encrypted { .. }) => true,
+            Ok(WorkspaceSecurityMode::Unknown) | Err(_) => {
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %workspace_id.0,
+                    session_id,
+                    turn_id = %turn_id,
+                    "deferring turn until workspace security mode is known"
+                );
+                roost_steer::clear_slot_active_assistant_id(slot);
+                return TurnExecOutcome::PendingEvidence;
+            }
+        };
         let (raw_turn_entry, meta_fields) = self
             .read_turn_entry_and_meta(workspace_id, session_id, &turn_id, is_roost)
             .await;
@@ -2697,3 +2791,25 @@ impl LoroSessionRunner {
 }
 
 mod settling;
+
+#[cfg(test)]
+mod pending_evidence_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn pending_evidence_backoff_doubles_from_1s_to_30s_cap_and_resets_per_turn() {
+        let mut state = PendingEvidenceBackoffState::default();
+        let delays: Vec<u64> = (0..7)
+            .map(|_| state.next_delay("turn-1").0.as_secs())
+            .collect();
+        assert_eq!(delays, vec![1, 2, 4, 8, 16, 30, 30]);
+        // Moving to a new turn resets backoff back to 1s and advances seq.
+        let (d_new, seq_new) = state.next_delay("turn-2");
+        assert_eq!(d_new, Duration::from_secs(1));
+        assert_eq!(seq_new, 8);
+        assert_eq!(state.next_delay("turn-2").0, Duration::from_secs(2));
+        // Clearing resets back to 1s even for the same turn id.
+        let mut cleared = PendingEvidenceBackoffState::default();
+        assert_eq!(cleared.next_delay("turn-1").0, Duration::from_secs(1));
+    }
+}

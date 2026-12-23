@@ -2623,7 +2623,7 @@ async fn encrypted_turn_auth_gate_closes_items_tampering_roost_split_and_spoofed
         ledger_head,
     );
     trust.insert_ledger_head(fx.ws.clone(), 1, ledger_head);
-    trust.insert_epoch_key(fx.ws.clone(), 0, [0x42; 32].into());
+    trust.insert_epoch_key(fx.ws.clone(), 1, [0x42; 32].into());
     for rec in [
         E2eeLedgerDeviceRecord {
             device_id: machine_dev,
@@ -2669,7 +2669,7 @@ async fn encrypted_turn_auth_gate_closes_items_tampering_roost_split_and_spoofed
         revision: 1,
         previous_digest: None,
         shared_with_team: true,
-        projects: Vec::new(),
+        projects: vec![fx.project_id.clone()],
         signer: hex::encode(owner_dev),
         issued_at: 1_760_000_000_002,
         request_id: hex::encode([1u8; 16]),
@@ -2873,7 +2873,8 @@ async fn encrypted_turn_auth_gate_closes_items_tampering_roost_split_and_spoofed
         "unsigned Roost turn must not borrow a same-ID signed row from Loro history"
     );
 
-    // 3. Shared member spoofing owner's `userId` on the unsigned row must be refused.
+    // 3. Shared member turn whose raw row claims owner's `userId` MUST still run
+    //    as the verified signer (`user-shared`), never as the spoofed owner (`USER`).
     let sid_spoof = "sess-gate-spoof";
     fx.seed_session_meta(
         sid_spoof,
@@ -2916,9 +2917,183 @@ async fn encrypted_turn_auth_gate_closes_items_tampering_roost_split_and_spoofed
     fx.wait_roost_turn_handled(sid_spoof, "u-spoof-1").await;
     assert_eq!(
         fx.acp.fresh_launches.load(Ordering::SeqCst),
-        spawns_before_spoof,
-        "shared member turn spoofing another userId must be refused before agent start"
+        spawns_before_spoof + 1,
+        "valid shared-member turn with mismatched row userId must run as verified signer; history={:?}",
+        history(&fx, sid_spoof, "loro")
     );
+    // A second turn signed by `shared_dev` (`user-shared`) must reuse the warm agent
+    // (confirming `u-spoof-1` ran with warm-agent owner `user-shared`, not `USER`).
+    let shared2_cfg = json!({ "prompt": "shared followup" });
+    let shared2_sig = sign_member(
+        sid_spoof,
+        "u-shared-2",
+        &shared2_cfg,
+        shared_dev,
+        shared_key.private_scalar(),
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid_spoof,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-shared-2".to_string(),
+                user_id: "user-shared".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "shared followup".to_string(),
+                items: None,
+                input_config: shared2_cfg,
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+                e2ee_intent: Some(shared2_sig),
+                derived_from: None,
+            },
+        )
+        .expect("append shared followup");
+    fx.notify_doc(sid_spoof);
+    fx.wait_roost_turn_handled(sid_spoof, "u-shared-2").await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        spawns_before_spoof + 1,
+        "second turn from user-shared must reuse warm agent owned by verified signer user-shared"
+    );
+    // A turn signed by owner `owner_dev` (`USER`) must NOT reuse `user-shared`'s warm agent.
+    let owner3_cfg = json!({ "prompt": "owner followup" });
+    let owner3_sig = sign_member(
+        sid_spoof,
+        "u-owner-3",
+        &owner3_cfg,
+        owner_dev,
+        owner_key.private_scalar(),
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid_spoof,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-owner-3".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "owner followup".to_string(),
+                items: None,
+                input_config: owner3_cfg,
+                timestamp: "2026-01-01T00:00:02.000Z".to_string(),
+                e2ee_intent: Some(owner3_sig),
+                derived_from: None,
+            },
+        )
+        .expect("append owner followup");
+    fx.notify_doc(sid_spoof);
+    fx.wait_roost_turn_handled(sid_spoof, "u-owner-3").await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        spawns_before_spoof + 2,
+        "owner turn must spawn a fresh warm agent instead of reusing user-shared's warm agent"
+    );
+
+    // 4. Unknown workspace security mode MUST defer (PendingEvidence, no plaintext execution)
+    //    and reject ConnectedMember RPC dispatch fail-closed.
+    let ws_unknown = WorkspaceId("ws-gate-unknown".to_string());
+    let sid_unknown = "sess-gate-unknown";
+    fx.hub
+        .flock_put_batch(
+            &ws_unknown,
+            &lody_ports::DataPlaneRoom::Meta,
+            &[(
+                &["workspace", "securityMode"],
+                &serde_json::to_value(lody_ports::WorkspaceSecurityMode::Unknown).unwrap(),
+            )],
+        )
+        .expect("seed unknown security mode");
+    fx.hub
+        .create_loro_session_meta(
+            &ws_unknown,
+            sid_unknown,
+            &std::collections::BTreeMap::from([
+                ("id".to_string(), json!(sid_unknown)),
+                ("machineId".to_string(), json!(MID)),
+                ("userId".to_string(), json!(USER)),
+                ("cliType".to_string(), json!("builtin")),
+                ("agentType".to_string(), json!("claude")),
+                ("agentConfigId".to_string(), json!("cfg-claude")),
+                ("historyBackend".to_string(), json!("loro")),
+            ]),
+        )
+        .expect("seed unknown session meta");
+    fx.hub
+        .mutate_loro_session_doc(
+            &ws_unknown,
+            sid_unknown,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-unknown-1".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "must not run plaintext when mode is Unknown".to_string(),
+                items: None,
+                input_config: json!({ "prompt": "must not run plaintext when mode is Unknown" }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: None,
+                derived_from: None,
+            },
+        )
+        .expect("append turn in unknown-mode workspace");
+    let spawns_before_unknown = fx.acp.fresh_launches.load(Ordering::SeqCst);
+    fx.runtime.notify_data_plane_room_changed(
+        &ws_unknown,
+        &lody_ports::DataPlaneRoom::Doc {
+            doc_id: format!("session-{sid_unknown}"),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        spawns_before_unknown,
+        "Unknown security mode must not execute a turn on the plaintext path"
+    );
+    let unknown_entries = fx
+        .hub
+        .read_loro_session_history_entries(&ws_unknown, sid_unknown)
+        .expect("read unknown history");
+    let unknown_turn = unknown_entries
+        .iter()
+        .find(|e| e["id"] == "u-unknown-1")
+        .expect("u-unknown-1 present");
+    assert_eq!(
+        unknown_turn["status"], "pending",
+        "Unknown security mode must defer turn as PendingEvidence, not handle or refuse it"
+    );
+    let cm_err = fx
+        .runtime
+        .dispatch_session_turn(
+            &VerifiedPrincipal::ConnectedMember {
+                profile_id: lody_ports::ProfileId("p-test".to_string()),
+                user_id: UserId(USER.to_string()),
+            },
+            &ws_unknown,
+            &SessionId(sid_unknown.to_string()),
+            lody_ports::LoroPendingUserTurn {
+                turn_id: "u-cm-unknown".to_string(),
+                user_id: Some(USER.to_string()),
+                prompt: "blocked connected member".to_string(),
+                input_blocks: vec![],
+                mcp_server_ids: vec![],
+                agent_config_id: None,
+                cli_type: None,
+                agent_type: None,
+                mode_id: None,
+                model_id: None,
+                config_option_values: std::collections::BTreeMap::new(),
+                status: "pending".to_string(),
+            },
+        )
+        .expect_err(
+            "ConnectedMember dispatch must be rejected when workspace security mode is Unknown",
+        );
+    assert_eq!(cm_err.kind(), PortErrorKind::Unavailable);
 
     fx.runtime.shutdown().await;
 }

@@ -477,17 +477,7 @@ impl ApplicationService for DaemonRuntime {
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<String> {
         self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
-        if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
-            && matches!(
-                self.deps.engine.read_workspace_security_mode(workspace_id),
-                Ok(WorkspaceSecurityMode::Encrypted { .. })
-            )
-        {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
-            ));
-        }
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
         let rpc_verified_e2ee = matches!(caller, VerifiedPrincipal::EncryptedMember { .. });
         if let Some(runner) = &self.loro_runner {
             return runner.offer_rpc_turn_with_verification(
