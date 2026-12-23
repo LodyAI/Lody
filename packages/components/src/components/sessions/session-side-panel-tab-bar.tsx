@@ -1298,7 +1298,11 @@ export const SessionSidePanelTabBar = memo(function SessionSidePanelTabBar({
         >
           <MotionConfig reducedMotion="user" transition={TAB_LAYOUT_TRANSITION}>
             <LayoutGroup id={layoutGroupId}>
-              <div role="tablist" {...stylex.props(styles.tabList)}>
+              <div
+                role="tablist"
+                data-lody-side-panel-tab-list="true"
+                {...stylex.props(styles.tabList)}
+              >
                 {visualSlots.map((slot) => {
                   if (slot.kind === 'split') {
                     const groupActive = slot.items.some((member) => member.id === activeTabId);
