@@ -471,11 +471,16 @@ struct ResolvedBackendComposition {
     remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
 }
 
-/// Validates stored standalone-daemon credentials at startup; clears a rejected `credentials.json`
-/// only when it still holds the rejected token and returns the TS recovery exit code (`44` when
-/// retryable, or `auth_failure_exit_code`). Offline/unreachable backends are left untouched.
+/// Checks (locally, with no network call) whether an Electron-managed daemon is missing
+/// both `credentials.json` and `LODY_ELECTRON_SESSION_TOKEN` at startup, exiting `44` so
+/// Electron can prepare a fresh session and retry.
 #[cfg(feature = "connected")]
-fn validate_startup_daemon_credentials(host_env: &HostEnv) -> Option<ExitCode> {
+fn check_missing_electron_credentials_local(host_env: &HostEnv) -> Option<ExitCode> {
+    if !startup_auth_recovery::is_electron_managed_host(host_env)
+        || lody_env::electron_session_token().is_some()
+    {
+        return None;
+    }
     let cloud_env = cloud_env_from_host(host_env);
     if !cloud_env.is_cloud_platform {
         return None;
@@ -495,37 +500,15 @@ fn validate_startup_daemon_credentials(host_env: &HostEnv) -> Option<ExitCode> {
     ) else {
         return None;
     };
-    let electron_managed = startup_auth_recovery::is_electron_managed_host(host_env);
-    let auth_failure_exit_code = startup_auth_recovery::auth_failure_exit_code_for_host(host_env);
-    let Some(creds) = lody_backend::read_cloud_credentials(&endpoints.effective_data_dir) else {
-        if electron_managed && lody_env::electron_session_token().is_none() {
-            eprintln!(
-                "Electron session is not ready yet (no CLI credentials and no desktop session token). Exiting so the desktop app can retry."
-            );
-            return Some(ExitCode::from(
-                lody_backend::CLI_EXIT_CODE_RETRYABLE_STARTUP as u8,
-            ));
-        }
-        return None;
-    };
-    match lody_backend::validate_cli_token_blocking(&endpoints, &creds.token) {
-        lody_backend::ValidateCliTokenOutcome::Invalid { reason } => {
-            let recovery = startup_auth_recovery::recover_rejected_startup_credential(
-                &endpoints.effective_data_dir,
-                &creds.token,
-                false,
-                electron_managed,
-                auth_failure_exit_code,
-            );
-            eprintln!(
-                "Startup credential rejected ({reason}): {}",
-                recovery.reason
-            );
-            Some(ExitCode::from(recovery.exit_code))
-        }
-        lody_backend::ValidateCliTokenOutcome::Valid { .. }
-        | lody_backend::ValidateCliTokenOutcome::Unreachable { .. } => None,
+    if lody_backend::read_cloud_credentials(&endpoints.effective_data_dir).is_none() {
+        eprintln!(
+            "Electron session is not ready yet (no CLI credentials and no desktop session token). Exiting so the desktop app can retry."
+        );
+        return Some(ExitCode::from(
+            lody_backend::CLI_EXIT_CODE_RETRYABLE_STARTUP as u8,
+        ));
     }
+    None
 }
 
 #[cfg(feature = "connected")]
@@ -964,7 +947,7 @@ fn main() -> ExitCode {
             eprintln!("{}: {}", recovery.reason, err.message);
             return ExitCode::from(recovery.exit_code);
         }
-        if let Some(code) = validate_startup_daemon_credentials(&host_env) {
+        if let Some(code) = check_missing_electron_credentials_local(&host_env) {
             return code;
         }
     }
@@ -1268,8 +1251,12 @@ fn main() -> ExitCode {
             }
         }
         DispatchPlan::RunDaemonForeground {
-            exit_on_stdin_eof, ..
+            exit_on_stdin_eof,
+            paired_workspace,
+            ..
         } => {
+            #[cfg(not(feature = "connected"))]
+            drop(paired_workspace);
             if probe_live_daemon(&effective_data_dir).is_some() {
                 let msg = format!("a live lody daemon already owns {:?}", effective_data_dir);
                 record_daemon_exit(1, Some(&msg));
@@ -1326,6 +1313,8 @@ fn main() -> ExitCode {
                 #[cfg(feature = "connected")]
                 let remote_restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 #[cfg(feature = "connected")]
+                let auth_revoked_exit_code = Arc::new(std::sync::atomic::AtomicU8::new(0));
+                #[cfg(feature = "connected")]
                 if let Some(ref bridge) = cloud_bridge {
                     let flag = Arc::clone(&remote_restart_requested);
                     let cancel = daemon_shutdown.clone();
@@ -1336,6 +1325,29 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
+                    if paired_workspace.is_none() {
+                        let exit_code_slot = Arc::clone(&auth_revoked_exit_code);
+                        let cancel = daemon_shutdown.clone();
+                        let creds_dir = effective_data_dir.clone();
+                        let electron_managed =
+                            startup_auth_recovery::is_electron_managed_host(&host_env);
+                        let auth_failure_exit_code =
+                            startup_auth_recovery::auth_failure_exit_code_for_host(&host_env);
+                        bridge.set_auth_revoked_hook(Some(Arc::new(move |rejected_token| {
+                            let recovery =
+                                startup_auth_recovery::recover_rejected_startup_credential(
+                                    &creds_dir,
+                                    &rejected_token,
+                                    false,
+                                    electron_managed,
+                                    auth_failure_exit_code,
+                                );
+                            eprintln!("CLI credential revoked: {}", recovery.reason);
+                            exit_code_slot
+                                .store(recovery.exit_code, std::sync::atomic::Ordering::SeqCst);
+                            cancel.cancel();
+                        })));
+                    }
                     if host_env.local_supervisor_identity().is_some()
                         && lody_backend::current_rust_daemon_platform().is_some()
                     {
@@ -1477,6 +1489,7 @@ fn main() -> ExitCode {
                     if let Some(bridge) = cloud_bridge.take() {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
+                        bridge.set_auth_revoked_hook(None);
                         bridge.set_remote_upgrade_hook(None, None);
                         bridge.set_remote_upgrade_status_hooks(None, None);
                         drop(bridge);
@@ -1486,15 +1499,23 @@ fn main() -> ExitCode {
                 drop(engine_hub);
                 drop(runtime);
                 #[cfg(feature = "connected")]
+                let auth_exit = auth_revoked_exit_code.load(std::sync::atomic::Ordering::SeqCst);
+                #[cfg(not(feature = "connected"))]
+                let auth_exit = 0_u8;
+                #[cfg(feature = "connected")]
                 let restart = remote_restart_requested.load(std::sync::atomic::Ordering::SeqCst);
                 #[cfg(not(feature = "connected"))]
                 let restart = false;
-                serve_res.map(|()| restart)
+                serve_res.map(|()| (auth_exit, restart))
             });
             // Bound runtime teardown so a wedged blocking thread cannot stall process exit.
             tokio_rt.shutdown_timeout(std::time::Duration::from_secs(1));
             match exit_res {
-                Ok(true) => {
+                Ok((auth_exit, _)) if auth_exit != 0 => {
+                    record_daemon_exit(i32::from(auth_exit), Some("auth revoked"));
+                    ExitCode::from(auth_exit)
+                }
+                Ok((_, true)) => {
                     let supervised = host_env.local_supervisor_identity().is_some();
                     if supervised {
                         record_daemon_exit(42, Some("remote restart"));
@@ -1510,7 +1531,7 @@ fn main() -> ExitCode {
                         ExitCode::SUCCESS
                     }
                 }
-                Ok(false) => {
+                Ok((_, false)) => {
                     record_daemon_exit(0, None);
                     ExitCode::SUCCESS
                 }

@@ -164,6 +164,10 @@ impl CloudSyncBridge {
         guard.on_restart = on_restart;
     }
 
+    pub fn set_auth_revoked_hook(&self, on_auth_revoked: Option<super::AuthRevokedHook>) {
+        self.remote_lifecycle.write().on_auth_revoked = on_auth_revoked;
+    }
+
     pub fn set_remote_upgrade_hook(
         &self,
         hook: Option<PrepareManagedUpgradeHook>,

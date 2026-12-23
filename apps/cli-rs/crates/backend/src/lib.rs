@@ -33,8 +33,9 @@ pub use cloud_auth::{
     validate_cli_token_blocking, write_credentials_v3,
 };
 pub use cloud_bridge::{
-    CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook, PreparedManagedUpgrade,
-    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, current_rust_daemon_platform,
+    AuthRevokedHook, CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook,
+    PreparedManagedUpgrade, ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook,
+    current_rust_daemon_platform,
 };
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
