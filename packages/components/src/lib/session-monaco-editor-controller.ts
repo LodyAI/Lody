@@ -52,6 +52,7 @@ export type SessionMonacoEditorControllerOptions = {
   readonly initialTheme: string;
   readonly initialReadOnly: boolean;
   readonly initialWordWrap: boolean;
+  readonly initialFontLigatures?: boolean;
   // Serialized `monaco.Uri` (e.g. `code-collab://<fileId>/<path>`), kept as a
   // string so callers can build it without importing the editor bundle.
   readonly initialModelUri?: string;
@@ -97,7 +98,7 @@ export class SessionMonacoEditorController {
       fixedOverflowWidgets: true,
       folding: true,
       fontFamily: 'var(--font-mono)',
-      fontLigatures: true,
+      fontLigatures: options.initialFontLigatures ?? true,
       fontSize: 12,
       lineDecorationsWidth: 8,
       lineNumbersMinChars: 4,
@@ -313,6 +314,10 @@ export class SessionMonacoEditorController {
 
   setWordWrap(wordWrap: boolean): void {
     this.editor.updateOptions({ wordWrap: wordWrap ? 'on' : 'off' });
+  }
+
+  setFontLigatures(enabled: boolean): void {
+    this.editor.updateOptions({ fontLigatures: enabled });
   }
 
   applySelectedLines(selectedLines: SessionMonacoSelectedLines | undefined): void {

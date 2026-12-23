@@ -5,7 +5,11 @@ import './session-monaco-text-viewer.css';
 import { useEffect, useMemo, useRef } from 'react';
 import { useAtomValue } from 'jotai';
 import * as stylex from '@stylexjs/stylex';
-import { extendedCodeLanguagesEnabledAtom, fileViewerWordWrapAtom } from '@/atoms/settings';
+import {
+  extendedCodeLanguagesEnabledAtom,
+  fileViewerWordWrapAtom,
+  fontLigaturesEnabledAtom,
+} from '@/atoms/settings';
 import { configureSessionMonacoWorkers } from '@/lib/session-monaco-workers';
 import { ensureSessionMonacoLanguages } from '@/lib/session-monaco-languages';
 import {
@@ -123,6 +127,7 @@ export function SessionMonacoTextViewer({
   // here so every SessionMonacoTextViewer mount — session file viewer, mobile
   // file browser — shares the same wrap state without prop threading.
   const wordWrap = useAtomValue(fileViewerWordWrapAtom);
+  const fontLigaturesEnabled = useAtomValue(fontLigaturesEnabledAtom);
   const extendedCodeLanguagesEnabled = useAtomValue(extendedCodeLanguagesEnabledAtom);
 
   // Lazily register / look up the VSCode-derived Monaco theme name. When
@@ -146,6 +151,7 @@ export function SessionMonacoTextViewer({
     theme: resolveSessionMonacoThemeName(resolvedTheme, activeMonacoThemeName),
     readOnly,
     wordWrap,
+    fontLigatures: fontLigaturesEnabled,
     modelUri,
   });
 
@@ -161,6 +167,7 @@ export function SessionMonacoTextViewer({
       initialTheme: initial.theme,
       initialReadOnly: initial.readOnly,
       initialWordWrap: initial.wordWrap,
+      initialFontLigatures: initial.fontLigatures,
       initialModelUri: initial.modelUri,
       callbacks: {
         onContentChange,
@@ -226,6 +233,10 @@ export function SessionMonacoTextViewer({
   useEffect(() => {
     controllerRef.current?.setWordWrap(wordWrap);
   }, [wordWrap]);
+
+  useEffect(() => {
+    controllerRef.current?.setFontLigatures(fontLigaturesEnabled);
+  }, [fontLigaturesEnabled]);
 
   useEffect(() => {
     controllerRef.current?.applySelectedLines(selectedLines);

@@ -11,8 +11,7 @@ Appearance now has a boolean Font ligatures switch, default on, in its own card
 after the Terminal section on every platform. It writes `--lody-font-ligatures`
 so conversation, code, and tool output follow one preference. Ghostty-style
 `font-feature` strings and a Terminal-group placement were rejected because the
-setting is not an OpenType DSL and is not a Terminal font/size control. Local
-xterm and Monaco stay unchanged.
+setting is not an OpenType DSL and is not a Terminal font/size control. Local xterm stays unchanged.
 
 ## Decision
 
@@ -31,8 +30,9 @@ web Appearance and mobile Appearance show it too.
 
 The controller writes `contextual` or `none` onto `--lody-font-ligatures`. CSS
 that previously hard-coded `font-variant-ligatures: contextual` now reads that
-token. Monaco `fontLigatures: true` and xterm canvas rendering are out of scope:
-the former is the file viewer, the latter needs a ligatures addon.
+token, and the Monaco file viewer reads `fontLigaturesEnabledAtom` directly so
+its `fontLigatures` option follows the same preference. Only xterm canvas
+rendering remains out of scope because it needs a ligatures addon.
 
 ## Verification
 
