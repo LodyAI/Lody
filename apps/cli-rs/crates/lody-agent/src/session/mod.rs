@@ -1,5 +1,6 @@
 //! Modular ACP stdio session lifecycle, single-lock `ConnPhase` FSM, and `AcpSessionPort`.
 
+pub mod client_fs;
 pub mod elicitation;
 pub mod goal;
 pub mod handshake;
@@ -247,6 +248,8 @@ pub(crate) struct ConnState {
     pub v2_child_session_ids: BTreeSet<String>,
     /// Latest `_meta.lody.turnId` seen on an active-session `session/update`.
     pub last_adapter_turn_id: Option<String>,
+    pub session_workdir: Option<std::path::PathBuf>,
+    pub prompt_skill_block: bool,
 }
 
 impl ConnState {
@@ -267,6 +270,8 @@ impl ConnState {
             mcp_http_bridges: HashMap::new(),
             v2_child_session_ids: BTreeSet::new(),
             last_adapter_turn_id: None,
+            session_workdir: None,
+            prompt_skill_block: false,
         }
     }
 
@@ -1176,7 +1181,9 @@ impl StdioAcpSession {
             &spec.env,
             &spec.adapter_id,
         )?;
-        let state = Arc::new(Mutex::new(ConnState::new(&spec.adapter_id)));
+        let mut conn_state = ConnState::new(&spec.adapter_id);
+        conn_state.session_workdir = Some(spec.cwd.clone());
+        let state = Arc::new(Mutex::new(conn_state));
         let terminal_manager = terminal_enabled
             .then(|| Arc::new(AcpTerminalManager::new(spec.cwd.clone(), spec.env.clone())));
         let rpc = RpcChannel::new_with_terminal(supervisor, state, sink, terminal_manager);
@@ -1202,6 +1209,7 @@ impl StdioAcpSession {
                     },
                     cache_tuple,
                 )?;
+                rpc.state.lock().prompt_skill_block = negotiated.prompt_skill_block;
                 let (sid, session_resp) = match fork {
                     Some(fork) => {
                         fork_session_over_channel(&rpc, spec, &negotiated, fork, handshake_timeout)?
@@ -1798,6 +1806,17 @@ impl AcpSessionPort for StdioAcpSession {
                     }
                 })
                 .collect()
+        };
+        let prompt_items = {
+            let st = self.rpc.state.lock();
+            if st.protocol_version() == Some(AcpProtocolVersion::V2) && st.prompt_skill_block {
+                router::expand_leading_slash_skill_blocks(
+                    &prompt_items,
+                    &st.router_obs.available_commands,
+                )
+            } else {
+                prompt_items
+            }
         };
         let mut params = serde_json::Map::new();
         params.insert("sessionId".to_string(), json!(self.acp_session_id));
