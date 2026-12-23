@@ -826,6 +826,7 @@ impl DaemonRuntime {
     /// Signals an explicit remote-sync reconnect for `workspace_id`, clearing any active
     /// failure backoff window and waking the workspace supervisor immediately.
     pub fn request_workspace_remote_reconnect(&self, workspace_id: &WorkspaceId) {
+        self.spawn_restore_machine_document(workspace_id);
         let wake_opt = {
             let table = self.workspaces.read();
             let Some(mount) = table.get(workspace_id) else {
@@ -842,10 +843,32 @@ impl DaemonRuntime {
     }
 
     pub(crate) fn request_all_workspaces_remote_reconnect(&self) {
+        for view in self.workspaces.read().list_views() {
+            self.spawn_restore_machine_document(&view.workspace_id);
+        }
         let wakes = self.workspaces.read().request_all_remote_reconnects();
         for wake in wakes {
             wake.notify_one();
         }
+    }
+
+    fn spawn_restore_machine_document(&self, workspace_id: &WorkspaceId) {
+        if self.root_cancel.is_cancelled() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(dp) = self.data_plane.as_ref().cloned() else {
+            return;
+        };
+        let push_sink = Arc::clone(&self.push_sink_slot);
+        let ws = workspace_id.clone();
+        let mid = self.deps.machine_id.0.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            if let Ok(true) = dp.restore_machine_document(&ws, &mid)
+                && let Some(sink) = push_sink.read().clone()
+            {
+                sink.notify_room_updated(&ws.0, lody_ports::DataPlaneRoom::Meta);
+            }
+        }));
     }
 
     pub(crate) fn automation_dispatch_lock_for(

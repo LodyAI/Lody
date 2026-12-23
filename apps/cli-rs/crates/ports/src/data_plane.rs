@@ -2474,6 +2474,17 @@ pub trait DataPlaneSyncPort: Send + Sync {
     ) -> PortResult<Option<Vec<MachinePrPollSessionMeta>>> {
         Ok(None)
     }
+
+    /// Restores `machine-<machine_id>` in workspace Meta when its existence marker
+    /// (`["e", "machine-<machine_id>"]`) is missing or `false`. Returns `Ok(true)`
+    /// if restored, `Ok(false)` if already present (`true`).
+    fn restore_machine_document(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

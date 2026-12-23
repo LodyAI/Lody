@@ -2527,6 +2527,33 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::read_mq_entries(self, workspace_id, session_id)
     }
 
+    fn restore_machine_document(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<bool> {
+        let meta_room = RoomKey::meta();
+        let machine_room_id = format!("machine-{machine_id}");
+        if self.flock_get_optional(workspace_id, &meta_room, &["e", &machine_room_id])?
+            == Some(Value::Bool(true))
+        {
+            return Ok(false);
+        }
+        self.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+        self.flock_put(
+            workspace_id,
+            &meta_room,
+            &["e", &machine_room_id],
+            &json!(true),
+        )?;
+        self.ensure_room(
+            workspace_id,
+            &RoomKey::doc(machine_room_id),
+            BTreeMap::new(),
+        )?;
+        Ok(true)
+    }
+
     fn repair_user_turn_status_if_matches(
         &self,
         workspace_id: &WorkspaceId,
@@ -2768,5 +2795,45 @@ mod tests {
         assert_eq!(caps["piExtensions"], 1);
         assert_eq!(caps["localProjectHistoryProvider"], 1);
         assert_eq!(caps["multiRepoProject"], 1);
+    }
+
+    #[test]
+    fn restore_machine_document_recovers_missing_and_soft_deleted_entries_and_is_idempotent() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-restore".into()));
+        let ws = WorkspaceId("ws-restore".into());
+
+        // Missing -> restored.
+        assert!(
+            hub.restore_machine_document(&ws, "m-restore")
+                .expect("restore missing")
+        );
+        assert_eq!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "machine-m-restore"])
+                .expect("read"),
+            Some(json!(true))
+        );
+        // Already true -> no-op.
+        assert!(
+            !hub.restore_machine_document(&ws, "m-restore")
+                .expect("idempotent")
+        );
+
+        // Soft-deleted (false) -> restored.
+        hub.flock_put(
+            &ws,
+            &RoomKey::meta(),
+            &["e", "machine-m-restore"],
+            &json!(false),
+        )
+        .expect("soft delete");
+        assert!(
+            hub.restore_machine_document(&ws, "m-restore")
+                .expect("restore deleted")
+        );
+        assert_eq!(
+            hub.flock_get_optional(&ws, &RoomKey::meta(), &["e", "machine-m-restore"])
+                .expect("read after restore"),
+            Some(json!(true))
+        );
     }
 }
