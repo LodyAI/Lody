@@ -75,6 +75,19 @@ pub mod keys {
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
+    pub const LODY_SESSION_GC_ENABLED: &str = "LODY_SESSION_GC_ENABLED";
+    pub const LODY_SESSION_GC_IDLE_TIMEOUT_MS: &str = "LODY_SESSION_GC_IDLE_TIMEOUT_MS";
+    pub const LODY_SESSION_GC_SWEEP_INTERVAL_MS: &str = "LODY_SESSION_GC_SWEEP_INTERVAL_MS";
+    pub const LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS: &str =
+        "LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS";
+    pub const LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES: &str =
+        "LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES";
+    pub const LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL: &str =
+        "LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL";
+    pub const LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS: &str =
+        "LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS";
+    pub const LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS: &str =
+        "LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS";
     pub const GH_TOKEN: &str = "GH_TOKEN";
     pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
     pub const GLAB_CONFIG_DIR: &str = "GLAB_CONFIG_DIR";
@@ -1097,6 +1110,87 @@ pub fn schedules_disabled_from_process() -> bool {
 /// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
 pub fn plugin_safe_mode_from_process() -> bool {
     std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
+}
+
+/// Environment overrides for idle session GC and memory-pressure eviction, matching TS
+/// `loadGCConfig()` defaults in `apps/cli/src/lib/session-gc-manager.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionGcEnvConfig {
+    pub enabled: bool,
+    pub idle_timeout_ms: u64,
+    pub sweep_interval_ms: u64,
+    pub native_background_max_idle_ms: u64,
+    pub memory_threshold_bytes_override: Option<u64>,
+    pub max_evictions_per_call: usize,
+    pub pressure_recheck_attempts: usize,
+    pub pressure_recheck_delay_ms: u64,
+}
+
+impl Default for SessionGcEnvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_timeout_ms: 20 * 60 * 1_000,
+            sweep_interval_ms: 60 * 1_000,
+            native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+            memory_threshold_bytes_override: None,
+            max_evictions_per_call: 3,
+            pressure_recheck_attempts: 2,
+            pressure_recheck_delay_ms: 500,
+        }
+    }
+}
+
+impl SessionGcEnvConfig {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub fn from_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let defaults = Self::default();
+        let read_u64 = |key: &str, fallback: u64| -> u64 {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .unwrap_or(fallback)
+        };
+        let read_usize = |key: &str, fallback: usize| -> usize {
+            lookup(key)
+                .and_then(|raw| raw.trim().parse::<usize>().ok())
+                .unwrap_or(fallback)
+        };
+        Self {
+            enabled: lookup(keys::LODY_SESSION_GC_ENABLED).as_deref() != Some("false"),
+            idle_timeout_ms: read_u64(
+                keys::LODY_SESSION_GC_IDLE_TIMEOUT_MS,
+                defaults.idle_timeout_ms,
+            ),
+            sweep_interval_ms: read_u64(
+                keys::LODY_SESSION_GC_SWEEP_INTERVAL_MS,
+                defaults.sweep_interval_ms,
+            ),
+            native_background_max_idle_ms: read_u64(
+                keys::LODY_SESSION_GC_NATIVE_BACKGROUND_MAX_IDLE_MS,
+                defaults.native_background_max_idle_ms,
+            ),
+            memory_threshold_bytes_override: lookup(keys::LODY_SESSION_GC_MEMORY_THRESHOLD_BYTES)
+                .and_then(|raw| raw.trim().parse::<u64>().ok()),
+            max_evictions_per_call: read_usize(
+                keys::LODY_SESSION_GC_MAX_EVICTIONS_PER_CALL,
+                defaults.max_evictions_per_call,
+            ),
+            pressure_recheck_attempts: read_usize(
+                keys::LODY_SESSION_GC_PRESSURE_RECHECK_ATTEMPTS,
+                defaults.pressure_recheck_attempts,
+            ),
+            pressure_recheck_delay_ms: read_u64(
+                keys::LODY_SESSION_GC_PRESSURE_RECHECK_DELAY_MS,
+                defaults.pressure_recheck_delay_ms,
+            ),
+        }
+    }
 }
 
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.

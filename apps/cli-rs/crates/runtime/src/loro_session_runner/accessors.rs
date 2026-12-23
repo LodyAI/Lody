@@ -657,7 +657,7 @@ impl LoroSessionRunner {
         collect_busy_or_draining_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
     }
 
-    pub(super) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)
+    pub(crate) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
