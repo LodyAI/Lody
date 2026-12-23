@@ -153,6 +153,22 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         None
     }
 
+    /// Performs one authenticated ledger refresh for `workspace_id`, matching TS `refreshLedger`.
+    /// Returns `Err(...)` when the backend cannot answer so callers keep turns pending rather than
+    /// refusing an unknown signer while offline.
+    async fn refresh_ledger(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Returns whether `device_id` belongs to a `Role::Guest` membership in the verified ledger.
+    fn is_device_guest(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _device_id: &[u8; 32],
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     /// Signs a machine-authored `ExecutionIntentV2` (`IntentKind::MachineDerived`) at the live
     /// verified ledger tip using this machine's P-384 signing key. Fails closed by default.
     fn sign_machine_input(
@@ -246,6 +262,7 @@ impl E2eeWorkspaceTrustPort for UnavailableE2eeWorkspaceTrust {
 type RpcSecretSeedMap = BTreeMap<(WorkspaceId, String), Zeroizing<[u8; 32]>>;
 type EpochKeyMap = BTreeMap<(WorkspaceId, u32), Zeroizing<[u8; 32]>>;
 type LocalSigningKeyMap = BTreeMap<WorkspaceId, (Zeroizing<[u8; 48]>, u64, [u8; 32])>;
+type RefreshLedgerHook = Arc<dyn Fn(&WorkspaceId) -> PortResult<()> + Send + Sync>;
 
 /// In-memory [`E2eeWorkspaceTrustPort`] backed by verified E2EE ledger entries,
 /// X-Wing `rpc-secret` v2 seeds, workspace epoch keys, and `MachineSharingV4` policy records.
@@ -253,13 +270,17 @@ type LocalSigningKeyMap = BTreeMap<WorkspaceId, (Zeroizing<[u8; 48]>, u64, [u8; 
 pub struct InMemoryE2eeWorkspaceTrust {
     workspaces: RwLock<BTreeMap<WorkspaceId, E2eeWorkspaceTrustState>>,
     devices: RwLock<BTreeMap<(WorkspaceId, [u8; 32]), E2eeLedgerDeviceRecord>>,
+    guest_devices: RwLock<BTreeSet<(WorkspaceId, [u8; 32])>>,
     local_device_ids: RwLock<BTreeMap<WorkspaceId, [u8; 32]>>,
     local_signing_keys: RwLock<LocalSigningKeyMap>,
     ledger_heads: RwLock<BTreeMap<(WorkspaceId, u64), [u8; 32]>>,
     rpc_secret_seeds: RwLock<RpcSecretSeedMap>,
     epoch_keys: RwLock<EpochKeyMap>,
     sharing_heads: RwLock<BTreeMap<String, MachineSharingReadHeadReply>>,
+    sharing_head_error: RwLock<Option<PortErrorKind>>,
     sharing_versions: RwLock<BTreeMap<(String, u64), MachineSharingV4>>,
+    refresh_calls: std::sync::atomic::AtomicUsize,
+    refresh_hook: RwLock<Option<RefreshLedgerHook>>,
 }
 
 impl InMemoryE2eeWorkspaceTrust {
@@ -275,11 +296,42 @@ impl InMemoryE2eeWorkspaceTrust {
             .insert(state.workspace_id.clone(), state);
     }
 
+    /// Removes the verified trust anchor for `workspace_id` (simulating an unread/locked ledger).
+    pub fn clear_workspace_trust(&self, workspace_id: &WorkspaceId) {
+        self.workspaces.write().remove(workspace_id);
+    }
+
     /// Registers or updates a ledger device entry for `workspace_id`.
     pub fn upsert_device(&self, workspace_id: WorkspaceId, record: E2eeLedgerDeviceRecord) {
         self.devices
             .write()
             .insert((workspace_id, record.device_id), record);
+    }
+
+    /// Marks whether `device_id` belongs to a `Role::Guest` membership.
+    pub fn set_device_guest(&self, workspace_id: WorkspaceId, device_id: [u8; 32], is_guest: bool) {
+        if is_guest {
+            self.guest_devices.write().insert((workspace_id, device_id));
+        } else {
+            self.guest_devices
+                .write()
+                .remove(&(workspace_id, device_id));
+        }
+    }
+
+    /// Installs a hook invoked on `refresh_ledger` calls in tests.
+    pub fn set_refresh_hook(&self, hook: Option<RefreshLedgerHook>) {
+        *self.refresh_hook.write() = hook;
+    }
+
+    /// Returns how many times `refresh_ledger` was called on this trust instance.
+    pub fn refresh_call_count(&self) -> usize {
+        self.refresh_calls.load(Ordering::SeqCst)
+    }
+
+    /// Forces `read_machine_sharing_head` to return an error of `kind` (e.g. `Unavailable`).
+    pub fn set_sharing_head_error(&self, kind: Option<PortErrorKind>) {
+        *self.sharing_head_error.write() = kind;
     }
 
     /// Registers or updates the local machine's active device identifier for `workspace_id`.
@@ -482,6 +534,12 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
         &self,
         scope: &MachineSharingScope,
     ) -> PortResult<MachineSharingReadHeadReply> {
+        if let Some(kind) = *self.sharing_head_error.read() {
+            return Err(PortError::new(
+                kind,
+                "machine sharing head temporarily unavailable",
+            ));
+        }
         let key = scope.resource_key()?;
         Ok(self
             .sharing_heads
@@ -507,6 +565,48 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
                     format!("machine sharing version {revision} not found"),
                 )
             })
+    }
+
+    async fn refresh_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+        let hook = self.refresh_hook.read().clone();
+        if let Some(hook) = hook {
+            return hook(workspace_id);
+        }
+        Ok(())
+    }
+
+    fn is_device_guest(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<bool> {
+        Ok(self
+            .guest_devices
+            .read()
+            .contains(&(workspace_id.clone(), *device_id)))
+    }
+}
+
+/// Typed authorization failure for synced turns and permission responses, preserving
+/// backend-unavailability vs definite sharing/membership denials without string matching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MachineAuthFailure {
+    Unavailable,
+    MachineNotShared,
+    MachineNotMember,
+    SenderNotAuthorized,
+}
+
+fn classify_port_error_to_auth_failure(err: &PortError) -> MachineAuthFailure {
+    if err.disposition() == lody_ports::ErrorDisposition::AuthRevoked {
+        return MachineAuthFailure::MachineNotMember;
+    }
+    match err.kind {
+        PortErrorKind::Unavailable
+        | PortErrorKind::Timeout
+        | PortErrorKind::CapabilityUnavailable => MachineAuthFailure::Unavailable,
+        _ => MachineAuthFailure::SenderNotAuthorized,
     }
 }
 
@@ -781,6 +881,68 @@ impl E2eeRemoteRpcGateway {
         Arc::clone(&self.trust.read())
     }
 
+    /// Authorizes whether `device` (resolved from verified ledger) may run a turn or permission
+    /// response targeting this machine (and optional `local_project_id`), preserving typed denial
+    /// vs backend-unavailability outcomes without string matching.
+    pub(crate) async fn authorize_turn_signer(
+        &self,
+        workspace_id: &WorkspaceId,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        local_project_id: Option<&LocalProjectId>,
+    ) -> Result<MachineExecutionAllowReason, MachineAuthFailure> {
+        if device.revoked || device.is_recovery {
+            return Err(MachineAuthFailure::SenderNotAuthorized);
+        }
+        if device.is_owner {
+            if device.membership_id != trust_state.owner_membership_id {
+                return Err(MachineAuthFailure::SenderNotAuthorized);
+            }
+            return Ok(MachineExecutionAllowReason::Owner);
+        }
+        let trust = self.trust_port();
+        match trust.is_device_guest(workspace_id, &device.device_id) {
+            Ok(true) => return Err(MachineAuthFailure::SenderNotAuthorized),
+            Ok(false) => {}
+            Err(err) => return Err(classify_port_error_to_auth_failure(&err)),
+        }
+        let target = match local_project_id {
+            Some(project_id) => E2eeFeatureTarget::Project {
+                local_project_id: project_id.0.clone(),
+            },
+            None => E2eeFeatureTarget::Machine,
+        };
+        let policy = if local_project_id.is_some() {
+            e2ee_rpc_policy("local-project/control")
+        } else {
+            e2ee_rpc_policy("machine/agent-config")
+        }
+        .ok_or(MachineAuthFailure::Unavailable)?;
+        let ms_scope = MachineSharingScope {
+            workspace_id: workspace_id.clone(),
+            genesis_hash: hex::encode(trust_state.genesis),
+            machine_id: self.machine_id.clone(),
+            owner_membership_id: trust_state.owner_membership_id.clone(),
+            generation: trust_state.generation.clone(),
+        };
+        let effective_clock = EffectiveGatewayClock {
+            inner: self.clock.as_ref(),
+            server_ms: trust.authenticated_wall_clock_ms(),
+        };
+        self.evaluate_machine_sharing_for_project_typed(
+            &trust,
+            trust_state,
+            device,
+            policy,
+            &target,
+            workspace_id,
+            local_project_id.cloned(),
+            &ms_scope,
+            &effective_clock,
+        )
+        .await
+    }
+
     /// Authorizes whether `device` (resolved from verified ledger) may sign schedule declarations
     /// targeting this machine (and optional `local_project_id`).
     pub(crate) async fn authorize_schedule_signer(
@@ -846,6 +1008,47 @@ impl E2eeRemoteRpcGateway {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn evaluate_machine_sharing_for_project_typed(
+        &self,
+        trust: &Arc<dyn E2eeWorkspaceTrustPort>,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        policy: E2eeRpcPolicy,
+        target: &E2eeFeatureTarget,
+        workspace_id: &WorkspaceId,
+        local_project_id: Option<LocalProjectId>,
+        ms_scope: &MachineSharingScope,
+        effective_clock: &EffectiveGatewayClock<'_>,
+    ) -> Result<MachineExecutionAllowReason, MachineAuthFailure> {
+        let decision = self
+            .evaluate_machine_sharing_decision(
+                trust,
+                trust_state,
+                device,
+                policy,
+                target,
+                workspace_id,
+                local_project_id,
+                ms_scope,
+                effective_clock,
+            )
+            .await
+            .map_err(|err| classify_port_error_to_auth_failure(&err))?;
+        match decision {
+            MachineExecutionDecision::Allowed { reason } => Ok(reason),
+            MachineExecutionDecision::Denied {
+                reason: MachineExecutionDenialReason::PolicyUnavailable,
+            } => Err(MachineAuthFailure::Unavailable),
+            MachineExecutionDecision::Denied {
+                reason:
+                    MachineExecutionDenialReason::MachineNotShared
+                    | MachineExecutionDenialReason::ProjectNotShared,
+            } => Err(MachineAuthFailure::MachineNotShared),
+            MachineExecutionDecision::Denied { .. } => Err(MachineAuthFailure::SenderNotAuthorized),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_machine_sharing_for_project(
         &self,
         trust: &Arc<dyn E2eeWorkspaceTrustPort>,
@@ -858,6 +1061,41 @@ impl E2eeRemoteRpcGateway {
         ms_scope: &MachineSharingScope,
         effective_clock: &EffectiveGatewayClock<'_>,
     ) -> PortResult<MachineExecutionAllowReason> {
+        match self
+            .evaluate_machine_sharing_decision(
+                trust,
+                trust_state,
+                device,
+                policy,
+                target,
+                workspace_id,
+                local_project_id,
+                ms_scope,
+                effective_clock,
+            )
+            .await?
+        {
+            MachineExecutionDecision::Allowed { reason } => Ok(reason),
+            MachineExecutionDecision::Denied { reason } => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                format!("machine sharing denied remote E2EE RPC: {reason:?}"),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_machine_sharing_decision(
+        &self,
+        trust: &Arc<dyn E2eeWorkspaceTrustPort>,
+        trust_state: &E2eeWorkspaceTrustState,
+        device: &E2eeLedgerDeviceRecord,
+        policy: E2eeRpcPolicy,
+        target: &E2eeFeatureTarget,
+        workspace_id: &WorkspaceId,
+        local_project_id: Option<LocalProjectId>,
+        ms_scope: &MachineSharingScope,
+        effective_clock: &EffectiveGatewayClock<'_>,
+    ) -> PortResult<MachineExecutionDecision> {
         let cached_decision = {
             let host = self.machine_sharing.lock();
             host.authorize_from_cache(
@@ -886,6 +1124,11 @@ impl E2eeRemoteRpcGateway {
                     let mut host = self.machine_sharing.lock();
                     host.plan_read_from_head(ms_scope, &reply)?
                 };
+                if plan.is_none() && matches!(reply, MachineSharingReadHeadReply::Absent) {
+                    return Ok(MachineExecutionDecision::Denied {
+                        reason: MachineExecutionDenialReason::MachineNotShared,
+                    });
+                }
                 if let Some(plan) = plan {
                     let original = match plan {
                         OriginalFetchPlan::UsePinnedOriginal(orig)
@@ -968,7 +1211,9 @@ impl E2eeRemoteRpcGateway {
         };
 
         match final_decision {
-            MachineExecutionDecision::Allowed { reason } => Ok(reason),
+            MachineExecutionDecision::Allowed { reason } => {
+                Ok(MachineExecutionDecision::Allowed { reason })
+            }
             MachineExecutionDecision::Denied { reason } => {
                 if policy.scope == E2eeRpcScope::SessionRead
                     && let E2eeFeatureTarget::SessionRead { session_id } = target
@@ -992,13 +1237,12 @@ impl E2eeRemoteRpcGateway {
                             &device.user_id,
                         )
                     {
-                        return Ok(MachineExecutionAllowReason::Team);
+                        return Ok(MachineExecutionDecision::Allowed {
+                            reason: MachineExecutionAllowReason::Team,
+                        });
                     }
                 }
-                Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!("machine sharing denied remote E2EE RPC: {reason:?}"),
-                ))
+                Ok(MachineExecutionDecision::Denied { reason })
             }
         }
     }
@@ -2090,861 +2334,5 @@ fn extract_derived_root_claim(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::workspace::FleetWorkspaceTable;
-    use lody_agent::UnavailableSorbetControl;
-    use lody_core::{
-        MACHINE_SHARING_V4_DOMAIN, MACHINE_SHARING_V4_VERSION, MachineSharingOuterEnvelope,
-        seal_machine_sharing_frame_v1_with_nonce,
-    };
-    use lody_engine::{LoroEngineHub, RepoEngineClient};
-    use lody_ports::{DataPlaneDelta, DataPlaneRoom, VirtualClock};
-    use loro_e2ee_core::content::CONTENT_NONCE_BYTES;
-    use loro_e2ee_core::pq_sig::{
-        RND_LEN, composite_sign, derive_control_public_key, derive_device_id,
-        derive_device_p384_key, ed25519_public_key,
-    };
-    use loro_e2ee_core::xwing_hpke::derive_public_key as xwing_derive_pk;
-    use sha2::{Digest, Sha256};
-
-    struct TestKeys {
-        seed: [u8; 32],
-        device_id: [u8; 32],
-        signing_pk: Vec<u8>,
-        ctrl_pk: Vec<u8>,
-        enc_pk: Vec<u8>,
-        tr_pk: Vec<u8>,
-    }
-
-    fn make_test_keys(byte: u8) -> TestKeys {
-        let profile = ProtocolProfile::lody_v1();
-        let seed = [byte; 32];
-        let enc_seed = [byte.wrapping_add(0x40); 32];
-        let tr_seed = [byte.wrapping_add(0x80); 32];
-        let ctrl_pk = derive_control_public_key(&seed, &profile);
-        let p384 = derive_device_p384_key(&seed, &profile);
-        let enc_pk = xwing_derive_pk(&enc_seed).expect("xwing pk");
-        let tr_pk = ed25519_public_key(&tr_seed);
-        let device_id = derive_device_id(&profile, &ctrl_pk, p384.public_key(), &enc_pk, &tr_pk);
-        TestKeys {
-            seed,
-            device_id,
-            signing_pk: p384.public_key().to_vec(),
-            ctrl_pk: ctrl_pk.to_vec(),
-            enc_pk: enc_pk.to_vec(),
-            tr_pk: tr_pk.to_vec(),
-        }
-    }
-
-    fn build_policy_envelope(
-        owner: &TestKeys,
-        scope: &MachineSharingScope,
-        shared_with_team: bool,
-    ) -> MachineSharingOuterEnvelope {
-        let profile = ProtocolProfile::lody_v1();
-        let req_id = hex::encode([0x1Au8; 16]);
-        let body = MachineSharingPolicyBody {
-            scope: scope.clone(),
-            revision: 1,
-            previous_digest: None,
-            shared_with_team,
-            projects: Vec::new(),
-            signer: hex::encode(owner.device_id),
-            issued_at: 1_760_000_000_001,
-            request_id: req_id,
-            sessions: Vec::new(),
-        };
-        let policy_bytes = body.encode_cbor().expect("encode policy");
-        let sig = composite_sign(
-            &owner.seed,
-            &profile,
-            &[0u8; RND_LEN],
-            MACHINE_SHARING_V4_DOMAIN,
-            &policy_bytes,
-        )
-        .expect("composite sign");
-        MachineSharingOuterEnvelope {
-            policy_bytes,
-            control_public_key: owner.ctrl_pk.clone(),
-            device_signing_public_key: owner.signing_pk.clone(),
-            encryption_public_key: owner.enc_pk.clone(),
-            transport_public_key: owner.tr_pk.clone(),
-            composite_signature: sig.to_vec(),
-        }
-    }
-
-    struct TestContext {
-        gateway: E2eeRemoteRpcGateway,
-        trust: Arc<InMemoryE2eeWorkspaceTrust>,
-        ws: WorkspaceId,
-        machine: MachineId,
-        genesis: [u8; 32],
-        owner_mem: String,
-        generation: String,
-        owner: TestKeys,
-        member: TestKeys,
-        ledger_head: [u8; 32],
-    }
-
-    fn setup_gateway() -> TestContext {
-        let ws = WorkspaceId("ws-gw-test".to_string());
-        let machine = MachineId("m-gw-test".to_string());
-        let genesis = [0x11u8; 32];
-        let owner_mem = hex::encode([0x22u8; 16]);
-        let member_mem = hex::encode([0x33u8; 16]);
-        let generation = hex::encode([0xAAu8; 32]);
-        let owner = make_test_keys(0x01);
-        let member = make_test_keys(0x02);
-        let ledger_head = [0x77u8; 32];
-
-        let hub = LoroEngineHub::in_memory(machine.clone());
-        hub.configure_workspace_e2ee(&ws, genesis, [0x09u8; 32], &[])
-            .expect("configure workspace e2ee");
-        let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
-
-        let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
-        trust.set_workspace_trust(E2eeWorkspaceTrustState {
-            workspace_id: ws.clone(),
-            genesis,
-            owner_membership_id: owner_mem.clone(),
-            generation: generation.clone(),
-            protocol_profile: ProtocolProfile::lody_v1(),
-        });
-        trust.upsert_device(
-            ws.clone(),
-            E2eeLedgerDeviceRecord {
-                device_id: owner.device_id,
-                membership_id: owner_mem.clone(),
-                user_id: UserId("u-owner".to_string()),
-                is_owner: true,
-                is_recovery: false,
-                revoked: false,
-                signing_public_key: owner.signing_pk.clone(),
-            },
-        );
-        trust.upsert_device(
-            ws.clone(),
-            E2eeLedgerDeviceRecord {
-                device_id: member.device_id,
-                membership_id: member_mem,
-                user_id: UserId("u-member".to_string()),
-                is_owner: false,
-                is_recovery: false,
-                revoked: false,
-                signing_public_key: member.signing_pk.clone(),
-            },
-        );
-        trust.insert_ledger_head(ws.clone(), 1, ledger_head);
-        trust.insert_epoch_key(ws.clone(), 1, Zeroizing::new([0x42u8; 32]));
-
-        let mut seed_flock =
-            flock::Flock::create(flock::FormatConfig::v1(), "seed").expect("flock");
-        seed_flock
-            .put(
-                vec![json!("agentConfig"), json!("cfg-sorbet-gw")],
-                json!({
-                    "id": "cfg-sorbet-gw",
-                    "machineId": machine.0,
-                    "cliType": "builtin",
-                    "agentType": "sorbet",
-                    "name": "Sorbet",
-                }),
-                None,
-            )
-            .expect("put sorbet config");
-        let seed_bundle = seed_flock.export_json(None, None, None);
-        hub.import_room_delta(
-            &ws,
-            &DataPlaneRoom::FlockDoc {
-                flock_doc_id: format!("{}:mf:{}", ws.0, machine.0),
-            },
-            DataPlaneDelta::FlockJson {
-                bundle: serde_json::to_value(&seed_bundle).expect("flock json"),
-            },
-        )
-        .expect("import sorbet flock");
-
-        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
-        let data_plane = Arc::new(RwLock::new(Some(hub as Arc<dyn DataPlaneSyncPort>)));
-        let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
-        let push_sink = Arc::new(RwLock::new(None));
-        let mirror_sink = Arc::new(DaemonStoreMirrorSink::new(
-            machine.clone(),
-            Arc::clone(&clock),
-            workspaces,
-            Arc::clone(&data_plane),
-            push_sink,
-        ));
-        let gateway = E2eeRemoteRpcGateway::new(
-            machine.clone(),
-            clock,
-            engine,
-            data_plane,
-            Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>,
-            Arc::new(UnavailableSorbetControl),
-            mirror_sink,
-        );
-        TestContext {
-            gateway,
-            trust,
-            ws,
-            machine,
-            genesis,
-            owner_mem,
-            generation,
-            owner,
-            member,
-            ledger_head,
-        }
-    }
-
-    fn publish_active_v4(
-        ctx: &TestContext,
-        scope: &MachineSharingScope,
-        shared_with_team: bool,
-        use_content_v1: bool,
-    ) {
-        let profile = ProtocolProfile::lody_v1();
-        let outer = build_policy_envelope(&ctx.owner, scope, shared_with_team);
-        let frame = if use_content_v1 {
-            let p384 = derive_device_p384_key(&ctx.owner.seed, &profile);
-            seal_machine_sharing_frame_v1_with_nonce(
-                scope,
-                1,
-                &[0x42u8; 32],
-                &ctx.owner.device_id,
-                p384.private_scalar().as_slice(),
-                &outer,
-                &[0x51u8; CONTENT_NONCE_BYTES],
-            )
-            .expect("seal content-v1")
-        } else {
-            outer.encode_cbor().expect("raw cbor")
-        };
-        let digest = hex::encode(Sha256::digest(&frame));
-        let orig = MachineSharingV4 {
-            version: MACHINE_SHARING_V4_VERSION,
-            scope: scope.clone(),
-            revision: 1,
-            digest: digest.clone(),
-            previous_digest: None,
-            request_id: hex::encode([0x1Au8; 16]),
-            frame_hex: hex::encode(&frame),
-        };
-        ctx.trust
-            .set_machine_sharing_head(
-                scope,
-                MachineSharingReadHeadReply::Active {
-                    scope: scope.clone(),
-                    revision: 1,
-                    digest,
-                    inline_version: Some(Box::new(orig)),
-                },
-            )
-            .expect("publish active head");
-        ctx.gateway.invalidate_machine_sharing_cache();
-    }
-
-    #[tokio::test]
-    async fn machine_sharing_v4_rejects_raw_cbor_and_accepts_content_v1_envelope() {
-        let ctx = setup_gateway();
-        let scope = MachineSharingScope {
-            workspace_id: ctx.ws.clone(),
-            genesis_hash: hex::encode(ctx.genesis),
-            machine_id: ctx.machine.clone(),
-            owner_membership_id: ctx.owner_mem.clone(),
-            generation: ctx.generation.clone(),
-        };
-        publish_active_v4(&ctx, &scope, true, false);
-
-        // Plaintext CBOR without outer content-v1 encryption must fail closed.
-        let err = ctx
-            .gateway
-            .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                workspace_id: ctx.ws.clone(),
-                machine_id: ctx.machine.clone(),
-                request_id: "req-raw-cbor".to_string(),
-                method: "machine/ping".to_string(),
-                params: json!({}),
-                requester_device_id_hex: hex::encode(ctx.member.device_id),
-                e2ee_intent: None,
-            })
-            .await
-            .expect_err("raw CBOR frame_hex must be rejected");
-        assert_eq!(err.kind, PortErrorKind::Unauthorized);
-
-        // content-v1 sealed frame succeeds and authorizes Team sharing on machine/ping.
-        publish_active_v4(&ctx, &scope, true, true);
-        let auth = ctx
-            .gateway
-            .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                workspace_id: ctx.ws.clone(),
-                machine_id: ctx.machine.clone(),
-                request_id: "req-content-v1".to_string(),
-                method: "machine/ping".to_string(),
-                params: json!({}),
-                requester_device_id_hex: hex::encode(ctx.member.device_id),
-                e2ee_intent: None,
-            })
-            .await
-            .expect("content-v1 MachineSharingV4 succeeds");
-        assert_eq!(auth.sharing_reason, MachineExecutionAllowReason::Team);
-
-        let member_write = RemoteE2eeRpcEnvelope {
-            workspace_id: ctx.ws.clone(),
-            machine_id: ctx.machine.clone(),
-            request_id: "req-team-write".to_string(),
-            method: "code-collab/save-text".to_string(),
-            params: json!({"sessionId": "shared"}),
-            requester_device_id_hex: hex::encode(ctx.member.device_id),
-            e2ee_intent: None,
-        };
-        let denied = ctx
-            .gateway
-            .authorize_request_with_replay_async(&member_write, RpcAdmission::JournaledFeature)
-            .await
-            .expect_err("team sharing cannot authorize a machine-wide write");
-        assert_eq!(denied.kind, PortErrorKind::Forbidden);
-        let unknown_session = RemoteE2eeRpcEnvelope {
-            method: "session/preview-status".to_string(),
-            ..member_write
-        };
-        let denied = ctx
-            .gateway
-            .authorize_request_with_replay_async(&unknown_session, RpcAdmission::JournaledFeature)
-            .await
-            .expect_err("a missing session cannot inherit a team-wide grant");
-        assert_eq!(denied.kind, PortErrorKind::Forbidden);
-    }
-
-    #[tokio::test]
-    async fn sorbet_and_agent_config_require_owner_auth_and_reject_team_sharing() {
-        let ctx = setup_gateway();
-        let profile = ProtocolProfile::lody_v1();
-        let scope = MachineSharingScope {
-            workspace_id: ctx.ws.clone(),
-            genesis_hash: hex::encode(ctx.genesis),
-            machine_id: ctx.machine.clone(),
-            owner_membership_id: ctx.owner_mem.clone(),
-            generation: ctx.generation.clone(),
-        };
-        publish_active_v4(&ctx, &scope, true, true);
-
-        let sign_for = |keys: &TestKeys, req_id: &str, method: &str, params: &Value| {
-            let content_digest = canonical_intent_digest(&json!({
-                "v": 1,
-                "method": method,
-                "params": params,
-            }))
-            .expect("digest");
-            ExecutionIntentSubject {
-                kind: IntentKind::MemberMessage,
-                genesis: ctx.genesis,
-                workspace_id: ctx.ws.0.clone(),
-                target_machine_id: ctx.machine.0.clone(),
-                scope: ctx.machine.0.clone(),
-                message_id: req_id.to_string(),
-                content_digest,
-                ledger_position: 1,
-                ledger_head: ctx.ledger_head,
-            }
-            .sign_record_with_device_seed(&keys.seed, keys.device_id, &profile)
-            .expect("sign intent")
-            .encode_base64url()
-            .expect("encode")
-        };
-
-        let sorbet_methods = [
-            (
-                "sorbet/credentials-list",
-                json!({ "configId": "cfg-sorbet-gw" }),
-            ),
-            (
-                "sorbet/credentials-logout",
-                json!({ "configId": "cfg-sorbet-gw", "providerId": "anthropic" }),
-            ),
-            (
-                "sorbet/providers-list",
-                json!({ "configId": "cfg-sorbet-gw" }),
-            ),
-            (
-                "sorbet/providers-create",
-                json!({ "configId": "cfg-sorbet-gw", "provider": { "name": "P", "protocol": "openai-responses", "baseUrl": "http://127.0.0.1", "models": [] } }),
-            ),
-            (
-                "sorbet/providers-update",
-                json!({ "configId": "cfg-sorbet-gw", "providerId": "p1", "provider": { "name": "P2", "protocol": "openai-responses", "baseUrl": "http://127.0.0.1" } }),
-            ),
-            (
-                "sorbet/providers-delete",
-                json!({ "configId": "cfg-sorbet-gw", "providerId": "p1" }),
-            ),
-            (
-                "sorbet/providers-refresh",
-                json!({ "configId": "cfg-sorbet-gw" }),
-            ),
-            ("sorbet/models-list", json!({ "configId": "cfg-sorbet-gw" })),
-            ("sorbet/host-settings-get", json!({})),
-            ("sorbet/host-settings-update", json!({ "patch": {} })),
-            (
-                "machine/agent-config",
-                json!({ "action": "prepare", "exchangeId": "ex-1" }),
-            ),
-        ];
-
-        for (idx, (method, params)) in sorbet_methods.iter().enumerate() {
-            let rid = format!("req-team-deny-{idx}");
-            let intent = sign_for(&ctx.member, &rid, method, params);
-            let err = ctx
-                .gateway
-                .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                    workspace_id: ctx.ws.clone(),
-                    machine_id: ctx.machine.clone(),
-                    request_id: rid,
-                    method: (*method).to_string(),
-                    params: params.clone(),
-                    requester_device_id_hex: hex::encode(ctx.member.device_id),
-                    e2ee_intent: Some(intent),
-                })
-                .await
-                .expect_err("non-owner team member must be rejected for sorbet/agent-config");
-            assert_eq!(err.kind, PortErrorKind::Forbidden, "method={method}");
-
-            let owner_rid = format!("req-owner-allow-{idx}");
-            if method.starts_with("sorbet/") {
-                let missing = ctx
-                    .gateway
-                    .authorize_request_with_replay_async(
-                        &RemoteE2eeRpcEnvelope {
-                            workspace_id: ctx.ws.clone(),
-                            machine_id: ctx.machine.clone(),
-                            request_id: owner_rid.clone(),
-                            method: (*method).to_string(),
-                            params: params.clone(),
-                            requester_device_id_hex: hex::encode(ctx.owner.device_id),
-                            e2ee_intent: None,
-                        },
-                        RpcAdmission::JournaledFeature,
-                    )
-                    .await
-                    .expect_err("feature framing cannot bypass Sorbet intent verification");
-                assert_eq!(missing.kind, PortErrorKind::Unauthorized, "method={method}");
-            }
-            let owner_intent = sign_for(&ctx.owner, &owner_rid, method, params);
-            let ok = ctx
-                .gateway
-                .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                    workspace_id: ctx.ws.clone(),
-                    machine_id: ctx.machine.clone(),
-                    request_id: owner_rid,
-                    method: (*method).to_string(),
-                    params: params.clone(),
-                    requester_device_id_hex: hex::encode(ctx.owner.device_id),
-                    e2ee_intent: Some(owner_intent),
-                })
-                .await
-                .expect("owner succeeds");
-            assert_eq!(ok.sharing_reason, MachineExecutionAllowReason::Owner);
-            assert!(ok.caller_is_owner);
-        }
-    }
-
-    #[tokio::test]
-    async fn a2_machine_write_methods_require_owner_auth_and_reject_team_sharing() {
-        let ctx = setup_gateway();
-        let profile = ProtocolProfile::lody_v1();
-        let scope = MachineSharingScope {
-            workspace_id: ctx.ws.clone(),
-            genesis_hash: hex::encode(ctx.genesis),
-            machine_id: ctx.machine.clone(),
-            owner_membership_id: ctx.owner_mem.clone(),
-            generation: ctx.generation.clone(),
-        };
-        publish_active_v4(&ctx, &scope, true, true);
-
-        let sign_for = |keys: &TestKeys, req_id: &str, method: &str, params: &Value| {
-            let content_digest = canonical_intent_digest(&json!({
-                "v": 1,
-                "method": method,
-                "params": params,
-            }))
-            .expect("digest");
-            ExecutionIntentSubject {
-                kind: IntentKind::MemberMessage,
-                genesis: ctx.genesis,
-                workspace_id: ctx.ws.0.clone(),
-                target_machine_id: ctx.machine.0.clone(),
-                scope: ctx.machine.0.clone(),
-                message_id: req_id.to_string(),
-                content_digest,
-                ledger_position: 1,
-                ledger_head: ctx.ledger_head,
-            }
-            .sign_record_with_device_seed(&keys.seed, keys.device_id, &profile)
-            .expect("sign intent")
-            .encode_base64url()
-            .expect("encode")
-        };
-
-        let owner_only = [
-            (
-                "local-project/control",
-                json!({ "request": { "type": "local-project/list-roots" } }),
-            ),
-            (
-                "machine/acp-binary-install",
-                json!({ "agentType": "claude" }),
-            ),
-            (
-                "machine/agent-config",
-                json!({ "action": "prepare", "exchangeId": "ex-a2-1" }),
-            ),
-        ];
-
-        for (idx, (method, params)) in owner_only.iter().enumerate() {
-            let rid = format!("req-a2-team-deny-{idx}");
-            let intent = sign_for(&ctx.member, &rid, method, params);
-            let err = ctx
-                .gateway
-                .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                    workspace_id: ctx.ws.clone(),
-                    machine_id: ctx.machine.clone(),
-                    request_id: rid.clone(),
-                    method: (*method).to_string(),
-                    params: params.clone(),
-                    requester_device_id_hex: hex::encode(ctx.member.device_id),
-                    e2ee_intent: Some(intent),
-                })
-                .await
-                .expect_err("non-owner team member must be rejected for machine-write methods");
-            assert_eq!(err.kind, PortErrorKind::Forbidden, "method={method}");
-
-            let owner_rid = format!("req-a2-owner-allow-{idx}");
-            let owner_intent = sign_for(&ctx.owner, &owner_rid, method, params);
-            let ok = ctx
-                .gateway
-                .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                    workspace_id: ctx.ws.clone(),
-                    machine_id: ctx.machine.clone(),
-                    request_id: owner_rid,
-                    method: (*method).to_string(),
-                    params: params.clone(),
-                    requester_device_id_hex: hex::encode(ctx.owner.device_id),
-                    e2ee_intent: Some(owner_intent),
-                })
-                .await
-                .expect("owner succeeds on machine-write method");
-            assert_eq!(ok.sharing_reason, MachineExecutionAllowReason::Owner);
-            assert!(ok.caller_is_owner);
-        }
-
-        // Team-shared member CAN call machine-read (`machine/acp-binary-status`),
-        // is rejected on unshared project/session targets (`ProjectNotShared` / unknown session),
-        // and the owner is allowed on those project reads.
-        let status_auth = ctx
-            .gateway
-            .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                workspace_id: ctx.ws.clone(),
-                machine_id: ctx.machine.clone(),
-                request_id: "req-a2-team-read-status".to_string(),
-                method: "machine/acp-binary-status".to_string(),
-                params: json!({ "agentType": "claude" }),
-                requester_device_id_hex: hex::encode(ctx.member.device_id),
-                e2ee_intent: None,
-            })
-            .await
-            .expect("shared team member allowed on machine/acp-binary-status");
-        assert_eq!(
-            status_auth.sharing_reason,
-            MachineExecutionAllowReason::Team
-        );
-        assert!(!status_auth.caller_is_owner);
-
-        for (idx, (method, params)) in [
-            (
-                "local-project/git-state",
-                json!({ "localProjectId": "proj-unshared", "requestedByUserId": "u-member" }),
-            ),
-            (
-                "local-project/list-branches",
-                json!({ "localProjectId": "proj-unshared", "requestedByUserId": "u-member" }),
-            ),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let denied = ctx
-                .gateway
-                .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                    workspace_id: ctx.ws.clone(),
-                    machine_id: ctx.machine.clone(),
-                    request_id: format!("req-a2-team-unshared-proj-{idx}"),
-                    method: (*method).to_string(),
-                    params: params.clone(),
-                    requester_device_id_hex: hex::encode(ctx.member.device_id),
-                    e2ee_intent: None,
-                })
-                .await
-                .expect_err("team member cannot read unshared project");
-            assert_eq!(denied.kind, PortErrorKind::Forbidden, "method={method}");
-
-            let owner_ok = ctx
-                .gateway
-                .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                    workspace_id: ctx.ws.clone(),
-                    machine_id: ctx.machine.clone(),
-                    request_id: format!("req-a2-owner-proj-{idx}"),
-                    method: (*method).to_string(),
-                    params: params.clone(),
-                    requester_device_id_hex: hex::encode(ctx.owner.device_id),
-                    e2ee_intent: None,
-                })
-                .await
-                .expect("owner allowed on project read");
-            assert_eq!(owner_ok.sharing_reason, MachineExecutionAllowReason::Owner);
-            assert!(owner_ok.caller_is_owner);
-        }
-
-        let goal_params = json!({
-            "sessionId": "unknown-session",
-            "action": "clear",
-            "userId": "u-member"
-        });
-        let goal_rid = "req-a2-team-goal-unshared";
-        let goal_digest = canonical_intent_digest(&json!({
-            "v": 1,
-            "method": "session/goal",
-            "params": &goal_params,
-        }))
-        .expect("digest");
-        let goal_intent = ExecutionIntentSubject {
-            kind: IntentKind::MemberMessage,
-            genesis: ctx.genesis,
-            workspace_id: ctx.ws.0.clone(),
-            target_machine_id: ctx.machine.0.clone(),
-            scope: "unknown-session".to_string(),
-            message_id: goal_rid.to_string(),
-            content_digest: goal_digest,
-            ledger_position: 1,
-            ledger_head: ctx.ledger_head,
-        }
-        .sign_record_with_device_seed(&ctx.member.seed, ctx.member.device_id, &profile)
-        .expect("sign intent")
-        .encode_base64url()
-        .expect("encode");
-        let denied_goal = ctx
-            .gateway
-            .authorize_request_async(&RemoteE2eeRpcEnvelope {
-                workspace_id: ctx.ws.clone(),
-                machine_id: ctx.machine.clone(),
-                request_id: goal_rid.to_string(),
-                method: "session/goal".to_string(),
-                params: goal_params,
-                requester_device_id_hex: hex::encode(ctx.member.device_id),
-                e2ee_intent: Some(goal_intent),
-            })
-            .await
-            .expect_err("team member cannot control unshared session goal");
-        assert_eq!(denied_goal.kind, PortErrorKind::Forbidden);
-    }
-
-    #[tokio::test]
-    async fn x04_signed_write_request_replay_is_rejected_and_cache_is_bounded() {
-        let ctx = setup_gateway();
-        let profile = ProtocolProfile::lody_v1();
-        let scope = MachineSharingScope {
-            workspace_id: ctx.ws.clone(),
-            genesis_hash: hex::encode(ctx.genesis),
-            machine_id: ctx.machine.clone(),
-            owner_membership_id: ctx.owner_mem.clone(),
-            generation: ctx.generation.clone(),
-        };
-        publish_active_v4(&ctx, &scope, false, true);
-
-        let method = "sorbet/host-settings-update";
-        let params = json!({ "patch": { "foo": "bar" } });
-        let content_digest = canonical_intent_digest(&json!({
-            "v": 1,
-            "method": method,
-            "params": params,
-        }))
-        .expect("digest");
-        let intent = ExecutionIntentSubject {
-            kind: IntentKind::MemberMessage,
-            genesis: ctx.genesis,
-            workspace_id: ctx.ws.0.clone(),
-            target_machine_id: ctx.machine.0.clone(),
-            scope: ctx.machine.0.clone(),
-            message_id: "req-replay-1".to_string(),
-            content_digest,
-            ledger_position: 1,
-            ledger_head: ctx.ledger_head,
-        }
-        .sign_record_with_device_seed(&ctx.owner.seed, ctx.owner.device_id, &profile)
-        .expect("sign intent")
-        .encode_base64url()
-        .expect("encode");
-
-        let env = RemoteE2eeRpcEnvelope {
-            workspace_id: ctx.ws.clone(),
-            machine_id: ctx.machine.clone(),
-            request_id: "req-replay-1".to_string(),
-            method: method.to_string(),
-            params,
-            requester_device_id_hex: hex::encode(ctx.owner.device_id),
-            e2ee_intent: Some(intent),
-        };
-
-        assert!(ctx.gateway.authorize_request_async(&env).await.is_ok());
-        let replay_err = ctx
-            .gateway
-            .authorize_request_async(&env)
-            .await
-            .expect_err("replayed signed write request must fail closed");
-        assert_eq!(replay_err.kind, PortErrorKind::Conflict);
-
-        // Verify replay cache stays bounded at REPLAY_CACHE_CAPACITY (4096) and evicts FIFO.
-        let mut cache = SignedRequestReplayCache::default();
-        for i in 0..(REPLAY_CACHE_CAPACITY + 5) {
-            cache
-                .record_or_reject(&ctx.ws, ctx.owner.device_id, &format!("req-{i}"))
-                .expect("unique request accepted");
-        }
-        assert_eq!(cache.seen.len(), REPLAY_CACHE_CAPACITY);
-        assert_eq!(cache.order.len(), REPLAY_CACHE_CAPACITY);
-        // Most recent entries remain deduplicated.
-        let dup = cache
-            .record_or_reject(
-                &ctx.ws,
-                ctx.owner.device_id,
-                &format!("req-{}", REPLAY_CACHE_CAPACITY + 4),
-            )
-            .expect_err("recent entry must still reject replay");
-        assert_eq!(dup.kind, PortErrorKind::Conflict);
-    }
-
-    #[tokio::test]
-    async fn session_dispatch_turn_requires_zero_deadline_on_journaled_direct_and_rejects_feature_and_direct()
-     {
-        let ctx = setup_gateway();
-        let profile = ProtocolProfile::lody_v1();
-        let scope = MachineSharingScope {
-            workspace_id: ctx.ws.clone(),
-            genesis_hash: hex::encode(ctx.genesis),
-            machine_id: ctx.machine.clone(),
-            owner_membership_id: ctx.owner_mem.clone(),
-            generation: ctx.generation.clone(),
-        };
-        publish_active_v4(&ctx, &scope, false, true);
-        let journal = RealtimeJournal::new(Arc::new(InMemoryRealtimeJournalStore::new()));
-        let input_config = json!({
-            "cliType": "builtin",
-            "agentType": "claude",
-            "prompt": "Run task",
-            "inputBlocks": [{ "type": "text", "text": "Run task" }],
-        });
-        let turn_id = "turn-dispatch-g3-1";
-        let sid = "sess-dispatch-g3-1";
-        let canon_str =
-            crate::turn_execution_content::turn_execution_content(&input_config).unwrap();
-        let canon_val: Value = serde_json::from_str(&canon_str).unwrap();
-        let content_digest = canonical_intent_digest(&canon_val).unwrap();
-        let intent = ExecutionIntentSubject {
-            kind: IntentKind::MemberMessage,
-            genesis: ctx.genesis,
-            workspace_id: ctx.ws.0.clone(),
-            target_machine_id: ctx.machine.0.clone(),
-            scope: sid.to_string(),
-            message_id: turn_id.to_string(),
-            content_digest,
-            ledger_position: 1,
-            ledger_head: ctx.ledger_head,
-        }
-        .sign_record_with_device_seed(&ctx.owner.seed, ctx.owner.device_id, &profile)
-        .unwrap()
-        .encode_base64url()
-        .unwrap();
-
-        let make_env = |req_id: &str, e2ee_intent: Option<String>| RemoteE2eeRpcEnvelope {
-            workspace_id: ctx.ws.clone(),
-            machine_id: ctx.machine.clone(),
-            request_id: req_id.to_string(),
-            method: "session/dispatch-turn".to_string(),
-            params: json!({
-                "sessionId": sid,
-                "userTurnId": turn_id,
-                "userId": "user-1",
-                "timestamp": "2026-12-17T00:00:00.000Z",
-                "inputConfig": input_config,
-            }),
-            requester_device_id_hex: hex::encode(ctx.owner.device_id),
-            e2ee_intent,
-        };
-        let make_jreq = |req_id: &str, expires_at_ms: u64| RealtimeJournalRequest {
-            key: RealtimeRequestKey {
-                genesis: ctx.genesis,
-                workspace_id: ctx.ws.clone(),
-                target_machine_id: ctx.machine.0.clone(),
-                request_id: req_id.to_string(),
-            },
-            requester_device_id: ctx.owner.device_id,
-            expires_at_ms,
-            encrypted_frame: vec![1, 2, 3],
-        };
-
-        // Direct (non-journaled) stays Forbidden.
-        let direct_err = ctx
-            .gateway
-            .authorize_request_async(&make_env("req-dt-direct", Some(intent.clone())))
-            .await
-            .expect_err("direct non-journaled must forbid session/dispatch-turn");
-        assert_eq!(direct_err.kind, PortErrorKind::Forbidden);
-
-        // JournaledFeature stays Forbidden.
-        let feat_err = ctx
-            .gateway
-            .authorize_and_execute_idempotent_async(
-                JournaledRpc::Feature(make_env("req-dt-feat", Some(intent.clone()))),
-                &journal,
-                make_jreq("req-dt-feat", 1_760_060_000_000),
-                1_760_000_000_000,
-                None,
-                |_, _| async { Ok(vec![9]) },
-            )
-            .await
-            .expect_err("feature lane must forbid session/dispatch-turn");
-        assert_eq!(feat_err.kind, PortErrorKind::Forbidden);
-
-        // JournaledDirect with non-zero expiresAt is rejected with Conflict (e2ee_rpc_expiry).
-        let exp_err = ctx
-            .gateway
-            .authorize_and_execute_idempotent_async(
-                JournaledRpc::Direct(make_env("req-dt-exp", Some(intent.clone()))),
-                &journal,
-                make_jreq("req-dt-exp", 1_760_060_000_000),
-                1_760_000_000_000,
-                None,
-                |_, _| async { Ok(vec![9]) },
-            )
-            .await
-            .expect_err("non-zero deadline must be rejected");
-        assert_eq!(exp_err.kind, PortErrorKind::Conflict);
-        assert_eq!(exp_err.message, "e2ee_rpc_expiry");
-
-        // JournaledDirect with expiresAt == 0 succeeds.
-        let ok = ctx
-            .gateway
-            .authorize_and_execute_idempotent_async(
-                JournaledRpc::Direct(make_env("req-dt-ok", Some(intent))),
-                &journal,
-                make_jreq("req-dt-ok", 0),
-                1_760_000_000_000,
-                None,
-                |_, _| async { Ok(vec![0xAA, 0xBB]) },
-            )
-            .await
-            .expect("zero deadline dispatch must succeed");
-        assert_eq!(ok, vec![0xAA, 0xBB]);
-    }
-}
+#[path = "e2ee_gateway_tests.rs"]
+mod tests;

@@ -498,9 +498,55 @@ impl LoroSessionRunner {
             }
             (owners, guard.is_roost)
         };
+        let encrypted = self.is_workspace_encrypted(workspace_id);
+        let gateway = if encrypted {
+            self.e2ee_gateway
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+        } else {
+            None
+        };
+        let meta_fields = if encrypted {
+            let dp = Arc::clone(&self.data_plane);
+            let ws = workspace_id.clone();
+            let sid = session_id.to_owned();
+            tokio::task::spawn_blocking(move || dp.read_session_meta_fields_map(&ws, &sid))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+        } else {
+            None
+        };
         let sink = self.history_sink_for(workspace_id, session_id, is_roost);
         for owner in owners {
-            for (tool, decision) in sink.permission_replies(&owner).await {
+            for (tool, item, decision) in sink.permission_replies(&owner).await {
+                if encrypted {
+                    let Some(gw) = gateway.as_ref() else {
+                        continue;
+                    };
+                    let outcome = &item["permissionRequest"]["outcome"];
+                    if !crate::machine_input_intent::verify_synced_permission_response(
+                        gw.as_ref(),
+                        workspace_id,
+                        &self.deps.machine_id,
+                        session_id,
+                        &decision.request_id,
+                        outcome,
+                        &item,
+                        meta_fields.as_ref(),
+                    )
+                    .await
+                    {
+                        lody_telemetry::tracing::debug!(
+                            workspace_id = %workspace_id.0,
+                            session_id,
+                            request_id = %decision.request_id,
+                            "ignoring unverified encrypted synced permission response"
+                        );
+                        continue;
+                    }
+                }
                 self.apply_permission_reply(
                     workspace_id,
                     session_id,

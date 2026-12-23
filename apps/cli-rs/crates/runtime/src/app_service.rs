@@ -471,14 +471,31 @@ impl ApplicationService for DaemonRuntime {
 
     fn dispatch_session_turn(
         &self,
-        _caller: &VerifiedPrincipal,
+        caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         turn: lody_ports::LoroPendingUserTurn,
     ) -> PortResult<String> {
         self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
+        if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+            && matches!(
+                self.deps.engine.read_workspace_security_mode(workspace_id),
+                Ok(WorkspaceSecurityMode::Encrypted { .. })
+            )
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+            ));
+        }
+        let rpc_verified_e2ee = matches!(caller, VerifiedPrincipal::EncryptedMember { .. });
         if let Some(runner) = &self.loro_runner {
-            return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
+            return runner.offer_rpc_turn_with_verification(
+                workspace_id,
+                &session_id.0,
+                turn,
+                rpc_verified_e2ee,
+            );
         }
         Ok("not-owned".to_string())
     }

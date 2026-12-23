@@ -107,6 +107,11 @@ pub trait MachineSharingReadPort: Send + Sync {
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         None
     }
+
+    /// Performs one authenticated ledger sync for `workspace_id`, matching TS `refreshLedger`.
+    async fn refresh_workspace_ledger(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 /// Live production implementation of [`E2eeWorkspaceTrustPort`].
@@ -389,6 +394,31 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         self.sharing_reader()
             .ok()
             .and_then(|reader| reader.authenticated_wall_clock_ms())
+    }
+
+    async fn refresh_ledger(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let Ok(reader) = self.sharing_reader() else {
+            return Ok(());
+        };
+        reader.refresh_workspace_ledger(workspace_id).await
+    }
+
+    fn is_device_guest(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<bool> {
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(false);
+        };
+        let Some(device) = context.ledger.active_device(device_id) else {
+            return Ok(false);
+        };
+        Ok(context
+            .snapshot
+            .members
+            .get(&device.membership_id)
+            .is_some_and(|member| member.role == Role::Guest))
     }
 
     fn sign_machine_input(

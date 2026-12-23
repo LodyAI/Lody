@@ -249,6 +249,7 @@ impl LoroSessionRunner {
                     expected_turn_id,
                     &turn,
                     "no-active-turn",
+                    signed_intent_verified,
                 )
                 .await
             }
@@ -271,6 +272,7 @@ impl LoroSessionRunner {
                     expected_turn_id,
                     &turn,
                     disposition,
+                    signed_intent_verified,
                 )
                 .await
             }
@@ -302,6 +304,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "stale-turn",
+                            signed_intent_verified,
                         )
                         .await;
                 }
@@ -323,6 +326,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            signed_intent_verified,
                         )
                         .await;
                 }
@@ -334,6 +338,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            signed_intent_verified,
                         )
                         .await;
                 }
@@ -384,6 +389,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            signed_intent_verified,
                         )
                         .await
                     }
@@ -404,6 +410,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            signed_intent_verified,
                         )
                         .await
                     }
@@ -418,6 +425,7 @@ impl LoroSessionRunner {
                                 expected_turn_id,
                                 &turn,
                                 "no-active-turn",
+                                signed_intent_verified,
                             )
                             .await
                         } else {
@@ -509,6 +517,7 @@ impl LoroSessionRunner {
                         None,
                         turn,
                         "no-active-turn",
+                        false,
                     )
                     .await?;
                 if outcome.disposition == "promotion-failed" {
@@ -765,6 +774,7 @@ impl LoroSessionRunner {
         expected_turn_id: Option<&str>,
         turn: &LoroPendingUserTurn,
         reject_disposition: &'static str,
+        rpc_verified_e2ee: bool,
     ) -> PortResult<SessionSteerRpcOutcome> {
         let (fields, entries) = self
             .read_roost_steer_meta_and_entries(workspace_id, session_id)
@@ -910,7 +920,12 @@ impl LoroSessionRunner {
                     ));
                 }
                 if !turn.prompt.trim().is_empty() || !turn.input_blocks.is_empty() {
-                    drop(self.offer_rpc_turn(workspace_id, session_id, turn.clone())?);
+                    drop(self.offer_rpc_turn_with_verification(
+                        workspace_id,
+                        session_id,
+                        turn.clone(),
+                        rpc_verified_e2ee,
+                    )?);
                 } else {
                     self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
                 }

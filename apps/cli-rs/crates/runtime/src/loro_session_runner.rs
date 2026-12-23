@@ -69,6 +69,13 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
+const PENDING_EVIDENCE_RECHECK_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnExecOutcome {
+    Completed,
+    PendingEvidence,
+}
 
 mod accessors;
 mod room_sync;
@@ -1180,8 +1187,10 @@ impl LoroSessionRunner {
                 break;
             }
 
-            let next_turn = if selected_pending.is_some() {
+            let next_turn: Option<(LoroPendingUserTurn, bool)> = if let Some(turn) =
                 selected_pending
+            {
+                Some((turn, false))
             } else {
                 match self
                     .take_next_rpc_pending_turn(&workspace_id, &session_id)
@@ -1195,13 +1204,28 @@ impl LoroSessionRunner {
                 }
             };
 
-            if let Some(turn) = next_turn {
+            if let Some((turn, rpc_verified_e2ee)) = next_turn {
                 if self.shutdown_token.is_cancelled() {
                     break;
                 }
-                wake_guard.ran_any_turn = true;
-                self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)
+                let exec_outcome = self
+                    .execute_turn(
+                        &workspace_id,
+                        &session_id,
+                        &meta,
+                        turn,
+                        rpc_verified_e2ee,
+                        &slot,
+                    )
                     .await;
+                if exec_outcome == TurnExecOutcome::PendingEvidence {
+                    self.schedule_delayed_pending_evidence_recheck(
+                        workspace_id.clone(),
+                        session_id.clone(),
+                    );
+                    break;
+                }
+                wake_guard.ran_any_turn = true;
                 let (was_cancelled, was_interrupt) = {
                     let mut guard = slot.lock();
                     let cancelled =
@@ -1355,20 +1379,42 @@ impl LoroSessionRunner {
         .await
     }
 
+    fn schedule_delayed_pending_evidence_recheck(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: String,
+    ) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let runner = self.clone();
+        let shutdown = self.shutdown_token.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            self.spawn_tracked_task(&handle, async move {
+                tokio::select! {
+                    () = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(PENDING_EVIDENCE_RECHECK_DELAY) => {}
+                }
+                runner.schedule_session_drain(workspace_id, session_id);
+            });
+        }
+    }
+
     async fn execute_turn(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         meta: &LoroMetaSessionInfo,
         turn: LoroPendingUserTurn,
+        rpc_verified_e2ee: bool,
         slot: &Arc<Mutex<SessionSlot>>,
-    ) {
+    ) -> TurnExecOutcome {
         SessionSlot::stop_idle_pump(slot).await;
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
         {
-            return;
+            return TurnExecOutcome::Completed;
         }
 
         let is_roost = meta.history_backend.as_deref() == Some("roost");
@@ -1399,9 +1445,90 @@ impl LoroSessionRunner {
             )
             .await;
             roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+            return TurnExecOutcome::Completed;
         }
         let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
+        let (raw_turn_entry, meta_fields) = self
+            .read_turn_entry_and_meta(workspace_id, session_id, &turn_id)
+            .await;
+        let raw_turn_input_cfg = raw_turn_entry
+            .as_ref()
+            .and_then(|entry| entry.get("inputConfig").cloned());
+        let turn_verified = if workspace_encrypted {
+            let decision = match (
+                raw_turn_entry.as_ref(),
+                self.e2ee_gateway
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade),
+            ) {
+                (None, _) if rpc_verified_e2ee => {
+                    crate::machine_input_intent::TurnAuthDecision::Authorized
+                }
+                (Some(entry), Some(gateway)) => {
+                    crate::machine_input_intent::verify_synced_turn_intent(
+                        gateway.as_ref(),
+                        &self.data_plane,
+                        workspace_id,
+                        &self.deps.machine_id,
+                        session_id,
+                        &turn_id,
+                        entry,
+                        meta_fields.as_ref(),
+                    )
+                    .await
+                }
+                (None, _) => crate::machine_input_intent::TurnAuthDecision::Refused {
+                    code: "e2ee_signature_missing",
+                    message: crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+                },
+                (Some(_), None) => crate::machine_input_intent::TurnAuthDecision::PendingEvidence,
+            };
+            match decision {
+                crate::machine_input_intent::TurnAuthDecision::Authorized => true,
+                crate::machine_input_intent::TurnAuthDecision::PendingEvidence => {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %workspace_id.0,
+                        session_id,
+                        turn_id = %turn_id,
+                        "deferring encrypted turn until ledger or sharing evidence is readable"
+                    );
+                    roost_steer::clear_slot_active_assistant_id(slot);
+                    return TurnExecOutcome::PendingEvidence;
+                }
+                crate::machine_input_intent::TurnAuthDecision::Refused { code, message } => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %workspace_id.0,
+                        session_id,
+                        turn_id = %turn_id,
+                        reason = code,
+                        "refusing unauthorized encrypted turn before workdir or agent start"
+                    );
+                    let _notice_ok = sink
+                        .record_chat_failed_notice(
+                            &turn_id,
+                            &assistant_id,
+                            &format!("e2ee-turn-auth-refused-{turn_id}"),
+                            code,
+                            message,
+                        )
+                        .await;
+                    self.finish_simple_failure(
+                        workspace_id,
+                        session_id,
+                        &turn_id,
+                        &assistant_id,
+                        message,
+                        slot,
+                        &sink,
+                    )
+                    .await;
+                    roost_steer::clear_slot_active_assistant_id(slot);
+                    return TurnExecOutcome::Completed;
+                }
+            }
+        } else {
+            false
+        };
         let prepared = match prepare_loro_turn_start(
             &self.deps,
             &self.data_plane,
@@ -1428,7 +1555,7 @@ impl LoroSessionRunner {
                     &reason,
                     slot,
                 );
-                return;
+                return TurnExecOutcome::Completed;
             }
         };
         let (mut cfg, cwd, fingerprint, gitlab_config_entries) = (
@@ -1442,7 +1569,7 @@ impl LoroSessionRunner {
             || self.shutdown_token.is_cancelled()
         {
             roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+            return TurnExecOutcome::Completed;
         }
         if self.is_turn_canceled_before_submit(workspace_id, session_id, slot, &turn_id) {
             self.finish_pre_submit_canceled(
@@ -1455,7 +1582,7 @@ impl LoroSessionRunner {
             )
             .await;
             roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+            return TurnExecOutcome::Completed;
         }
         let switching_agent = is_switching_agent_config(meta, &turn, &cfg);
         let started_iso = self.deps.clock.now_iso_utc();
@@ -1489,41 +1616,10 @@ impl LoroSessionRunner {
                     &sink,
                 )
                 .await;
-                return;
+                return TurnExecOutcome::Completed;
             }
         };
 
-        let (raw_turn_entry, meta_fields) = self
-            .read_turn_entry_and_meta(workspace_id, session_id, &turn_id)
-            .await;
-        let raw_turn_input_cfg = raw_turn_entry
-            .as_ref()
-            .and_then(|entry| entry.get("inputConfig").cloned());
-        let turn_verified = if workspace_encrypted {
-            match (
-                raw_turn_entry.as_ref(),
-                self.e2ee_gateway
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade),
-            ) {
-                (Some(entry), Some(gateway)) => {
-                    crate::machine_input_intent::verify_synced_turn_intent(
-                        gateway.as_ref(),
-                        &self.data_plane,
-                        workspace_id,
-                        &self.deps.machine_id,
-                        session_id,
-                        &turn_id,
-                        entry,
-                        meta_fields.as_ref(),
-                    )
-                    .await
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
         let external_mcp_mounts = resolve_external_mcp_for_turn(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
@@ -1554,7 +1650,7 @@ impl LoroSessionRunner {
             )
             .await;
             roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+            return TurnExecOutcome::Completed;
         }
 
         let invocation = FrozenTurnInvocation {
@@ -1591,18 +1687,18 @@ impl LoroSessionRunner {
                 if meta.machine_id != self.deps.machine_id.0 || meta.is_deleted {
                     self.release_foreign_session(workspace_id, session_id).await;
                     roost_steer::clear_slot_active_assistant_id(slot);
-                    return;
+                    return TurnExecOutcome::Completed;
                 }
                 if meta.is_archived {
                     self.archive_session(workspace_id, session_id).await;
                     roost_steer::clear_slot_active_assistant_id(slot);
-                    return;
+                    return TurnExecOutcome::Completed;
                 }
                 meta
             }
             Ok(None) | Err(_) => {
                 roost_steer::clear_slot_active_assistant_id(slot);
-                return;
+                return TurnExecOutcome::Completed;
             }
         };
         if slot.lock().ownership_lost
@@ -1610,11 +1706,11 @@ impl LoroSessionRunner {
             || self.shutdown_token.is_cancelled()
         {
             roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+            return TurnExecOutcome::Completed;
         }
         if fresh_meta.last_handled_user_msg_id.as_deref() == Some(turn_id.as_str()) {
             roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+            return TurnExecOutcome::Completed;
         }
         if self
             .check_fresh_meta_pre_submit_cancel(
@@ -1637,7 +1733,7 @@ impl LoroSessionRunner {
             )
             .await;
             roost_steer::clear_slot_active_assistant_id(slot);
-            return;
+            return TurnExecOutcome::Completed;
         }
 
         let started_ms = self.deps.clock.now_epoch_ms().as_u64();
@@ -1719,6 +1815,7 @@ impl LoroSessionRunner {
         )
         .await;
         roost_steer::clear_slot_active_assistant_id(slot);
+        TurnExecOutcome::Completed
     }
 
     #[allow(clippy::too_many_arguments)]

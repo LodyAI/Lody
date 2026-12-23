@@ -739,6 +739,17 @@ impl DaemonRuntime {
         turn_id: lody_ports::TurnId,
         prompt: String,
     ) -> PortResult<lody_app::AppResponse> {
+        if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+            && matches!(
+                self.deps.engine.read_workspace_security_mode(&workspace_id),
+                Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+            )
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+            ));
+        }
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
             caller,
@@ -840,6 +851,17 @@ impl DaemonRuntime {
             prompt: turn.prompt.clone(),
         };
         self.enforce_command_policy_for_workspace(caller, &policy_cmd)?;
+        if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+            && matches!(
+                self.deps.engine.read_workspace_security_mode(workspace_id),
+                Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+            )
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+            ));
+        }
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
             caller,
@@ -888,6 +910,17 @@ impl DaemonRuntime {
                     prompt: turn.prompt.clone(),
                 };
                 self.enforce_command_policy_for_workspace(caller, &resolved_cmd)?;
+                if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+                    && matches!(
+                        self.deps.engine.read_workspace_security_mode(&resolved_ws),
+                        Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+                    )
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+                    ));
+                }
                 target_ws = resolved_ws;
             }
             let mut normalized_turn = turn;

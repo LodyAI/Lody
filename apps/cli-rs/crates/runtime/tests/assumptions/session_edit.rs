@@ -473,14 +473,10 @@ async fn encrypted_edit_and_resend_signs_replacement_and_mounts_selected_mcp() {
         fx.notify_doc(&unsigned_sid);
         fx.wait_roost_turn_handled(&unsigned_sid, "u-unsigned")
             .await;
-        assert!(
-            fx.acp
-                .launched_mcp_names
-                .lock()
-                .expect("mcp names")
-                .last()
-                .is_some_and(Vec::is_empty),
-            "{backend}: unsigned encrypted turn must not mount external MCP"
+        assert_eq!(
+            fx.acp.fresh_launches.load(Ordering::SeqCst),
+            0,
+            "{backend}: unsigned encrypted turn must be refused before launching an agent"
         );
 
         let sid = format!("sess-edit-e2ee-{backend}");
@@ -904,7 +900,51 @@ async fn encrypted_agent_and_cli_written_turns_sign_and_mount_selected_mcp() {
     let busy_sid = "sess-busy-e2ee";
     seed(&fx, busy_sid, "loro");
     fx.acp.hold_prompts.store(true, Ordering::SeqCst);
-    post(&fx, busy_sid, "loro", "u-busy-1", "hold me");
+    let busy_cfg = json!({ "prompt": "hold me" });
+    let busy_canon = lody_core::turn_execution_content(&busy_cfg, None, None).expect("canon");
+    let busy_digest: [u8; 32] = Sha256::digest(busy_canon.as_bytes()).into();
+    let busy_sig = ExecutionIntentSubject {
+        kind: IntentKind::MemberMessage,
+        genesis,
+        workspace_id: fx.ws.0.clone(),
+        target_machine_id: MID.to_string(),
+        scope: busy_sid.to_string(),
+        message_id: "u-busy-1".to_string(),
+        content_digest: busy_digest,
+        ledger_position: 1,
+        ledger_head,
+    }
+    .sign_with_p384_scalar(&member_scalar)
+    .expect("sign busy turn");
+    let busy_intent = ExecutionIntentV2::new(
+        IntentKind::MemberMessage,
+        member_device_id,
+        1,
+        ledger_head,
+        busy_sig,
+    )
+    .encode_base64url()
+    .expect("encode busy intent");
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            busy_sid,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-busy-1".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "hold me".to_string(),
+                items: None,
+                input_config: busy_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(busy_intent),
+                derived_from: None,
+            },
+        )
+        .expect("seed signed busy turn");
+    fx.notify_doc(busy_sid);
     fx.wait_until("busy prompt active", || {
         fx.acp
             .prompts
@@ -1425,14 +1465,23 @@ async fn encrypted_delegation_flattens_human_root_and_never_elevates_unshared_me
     fx.notify_doc(derived_unshared_sid);
     fx.wait_roost_turn_handled(derived_unshared_sid, "child-u1")
         .await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        0,
+        "machine-signed child rooted in an unshared member must be refused before launching an agent"
+    );
+    let derived_unshared_entries = history(&fx, derived_unshared_sid, "loro");
     assert!(
-        fx.acp
-            .launched_mcp_names
-            .lock()
-            .expect("mcp names")
-            .last()
-            .is_some_and(Vec::is_empty),
-        "machine-signed child rooted in an unshared member must NOT mount docs-mcp"
+        derived_unshared_entries.iter().any(|e| {
+            e["role"] == "system"
+                && e["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it["name"] == "chat_failed"
+                            && it["meta"]["reason"] == "e2ee_machine_not_shared"
+                    })
+                })
+        }),
+        "derived child of unshared member must record e2ee_machine_not_shared refusal: {derived_unshared_entries:?}"
     );
 
     // 3. Multi-hop delegation flattens derivedFrom directly to the human root (root -> child -> grandchild).
@@ -1724,6 +1773,791 @@ async fn encrypted_delegation_flattens_human_root_and_never_elevates_unshared_me
             .last()
             .is_some_and(|names| names.iter().any(|n| n == "docs-mcp")),
         "self-device owner child must mount docs-mcp"
+    );
+    fx.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_turn_auth_gate_refuses_unsigned_and_unshared_before_workdir_or_agent() {
+    use lody_core::{ExecutionIntentSubject, ExecutionIntentV2, IntentKind};
+    use lody_runtime::E2eeLedgerDeviceRecord;
+    use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::pq_sig::derive_device_p384_key;
+    use sha2::{Digest, Sha256};
+
+    let fx = Fixture::new();
+    seed_claude_config(&fx);
+    let EncryptedTestTrust {
+        genesis,
+        member_device_id,
+        ledger_head,
+        member_scalar,
+    } = configure_encrypted_workspace(&fx, true);
+
+    // Add a non-owner member with no machine-sharing grant alongside the owner.
+    let unshared_device_id = [0x14u8; 32];
+    let unshared_mem = hex::encode([0x24u8; 16]);
+    let unshared_key = derive_device_p384_key(&[0x58u8; 32], &ProtocolProfile::lody_v1());
+    let local_device_id = [0x11u8; 32];
+    let owner_mem = hex::encode([0x22u8; 16]);
+    let machine_key = derive_device_p384_key(&[0x55u8; 32], &ProtocolProfile::lody_v1());
+    let owner_member_key = derive_device_p384_key(&[0x56u8; 32], &ProtocolProfile::lody_v1());
+    let trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::new());
+    trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: fx.ws.clone(),
+        genesis,
+        owner_membership_id: owner_mem.clone(),
+        generation: hex::encode([0x66u8; 32]),
+        protocol_profile: ProtocolProfile::lody_v1(),
+    });
+    trust.set_local_machine_device_id(fx.ws.clone(), local_device_id);
+    trust.set_local_machine_signing_key(
+        fx.ws.clone(),
+        *machine_key.private_scalar(),
+        1,
+        ledger_head,
+    );
+    trust.insert_ledger_head(fx.ws.clone(), 1, ledger_head);
+    for rec in [
+        E2eeLedgerDeviceRecord {
+            device_id: local_device_id,
+            membership_id: owner_mem.clone(),
+            user_id: UserId(USER.to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: machine_key.public_key().to_vec(),
+        },
+        E2eeLedgerDeviceRecord {
+            device_id: member_device_id,
+            membership_id: owner_mem,
+            user_id: UserId(USER.to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: owner_member_key.public_key().to_vec(),
+        },
+        E2eeLedgerDeviceRecord {
+            device_id: unshared_device_id,
+            membership_id: unshared_mem,
+            user_id: UserId("user-unshared".to_string()),
+            is_owner: false,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: unshared_key.public_key().to_vec(),
+        },
+    ] {
+        trust.upsert_device(fx.ws.clone(), rec);
+    }
+    fx.runtime
+        .e2ee_gateway()
+        .set_trust_port(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
+
+    let sign_member = |sid: &str,
+                       tid: &str,
+                       input_cfg: &Value,
+                       device_id: [u8; 32],
+                       scalar: &[u8; 48]|
+     -> String {
+        let canon = lody_core::turn_execution_content(input_cfg, None, None).expect("canon");
+        let digest: [u8; 32] = Sha256::digest(canon.as_bytes()).into();
+        let subject = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: fx.ws.0.clone(),
+            target_machine_id: MID.to_string(),
+            scope: sid.to_string(),
+            message_id: tid.to_string(),
+            content_digest: digest,
+            ledger_position: 1,
+            ledger_head,
+        };
+        let sig = subject.sign_with_p384_scalar(scalar).expect("sign");
+        ExecutionIntentV2::new(IntentKind::MemberMessage, device_id, 1, ledger_head, sig)
+            .encode_base64url()
+            .expect("encode")
+    };
+
+    // Configure a setup marker script on the repo so we prove no worktree/setup script runs.
+    let repo_root = fx
+        .hub
+        .read_local_project_root(&fx.ws, MID, &fx.project_id)
+        .expect("project root lookup")
+        .expect("project root present");
+    let setup_marker = repo_root.join(".gate-setup-ran");
+    std::fs::write(
+        repo_root.join(".lody.json"),
+        json!({ "setup": format!("touch '{}'", setup_marker.display()) }).to_string(),
+    )
+    .expect("write .lody.json");
+
+    // 1. Unsigned synced Loro turn -> refused before prepare_loro_turn_start.
+    let unsigned_loro_sid = "sess-gate-unsigned-loro";
+    fx.seed_session_meta(
+        unsigned_loro_sid,
+        "loro",
+        vec![
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+            ("isWorktree", json!(true)),
+        ],
+    );
+    post(&fx, unsigned_loro_sid, "loro", "u-unsigned-loro", "run me");
+    fx.wait_roost_turn_handled(unsigned_loro_sid, "u-unsigned-loro")
+        .await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        0,
+        "unsigned Loro turn must never spawn an agent"
+    );
+    assert!(
+        !setup_marker.exists(),
+        "unsigned Loro turn must never run worktree setup scripts"
+    );
+    let entries = history(&fx, unsigned_loro_sid, "loro");
+    let u_row = entries
+        .iter()
+        .find(|e| e["id"] == "u-unsigned-loro")
+        .expect("unsigned user row");
+    assert_eq!(u_row["status"].as_str(), Some("failed"));
+    assert!(
+        entries.iter().any(|e| {
+            e["role"] == "system"
+                && e["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it["name"] == "chat_failed"
+                            && it["meta"]["reason"] == "e2ee_signature_missing"
+                            && it["meta"]["message"]
+                                .as_str()
+                                .is_some_and(|m| m.contains("e2ee_signature_missing:"))
+                    })
+                })
+        }),
+        "expected e2ee_signature_missing chat_failed notice, got: {entries:?}"
+    );
+
+    // 2. Unsigned synced Roost turn -> refused before prepare_loro_turn_start.
+    let unsigned_roost_sid = "sess-gate-unsigned-roost";
+    seed(&fx, unsigned_roost_sid, "roost");
+    post(
+        &fx,
+        unsigned_roost_sid,
+        "roost",
+        "u-unsigned-roost",
+        "run roost",
+    );
+    fx.wait_roost_turn_handled(unsigned_roost_sid, "u-unsigned-roost")
+        .await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        0,
+        "unsigned Roost turn must never spawn an agent"
+    );
+    let r_entries = history(&fx, unsigned_roost_sid, "roost");
+    let r_u_row = r_entries
+        .iter()
+        .find(|e| e["id"] == "u-unsigned-roost")
+        .expect("roost user row");
+    assert_eq!(r_u_row["status"].as_str(), Some("failed"));
+
+    // 3. Validly signed turn from an unshared member -> refused with e2ee_machine_not_shared.
+    let unshared_sid = "sess-gate-unshared-member";
+    fx.seed_session_meta(
+        unshared_sid,
+        "loro",
+        vec![
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+            ("isWorktree", json!(true)),
+        ],
+    );
+    let unshared_cfg = json!({ "prompt": "from unshared member" });
+    let unshared_intent = sign_member(
+        unshared_sid,
+        "u-unshared",
+        &unshared_cfg,
+        unshared_device_id,
+        unshared_key.private_scalar(),
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            unshared_sid,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-unshared".to_string(),
+                user_id: "user-unshared".to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "from unshared member".to_string(),
+                items: None,
+                input_config: unshared_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(unshared_intent),
+                derived_from: None,
+            },
+        )
+        .expect("seed unshared turn");
+    fx.notify_doc(unshared_sid);
+    fx.wait_roost_turn_handled(unshared_sid, "u-unshared").await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        0,
+        "unshared member turn must never spawn an agent"
+    );
+    assert!(
+        !setup_marker.exists(),
+        "unshared member turn must never run worktree setup scripts"
+    );
+    let unshared_entries = history(&fx, unshared_sid, "loro");
+    assert!(
+        unshared_entries.iter().any(|e| {
+            e["role"] == "system"
+                && e["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|it| {
+                        it["name"] == "chat_failed"
+                            && it["meta"]["reason"] == "e2ee_machine_not_shared"
+                            && it["meta"]["message"]
+                                .as_str()
+                                .is_some_and(|m| m.contains("e2ee_machine_not_shared:"))
+                    })
+                })
+        }),
+        "expected e2ee_machine_not_shared chat_failed notice, got: {unshared_entries:?}"
+    );
+
+    // 3b. Plaintext ConnectedMember dispatch-turn and steer RPCs on an encrypted workspace are refused.
+    let connected_caller = VerifiedPrincipal::ConnectedMember {
+        user_id: UserId("user-unshared".to_string()),
+        profile_id: lody_app::ProfileId("default".to_string()),
+    };
+    let dummy_turn = lody_ports::LoroPendingUserTurn {
+        turn_id: "u-plain-rpc".to_string(),
+        user_id: Some("user-unshared".to_string()),
+        prompt: "sneak in".to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: None,
+        agent_type: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: std::collections::BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let dispatch_err = fx
+        .runtime
+        .dispatch_session_turn(
+            &connected_caller,
+            &fx.ws,
+            &SessionId(unshared_sid.to_string()),
+            dummy_turn.clone(),
+        )
+        .expect_err(
+            "plaintext ConnectedMember dispatch-turn must be refused in encrypted workspace",
+        );
+    assert_eq!(dispatch_err.kind, lody_ports::PortErrorKind::Forbidden);
+    let steer_err = fx
+        .runtime
+        .steer_session_rpc(
+            &connected_caller,
+            &fx.ws,
+            &SessionId(unshared_sid.to_string()),
+            None,
+            dummy_turn,
+        )
+        .expect_err("plaintext ConnectedMember steer must be refused in encrypted workspace");
+    assert_eq!(steer_err.kind, lody_ports::PortErrorKind::Forbidden);
+
+    // 3c. When workspace ledger is temporarily unreadable, a valid turn stays PENDING (not failed)
+    //     and executes once trust becomes readable.
+    let pending_sid = "sess-gate-pending-evidence";
+    seed(&fx, pending_sid, "loro");
+    let pending_cfg = json!({ "prompt": "wait for ledger" });
+    let pending_intent = sign_member(
+        pending_sid,
+        "u-wait-ledger",
+        &pending_cfg,
+        member_device_id,
+        &member_scalar,
+    );
+    trust.clear_workspace_trust(&fx.ws);
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            pending_sid,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-wait-ledger".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "wait for ledger".to_string(),
+                items: None,
+                input_config: pending_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(pending_intent),
+                derived_from: None,
+            },
+        )
+        .expect("seed pending evidence turn");
+    fx.notify_doc(pending_sid);
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        0,
+        "turn waiting for ledger must not launch an agent yet"
+    );
+    let waiting_row = history(&fx, pending_sid, "loro")
+        .into_iter()
+        .find(|e| e["id"] == "u-wait-ledger")
+        .expect("waiting row");
+    assert_eq!(
+        waiting_row["status"].as_str(),
+        Some("pending"),
+        "turn waiting for unreadable ledger must stay pending, not failed"
+    );
+    trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: fx.ws.clone(),
+        genesis,
+        owner_membership_id: hex::encode([0x22u8; 16]),
+        generation: hex::encode([0x66u8; 32]),
+        protocol_profile: ProtocolProfile::lody_v1(),
+    });
+    fx.notify_doc(pending_sid);
+    fx.wait_roost_turn_handled(pending_sid, "u-wait-ledger")
+        .await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        1,
+        "turn must execute once ledger becomes readable"
+    );
+
+    // 4. Pre-existing handled unsigned turn in history is neither re-run nor marked failed.
+    let legacy_sid = "sess-gate-legacy-handled";
+    fx.seed_session_meta(
+        legacy_sid,
+        "loro",
+        vec![
+            ("cliType", json!("builtin")),
+            ("agentType", json!("claude")),
+            ("agentConfigId", json!("cfg-claude")),
+            ("latestUserMsgId", json!("u-old")),
+            ("lastHandledUserMsgId", json!("u-old")),
+        ],
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            legacy_sid,
+            false,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: "u-old".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "handled".to_string(),
+                text: "old handled turn".to_string(),
+                items: None,
+                input_config: json!({ "prompt": "old handled turn" }),
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+            },
+        )
+        .expect("seed legacy handled turn");
+    fx.notify_doc(legacy_sid);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        1,
+        "pre-existing handled turn must not be re-run"
+    );
+    let legacy_row = history(&fx, legacy_sid, "loro")
+        .into_iter()
+        .find(|e| e["id"] == "u-old")
+        .expect("legacy row");
+    assert_eq!(
+        legacy_row["status"].as_str(),
+        Some("handled"),
+        "pre-existing handled turn must not be marked failed"
+    );
+
+    // 5. Validly signed owner turn runs normally (even offline — no sharing network call needed).
+    let owner_sid = "sess-gate-owner-ok";
+    seed(&fx, owner_sid, "loro");
+    let owner_cfg = json!({ "prompt": "owner signed hello" });
+    let owner_intent = sign_member(
+        owner_sid,
+        "u-owner",
+        &owner_cfg,
+        member_device_id,
+        &member_scalar,
+    );
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            owner_sid,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-owner".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "owner signed hello".to_string(),
+                items: None,
+                input_config: owner_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(owner_intent),
+                derived_from: None,
+            },
+        )
+        .expect("seed owner turn");
+    fx.notify_doc(owner_sid);
+    fx.wait_roost_turn_handled(owner_sid, "u-owner").await;
+    assert_eq!(
+        fx.acp.fresh_launches.load(Ordering::SeqCst),
+        2,
+        "validly signed owner turn must run"
+    );
+    fx.runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_synced_permission_response_ignores_unverified_and_accepts_signed_or_local_owner()
+{
+    use lody_app::AppCommand;
+    use lody_core::{ExecutionIntentSubject, ExecutionIntentV2, IntentKind};
+    use lody_runtime::E2eeLedgerDeviceRecord;
+    use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::pq_sig::derive_device_p384_key;
+    use sha2::{Digest, Sha256};
+
+    let fx = Fixture::new();
+    seed_claude_config(&fx);
+    let EncryptedTestTrust {
+        genesis,
+        member_device_id,
+        ledger_head,
+        member_scalar,
+    } = configure_encrypted_workspace(&fx, true);
+
+    let unshared_device_id = [0x14u8; 32];
+    let unshared_mem = hex::encode([0x24u8; 16]);
+    let unshared_key = derive_device_p384_key(&[0x58u8; 32], &ProtocolProfile::lody_v1());
+    let local_device_id = [0x11u8; 32];
+    let owner_mem = hex::encode([0x22u8; 16]);
+    let machine_key = derive_device_p384_key(&[0x55u8; 32], &ProtocolProfile::lody_v1());
+    let owner_member_key = derive_device_p384_key(&[0x56u8; 32], &ProtocolProfile::lody_v1());
+    let trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::new());
+    trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: fx.ws.clone(),
+        genesis,
+        owner_membership_id: owner_mem.clone(),
+        generation: hex::encode([0x66u8; 32]),
+        protocol_profile: ProtocolProfile::lody_v1(),
+    });
+    trust.set_local_machine_device_id(fx.ws.clone(), local_device_id);
+    trust.set_local_machine_signing_key(
+        fx.ws.clone(),
+        *machine_key.private_scalar(),
+        1,
+        ledger_head,
+    );
+    trust.insert_ledger_head(fx.ws.clone(), 1, ledger_head);
+    for rec in [
+        E2eeLedgerDeviceRecord {
+            device_id: local_device_id,
+            membership_id: owner_mem.clone(),
+            user_id: UserId(USER.to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: machine_key.public_key().to_vec(),
+        },
+        E2eeLedgerDeviceRecord {
+            device_id: member_device_id,
+            membership_id: owner_mem,
+            user_id: UserId(USER.to_string()),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: owner_member_key.public_key().to_vec(),
+        },
+        E2eeLedgerDeviceRecord {
+            device_id: unshared_device_id,
+            membership_id: unshared_mem,
+            user_id: UserId("user-unshared".to_string()),
+            is_owner: false,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: unshared_key.public_key().to_vec(),
+        },
+    ] {
+        trust.upsert_device(fx.ws.clone(), rec);
+    }
+    fx.runtime
+        .e2ee_gateway()
+        .set_trust_port(Arc::clone(&trust) as Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>);
+
+    let sid = "sess-perm-e2ee";
+    seed(&fx, sid, "loro");
+    fx.acp
+        .permission_prompts
+        .lock()
+        .expect("perm prompts")
+        .push_back(("perm-1".to_string(), "tc-1".to_string()));
+
+    let turn_cfg = json!({ "prompt": "ask permission" });
+    let canon = lody_core::turn_execution_content(&turn_cfg, None, None).expect("canon");
+    let digest: [u8; 32] = Sha256::digest(canon.as_bytes()).into();
+    let sig = ExecutionIntentSubject {
+        kind: IntentKind::MemberMessage,
+        genesis,
+        workspace_id: fx.ws.0.clone(),
+        target_machine_id: MID.to_string(),
+        scope: sid.to_string(),
+        message_id: "u-perm-1".to_string(),
+        content_digest: digest,
+        ledger_position: 1,
+        ledger_head,
+    }
+    .sign_with_p384_scalar(&member_scalar)
+    .expect("sign turn");
+    let turn_intent = ExecutionIntentV2::new(
+        IntentKind::MemberMessage,
+        member_device_id,
+        1,
+        ledger_head,
+        sig,
+    )
+    .encode_base64url()
+    .expect("encode turn");
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-perm-1".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "ask permission".to_string(),
+                items: None,
+                input_config: turn_cfg,
+                timestamp: "2026-01-01T00:00:00.000Z".to_string(),
+                e2ee_intent: Some(turn_intent),
+                derived_from: None,
+            },
+        )
+        .expect("seed turn");
+    fx.notify_doc(sid);
+
+    // Wait until the assistant entry publishes the pending permission prompt.
+    fx.wait_until("permission prompt perm-1 published", || {
+        history(&fx, sid, "loro")
+            .into_iter()
+            .find(|e| e["id"] == "assistant-u-perm-1")
+            .and_then(|e| e["items"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .any(|item| item["toolCallId"] == "tc-1" && item["permissionRequest"].is_object())
+    })
+    .await;
+    let tool_item = history(&fx, sid, "loro")
+        .into_iter()
+        .find(|e| e["id"] == "assistant-u-perm-1")
+        .and_then(|e| e["items"].as_array().cloned())
+        .into_iter()
+        .flatten()
+        .find(|item| item["toolCallId"] == "tc-1" && item["permissionRequest"].is_object())
+        .expect("tc-1 tool item");
+
+    let write_outcome = |outcome_val: Value| {
+        let mut req = tool_item["permissionRequest"].clone();
+        req["outcome"] = outcome_val;
+        fx.hub
+            .mutate_loro_session_doc(
+                &fx.ws,
+                sid,
+                false,
+                &LoroSessionDocMutation::UpsertAssistantToolCall {
+                    assistant_id: "assistant-u-perm-1".to_string(),
+                    tool_call_id: "tc-1".to_string(),
+                    title: Some("Run shell command".to_string()),
+                    status: "pending".to_string(),
+                    kind: None,
+                    raw_input: None,
+                    raw_output: None,
+                    content: None,
+                    meta: None,
+                    locations: Vec::new(),
+                    tool_name: None,
+                    permission_request: Some(req),
+                    now_ms: 1_700_000_000_000,
+                },
+            )
+            .expect("upsert outcome");
+        fx.notify_doc(sid);
+    };
+
+    // 1. Unsigned outcome must be IGNORED; prompt stays open.
+    write_outcome(json!({ "outcome": "selected", "optionId": "allow_once" }));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        fx.acp
+            .permission_replies
+            .lock()
+            .expect("replies")
+            .is_empty(),
+        "unsigned synced permission response must be ignored"
+    );
+
+    // 2. Outcome signed by an unshared member must ALSO be ignored.
+    let prompt_binding = lody_core::permission_prompt_binding(&tool_item).expect("prompt binding");
+    let raw_outcome = json!({ "outcome": "selected", "optionId": "allow_once" });
+    let perm_canon =
+        lody_core::permission_response_content(&raw_outcome, &prompt_binding).expect("perm canon");
+    let perm_digest: [u8; 32] = Sha256::digest(perm_canon.as_bytes()).into();
+    let sign_perm = |device_id: [u8; 32], scalar: &[u8; 48]| -> String {
+        let sig = ExecutionIntentSubject {
+            kind: IntentKind::PermissionResponse,
+            genesis,
+            workspace_id: fx.ws.0.clone(),
+            target_machine_id: MID.to_string(),
+            scope: sid.to_string(),
+            message_id: "perm-1".to_string(),
+            content_digest: perm_digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(scalar)
+        .expect("sign perm");
+        ExecutionIntentV2::new(
+            IntentKind::PermissionResponse,
+            device_id,
+            1,
+            ledger_head,
+            sig,
+        )
+        .encode_base64url()
+        .expect("encode perm")
+    };
+
+    let unshared_perm_intent = sign_perm(unshared_device_id, unshared_key.private_scalar());
+    write_outcome(json!({
+        "outcome": "selected",
+        "optionId": "allow_once",
+        "e2eeIntent": unshared_perm_intent,
+    }));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        fx.acp
+            .permission_replies
+            .lock()
+            .expect("replies")
+            .is_empty(),
+        "unshared member permission response must be ignored"
+    );
+
+    // 3. Outcome validly signed by owner IS accepted and finishes the turn.
+    let owner_perm_intent = sign_perm(member_device_id, &member_scalar);
+    write_outcome(json!({
+        "outcome": "selected",
+        "optionId": "allow_once",
+        "e2eeIntent": owner_perm_intent,
+    }));
+    fx.wait_roost_turn_handled(sid, "u-perm-1").await;
+    assert_eq!(
+        fx.acp.permission_replies.lock().expect("replies").len(),
+        1,
+        "owner-signed permission response must be delivered to the agent"
+    );
+
+    // 4. Local owner answer via local IPC (AppCommand::ReplyPermission) continues to work.
+    fx.acp
+        .permission_prompts
+        .lock()
+        .expect("perm prompts")
+        .push_back(("perm-2".to_string(), "tc-2".to_string()));
+    let turn2_cfg = json!({ "prompt": "ask permission local" });
+    let canon2 = lody_core::turn_execution_content(&turn2_cfg, None, None).expect("canon2");
+    let digest2: [u8; 32] = Sha256::digest(canon2.as_bytes()).into();
+    let sig2 = ExecutionIntentSubject {
+        kind: IntentKind::MemberMessage,
+        genesis,
+        workspace_id: fx.ws.0.clone(),
+        target_machine_id: MID.to_string(),
+        scope: sid.to_string(),
+        message_id: "u-perm-2".to_string(),
+        content_digest: digest2,
+        ledger_position: 1,
+        ledger_head,
+    }
+    .sign_with_p384_scalar(&member_scalar)
+    .expect("sign turn 2");
+    let turn2_intent = ExecutionIntentV2::new(
+        IntentKind::MemberMessage,
+        member_device_id,
+        1,
+        ledger_head,
+        sig2,
+    )
+    .encode_base64url()
+    .expect("encode turn 2");
+    fx.hub
+        .mutate_loro_session_doc(
+            &fx.ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::AppendSignedUserTurn {
+                turn_id: "u-perm-2".to_string(),
+                user_id: USER.to_string(),
+                author: None,
+                status: "pending".to_string(),
+                text: "ask permission local".to_string(),
+                items: None,
+                input_config: turn2_cfg,
+                timestamp: "2026-01-01T00:00:01.000Z".to_string(),
+                e2ee_intent: Some(turn2_intent),
+                derived_from: None,
+            },
+        )
+        .expect("seed turn 2");
+    fx.notify_doc(sid);
+    fx.wait_until("permission prompt perm-2 published", || {
+        history(&fx, sid, "loro")
+            .into_iter()
+            .find(|e| e["id"] == "assistant-u-perm-2")
+            .and_then(|e| e["items"].as_array().cloned())
+            .into_iter()
+            .flatten()
+            .any(|item| item["toolCallId"] == "tc-2" && item["permissionRequest"].is_object())
+    })
+    .await;
+    let _ = exec_cmd(
+        &fx,
+        VerifiedPrincipal::LocalHost {
+            caller_pid: None,
+            account_id: Some(UserId(USER.to_string())),
+        },
+        AppCommand::ReplyPermission {
+            workspace_id: fx.ws.clone(),
+            session_id: SessionId(sid.to_string()),
+            decision: PermissionDecision {
+                request_id: "perm-2".to_string(),
+                selected_option_id: Some("allow_once".to_string()),
+                cancelled: false,
+                notes: None,
+            },
+        },
+    )
+    .await;
+    fx.wait_roost_turn_handled(sid, "u-perm-2").await;
+    assert_eq!(
+        fx.acp.permission_replies.lock().expect("replies").len(),
+        2,
+        "local owner IPC permission reply must still work"
     );
     fx.runtime.shutdown().await;
 }

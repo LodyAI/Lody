@@ -322,7 +322,7 @@ pub(crate) fn control_session_goal_rpc(
         status: "pending".to_string(),
     };
 
-    match runner.offer_rpc_turn(&request.workspace_id, &sid, pending_turn) {
+    match runner.offer_rpc_turn_with_verification(&request.workspace_id, &sid, pending_turn, true) {
         Ok(disp) if disp == "not-owned" => {
             runner.take_goal_prompt_control(&turn_id);
             Ok(respond(

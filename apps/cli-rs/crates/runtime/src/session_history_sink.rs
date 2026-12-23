@@ -1643,7 +1643,7 @@ impl LoroHistorySink {
     pub(crate) async fn permission_replies(
         &self,
         owner: &PermissionOwner,
-    ) -> Vec<(String, PermissionDecision)> {
+    ) -> Vec<(String, Value, PermissionDecision)> {
         let dp = Arc::clone(&self.data_plane);
         let ws = self.workspace_id.clone();
         let sid = self.session_id.clone();
@@ -1696,6 +1696,7 @@ impl LoroHistorySink {
                 };
                 Some((
                     tool_call_id.to_owned(),
+                    item.clone(),
                     PermissionDecision {
                         request_id: request["requestId"].as_str()?.to_owned(),
                         cancelled: selected_option_id.is_none(),

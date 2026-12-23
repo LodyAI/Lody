@@ -1461,6 +1461,17 @@ impl DaemonRuntime {
                 session_id,
                 decision,
             } => {
+                if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
+                    && matches!(
+                        self.deps.engine.read_workspace_security_mode(&workspace_id),
+                        Ok(WorkspaceSecurityMode::Encrypted { .. })
+                    )
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        crate::machine_input_intent::E2EE_REFUSAL_SIGNATURE_MISSING,
+                    ));
+                }
                 let request_id = decision.request_id.clone();
                 self.tonbo_hold.mark_activity("permission-resolved");
                 if let Some(handle) = self.session_handle(&workspace_id, &session_id) {
