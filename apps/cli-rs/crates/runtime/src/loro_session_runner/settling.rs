@@ -288,66 +288,17 @@ impl LoroSessionRunner {
         let runner = self.clone();
         let slot_for_task = Arc::clone(&slot);
         let join = tokio::spawn(async move {
-            let sink = runner.history_sink_for(&workspace_id, &session_id, is_roost);
-            let mut rx = events_rx.lock().await;
-            loop {
-                tokio::select! {
-                    _ = stop_wait.notified() => break,
-                    maybe_ev = rx.recv() => {
-                        let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
-                            let actions = runner.step_slot(
-                                &slot_for_task,
-                                &session_id,
-                                KernelEvent::NativeWorkProcessExited {
-                                    generation,
-                                    exit_code: None,
-                                },
-                                "idle_acp_channel_closed",
-                            );
-                            for action in &actions {
-                                runner.execute_background_or_config_action(
-                                    &slot_for_task,
-                                    &sink,
-                                    action,
-                                ).await;
-                            }
-                            break;
-                        };
-                        if ev_gen != generation && is_turn_scoped_acp_event(&ev) {
-                            continue;
-                        }
-                        let now_ms = runner.deps.clock.now_epoch_ms().as_u64();
-                        runner.current_tonbo_hold().mark_activity("acp-update");
-                        if runner.handle_session_info_acp_event(
-                            &workspace_id,
-                            &session_id,
-                            &ev,
-                            now_ms,
-                        ) {
-                            continue;
-                        }
-                        let Some(kernel_ev) = map_idle_acp_event_to_kernel(ev, generation, now_ms, || {
-                            if let Some(w) = slot_for_task.lock().warm.as_ref() {
-                                w.exited.store(true, Ordering::SeqCst);
-                            }
-                        }) else {
-                            continue;
-                        };
-                        let should_break = matches!(kernel_ev, KernelEvent::NativeWorkProcessExited { .. });
-                        let actions = runner.step_slot(&slot_for_task, &session_id, kernel_ev, "idle_acp_pump");
-                        for action in &actions {
-                            runner.execute_background_or_config_action(
-                                &slot_for_task,
-                                &sink,
-                                action,
-                            ).await;
-                        }
-                        if should_break {
-                            break;
-                        }
-                    }
-                }
-            }
+            runner
+                .run_idle_pump_loop(
+                    workspace_id,
+                    session_id,
+                    slot_for_task,
+                    events_rx,
+                    generation,
+                    is_roost,
+                    stop_wait,
+                )
+                .await;
         });
 
         slot.lock().idle_pump = Some(IdlePumpHandle { stop_notify, join });

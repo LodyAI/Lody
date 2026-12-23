@@ -16,7 +16,7 @@ use crate::kernel_action_exec::{
     build_live_status_from_slot, cancel_pending_permissions_for_settling, compute_pending_exit,
     dispatch_loro_prompt_to_port, dp_lookup_owned_session_meta, dp_read_pending_turns,
     drain_loro_acp_turn, execute_or_classify_loro_action, is_turn_scoped_acp_event,
-    map_idle_acp_event_to_kernel, translate_running_acp_event,
+    translate_running_acp_event,
 };
 use crate::loro_cancel::{
     CancelOutcome, PostCancelArgs, SeenCancelMarkerMap, SlotCancelCtx, SlotCancelPrecheck,
@@ -2103,6 +2103,7 @@ impl LoroSessionRunner {
                     }
                     _ = flush_ticker.tick() => {
                         self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf).await;
+                        self.flush_subagent_batch(workspace_id, session_id);
                     }
                     _ = cancel_wake.notified() => {}
                     _ = &mut sleep_fut => {
@@ -2307,6 +2308,7 @@ impl LoroSessionRunner {
             self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf)
                 .await;
 
+            self.flush_subagent_batch(workspace_id, session_id);
             match loop_exit {
                 LoroTurnLoopExit::Shutdown | LoroTurnLoopExit::Archived => {
                     break 'turn_exec;

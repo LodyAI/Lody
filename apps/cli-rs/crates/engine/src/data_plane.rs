@@ -437,6 +437,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["magpieImport"] = json!(1);
     caps["codeCollabOnDemandQueries"] = json!(1);
     caps["magpieCodexSkills"] = json!(1);
+    caps["subagentEvents"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

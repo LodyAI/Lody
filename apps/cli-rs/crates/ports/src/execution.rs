@@ -638,6 +638,9 @@ pub enum AcpInboundEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
+    SubagentEvent {
+        event: Value,
+    },
     PromptFinished {
         stop_reason: String,
     },
