@@ -32,7 +32,11 @@ pub use cloud_auth::{
     is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
     validate_cli_token_blocking, write_credentials_v3,
 };
-pub use cloud_bridge::{CloudSyncBridge, InMemoryCredentialReloader, RemoteAutomationControlHook};
+pub use cloud_bridge::{
+    CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook, PreparedManagedUpgrade,
+    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, RemoteAutomationControlHook,
+    current_rust_daemon_platform,
+};
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
     bootstrap_credentials_from_electron_session_blocking, canonical_http_origin,

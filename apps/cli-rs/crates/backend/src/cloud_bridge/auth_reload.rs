@@ -13,12 +13,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
+pub type PrepareManagedUpgradeHook =
+    Arc<dyn Fn(super::daemon_upgrade::PreparedManagedUpgrade) -> Result<(), String> + Send + Sync>;
+pub type ReadDaemonUpdateStatusHook =
+    Arc<dyn Fn(&str, &str) -> Option<Option<serde_json::Value>> + Send + Sync>;
+pub type RecordUpgradePhaseHook =
+    Arc<dyn Fn(&str, &str, &str, Option<String>) -> Result<(), String> + Send + Sync>;
 
 pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,
     pub on_restart: Option<RemoteRestartHook>,
     pub pending_restart: Arc<AtomicBool>,
     pub automation: super::automation_rpc::RemoteAutomationState,
+    pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
+    pub read_upgrade_status: Option<ReadDaemonUpdateStatusHook>,
+    pub record_upgrade_phase: Option<RecordUpgradePhaseHook>,
+    pub cli_version: Option<String>,
+    pub upgrade_base_url: Option<String>,
+    #[cfg(test)]
+    pub allow_insecure_loopback_upgrade: bool,
 }
 
 impl Default for RemoteLifecycleState {
@@ -28,6 +41,13 @@ impl Default for RemoteLifecycleState {
             on_restart: None,
             pending_restart: Arc::new(AtomicBool::new(false)),
             automation: super::automation_rpc::RemoteAutomationState::default(),
+            prepare_upgrade: None,
+            read_upgrade_status: None,
+            record_upgrade_phase: None,
+            cli_version: None,
+            upgrade_base_url: None,
+            #[cfg(test)]
+            allow_insecure_loopback_upgrade: false,
         }
     }
 }
@@ -128,6 +148,75 @@ impl CloudSessionRuntime {
             guard.on_restart.clone(),
             Arc::clone(&guard.pending_restart),
         )
+    }
+
+    pub(super) fn remote_upgrade_config(
+        &self,
+    ) -> (
+        String,
+        Option<PrepareManagedUpgradeHook>,
+        Option<String>,
+        String,
+        Arc<AtomicBool>,
+        bool,
+    ) {
+        let guard = self.remote_lifecycle.read();
+        let base_url = guard.upgrade_base_url.clone().unwrap_or_else(|| {
+            super::daemon_upgrade::DEFAULT_RUNTIME_ARTIFACTS_BASE_URL.to_string()
+        });
+        #[cfg(test)]
+        let allow_insecure = guard.allow_insecure_loopback_upgrade;
+        #[cfg(not(test))]
+        let allow_insecure = false;
+        (
+            guard.launch_mode.clone(),
+            guard.prepare_upgrade.clone(),
+            guard.cli_version.clone(),
+            base_url,
+            Arc::clone(&guard.pending_restart),
+            allow_insecure,
+        )
+    }
+
+    pub(super) fn remote_upgrade_status_hooks(
+        &self,
+    ) -> (
+        Option<ReadDaemonUpdateStatusHook>,
+        Option<RecordUpgradePhaseHook>,
+        Option<String>,
+    ) {
+        let guard = self.remote_lifecycle.read();
+        (
+            guard.read_upgrade_status.clone(),
+            guard.record_upgrade_phase.clone(),
+            guard.cli_version.clone(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_upgrade_status_hooks_for_test(
+        &self,
+        read_status: Option<ReadDaemonUpdateStatusHook>,
+        record_phase: Option<RecordUpgradePhaseHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.read_upgrade_status = read_status;
+        guard.record_upgrade_phase = record_phase;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_upgrade_hook_for_test(
+        &self,
+        hook: Option<PrepareManagedUpgradeHook>,
+        cli_version: Option<String>,
+        base_url: Option<String>,
+        allow_insecure_loopback: bool,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.prepare_upgrade = hook;
+        guard.cli_version = cli_version;
+        guard.upgrade_base_url = base_url;
+        guard.allow_insecure_loopback_upgrade = allow_insecure_loopback;
     }
 
     #[cfg(test)]

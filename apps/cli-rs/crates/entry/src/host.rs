@@ -319,6 +319,18 @@ macro_rules! open_standard_daemon_host {
                 ::std::sync::Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>,
             > = $e2ee_trust;
 
+            let sorbet_control = sorbet_control.unwrap_or_else(|| {
+                ::std::sync::Arc::new(lody_agent::sorbet_control::NodeSorbetControl::new(
+                    lody_agent::sorbet_control::SorbetControlHost {
+                        data_dir: ctx.effective_data_dir.clone(),
+                        install_root: ctx.runtimes_root.clone(),
+                        artifact_source: ctx.artifact_source.clone(),
+                        proxy_url: ctx.https_proxy.clone(),
+                        env: (ctx.agent_env_builder)(::std::path::Path::new("")),
+                    },
+                ))
+            });
+
             let storage_lease =
                 if let ::std::option::Option::Some(lease) = ctx.preacquired_storage_lease {
                     ::std::option::Option::Some(lease)
@@ -447,10 +459,7 @@ macro_rules! open_standard_daemon_host {
             .with_data_dir(ctx.effective_data_dir)
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
-            .with_sorbet_control(
-                sorbet_control
-                    .unwrap_or_else(|| ::std::sync::Arc::new(lody_agent::UnavailableSorbetControl)),
-            )
+            .with_sorbet_control(sorbet_control)
             .with_e2ee_remote_control($e2ee_remote_control_enabled);
 
             if let ::std::option::Option::Some(trust) = e2ee_trust {
@@ -464,6 +473,7 @@ macro_rules! open_standard_daemon_host {
             }
 
             let runtime = ::std::sync::Arc::new(runtime);
+            runtime.enable_default_provider_setup();
             let service = ::std::sync::Arc::clone(&runtime)
                 as ::std::sync::Arc<dyn lody_app::ApplicationService>;
             ::std::result::Result::Ok((machine_id_str, runtime, service, engine_hub))
@@ -525,7 +535,7 @@ fn parse_optional_bool_flag(params: &Value, key: &str) -> PortResult<bool> {
     }
 }
 
-fn read_daemon_update_status(
+pub fn read_daemon_update_status(
     data_dir: &Path,
     machine_id: &str,
     cli_version: &str,
@@ -552,6 +562,7 @@ fn read_daemon_update_status(
     }
     if let Some(outcome) = state.last_outcome {
         let phase = match outcome.outcome {
+            crate::runner::UpgradeOutcomeKind::Waiting => "waiting",
             crate::runner::UpgradeOutcomeKind::Applied => {
                 if cli_version != outcome.running_version {
                     "unconfirmed"
@@ -1078,14 +1089,18 @@ pub async fn dispatch_machine_rpc_value(
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
             serialize_wire(MachineAgentConfigRpcResult::operation(outcome))
         }
-        "ios-simulator/control" | "ios-simulator/agent-control" => {
+        "ios-simulator/control"
+        | "ios-simulator/agent-control"
+        | "android-emulator/control"
+        | "android-emulator/agent-control" => {
             if workspace_id.0.trim().is_empty() || workspace_id.0.trim() == "*" {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,
                     "workspaceId must be an explicit non-wildcard workspace",
                 ));
             }
-            let from_agent = method == "ios-simulator/agent-control";
+            let is_android = method.starts_with("android-emulator/");
+            let from_agent = method.ends_with("/agent-control");
             let sid = extract_session_id(params, session_id_hint).ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "missing params.sessionId")
             })?;
@@ -1099,12 +1114,12 @@ pub async fn dispatch_machine_rpc_value(
             }
             let params_owned = params.clone();
             tokio::task::spawn_blocking(move || {
-                service.ios_simulator_control(
-                    &caller,
-                    &workspace_id,
-                    params_owned,
-                    lody_app::DevicePreviewCallerPath::Local { from_agent },
-                )
+                let path = lody_app::DevicePreviewCallerPath::Local { from_agent };
+                if is_android {
+                    service.android_emulator_control(&caller, &workspace_id, params_owned, path)
+                } else {
+                    service.ios_simulator_control(&caller, &workspace_id, params_owned, path)
+                }
             })
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?

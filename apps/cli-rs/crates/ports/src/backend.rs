@@ -360,6 +360,11 @@ impl EntitlementStatus {
 
 pub trait EntitlementPort: Send + Sync {
     fn workspace_entitlement(&self, workspace_id: &WorkspaceId) -> PortResult<EntitlementStatus>;
+
+    /// Returns true only when the workspace has an active, non-pending paid plan.
+    fn allows_large_file_download(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
 }
 
 pub trait E2eeControlPort: Send + Sync {

@@ -50,6 +50,7 @@ mod diff;
 mod diff_detail_v3;
 mod diff_list_v3;
 mod file_and_diff;
+mod file_links_and_attachments;
 mod files_v3;
 #[cfg(test)]
 #[path = "code_collab_rpc/tests/files_v3_tests.rs"]
@@ -59,6 +60,9 @@ mod remote_sensitive_path;
 pub(crate) use browse_v3::BrowseV3Registry;
 pub(crate) use diff_detail_v3::DiffDetailV3Registry;
 pub(crate) use diff_list_v3::DiffV3Registry;
+pub(crate) use file_links_and_attachments::{
+    encrypted_markdown_link_error, parse_local_attachment,
+};
 pub(crate) use files_v3::FilesV3Registry;
 
 /// Authorized session + root context shared by v3 Browse (`browse_v3`) and v3 Diff (`diff_list_v3`).
@@ -95,6 +99,13 @@ pub(crate) struct RuntimeCodeCollabRpc {
     runtime: DaemonRuntime,
 }
 
+#[derive(Clone, Copy)]
+enum CallerAccess {
+    LocalOnly,
+    ConnectedMember,
+    RemoteMember,
+}
+
 impl RuntimeCodeCollabRpc {
     pub(crate) fn new(runtime: DaemonRuntime) -> Self {
         Self { runtime }
@@ -107,6 +118,7 @@ impl RuntimeCodeCollabRpc {
         session_id: &SessionId,
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
+        access: CallerAccess,
     ) -> PortResult<CodeCollabRpcResult<(String, PathBuf)>> {
         Ok(self
             .resolve_session_with_policy(
@@ -115,7 +127,7 @@ impl RuntimeCodeCollabRpc {
                 session_id,
                 owner_session_id_hint,
                 root_id,
-                false,
+                access,
             )?
             .map(|r| (r.owner_session_id, r.root)))
     }
@@ -134,7 +146,7 @@ impl RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
-            true,
+            CallerAccess::RemoteMember,
         )
     }
 
@@ -145,6 +157,7 @@ impl RuntimeCodeCollabRpc {
         session_id: &SessionId,
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
+        access: CallerAccess,
     ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
         self.resolve_session_with_policy(
             caller,
@@ -152,7 +165,7 @@ impl RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
-            false,
+            access,
         )
     }
 
@@ -163,9 +176,9 @@ impl RuntimeCodeCollabRpc {
         session_id: &SessionId,
         owner_session_id_hint: Option<&str>,
         root_id: Option<&str>,
-        allow_remote_member: bool,
+        access: CallerAccess,
     ) -> PortResult<CodeCollabRpcResult<ResolvedCodeCollabSession>> {
-        if let Err(err) = authorize_caller(caller, workspace_id, allow_remote_member) {
+        if let Err(err) = authorize_caller(caller, workspace_id, access) {
             return Ok(Err(err));
         }
 
@@ -848,6 +861,7 @@ impl RuntimeCodeCollabRpc {
             &sid,
             ctx.owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1110,6 +1124,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::LocalOnly,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1139,6 +1154,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1166,6 +1182,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1192,6 +1209,7 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             session_id,
             owner_session_id_hint,
             root_id,
+            CallerAccess::ConnectedMember,
         )? {
             Ok(resolved) => resolved,
             Err(err) => return Ok(Err(err)),
@@ -1922,7 +1940,7 @@ fn v3_principal_key(
 fn authorize_caller(
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
-    allow_remote_member: bool,
+    access: CallerAccess,
 ) -> CodeCollabRpcResult<()> {
     match caller {
         VerifiedPrincipal::LocalHost { .. } => Ok(()),
@@ -1940,8 +1958,22 @@ fn authorize_caller(
                 .with_retryable(false))
             }
         }
-        VerifiedPrincipal::ConnectedMember { .. } | VerifiedPrincipal::EncryptedMember { .. } => {
-            if allow_remote_member {
+        VerifiedPrincipal::ConnectedMember { .. } => {
+            if matches!(
+                access,
+                CallerAccess::ConnectedMember | CallerAccess::RemoteMember
+            ) {
+                Ok(())
+            } else {
+                Err(CodeCollabRpcError::new(
+                    CodeCollabErrorCode::PermissionDenied,
+                    "Remote principal is not permitted on local Code Collab RPC.",
+                )
+                .with_retryable(false))
+            }
+        }
+        VerifiedPrincipal::EncryptedMember { .. } => {
+            if matches!(access, CallerAccess::RemoteMember) {
                 Ok(())
             } else {
                 Err(CodeCollabRpcError::new(

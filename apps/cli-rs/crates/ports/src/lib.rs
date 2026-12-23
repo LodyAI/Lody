@@ -17,6 +17,7 @@ pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod operations;
+pub mod project_history;
 pub mod session_fork;
 pub mod session_history;
 pub mod session_title_goal;
@@ -140,10 +141,10 @@ pub use data_plane::{
     SessionPullRequestLink, SessionRunStatus, TsExecutableSchedule, TsManualRunRequest,
     TsScheduleAuthSnapshot, TurnTerminalOutcome, UnavailableScheduleRepo, WireChunkExportOutcome,
     WorkspaceCatalogBaselineStatus, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
-    WorkspaceRemoteSyncOutcome, is_empty_acp_capability_catalog, is_meta_map_excluding_turn,
-    is_user_turn_repair_candidate_entry, read_turn_agent_config_id, read_turn_mcp_server_ids,
-    validate_schedule_identifier, validate_schedule_prompt, validate_schedule_rule,
-    validate_schedule_title,
+    WorkspaceRemoteSyncOutcome, classify_provider_setup_outcome, is_empty_acp_capability_catalog,
+    is_meta_map_excluding_turn, is_user_turn_repair_candidate_entry, read_turn_agent_config_id,
+    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
@@ -200,6 +201,9 @@ pub use operations::{
     OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
+};
+pub use project_history::{
+    ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,
 };
 pub use session_fork::{
     SessionForkDisposition, SessionForkError, SessionForkErrorCode, SessionForkPort,

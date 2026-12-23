@@ -1,12 +1,16 @@
 //! File Preview v3 (`file/list-dir`, `file/preview`, `file/download-chunk`) and legacy
 //! snapshot diffs (`code-collab/open-current-diff`, `open-all-changes-diff`, `open-turn-diff`).
 
+use super::file_links_and_attachments::{
+    download_local_attachment, download_workspace_file_chunk, encrypted_markdown_link_error,
+    parse_local_attachment, resolve_markdown_file_link,
+};
 use super::{ResolvedCodeCollabSession, RuntimeCodeCollabRpc, diff::detect_format};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_app::{
-    CodeCollabErrorCode, CodeCollabRpcError, PortError, PortErrorKind, PortResult, SessionId,
-    VerifiedPrincipal, WorkspaceId,
+    ApplicationService, CodeCollabErrorCode, CodeCollabRpcError, PortError, PortErrorKind,
+    PortResult, SessionId, VerifiedPrincipal, WorkspaceId,
 };
 use lody_ports::{
     CODE_COLLAB_DIFF_MAX_RAW_BYTES, CodeCollabAllChangesScope, CodeCollabFileRead,
@@ -23,7 +27,6 @@ const FILE_PREVIEW_MAX_BINARY_BYTES: usize = 5 * 1024 * 1024;
 const FILE_PREVIEW_PLAIN_TEXT_BYTES: usize = 64 * 1024;
 const FILE_PREVIEW_MAX_COMPRESSED_BYTES: usize = 1024 * 1024;
 const FILE_DOWNLOAD_MAX_BYTES: usize = 100 * 1024 * 1024;
-const FILE_DOWNLOAD_CHUNK_BYTES: usize = 512 * 1024;
 const DIFF_ALL_INLINE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LIST_DIR_PATH_LEN: usize = 4096;
 const MAX_LIST_DIR_LIMIT: usize = 10_000;
@@ -73,7 +76,6 @@ struct FilePreviewParams {
     #[serde(default, deserialize_with = "present_non_null")]
     known_digest: Option<String>,
     #[serde(default, deserialize_with = "present_non_null")]
-    #[allow(dead_code)]
     resolve_markdown_link: Option<bool>,
     #[serde(default, deserialize_with = "present_non_null")]
     max_bytes: Option<usize>,
@@ -87,7 +89,6 @@ struct FileDownloadChunkParams {
     root_id: Option<String>,
     path: String,
     #[serde(default)]
-    #[allow(dead_code)]
     attachment: Option<Value>,
     offset: usize,
     #[serde(default, deserialize_with = "present_non_null")]
@@ -412,6 +413,11 @@ impl RuntimeCodeCollabRpc {
                 None,
             ));
         }
+        if p.resolve_markdown_link == Some(true)
+            && matches!(caller, VerifiedPrincipal::EncryptedMember { .. })
+        {
+            return Ok(encrypted_markdown_link_error(&p.path));
+        }
         let (session, files) = match self.resolve_session_and_files(
             caller,
             workspace_id,
@@ -424,6 +430,9 @@ impl RuntimeCodeCollabRpc {
                 return Ok(file_preview_err_from_rpc(err, Some(&p.path)));
             }
         };
+        if p.resolve_markdown_link == Some(true) {
+            return Ok(resolve_markdown_file_link(&session.root, files, &p.path));
+        }
         let rel = match files.resolve_file_path(&session.root, &p.path) {
             Ok(rel) => rel,
             Err(err) => {
@@ -741,54 +750,58 @@ impl RuntimeCodeCollabRpc {
                 }));
             }
         };
-        let rel = match files.resolve_file_path(&session.root, &p.path) {
-            Ok(rel) => rel,
-            Err(err) => {
-                return Ok(json!({
-                    "status": "error",
-                    "code": map_code_collab_to_preview_code(err.code),
-                }));
+        if let Some(ref raw_attachment) = p.attachment {
+            // Only authenticated local IPC callers may read owner-local attachments outside
+            // the session workspace. All remote principals (and any future variant) stay
+            // workspace-contained and plan-gated.
+            if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+                let Some(attachment) = parse_local_attachment(raw_attachment) else {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                };
+                if attachment.machine_id != self.runtime.deps.machine_id.0 {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                }
+                let entitlement = self
+                    .runtime
+                    .deps
+                    .backend
+                    .as_deref()
+                    .and_then(|backend| backend.entitlement());
+                return Ok(download_workspace_file_chunk(
+                    entitlement,
+                    workspace_id,
+                    &session.root,
+                    files,
+                    &attachment.path,
+                    p.offset,
+                    p.revision.as_deref(),
+                ));
             }
-        };
-        let bytes = match files.read_disk_file(&session.root, &rel, FILE_DOWNLOAD_MAX_BYTES) {
-            Ok(CodeCollabFileRead::Bytes { bytes, .. }) => bytes,
-            Ok(CodeCollabFileRead::Missing) => {
-                return Ok(json!({ "status": "error", "code": "file_not_found" }));
+            if self.runtime.is_workspace_encrypted(&workspace_id.0) {
+                return Ok(json!({ "status": "error", "code": "unsupported_protocol" }));
             }
-            Ok(CodeCollabFileRead::Unsupported) => {
-                return Ok(json!({ "status": "error", "code": "not_a_file" }));
-            }
-            Ok(CodeCollabFileRead::TooLarge) => {
-                return Ok(json!({ "status": "error", "code": "too_large" }));
-            }
-            Err(err) => {
-                return Ok(json!({
-                    "status": "error",
-                    "code": map_code_collab_to_preview_code(err.code),
-                }));
-            }
-        };
-        let revision = hex::encode(Sha256::digest(&bytes));
-        if p.revision
-            .as_deref()
-            .is_some_and(|expected| expected != revision)
-        {
-            return Ok(json!({ "status": "error", "code": "file_changed" }));
+            return Ok(download_local_attachment(
+                &self.runtime.deps.machine_id.0,
+                raw_attachment,
+                p.offset,
+                p.revision.as_deref(),
+            ));
         }
-        let size_bytes = bytes.len();
-        let start = p.offset.min(size_bytes);
-        let end = start
-            .saturating_add(FILE_DOWNLOAD_CHUNK_BYTES)
-            .min(size_bytes);
-        let chunk = STANDARD.encode(&bytes[start..end]);
-        Ok(json!({
-            "status": "ok",
-            "path": rel,
-            "revision": revision,
-            "sizeBytes": size_bytes,
-            "offset": start,
-            "data": chunk,
-        }))
+        let entitlement = self
+            .runtime
+            .deps
+            .backend
+            .as_deref()
+            .and_then(|backend| backend.entitlement());
+        Ok(download_workspace_file_chunk(
+            entitlement,
+            workspace_id,
+            &session.root,
+            files,
+            &p.path,
+            p.offset,
+            p.revision.as_deref(),
+        ))
     }
 
     fn rpc_open_current_diff(

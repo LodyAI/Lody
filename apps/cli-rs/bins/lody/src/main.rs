@@ -1271,6 +1271,77 @@ fn main() -> ExitCode {
                     bridge.set_remote_automation_hook(Some(
                         lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
                     ));
+                    if host_env.local_supervisor_identity().is_some()
+                        && lody_backend::current_rust_daemon_platform().is_some()
+                    {
+                        let upgrade_data_dir = effective_data_dir.clone();
+                        let status_data_dir = effective_data_dir.clone();
+                        let phase_data_dir = effective_data_dir.clone();
+                        let phase_clock = Arc::clone(&clock);
+                        lody_telemetry::ResultObserveExt::log_debug_if_err(
+                            lody_entry::clear_stale_waiting_upgrade_outcome(
+                                &effective_data_dir,
+                                clock.now_epoch_ms().as_i64(),
+                            ),
+                            "daemon_upgrade.clear_stale_waiting",
+                        );
+                        engine_hub.set_managed_daemon_updates(true);
+                        bridge.set_remote_upgrade_hook(
+                            Some(Arc::new(
+                                move |prep: lody_backend::PreparedManagedUpgrade| {
+                                    let switch_policy = if prep.switch_policy == "immediate" {
+                                        lody_entry::SwitchPolicy::Immediate
+                                    } else {
+                                        lody_entry::SwitchPolicy::WhenIdle
+                                    };
+                                    lody_entry::queue_pending_upgrade(
+                                        &upgrade_data_dir,
+                                        lody_entry::PendingUpgradeOp {
+                                            operation_id: prep.operation_id,
+                                            candidate: lody_entry::ReleaseSpec {
+                                                version: prep.version,
+                                                executable_path: prep.executable_path,
+                                                sha256_hex: prep.sha256_hex,
+                                            },
+                                            switch_policy,
+                                        },
+                                    )
+                                    .map_err(|e| e.message)
+                                },
+                            )),
+                            Some(daemon_version().to_string()),
+                        );
+                        bridge.set_remote_upgrade_status_hooks(
+                            Some(Arc::new(move |mid: &str, ver: &str| {
+                                lody_entry::read_daemon_update_status(&status_data_dir, mid, ver)
+                                    .and_then(|opt| match opt {
+                                        Some(status) => serde_json::to_value(status).ok().map(Some),
+                                        None => Some(None),
+                                    })
+                            })),
+                            Some(Arc::new(
+                                move |op_id: &str,
+                                      phase: &str,
+                                      target_ver: &str,
+                                      reason: Option<String>| {
+                                    let kind = if phase == "waiting" {
+                                        lody_entry::UpgradeOutcomeKind::Waiting
+                                    } else {
+                                        lody_entry::UpgradeOutcomeKind::PreparationFailed
+                                    };
+                                    lody_entry::record_upgrade_wait_outcome(
+                                        &phase_data_dir,
+                                        op_id,
+                                        kind,
+                                        target_ver,
+                                        reason,
+                                        phase_clock.now_epoch_ms().as_i64(),
+                                    )
+                                    .map_err(|e| e.message)
+                                },
+                            )),
+                        );
+                    }
                 }
                 #[cfg(feature = "connected")]
                 let rpc_supervisor = match e2ee_bundle.start_streams_rpc_supervisor(
@@ -1341,6 +1412,8 @@ fn main() -> ExitCode {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
                         bridge.set_remote_automation_hook(None);
+                        bridge.set_remote_upgrade_hook(None, None);
+                        bridge.set_remote_upgrade_status_hooks(None, None);
                         drop(bridge);
                     }
                     drop(e2ee_bundle);

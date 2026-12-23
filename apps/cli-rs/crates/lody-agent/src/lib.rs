@@ -13,6 +13,8 @@ pub mod quirks;
 pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
+pub mod sorbet_control;
+mod subagent_events;
 
 pub use managed_runtime::pi_extensions_supported;
 pub use protocol::{ProtocolVersionCache, RpcId};
