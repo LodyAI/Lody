@@ -95,6 +95,8 @@ pub(crate) struct LoroSessionRunner {
     settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
     supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     preview_cleanup: Arc<RwLock<Option<PreviewCleanupCallback>>>,
+    pub(crate) host_instance: Arc<RwLock<Option<String>>>,
+    pub(crate) lifecycle_tracker: Arc<Mutex<crate::session_cleanup::SessionLifecycleTracker>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
@@ -158,6 +160,10 @@ impl LoroSessionRunner {
             settlement_hook: Arc::new(RwLock::new(None)),
             supervisor_wake: Arc::new(RwLock::new(None)),
             preview_cleanup: Arc::new(RwLock::new(None)),
+            host_instance: Arc::new(RwLock::new(None)),
+            lifecycle_tracker: Arc::new(Mutex::new(
+                crate::session_cleanup::SessionLifecycleTracker::default(),
+            )),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             mcp_workspace_trust: None,
@@ -223,7 +229,11 @@ impl LoroSessionRunner {
         )
     }
 
-    fn slot_for(&self, workspace_id: &WorkspaceId, session_id: &str) -> Arc<Mutex<SessionSlot>> {
+    pub(crate) fn slot_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<Mutex<SessionSlot>> {
         self.note_known_workspace(workspace_id);
         let encrypted = self.is_workspace_encrypted(workspace_id);
         let perm_ms = self.current_permission_timeout_ms();
@@ -425,7 +435,7 @@ impl LoroSessionRunner {
             .await)
     }
 
-    async fn apply_cancel_event_targeted(
+    pub(crate) async fn apply_cancel_event_targeted(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,

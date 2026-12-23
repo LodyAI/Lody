@@ -25,8 +25,8 @@ use std::time::Duration;
 
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
-        self.close_session_preview(workspace_id, session_id);
-        self.stop_session_runtime(workspace_id, session_id).await;
+        self.close_session_all_resources(workspace_id, session_id, true)
+            .await;
     }
 
     /// Cancels this Session's turn, stops its agent process and drops its runtime slot.
@@ -79,6 +79,7 @@ impl LoroSessionRunner {
                 actions,
             )
             .await;
+            SessionSlot::retire_warm_from_slot(&slot, None).await;
             let drain_wait =
                 self.cancel_drain_timeout + self.settling_timeout + Duration::from_secs(2);
             wait_for_slot_drain_finish(&slot, drain_wait).await;
@@ -95,7 +96,11 @@ impl LoroSessionRunner {
         }
     }
 
-    fn has_local_session_runtime_state(&self, workspace_id: &str, session_id: &str) -> bool {
+    pub(crate) fn has_local_session_runtime_state(
+        &self,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> bool {
         self.slots
             .lock()
             .contains_key(&(workspace_id.to_string(), session_id.to_string()))
@@ -110,6 +115,15 @@ impl LoroSessionRunner {
     /// Tears down local runtime state for a session that belongs to another machine or was deleted,
     /// without writing `idle` / `canceled` / `lastHandledUserMsgId` into shared Loro Meta or Doc.
     pub(crate) async fn release_foreign_session(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
+        self.close_session_all_resources(workspace_id, session_id, false)
+            .await;
+    }
+
+    pub(crate) async fn release_foreign_session_runtime(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
@@ -166,7 +180,7 @@ impl LoroSessionRunner {
             .retain(|(ws, sid, _)| !(ws == workspace_id && sid == session_id));
     }
 
-    pub(super) async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
+    pub(crate) async fn handle_room_changed(&self, workspace_id: WorkspaceId, room: DataPlaneRoom) {
         if self.shutdown_token.is_cancelled() {
             return;
         }
@@ -298,6 +312,8 @@ impl LoroSessionRunner {
                         }
                     }
                 }
+                self.reconcile_moved_sessions(&workspace_id, &owned_ids, &sessions)
+                    .await;
                 for sid in self.rpc_pending_session_ids_for_workspace(&workspace_id.0) {
                     if owned_ids.contains(sid.as_str()) {
                         continue;
@@ -314,24 +330,48 @@ impl LoroSessionRunner {
                     }
                 }
 
-                for info in sessions {
+                for info in &sessions {
                     if info.machine_id != mid {
                         continue;
                     }
                     if info.is_deleted {
-                        if self.has_local_session_runtime_state(&workspace_id.0, &info.session_id) {
-                            self.release_foreign_session(&workspace_id, &info.session_id)
-                                .await;
+                        if self.needs_session_cleanup(&workspace_id.0, &info.session_id) {
+                            self.close_session_all_resources_with_sessions(
+                                &workspace_id,
+                                &info.session_id,
+                                false,
+                                Some(&sessions),
+                            )
+                            .await;
                         }
-                        self.cleanup_deleted_session_worktree(&workspace_id, &info)
+                        self.cleanup_deleted_session_worktree(&workspace_id, info)
                             .await;
                         continue;
                     }
                     if info.is_archived {
-                        if self.has_local_session_runtime_state(&workspace_id.0, &info.session_id) {
-                            self.archive_session(&workspace_id, &info.session_id).await;
+                        if self.needs_session_cleanup(&workspace_id.0, &info.session_id) {
+                            self.close_session_all_resources_with_sessions(
+                                &workspace_id,
+                                &info.session_id,
+                                true,
+                                Some(&sessions),
+                            )
+                            .await;
                         }
                         continue;
+                    }
+                    if self.record_active_session_observed(
+                        &workspace_id.0,
+                        &info.session_id,
+                        info.owner_user_id.as_deref(),
+                    ) {
+                        self.close_session_all_resources_with_sessions(
+                            &workspace_id,
+                            &info.session_id,
+                            false,
+                            Some(&sessions),
+                        )
+                        .await;
                     }
                     if let Some(tombstones) = self.archived_sessions.read().as_ref() {
                         clear_archive_tombstone(tombstones, &workspace_id, &info.session_id);
@@ -359,18 +399,19 @@ impl LoroSessionRunner {
                         || info.message_queue_updated_at.is_some()
                         || self.has_rpc_pending_turn(&workspace_id.0, &info.session_id);
                     if !needs_check {
-                        needs_check = self.has_pending_roost_steer(&workspace_id, &info).await;
+                        needs_check = self.has_pending_roost_steer(&workspace_id, info).await;
                     }
                     if needs_check {
                         self.schedule_session_drain(workspace_id.clone(), info.session_id.clone());
                     }
                     self.wake_history_sync_slot(&workspace_id, &info.session_id);
                 }
+                self.reconcile_collaboration_stops(&workspace_id).await;
                 if let Some(tombstoned) = tombstoned_opt {
-                    self.apply_tombstoned_deleted_sessions(&workspace_id, tombstoned)
+                    self.apply_tombstoned_deleted_sessions(&workspace_id, tombstoned, &sessions)
                         .await;
                 } else {
-                    self.reconcile_tombstoned_deleted_sessions(&workspace_id, &mid)
+                    self.reconcile_tombstoned_deleted_sessions(&workspace_id, &mid, &sessions)
                         .await;
                 }
                 drop(_meta_guard);
@@ -392,7 +433,7 @@ impl LoroSessionRunner {
                     Ok(None) | Err(_) => return,
                 };
                 if meta.machine_id != mid || meta.is_deleted {
-                    if self.has_local_session_runtime_state(&workspace_id.0, &session_id) {
+                    if self.needs_session_cleanup(&workspace_id.0, &session_id) {
                         self.release_foreign_session(&workspace_id, &session_id)
                             .await;
                     }
@@ -403,7 +444,7 @@ impl LoroSessionRunner {
                     return;
                 }
                 if meta.is_archived {
-                    if self.has_local_session_runtime_state(&workspace_id.0, &session_id) {
+                    if self.needs_session_cleanup(&workspace_id.0, &session_id) {
                         self.archive_session(&workspace_id, &session_id).await;
                     }
                     return;
@@ -451,7 +492,7 @@ impl LoroSessionRunner {
                 .await
                 {
                     if meta.machine_id != mid || meta.is_deleted {
-                        if self.has_local_session_runtime_state(&workspace_id.0, &session_id) {
+                        if self.needs_session_cleanup(&workspace_id.0, &session_id) {
                             self.release_foreign_session(&workspace_id, &session_id)
                                 .await;
                         }
@@ -462,7 +503,7 @@ impl LoroSessionRunner {
                         return;
                     }
                     if meta.is_archived {
-                        if self.has_local_session_runtime_state(&workspace_id.0, &session_id) {
+                        if self.needs_session_cleanup(&workspace_id.0, &session_id) {
                             self.archive_session(&workspace_id, &session_id).await;
                         }
                         return;
@@ -542,7 +583,12 @@ impl LoroSessionRunner {
     /// Scans Flock Meta for sessions owned by `mid` whose existence flag (`e["session-<id>"]`)
     /// was removed or set to `false` by permanent deletion (`deleteDoc`), ensuring their runtime
     /// state and owned git worktrees are cleaned up even if they were previously archived.
-    async fn reconcile_tombstoned_deleted_sessions(&self, workspace_id: &WorkspaceId, mid: &str) {
+    async fn reconcile_tombstoned_deleted_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        mid: &str,
+        scanned_sessions: &[LoroMetaSessionInfo],
+    ) {
         let dp = Arc::clone(&self.data_plane);
         let ws = workspace_id.clone();
         let mid_owned = mid.to_string();
@@ -592,7 +638,7 @@ impl LoroSessionRunner {
             return;
         };
 
-        self.apply_tombstoned_deleted_sessions(workspace_id, tombstoned)
+        self.apply_tombstoned_deleted_sessions(workspace_id, tombstoned, scanned_sessions)
             .await;
     }
 
@@ -600,11 +646,17 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         tombstoned: Vec<LoroMetaSessionInfo>,
+        scanned_sessions: &[LoroMetaSessionInfo],
     ) {
         for info in tombstoned {
-            if self.has_local_session_runtime_state(&workspace_id.0, &info.session_id) {
-                self.release_foreign_session(workspace_id, &info.session_id)
-                    .await;
+            if self.needs_session_cleanup(&workspace_id.0, &info.session_id) {
+                self.close_session_all_resources_with_sessions(
+                    workspace_id,
+                    &info.session_id,
+                    false,
+                    Some(scanned_sessions),
+                )
+                .await;
             }
             self.cleanup_deleted_session_worktree(workspace_id, &info)
                 .await;

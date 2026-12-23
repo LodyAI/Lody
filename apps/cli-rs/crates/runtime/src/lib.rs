@@ -62,6 +62,9 @@ mod runtime_workdir;
 mod schedule_commands;
 pub mod schedule_runner;
 mod session_chat_data_plane;
+mod session_cleanup;
+#[cfg(test)]
+mod session_cleanup_tests;
 mod session_fork;
 mod session_goal;
 mod session_history_sink;
