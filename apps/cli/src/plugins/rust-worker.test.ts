@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -203,6 +203,100 @@ describe('createRustPluginWorker', () => {
       expect(instabox?.enabled).toBe(false);
 
       const stopRes = await w.call({ id: 4, kind: 'shutdown' });
+      expect(stopRes.ok).toBe(true);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses plaintext root for encrypted workspaces and uses identityPluginVault + erasure for encrypted root', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-plugin-worker-e2ee-'));
+    try {
+      const w = startWorker({ dataDir, approve: async () => false });
+
+      // Missing encryptedRoot must be refused.
+      const missingRoot = await w.call({
+        id: 1,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        encrypted: true,
+        request: {
+          method: 'plugin/catalog',
+          workspaceId: 'ws-enc',
+          machineId: 'm-1',
+          params: {},
+        },
+      });
+      expect(missingRoot.ok).toBe(false);
+      expect(missingRoot.code).toBe('forbidden');
+
+      // Plaintext root must be refused even when passed explicitly.
+      const plaintextRoot = join(dataDir, 'plugins', 'ws-enc');
+      const badRoot = await w.call({
+        id: 2,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        encrypted: true,
+        encryptedRoot: plaintextRoot,
+        request: {
+          method: 'plugin/catalog',
+          workspaceId: 'ws-enc',
+          machineId: 'm-1',
+          params: {},
+        },
+      });
+      expect(badRoot.ok).toBe(false);
+      expect(badRoot.code).toBe('forbidden');
+      expect(existsSync(plaintextRoot)).toBe(false);
+
+      // Valid encrypted identity repositoryDirectory/plugins root succeeds and never touches plaintext root.
+      const encRoot = join(
+        dataDir,
+        'e2ee',
+        'a'.repeat(64),
+        'ws-enc',
+        'content',
+        'b'.repeat(64),
+        'c'.repeat(64),
+        'plugins'
+      );
+      const okEnable = await w.call({
+        id: 3,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        encrypted: true,
+        encryptedRoot: encRoot,
+        request: {
+          method: 'plugin/control',
+          workspaceId: 'ws-enc',
+          machineId: 'm-1',
+          params: { action: 'enable', pluginId: 'instabox' },
+        },
+      });
+      expect(okEnable.ok).toBe(true);
+      expect(existsSync(plaintextRoot)).toBe(false);
+      expect(existsSync(join(encRoot, 'catalog.json'))).toBe(true);
+
+      // Erasing identity plugins stops the workspace runtime and deletes encRoot.
+      const erased = await w.call({
+        id: 4,
+        kind: 'erase-identity-plugins',
+        workspaceId: 'ws-enc',
+        root: encRoot,
+      });
+      expect(erased.ok).toBe(true);
+      expect(existsSync(encRoot)).toBe(false);
+
+      const stopRes = await w.call({ id: 5, kind: 'shutdown' });
       expect(stopRes.ok).toBe(true);
     } finally {
       rmSync(dataDir, { recursive: true, force: true });

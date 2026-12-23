@@ -13,6 +13,60 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+pub(crate) fn git_host_descriptors(
+    runtime: &crate::DaemonRuntime,
+) -> Vec<lody_ports::GitHostInstanceDescriptor> {
+    runtime
+        .loro_runner
+        .as_ref()
+        .and_then(|r| r.data_dir())
+        .map(|dir| {
+            crate::app_service::git_hosts::store::GitHostStore::new(
+                dir.to_path_buf(),
+                std::sync::Arc::clone(&runtime.deps.clock),
+            )
+            .list_descriptors(false)
+        })
+        .unwrap_or_default()
+}
+
+/// One-time startup pass mirroring TS `upsertMachineLocalProject`: refreshes synced git
+/// metadata on existing project rows for this machine, skipping unchanged rows.
+pub(crate) fn refresh_local_project_git_metadata(runtime: &crate::DaemonRuntime) {
+    let descriptors = git_host_descriptors(runtime);
+    let mut workspace_ids = vec![WorkspaceId(LOCAL_PROJECT_WORKSPACE.to_owned())];
+    for view in runtime.workspaces.read().list_views() {
+        if !workspace_ids.iter().any(|w| w.0 == view.workspace_id.0) {
+            workspace_ids.push(view.workspace_id);
+        }
+    }
+    for workspace_id in workspace_ids {
+        let Ok(projects) =
+            with_project_store(&runtime.deps, &workspace_id, |store| store.list_projects())
+        else {
+            continue;
+        };
+        let mut changed_any = false;
+        for project in projects {
+            if !project.root_path.exists() {
+                continue;
+            }
+            let summary = runtime
+                .deps
+                .worktree
+                .inspect_git_summary_with_hosts(&project.root_path, &descriptors);
+            if let Ok(true) = with_project_store(&runtime.deps, &workspace_id, |store| {
+                store.sync_project_git_summary(&project.project_id, &summary)
+            }) {
+                changed_any = true;
+            }
+        }
+        if changed_any {
+            runtime.notify_project_catalog_changed(&workspace_id);
+        }
+    }
+}
+
 const LOCAL_PROJECT_WORKSPACE: &str = "local";
 
 pub(crate) fn with_project_store<T>(

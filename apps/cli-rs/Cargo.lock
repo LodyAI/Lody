@@ -2880,6 +2880,7 @@ dependencies = [
  "tempfile",
  "thumbhash",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "url",
  "uuid",

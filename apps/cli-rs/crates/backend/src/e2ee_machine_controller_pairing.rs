@@ -870,6 +870,47 @@ mod custody_prepare_tests {
             "os-keystore"
         );
     }
+
+    #[tokio::test]
+    async fn erasure_on_removal_wipes_identity_plugins_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ctrl = test_controller(tmp.path().to_path_buf());
+        let id_dir = identity_directory(tmp.path(), "acct-1", "ws-wipe").expect("id dir");
+        let genesis = "a".repeat(64);
+        let signing_pk = "b".repeat(64);
+        let plugins_dir = id_dir
+            .join("content")
+            .join(&genesis)
+            .join(&signing_pk)
+            .join("plugins");
+        std::fs::create_dir_all(&plugins_dir).expect("create plugins dir");
+        std::fs::write(plugins_dir.join("catalog.json"), r#"{"v":1}"#).expect("write catalog");
+
+        ctrl.cfg
+            .wipe_fence
+            .mark_pending_wipe(
+                "acct-1",
+                "ws-wipe",
+                "member_removed",
+                Some(&genesis),
+                Some(&signing_pk),
+                None,
+                1_000,
+            )
+            .await
+            .expect("record pending wipe");
+
+        let wiped = ctrl
+            .resume_pending_wipes()
+            .await
+            .expect("resume pending wipes");
+        assert_eq!(wiped, vec!["ws-wipe".to_string()]);
+        assert!(
+            !plugins_dir.exists(),
+            "identity plugins directory must be erased on workspace removal: {}",
+            plugins_dir.display()
+        );
+    }
 }
 
 #[cfg(test)]
