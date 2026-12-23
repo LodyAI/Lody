@@ -14,6 +14,7 @@ pub mod session;
 pub mod sorbet;
 pub mod sorbet_control;
 
+pub use managed_runtime::pi_extensions_supported;
 pub use protocol::{ProtocolVersionCache, RpcId};
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
 pub use quirks::{OpenPreference, ProviderId};
@@ -389,6 +390,24 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             resume_session_id: None,
             session_config: None,
         })
+    }
+
+    fn pi_extensions_supported(&self) -> bool {
+        managed_runtime::pi_extensions_supported()
+    }
+
+    fn discover_pi_extensions(
+        &self,
+        provider_env: Option<&BTreeMap<String, String>>,
+    ) -> PortResult<lody_ports::PiExtensionDiscovery> {
+        managed_runtime::discover_managed_pi_extensions(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            &self.launch_paths,
+            provider_env,
+        )
     }
 }
 

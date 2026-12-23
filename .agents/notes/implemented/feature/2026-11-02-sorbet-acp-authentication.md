@@ -19,7 +19,7 @@ Credential descriptors, logout, custom Provider reads, provider refresh, availab
 
 Every process that opens control first evaluates `apps/cli/src/agent/sorbet-oauth-flows.ts`, which calls pi-ai's `registerLazyOAuthFlows()`. pi-ai lazy-loads OAuth flows through a variable `import(new URL(spec, import.meta.url))` that bundlers cannot follow; without registration the fallback import resolves against the vite vendor chunk at runtime and fails `MODULE_NOT_FOUND` on `chunks/github-copilot.js` and friends (pi-ai 1.6.0, packaged desktop evidence). `@sorbetai/acp` avoids this because its production composition registers the statically-imported bun flows instead. The published-bundle smoke asserts the registration survives tree-shaking in the pi-ai vendor chunk.
 
-Lody pins the bundled ACP runtime (`@sorbetai/acp`) and Control package (`@sorbetai/control`) to the same release (`0.1.0-alpha.46`).
+Lody pins the bundled ACP runtime (`@sorbetai/acp`) and Control package (`@sorbetai/control`) to the same release (`0.1.0-alpha.50`).
 
 The Sorbet state directory remains owned by Sorbet. Lody passes the same `<LodyDataDir>/sorbet` path to ACP and control; Sorbet owns its format, cross-process mutation leases, atomicity, migration, and cleanup. Lody blocks file-preview reads into `<LodyDataDir>/sorbet` and `~/.sorbet`, and never parses, exports, previews, or claims reset coverage for those files.
 
