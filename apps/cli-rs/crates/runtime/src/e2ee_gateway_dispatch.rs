@@ -1,9 +1,15 @@
 #[path = "e2ee_gateway_dispatch_ext.rs"]
 mod ext;
+#[path = "e2ee_gateway_dispatch_fork_conflicts.rs"]
+mod fork_conflicts;
 
 pub use ext::E2eeLocalProjectControlPort;
+pub use fork_conflicts::{
+    ForkConflictInput, ForkConflictKey, ForkConflictRecord, ForkConflictResolveOutcome,
+    ForkConflictResolveResult, ForkConflictStatus, ForkConflictStore,
+};
 
-use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor};
+use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor, E2eeWorkspaceTrustPort};
 use async_trait::async_trait;
 use lody_app::{
     AppCommand, ApplicationService, CodeCollabCallContext, CodeCollabCheckPathsRequest,
@@ -38,6 +44,7 @@ pub struct DaemonE2eeBusinessRpcExecutor {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    fork_conflicts: Arc<fork_conflicts::ForkConflictStore>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -47,6 +54,8 @@ struct DispatchContext {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    fork_conflicts: Arc<fork_conflicts::ForkConflictStore>,
+    trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -64,9 +73,20 @@ impl DaemonE2eeBusinessRpcExecutor {
             code_collab,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            fork_conflicts: Arc::new(fork_conflicts::ForkConflictStore::new()),
             machine_id,
             data_dir,
         }
+    }
+
+    /// Attaches a shared fork-conflict store for encrypted fork-conflict RPCs.
+    #[must_use]
+    pub fn with_fork_conflicts(
+        mut self,
+        fork_conflicts: Arc<fork_conflicts::ForkConflictStore>,
+    ) -> Self {
+        self.fork_conflicts = fork_conflicts;
+        self
     }
 
     /// Attaches the encrypted `local-project/control` executor from the L3 assembly root.
@@ -101,6 +121,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             principal,
             CodeCollabAccess::Member,
+            None,
             workspace_id,
             method,
             params,
@@ -129,8 +150,15 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         } else {
             CodeCollabAccess::Owner
         };
-        self.execute_inner(&authorized.principal, access, workspace_id, method, params)
-            .await
+        self.execute_inner(
+            &authorized.principal,
+            access,
+            authorized.trust_port().cloned(),
+            workspace_id,
+            method,
+            params,
+        )
+        .await
     }
 }
 
@@ -139,6 +167,7 @@ impl DaemonE2eeBusinessRpcExecutor {
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
         method: &str,
         params: &Value,
@@ -147,6 +176,7 @@ impl DaemonE2eeBusinessRpcExecutor {
         let code_collab = self.code_collab.as_ref().map(Arc::clone);
         let local_project_control = self.local_project_control.as_ref().map(Arc::clone);
         let agent_config_exchanges = Arc::clone(&self.agent_config_exchanges);
+        let fork_conflicts = Arc::clone(&self.fork_conflicts);
         let machine_id = self.machine_id.clone();
         let data_dir = self.data_dir.clone();
         let principal = principal.clone();
@@ -160,6 +190,8 @@ impl DaemonE2eeBusinessRpcExecutor {
                     code_collab,
                     local_project_control,
                     agent_config_exchanges,
+                    fork_conflicts,
+                    trust,
                     machine_id,
                     data_dir,
                 },
@@ -302,6 +334,20 @@ fn dispatch(
             &context.service,
             principal,
             &context.machine_id,
+            params,
+        ),
+        "machine/list-fork-conflicts" => fork_conflicts::handle_machine_list_fork_conflicts(
+            context.fork_conflicts.as_ref(),
+            context.trust.as_ref(),
+            !matches!(access, CodeCollabAccess::Member),
+            workspace_id,
+            params,
+        ),
+        "machine/resolve-fork-claim" => fork_conflicts::handle_machine_resolve_fork_claim(
+            &context.service,
+            context.fork_conflicts.as_ref(),
+            context.trust.as_ref(),
+            workspace_id,
             params,
         ),
         "machine/agent-config" => ext::handle_machine_agent_config(
