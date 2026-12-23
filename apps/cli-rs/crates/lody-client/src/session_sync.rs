@@ -1566,8 +1566,7 @@ impl WorkspaceSessionCoordinator {
         {
             Ok(doc) => doc,
             Err(RoostReadError::ReceiveHalted) => {
-                let err = self.handle_receive_halted(session_id, immediate).await;
-                return Err(err);
+                return Err(self.handle_receive_halted(session_id, immediate).await);
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1575,6 +1574,16 @@ impl WorkspaceSessionCoordinator {
             }
         };
 
+        // Sample before Headers so an approval arriving during the read still
+        // triggers a refresh when the first observer snapshot arrives.
+        let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
+        let roost_cursor_watermark = match read_roost_event_cursor(&roost).await {
+            Ok(cursor) => Some(cursor),
+            Err(RoostReadError::ReceiveHalted) => {
+                return Err(self.handle_receive_halted(session_id, immediate).await);
+            }
+            Err(RoostReadError::Port(_)) => None, // Allow the observer to catch up.
+        };
         let empty_set = HashSet::new();
         let mut roost_page = match self
             .read_roost_page(
@@ -1589,8 +1598,7 @@ impl WorkspaceSessionCoordinator {
         {
             Ok(page) => page,
             Err(RoostReadError::ReceiveHalted) => {
-                let err = self.handle_receive_halted(session_id, immediate).await;
-                return Err(err);
+                return Err(self.handle_receive_halted(session_id, immediate).await);
             }
             Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
@@ -1650,12 +1658,6 @@ impl WorkspaceSessionCoordinator {
         let roost_non_empty = roost_page.non_empty;
         let latest_suppressed = roost_page.suppressed_turn_ids;
         let latest_authoritative = roost_page.authoritative_primary_by_business_id;
-        let roost_cursor_watermark = if roost_non_empty {
-            let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
-            read_roost_event_cursor(&roost).await.ok()
-        } else {
-            None
-        };
 
         let fallback_user_mcp_ids = if roost_non_empty {
             match resolve_fallback_user_mcp_ids(
