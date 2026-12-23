@@ -698,6 +698,79 @@ impl SessionUsageCoordinator {
         }));
     }
 
+    /// Retries any unacknowledged or staged cloud usage reports for `workspace_id`
+    /// (called when Streams transitions back online). Keys already in flight are skipped
+    /// so no report is ever double-sent concurrently.
+    pub(crate) fn flush_workspace_pending(
+        self: &Arc<Self>,
+        backend: Option<&Arc<dyn BackendPort>>,
+        workspace_id: &WorkspaceId,
+    ) {
+        if !backend.is_some_and(|b| b.usage_reporting().is_some()) {
+            return;
+        }
+        let pending: Vec<(String, String)> = {
+            let st = self.state.lock();
+            st.session_cloud_keys
+                .iter()
+                .filter(|((ws, _), _)| ws == &workspace_id.0)
+                .flat_map(|((_, sid), keys)| {
+                    keys.iter()
+                        .filter(|k| {
+                            st.cloud_pending.contains_key(*k)
+                                && !st.in_flight_cloud_keys.contains(*k)
+                        })
+                        .map(|k| (sid.clone(), k.clone()))
+                })
+                .collect()
+        };
+        for (sid, key) in pending {
+            self.spawn_cloud_flush_key(backend, workspace_id, &sid, key);
+        }
+    }
+
+    /// Best-effort bounded flush of all pending cloud usage reports during daemon shutdown.
+    /// Claims keys via `in_flight_cloud_keys` to avoid concurrent duplicate sends.
+    pub(crate) async fn flush_all_pending_bounded(
+        self: &Arc<Self>,
+        backend: Option<&Arc<dyn BackendPort>>,
+        budget: std::time::Duration,
+    ) {
+        let Some(backend_arc) = backend.filter(|b| b.usage_reporting().is_some()) else {
+            return;
+        };
+        let claimed: Vec<(String, String, String)> = {
+            let mut st = self.state.lock();
+            let mut out = Vec::new();
+            let pairs: Vec<(String, String, String)> = st
+                .session_cloud_keys
+                .iter()
+                .flat_map(|((ws, sid), keys)| {
+                    keys.iter().map(|k| (ws.clone(), sid.clone(), k.clone()))
+                })
+                .collect();
+            for (ws, sid, key) in pairs {
+                if st.cloud_pending.contains_key(&key)
+                    && st.in_flight_cloud_keys.insert(key.clone())
+                {
+                    out.push((ws, sid, key));
+                }
+            }
+            out
+        };
+        if claimed.is_empty() {
+            return;
+        }
+        let futs = claimed.into_iter().map(|(ws, sid, key)| {
+            let this = Arc::clone(self);
+            let backend_owned = Arc::clone(backend_arc);
+            async move {
+                this.drain_cloud_key(&backend_owned, &ws, &sid, &key).await;
+            }
+        });
+        let _ = tokio::time::timeout(budget, futures_util::future::join_all(futs)).await;
+    }
+
     async fn drain_cloud_key(
         &self,
         backend_arc: &Arc<dyn BackendPort>,
@@ -1461,11 +1534,12 @@ mod tests {
         let dp = Arc::new(MockUsageDataPlane::default());
         dp.metas.lock().insert(
             (ws.0.clone(), "s-1".to_owned()),
-            json!({ "cliType": "builtin", "agentType": "claude" })
+            json!({ "cliType": "builtin", "agentType": "claude", "userId": "user-1" })
                 .as_object()
                 .unwrap()
                 .clone(),
         );
+        *dp.history.lock() = vec![json!({ "role": "assistant", "userId": "user-1" })];
         *dp.history.lock() = vec![json!({ "role": "assistant", "userId": "u-1" })];
         let dp_dyn: Arc<dyn DataPlaneSyncPort> = dp.clone();
         let ps: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>> = Arc::new(RwLock::new(None));
@@ -1551,5 +1625,115 @@ mod tests {
         drop(done_rx.wait_for(|v| *v).await);
         assert_eq!(blocking.sent.lock().len(), 1);
         assert_eq!(blocking.sent.lock()[0].usage["inputTokens"], json!(77));
+    }
+
+    #[tokio::test]
+    async fn flush_workspace_pending_retries_unsent_usage_on_reconnect_without_double_counting() {
+        let ws = WorkspaceId("ws-online".to_string());
+        let dp = Arc::new(MockUsageDataPlane::default());
+        dp.metas.lock().insert(
+            (ws.0.clone(), "s-1".to_owned()),
+            json!({ "cliType": "builtin", "agentType": "claude", "userId": "user-1" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        *dp.history.lock() = vec![json!({ "role": "assistant", "userId": "user-1" })];
+        let dp_dyn: Arc<dyn DataPlaneSyncPort> = dp;
+        let engine: Arc<dyn EnginePort> = Arc::new(MockEngine(WorkspaceSecurityMode::Plaintext));
+        let backend = Arc::new(MockBackend::new(Some("user-1")));
+        let backend_dyn: Arc<dyn BackendPort> = Arc::clone(&backend) as Arc<dyn BackendPort>;
+        let coord = Arc::new(SessionUsageCoordinator::new());
+
+        // Offline: first attempt fails, keeping the report queued.
+        backend
+            .fail_next
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let key = coord
+            .stage_cloud_usage_update(
+                &dp_dyn,
+                &engine,
+                Some(&backend_dyn),
+                "m-1",
+                &ws,
+                "s-1",
+                "acp-1",
+                false,
+                &json!({
+                    "usage": { "inputTokens": 42, "outputTokens": 12, "cacheReadInputTokens": 0 },
+                    "modelUsage": { "claude": { "inputTokens": 42, "outputTokens": 12, "cacheReadInputTokens": 0 } }
+                }),
+            )
+            .expect("staged");
+        coord.spawn_cloud_flush_key(Some(&backend_dyn), &ws, "s-1", key);
+        // Wait for the failed attempt to finish and clear in_flight_cloud_keys.
+        tokio::task::yield_now().await;
+        for _ in 0..50 {
+            if coord.state.lock().in_flight_cloud_keys.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(backend.sent.lock().is_empty());
+        assert_eq!(coord.state.lock().cloud_pending.len(), 1);
+
+        // Streams comes back online -> flush_workspace_pending delivers exactly once.
+        coord.flush_workspace_pending(Some(&backend_dyn), &ws);
+        for _ in 0..50 {
+            if coord.state.lock().cloud_pending.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(backend.sent.lock().len(), 1);
+        assert_eq!(backend.sent.lock()[0].usage["inputTokens"], json!(42));
+
+        // Second reconnect flush sends nothing (no double counting).
+        coord.flush_workspace_pending(Some(&backend_dyn), &ws);
+        tokio::task::yield_now().await;
+        assert_eq!(backend.sent.lock().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn flush_all_pending_bounded_drains_on_shutdown_and_respects_budget() {
+        let ws = WorkspaceId("ws-shutdown".to_string());
+        let dp = Arc::new(MockUsageDataPlane::default());
+        dp.metas.lock().insert(
+            (ws.0.clone(), "s-1".to_owned()),
+            json!({ "cliType": "builtin", "agentType": "claude", "userId": "user-1" })
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        *dp.history.lock() = vec![json!({ "role": "assistant", "userId": "user-1" })];
+        let dp_dyn: Arc<dyn DataPlaneSyncPort> = dp;
+        let engine: Arc<dyn EnginePort> = Arc::new(MockEngine(WorkspaceSecurityMode::Plaintext));
+        let backend = Arc::new(MockBackend::new(Some("user-1")));
+        let backend_dyn: Arc<dyn BackendPort> = Arc::clone(&backend) as Arc<dyn BackendPort>;
+        let coord = Arc::new(SessionUsageCoordinator::new());
+
+        let _key = coord
+            .stage_cloud_usage_update(
+                &dp_dyn,
+                &engine,
+                Some(&backend_dyn),
+                "m-1",
+                &ws,
+                "s-1",
+                "acp-1",
+                false,
+                &json!({
+                    "usage": { "inputTokens": 99, "outputTokens": 11, "cacheReadInputTokens": 0 },
+                    "modelUsage": { "claude": { "inputTokens": 99, "outputTokens": 11, "cacheReadInputTokens": 0 } }
+                }),
+            )
+            .expect("staged");
+
+        coord
+            .flush_all_pending_bounded(Some(&backend_dyn), std::time::Duration::from_secs(2))
+            .await;
+        assert_eq!(backend.sent.lock().len(), 1);
+        assert_eq!(backend.sent.lock()[0].usage["inputTokens"], json!(99));
+        assert!(coord.state.lock().cloud_pending.is_empty());
     }
 }

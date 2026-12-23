@@ -29,7 +29,7 @@ use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
 pub use auth_reload::{
     InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
-    RecordUpgradePhaseHook,
+    RecordUpgradePhaseHook, WorkspaceOnlineHook,
 };
 pub use automation_rpc::RemoteAutomationControlHook;
 use base64::Engine as _;

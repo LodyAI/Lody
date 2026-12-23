@@ -932,6 +932,9 @@ impl LoroSessionRunner {
             )
             .await,
         );
+        self.usage
+            .flush_all_pending_bounded(self.deps.backend.as_ref(), Duration::from_secs(2))
+            .await;
         let bg_tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut map = self.background_tasks.lock();
             std::mem::take(&mut *map).into_values().collect()

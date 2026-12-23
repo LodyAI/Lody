@@ -2,13 +2,14 @@
 //! and clears the hook when the desktop daemon subsystem stops.
 
 use lody_app::ApplicationService;
-use lody_backend::{CloudSyncBridge, RemoteAutomationControlHook};
+use lody_backend::{CloudSyncBridge, RemoteAutomationControlHook, WorkspaceOnlineHook};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub(crate) struct EmbeddedRemoteAutomationWiring {
     hook: RemoteAutomationControlHook,
+    on_workspace_online: Option<WorkspaceOnlineHook>,
     attached: Mutex<Vec<Weak<CloudSyncBridge>>>,
     cleared: AtomicBool,
 }
@@ -17,20 +18,31 @@ impl EmbeddedRemoteAutomationWiring {
     pub(crate) fn new(service: Weak<dyn ApplicationService>) -> Self {
         Self {
             hook: lody_entry::build_remote_automation_control_hook(service),
+            on_workspace_online: None,
             attached: Mutex::new(Vec::new()),
             cleared: AtomicBool::new(false),
         }
     }
 
+    pub(crate) fn with_workspace_online_hook(mut self, hook: WorkspaceOnlineHook) -> Self {
+        self.on_workspace_online = Some(hook);
+        self
+    }
+
     pub(crate) fn attach_bridge(&self, bridge: &Arc<CloudSyncBridge>) {
         if self.cleared.load(Ordering::Acquire) {
             bridge.set_remote_automation_hook(None);
+            bridge.set_workspace_online_hook(None);
             return;
         }
         bridge.set_remote_automation_hook(Some(Arc::clone(&self.hook)));
+        if let Some(ref online_hook) = self.on_workspace_online {
+            bridge.set_workspace_online_hook(Some(Arc::clone(online_hook)));
+        }
         let mut attached = self.attached.lock();
         if self.cleared.load(Ordering::Acquire) {
             bridge.set_remote_automation_hook(None);
+            bridge.set_workspace_online_hook(None);
             return;
         }
         attached.retain(|weak| weak.strong_count() > 0);
@@ -43,6 +55,7 @@ impl EmbeddedRemoteAutomationWiring {
         for weak in bridges {
             if let Some(bridge) = weak.upgrade() {
                 bridge.set_remote_automation_hook(None);
+                bridge.set_workspace_online_hook(None);
             }
         }
     }

@@ -1332,6 +1332,12 @@ fn main() -> ExitCode {
                     bridge.set_remote_automation_hook(Some(
                         lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
                     ));
+                    let usage_rt = Arc::downgrade(&runtime);
+                    bridge.set_workspace_online_hook(Some(Arc::new(move |ws| {
+                        if let Some(rt) = usage_rt.upgrade() {
+                            rt.flush_workspace_usage(&ws);
+                        }
+                    })));
                     if host_env.local_supervisor_identity().is_some()
                         && lody_backend::current_rust_daemon_platform().is_some()
                     {
@@ -1474,6 +1480,7 @@ fn main() -> ExitCode {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
                         bridge.set_remote_automation_hook(None);
+                        bridge.set_workspace_online_hook(None);
                         bridge.set_remote_upgrade_hook(None, None);
                         bridge.set_remote_upgrade_status_hooks(None, None);
                         drop(bridge);
