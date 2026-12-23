@@ -834,7 +834,19 @@ function CloudBillingSettings() {
       } else if (result.status === 'workspace_already_plus') {
         toast.info(t('billing.redeemWorkspaceAlreadyPlus'));
       } else if (result.status === 'subscription_not_eligible') {
-        toast.error(t('billing.redeemSubscriptionNotEligible'));
+        const notEligibleKeys = {
+          yearly_early_bird: 'billing.redeemConflictYearlyEarlyBird',
+          founder_offer: 'billing.redeemConflictFounder',
+          monthly_discount_active: 'billing.redeemConflictMonthlyActive',
+          gift_subscription: 'billing.redeemConflictGift',
+          existing_discount: 'billing.redeemConflictExistingDiscount',
+        } as const;
+        toast.error(
+          t(
+            (result.reason && notEligibleKeys[result.reason]) ||
+              'billing.redeemSubscriptionNotEligible'
+          )
+        );
       } else if (result.status === 'checkout_in_progress') {
         toast.error(t('billing.redeemCheckoutInProgress'));
       } else if (result.status === 'redemption_in_progress') {
