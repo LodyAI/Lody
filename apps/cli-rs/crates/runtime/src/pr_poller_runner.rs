@@ -477,6 +477,84 @@ fn lifecycle_status_rank(status: &str) -> u8 {
     PrStatus::parse(status).map_or(0, PrStatus::lifecycle_rank)
 }
 
+/// Live CI / mergeability signals written into compact `SessionMeta.pullRequestState`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PullRequestLiveSignals<'a> {
+    pub ci_state: Option<&'a str>,
+    pub merge_state: Option<&'a str>,
+    pub queued_for_merge: bool,
+}
+
+/// Computes the next `pullRequestState` map matching TS `pr-poll-writeback.ts`,
+/// returning `None` when nothing changed so meta writes stay strictly minimal.
+pub(crate) fn plan_pull_request_state_update(
+    raw_fields: &serde_json::Map<String, Value>,
+    associated_urls: &std::collections::HashSet<&str>,
+    target_url: Option<&str>,
+    effective_status: &str,
+    signals: PullRequestLiveSignals<'_>,
+    now_sec: i64,
+) -> Option<Value> {
+    let mut next_state = raw_fields
+        .get("pullRequestState")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut changed_any = false;
+
+    if let Some(url) = target_url
+        && associated_urls.contains(url)
+    {
+        let existing = next_state.get(url).and_then(Value::as_object);
+        let is_terminal = matches!(effective_status, "merged" | "closed");
+        let ci_state = signals.ci_state.filter(|s| !s.is_empty());
+        let merge_state = if signals.queued_for_merge {
+            Some("q")
+        } else {
+            signals.merge_state.filter(|s| !s.is_empty())
+        };
+
+        if is_terminal || (ci_state.is_none() && merge_state.is_none()) {
+            if next_state.remove(url).is_some() {
+                changed_any = true;
+            }
+        } else {
+            let existing_s = existing.and_then(|e| e.get("s")).and_then(Value::as_str);
+            let existing_m = existing.and_then(|e| e.get("m")).and_then(Value::as_str);
+            let existing_t = existing.and_then(|e| e.get("t")).and_then(Value::as_i64);
+            let has_legacy_r = existing.is_some_and(|e| e.contains_key("r"));
+            let signal_changed = existing_s != ci_state || existing_m != merge_state;
+            if signal_changed || has_legacy_r {
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "t".to_owned(),
+                    json!(if signal_changed {
+                        now_sec
+                    } else {
+                        existing_t.unwrap_or(now_sec)
+                    }),
+                );
+                if let Some(s) = ci_state {
+                    entry.insert("s".to_owned(), json!(s));
+                }
+                if let Some(m) = merge_state {
+                    entry.insert("m".to_owned(), json!(m));
+                }
+                next_state.insert(url.to_owned(), Value::Object(entry));
+                changed_any = true;
+            }
+        }
+    }
+
+    let before_len = next_state.len();
+    next_state.retain(|url, _| associated_urls.contains(url.as_str()));
+    if next_state.len() != before_len {
+        changed_any = true;
+    }
+
+    changed_any.then_some(Value::Object(next_state))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reconcile_session_pr_meta_with_key(
     runtime: &DaemonRuntime,
@@ -486,6 +564,7 @@ pub(crate) fn reconcile_session_pr_meta_with_key(
     canonical_url: &str,
     effective_status: &str,
     updated_at_ms: i64,
+    signals: PullRequestLiveSignals<'_>,
     matches_url: impl Fn(&str) -> bool,
 ) -> bool {
     let Some(runner) = runtime.loro_runner.as_ref() else {
@@ -530,19 +609,47 @@ pub(crate) fn reconcile_session_pr_meta_with_key(
         }
     }
 
+    let mut target_state_url = None;
     if let Some(idx) = matched_idx {
+        target_state_url = existing_prs[idx]
+            .get("url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
         if existing_prs[idx].get("status").and_then(Value::as_str) != Some(effective_status)
             && let Some(obj) = existing_prs[idx].as_object_mut()
         {
             obj.insert("status".to_string(), json!(effective_status));
-            patch.insert("pullRequests".to_string(), Value::Array(existing_prs));
+            patch.insert(
+                "pullRequests".to_string(),
+                Value::Array(existing_prs.clone()),
+            );
         }
     } else if is_explicitly_linked {
+        target_state_url = Some(canonical_url.to_owned());
         existing_prs.push(json!({
             "url": canonical_url,
             "status": effective_status,
         }));
-        patch.insert("pullRequests".to_string(), Value::Array(existing_prs));
+        patch.insert(
+            "pullRequests".to_string(),
+            Value::Array(existing_prs.clone()),
+        );
+    }
+
+    let associated_urls: std::collections::HashSet<&str> = existing_prs
+        .iter()
+        .filter_map(|item| item.get("url").and_then(Value::as_str))
+        .collect();
+    let now_sec = (runtime.deps.clock.now_epoch_ms().as_i64() / 1000).max(0);
+    if let Some(next_pr_state) = plan_pull_request_state_update(
+        &raw_fields,
+        &associated_urls,
+        target_state_url.as_deref(),
+        effective_status,
+        signals,
+        now_sec,
+    ) {
+        patch.insert("pullRequestState".to_string(), next_pr_state);
     }
 
     if updated_at_ms > 0 {
@@ -603,6 +710,11 @@ fn reconcile_session_pr_meta(
         &canonical_url,
         effective_status,
         pr_snap.updated_at_ms,
+        PullRequestLiveSignals {
+            ci_state: pr_snap.ci_state.as_deref(),
+            merge_state: pr_snap.merge_state.as_deref(),
+            queued_for_merge: pr_snap.queued_for_merge,
+        },
         |url| {
             parse_github_pr_url(url)
                 .is_some_and(|(repo, num)| canonical_github_pr_key(&repo, num) == key)
@@ -1068,4 +1180,124 @@ pub async fn poll_github_targets(
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod pr_state_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn pull_request_state_writes_on_change_drops_legacy_r_deletes_terminal_and_prunes() {
+        let url = "https://github.com/org/repo/pull/7";
+        let stale_url = "https://github.com/org/repo/pull/99";
+        let assoc: HashSet<&str> = [url].into_iter().collect();
+
+        // Writes compact {s, m, t} when signals appear; queued overrides merge_state to 'q'.
+        let empty = serde_json::Map::new();
+        let next = plan_pull_request_state_update(
+            &empty,
+            &assoc,
+            Some(url),
+            "open",
+            PullRequestLiveSignals {
+                ci_state: Some("s"),
+                merge_state: Some("c"),
+                queued_for_merge: true,
+            },
+            100,
+        )
+        .expect("initial write");
+        assert_eq!(next, json!({ url: { "s": "s", "m": "q", "t": 100 } }));
+
+        // Identical poll produces no write.
+        let mut raw = serde_json::Map::new();
+        raw.insert("pullRequestState".to_owned(), next.clone());
+        assert!(
+            plan_pull_request_state_update(
+                &raw,
+                &assoc,
+                Some(url),
+                "open",
+                PullRequestLiveSignals {
+                    ci_state: Some("s"),
+                    merge_state: Some("c"),
+                    queued_for_merge: true,
+                },
+                200,
+            )
+            .is_none()
+        );
+
+        // Legacy `r` is dropped while preserving `t` when `s`/`m` are unchanged.
+        raw.insert(
+            "pullRequestState".to_owned(),
+            json!({ url: { "s": "s", "m": "q", "r": 1, "t": 100 }, stale_url: { "s": "f", "t": 50 } }),
+        );
+        let cleaned = plan_pull_request_state_update(
+            &raw,
+            &assoc,
+            Some(url),
+            "open",
+            PullRequestLiveSignals {
+                ci_state: Some("s"),
+                merge_state: Some("c"),
+                queued_for_merge: true,
+            },
+            200,
+        )
+        .expect("drops legacy r and prunes unassociated url");
+        assert_eq!(cleaned, json!({ url: { "s": "s", "m": "q", "t": 100 } }));
+
+        // Terminal PR deletes its record.
+        raw.insert("pullRequestState".to_owned(), cleaned);
+        let removed = plan_pull_request_state_update(
+            &raw,
+            &assoc,
+            Some(url),
+            "merged",
+            PullRequestLiveSignals {
+                ci_state: Some("s"),
+                merge_state: Some("c"),
+                queued_for_merge: false,
+            },
+            300,
+        )
+        .expect("terminal removes record");
+        assert_eq!(removed, json!({}));
+    }
+
+    #[test]
+    fn no_signal_open_pr_deletes_existing_state_and_skips_when_absent() {
+        let url = "https://gitlab.example/team/app/-/merge_requests/12";
+        let assoc: HashSet<&str> = [url].into_iter().collect();
+        let empty = serde_json::Map::new();
+        assert!(
+            plan_pull_request_state_update(
+                &empty,
+                &assoc,
+                Some(url),
+                "open",
+                PullRequestLiveSignals::default(),
+                10,
+            )
+            .is_none()
+        );
+        let mut raw = serde_json::Map::new();
+        raw.insert(
+            "pullRequestState".to_owned(),
+            json!({ url: { "s": "p", "t": 5 } }),
+        );
+        assert_eq!(
+            plan_pull_request_state_update(
+                &raw,
+                &assoc,
+                Some(url),
+                "open",
+                PullRequestLiveSignals::default(),
+                20,
+            ),
+            Some(json!({}))
+        );
+    }
 }
