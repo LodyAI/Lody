@@ -150,7 +150,35 @@ fn build_subagent_task(
     Value::Object(task)
 }
 
-fn apply_output_update(run: &mut Map<String, Value>, event: &Value) -> bool {
+fn parse_lody_message_phase(meta: Option<&Value>) -> Option<String> {
+    let m = meta?.as_object()?;
+    let raw = m
+        .get("ai.lody/message_phase")
+        .or_else(|| m.get("lody").and_then(|l| l.get("messagePhase")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(raw.to_string())
+}
+
+fn merge_json_objects(existing: &mut Value, incoming: &Value) {
+    if let (Some(dst), Some(src)) = (existing.as_object_mut(), incoming.as_object()) {
+        for (k, v) in src {
+            if let Some(existing_child) = dst.get_mut(k)
+                && existing_child.is_object()
+                && v.is_object()
+            {
+                merge_json_objects(existing_child, v);
+            } else {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    } else {
+        *existing = incoming.clone();
+    }
+}
+
+fn apply_output_update(run: &mut Map<String, Value>, event: &Value, now_ms: u64) -> bool {
     let Some(update) = event.get("update").and_then(Value::as_object) else {
         return false;
     };
@@ -216,10 +244,18 @@ fn apply_output_update(run: &mut Map<String, Value>, event: &Value) -> bool {
             } else {
                 "thought"
             };
+            let message_phase = if item_type == "text" {
+                parse_lody_message_phase(update.get("_meta"))
+            } else {
+                None
+            };
             let append_to_last = items_vec.last().is_some_and(|last| {
                 last.get("type").and_then(Value::as_str) == Some(item_type)
                     && last.get("nativeTurnId").and_then(Value::as_str) == native_turn_id
                     && last.get("messageId").and_then(Value::as_str) == message_id
+                    && (item_type != "text"
+                        || last.get("messagePhase").and_then(Value::as_str)
+                            == message_phase.as_deref())
             });
             if append_to_last {
                 if let Some(last_obj) = items_vec.last_mut().and_then(Value::as_object_mut) {
@@ -240,6 +276,9 @@ fn apply_output_update(run: &mut Map<String, Value>, event: &Value) -> bool {
             if let Some(id) = message_id {
                 item.insert("messageId".to_string(), json!(id));
             }
+            if let Some(phase) = message_phase {
+                item.insert("messagePhase".to_string(), json!(phase));
+            }
             items_vec.push(Value::Object(item));
             true
         }
@@ -257,6 +296,9 @@ fn apply_output_update(run: &mut Map<String, Value>, event: &Value) -> bool {
                     let mut m = Map::new();
                     m.insert("type".to_string(), json!("tool_call"));
                     m.insert("toolCallId".to_string(), json!(tool_call_id));
+                    if now_ms > 0 {
+                        m.insert("startedAtMs".to_string(), json!(now_ms as i64));
+                    }
                     m
                 });
             for (src_key, dst_key) in [
@@ -267,10 +309,41 @@ fn apply_output_update(run: &mut Map<String, Value>, event: &Value) -> bool {
                 ("rawOutput", "rawOutput"),
                 ("content", "content"),
                 ("locations", "locations"),
+                ("toolName", "toolName"),
             ] {
                 if let Some(val) = update.get(src_key).filter(|v| !v.is_null()) {
+                    if matches!(src_key, "title" | "kind" | "toolName")
+                        && val.as_str().is_some_and(|s| s.trim().is_empty())
+                    {
+                        continue;
+                    }
                     item.insert(dst_key.to_string(), val.clone());
                 }
+            }
+            if let Some(incoming_meta) = update.get("_meta").filter(|v| !v.is_null()) {
+                if let Some(tn) = incoming_meta
+                    .get("ai.lody/tool_name")
+                    .or_else(|| incoming_meta.get("lody").and_then(|l| l.get("toolName")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("toolName".to_string(), json!(tn));
+                }
+                if let Some(existing_meta) = item.get_mut("_meta") {
+                    merge_json_objects(existing_meta, incoming_meta);
+                } else {
+                    item.insert("_meta".to_string(), incoming_meta.clone());
+                }
+            }
+            if now_ms > 0
+                && matches!(
+                    item.get("status").and_then(Value::as_str),
+                    Some("completed" | "failed")
+                )
+                && !item.contains_key("endedAtMs")
+            {
+                item.insert("endedAtMs".to_string(), json!(now_ms as i64));
             }
             if let Some(id) = native_turn_id {
                 item.insert("nativeTurnId".to_string(), json!(id));
@@ -290,12 +363,14 @@ fn apply_output_update(run: &mut Map<String, Value>, event: &Value) -> bool {
 }
 
 /// Applies a validated `_lody/subagents/event` payload to an in-memory slice of
-/// history entry JSON objects. Returns `Some(entry_index)` if an entry was modified.
+/// history entry JSON objects. Returns `Some((entry_index, item_index))` if an
+/// item was inserted or updated.
 pub(crate) fn apply_subagent_event_to_entries(
     entries: &mut [Value],
     target_assistant_id: Option<&str>,
     event: &Value,
-) -> Option<usize> {
+    now_ms: u64,
+) -> Option<(usize, usize)> {
     let session_id = event.get("sessionId").and_then(Value::as_str)?;
     let run_id = event.get("runId").and_then(Value::as_str)?;
     let event_type = event.get("type").and_then(Value::as_str)?;
@@ -385,14 +460,16 @@ pub(crate) fn apply_subagent_event_to_entries(
             *items_val = Value::Array(Vec::new());
         }
         let items = items_val.as_array_mut()?;
-        if let Some((_, ii)) = existing
+        let item_idx = if let Some((_, ii)) = existing
             && ii < items.len()
         {
             items[ii] = task;
+            ii
         } else {
             items.push(task);
-        }
-        return Some(target_idx);
+            items.len() - 1
+        };
+        return Some((target_idx, item_idx));
     }
 
     let (ei, ii) = existing?;
@@ -416,7 +493,7 @@ pub(crate) fn apply_subagent_event_to_entries(
                 true
             }
         }
-        "output" => apply_output_update(&mut run_obj, event),
+        "output" => apply_output_update(&mut run_obj, event, now_ms),
         _ => false,
     };
     if !changed {
@@ -429,7 +506,7 @@ pub(crate) fn apply_subagent_event_to_entries(
         .get_mut(ii)?
         .as_object_mut()?;
     item.insert("run".to_string(), Value::Object(run_obj));
-    Some(ei)
+    Some((ei, ii))
 }
 
 #[cfg(test)]
@@ -460,8 +537,8 @@ mod tests {
             }
         });
         assert_eq!(
-            apply_subagent_event_to_entries(&mut entries, None, &running),
-            Some(0)
+            apply_subagent_event_to_entries(&mut entries, None, &running, 1_000),
+            Some((0, 1))
         );
         let task = &entries[0]["items"][1];
         assert_eq!(task["type"], "subagent_task");
@@ -484,8 +561,8 @@ mod tests {
             }
         });
         assert_eq!(
-            apply_subagent_event_to_entries(&mut entries, None, &out_chunk),
-            Some(0)
+            apply_subagent_event_to_entries(&mut entries, None, &out_chunk, 1_050),
+            Some((0, 1))
         );
         let out_chunk2 = json!({
             "version": 1,
@@ -498,12 +575,72 @@ mod tests {
             }
         });
         assert_eq!(
-            apply_subagent_event_to_entries(&mut entries, None, &out_chunk2),
-            Some(0)
+            apply_subagent_event_to_entries(&mut entries, None, &out_chunk2, 1_060),
+            Some((0, 1))
         );
         assert_eq!(
             entries[0]["items"][1]["run"]["items"][0]["text"],
             "Hello world"
+        );
+
+        // 2b. Different messagePhase starts a separate text item, and tool call gets startedAtMs/endedAtMs.
+        let phase_chunk = json!({
+            "version": 1,
+            "sessionId": "acp-1",
+            "runId": "run-1",
+            "type": "output",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "_meta": { "lody": { "messagePhase": "final_answer" } },
+                "content": { "type": "text", "text": "Answer" }
+            }
+        });
+        assert_eq!(
+            apply_subagent_event_to_entries(&mut entries, None, &phase_chunk, 1_070),
+            Some((0, 1))
+        );
+        assert_eq!(
+            entries[0]["items"][1]["run"]["items"][1]["messagePhase"],
+            "final_answer"
+        );
+        let tool_start = json!({
+            "version": 1,
+            "sessionId": "acp-1",
+            "runId": "run-1",
+            "type": "output",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "sub-tc-1",
+                "title": "Read file",
+                "status": "in_progress"
+            }
+        });
+        assert_eq!(
+            apply_subagent_event_to_entries(&mut entries, None, &tool_start, 1_080),
+            Some((0, 1))
+        );
+        let tool_done = json!({
+            "version": 1,
+            "sessionId": "acp-1",
+            "runId": "run-1",
+            "type": "output",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "sub-tc-1",
+                "status": "completed"
+            }
+        });
+        assert_eq!(
+            apply_subagent_event_to_entries(&mut entries, None, &tool_done, 1_090),
+            Some((0, 1))
+        );
+        assert_eq!(
+            entries[0]["items"][1]["run"]["items"][2]["startedAtMs"],
+            1_080
+        );
+        assert_eq!(
+            entries[0]["items"][1]["run"]["items"][2]["endedAtMs"],
+            1_090
         );
 
         // 3. Cancelled snapshot maps to status="failed", error from reason.message, preserving items.
@@ -519,8 +656,8 @@ mod tests {
             }
         });
         assert_eq!(
-            apply_subagent_event_to_entries(&mut entries, None, &cancelled),
-            Some(0)
+            apply_subagent_event_to_entries(&mut entries, None, &cancelled, 1_100),
+            Some((0, 1))
         );
         let task = &entries[0]["items"][1];
         assert_eq!(task["status"], "failed");
@@ -530,12 +667,127 @@ mod tests {
 
         // 4. Regression after cancelled is rejected.
         assert_eq!(
-            apply_subagent_event_to_entries(&mut entries, None, &running),
+            apply_subagent_event_to_entries(&mut entries, None, &running, 1_200),
             None
         );
         assert_eq!(
-            apply_subagent_event_to_entries(&mut entries, None, &out_chunk),
+            apply_subagent_event_to_entries(&mut entries, None, &out_chunk, 1_200),
             None
         );
+    }
+
+    #[test]
+    fn legacy_loro_subagent_event_preserves_parent_tool_call_container() {
+        use crate::hub::LoroEngineHub;
+        use crate::session_loro::{mutate_loro_session_doc, read_loro_session_history_entries};
+        use lody_ports::{LoroSessionDocMutation, MachineId, WorkspaceId};
+
+        let hub = LoroEngineHub::in_memory(MachineId("m-sub-legacy".to_string()));
+        let ws = WorkspaceId("ws-sub-legacy".to_string());
+        let sid = "sess-sub-legacy";
+
+        // 1. Start assistant turn + running parent tool call on legacy (non-Roost) doc.
+        mutate_loro_session_doc(
+            &hub,
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "asst-1".to_string(),
+                user_turn_id: "u-1".to_string(),
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                started_at: 1_000,
+                model_info: None,
+            },
+            None,
+        )
+        .expect("start assistant");
+
+        mutate_loro_session_doc(
+            &hub,
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertAssistantToolCall {
+                assistant_id: "asst-1".to_string(),
+                tool_call_id: "tc-parent".to_string(),
+                title: Some("Task".to_string()),
+                status: "in_progress".to_string(),
+                kind: Some("task".to_string()),
+                raw_input: None,
+                raw_output: None,
+                content: None,
+                meta: None,
+                locations: Vec::new(),
+                tool_name: Some("Task".to_string()),
+                permission_request: None,
+                now_ms: 1_100,
+            },
+            None,
+        )
+        .expect("upsert running parent tool call");
+
+        // 2. Apply subagent snapshot event.
+        mutate_loro_session_doc(
+            &hub,
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::ApplySubagentEvent {
+                assistant_id: Some("asst-1".to_string()),
+                event: json!({
+                    "version": 1,
+                    "sessionId": "acp-legacy",
+                    "runId": "run-1",
+                    "type": "snapshot",
+                    "snapshot": {
+                        "state": "running",
+                        "name": "worker",
+                        "parentToolCallId": "tc-parent"
+                    }
+                }),
+                now_ms: 1_150,
+            },
+            None,
+        )
+        .expect("apply subagent snapshot");
+
+        // 3. Complete the parent tool call.
+        mutate_loro_session_doc(
+            &hub,
+            &ws,
+            sid,
+            false,
+            &LoroSessionDocMutation::UpsertAssistantToolCall {
+                assistant_id: "asst-1".to_string(),
+                tool_call_id: "tc-parent".to_string(),
+                title: Some("Task".to_string()),
+                status: "completed".to_string(),
+                kind: Some("task".to_string()),
+                raw_input: None,
+                raw_output: Some(json!({ "done": true })),
+                content: None,
+                meta: None,
+                locations: Vec::new(),
+                tool_name: Some("Task".to_string()),
+                permission_request: None,
+                now_ms: 1_200,
+            },
+            None,
+        )
+        .expect("complete parent tool call");
+
+        let entries = read_loro_session_history_entries(&hub, &ws, sid).expect("read entries");
+        let items = entries[0]["items"].as_array().expect("items array");
+        let tool_calls: Vec<&Value> = items
+            .iter()
+            .filter(|it| it.get("type").and_then(Value::as_str) == Some("tool_call"))
+            .collect();
+        assert_eq!(
+            tool_calls.len(),
+            1,
+            "parent tool_call must not be duplicated: {items:?}"
+        );
+        assert_eq!(tool_calls[0]["status"], "completed");
     }
 }

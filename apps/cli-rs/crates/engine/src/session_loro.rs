@@ -1180,15 +1180,17 @@ fn mutate_roost_session_entries_locked(
         LoroSessionDocMutation::ApplySubagentEvent {
             assistant_id,
             event,
+            now_ms,
         } => {
             let mut entries: Vec<Value> = roost_read_stored_entries(hub, workspace_id, session_id)?
                 .into_iter()
                 .map(|stored| stored.entry)
                 .collect();
-            if let Some(target_idx) = subagent_events::apply_subagent_event_to_entries(
+            if let Some((target_idx, _)) = subagent_events::apply_subagent_event_to_entries(
                 &mut entries,
                 assistant_id.as_deref(),
                 event,
+                *now_ms,
             ) && let Some(target_id) = entries
                 .get(target_idx)
                 .and_then(|e| e.get("id"))
@@ -1773,32 +1775,37 @@ pub(crate) fn mutate_loro_session_doc(
         LoroSessionDocMutation::ApplySubagentEvent {
             assistant_id,
             event,
+            now_ms,
         } => {
             let mut entries: Vec<Value> = (0..history.len())
                 .filter_map(|idx| history.get(idx))
                 .map(|val| loro_to_json(&val.get_deep_value()))
                 .collect();
-            if let Some(target_idx) = subagent_events::apply_subagent_event_to_entries(
+            if let Some((target_idx, item_idx)) = subagent_events::apply_subagent_event_to_entries(
                 &mut entries,
                 assistant_id.as_deref(),
                 event,
-            ) && let Some(updated_items) = entries
+                *now_ms,
+            ) && let Some(updated_item) = entries
                 .get(target_idx)
                 .and_then(|e| e.get("items"))
                 .and_then(Value::as_array)
+                .and_then(|arr| arr.get(item_idx))
                 && let Some(ValueOrContainer::Container(c)) = history.get(target_idx)
                 && let Ok(map) = c.into_map()
             {
                 let items = get_or_create_items_list(&map)?;
-                let existing_len = items.len();
-                if existing_len > 0 {
+                let val = json_to_loro_value(updated_item);
+                if item_idx < items.len() {
                     items
-                        .delete(0, existing_len)
+                        .delete(item_idx, 1)
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-                }
-                for item in updated_items {
                     items
-                        .push(json_to_loro_value(item))
+                        .insert(item_idx, val)
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                } else {
+                    items
+                        .push(val)
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
             }

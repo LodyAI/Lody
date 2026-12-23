@@ -336,11 +336,60 @@ pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
 
 struct ActorAcpSink {
     event_tx: mpsc::Sender<ActorEvent>,
+    overflow: Arc<Mutex<(std::collections::VecDeque<ActorEvent>, bool)>>,
     active_generation: Arc<AtomicU64>,
     clock: Arc<dyn ClockPort>,
     prompt_in_flight: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     spawner: TaskSpawner,
+}
+
+impl ActorAcpSink {
+    fn send_ordered(&self, ev: ActorEvent) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let mut guard = self.overflow.lock();
+            if guard.1 || !guard.0.is_empty() {
+                guard.0.push_back(ev);
+                return;
+            }
+            match self.event_tx.try_send(ev) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                    guard.0.push_back(msg);
+                    guard.1 = true;
+                    let tx = self.event_tx.clone();
+                    let overflow = Arc::clone(&self.overflow);
+                    self.spawner.spawn(async move {
+                        loop {
+                            let next = {
+                                let mut g = overflow.lock();
+                                match g.0.pop_front() {
+                                    Some(item) => item,
+                                    None => {
+                                        g.1 = false;
+                                        break;
+                                    }
+                                }
+                            };
+                            if tx.send(next).await.is_err() {
+                                let mut g = overflow.lock();
+                                g.0.clear();
+                                g.1 = false;
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    lody_telemetry::tracing::debug!("actor.acp_event_send_closed");
+                }
+            }
+        } else {
+            self.event_tx
+                .blocking_send(ev)
+                .log_debug_if_err("actor.acp_event_send");
+        }
+    }
 }
 
 impl AcpEventSink for ActorAcpSink {
@@ -437,27 +486,7 @@ impl AcpEventSink for ActorAcpSink {
                 None
             }
             AcpInboundEvent::SubagentEvent { event } => {
-                let ev = ActorEvent::SubagentEvent { event };
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    match self.event_tx.try_send(ev) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
-                            let tx = self.event_tx.clone();
-                            self.spawner.spawn(async move {
-                                tx.send(msg)
-                                    .await
-                                    .log_debug_if_err("actor.subagent_event_send_async");
-                            });
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            lody_telemetry::tracing::debug!("actor.subagent_event_send_closed");
-                        }
-                    }
-                } else {
-                    self.event_tx
-                        .blocking_send(ev)
-                        .log_debug_if_err("actor.subagent_event_send_blocking");
-                }
+                self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;
             }
             AcpInboundEvent::PromptFinished { .. } => {
@@ -466,31 +495,11 @@ impl AcpEventSink for ActorAcpSink {
             }
             AcpInboundEvent::PromptFailed { message, failure } => {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
-                let ev = ActorEvent::AcpPromptFailed {
+                self.send_ordered(ActorEvent::AcpPromptFailed {
                     generation,
                     message,
                     failure,
-                };
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    match self.event_tx.try_send(ev) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
-                            let tx = self.event_tx.clone();
-                            self.spawner.spawn(async move {
-                                tx.send(msg)
-                                    .await
-                                    .log_debug_if_err("actor.acp_prompt_failed_send_async");
-                            });
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            lody_telemetry::tracing::debug!("actor.acp_prompt_failed_send_closed");
-                        }
-                    }
-                } else {
-                    self.event_tx
-                        .blocking_send(ev)
-                        .log_debug_if_err("actor.acp_prompt_failed_send");
-                }
+                });
                 return;
             }
             AcpInboundEvent::ProcessExited {
@@ -514,26 +523,7 @@ impl AcpEventSink for ActorAcpSink {
             }
         };
         if let Some(ev) = mapped {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                match self.event_tx.try_send(ActorEvent::Kernel(ev)) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
-                        let tx = self.event_tx.clone();
-                        self.spawner.spawn(async move {
-                            tx.send(msg)
-                                .await
-                                .log_debug_if_err("actor.acp_event_send_async");
-                        });
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        lody_telemetry::tracing::debug!("actor.acp_event_send_closed");
-                    }
-                }
-            } else {
-                self.event_tx
-                    .blocking_send(ActorEvent::Kernel(ev))
-                    .log_debug_if_err("actor.acp_event_send");
-            }
+            self.send_ordered(ActorEvent::Kernel(ev));
         }
     }
 }
@@ -597,6 +587,7 @@ struct SessionActor {
     tonbo_hold: Arc<TonboHoldManager>,
     active_work_hold_id: Option<String>,
     diff_stats: Option<Arc<crate::turn_diff_stats::DiffStatsCoordinator>>,
+    subagent_batcher: crate::subagent_batcher::SubagentEventBatcher,
 }
 
 pub fn spawn_session_actor(
@@ -688,6 +679,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         tonbo_hold,
         active_work_hold_id: None,
         diff_stats,
+        subagent_batcher: crate::subagent_batcher::SubagentEventBatcher::default(),
     };
 
     drop(spawner.spawn_cooperative(move |cancel| actor.run(cancel)));
@@ -726,6 +718,12 @@ impl SessionActor {
     }
 
     async fn flush_active_turn(&mut self) -> bool {
+        if let Some(ev) = self.subagent_batcher.flush() {
+            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            self.history_sink
+                .apply_subagent_event(None, ev, now_ms)
+                .await;
+        }
         self.flush_active_turn_and_settle(None, "").await
     }
 
@@ -975,7 +973,7 @@ impl SessionActor {
                         self.handle_deadline(dl_ms, is_cancel_drain).await;
                     }
                 }
-                _ = flush_interval.tick(), if dirty => {
+                _ = flush_interval.tick(), if dirty || self.subagent_batcher.has_pending() => {
                     self.flush_active_turn().await;
                 }
                 _ = presence_interval.tick(), if late_timer => {
@@ -1079,7 +1077,15 @@ impl SessionActor {
                 self.maybe_claim_from_durable_inbox().await;
             }
             ActorEvent::SubagentEvent { event } => {
-                self.history_sink.apply_subagent_event(None, event).await;
+                let ready = self.subagent_batcher.push(event);
+                if !ready.is_empty() {
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    for ev in ready {
+                        self.history_sink
+                            .apply_subagent_event(None, ev, now_ms)
+                            .await;
+                    }
+                }
             }
             ActorEvent::PrepareCompleted {
                 generation,
@@ -2111,6 +2117,7 @@ impl SessionActor {
                 let exited = Arc::new(AtomicBool::new(false));
                 let sink = Arc::new(ActorAcpSink {
                     event_tx: self.event_tx.clone(),
+                    overflow: Arc::new(Mutex::new((std::collections::VecDeque::new(), false))),
                     active_generation: Arc::clone(&active_generation),
                     clock: Arc::clone(&self.deps.clock),
                     prompt_in_flight,

@@ -1,9 +1,10 @@
 use super::{
     ArchiveTombstoneMap, DaemonDependencies, LocalProjectDeleteCoordinator, LoroSessionRunner,
-    PreviewCleanupCallback, RoostMutatedCallback,
+    PreviewCleanupCallback, RoostMutatedCallback, STREAM_FLUSH_INTERVAL,
 };
 use crate::kernel_action_exec::{
-    LoroActionStep, SessionSlot, execute_or_classify_loro_action, forward_loro_permission_reply,
+    LoroActionStep, SessionSlot, TaggedAcpEvent, execute_or_classify_loro_action,
+    forward_loro_permission_reply, is_turn_scoped_acp_event, map_idle_acp_event_to_kernel,
 };
 use crate::loro_session_lifecycle::{
     SupervisorWakeCallback, collect_active_session_ids, collect_busy_or_draining_session_ids,
@@ -14,18 +15,20 @@ use crate::session_history_sink::{
 };
 use crate::tonbo_hold::TonboHoldManager;
 use futures_util::future::join_all;
-use lody_kernel::{KernelAction, KernelEvent, SessionPhase};
+use lody_kernel::{Generation, KernelAction, KernelEvent, SessionPhase};
 use lody_ports::{
     AcpGoalPromptControl, AcpInboundEvent, AcpSessionPort, DataPlanePushSink, DataPlaneRoom,
     DataPlaneSyncPort, PermissionDecision, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::Mutex;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
+use tokio::sync::{Notify, mpsc};
 
 impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
@@ -325,35 +328,160 @@ impl LoroSessionRunner {
                 true
             }
             AcpInboundEvent::SubagentEvent { event } => {
-                let is_roost = self
-                    .existing_targets(workspace_id, session_id)
-                    .into_iter()
-                    .next()
-                    .is_some_and(|(_, slot)| slot.lock().is_roost);
-                if self
-                    .data_plane
-                    .mutate_loro_session_doc(
-                        workspace_id,
-                        session_id,
-                        is_roost,
-                        &lody_ports::LoroSessionDocMutation::ApplySubagentEvent {
-                            assistant_id: None,
-                            event: event.clone(),
-                        },
-                    )
-                    .warn_on_err("loro_runner.apply_subagent_event")
-                    .is_some()
-                {
-                    self.notify_room(
-                        &workspace_id.0,
-                        DataPlaneRoom::Doc {
-                            doc_id: format!("session-{session_id}"),
-                        },
-                    );
-                }
+                let (is_roost, ready) = {
+                    let target = self
+                        .existing_targets(workspace_id, session_id)
+                        .into_iter()
+                        .next();
+                    match target {
+                        Some((_, slot)) => {
+                            let mut guard = slot.lock();
+                            (guard.is_roost, guard.subagent_batcher.push(event.clone()))
+                        }
+                        None => (false, vec![event.clone()]),
+                    }
+                };
+                self.apply_subagent_events_batch(workspace_id, session_id, is_roost, ready, now_ms);
                 true
             }
             _ => false,
+        }
+    }
+
+    pub(crate) fn flush_subagent_batch(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        let pending = self
+            .existing_targets(workspace_id, session_id)
+            .into_iter()
+            .next()
+            .and_then(|(_, slot)| {
+                let mut guard = slot.lock();
+                guard
+                    .subagent_batcher
+                    .flush()
+                    .map(|ev| (guard.is_roost, ev))
+            });
+        if let Some((is_roost, event)) = pending {
+            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            self.apply_subagent_events_batch(
+                workspace_id,
+                session_id,
+                is_roost,
+                vec![event],
+                now_ms,
+            );
+        }
+    }
+
+    fn apply_subagent_events_batch(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        is_roost: bool,
+        events: Vec<Value>,
+        now_ms: u64,
+    ) {
+        let mut any_applied = false;
+        for event in events {
+            if self
+                .data_plane
+                .mutate_loro_session_doc(
+                    workspace_id,
+                    session_id,
+                    is_roost,
+                    &lody_ports::LoroSessionDocMutation::ApplySubagentEvent {
+                        assistant_id: None,
+                        event,
+                        now_ms,
+                    },
+                )
+                .warn_on_err("loro_runner.apply_subagent_event")
+                .is_some()
+            {
+                any_applied = true;
+            }
+        }
+        if any_applied {
+            self.notify_room(
+                &workspace_id.0,
+                DataPlaneRoom::Doc {
+                    doc_id: format!("session-{session_id}"),
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn run_idle_pump_loop(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: String,
+        slot: Arc<Mutex<SessionSlot>>,
+        events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
+        generation: Generation,
+        is_roost: bool,
+        stop_wait: Arc<Notify>,
+    ) {
+        let sink = self.history_sink_for(&workspace_id, &session_id, is_roost);
+        let mut rx = events_rx.lock().await;
+        let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
+        flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = stop_wait.notified() => {
+                    self.flush_subagent_batch(&workspace_id, &session_id);
+                    break;
+                }
+                _ = flush_ticker.tick() => {
+                    self.flush_subagent_batch(&workspace_id, &session_id);
+                }
+                maybe_ev = rx.recv() => {
+                    let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
+                        self.flush_subagent_batch(&workspace_id, &session_id);
+                        let actions = self.step_slot(
+                            &slot,
+                            &session_id,
+                            KernelEvent::NativeWorkProcessExited {
+                                generation,
+                                exit_code: None,
+                            },
+                            "idle_acp_channel_closed",
+                        );
+                        for action in &actions {
+                            self.execute_background_or_config_action(&slot, &sink, action)
+                                .await;
+                        }
+                        break;
+                    };
+                    if ev_gen != generation && is_turn_scoped_acp_event(&ev) {
+                        continue;
+                    }
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    self.current_tonbo_hold().mark_activity("acp-update");
+                    if self.handle_session_info_acp_event(&workspace_id, &session_id, &ev, now_ms) {
+                        continue;
+                    }
+                    let Some(kernel_ev) = map_idle_acp_event_to_kernel(ev, generation, now_ms, || {
+                        if let Some(w) = slot.lock().warm.as_ref() {
+                            w.exited.store(true, Ordering::SeqCst);
+                        }
+                    }) else {
+                        continue;
+                    };
+                    let should_break =
+                        matches!(kernel_ev, KernelEvent::NativeWorkProcessExited { .. });
+                    if should_break {
+                        self.flush_subagent_batch(&workspace_id, &session_id);
+                    }
+                    let actions = self.step_slot(&slot, &session_id, kernel_ev, "idle_acp_pump");
+                    for action in &actions {
+                        self.execute_background_or_config_action(&slot, &sink, action)
+                            .await;
+                    }
+                    if should_break {
+                        break;
+                    }
+                }
+            }
         }
     }
 

@@ -95,6 +95,38 @@ impl SubagentTracker {
         }
     }
 
+    /// Records a replayed `snapshot` during `ConnPhase::Opening` without emitting
+    /// an inbound event, so still-running subagents remain tracked after load/resume
+    /// while replayed output is never duplicated.
+    pub(crate) fn seed_replayed_snapshot(&mut self, params: &Value) {
+        let Some(obj) = params.as_object() else {
+            return;
+        };
+        if obj.get("version").and_then(Value::as_u64) != Some(1)
+            || obj.get("type").and_then(Value::as_str) != Some("snapshot")
+        {
+            return;
+        }
+        let Some(run_id) = obj
+            .get("runId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(snapshot) = obj.get("snapshot") else {
+            return;
+        };
+        let Some(state) = snapshot.get("state").and_then(Value::as_str) else {
+            return;
+        };
+        if !VALID_STATES.contains(&state) {
+            return;
+        }
+        self.snapshots.insert(run_id.to_string(), snapshot.clone());
+    }
+
     /// Transitions any still-pending or running subagents to `unknown`
     /// (`reason: { code: "disconnected" }`, `outputIncomplete: true`) when the
     /// agent process exits unexpectedly.
