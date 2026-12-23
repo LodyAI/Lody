@@ -229,7 +229,7 @@ pub(crate) async fn send_roost_guide_turn(
     ctx: RoostSendTurnContext<'_>,
     target_assistant_id: &str,
 ) -> PortResult<SendTurnResult> {
-    let (writer_seed_b64, _owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
+    let (owner_b64, _owner_hex) = load_roost_writer_identity(ctx.runtime).await?;
     let normalized_cfg =
         normalize_roost_input_config(ctx.input_config, ctx.composed_text, ctx.meta_fields);
     let roost_entry = build_roost_user_entry(RoostUserEntryInput {
@@ -248,15 +248,9 @@ pub(crate) async fn send_roost_guide_turn(
     });
     let envelope = build_lody_message_envelope(&ctx.turn_id, "primary", &roost_entry);
     let key_b64 = roost_binding_key_b64("message", &ctx.turn_id, "primary");
-    let write_res = atomic_write_and_seal_roost_turn(
-        ctx.ns,
-        ctx.ws,
-        ctx.sid,
-        &writer_seed_b64,
-        &key_b64,
-        &envelope,
-    )
-    .await?;
+    let write_res =
+        atomic_write_and_seal_roost_turn(ctx.ns, ctx.ws, ctx.sid, &owner_b64, &key_b64, &envelope)
+            .await?;
 
     // Immediately fence the sealed turn as uncertain before any secondary write so a post-seal
     // failure can never leak `NotSent` on retry (`INV-4`, `REQ-WRITE-08`).

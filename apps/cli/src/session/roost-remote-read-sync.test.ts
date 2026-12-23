@@ -5,7 +5,7 @@ import { Duration, Effect, Exit, Fiber, Scope } from 'effect';
 import { TestClock } from 'effect/testing';
 import { describe, expect, it, vi } from 'vitest';
 import { Identity } from '@loro-dev/roost';
-import { RoostNativeClient } from '@loro-dev/roost-node';
+import { RoostNativeClient, type RoostNodeStream } from '@loro-dev/roost-node';
 import { NodeLodyHistory, fromApplicationJson, stateSegmentId } from '@loro-dev/roost/lody-history';
 import { encodeUvarU64 } from '@loro-dev/streams-client';
 import {
@@ -34,6 +34,7 @@ import { closeRoostNativeClient } from './roost-native-client-close';
 import { createDaemonRemoteRoostSessionHistoryFactory } from './roost-remote-session';
 import { createRoostMessageState } from './roost-message-state';
 import {
+  ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   pendingRoostHandleRelease,
   RoostSyncDrainIncompleteError,
   roostStreamsSyncRemoteId,
@@ -327,10 +328,10 @@ function createFakeBackwardStreamServer(baseUrl = 'https://streams.invalid') {
 
 async function createSeedProducer(dir: string, seedByte: number) {
   const seed = new Uint8Array(32).fill(seedByte);
-  const owner = Identity.fromSeed(seed).owner();
+  const owner = Identity.fromLegacySeed(seed).owner();
   const client = new RoostNativeClient({
     dbPath: join(dir, `producer-${seedByte}.sqlite3`),
-    seed,
+    owner: Identity.fromLegacySeed(seed).owner(),
     allowedOwners: 'any',
     maxQueuedRequests: 32,
     maxQueuedBytes: 40 * 1024 * 1024,
@@ -544,6 +545,94 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         await backend.dispose?.();
         await sync.close();
       }
+    } finally {
+      await producer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads history an older build skipped, ignoring the cache progress that build saved', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-m6-progress-'));
+    const server = createFakeBackwardStreamServer();
+    const workspaceId = 'ws-m6-progress' as WorkspaceId;
+    const sessionId = 'sess-m6-progress' as SessionId;
+    const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const key = roostStreamsSyncRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId);
+    const progressKeys = [
+      { table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key },
+      { table: ROOST_REMOTE_BACKWARD_STATE_TABLE, key },
+    ];
+    const withCache = async <T>(dbPath: string, run: (stream: RoostNodeStream) => Promise<T>) => {
+      const lease = await acquireRoostRemoteReadClient(dbPath);
+      try {
+        return await run(lease.client.stream(roostRemoteLocalStreamId(workspaceId, sessionId)));
+      } finally {
+        await lease.release();
+      }
+    };
+    const readAll = async (dbPath: string) => {
+      const sync = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-progress'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        dbPath,
+      });
+      try {
+        return await sync.withRoom(sessionId, async (room) => {
+          await room.ensureBackfilledToStart();
+          return room.history.countVisiblePrimaries(50);
+        });
+      } finally {
+        await sync.close();
+      }
+    };
+    const producer = await createSeedProducer(dir, 43);
+
+    try {
+      const writer = producer.openStream(workspaceId, sessionId);
+      for (let i = 0; i < 3; i += 1) {
+        const parent = await writer.history.latestSealedTurn();
+        const id = `skipped-${i}`;
+        await writer.history.accept(
+          {
+            kind: 'message',
+            businessId: id,
+            segmentId: 'primary',
+            parents: parent ? [parent] : [],
+            content: fromApplicationJson(makeTurn(id, 'user', `skipped ${i}`, i)),
+          },
+          { seal: true }
+        );
+      }
+      server.appendItems(workspaceId, sessionId, await writer.pullChunk());
+
+      const completeCache = join(dir, 'complete.sqlite3');
+      expect(await readAll(completeCache)).toBe(3);
+      const complete = await withCache(completeCache, (stream) => stream.readIndex(progressKeys));
+
+      // The older build dropped every frame it could not read but recorded the stream as read.
+      const skippedCache = join(dir, 'skipped.sqlite3');
+      await withCache(skippedCache, async (stream) => {
+        const writes = progressKeys.map((progressKey, index) => ({
+          ...progressKey,
+          value: new TextEncoder().encode(
+            JSON.stringify({
+              ...JSON.parse(new TextDecoder().decode(complete[index]!)),
+              version: 1,
+            })
+          ),
+        }));
+        expect(
+          await stream.compareAndWriteIndex(
+            progressKeys.map((progressKey) => ({ ...progressKey, value: null })),
+            writes
+          )
+        ).toBe(true);
+      });
+      expect(await readAll(skippedCache)).toBe(3);
     } finally {
       await producer.close();
       rmSync(dir, { recursive: true, force: true });
@@ -2144,7 +2233,7 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
     `;
     const client = new RoostNativeClient({
       dbPath: join(dir, 'history.sqlite3'),
-      seed: new Uint8Array(32).fill(7),
+      owner: Identity.fromLegacySeed(new Uint8Array(32).fill(7)).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 2,
       maxQueuedBytes: 1024,
@@ -2303,26 +2392,26 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
     const ownerSeed = new Uint8Array(32).fill(81);
     const attackerSeed = new Uint8Array(32).fill(82);
     const dupAttackerSeed = new Uint8Array(32).fill(83);
-    const ownerId = Identity.fromSeed(ownerSeed).owner();
-    const attackerId = Identity.fromSeed(attackerSeed).owner();
-    const dupAttackerId = Identity.fromSeed(dupAttackerSeed).owner();
+    const ownerId = Identity.fromLegacySeed(ownerSeed).owner();
+    const attackerId = Identity.fromLegacySeed(attackerSeed).owner();
+    const dupAttackerId = Identity.fromLegacySeed(dupAttackerSeed).owner();
     const ownerClient = new RoostNativeClient({
       dbPath: join(dir, 'owner.sqlite3'),
-      seed: ownerSeed,
+      owner: Identity.fromLegacySeed(ownerSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
     const attackerClient = new RoostNativeClient({
       dbPath: join(dir, 'attacker.sqlite3'),
-      seed: attackerSeed,
+      owner: Identity.fromLegacySeed(attackerSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
     });
     const dupAttackerClient = new RoostNativeClient({
       dbPath: join(dir, 'dup-attacker.sqlite3'),
-      seed: dupAttackerSeed,
+      owner: Identity.fromLegacySeed(dupAttackerSeed).owner(),
       allowedOwners: 'any',
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,

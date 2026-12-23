@@ -4,7 +4,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import { RepoRpcError, type RoomKey } from '@loro-dev/loro-repo-client';
 import type { LoroRepo } from 'loro-repo';
-import { Identity, decodeJson } from '@loro-dev/roost';
+import { decodeJson } from '@loro-dev/roost';
 import { toApplicationJson } from '@loro-dev/roost/lody-history';
 import { RoostNativeClient } from '@loro-dev/roost-node';
 import {
@@ -27,7 +27,7 @@ import {
   type NativeRoostRepoClient,
 } from '@lody/shared/node/native-repo';
 import { ROOST_HISTORY_GENERATION_NEXT_KEY } from './roost-history-generation';
-import { loadRoostOwnerSeedLegacy } from './roost-writer-identity';
+import { loadRoostOwnerLegacy } from './roost-writer-identity';
 
 const MAX_EXPORT_UPDATES_PAGE = 4096;
 const MAX_HEADERS_PAGE = 256;
@@ -351,11 +351,11 @@ export async function assertLegacyRoostMigrationReady(options: {
   }
   if (routableUnpublished.length === 0) return;
 
-  const seed = await loadRoostOwnerSeedLegacy(roostDbPath);
-  const localOwnerHex = bytesToHex(Identity.fromSeed(seed).owner());
+  const owner = await loadRoostOwnerLegacy(roostDbPath);
+  const localOwnerHex = bytesToHex(owner.ownerId);
   const legacyClient = new RoostNativeClient({
     dbPath: roostDbPath,
-    seed,
+    owner: owner.ownerId,
     allowedOwners: 'any',
     maxQueuedRequests: 32,
     maxQueuedBytes: 40 * 1024 * 1024,
@@ -380,7 +380,7 @@ export async function assertLegacyRoostMigrationReady(options: {
  * Losslessly migrates every unpublished legacy `roost-history.sqlite3` stream for
  * `workspaceId` into the native `loro-repo` engine via `ImportRoomState` (`RST1`).
  *
- * - Preserves exact TurnIds, signatures, and foreign E2EE authorship (never re-signs).
+ * - Preserves exact TurnIds, seals, and foreign E2EE authorship (never rewrites turns).
  * - Foreign turns and non-routed / retired streams import with `enqueueOutbox: false`.
  * - Local-authored turns on active cloud/E2EE streams import with `enqueueOutbox: true`
  *   and K1 writer binding; the engine hydrates cloud coverage before staging so already-
@@ -407,11 +407,11 @@ export async function importLegacyRoostStreams(options: {
   }
   if (unpublished.length === 0) return 0;
 
-  const seed = await loadRoostOwnerSeedLegacy(roostDbPath);
-  const localOwnerHex = bytesToHex(Identity.fromSeed(seed).owner());
+  const owner = await loadRoostOwnerLegacy(roostDbPath);
+  const localOwnerHex = bytesToHex(owner.ownerId);
   const legacyClient = new RoostNativeClient({
     dbPath: roostDbPath,
-    seed,
+    owner: owner.ownerId,
     allowedOwners: 'any',
     maxQueuedRequests: 32,
     maxQueuedBytes: 40 * 1024 * 1024,
@@ -684,10 +684,10 @@ export async function exportNativeRoostStreamsToLegacy(options: {
   if (exported.length === 0) return 0;
 
   await mkdir(path.dirname(roostDbPath), { recursive: true });
-  const seed = await loadRoostOwnerSeedLegacy(roostDbPath);
+  const owner = await loadRoostOwnerLegacy(roostDbPath);
   const legacyClient = new RoostNativeClient({
     dbPath: roostDbPath,
-    seed,
+    owner: owner.ownerId,
     allowedOwners: 'any',
     maxQueuedRequests: 32,
     maxQueuedBytes: 40 * 1024 * 1024,

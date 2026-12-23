@@ -355,14 +355,14 @@ impl ClientHostBridge for TestHostBridge {
 /// Plaintext-only test E2EE adapter (`REQ-GATE-03` Rule 1: ZERO mock signers!).
 struct PlaintextE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    writer_seed: [u8; 32],
+    writer_owner: [u8; 32],
 }
 
 impl PlaintextE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
+            writer_owner: owner,
         }
     }
 
@@ -408,8 +408,8 @@ impl ClientE2eeEngine for PlaintextE2eeEngine {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.writer_owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -558,7 +558,7 @@ fn test_profile(streams_url: Option<String>) -> ServerProfile {
 async fn start_sim_runtime(
     dir: &std::path::Path,
     cloud: Arc<SimStreamsCloud>,
-    seed: [u8; 32],
+    owner: [u8; 32],
     user_id: &str,
     rpc: Arc<ScriptedRpcPort>,
 ) -> (
@@ -571,7 +571,7 @@ async fn start_sim_runtime(
         RepoEngine::open_dir_with_streams_backend(dir, None, cloud as Arc<dyn StreamsBackend>)
             .expect("open RepoEngine with SimStreamsCloud");
     let client = engine.connect_in_process(ClientOptions::default());
-    let e2ee = Arc::new(PlaintextE2eeEngine::new(seed));
+    let e2ee = Arc::new(PlaintextE2eeEngine::new(owner));
     let profile = test_profile(Some("https://sim-streams.invalid".to_string()));
     let bridge = Arc::new(TestHostBridge {
         rpc,
@@ -697,7 +697,7 @@ async fn load_session_meta_fields(
 
 async fn seal_roost_turn(
     roost: &RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -730,7 +730,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -869,8 +869,24 @@ async fn mq_res(
 //    `:meta.messageQueueUpdatedAt`, upload gates, and burned-primary retirement
 // ============================================================================
 
-#[tokio::test]
-async fn roost_steer_interrupt_prep_burn_retirement_and_upload_gates() {
+/// Unoptimized builds need more than the default 2 MiB thread for these journeys' nested futures.
+fn run_async_test(fut: impl std::future::Future<Output = ()> + Send + 'static) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build tokio test runtime");
+    if let Err(err) = rt.block_on(rt.spawn(fut)) {
+        std::panic::resume_unwind(err.into_panic());
+    }
+}
+
+#[test]
+fn roost_steer_interrupt_prep_burn_retirement_and_upload_gates() {
+    run_async_test(roost_steer_interrupt_prep_burn_retirement_and_upload_gates_journey());
+}
+
+async fn roost_steer_interrupt_prep_burn_retirement_and_upload_gates_journey() {
     let dir = make_temp_dir("interrupt-gates");
     let cloud = SimStreamsCloud::new();
     let rpc = Arc::new(ScriptedRpcPort::new());
@@ -1153,8 +1169,12 @@ async fn roost_steer_interrupt_prep_burn_retirement_and_upload_gates() {
 //    zero client `state:` patches, foreign duplicate guard, paused crash retry
 // ============================================================================
 
-#[tokio::test]
-async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
+#[test]
+fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
+    run_async_test(roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches_journey());
+}
+
+async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches_journey() {
     let dir = make_temp_dir("steer-abcd");
     let cloud = SimStreamsCloud::new();
     let rpc = Arc::new(ScriptedRpcPort::new());
@@ -1492,8 +1512,12 @@ async fn roost_steer_step_a_b_c_d_ownership_and_zero_client_state_patches() {
 // 3. Two-Peer Burned Primary Native Sealed `supersession` Global Retirement
 // ============================================================================
 
-#[tokio::test]
-async fn roost_burned_primary_supersession_retires_globally_across_two_peers() {
+#[test]
+fn roost_burned_primary_supersession_retires_globally_across_two_peers() {
+    run_async_test(roost_burned_primary_supersession_retires_globally_across_two_peers_journey());
+}
+
+async fn roost_burned_primary_supersession_retires_globally_across_two_peers_journey() {
     let dir_a = make_temp_dir("sup-peer-a");
     let dir_b = make_temp_dir("sup-peer-b");
     let cloud = SimStreamsCloud::new();
@@ -1843,8 +1867,14 @@ use decisions::{EncryptedFixture, encrypted_fixture};
 // 4. Roost `manageMessageQueue` all 6 actions + Roles + Attachments + Real E2EE
 // ============================================================================
 
-#[tokio::test]
-async fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign() {
+#[test]
+fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign() {
+    run_async_test(
+        roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign_journey(),
+    );
+}
+
+async fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign_journey() {
     let EncryptedFixture {
         dir,
         cloud,
@@ -2255,8 +2285,12 @@ async fn roost_manage_mq_all_six_actions_roles_attachments_and_encrypted_resign(
 // 5. Global Reconciliation Regressions (P1-1..P1-5 + Gaps A..D)
 // ============================================================================
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn roost_steer_and_mq_global_reconciliation_regressions() {
+#[test]
+fn roost_steer_and_mq_global_reconciliation_regressions() {
+    run_async_test(roost_steer_and_mq_global_reconciliation_regressions_journey());
+}
+
+async fn roost_steer_and_mq_global_reconciliation_regressions_journey() {
     let dir = make_temp_dir("roost-global-reconcile");
     let cloud = SimStreamsCloud::new();
     let rpc = Arc::new(ScriptedRpcPort::new());

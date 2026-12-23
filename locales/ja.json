@@ -6077,6 +6077,7 @@
   "sessions.fileActions.missingHelp": "ファイルが移動または削除された可能性があります。プレビューを更新して場所を確認してください。",
   "sessions.fileActions.permissionHelp": "Lody はこのファイルにアクセスできません。ファイルのアクセス権とシステムのプライバシー設定を確認してください。",
   "sessions.fileActions.editorHelp": "選択したエディタがインストールされていることと、「設定」のコマンドが正しいことを確認してください。ファイルマネージャーでファイルを表示することもできます。",
+  "sessions.fileActions.runnableHelp": "プログラム、インストーラー、スクリプトを既定のアプリで開くと実行されてしまうため、Lody では開きません。ファイルマネージャーで表示してください。",
   "sessions.fileActions.systemOpenHelp": "ファイルマネージャーからファイルを開いてみてください。システムエラーを確認するには下の詳細をコピーしてください。",
   "sessions.fileActions.copyErrorDetails": "エラー詳細をコピー",
   "sessions.fileActions.revealFailed": "ファイルを表示できませんでした。",

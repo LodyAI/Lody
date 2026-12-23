@@ -36,6 +36,7 @@ import type {
   RoostNodeStream,
 } from '@loro-dev/roost-node';
 import {
+  ROOST_STREAM_PROGRESS_VERSION,
   LORO_STREAMS_BUCKET_ID,
   ROOST_STREAM_MAX_BATCH_PLAINTEXT_BYTES,
   createLoroStreamUrl,
@@ -217,7 +218,7 @@ export type RoostStreamsSyncOptions = {
 };
 
 type StoredExplicitCursor = {
-  readonly version: 1;
+  readonly version: typeof ROOST_STREAM_PROGRESS_VERSION;
   readonly streamUrl: string;
   readonly nextOffset: string;
   readonly updatedAtMs: number;
@@ -241,7 +242,7 @@ function decodeStoredCursor(
   try {
     const parsed = JSON.parse(textDecoder.decode(raw)) as Partial<StoredExplicitCursor>;
     if (
-      parsed.version !== 1 ||
+      parsed.version !== ROOST_STREAM_PROGRESS_VERSION ||
       parsed.streamUrl !== expectedStreamUrl ||
       typeof parsed.nextOffset !== 'string' ||
       parsed.nextOffset.length === 0 ||
@@ -323,7 +324,7 @@ export function createRoostExplicitCursorPersistence(
     checkpoint: ({ cursor }, io) =>
       io.fromPromise(async (signal) => {
         const payload: StoredExplicitCursor = {
-          version: 1,
+          version: ROOST_STREAM_PROGRESS_VERSION,
           streamUrl: cursor.streamUrl,
           nextOffset: cursor.nextOffset,
           updatedAtMs: cursor.updatedAtMs,
