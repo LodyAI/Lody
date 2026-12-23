@@ -1214,6 +1214,23 @@ impl LoroEngineHub {
         }
     }
 
+    pub fn delete_room(&self, workspace_id: &WorkspaceId, room: &RoomKey) -> PortResult<()> {
+        if room.kind == RoomKind::Meta {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "refusing to delete Meta room",
+            ));
+        }
+        drop(self.execute(ClientRequest::DeleteRoom {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+        })?);
+        self.created_rooms
+            .write()
+            .remove(&(workspace_id.0.clone(), room.kind, room.id.clone()));
+        Ok(())
+    }
+
     pub fn flock_get_optional(
         &self,
         workspace_id: &WorkspaceId,

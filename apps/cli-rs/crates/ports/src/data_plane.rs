@@ -2082,6 +2082,20 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Returns `true` only when the workspace Meta room explicitly records `e[doc_id] == false`.
+    /// Absent `e` rows (even when `m[doc_id]` rows exist) and missing Meta rooms return `Ok(false)`.
+    fn is_meta_doc_deleted(&self, _workspace_id: &WorkspaceId, _doc_id: &str) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Deletes a non-Meta room via the underlying engine (`ClientRequest::DeleteRoom`).
+    fn delete_room(&self, _workspace_id: &WorkspaceId, _room: &DataPlaneRoom) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "delete_room not supported",
+        ))
+    }
+
     fn read_loro_session_history_entries(
         &self,
         _workspace_id: &WorkspaceId,

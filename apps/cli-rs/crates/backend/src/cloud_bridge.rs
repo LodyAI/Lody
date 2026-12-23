@@ -999,6 +999,15 @@ impl CloudCoordinator {
         link: &WorkspaceCloudLink,
     ) -> PortResult<String> {
         self.check_remote_pulls_allowed(workspace_id)?;
+        if let DataPlaneRoom::Doc { doc_id } = room
+            && let Some(sid) = doc_id.strip_prefix("session-")
+            && self.is_session_deleted_in_meta(workspace_id, sid)
+        {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                "session is deleted in Meta",
+            ));
+        }
         let _guard = entry.lock.lock().await;
         let mut snap = link.auth.current_or_proactive_refresh(self).await?;
         let mut boot_opt = None;
@@ -1662,6 +1671,9 @@ impl CloudCoordinator {
         demand: SessionWatcherDemand,
     ) -> Option<Arc<SessionWatcherState>> {
         let ws_owned = link.workspace_id.clone();
+        if self.is_session_deleted_in_meta(&ws_owned, &session_id) {
+            return None;
+        }
         let key = (ws_owned.clone(), session_id.clone());
         let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
         let mut spawn_state: Option<Arc<SessionWatcherState>> = None;
@@ -2807,6 +2819,12 @@ impl DataPlanePushSink for CloudSyncHandle {
             return Ok(());
         };
         if let DataPlaneRoom::RoostStream { session_id } = room {
+            if self
+                .coordinator
+                .is_session_deleted_in_meta(workspace_id, &session_id)
+            {
+                return Ok(());
+            }
             return self.coordinator.roost.sync_session_for_read_blocking(
                 &self.rt,
                 crate::roost_transport::RoostReadSyncTarget {
@@ -2825,6 +2843,12 @@ impl DataPlanePushSink for CloudSyncHandle {
         let Some(sid) = doc_id.strip_prefix("session-") else {
             return Ok(());
         };
+        if self
+            .coordinator
+            .is_session_deleted_in_meta(workspace_id, sid)
+        {
+            return Ok(());
+        }
         let already_booted = {
             let key = (workspace_id.to_string(), sid.to_string());
             self.coordinator

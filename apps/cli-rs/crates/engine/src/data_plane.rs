@@ -2605,6 +2605,27 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Option<Vec<lody_ports::MachinePrPollSessionMeta>>> {
         crate::session_loro::list_machine_pr_poll_sessions(self, workspace_id, machine_id).map(Some)
     }
+
+    fn is_meta_doc_deleted(&self, workspace_id: &WorkspaceId, doc_id: &str) -> PortResult<bool> {
+        crate::session_loro::is_meta_doc_deleted(self, workspace_id, doc_id)
+    }
+
+    fn delete_room(&self, workspace_id: &WorkspaceId, room: &DataPlaneRoom) -> PortResult<()> {
+        let key = match room {
+            DataPlaneRoom::Meta => {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "refusing to delete Meta room",
+                ));
+            }
+            DataPlaneRoom::Doc { doc_id } => RoomKey::doc(doc_id.clone()),
+            DataPlaneRoom::FlockDoc { flock_doc_id } => RoomKey::flock(flock_doc_id.clone()),
+            DataPlaneRoom::RoostStream { session_id } => {
+                crate::roost_transport::roost_session_room_key(session_id)?
+            }
+        };
+        LoroEngineHub::delete_room(self, workspace_id, &key)
+    }
 }
 
 #[cfg(test)]

@@ -74,6 +74,7 @@ struct MockAuthServerState {
     forbidden_session_streams: Mutex<BTreeSet<String>>,
     revoked_token_workspaces: Mutex<BTreeSet<String>>,
     meta_stream_hits: Mutex<BTreeMap<String, u32>>,
+    session_stream_hits: AtomicU32,
     catalog_calls: AtomicU32,
 }
 
@@ -250,6 +251,8 @@ async fn handle_stream_get(
         if st.forbidden_meta_workspaces.lock().contains(ws) {
             return (StatusCode::FORBIDDEN, "workspace meta forbidden").into_response();
         }
+    } else if stream_id.contains(":s:") || stream_id.contains(":sh:") {
+        st.session_stream_hits.fetch_add(1, Ordering::SeqCst);
     }
     if st.forbidden_session_streams.lock().contains(&stream_id) {
         return (StatusCode::FORBIDDEN, "session stream forbidden").into_response();
@@ -290,6 +293,24 @@ fn build_coordinator(
     user_id: &str,
     initial_workspaces: &[&str],
 ) -> (Arc<CloudCoordinator>, CancellationToken, Arc<VirtualClock>) {
+    build_coordinator_with_sync(
+        origin,
+        data_dir,
+        initial_token,
+        user_id,
+        initial_workspaces,
+        Arc::new(NoopSyncPort),
+    )
+}
+
+fn build_coordinator_with_sync(
+    origin: &str,
+    data_dir: &Path,
+    initial_token: &str,
+    user_id: &str,
+    initial_workspaces: &[&str],
+    sync_port: Arc<dyn DataPlaneSyncPort>,
+) -> (Arc<CloudCoordinator>, CancellationToken, Arc<VirtualClock>) {
     let cfg = CloudSessionConfig {
         auth_base_url: origin.to_string(),
         convex_base_url: origin.to_string(),
@@ -318,7 +339,7 @@ fn build_coordinator(
     let root_cancel = CancellationToken::new();
     let roost = Arc::new(
         RoostTransportCoordinator::new(
-            Arc::new(NoopSyncPort),
+            Arc::clone(&sync_port),
             Arc::clone(&clock) as Arc<dyn ClockPort>,
             Arc::new(|_, _| {}),
             Arc::new(NoopPushSink),
@@ -359,7 +380,7 @@ fn build_coordinator(
                     })
                     .collect(),
             },
-            sync_port: Arc::new(NoopSyncPort),
+            sync_port,
             local_push_sink: Arc::new(NoopPushSink),
             room_changed_notifier: Arc::new(|_, _| {}),
             machine_monitor_sampler: None,
@@ -1194,4 +1215,168 @@ async fn auth_revoked_hook_fires_only_on_stop_revoked_and_preserves_creds_on_403
 
     cancel_offline.cancel();
     root_cancel.cancel();
+}
+
+struct DeletedSessionSyncPort(&'static str);
+
+impl DataPlaneSyncPort for DeletedSessionSyncPort {
+    fn export_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _have_version: Option<&str>,
+    ) -> PortResult<DataPlaneSyncResult> {
+        Ok(DataPlaneSyncResult {
+            payload: None,
+            server_version: None,
+        })
+    }
+
+    fn import_room_delta(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _room: &DataPlaneRoom,
+        _delta: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        Ok(None)
+    }
+
+    fn is_meta_doc_deleted(&self, _workspace_id: &WorkspaceId, doc_id: &str) -> PortResult<bool> {
+        Ok(doc_id == self.0)
+    }
+}
+
+#[tokio::test]
+async fn deleted_session_rooms_are_not_redownloaded_by_sync_or_watchers() {
+    let state = Arc::new(MockAuthServerState::default());
+    state.valid_cli_tokens.lock().insert("cli_tok".to_string());
+    *state.catalog_user_id.lock() = "user_a".to_string();
+    *state.catalog_workspaces.lock() = vec!["ws_del".to_string()];
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (coord, root_cancel, _clock) = build_coordinator_with_sync(
+        &origin,
+        dir.path(),
+        "cli_tok",
+        "user_a",
+        &["ws_del"],
+        Arc::new(DeletedSessionSyncPort("session-del-1")),
+    );
+    let link = coord.get_or_create_workspace_link(
+        "ws_del",
+        TokenSnapshot {
+            token: SecretString::new("streams_tok_ws_del"),
+            gateway_base_url: origin.clone(),
+            generation: 1,
+            exp_ms: 1_760_003_600_000,
+        },
+    );
+
+    // 1. Session watchers (Loro Doc and Roost) refuse to start for a deleted session.
+    assert!(
+        coord
+            .request_session_watcher(
+                Arc::clone(&link),
+                &origin,
+                "del-1".to_string(),
+                crate::cloud_bridge::SessionWatcherDemand::TransientRead { retain_ms: 5_000 },
+            )
+            .is_none()
+    );
+    assert!(!coord.roost.request_session_sync(
+        Arc::clone(&link),
+        &origin,
+        "del-1".to_string(),
+        crate::roost_transport::RoostSessionDemand::TransientRead { retain_ms: 5_000 },
+    ));
+
+    // 2. On-demand read sync for both Loro Doc and Roost returns Ok(()) without hitting the stream.
+    let handle = CloudSyncHandle {
+        coordinator: Arc::clone(&coord),
+        root_cancel: root_cancel.clone(),
+        rt: tokio::runtime::Handle::current(),
+    };
+    let h1 = CloudSyncHandle {
+        coordinator: Arc::clone(&handle.coordinator),
+        root_cancel: handle.root_cancel.clone(),
+        rt: handle.rt.clone(),
+    };
+    tokio::task::spawn_blocking(move || {
+        h1.sync_room_for_read_blocking(
+            "ws_del",
+            DataPlaneRoom::Doc {
+                doc_id: "session-del-1".to_string(),
+            },
+            2_000,
+            5_000,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let h2 = CloudSyncHandle {
+        coordinator: Arc::clone(&handle.coordinator),
+        root_cancel: handle.root_cancel.clone(),
+        rt: handle.rt.clone(),
+    };
+    tokio::task::spawn_blocking(move || {
+        h2.sync_room_for_read_blocking(
+            "ws_del",
+            DataPlaneRoom::RoostStream {
+                session_id: "del-1".to_string(),
+            },
+            2_000,
+            5_000,
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+
+    // 3. Direct bootstrap_room_from_remote refuses a deleted Loro session room.
+    let room = DataPlaneRoom::Doc {
+        doc_id: "session-del-1".to_string(),
+    };
+    let url = coord.session_doc_url_for_workspace(&origin, "ws_del", "del-1");
+    let entry = coord.register_room_entry("ws_del", room.clone(), url, false, false);
+    let err = coord
+        .bootstrap_room_from_remote("ws_del", &room, &entry, &link)
+        .await
+        .expect_err("deleted session must not bootstrap from remote");
+    assert_eq!(err.kind, PortErrorKind::NotFound);
+
+    assert_eq!(
+        state.session_stream_hits.load(Ordering::SeqCst),
+        0,
+        "no stream fetch may occur for a deleted session"
+    );
+
+    // 4. Non-deleted session (e.g. absent `e` row) is NOT blocked by the re-download guard.
+    let absent_room = DataPlaneRoom::Doc {
+        doc_id: "session-absent-e".to_string(),
+    };
+    let absent_url = coord.session_doc_url_for_workspace(&origin, "ws_del", "absent-e");
+    let absent_entry = coord.register_room_entry(
+        "ws_del",
+        absent_room.clone(),
+        absent_url.clone(),
+        false,
+        false,
+    );
+    let absent_res = coord
+        .bootstrap_room_from_remote("ws_del", &absent_room, &absent_entry, &link)
+        .await;
+    assert!(
+        absent_res.is_ok(),
+        "non-deleted session bootstrap must reach server and succeed: url={absent_url} res={absent_res:?} hits={}",
+        state.session_stream_hits.load(Ordering::SeqCst)
+    );
+    assert!(
+        state.session_stream_hits.load(Ordering::SeqCst) >= 1,
+        "non-deleted session must hit stream endpoint: url={absent_url}"
+    );
+
+    root_cancel.cancel();
+    server.abort();
 }
