@@ -1,17 +1,28 @@
 import { describe, expect, it } from 'vitest';
-import type { BotId, MachineId, SessionId, SessionMeta, SessionStatus } from '@lody/shared';
+import type {
+  BotId,
+  MachineId,
+  SessionHistory,
+  SessionId,
+  SessionMeta,
+  SessionStatus,
+} from '@lody/shared';
 import {
   advanceBotUnreadTracker,
   advanceBotUnreadTrackers,
   buildBotTaskBoard,
   countBotNeedsYouTasks,
   EMPTY_BOT_UNREAD_TRACKER,
+  extractBotTaskLatestContext,
+  formatBotTaskPreviewText,
   hasMultiplePullRequestRepos,
   resolveBotSidebarBadgeCount,
+  resolveBotTaskConversationContext,
   resolveBotTaskOrigin,
   resolveOwnerSessionForPullRequest,
   summarizeBotTaskBoardPullRequests,
 } from '../src/components/bot/bot-task-board-model';
+import type { ConversationView } from '../src/lib/conversation-view';
 import { buildChildSessionsByParent } from '../src/components/sessions/session-list-rows';
 import { extractActiveSessionIdFromPathname } from '../src/inbox/sources/shared';
 
@@ -622,5 +633,190 @@ describe('project board', () => {
       triggerPluginId: 'webhook',
       pendingAction: 'Confirm rollback?',
     });
+  });
+
+  it('tracks per-member origin, liveStatus, and failed-turn flags across multi-repo WorkItems', () => {
+    const workItemId = 'wi-referral';
+    const backend = session('sess-backend', {
+      ...openedByCoord(),
+      workItemId,
+      workItemRole: 'backend-web',
+      title: '核查老用户邀请码归属',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody' },
+      lastHandledUserMsgId: 'turn-err',
+      lastFailedUserMsgId: 'turn-err',
+      lastMessageAt: 100,
+    });
+    const checkout = session('sess-checkout', {
+      ...openedByCoord(),
+      workItemId,
+      workItemRole: 'checkout',
+      title: '付款确认前展示实际邀请人',
+      project: { kind: 'github', repoFullName: 'loro-dev/lody-web' },
+      lastMessageAt: 200,
+    });
+
+    const result = board([coordinator, backend, checkout], {
+      live: {
+        'sess-checkout': { type: 'initializing', stage: 'agent-start', detail: 'Cloning checkout' },
+      },
+      workItems: {
+        [workItemId]: {
+          id: workItemId,
+          title: '老用户邀请码展示与核查',
+          stage: 'working',
+          createdAt: 50,
+          updatedAt: 200,
+        },
+      },
+    });
+
+    expect(result.working).toHaveLength(1);
+    const row = result.working[0]!;
+    expect(row.hasFailedTurn).toBe(true);
+    expect(row.liveStatus).toEqual({
+      type: 'initializing',
+      stage: 'agent-start',
+      detail: 'Cloning checkout',
+    });
+    expect(row.members.map((m) => [m.session.id, m.origin?.label, m.hasFailedTurn])).toEqual([
+      ['sess-backend', 'loro-dev/lody', true],
+      ['sess-checkout', 'loro-dev/lody-web', false],
+    ]);
+  });
+
+  it('extracts latest hydrated Bot message and child completion previews without forcing hydration', () => {
+    const hydratedTurns: Array<SessionHistory | undefined> = [
+      undefined, // Unhydrated older turn must be skipped safely
+      {
+        id: 'turn-dispatch',
+        role: 'system',
+        timestamp: '2026-12-23T10:00:00.000Z',
+        items: [
+          {
+            type: 'operation_progress',
+            operationId: 'op-1',
+            operationKind: 'session_create',
+            items: [
+              {
+                target: { sessionId: 'sess-backend', userTurnId: 'u-1' },
+                label: 'backend-web',
+                status: 'created',
+              },
+            ],
+          },
+        ],
+      } as unknown as SessionHistory,
+      {
+        id: 'turn-hidden-completion',
+        role: 'system',
+        timestamp: '2026-12-23T10:05:00.000Z',
+        items: [
+          {
+            type: 'operation_completion',
+            deliveryId: 'del-1',
+            operationId: 'op-1',
+            operationKind: 'session_chat',
+            completion: {
+              type: 'result',
+              value: {
+                items: [
+                  {
+                    status: 'succeeded',
+                    target: { sessionId: 'sess-backend', userTurnId: 'u-1' },
+                    assistantTurnId: 'a-1',
+                    output: { text: '**完成**：已核查 `referral_codes` 表并修复归属逻辑。' },
+                  },
+                ],
+              },
+            },
+          },
+        ],
+      } as unknown as SessionHistory,
+      {
+        id: 'turn-bot-summary',
+        role: 'assistant',
+        timestamp: '2026-12-23T10:06:00.000Z',
+        items: [
+          {
+            type: 'bot_message',
+            id: 'b-1',
+            body: '已完成 [checkout](lody://session/sess-checkout) 改动，准备验收。',
+            linkedSessionIds: ['sess-checkout'],
+            card: {
+              kind: 'decision',
+              workItemId: 'wi-referral',
+              title: '邀请码预览已就绪',
+              summary: '前后端改动均已完成，待回归验收。',
+              actions: [
+                {
+                  id: 'act-1',
+                  label: '开始验收',
+                  intent: { kind: 'bot_prompt', prompt: '开始验收' },
+                },
+              ],
+            },
+          },
+        ],
+      } as unknown as SessionHistory,
+    ];
+
+    const fakeView = {
+      sessionId: coordinator.id,
+      turnCount: hydratedTurns.length,
+      loadedFrom: 0,
+      version: 1,
+      structureVersion: 1,
+      lastUpdateAt: null,
+      ready: Promise.resolve(),
+      index: () => undefined,
+      indexOf: () => -1,
+      readAll: async () => [],
+      readMetadata: async () => [],
+      turn: (i: number) => hydratedTurns[i],
+      isHydrated: (i: number) => hydratedTurns[i] !== undefined,
+      acquireRange: () => ({ release: () => {} }),
+      subscribe: () => () => {},
+      dispose: () => {},
+    } as unknown as ConversationView;
+
+    const contextMap = extractBotTaskLatestContext(fakeView);
+    expect(contextMap.get('wi-referral')).toEqual({
+      latestText: '前后端改动均已完成，待回归验收。',
+      turnId: 'turn-bot-summary',
+    });
+    // Child completion gives latest text while visible jump turnId falls back to operation_progress
+    // (never pointing at a hidden operation_completion turn).
+    expect(contextMap.get('sess-backend')).toEqual({
+      latestText: '完成：已核查 referral_codes 表并修复归属逻辑。',
+      turnId: 'turn-dispatch',
+    });
+
+    const resolved = resolveBotTaskConversationContext(
+      {
+        workItemId: 'wi-unknown',
+        members: [
+          {
+            session: session('sess-backend'),
+            role: 'backend-web',
+            bucket: 'review',
+            isWorking: false,
+            isWaitingPermission: false,
+            hasUnreadMessages: false,
+            sendState: null,
+            latestMessageAt: 200,
+            pullRequests: [],
+          },
+        ],
+      },
+      contextMap
+    );
+    expect(resolved).toEqual({
+      latestText: '完成：已核查 referral_codes 表并修复归属逻辑。',
+      turnId: 'turn-dispatch',
+    });
+    expect(formatBotTaskPreviewText('# Title\n\nSee [PR #12](https://example.com) `ok`')).toBe(
+      'Title See PR #12 ok'
+    );
   });
 });

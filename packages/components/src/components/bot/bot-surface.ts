@@ -55,6 +55,12 @@ export const botSurface = stylex.create({
   accentFillSolid: {
     backgroundColor: { default: BOT_ACCENT_SOFT, ':hover': BOT_ACCENT_SOFT },
   },
+  warningFill: {
+    backgroundColor: BOT_WARNING_SOFT,
+  },
+  dangerFill: {
+    backgroundColor: BOT_DANGER_SOFT,
+  },
   borderAccent: {
     borderColor: BOT_ACCENT_BORDER,
   },

@@ -1,5 +1,7 @@
 import {
   deriveBotWorkItemState,
+  extractLinkedSessionIdsFromText,
+  hasFailedLatestTurn,
   isSessionOwnedByBotWorkItems,
   normalizeBotWorkItemsMap,
   resolveBotWorkItemNumbers,
@@ -12,12 +14,15 @@ import {
   type BotWorkItemDoc,
   type BotWorkItemStage,
   type ConnectorPluginId,
+  type OperationCompletionContent,
   type SessionId,
   type SessionMeta,
   type SessionPullRequestView,
   type SessionStatus,
 } from '@lody/shared';
+import { parseHistoryItemsForRender } from '@/components/ai-gui/build-chat-stream-items';
 import type { SessionSendState } from '@/lib/session-send-status';
+import { loadedStart, type ConversationView } from '@/lib/conversation-view';
 import {
   getEffectiveSessionLastMessageAt,
   sessionHasUnreadMessages,
@@ -308,7 +313,10 @@ export type BotTaskBoardSessionMember = {
   isWorking: boolean;
   isWaitingPermission: boolean;
   hasUnreadMessages: boolean;
+  hasFailedTurn?: boolean;
   sendState: SessionSendState | null;
+  liveStatus?: SessionStatus | null;
+  origin?: BotTaskOrigin | null;
   latestMessageAt: number;
   pullRequests: readonly SessionPullRequestView[];
 };
@@ -331,7 +339,9 @@ export type BotTaskBoardRow = {
   isWorking: boolean;
   isWaitingPermission: boolean;
   hasUnreadMessages: boolean;
+  hasFailedTurn?: boolean;
   sendState: SessionSendState | null;
+  liveStatus?: SessionStatus | null;
   latestMessageAt: number;
   pullRequest: SessionPullRequestView | null;
   pullRequests: readonly SessionPullRequestView[];
@@ -342,6 +352,184 @@ export type BotTaskBoardRow = {
   /** Connector plugin that triggered this WorkItem, if any. */
   triggerPluginId?: ConnectorPluginId | null;
 };
+
+export type BotTaskConversationContext = {
+  /** Concise plain-text excerpt of the latest Bot message or child completion output. */
+  readonly latestText?: string;
+  /** Visible Bot conversation turn ID suitable for `onJumpToMessage(turnId)`. */
+  readonly turnId?: string;
+  /** True when the latest excerpt came from a failed child operation completion. */
+  readonly isError?: boolean;
+};
+
+const MAX_HYDRATED_CONTEXT_TURNS = 120;
+
+export function formatBotTaskPreviewText(raw: string | null | undefined, maxChars = 220): string {
+  if (!raw) return '';
+  const plain = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/~~([^~]+)~~/g, '$1')
+    .replace(/[*~]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!plain) return '';
+  if (plain.length <= maxChars) return plain;
+  return `${plain.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+function recordContextEntry(
+  map: Map<string, { latestText?: string; turnId?: string; isError?: boolean }>,
+  key: string | null | undefined,
+  update: { latestText?: string; turnId?: string; isError?: boolean }
+): void {
+  const trimmedKey = key?.trim();
+  if (!trimmedKey) return;
+  const existing = map.get(trimmedKey) ?? {};
+  const nextLatestText = existing.latestText || update.latestText;
+  const nextTurnId = existing.turnId || update.turnId;
+  const nextIsError =
+    existing.latestText !== undefined ? existing.isError : (update.isError ?? existing.isError);
+  if (
+    nextLatestText !== existing.latestText ||
+    nextTurnId !== existing.turnId ||
+    nextIsError !== existing.isError
+  ) {
+    map.set(trimmedKey, {
+      ...(nextLatestText ? { latestText: nextLatestText } : {}),
+      ...(nextTurnId ? { turnId: nextTurnId } : {}),
+      ...(nextIsError ? { isError: true } : {}),
+    });
+  }
+}
+
+function extractOperationCompletionPreviews(
+  entry: OperationCompletionContent,
+  map: Map<string, { latestText?: string; turnId?: string; isError?: boolean }>
+): void {
+  const completion = entry.completion;
+  const items =
+    completion.type === 'result'
+      ? completion.value.items
+      : completion.type === 'cancelled'
+        ? (completion.partial?.items ?? [])
+        : [];
+  for (let idx = items.length - 1; idx >= 0; idx -= 1) {
+    const item = items[idx]!;
+    const sessionId = item.target?.sessionId;
+    if (!sessionId) continue;
+    if (item.status === 'succeeded' && 'output' in item && item.output?.text) {
+      const text = formatBotTaskPreviewText(item.output.text);
+      if (text) recordContextEntry(map, sessionId, { latestText: text });
+    } else if (item.status === 'failed' && item.error?.message) {
+      const text = formatBotTaskPreviewText(item.error.message);
+      if (text) recordContextEntry(map, sessionId, { latestText: text, isError: true });
+    }
+  }
+}
+
+/**
+ * Extracts per-task / per-session latest message previews and visible jump targets
+ * from already-hydrated Bot conversation turns without forcing extra hydration.
+ */
+export function extractBotTaskLatestContext(
+  conversationView: ConversationView | null | undefined
+): ReadonlyMap<string, BotTaskConversationContext> {
+  const result = new Map<string, { latestText?: string; turnId?: string; isError?: boolean }>();
+  if (!conversationView || conversationView.turnCount <= 0) return result;
+  const start = Math.max(
+    loadedStart(conversationView),
+    conversationView.turnCount - MAX_HYDRATED_CONTEXT_TURNS
+  );
+  for (let i = conversationView.turnCount - 1; i >= start; i -= 1) {
+    const turn = conversationView.turn(i);
+    if (!turn) continue;
+    const parsedItems = parseHistoryItemsForRender(turn.items);
+    for (let j = parsedItems.length - 1; j >= 0; j -= 1) {
+      const item = parsedItems[j]!;
+      if (item.type === 'bot_message') {
+        const keys = new Set<string>();
+        const cardWorkItemId = item.card?.workItemId?.trim();
+        if (cardWorkItemId) keys.add(cardWorkItemId);
+        for (const id of item.linkedSessionIds ?? []) {
+          if (id) keys.add(id);
+        }
+        if (item.body) {
+          for (const id of extractLinkedSessionIdsFromText(item.body)) keys.add(id);
+        }
+        if (item.card?.summary) {
+          for (const id of extractLinkedSessionIdsFromText(item.card.summary)) keys.add(id);
+        }
+        if (keys.size === 0) continue;
+        const previewText =
+          formatBotTaskPreviewText(item.card?.summary) ||
+          formatBotTaskPreviewText(item.body) ||
+          formatBotTaskPreviewText(item.card?.title);
+        for (const key of keys) {
+          recordContextEntry(result, key, {
+            ...(previewText ? { latestText: previewText } : {}),
+            turnId: turn.id,
+          });
+        }
+      } else if (item.type === 'operation_completion') {
+        extractOperationCompletionPreviews(item, result);
+      } else if (item.type === 'operation_completion_batch') {
+        const members = item.members ?? [];
+        for (let m = members.length - 1; m >= 0; m -= 1) {
+          extractOperationCompletionPreviews(members[m]!, result);
+        }
+      } else if (item.type === 'operation_progress') {
+        for (const progressItem of item.items) {
+          const sessionId = progressItem.target?.sessionId;
+          if (sessionId) {
+            recordContextEntry(result, sessionId, { turnId: turn.id });
+          }
+        }
+      }
+    }
+  }
+  return result;
+}
+
+export function resolveBotTaskConversationContext(
+  row: Pick<BotTaskBoardRow, 'workItemId' | 'members' | 'contextSessionId'>,
+  contextByKey: ReadonlyMap<string, BotTaskConversationContext> | null | undefined
+): BotTaskConversationContext | null {
+  if (!contextByKey || contextByKey.size === 0) return null;
+  const membersByRecency = [...row.members].sort((a, b) => b.latestMessageAt - a.latestMessageAt);
+  const candidateKeys: string[] = [
+    row.workItemId,
+    ...membersByRecency.map((member) => member.session.id),
+    ...(row.contextSessionId ? [row.contextSessionId] : []),
+  ];
+  let latestText: string | undefined;
+  let turnId: string | undefined;
+  let isError: boolean | undefined;
+  for (const key of candidateKeys) {
+    const entry = contextByKey.get(key);
+    if (!entry) continue;
+    if (!latestText && entry.latestText) {
+      latestText = entry.latestText;
+      isError = entry.isError;
+    }
+    if (!turnId && entry.turnId) {
+      turnId = entry.turnId;
+    }
+    if (latestText && turnId) break;
+  }
+  if (!latestText && !turnId) return null;
+  return {
+    ...(latestText ? { latestText } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(isError ? { isError: true } : {}),
+  };
+}
 
 type BotTaskBoardPullRequestSummary = {
   readonly total: number;
@@ -480,6 +668,11 @@ export function buildBotTaskBoard(options: {
             ? 'accepted'
             : 'review';
     const memberPullRequests = resolveOrderedSessionPullRequests(session);
+    const liveStatus = options.liveSessionStatuses.get(session.id) ?? null;
+    const memberOrigin = resolveBotTaskOrigin(session, {
+      machineNamesById: options.machineNamesById,
+      localProjectNamesByKey: options.localProjectNamesByKey,
+    });
     const list = membersByWorkItem.get(workItemId) ?? [];
     list.push({
       session,
@@ -488,7 +681,10 @@ export function buildBotTaskBoard(options: {
       isWorking: activity.isWorking,
       isWaitingPermission: activity.isWaitingPermission,
       hasUnreadMessages: activity.hasUnreadMessages,
+      hasFailedTurn: hasFailedLatestTurn(session),
       sendState,
+      liveStatus,
+      origin: memberOrigin,
       latestMessageAt: activity.latestMessageAt,
       pullRequests: memberPullRequests,
     });
@@ -506,11 +702,17 @@ export function buildBotTaskBoard(options: {
     const isWorking = members.some((m) => m.isWorking);
     const isWaitingPermission = members.some((m) => m.isWaitingPermission);
     const hasUnreadMessages = members.some((m) => m.hasUnreadMessages);
+    const hasFailedTurn = members.some((m) => m.hasFailedTurn);
     const sendState: SessionSendState | null = members.some((m) => m.sendState === 'failed')
       ? 'failed'
       : members.some((m) => m.sendState === 'sending')
         ? 'sending'
         : (lead.sendState ?? null);
+    const liveStatus =
+      members.find((m) => m.isWaitingPermission)?.liveStatus ??
+      members.find((m) => m.isWorking)?.liveStatus ??
+      lead.liveStatus ??
+      null;
 
     const { bucket, stage } = deriveBotWorkItemState({
       workItemDoc,
@@ -548,14 +750,13 @@ export function buildBotTaskBoard(options: {
       isWorking,
       isWaitingPermission,
       hasUnreadMessages,
+      hasFailedTurn,
       sendState,
+      liveStatus,
       latestMessageAt: Math.max(latestMessageAt, workItemDoc?.updatedAt ?? 0),
       pullRequest: pullRequests[0] ?? null,
       pullRequests,
-      origin: resolveBotTaskOrigin(lead.session, {
-        machineNamesById: options.machineNamesById,
-        localProjectNamesByKey: options.localProjectNamesByKey,
-      }),
+      origin: lead.origin ?? null,
     });
   }
 

@@ -1264,6 +1264,7 @@ export function BotDetail({ botId }: BotDetailProps) {
       >
         <BotTaskBoard
           coordinatorSessionId={activeSession.id}
+          conversationView={threadHostState?.conversationView ?? null}
           onOpenSession={handleOpenPanelSession}
           onOpenPr={(ownerId, pr) => {
             handleOpenOwnedPrTab(ownerId as SessionId, pr);

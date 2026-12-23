@@ -52,6 +52,7 @@ import {
   GitBranch,
   History,
   Laptop,
+  MessageSquare,
   Play,
   Sparkles,
   Users,
@@ -72,19 +73,22 @@ import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import { useSessionDoc } from '@/hooks/use-session-doc';
+import { useConversationVersion } from '@/hooks/use-conversation-view';
+import type { ConversationView } from '@/lib/conversation-view';
 import {
   buildBotTaskBoard,
   BOT_TASK_BOARD_BUCKETS,
+  extractBotTaskLatestContext,
   formatTaskNumber,
   isSafeExternalUrl,
+  resolveBotTaskConversationContext,
   type BotTaskBoard as BotTaskBoardData,
   type BotTaskBoardBucket,
   type BotTaskBoardRow,
   type BotTaskBoardSessionMember,
+  type BotTaskConversationContext,
 } from './bot-task-board-model';
 import { BotTaskBoardPrStack } from './bot-task-board-pr-stack';
-
-const WIDE = '@container board (min-width: 560px)';
 
 const pulse = stylex.keyframes({
   '0%, 100%': { opacity: 1 },
@@ -307,15 +311,13 @@ const styles = stylex.create({
   emptyBody: { margin: 0, maxWidth: '22rem' },
 
   card: {
-    position: 'relative',
     boxSizing: 'border-box',
-    display: 'grid',
-    columnGap: 10,
-    rowGap: 4,
-    alignItems: 'start',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
     minWidth: 0,
-    paddingBlock: 10,
-    paddingInline: 12,
+    paddingBlock: 12,
+    paddingInline: 14,
     borderRadius: radius.large,
     cornerShape: corner.shape,
     backgroundColor: colors.elevatedBackground,
@@ -324,50 +326,65 @@ const styles = stylex.create({
     transitionProperty: 'background-color, box-shadow',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
-    gridTemplateColumns: {
-      default: '16px minmax(0, 1fr) auto',
-      [WIDE]: '16px minmax(0, 1fr) auto auto',
-    },
-    gridTemplateAreas: {
-      default: '"mark title time" ". status status" ". foot foot"',
-      [WIDE]: '"mark title foot time" ". status foot time"',
-    },
-  },
-  cardOpenable: {
-    cursor: 'pointer',
   },
   cardAccepted: {
-    backgroundColor: 'transparent',
+    backgroundColor: colors.secondaryBackground,
     boxShadow: 'none',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+  },
+  cardHeader: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    columnGap: 10,
+    rowGap: 6,
+    minWidth: 0,
+  },
+  cardTitleGroup: {
+    display: 'flex',
+    alignItems: 'flex-start',
+    gap: 8,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '14rem',
+    minWidth: 0,
   },
   markCell: {
-    gridArea: 'mark',
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
     width: 16,
     height: text.subheadlineLeading,
+    flexShrink: 0,
   },
-  titleCell: {
-    gridArea: 'title',
+  titleBody: {
     display: 'flex',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     gap: 6,
+    flex: 1,
     minWidth: 0,
   },
   taskNumber: {
+    display: 'inline-flex',
+    alignItems: 'center',
     flexShrink: 0,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
+    height: 18,
+    marginTop: 1,
+    paddingInline: 6,
+    borderRadius: radius.small,
+    backgroundColor: colors.wellBackground,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontWeight: 600,
     fontVariantNumeric: 'tabular-nums',
-    color: colors.tertiaryLabel,
+    color: colors.secondaryLabel,
   },
   titleButton: {
+    flex: 1,
     minWidth: 0,
-    overflow: 'hidden',
-    textOverflow: 'ellipsis',
-    whiteSpace: 'nowrap',
     margin: 0,
     padding: 0,
     borderWidth: 0,
@@ -375,55 +392,70 @@ const styles = stylex.create({
     fontFamily: 'inherit',
     fontSize: text.subheadlineSize,
     lineHeight: text.subheadlineLeading,
-    fontWeight: 500,
-    color: colors.label,
+    fontWeight: 600,
+    color: { default: colors.label, ':hover': colors.accent },
     textAlign: 'start',
     cursor: 'pointer',
-    '::after': {
-      content: '""',
-      position: 'absolute',
-      inset: 0,
-      borderRadius: radius.large,
-    },
+    display: '-webkit-box',
+    WebkitBoxOrient: 'vertical',
+    WebkitLineClamp: 2,
+    overflow: 'hidden',
+    overflowWrap: 'anywhere',
   },
   titleStatic: {
+    color: colors.label,
     cursor: 'default',
-    '::after': { content: 'none' },
   },
   titleAccepted: {
     color: colors.secondaryLabel,
+    fontWeight: 500,
   },
-  timeCell: {
-    gridArea: 'time',
+  cardHeaderRight: {
     display: 'inline-flex',
     alignItems: 'center',
-    gap: 4,
-    height: text.subheadlineLeading,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
+    gap: 8,
+    flexShrink: 0,
+    marginInlineStart: 'auto',
+    minHeight: text.subheadlineLeading,
+  },
+  timeText: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
     fontVariantNumeric: 'tabular-nums',
     color: colors.tertiaryLabel,
     whiteSpace: 'nowrap',
   },
-  openHint: {
+  actions: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
     flexShrink: 0,
-    color: colors.tertiaryLabel,
   },
-  statusCell: {
-    gridArea: 'status',
+  statusBlock: {
     display: 'flex',
     alignItems: 'flex-start',
-    gap: 6,
+    gap: 8,
     minWidth: 0,
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     color: colors.secondaryLabel,
   },
-  statusIcon: {
+  statusCallout: {
+    paddingBlock: 6,
+    paddingInline: 9,
+    borderRadius: radius.medium,
+    color: colors.label,
+  },
+  statusGlyphSlot: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    width: 16,
+    height: text.footnoteLeading,
     flexShrink: 0,
-    marginTop: 2,
   },
   statusText: {
+    flex: 1,
     minWidth: 0,
     display: '-webkit-box',
     WebkitBoxOrient: 'vertical',
@@ -431,16 +463,14 @@ const styles = stylex.create({
     overflow: 'hidden',
     overflowWrap: 'anywhere',
   },
-  statusNeedsYou: { color: colors.label },
   iconWarning: { color: colors.warning },
+  iconDanger: { color: colors.destructive },
   iconSuccess: { color: colors.success },
   iconAccent: { color: colors.accent },
   iconMuted: { color: colors.tertiaryLabel },
   liveDot: {
     width: 6,
     height: 6,
-    marginTop: 5,
-    marginInline: 2,
     flexShrink: 0,
     borderRadius: radius.full,
     backgroundColor: colors.accent,
@@ -450,44 +480,19 @@ const styles = stylex.create({
     animationTimingFunction: 'ease-in-out',
     '@media (prefers-reduced-motion: reduce)': { animationName: 'none' },
   },
-  footCell: {
-    gridArea: 'foot',
-    display: 'flex',
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    justifyContent: { default: 'space-between', [WIDE]: 'flex-end' },
-    gap: space[2],
-    minWidth: 0,
-    paddingTop: { default: 4, [WIDE]: 0 },
-    alignSelf: { default: 'auto', [WIDE]: 'center' },
-  },
-  footEmpty: {
-    display: { default: 'none', [WIDE]: 'flex' },
-  },
-  signals: {
+  metaStrip: {
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: 6,
     minWidth: 0,
   },
-  actions: {
-    position: 'relative',
-    zIndex: 1,
-    display: 'inline-flex',
-    alignItems: 'center',
-    gap: 4,
-    flexShrink: 0,
-  },
-  raise: {
-    position: 'relative',
-    zIndex: 1,
-  },
   signal: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 4,
     minWidth: 0,
+    maxWidth: '100%',
     height: 22,
     paddingInline: 7,
     borderRadius: radius.full,
@@ -498,17 +503,33 @@ const styles = stylex.create({
     color: colors.secondaryLabel,
     whiteSpace: 'nowrap',
   },
+  signalButton: {
+    borderWidth: 0,
+    fontFamily: 'inherit',
+    cursor: 'pointer',
+    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
+    color: { default: colors.secondaryLabel, ':hover': colors.label },
+  },
   signalLink: {
-    position: 'relative',
-    zIndex: 1,
     textDecoration: 'none',
     cursor: 'pointer',
     backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
   },
   originLabel: {
-    maxWidth: '12rem',
+    maxWidth: '14rem',
     overflow: 'hidden',
     textOverflow: 'ellipsis',
+  },
+  branchBadge: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 4,
+    minWidth: 0,
+    maxWidth: '100%',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
   },
   branchName: {
     maxWidth: '12rem',
@@ -519,23 +540,65 @@ const styles = stylex.create({
   },
   diffAdd: { color: themeColors.githubAddition, fontVariantNumeric: 'tabular-nums' },
   diffDel: { color: themeColors.githubDeletion, fontVariantNumeric: 'tabular-nums' },
-  memberChip: {
-    position: 'relative',
-    zIndex: 1,
-    display: 'inline-flex',
+  linkedSection: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 4,
+    minWidth: 0,
+  },
+  linkedHeader: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 500,
+    color: colors.tertiaryLabel,
+    paddingInline: 2,
+  },
+  linkedList: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    borderRadius: radius.medium,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    overflow: 'hidden',
+  },
+  linkedRow: {
+    boxSizing: 'border-box',
+    display: 'flex',
     alignItems: 'center',
-    gap: 5,
-    maxWidth: '14rem',
-    height: 22,
-    paddingInlineStart: 5,
-    paddingInlineEnd: 8,
-    borderRadius: radius.full,
-    cornerShape: corner.round,
-    backgroundColor: { default: colors.wellBackground, ':hover': colors.hoverFill },
-    color: colors.secondaryLabel,
-    fontSize: text.footnoteSize,
-    lineHeight: text.footnoteLeading,
+    gap: 8,
+    minWidth: 0,
+    paddingBlock: 7,
+    paddingInline: 10,
+    color: colors.label,
     textDecoration: 'none',
+    transitionProperty: 'background-color',
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+  },
+  linkedRowDivider: {
+    borderTopWidth: 1,
+    borderTopStyle: 'solid',
+    borderTopColor: colors.separator,
+  },
+  linkedRowBody: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    columnGap: 8,
+    rowGap: 4,
+    flex: 1,
+    minWidth: 0,
+  },
+  linkedRowMain: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: 6,
+    flexGrow: 1,
+    flexShrink: 1,
+    flexBasis: '11rem',
+    minWidth: 0,
   },
   memberMark: {
     display: 'inline-flex',
@@ -545,12 +608,83 @@ const styles = stylex.create({
     height: 14,
     flexShrink: 0,
   },
-  memberRole: { fontWeight: 600, color: colors.label, flexShrink: 0 },
+  memberRole: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    height: 18,
+    paddingInline: 6,
+    borderRadius: radius.small,
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: colors.separator,
+    backgroundColor: colors.elevatedBackground,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    fontWeight: 600,
+    color: colors.label,
+  },
   memberTitle: {
+    flex: 1,
     minWidth: 0,
     overflow: 'hidden',
     textOverflow: 'ellipsis',
     whiteSpace: 'nowrap',
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    fontWeight: 500,
+    color: colors.label,
+  },
+  memberTitleMuted: {
+    color: colors.secondaryLabel,
+  },
+  memberExcerpt: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    paddingInlineStart: 20,
+    minWidth: 0,
+  },
+  linkedRowContent: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: 2,
+    flex: 1,
+    minWidth: 0,
+  },
+  linkedRowMeta: {
+    display: 'inline-flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    gap: 8,
+    marginInlineStart: 'auto',
+    flexShrink: 0,
+    maxWidth: '100%',
+  },
+  memberOrigin: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    gap: 3,
+    maxWidth: '9rem',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.tertiaryLabel,
+  },
+  openConversationLabel: {
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+    color: colors.secondaryLabel,
+    whiteSpace: 'nowrap',
+  },
+  openHint: {
+    flexShrink: 0,
+    color: colors.tertiaryLabel,
   },
   acceptedMark: {
     display: 'inline-flex',
@@ -1113,6 +1247,7 @@ function BotTaskBoardCollabSection({
 /** Right-side Task Card board for the workspace Bot. */
 export function BotTaskBoard({
   coordinatorSessionId,
+  conversationView = null,
   onOpenSession,
   onOpenPr,
   onJumpToMessage,
@@ -1121,6 +1256,7 @@ export function BotTaskBoard({
   hideTitle = false,
 }: {
   coordinatorSessionId: string | null;
+  conversationView?: ConversationView | null;
   onOpenSession?: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
   onJumpToMessage?: (turnId: string) => void;
@@ -1130,6 +1266,12 @@ export function BotTaskBoard({
 }) {
   const router = useRouter();
   const { t } = useTranslation();
+  const conversationVersion = useConversationVersion(conversationView);
+  const taskContextByKey = useMemo(
+    () => extractBotTaskLatestContext(conversationView),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [conversationVersion, conversationView]
+  );
   const { cancelRequest, canCancel: canCancelCollab } = useCancelBotCollabRequest();
   const workspaceId = useAtomValue(currentWorkspaceIdAtom) as WorkspaceId | null;
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
@@ -1279,9 +1421,11 @@ export function BotTaskBoard({
     <BotTaskBoardView
       board={board}
       botName={botDisplayName}
+      taskContextByKey={taskContextByKey}
       outgoingCollabRequests={outgoingCollabRequests}
       onCancelCollabRequest={canCancelCollab ? cancelRequest : undefined}
       onConfirmCollabItems={primaryBot ? handleConfirmCollabItems : undefined}
+      onJumpToMessage={onJumpToMessage}
       onJumpToCollabRequest={
         onJumpToMessage
           ? (requestId, item) =>
@@ -1308,9 +1452,11 @@ export function BotTaskBoard({
 export function BotTaskBoardView({
   board,
   botName = DEFAULT_BOT_NAME,
+  taskContextByKey,
   outgoingCollabRequests = [],
   onCancelCollabRequest,
   onConfirmCollabItems,
+  onJumpToMessage,
   onJumpToCollabRequest,
   getSessionHref,
   onOpenSession,
@@ -1323,9 +1469,11 @@ export function BotTaskBoardView({
 }: {
   board: BotTaskBoardData;
   botName?: string;
+  taskContextByKey?: ReadonlyMap<string, BotTaskConversationContext> | null;
   outgoingCollabRequests?: readonly BotTaskBoardCollabItem[];
   onCancelCollabRequest?: (request: BotCollabRequestDoc) => Promise<unknown> | void;
   onConfirmCollabItems?: (items: readonly BotTaskBoardCollabItem[]) => Promise<unknown> | void;
+  onJumpToMessage?: (turnId: string) => void;
   onJumpToCollabRequest?: (requestId: string, item: BotTaskBoardCollabItem) => void;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
@@ -1458,9 +1606,12 @@ export function BotTaskBoardView({
                   <ProjectTaskCard
                     key={row.workItemId}
                     row={row}
+                    conversationContext={resolveBotTaskConversationContext(row, taskContextByKey)}
+                    taskContextByKey={taskContextByKey}
                     getSessionHref={getSessionHref}
                     onOpenSession={onOpenSession}
                     onOpenPr={onOpenPr}
+                    onJumpToMessage={onJumpToMessage}
                     onAcceptTasks={onAcceptTasks}
                     onCompleteStandalone={onCompleteStandalone}
                     onSendCoordinatorPrompt={onSendCoordinatorPrompt}
@@ -1484,53 +1635,117 @@ const BUCKET_DOT: Record<BotTaskBoardBucket, stylex.StyleXStyles> = {
 };
 
 /**
- * One line on what the task is waiting for, so a glance at the board answers
- * "where is this?" without opening the conversation.
+ * Resolves the freshest human-readable update for a task card: structured
+ * WorkItem milestones first, falling back to the latest Bot message or child
+ * completion output from the active conversation before generic defaults.
  */
-function useTaskStatusLine(row: BotTaskBoardRow): string {
+function useTaskStatusLine(
+  row: BotTaskBoardRow,
+  conversationContext: BotTaskConversationContext | null
+): { text: string; isError: boolean } {
   const { t } = useTranslation();
-  const detail = row.pendingAction?.trim() || row.progressNote?.trim() || row.summary?.trim();
+  const latestChatText = conversationContext?.latestText?.trim() || null;
+  const initializingDetail =
+    row.liveStatus?.type === 'initializing' ? row.liveStatus.detail?.trim() || null : null;
+  const hasFailure =
+    row.sendState === 'failed' ||
+    Boolean(row.hasFailedTurn) ||
+    Boolean(conversationContext?.isError);
+
   switch (row.bucket) {
     case 'needsYou':
-      if (row.pendingAction?.trim()) return row.pendingAction.trim();
+      if (row.pendingAction?.trim()) {
+        return { text: row.pendingAction.trim(), isError: false };
+      }
       if (row.isWaitingPermission) {
-        return t('bot.board.statusPermission', 'Waiting for you to approve a request');
+        return {
+          text: t('bot.board.statusPermission', 'Waiting for you to approve a request'),
+          isError: false,
+        };
       }
       if (row.stage === 'proposed') {
-        return t('bot.board.statusProposed', 'Proposed — confirm to start');
+        return {
+          text: t('bot.board.statusProposed', 'Proposed — confirm to start'),
+          isError: false,
+        };
       }
-      return detail || t('bot.board.statusNeedsDecision', 'Waiting for your decision');
+      if (hasFailure) {
+        return {
+          text:
+            latestChatText ||
+            row.progressNote?.trim() ||
+            row.summary?.trim() ||
+            t('bot.board.statusFailed', 'Failed — open the conversation to inspect'),
+          isError: true,
+        };
+      }
+      return {
+        text:
+          row.progressNote?.trim() ||
+          latestChatText ||
+          row.summary?.trim() ||
+          t('bot.board.statusNeedsDecision', 'Waiting for your decision'),
+        isError: false,
+      };
     case 'working':
-      return (
-        row.progressNote?.trim() ||
-        row.summary?.trim() ||
-        t('bot.board.statusWorking', 'Working on it…')
-      );
+      return {
+        text:
+          row.progressNote?.trim() ||
+          initializingDetail ||
+          latestChatText ||
+          row.summary?.trim() ||
+          t('bot.board.statusWorking', 'Working on it…'),
+        isError: false,
+      };
     case 'review':
-      return (
-        row.progressNote?.trim() ||
-        row.summary?.trim() ||
-        t('bot.board.statusReview', 'Done — ready for your review')
-      );
+      if (hasFailure && !row.progressNote?.trim() && !row.summary?.trim()) {
+        return {
+          text:
+            latestChatText ||
+            t('bot.board.statusFailed', 'Failed — open the conversation to inspect'),
+          isError: true,
+        };
+      }
+      return {
+        text:
+          row.progressNote?.trim() ||
+          row.summary?.trim() ||
+          latestChatText ||
+          t('bot.board.statusReview', 'Done — ready for your review'),
+        isError: false,
+      };
     case 'accepted':
-      return row.summary?.trim() || t('bot.board.statusAccepted', 'Accepted');
+      return {
+        text:
+          row.summary?.trim() ||
+          row.progressNote?.trim() ||
+          latestChatText ||
+          t('bot.board.statusAccepted', 'Accepted'),
+        isError: false,
+      };
   }
 }
 
 const ProjectTaskCard = memo(function ProjectTaskCard({
   row,
+  conversationContext,
+  taskContextByKey,
   getSessionHref,
   onOpenSession,
   onOpenPr,
+  onJumpToMessage,
   onAcceptTasks,
   onCompleteStandalone,
   onSendCoordinatorPrompt,
   onPrefillCoordinatorPrompt,
 }: {
   row: BotTaskBoardRow;
+  conversationContext: BotTaskConversationContext | null;
+  taskContextByKey?: ReadonlyMap<string, BotTaskConversationContext> | null;
   getSessionHref: (sessionId: string) => string;
   onOpenSession: (sessionId: string) => void;
   onOpenPr?: (sessionId: string, pr: SessionPullRequestView) => void;
+  onJumpToMessage?: (turnId: string) => void;
   onAcceptTasks?: (sessionIds: readonly string[]) => void;
   onCompleteStandalone?: (workItemId: string) => void;
   onSendCoordinatorPrompt?: (prompt: string) => void;
@@ -1547,17 +1762,12 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
   const taskLabel = taskTag ? `${taskTag} ${title}` : title;
   const relativeTime =
     row.latestMessageAt > 0 ? formatCompactRelativeTime(row.latestMessageAt, now) : null;
-  const statusLine = useTaskStatusLine(row);
+  const { text: statusLine, isError: isStatusError } = useTaskStatusLine(row, conversationContext);
 
   const isProposed = row.stage === 'proposed';
   const primarySessionId =
     row.session?.id ?? row.members[0]?.session.id ?? row.contextSessionId ?? null;
   const taskRefLabel = `${taskLabel} [workItemId=${row.workItemId}]`;
-  const primaryMember =
-    row.members.find((member) => member.session.id === primarySessionId) ?? null;
-  const branchName = primaryMember?.session.branchName?.trim() || null;
-  const diff = primaryMember?.session.diffStats?.allChange ?? null;
-  const hasDiff = Boolean(diff && diff.add + diff.del > 0);
 
   const handleConfirmStart = () => {
     onSendCoordinatorPrompt?.(
@@ -1575,22 +1785,17 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
     );
   };
 
-  const statusGlyph =
-    row.bucket === 'needsYou' ? (
-      <AlertCircle
-        size={12}
-        aria-hidden="true"
-        {...stylex.props(styles.statusIcon, styles.iconWarning)}
-      />
-    ) : row.bucket === 'working' ? (
-      <span {...stylex.props(styles.liveDot)} aria-hidden="true" />
-    ) : row.bucket === 'review' ? (
-      <CheckCircle2
-        size={12}
-        aria-hidden="true"
-        {...stylex.props(styles.statusIcon, styles.iconSuccess)}
-      />
-    ) : null;
+  const statusGlyph = isStatusError ? (
+    <AlertCircle size={12} aria-hidden="true" {...stylex.props(styles.iconDanger)} />
+  ) : row.bucket === 'needsYou' ? (
+    <AlertCircle size={12} aria-hidden="true" {...stylex.props(styles.iconWarning)} />
+  ) : row.bucket === 'working' ? (
+    <span {...stylex.props(styles.liveDot)} aria-hidden="true" />
+  ) : row.bucket === 'review' ? (
+    <CheckCircle2 size={12} aria-hidden="true" {...stylex.props(styles.iconSuccess)} />
+  ) : (
+    <Check size={12} aria-hidden="true" {...stylex.props(styles.iconMuted)} />
+  );
 
   const actions = (
     <>
@@ -1633,21 +1838,22 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
 
   const origin = row.origin ?? null;
   const originTooltip = origin?.detail ? `${origin.label} · ${origin.detail}` : origin?.label;
+  const jumpTurnId = conversationContext?.turnId ?? null;
+  const canJumpToBotMessage = Boolean(jumpTurnId && onJumpToMessage);
 
-  const hasSignals =
+  const hasMetaStrip =
     Boolean(origin) ||
     row.pullRequests.length > 0 ||
-    row.members.length > 1 ||
     row.externalRefs.length > 0 ||
     row.collaborationMode === 'direct' ||
-    Boolean(branchName) ||
-    hasDiff;
+    canJumpToBotMessage;
   const hasActions =
     (isProposed && Boolean(onSendCoordinatorPrompt)) ||
     (!isProposed &&
       row.bucket === 'review' &&
       ((row.members.length > 0 && Boolean(onAcceptTasks)) ||
         (row.isStandalone && Boolean(onCompleteStandalone))));
+  const hasLinkedConversations = row.members.length > 0 || Boolean(row.contextSessionId);
 
   return (
     <article
@@ -1655,103 +1861,296 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
       data-bot-task-board-session-id={primarySessionId ?? undefined}
       {...stylex.props(
         styles.card,
-        primarySessionId !== null && styles.cardOpenable,
-        primarySessionId !== null && row.bucket !== 'accepted' && botSurface.elevatedHover,
         row.bucket === 'needsYou' && botSurface.cardNeedsYouRing,
         row.bucket === 'accepted' && styles.cardAccepted
       )}
     >
-      <span {...stylex.props(styles.markCell)}>
-        {row.bucket === 'accepted' ? (
-          <span {...stylex.props(styles.acceptedMark, botSurface.toneSuccess)}>
-            <Check size={10} aria-hidden="true" />
+      <div {...stylex.props(styles.cardHeader)}>
+        <div {...stylex.props(styles.cardTitleGroup)}>
+          <span {...stylex.props(styles.markCell)}>
+            {row.bucket === 'accepted' ? (
+              <span {...stylex.props(styles.acceptedMark, botSurface.toneSuccess)}>
+                <Check size={10} aria-hidden="true" />
+              </span>
+            ) : row.isStandalone ? (
+              row.bucket === 'needsYou' ? (
+                <Sparkles size={13} aria-hidden="true" {...stylex.props(styles.iconWarning)} />
+              ) : (
+                <Check size={13} aria-hidden="true" {...stylex.props(styles.iconAccent)} />
+              )
+            ) : (
+              <SessionRowStatusIndicator
+                isWorking={row.isWorking}
+                isWaitingPermission={row.isWaitingPermission}
+                hasUnreadMessages={row.hasUnreadMessages}
+                hasFailedTurn={row.hasFailedTurn}
+                sendState={row.sendState}
+              />
+            )}
           </span>
-        ) : row.isStandalone ? (
-          row.bucket === 'needsYou' ? (
-            <Sparkles size={13} aria-hidden="true" {...stylex.props(styles.iconWarning)} />
-          ) : (
-            <Check size={13} aria-hidden="true" {...stylex.props(styles.iconAccent)} />
-          )
-        ) : (
-          <SessionRowStatusIndicator
-            isWorking={row.isWorking}
-            isWaitingPermission={row.isWaitingPermission}
-            hasUnreadMessages={row.hasUnreadMessages}
-            sendState={row.sendState}
-          />
-        )}
-      </span>
+          <div {...stylex.props(styles.titleBody)}>
+            {taskTag ? <span {...stylex.props(styles.taskNumber)}>{taskTag}</span> : null}
+            {primarySessionId ? (
+              <button
+                type="button"
+                title={title}
+                onClick={() => onOpenSession(primarySessionId)}
+                {...stylex.props(
+                  styles.titleButton,
+                  row.bucket === 'accepted' && styles.titleAccepted
+                )}
+              >
+                {title}
+              </button>
+            ) : (
+              <span
+                title={title}
+                {...stylex.props(
+                  styles.titleButton,
+                  styles.titleStatic,
+                  row.bucket === 'accepted' && styles.titleAccepted
+                )}
+              >
+                {title}
+              </span>
+            )}
+          </div>
+        </div>
 
-      <div {...stylex.props(styles.titleCell)}>
-        {taskTag ? <span {...stylex.props(styles.taskNumber)}>{taskTag}</span> : null}
-        <button
-          type="button"
-          title={title}
-          tabIndex={primarySessionId ? 0 : -1}
-          onClick={() => {
-            if (primarySessionId) onOpenSession(primarySessionId);
-          }}
-          {...stylex.props(
-            styles.titleButton,
-            !primarySessionId && styles.titleStatic,
-            row.bucket === 'accepted' && styles.titleAccepted
-          )}
-        >
-          {title}
-        </button>
+        {relativeTime || hasActions ? (
+          <div {...stylex.props(styles.cardHeaderRight)}>
+            {relativeTime ? <span {...stylex.props(styles.timeText)}>{relativeTime}</span> : null}
+            {hasActions ? <div {...stylex.props(styles.actions)}>{actions}</div> : null}
+          </div>
+        ) : null}
       </div>
 
-      <span {...stylex.props(styles.timeCell)}>
-        {relativeTime}
-        {primarySessionId ? (
-          <ChevronRight size={13} aria-hidden="true" {...stylex.props(styles.openHint)} />
-        ) : null}
-      </span>
-
       <div
-        {...stylex.props(styles.statusCell, row.bucket === 'needsYou' && styles.statusNeedsYou)}
+        data-bot-task-board-status=""
+        {...stylex.props(
+          styles.statusBlock,
+          (row.bucket === 'needsYou' || isStatusError) && styles.statusCallout,
+          isStatusError
+            ? botSurface.dangerFill
+            : row.bucket === 'needsYou' && botSurface.warningFill
+        )}
         title={statusLine}
       >
-        {statusGlyph}
+        <span {...stylex.props(styles.statusGlyphSlot)}>{statusGlyph}</span>
         <span {...stylex.props(styles.statusText)}>{statusLine}</span>
       </div>
 
-      <div {...stylex.props(styles.footCell, !hasSignals && !hasActions && styles.footEmpty)}>
-        {hasSignals ? (
-          <div {...stylex.props(styles.signals)}>
-            {origin ? (
-              <span
-                {...stylex.props(styles.signal)}
-                title={originTooltip ?? undefined}
-                data-bot-task-origin={origin.kind}
+      {hasMetaStrip ? (
+        <div {...stylex.props(styles.metaStrip)}>
+          {origin ? (
+            <span
+              {...stylex.props(styles.signal)}
+              title={originTooltip ?? undefined}
+              data-bot-task-origin={origin.kind}
+            >
+              {origin.kind === 'local' ? (
+                <FolderOpen size={11} aria-hidden="true" />
+              ) : origin.kind === 'machine' ? (
+                <Laptop size={11} aria-hidden="true" />
+              ) : (
+                <GitBranch size={11} aria-hidden="true" />
+              )}
+              <span {...stylex.props(styles.originLabel)}>{origin.label}</span>
+            </span>
+          ) : null}
+          {row.pullRequests.length > 0 ? (
+            <BotTaskBoardPrStack row={row} onOpenPr={onOpenPr} />
+          ) : null}
+          {row.collaborationMode === 'direct' ? (
+            <span {...stylex.props(styles.signal)}>
+              <Users size={11} aria-hidden="true" />
+              {t('bot.board.directMode', 'Direct')}
+            </span>
+          ) : null}
+          {row.externalRefs.slice(0, 2).map((ref) => {
+            const refTitle = `${ref.kind}: ${ref.label ?? ref.uri}`;
+            const label = ref.label ?? ref.kind;
+            return isSafeExternalUrl(ref.uri) ? (
+              <a
+                key={ref.uri}
+                href={ref.uri}
+                target="_blank"
+                rel="noreferrer"
+                title={refTitle}
+                onClick={(event) => event.stopPropagation()}
+                {...stylex.props(styles.signal, styles.signalLink)}
               >
-                {origin.kind === 'local' ? (
+                <span>{label}</span>
+                <ExternalLink size={10} aria-hidden="true" />
+              </a>
+            ) : (
+              <span key={ref.uri} title={refTitle} {...stylex.props(styles.signal)}>
+                {label}
+              </span>
+            );
+          })}
+          {canJumpToBotMessage && jumpTurnId && onJumpToMessage ? (
+            <button
+              type="button"
+              data-bot-task-board-jump-turn={jumpTurnId}
+              onClick={() => onJumpToMessage(jumpTurnId)}
+              {...stylex.props(styles.signal, styles.signalButton)}
+            >
+              <CornerDownRight size={11} aria-hidden="true" />
+              <span>{t('bot.needsYouIsland.jumpToMessage', 'Jump to message')}</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {hasLinkedConversations ? (
+        <div {...stylex.props(styles.linkedSection)} data-bot-task-board-linked-conversations="">
+          {row.members.length > 1 ? (
+            <span {...stylex.props(styles.linkedHeader)}>
+              {t('bot.board.linkedConversationsCount', 'Linked conversations ({{count}})', {
+                count: row.members.length,
+              })}
+            </span>
+          ) : null}
+          <div {...stylex.props(styles.linkedList, botSurface.subtleFill)}>
+            {row.members.length > 0 ? (
+              row.members.map((member, index) => {
+                const memberLatest = taskContextByKey?.get(member.session.id)?.latestText?.trim();
+                const latestExcerpt =
+                  row.members.length > 1 && memberLatest && memberLatest !== statusLine
+                    ? memberLatest
+                    : null;
+                return (
+                  <BotTaskBoardMemberRow
+                    key={member.session.id}
+                    member={member}
+                    cardTitle={title}
+                    cardOriginLabel={origin?.label ?? null}
+                    latestExcerpt={latestExcerpt}
+                    isMultiMember={row.members.length > 1}
+                    hasDivider={index > 0}
+                    now={now}
+                    href={getSessionHref(member.session.id)}
+                    onOpen={onOpenSession}
+                  />
+                );
+              })
+            ) : row.contextSessionId ? (
+              <BotTaskBoardContextSessionRow
+                sessionId={row.contextSessionId}
+                href={getSessionHref(row.contextSessionId)}
+                onOpen={onOpenSession}
+              />
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+    </article>
+  );
+});
+
+const BotTaskBoardMemberRow = memo(function BotTaskBoardMemberRow({
+  member,
+  cardTitle,
+  cardOriginLabel,
+  latestExcerpt,
+  isMultiMember,
+  hasDivider,
+  now,
+  href,
+  onOpen,
+}: {
+  member: BotTaskBoardSessionMember;
+  cardTitle: string;
+  cardOriginLabel: string | null;
+  latestExcerpt: string | null;
+  isMultiMember: boolean;
+  hasDivider: boolean;
+  now: Date;
+  href: string;
+  onOpen: (sessionId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    event.stopPropagation();
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    onOpen(member.session.id);
+  };
+
+  const sessionTitle = member.session.title?.trim() || t('sessions.untitled', 'Untitled session');
+  const isRedundantSingleTitle =
+    !isMultiMember && !member.role && sessionTitle.trim() === cardTitle.trim();
+  const branchName = member.session.branchName?.trim() || null;
+  const diff = member.session.diffStats?.allChange ?? null;
+  const hasDiff = Boolean(diff && diff.add + diff.del > 0);
+  const distinctOrigin =
+    isMultiMember && member.origin && member.origin.label !== cardOriginLabel
+      ? member.origin
+      : null;
+  const memberRelTime =
+    isMultiMember && member.latestMessageAt > 0
+      ? formatCompactRelativeTime(member.latestMessageAt, now)
+      : null;
+
+  return (
+    <a
+      href={href}
+      onClick={handleClick}
+      title={latestExcerpt ? `${sessionTitle} — ${latestExcerpt}` : sessionTitle}
+      data-bot-task-board-member-id={member.session.id}
+      {...stylex.props(
+        styles.linkedRow,
+        botSurface.subtleHover,
+        hasDivider && styles.linkedRowDivider
+      )}
+    >
+      <div {...stylex.props(styles.linkedRowContent)}>
+        <div {...stylex.props(styles.linkedRowBody)}>
+          <div {...stylex.props(styles.linkedRowMain)}>
+            <span {...stylex.props(styles.memberMark)}>
+              {isRedundantSingleTitle ? (
+                <MessageSquare size={12} aria-hidden="true" {...stylex.props(styles.iconMuted)} />
+              ) : (
+                <SessionRowStatusIndicator
+                  isWorking={member.isWorking}
+                  isWaitingPermission={member.isWaitingPermission}
+                  hasUnreadMessages={member.hasUnreadMessages}
+                  hasFailedTurn={member.hasFailedTurn}
+                  sendState={member.sendState}
+                />
+              )}
+            </span>
+            {member.role ? <span {...stylex.props(styles.memberRole)}>{member.role}</span> : null}
+            <span
+              {...stylex.props(
+                styles.memberTitle,
+                isRedundantSingleTitle && styles.memberTitleMuted
+              )}
+            >
+              {isRedundantSingleTitle
+                ? t('bot.board.linkedConversation', 'Linked conversation')
+                : sessionTitle}
+            </span>
+          </div>
+
+          <div {...stylex.props(styles.linkedRowMeta)}>
+            {distinctOrigin ? (
+              <span {...stylex.props(styles.memberOrigin)} title={distinctOrigin.label}>
+                {distinctOrigin.kind === 'local' ? (
                   <FolderOpen size={11} aria-hidden="true" />
-                ) : origin.kind === 'machine' ? (
+                ) : distinctOrigin.kind === 'machine' ? (
                   <Laptop size={11} aria-hidden="true" />
                 ) : (
                   <GitBranch size={11} aria-hidden="true" />
                 )}
-                <span {...stylex.props(styles.originLabel)}>{origin.label}</span>
+                <span>{distinctOrigin.label}</span>
               </span>
             ) : null}
-            {row.pullRequests.length > 0 ? (
-              <span {...stylex.props(styles.raise)}>
-                <BotTaskBoardPrStack row={row} onOpenPr={onOpenPr} />
-              </span>
-            ) : null}
-            {row.members.length > 1
-              ? row.members.map((member) => (
-                  <BotTaskBoardMemberChip
-                    key={member.session.id}
-                    member={member}
-                    href={getSessionHref(member.session.id)}
-                    onOpen={onOpenSession}
-                  />
-                ))
-              : null}
             {branchName || hasDiff ? (
-              <span {...stylex.props(styles.signal)} title={branchName ?? undefined}>
+              <span {...stylex.props(styles.branchBadge)} title={branchName ?? undefined}>
                 {branchName ? (
                   <>
                     <GitBranch size={11} aria-hidden="true" />
@@ -1766,48 +2165,28 @@ const ProjectTaskCard = memo(function ProjectTaskCard({
                 ) : null}
               </span>
             ) : null}
-            {row.collaborationMode === 'direct' ? (
-              <span {...stylex.props(styles.signal)}>
-                <Users size={11} aria-hidden="true" />
-                {t('bot.board.directMode', 'Direct')}
+            {memberRelTime ? <span {...stylex.props(styles.timeText)}>{memberRelTime}</span> : null}
+            {isRedundantSingleTitle ? (
+              <span {...stylex.props(styles.openConversationLabel)}>
+                {t('bot.board.openConversation', 'Open')}
               </span>
             ) : null}
-            {row.externalRefs.slice(0, 2).map((ref) => {
-              const title = `${ref.kind}: ${ref.label ?? ref.uri}`;
-              const label = ref.label ?? ref.kind;
-              return isSafeExternalUrl(ref.uri) ? (
-                <a
-                  key={ref.uri}
-                  href={ref.uri}
-                  target="_blank"
-                  rel="noreferrer"
-                  title={title}
-                  onClick={(event) => event.stopPropagation()}
-                  {...stylex.props(styles.signal, styles.signalLink)}
-                >
-                  <span>{label}</span>
-                  <ExternalLink size={10} aria-hidden="true" />
-                </a>
-              ) : (
-                <span key={ref.uri} title={title} {...stylex.props(styles.signal)}>
-                  {label}
-                </span>
-              );
-            })}
           </div>
-        ) : null}
-        {hasActions ? <div {...stylex.props(styles.actions)}>{actions}</div> : null}
+        </div>
+        {latestExcerpt ? <div {...stylex.props(styles.memberExcerpt)}>{latestExcerpt}</div> : null}
       </div>
-    </article>
+
+      <ChevronRight size={13} aria-hidden="true" {...stylex.props(styles.openHint)} />
+    </a>
   );
 });
 
-const BotTaskBoardMemberChip = memo(function BotTaskBoardMemberChip({
-  member,
+const BotTaskBoardContextSessionRow = memo(function BotTaskBoardContextSessionRow({
+  sessionId,
   href,
   onOpen,
 }: {
-  member: BotTaskBoardSessionMember;
+  sessionId: string;
   href: string;
   onOpen: (sessionId: string) => void;
 }) {
@@ -1818,27 +2197,31 @@ const BotTaskBoardMemberChip = memo(function BotTaskBoardMemberChip({
       return;
     }
     event.preventDefault();
-    onOpen(member.session.id);
+    onOpen(sessionId);
   };
-  const title = member.session.title?.trim() || t('sessions.untitled', 'Untitled session');
+  const label = t('bot.board.linkedContextConversation', 'Linked execution conversation');
   return (
     <a
       href={href}
       onClick={handleClick}
-      title={title}
-      data-bot-task-board-member-id={member.session.id}
-      {...stylex.props(styles.memberChip)}
+      title={label}
+      data-bot-task-board-context-session-id={sessionId}
+      {...stylex.props(styles.linkedRow, botSurface.subtleHover)}
     >
-      <span {...stylex.props(styles.memberMark)}>
-        <SessionRowStatusIndicator
-          isWorking={member.isWorking}
-          isWaitingPermission={member.isWaitingPermission}
-          hasUnreadMessages={member.hasUnreadMessages}
-          sendState={member.sendState}
-        />
-      </span>
-      {member.role ? <span {...stylex.props(styles.memberRole)}>{member.role}</span> : null}
-      <span {...stylex.props(styles.memberTitle)}>{title}</span>
+      <div {...stylex.props(styles.linkedRowBody)}>
+        <div {...stylex.props(styles.linkedRowMain)}>
+          <span {...stylex.props(styles.memberMark)}>
+            <MessageSquare size={12} aria-hidden="true" {...stylex.props(styles.iconMuted)} />
+          </span>
+          <span {...stylex.props(styles.memberTitle, styles.memberTitleMuted)}>{label}</span>
+        </div>
+        <div {...stylex.props(styles.linkedRowMeta)}>
+          <span {...stylex.props(styles.openConversationLabel)}>
+            {t('bot.board.openConversation', 'Open')}
+          </span>
+        </div>
+      </div>
+      <ChevronRight size={13} aria-hidden="true" {...stylex.props(styles.openHint)} />
     </a>
   );
 });
