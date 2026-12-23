@@ -47,8 +47,11 @@ local verified ledger for a longer window:
 - **Machine sharing is unchanged.** Another member's execution keeps both the
   15-minute grant and the sharing policy's cache limit.
 
-These windows, and the ordinary 15-minute ledger refresh, are implemented in the Node
-CLI only. The time bounds in this Spec do not cover the Rust daemon yet.
+The Node CLI and the optional Rust daemon both implement these windows and the ordinary
+15-minute ledger refresh. In the Rust daemon, a synced turn, a queued message and a synced
+permission answer follow the window of the device that signed them, and work derived from another
+turn follows the device that signed that root turn. While access cannot be confirmed, a turn waits
+and a permission answer is not applied. A turn offered by RPC is checked again when it starts.
 
 ## Changed bound
 
@@ -105,6 +108,11 @@ allowed while the bridge it needs has already detached.
 - `authority-clock.ts` uses the greater wall/monotonic elapsed time, with no
   one-minute disagreement cutoff. Synthetic coverage includes 30-minute suspend,
   three-minute NTP rollback and exact execution/read expiry boundaries.
+- Rust daemon: `apps/cli-rs/crates/lody-core/src/e2ee/ledger_authority.rs` keeps the windows,
+  `apps/cli-rs/crates/runtime/src/e2ee_authority_gate.rs` is the one gate remote requests pass,
+  and `apps/cli-rs/crates/backend/src/e2ee_ledger_read.rs` holds the outage rule. Its notice is an
+  issue in the daemon state that `lody daemon status --json` prints. The tests beside these files
+  use injected clocks and synthetic ledgers.
 - The notice is a runtime issue shown by `lody daemon status`. Approved for GA as implemented (2026-11-24 owner decision); desktop and mobile UI outage banners are explicitly deferred Post-GA. The desktop sidebar has since gained an offline mark that shows how long this machine can still execute; mobile has none.
 - Executed validation: `apps/cli/tests/e2ee-runtime-execution.test.ts` ("backend outage windows")
   and `apps/cli/tests/lody-fleet-local-catalog.test.ts`, on synthetic ledgers with injected

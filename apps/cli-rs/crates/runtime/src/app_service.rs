@@ -13,6 +13,7 @@ use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
     revoke_preview_candidate_in_workspace,
 };
+use crate::loro_session_runner::OfferAuthority;
 use crate::{
     DaemonRuntime, acp_helpers, code_collab_rpc, machine_agent_config, startup_supervisors,
     ts_schedule_sync_gate,
@@ -597,14 +598,19 @@ impl ApplicationService for DaemonRuntime {
     ) -> PortResult<String> {
         self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
         self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
-        let rpc_verified_e2ee = matches!(caller, VerifiedPrincipal::EncryptedMember { .. });
+        let authority = match caller {
+            VerifiedPrincipal::EncryptedMember {
+                device_pubkey_hex, ..
+            } => OfferAuthority::Device(device_pubkey_hex.clone()),
+            _ => OfferAuthority::Unverified,
+        };
         if let Some(runner) = &self.loro_runner {
             return runner.offer_rpc_turn_with_verification(
                 workspace_id,
                 &session_id.0,
                 turn,
                 input_origin,
-                rpc_verified_e2ee,
+                authority,
             );
         }
         Ok("not-owned".to_string())

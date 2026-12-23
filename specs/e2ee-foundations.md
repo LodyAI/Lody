@@ -453,8 +453,9 @@ clock uncertainty requires revalidation; unrelated content/local work stays usab
 The machine-sharing host performs these reads, caches and execution checks for the CLI;
 product enablement remains separate.
 
-The Node CLI enforces the machine-sharing and execution-freshness rules in this section. These
-guarantees do not cover the optional Rust daemon yet; the rules remain its requirement. See the [proposed sharing decision](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
+The Node CLI enforces the machine-sharing and execution-freshness rules in this section. The
+optional Rust daemon enforces the execution-freshness limits; the other guarantees do not cover
+it yet, and the rules remain its requirement. See the [proposed sharing decision](../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md).
 
 **Derived work (owner approved 2026-11-24).** On 2026-10-31 the owner chose to restore
 work that a shared member's turn derives through the machine (child Sessions, chat,
@@ -494,7 +495,7 @@ never wait on network under a global account lock. Restart discards this grant
 and requires online authenticated revalidation before new remote execution.
 Use the greater wall/monotonic elapsed time, as specified in the outage decision;
 suspend or a wall-clock correction alone does not invalidate the live cache.
-The Node CLI implements this window; it does not cover the optional Rust daemon yet.
+The Node CLI and the optional Rust daemon implement this window.
 Retained verified-history checkpoints, ledger checkpoint records and journal
 timestamps cannot restore execution freshness.
 Offline documents/editing and retained results remain available; expired freshness

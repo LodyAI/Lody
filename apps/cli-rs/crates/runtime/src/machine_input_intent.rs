@@ -45,6 +45,22 @@ pub(crate) enum TurnAuthDecision {
 }
 
 impl TurnAuthDecision {
+    fn from_failure(failure: MachineAuthFailure) -> Self {
+        match failure {
+            MachineAuthFailure::Unavailable => Self::PendingEvidence,
+            MachineAuthFailure::MachineNotShared => {
+                Self::refused("e2ee_machine_not_shared", E2EE_REFUSAL_MACHINE_NOT_SHARED)
+            }
+            MachineAuthFailure::MachineNotMember => {
+                Self::refused("e2ee_machine_not_member", E2EE_REFUSAL_MACHINE_NOT_MEMBER)
+            }
+            MachineAuthFailure::SenderNotAuthorized => Self::refused(
+                "e2ee_sender_not_authorized",
+                E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
+            ),
+        }
+    }
+
     fn refused(code: &'static str, message: &'static str) -> Self {
         Self::Refused { code, message }
     }
@@ -362,16 +378,22 @@ async fn authorize_device_for_targets(
     device: &E2eeLedgerDeviceRecord,
     local_project_ids: &[LocalProjectId],
 ) -> PortResult<MachineExecutionAllowReason> {
+    let genesis = hex::encode(trust_state.genesis);
+    // Boxed so that the futures of every session command do not grow with the gate's state.
+    let authorize = |project| {
+        Box::pin(gateway.authorize_schedule_signer(
+            workspace_id,
+            &genesis,
+            &device.device_id,
+            project,
+        ))
+    };
     if local_project_ids.is_empty() {
-        return gateway
-            .authorize_schedule_signer(workspace_id, trust_state, device, None)
-            .await;
+        return authorize(None).await;
     }
     let mut reason = MachineExecutionAllowReason::Owner;
     for project_id in local_project_ids {
-        let project_reason = gateway
-            .authorize_schedule_signer(workspace_id, trust_state, device, Some(project_id))
-            .await?;
+        let project_reason = authorize(Some(project_id)).await?;
         if !matches!(project_reason, MachineExecutionAllowReason::Owner) {
             reason = project_reason;
         }
@@ -847,7 +869,7 @@ pub(crate) async fn verify_synced_turn_intent(
 
     let touched_projects =
         extract_touched_local_project_ids(meta_fields, turn_entry.get("inputConfig"));
-    match authorize_device_for_targets_typed(
+    if let Err(failure) = authorize_device_for_targets_typed(
         gateway,
         workspace_id,
         &trust_state,
@@ -856,26 +878,7 @@ pub(crate) async fn verify_synced_turn_intent(
     )
     .await
     {
-        Ok(_) => {}
-        Err(MachineAuthFailure::Unavailable) => return TurnAuthDecision::PendingEvidence,
-        Err(MachineAuthFailure::MachineNotShared) => {
-            return TurnAuthDecision::refused(
-                "e2ee_machine_not_shared",
-                E2EE_REFUSAL_MACHINE_NOT_SHARED,
-            );
-        }
-        Err(MachineAuthFailure::MachineNotMember) => {
-            return TurnAuthDecision::refused(
-                "e2ee_machine_not_member",
-                E2EE_REFUSAL_MACHINE_NOT_MEMBER,
-            );
-        }
-        Err(MachineAuthFailure::SenderNotAuthorized) => {
-            return TurnAuthDecision::refused(
-                "e2ee_sender_not_authorized",
-                E2EE_REFUSAL_SENDER_NOT_AUTHORIZED,
-            );
-        }
+        return TurnAuthDecision::from_failure(failure);
     }
 
     let verified_requester = authority_device.user_id.0.clone();
@@ -883,6 +886,33 @@ pub(crate) async fn verify_synced_turn_intent(
     TurnAuthDecision::Authorized {
         requester_user_id: verified_requester,
         signed_input: Some(signed_input),
+    }
+}
+
+/// Admits again, as it starts, a turn whose sender's device the gateway admitted when the
+/// turn was offered. The offer may have waited past the limit or a revocation.
+pub(crate) async fn verify_offered_turn(
+    gateway: &E2eeRemoteRpcGateway,
+    workspace_id: &WorkspaceId,
+    device_id_hex: &str,
+    requester_user_id: String,
+) -> TurnAuthDecision {
+    let mut device_id = [0; 32];
+    let Ok(Some(trust_state)) = gateway.trust_port().workspace_trust(workspace_id) else {
+        return TurnAuthDecision::PendingEvidence;
+    };
+    if hex::decode_to_slice(device_id_hex, &mut device_id).is_err() {
+        return TurnAuthDecision::from_failure(MachineAuthFailure::SenderNotAuthorized);
+    }
+    match gateway
+        .admit_turn_sender(workspace_id, &trust_state, &device_id)
+        .await
+    {
+        Ok(_) => TurnAuthDecision::Authorized {
+            requester_user_id,
+            signed_input: None,
+        },
+        Err(failure) => TurnAuthDecision::from_failure(failure),
     }
 }
 

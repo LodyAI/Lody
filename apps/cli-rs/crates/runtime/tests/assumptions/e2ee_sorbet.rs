@@ -368,16 +368,16 @@ impl SorbetControlPort for RecordingSorbetControl {
     }
 }
 
-struct DeviceKeys {
-    seed: [u8; 32],
-    device_id: [u8; 32],
-    signing_pk: Vec<u8>,
+pub(super) struct DeviceKeys {
+    pub(super) seed: [u8; 32],
+    pub(super) device_id: [u8; 32],
+    pub(super) signing_pk: Vec<u8>,
     ctrl_pk: Vec<u8>,
     enc_pk: Vec<u8>,
     tr_pk: Vec<u8>,
 }
 
-fn derive_keys(base: u8) -> DeviceKeys {
+pub(super) fn derive_keys(base: u8) -> DeviceKeys {
     let profile = ProtocolProfile::lody_v1();
     let seed = [base; 32];
     let enc_seed = [base.wrapping_add(0x40); 32];
@@ -435,7 +435,7 @@ fn sign_intent_for_rpc(
         .expect("encode intent base64url")
 }
 
-fn build_signed_machine_sharing_version(
+pub(super) fn build_signed_machine_sharing_version(
     owner_keys: &DeviceKeys,
     scope: &MachineSharingScope,
     revision: u64,

@@ -19,11 +19,24 @@ use std::sync::Arc;
 const OFFER_LIFETIME_MS: u64 = 10 * 60_000;
 const MAX_TRACKED_TURNS_PER_SESSION: usize = 256;
 
+/// On whose authority an offered turn runs before its signed row has synced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OfferAuthority {
+    /// Nobody checked the sender: in an encrypted workspace the signed row decides.
+    Unverified,
+    /// Someone on this machine, or the daemon's own goal continuation.
+    Local,
+    /// A device the encrypted gateway admitted when the offer arrived. It is admitted again
+    /// when the turn starts, because an offer can wait behind a running turn.
+    Device(String),
+}
+
+#[derive(Clone)]
 pub(super) struct RpcOffer {
-    turn: LoroPendingUserTurn,
+    pub(super) turn: LoroPendingUserTurn,
     expires_at: u64,
     accept_seq: u64,
-    rpc_verified_e2ee: bool,
+    pub(super) authority: OfferAuthority,
 }
 
 pub(super) type RpcPendingTurnMap = BTreeMap<(String, String), VecDeque<RpcOffer>>;
@@ -882,7 +895,7 @@ impl LoroSessionRunner {
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
-    ) -> PortResult<Option<(LoroPendingUserTurn, bool)>> {
+    ) -> PortResult<Option<RpcOffer>> {
         let key = (workspace_id.0.clone(), session_id.to_owned());
         loop {
             let Some((id, expires_at)) = self
@@ -964,9 +977,23 @@ impl LoroSessionRunner {
                     }
                     continue;
                 }
-                return Ok(Some((offer.turn, offer.rpc_verified_e2ee)));
+                return Ok(Some(offer));
             }
         }
+    }
+
+    /// Puts back an offer whose sender nobody could confirm. It still lapses on time.
+    pub(super) fn return_rpc_offer(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        offer: RpcOffer,
+    ) {
+        self.rpc_pending_turns
+            .lock()
+            .entry((workspace_id.0.clone(), session_id.to_owned()))
+            .or_default()
+            .push_front(offer);
     }
 
     pub(crate) fn unpause_session_inbox(&self, workspace_id: &WorkspaceId, session_id: &str) {
@@ -996,7 +1023,13 @@ impl LoroSessionRunner {
         session_id: &str,
         turn: LoroPendingUserTurn,
     ) -> PortResult<String> {
-        self.offer_rpc_turn_with_verification(workspace_id, session_id, turn, None, false)
+        self.offer_rpc_turn_with_verification(
+            workspace_id,
+            session_id,
+            turn,
+            None,
+            OfferAuthority::Unverified,
+        )
     }
 
     pub(crate) fn offer_rpc_turn_with_verification(
@@ -1005,7 +1038,7 @@ impl LoroSessionRunner {
         session_id: &str,
         turn: LoroPendingUserTurn,
         input_origin: Option<&str>,
-        rpc_verified_e2ee: bool,
+        authority: OfferAuthority,
     ) -> PortResult<String> {
         self.note_known_workspace(workspace_id);
         if self.shutdown_token.is_cancelled() {
@@ -1064,7 +1097,7 @@ impl LoroSessionRunner {
                             turn,
                             expires_at: now.saturating_add(OFFER_LIFETIME_MS),
                             accept_seq,
-                            rpc_verified_e2ee,
+                            authority,
                         });
                         "accepted"
                     }

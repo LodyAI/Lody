@@ -153,7 +153,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
             Some(&authorized.requester_transport_key_hex),
             authorized.workflow_grant_signature.as_deref(),
             authorized.plugin_scope_grant.clone(),
-            authorized.trust_port().cloned(),
+            Some(Arc::clone(authorized.trust_port())),
             workspace_id,
             method,
             params,

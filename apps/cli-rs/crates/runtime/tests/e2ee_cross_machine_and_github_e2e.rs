@@ -5,6 +5,7 @@ use lody_app::{
     AppCommand, AppResponse, ApplicationService, LocalE2eeControlPort, McpChatRequest,
     McpCreateRequest, McpOperationCancelRequest, McpOrchestrationOutcome, RemoteE2eeRpcEnvelope,
 };
+use lody_core::e2ee::ledger_authority::{LatestReadOutcome, LedgerAuthority};
 use lody_core::{
     ExecutionIntentSubject, IntentKind, MACHINE_SHARING_V4_DOMAIN, MACHINE_SHARING_V4_VERSION,
     MachineSharingOuterEnvelope, MachineSharingPolicyBody, MachineSharingReadHeadReply,
@@ -1510,14 +1511,33 @@ struct MockLedgerSource {
     snapshot: RwLock<Option<VerifiedLedgerSnapshot>>,
     machine_device: DeviceKeys,
     head_reply: RwLock<Option<MachineSharingReadHeadReply>>,
+    authority: Arc<LedgerAuthority>,
 }
 
+#[async_trait]
 impl VerifiedLedgerSnapshotSource for MockLedgerSource {
     fn read_verified_snapshot(
         &self,
         _ws: &WorkspaceId,
     ) -> PortResult<Option<VerifiedLedgerSnapshot>> {
         Ok(self.snapshot.read().clone())
+    }
+
+    fn ledger_authority(&self) -> Arc<LedgerAuthority> {
+        Arc::clone(&self.authority)
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        let genesis = self
+            .snapshot
+            .read()
+            .as_ref()
+            .expect("snapshot")
+            .ledger
+            .genesis();
+        let read = self.authority.begin_read(workspace_id, genesis);
+        self.authority
+            .finish_read(read, LatestReadOutcome::Confirmed);
     }
 }
 
@@ -1591,6 +1611,12 @@ struct RevocableTrustWrapper {
 
 #[async_trait]
 impl E2eeWorkspaceTrustPort for RevocableTrustWrapper {
+    fn ledger_authority(&self) -> Option<Arc<LedgerAuthority>> {
+        self.inner.ledger_authority()
+    }
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        self.inner.read_latest_ledger(workspace_id).await;
+    }
     fn workspace_trust(
         &self,
         workspace_id: &WorkspaceId,
@@ -1970,6 +1996,9 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
         })),
         machine_device: owner_machine,
         head_reply: RwLock::new(Some(caller_sharing_head)),
+        authority: Arc::new(LedgerAuthority::new(Arc::new(
+            lody_runtime::SystemClock::new(),
+        ))),
     });
     let caller_trust: Arc<dyn E2eeWorkspaceTrustPort> = Arc::new(LedgerE2eeWorkspaceTrust::new(
         caller_mid.clone(),
@@ -2000,6 +2029,9 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
         })),
         machine_device: remote_machine_dev,
         head_reply: RwLock::new(Some(sharing_head)),
+        authority: Arc::new(LedgerAuthority::new(Arc::new(
+            lody_runtime::SystemClock::new(),
+        ))),
     });
     let base_remote_trust = Arc::new(LedgerE2eeWorkspaceTrust::new(
         remote_mid.clone(),

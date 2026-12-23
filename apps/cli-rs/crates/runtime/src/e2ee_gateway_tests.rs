@@ -15,9 +15,9 @@ use loro_e2ee_core::pq_sig::{
 use loro_e2ee_core::xwing_hpke::derive_public_key as xwing_derive_pk;
 use sha2::{Digest, Sha256};
 
-struct TestKeys {
+pub(super) struct TestKeys {
     seed: [u8; 32],
-    device_id: [u8; 32],
+    pub(super) device_id: [u8; 32],
     signing_pk: Vec<u8>,
     ctrl_pk: Vec<u8>,
     enc_pk: Vec<u8>,
@@ -81,21 +81,22 @@ fn build_policy_envelope(
     }
 }
 
-struct TestContext {
+pub(super) struct TestContext {
+    pub(super) clock: Arc<VirtualClock>,
     _tmp: tempfile::TempDir,
-    gateway: E2eeRemoteRpcGateway,
-    trust: Arc<InMemoryE2eeWorkspaceTrust>,
-    ws: WorkspaceId,
-    machine: MachineId,
-    genesis: [u8; 32],
-    owner_mem: String,
-    generation: String,
-    owner: TestKeys,
-    member: TestKeys,
+    pub(super) gateway: E2eeRemoteRpcGateway,
+    pub(super) trust: Arc<InMemoryE2eeWorkspaceTrust>,
+    pub(super) ws: WorkspaceId,
+    pub(super) machine: MachineId,
+    pub(super) genesis: [u8; 32],
+    pub(super) owner_mem: String,
+    pub(super) generation: String,
+    pub(super) owner: TestKeys,
+    pub(super) member: TestKeys,
     ledger_head: [u8; 32],
 }
 
-fn setup_gateway() -> TestContext {
+pub(super) fn setup_gateway() -> TestContext {
     let ws = WorkspaceId("ws-gw-test".to_string());
     let machine = MachineId("m-gw-test".to_string());
     let genesis = [0x11u8; 32];
@@ -112,7 +113,9 @@ fn setup_gateway() -> TestContext {
         .expect("configure workspace e2ee");
     let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
 
-    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+    let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let clock: Arc<dyn ClockPort> = Arc::clone(&virtual_clock) as _;
+    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::with_clock(Arc::clone(&clock)));
     trust.set_workspace_trust(E2eeWorkspaceTrustState {
         workspace_id: ws.clone(),
         genesis,
@@ -168,7 +171,6 @@ fn setup_gateway() -> TestContext {
         .expect("save sorbet config in owner private store");
     assert_eq!(save_res["ok"], true, "save sorbet config: {save_res}");
 
-    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
     let data_plane = Arc::new(RwLock::new(Some(hub as Arc<dyn DataPlaneSyncPort>)));
     let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
     let push_sink = Arc::new(RwLock::new(None));
@@ -190,6 +192,7 @@ fn setup_gateway() -> TestContext {
     );
     TestContext {
         _tmp: tmp,
+        clock: virtual_clock,
         gateway,
         trust,
         ws,
@@ -203,7 +206,7 @@ fn setup_gateway() -> TestContext {
     }
 }
 
-fn publish_active_v4(
+pub(super) fn publish_active_v4(
     ctx: &TestContext,
     scope: &MachineSharingScope,
     shared_with_team: bool,

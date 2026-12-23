@@ -15,6 +15,7 @@ use lody_backend::{
     LocalFsE2eeWipeFence, ServerProfile, WorkspaceAccessRpcTokenSource, load_server_bearer_token,
     load_server_profile,
 };
+use lody_core::e2ee::ledger_authority::LedgerAuthority;
 use lody_core::e2ee::rpc_secret::{
     E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
     E2eeRpcLane, e2ee_code_collab_v3_response_envelope_bytes,
@@ -1095,7 +1096,16 @@ impl ControllerLedgerTrustAdapter {
     }
 }
 
+#[async_trait]
 impl VerifiedLedgerSnapshotSource for ControllerLedgerTrustAdapter {
+    fn ledger_authority(&self) -> Arc<LedgerAuthority> {
+        Arc::clone(self.controller.ledger_authority())
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        self.controller.read_latest_ledger(&workspace_id.0).await;
+    }
+
     fn read_verified_snapshot(
         &self,
         workspace_id: &WorkspaceId,

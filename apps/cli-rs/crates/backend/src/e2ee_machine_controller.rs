@@ -6,6 +6,8 @@
 
 #[path = "e2ee_machine_controller_at_rest.rs"]
 mod at_rest;
+#[path = "e2ee_machine_controller_authority.rs"]
+mod authority;
 #[path = "e2ee_machine_controller_pairing.rs"]
 mod pairing;
 #[path = "e2ee_machine_controller_recovery.rs"]
@@ -31,6 +33,7 @@ use crate::e2ee_mount_fsm::{
 };
 use async_trait::async_trait;
 use lody_core::ServerProfile;
+use lody_core::e2ee::ledger_authority::LedgerAuthority;
 #[cfg(feature = "dev-custody")]
 use lody_core::e2ee::machine_custody::DeterministicDevCustody;
 use lody_core::e2ee::machine_custody::{
@@ -581,6 +584,7 @@ pub struct E2eeMachineLifecycleController {
     pub(super) plugin_custody_hook: RwLock<Option<Arc<dyn E2eePluginCustodyHook>>>,
     state_tx: watch::Sender<u64>,
     _state_rx: watch::Receiver<u64>,
+    ledger_authority: Arc<LedgerAuthority>,
 }
 
 impl fmt::Debug for E2eeMachineLifecycleController {
@@ -614,6 +618,7 @@ impl E2eeMachineLifecycleController {
         let cli_token = RwLock::new(sanitize_secret(cfg.cli_token.as_deref()));
         let (state_tx, state_rx) = watch::channel(0_u64);
         let ctrl = Self {
+            ledger_authority: Arc::new(LedgerAuthority::new(Arc::clone(&cfg.clock))),
             cfg,
             machine_backend,
             auth_token,
@@ -674,14 +679,6 @@ impl E2eeMachineLifecycleController {
 
     fn bump_state_watch(&self) {
         self.state_tx.send_modify(|v| *v = v.wrapping_add(1));
-    }
-
-    fn workspace_lock(&self, workspace_id: &str) -> Arc<AsyncMutex<()>> {
-        let mut guard = self.ws_locks.lock();
-        guard
-            .entry(workspace_id.to_string())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
     }
 
     /// Returns the current pure mount state of `workspace_id`.
@@ -1862,9 +1859,8 @@ impl E2eeMachineLifecycleController {
             return Ok(next);
         }
 
-        let sync_mono = self.cfg.clock.now_monotonic_ms().as_u64();
-        match runtime.sync_ledger().await {
-            Ok(_snap) => self.record_authority_confirmed(workspace_id, sync_mono),
+        match self.read_ledger_recorded(&slot).await {
+            Ok(()) => {}
             Err(RuntimeError::UpgradeRequired { .. }) => {
                 return self.handle_upgrade_halt(&slot, &runtime).await;
             }
@@ -2510,6 +2506,7 @@ impl E2eeMachineLifecycleController {
                 "isFailClosed": guard.mount_state.is_fail_closed(),
                 "writeGraceDeadlineMs": guard.write_grace_deadline_ms,
                 "hasRetainedBinding": has_retained_binding,
+                "accessUnconfirmed": self.is_access_unconfirmed(ws_id),
             }));
         }
         for (ws_id, rec) in self.incompatible_workspaces.read().iter() {
