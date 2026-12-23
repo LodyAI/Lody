@@ -98,17 +98,27 @@ describe('KeyboardShortcutsSetting session range and row interactions', () => {
   let container: HTMLDivElement;
   let RealKeyboardShortcutsSetting: typeof import('../src/components/settings/keyboard-shortcuts-setting').KeyboardShortcutsSetting;
   let commandRegistry: typeof import('../src/lib/commands').commands;
+  let resetPlatformCache: typeof import('../src/lib/commands/platform').__resetPlatformCacheForTests;
+  let isMacPlatform: typeof import('../src/lib/commands').isMac;
 
   beforeAll(async () => {
-    const [{ initI18n }, { commands }, { KeyboardShortcutsSetting }] = await Promise.all([
+    const [
+      { initI18n },
+      { commands, isMac },
+      { __resetPlatformCacheForTests },
+      { KeyboardShortcutsSetting },
+    ] = await Promise.all([
       import('../src/i18n'),
       import('../src/lib/commands'),
+      import('../src/lib/commands/platform'),
       vi.importActual<typeof import('../src/components/settings/keyboard-shortcuts-setting')>(
         '../src/components/settings/keyboard-shortcuts-setting'
       ),
     ]);
     await initI18n('en');
     commandRegistry = commands;
+    isMacPlatform = isMac;
+    resetPlatformCache = __resetPlatformCacheForTests;
     RealKeyboardShortcutsSetting = KeyboardShortcutsSetting;
   }, 15_000);
 
@@ -226,7 +236,7 @@ describe('KeyboardShortcutsSetting session range and row interactions', () => {
     }
   });
 
-  it('enters and exits recording mode cleanly on Escape without losing row structure', async () => {
+  it('enters and exits recording mode cleanly on Escape while preserving button focus', async () => {
     const unregister = commandRegistry.register({
       id: 'palette.toggle',
       title: 'Open Command Palette',
@@ -241,16 +251,142 @@ describe('KeyboardShortcutsSetting session range and row interactions', () => {
         'button[title="Click to record a new shortcut"]'
       );
       expect(editButton).not.toBeNull();
+      editButton!.focus();
 
       await act(async () => editButton!.click());
       expect(container.textContent).toContain('Press keys…');
+      expect(document.activeElement).toBe(editButton);
 
       await act(async () => {
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
       });
       expect(container.textContent).not.toContain('Press keys…');
+      expect(document.activeElement).toBe(editButton);
     } finally {
       unregister();
+    }
+  });
+
+  it('clears the override when re-recording a letter shortcut back to its default and offers inline reset when no default exists', async () => {
+    const unregisters = [
+      commandRegistry.register({
+        id: 'sidebar.toggle',
+        title: 'Toggle Sidebar',
+        category: 'View',
+        keybindings: ['Mod+b'],
+        run: () => {},
+      }),
+      commandRegistry.register({
+        id: 'app.cycleTheme',
+        title: 'Cycle Theme',
+        category: 'View',
+        keybindings: [],
+        run: () => {},
+      }),
+    ];
+    try {
+      // Simulate a case-normalized binding (`Mod+B` vs lowercase default `Mod+b`)
+      // and a user binding added to a command with no default binding.
+      commandRegistry.setUserKeybindings('sidebar.toggle', ['Mod+B']);
+      commandRegistry.setUserKeybindings('app.cycleTheme', ['Alt+T']);
+
+      await act(async () => root.render(createElement(RealKeyboardShortcutsSetting)));
+
+      // `Mod+B` matches default `Mod+b` canonically, so Toggle Sidebar must not
+      // show a contradictory "Default: ... · Reset" helper.
+      const resetButtons = [
+        ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="Reset to default"]'),
+      ];
+      expect(resetButtons).toHaveLength(1);
+      expect(container.textContent).toContain('No default');
+
+      // Clicking Reset on Cycle Theme clears its override back to Unbound.
+      await act(async () => resetButtons[0]!.click());
+      expect(commandRegistry.hasUserOverride('app.cycleTheme')).toBe(false);
+      expect(container.querySelector('button[aria-label="Reset to default"]')).toBeNull();
+
+      // Re-recording Toggle Sidebar back to its default clears the stored override.
+      await act(async () => {
+        commandRegistry.setUserKeybindings('sidebar.toggle', ['Alt+B']);
+      });
+      expect(commandRegistry.hasUserOverride('sidebar.toggle')).toBe(true);
+
+      const editButtons = [
+        ...container.querySelectorAll<HTMLButtonElement>(
+          'button[title="Click to record a new shortcut"]'
+        ),
+      ];
+      const useMeta = isMacPlatform();
+      await act(async () => editButtons[0]!.click());
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'b',
+            code: 'KeyB',
+            metaKey: useMeta,
+            ctrlKey: !useMeta,
+            bubbles: true,
+          })
+        );
+        window.dispatchEvent(
+          new KeyboardEvent('keyup', {
+            key: useMeta ? 'Meta' : 'Control',
+            code: useMeta ? 'MetaLeft' : 'ControlLeft',
+            metaKey: false,
+            ctrlKey: false,
+            bubbles: true,
+          })
+        );
+      });
+      expect(commandRegistry.hasUserOverride('sidebar.toggle')).toBe(false);
+    } finally {
+      await act(async () => {
+        for (const unregister of unregisters) unregister();
+      });
+    }
+  });
+
+  it('surfaces IPC conflict errors when resetting a global shortcut fails', async () => {
+    const previousElectron = window.__LODY_ELECTRON__;
+    const previousIpc = window.ipc;
+    window.__LODY_ELECTRON__ = true;
+    resetPlatformCache();
+    window.ipc = {
+      invoke: async (channel: string) => {
+        if (channel === 'app.getGlobalShortcuts') {
+          return [
+            {
+              id: 'app.focus',
+              binding: 'Alt+Shift+L',
+              defaultBinding: 'Mod+Shift+l',
+            },
+          ];
+        }
+        if (channel === 'app.setGlobalShortcut') {
+          return { ok: false, error: 'conflict' };
+        }
+        if (channel === 'app.setGlobalShortcutsSuspended') return undefined;
+        return undefined;
+      },
+      on: () => () => {},
+      send: () => {},
+    };
+    try {
+      await act(async () => root.render(createElement(RealKeyboardShortcutsSetting)));
+
+      const resetButton = container.querySelector<HTMLButtonElement>(
+        'button[aria-label="Reset to default"]'
+      );
+      expect(resetButton).not.toBeNull();
+
+      await act(async () => resetButton!.click());
+      expect(container.textContent).toContain(
+        'That combo is already taken by the system or another app'
+      );
+    } finally {
+      window.__LODY_ELECTRON__ = previousElectron;
+      window.ipc = previousIpc;
+      resetPlatformCache();
     }
   });
 });

@@ -2,6 +2,11 @@ import type { Meta, StoryObj } from '@storybook/react';
 import { useEffect, useMemo, useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
+import {
+  GLOBAL_SHORTCUT_DEFAULTS,
+  type GlobalShortcutId,
+  type SetGlobalShortcutInput,
+} from '@lody/shared';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { KeyboardShortcutsSetting } from '@/components/settings/keyboard-shortcuts-setting';
@@ -9,39 +14,10 @@ import { settingsFlat } from '@/components/settings/material.stylex';
 import { SettingsPaneHeaderProvider } from '@/components/settings/settings-page-header';
 import { settingsSurface as surface } from '@/components/settings/surface';
 import { settingsType as type } from '@/components/settings/type.stylex';
-import { commands, type Command } from '@/lib/commands';
+import { commands, registerBuiltInCommands, unregisterBuiltInCommands } from '@/lib/commands';
+import { __resetPlatformCacheForTests } from '@/lib/commands/platform';
 import { productDarkPalette, productLightPalette } from '@/lib/vscode-theme/lody-ui-palette.stylex';
 import { useResolvedTheme } from '@/theme-provider';
-
-if (typeof window !== 'undefined') {
-  window.__LODY_ELECTRON__ = true;
-  let appFocusBinding: string | null = 'Ctrl+Alt+l';
-  window.ipc = {
-    invoke: async (channel, ...args) => {
-      if (channel === 'app.getGlobalShortcuts') {
-        return [
-          {
-            id: 'app.focus',
-            binding: appFocusBinding,
-            defaultBinding: 'Ctrl+Alt+l',
-          },
-        ];
-      }
-      if (channel === 'app.setGlobalShortcut') {
-        const input = args[0] as { id: string; binding: string | null };
-        if (input.id === 'app.focus') {
-          appFocusBinding = input.binding;
-          return { ok: true, binding: appFocusBinding };
-        }
-        return { ok: false, error: 'invalid' };
-      }
-      if (channel === 'app.setGlobalShortcutsSuspended') return undefined;
-      throw new Error(`unexpected invoke ${channel}`);
-    },
-    on: () => () => {},
-    send: () => {},
-  };
-}
 
 const styles = stylex.create({
   pane: {
@@ -77,194 +53,6 @@ const styles = stylex.create({
   },
 });
 
-const DESKTOP_SHORTCUT_FIXTURES: Array<Omit<Command, 'run'>> = [
-  {
-    id: 'nav.back',
-    titleKey: 'commands.nav.back',
-    title: 'Back',
-    category: 'Navigation',
-    keybindings: ['Mod+['],
-  },
-  {
-    id: 'nav.forward',
-    titleKey: 'commands.nav.forward',
-    title: 'Forward',
-    category: 'Navigation',
-    keybindings: ['Mod+]'],
-  },
-  {
-    id: 'today.open',
-    titleKey: 'commands.today.open',
-    title: 'Open Today',
-    category: 'Navigation',
-    keybindings: ['Mod+Shift+d'],
-  },
-  {
-    id: 'session.nextTab',
-    titleKey: 'commands.session.nextTab',
-    title: 'Switch to Next Tab',
-    category: 'Navigation',
-    keybindings: ['Mod+Shift+.'],
-  },
-  {
-    id: 'session.previousTab',
-    titleKey: 'commands.session.previousTab',
-    title: 'Switch to Previous Tab',
-    category: 'Navigation',
-    keybindings: ['Mod+Shift+,'],
-  },
-  {
-    id: 'session.previousVisible',
-    titleKey: 'commands.session.previousVisible',
-    title: 'Switch to Previous Session',
-    category: 'Navigation',
-    keybindings: ['Mod+Shift+['],
-  },
-  {
-    id: 'session.nextVisible',
-    titleKey: 'commands.session.nextVisible',
-    title: 'Switch to Next Session',
-    category: 'Navigation',
-    keybindings: ['Mod+Shift+]'],
-  },
-  ...Array.from({ length: 9 }, (_, index) => {
-    const slot = index + 1;
-    return {
-      id: `session.switchToVisible${slot}`,
-      titleKey: `commands.session.switchToVisible${slot}`,
-      title: `Switch to Session ${slot}`,
-      category: 'Navigation' as const,
-      keybindings: [`Mod+${slot}`],
-    };
-  }),
-  {
-    id: 'session.new',
-    titleKey: 'commands.session.new',
-    title: 'New Chat',
-    category: 'Session',
-    keybindings: ['Mod+n'],
-  },
-  {
-    id: 'session.archiveCurrent',
-    titleKey: 'commands.session.archiveCurrent',
-    title: 'Archive Current Chat',
-    category: 'Session',
-    keybindings: ['Mod+Alt+a'],
-  },
-  {
-    id: 'session.toggleCurrentPinned',
-    titleKey: 'commands.session.toggleCurrentPinned',
-    title: 'Toggle Current Chat Pinned',
-    category: 'Session',
-    keybindings: ['Mod+Alt+p'],
-  },
-  {
-    id: 'session.searchCurrent',
-    titleKey: 'commands.session.searchCurrent',
-    title: 'Find in Current Chat',
-    category: 'Session',
-    keybindings: ['Mod+f'],
-  },
-  {
-    id: 'session.renameCurrent',
-    titleKey: 'commands.session.renameCurrent',
-    title: 'Rename Current Chat',
-    category: 'Session',
-    keybindings: ['F2'],
-  },
-  {
-    id: 'session.cycleMode',
-    titleKey: 'commands.session.cycleMode',
-    title: 'Cycle Agent Mode',
-    category: 'Session',
-    keybindings: ['Shift+Tab'],
-  },
-  {
-    id: 'session.cycleProvider',
-    titleKey: 'commands.session.cycleProvider',
-    title: 'Cycle ACP Provider',
-    category: 'Session',
-    keybindings: [],
-  },
-  {
-    id: 'session.cycleModel',
-    titleKey: 'commands.session.cycleModel',
-    title: 'Cycle Model',
-    category: 'Session',
-    keybindings: [],
-  },
-  {
-    id: 'session.togglePlan',
-    titleKey: 'commands.session.togglePlan',
-    title: 'Toggle Plan Mode',
-    category: 'Session',
-    keybindings: ['Alt+Shift+p'],
-  },
-  {
-    id: 'session.focusInput',
-    titleKey: 'commands.session.focusInput',
-    title: 'Focus Current Input',
-    category: 'Editor',
-    keybindings: ['Mod+l'],
-  },
-  {
-    id: 'session.openSlashHub',
-    titleKey: 'commands.session.openSlashHub',
-    title: 'Open Slash Command Hub',
-    category: 'Editor',
-    keybindings: ['/'],
-  },
-  {
-    id: 'session.saveCurrentFile',
-    titleKey: 'commands.session.saveCurrentFile',
-    title: 'Save Current File',
-    category: 'Editor',
-    keybindings: ['Mod+s'],
-  },
-  {
-    id: 'palette.toggle',
-    titleKey: 'commands.palette.toggle',
-    title: 'Open Command Palette',
-    category: 'View',
-    keybindings: ['Mod+k'],
-  },
-  {
-    id: 'app.cycleTheme',
-    titleKey: 'commands.app.cycleTheme',
-    title: 'Cycle Theme',
-    category: 'View',
-    keybindings: [],
-  },
-  {
-    id: 'layout.toggleZenMode',
-    titleKey: 'commands.layout.toggleZenMode',
-    title: 'Toggle Zen Layout',
-    category: 'View',
-    keybindings: ['Mod+.'],
-  },
-  {
-    id: 'sidebar.toggle',
-    titleKey: 'commands.sidebar.toggle',
-    title: 'Toggle Sidebar',
-    category: 'View',
-    keybindings: ['Mod+b'],
-  },
-  {
-    id: 'session.toggleExplorerSidebar',
-    titleKey: 'commands.session.toggleExplorerSidebar',
-    title: 'Toggle Files and Changes Sidebar',
-    category: 'View',
-    keybindings: ['Mod+Alt+b'],
-  },
-  {
-    id: 'workspace.openSettings',
-    titleKey: 'commands.workspace.openSettings',
-    title: 'Open Settings',
-    category: 'Workspace',
-    keybindings: ['Mod+,'],
-  },
-];
-
 type StoryFixtureProps = {
   overrides?: Record<string, string[]>;
 };
@@ -276,15 +64,10 @@ function KeyboardShortcutsStoryShell({ overrides }: StoryFixtureProps) {
   const [leadSlot, setLeadSlot] = useState<HTMLElement | null>(null);
   const [pane, setPane] = useState<HTMLElement | null>(null);
   const [ready, setReady] = useState(false);
+  const overridesKey = useMemo(() => JSON.stringify(overrides ?? null), [overrides]);
 
   useEffect(() => {
-    const disposers = DESKTOP_SHORTCUT_FIXTURES.map((fixture) =>
-      commands.register({
-        ...fixture,
-        when: () => false,
-        run: () => {},
-      })
-    );
+    registerBuiltInCommands();
     commands.resetAllUserKeybindings();
     if (overrides) {
       for (const [id, bindings] of Object.entries(overrides)) {
@@ -294,7 +77,7 @@ function KeyboardShortcutsStoryShell({ overrides }: StoryFixtureProps) {
     setReady(true);
     return () => {
       commands.resetAllUserKeybindings();
-      for (const dispose of disposers) dispose();
+      unregisterBuiltInCommands();
     };
   }, [overrides]);
 
@@ -325,7 +108,7 @@ function KeyboardShortcutsStoryShell({ overrides }: StoryFixtureProps) {
         <p ref={setLeadSlot} {...stylex.props(styles.headerLead)} />
       </header>
       <SettingsPaneHeaderProvider value={headerSlots}>
-        {ready ? <KeyboardShortcutsSetting /> : null}
+        {ready ? <KeyboardShortcutsSetting key={overridesKey} /> : null}
       </SettingsPaneHeaderProvider>
     </div>
   );
@@ -336,6 +119,49 @@ const meta = {
   component: KeyboardShortcutsStoryShell,
   parameters: {
     layout: 'fullscreen',
+  },
+  beforeEach: () => {
+    const previousElectron = window.__LODY_ELECTRON__;
+    const previousIpc = window.ipc;
+    const bindings: Record<GlobalShortcutId, string | null> = { ...GLOBAL_SHORTCUT_DEFAULTS };
+
+    window.__LODY_ELECTRON__ = true;
+    __resetPlatformCacheForTests();
+    window.ipc = {
+      invoke: async (channel, ...args) => {
+        if (channel === 'app.getGlobalShortcuts') {
+          return (Object.keys(GLOBAL_SHORTCUT_DEFAULTS) as GlobalShortcutId[]).map((id) => ({
+            id,
+            binding: bindings[id],
+            defaultBinding: GLOBAL_SHORTCUT_DEFAULTS[id],
+          }));
+        }
+        if (channel === 'app.setGlobalShortcut') {
+          const input = args[0] as SetGlobalShortcutInput;
+          if (input.id in GLOBAL_SHORTCUT_DEFAULTS) {
+            bindings[input.id] = input.binding;
+            return { ok: true, binding: bindings[input.id] };
+          }
+          return { ok: false, error: 'invalid' };
+        }
+        if (
+          channel === 'app.setGlobalShortcutsSuspended' ||
+          channel === 'app.setNativeTheme' ||
+          channel === 'app.setStartupThemeSource'
+        ) {
+          return undefined;
+        }
+        throw new Error(`unexpected invoke ${channel}`);
+      },
+      on: () => () => {},
+      send: () => {},
+    };
+
+    return () => {
+      window.__LODY_ELECTRON__ = previousElectron;
+      window.ipc = previousIpc;
+      __resetPlatformCacheForTests();
+    };
   },
 } satisfies Meta<typeof KeyboardShortcutsStoryShell>;
 

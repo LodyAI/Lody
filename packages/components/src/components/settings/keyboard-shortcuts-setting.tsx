@@ -1,4 +1,4 @@
-import { type ReactNode, useCallback, useId, useMemo, useState } from 'react';
+import { type ReactNode, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronRight, Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
@@ -18,6 +18,7 @@ import {
   type GlobalShortcutBinding,
   type GlobalShortcutId,
   type GlobalShortcutSetError,
+  type SetGlobalShortcutResult,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
 import { Kbd as KbdPrimitive, KbdGroup } from '@lody/ui/kbd';
@@ -135,47 +136,31 @@ const styles = stylex.create({
     opacity: 0,
   },
   /** Composed directly with `surface.row` so padding overrides are deterministic in StyleX. */
+  rowBody: {
+    paddingInline: '10px',
+  },
   rowCompact: {
     minHeight: '40px',
     paddingBlock: space[1.5],
-    paddingInline: '10px',
   },
   rowWithHelper: {
     minHeight: '46px',
     paddingBlock: space[2],
-    paddingInline: '10px',
   },
   nestedRowCompact: {
     minHeight: '36px',
     paddingBlock: space[1],
-    paddingInline: '10px',
   },
   nestedRowWithHelper: {
     minHeight: '44px',
     paddingBlock: space[1.5],
-    paddingInline: '10px',
   },
-  /** Full-row semantic disclosure button for the collapsed Switch to Session 1–9 range. */
+  /** Range-specific overrides layered on top of `surface.linkRow`. */
   rangeTrigger: {
-    boxSizing: 'border-box',
-    width: '100%',
-    margin: 0,
-    borderWidth: 0,
-    borderStyle: 'none',
     borderRadius: radius.small,
     cornerShape: corner.shape,
     backgroundColor: 'transparent',
-    color: 'inherit',
-    fontFamily: 'inherit',
-    fontSize: 'inherit',
-    textAlign: 'start',
-    cursor: 'pointer',
-    outlineStyle: 'none',
     touchAction: 'manipulation',
-    boxShadow: {
-      default: 'none',
-      ':focus-visible': `inset 0 0 0 ${focus.ringWidth} ${colors.accent}`,
-    },
   },
   labelLine: {
     display: 'inline-flex',
@@ -213,9 +198,10 @@ const styles = stylex.create({
    * Shared right-side column grid across every row (top-level, nested, range, global):
    *   [shortcutSlot (right-aligned)] — 8px — [actionSlot (fixed 24px)]
    *
-   * Every keycap, Unbound well, active capture well, and range summary locks
-   * to the exact same right X coordinate; Trash2 (14px) and ChevronDown (14px)
-   * share the exact same 24px trailing slot and vertical center axis.
+   * Every keycap, Unbound chip, active capture slot, and range summary locks to
+   * the exact same right X coordinate; editable rows place `Trash2` (14px) in the
+   * 24px trailing slot while the range row keeps it as an empty spacer so its
+   * inline `ChevronRight` stays beside the title without shifting `⌘ 1–9`.
    */
   controls: {
     display: 'flex',
@@ -400,8 +386,8 @@ const styles = stylex.create({
     },
     transform: 'rotate(0deg)',
     transitionProperty: 'transform, color',
-    transitionDuration: { default: '160ms', [REDUCED_MOTION]: '0ms' },
-    transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+    transitionDuration: { default: duration.fast, [REDUCED_MOTION]: '0ms' },
+    transitionTimingFunction: ease.standard,
   },
   expandChevronOpen: {
     color: colors.secondaryLabel,
@@ -409,24 +395,26 @@ const styles = stylex.create({
   },
   /**
    * Unbinding is the row's secondary action, so it waits for pointer or keyboard
-   * focus to reach the row while keeping its 24px slot reserved in the grid.
+   * focus on hover-capable devices while staying visible on touch-only devices.
    */
   reveal: {
     opacity: {
       default: 0,
       [stylex.when.ancestor(':hover')]: 1,
       [stylex.when.ancestor(':focus-within')]: 1,
+      '@media (hover: none)': 1,
     },
     pointerEvents: {
       default: 'none',
       [stylex.when.ancestor(':hover')]: 'auto',
       [stylex.when.ancestor(':focus-within')]: 'auto',
+      '@media (hover: none)': 'auto',
     },
     transitionProperty: 'opacity',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
   },
-  /** Matches `expandChevron` (14px) so Trash2 and ChevronDown share identical optical weight. */
+  /** Sized to 14px so Trash2 matches the optical weight of the inline disclosure chevron. */
   trashGlyph: {
     width: '14px',
     height: '14px',
@@ -446,9 +434,14 @@ const styles = stylex.create({
   },
 });
 
-/** The row the hover/focus transitions (hairline dissolve, unbind reveal, empty-slot fill) listen on. */
-const ROW_MARKER = stylex.props(stylex.defaultMarker()).className ?? '';
 const SESSION_SWITCH_ID_RE = /^session\.switchToVisible([1-9])$/;
+
+function bindingsEqual(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return a === b;
+  const canonicalA = canonicalizeBinding(a);
+  const canonicalB = canonicalizeBinding(b);
+  return canonicalA !== null && canonicalB !== null ? canonicalA === canonicalB : a === b;
+}
 
 type ShortcutCategoryEntry =
   | { kind: 'single'; command: Command }
@@ -515,26 +508,23 @@ export function KeyboardShortcutsSetting() {
   const showGlobalShortcuts = getRuntime() === 'electron' && GLOBAL_SHORTCUTS.length > 0;
   const { shortcuts: globalBindings, setBinding: setGlobalBinding } = useGlobalShortcuts();
 
-  const handleResetAll = useCallback(() => {
+  const handleResetAll = () => {
     commands.resetAllUserKeybindings();
-  }, []);
+  };
 
   // A combo that matches an OS global shortcut can't be bound to an in-app command —
   // surface which global shortcut occupies it so recording rejects it instead of saving.
-  const findGlobalConflictTitle = useCallback(
-    (binding: string): string | null => {
-      const canonical = canonicalizeBinding(binding);
-      if (!canonical) return null;
-      const hit = globalBindings.find(
-        (entry: GlobalShortcutBinding) =>
-          entry.binding !== null && canonicalizeBinding(entry.binding) === canonical
-      );
-      if (!hit) return null;
-      const mirror = GLOBAL_SHORTCUTS.find((shortcut) => shortcut.id === hit.id);
-      return mirror ? t(mirror.titleKey, { defaultValue: mirror.defaultTitle }) : hit.id;
-    },
-    [globalBindings, t]
-  );
+  const findGlobalConflictTitle = (binding: string): string | null => {
+    const canonical = canonicalizeBinding(binding);
+    if (!canonical) return null;
+    const hit = globalBindings.find(
+      (entry: GlobalShortcutBinding) =>
+        entry.binding !== null && canonicalizeBinding(entry.binding) === canonical
+    );
+    if (!hit) return null;
+    const mirror = GLOBAL_SHORTCUTS.find((shortcut) => shortcut.id === hit.id);
+    return mirror ? t(mirror.titleKey, { defaultValue: mirror.defaultTitle }) : hit.id;
+  };
 
   return (
     <div {...stylex.props(surface.container)}>
@@ -626,15 +616,15 @@ function ShortcutRowFrame({
   children: ReactNode;
 }) {
   const hasHelper = helper != null;
-  const shellSx = stylex.props(
-    styles.rowShell,
-    recording && styles.rowShellRecording,
-    nested && styles.nestedRowShell
-  );
+
   return (
     <div
-      className={shellSx.className ? `${ROW_MARKER} ${shellSx.className}` : ROW_MARKER}
-      style={shellSx.style}
+      {...stylex.props(
+        stylex.defaultMarker(),
+        styles.rowShell,
+        recording && styles.rowShellRecording,
+        nested && styles.nestedRowShell
+      )}
     >
       {ruled ? (
         <span
@@ -649,13 +639,11 @@ function ShortcutRowFrame({
       <div
         {...stylex.props(
           surface.row,
-          nested
-            ? hasHelper
-              ? styles.nestedRowWithHelper
-              : styles.nestedRowCompact
-            : hasHelper
-              ? styles.rowWithHelper
-              : styles.rowCompact
+          styles.rowBody,
+          !nested && !hasHelper && styles.rowCompact,
+          !nested && hasHelper && styles.rowWithHelper,
+          nested && !hasHelper && styles.nestedRowCompact,
+          nested && hasHelper && styles.nestedRowWithHelper
         )}
       >
         <div {...stylex.props(surface.rowText, hasHelper && surface.rowTextCapped)}>
@@ -733,14 +721,34 @@ function SessionSwitchRangeRow({
   // count cleanly in the right slot so the collapsed row stays a crisp single line.
   const helper = isUniformRange && customCountLabel ? customCountLabel : undefined;
   const hasHelper = helper != null;
-  const shellSx = stylex.props(styles.rowShell);
+
+  let rangeSummary: ReactNode;
+  if (isUniformRange) {
+    rangeSummary = (
+      <KbdGroup>
+        {prefixParts.map((part, idx) => (
+          <KbdPrimitive key={`${part}-${idx}`} size="medium">
+            {part}
+          </KbdPrimitive>
+        ))}
+        <KbdPrimitive size="medium">{rangeLabel}</KbdPrimitive>
+      </KbdGroup>
+    );
+  } else if (customCountLabel) {
+    rangeSummary = <span {...stylex.props(styles.customRangeSummary)}>{customCountLabel}</span>;
+  } else if (allUnbound) {
+    rangeSummary = <UnboundKeycap label={t('settings.keyboardShortcuts.unbound')} />;
+  } else {
+    rangeSummary = (
+      <span {...stylex.props(styles.customRangeSummary)}>
+        {t('settings.keyboardShortcuts.customRange', 'Custom')}
+      </span>
+    );
+  }
 
   return (
     <div {...stylex.props(styles.rangeGroup)} data-expanded={expanded ? 'true' : 'false'}>
-      <div
-        className={shellSx.className ? `${ROW_MARKER} ${shellSx.className}` : ROW_MARKER}
-        style={shellSx.style}
-      >
+      <div {...stylex.props(stylex.defaultMarker(), styles.rowShell)}>
         {ruled ? <span aria-hidden="true" {...stylex.props(styles.hairline)} /> : null}
         <button
           type="button"
@@ -750,6 +758,8 @@ function SessionSwitchRangeRow({
           onClick={() => setExpanded((current) => !current)}
           {...stylex.props(
             surface.row,
+            surface.linkRow,
+            styles.rowBody,
             hasHelper ? styles.rowWithHelper : styles.rowCompact,
             styles.rangeTrigger
           )}
@@ -770,30 +780,7 @@ function SessionSwitchRangeRow({
           </span>
           <span {...stylex.props(surface.rowControl)}>
             <span {...stylex.props(styles.controls)}>
-              <span {...stylex.props(styles.shortcutSlot)}>
-                {isUniformRange ? (
-                  <KbdGroup>
-                    {prefixParts.map((part, idx) => (
-                      <KbdPrimitive key={`${part}-${idx}`} size="medium">
-                        {part}
-                      </KbdPrimitive>
-                    ))}
-                    <KbdPrimitive size="medium">{rangeLabel}</KbdPrimitive>
-                  </KbdGroup>
-                ) : customCountLabel ? (
-                  <span {...stylex.props(styles.customRangeSummary)}>{customCountLabel}</span>
-                ) : allUnbound ? (
-                  <span {...stylex.props(styles.unboundKeycap)}>
-                    <KbdPrimitive size="medium">
-                      {t('settings.keyboardShortcuts.unbound')}
-                    </KbdPrimitive>
-                  </span>
-                ) : (
-                  <span {...stylex.props(styles.customRangeSummary)}>
-                    {t('settings.keyboardShortcuts.customRange', 'Custom')}
-                  </span>
-                )}
-              </span>
+              <span {...stylex.props(styles.shortcutSlot)}>{rangeSummary}</span>
               <span aria-hidden="true" {...stylex.props(styles.actionSlot)} />
             </span>
           </span>
@@ -843,10 +830,16 @@ function GlobalShortcutRow({
   binding: string | null;
   defaultBinding: string | null;
   ruled?: boolean;
-  onSet: (id: GlobalShortcutId, binding: string | null) => Promise<{ ok: boolean }>;
+  onSet: (id: GlobalShortcutId, binding: string | null) => Promise<SetGlobalShortcutResult>;
 }) {
   const { t } = useTranslation();
   const [error, setError] = useState<GlobalShortcutSetError | null>(null);
+
+  const applyBinding = (next: string | null) => {
+    void onSet(id, next).then((result) => {
+      setError(result.ok ? null : result.error);
+    });
+  };
 
   const { status, preview, start, cancel } = useKeyCapture({
     onCapture: (captured) => {
@@ -855,31 +848,35 @@ function GlobalShortcutRow({
         setError('invalid');
         return false; // keep recording so the user can add a modifier
       }
-      void onSet(id, captured).then((result) => {
-        setError(result.ok ? null : 'conflict');
-      });
+      const next =
+        defaultBinding !== null && bindingsEqual(captured, defaultBinding)
+          ? defaultBinding
+          : captured;
+      applyBinding(next);
       return true;
     },
     onCancel: () => setError(null),
   });
 
   const recording = status === 'recording';
-  const isOverridden = binding !== defaultBinding;
+  const isOverridden = !bindingsEqual(binding, defaultBinding);
 
-  const handleReset = useCallback(() => {
+  const handleReset = () => {
     setError(null);
-    void onSet(id, defaultBinding);
-  }, [defaultBinding, id, onSet]);
+    applyBinding(defaultBinding);
+  };
 
   let helper: ReactNode;
   const info = t('settings.keyboardShortcuts.globalHint');
   if (error === 'conflict') {
     helper = (
-      <span {...stylex.props(styles.error)}>{t('settings.keyboardShortcuts.globalConflict')}</span>
+      <span role="status" aria-live="polite" {...stylex.props(styles.error)}>
+        {t('settings.keyboardShortcuts.globalConflict')}
+      </span>
     );
   } else if (error === 'invalid') {
     helper = (
-      <span {...stylex.props(styles.error)}>
+      <span role="status" aria-live="polite" {...stylex.props(styles.error)}>
         {t('settings.keyboardShortcuts.globalNeedsModifier')}
       </span>
     );
@@ -895,31 +892,20 @@ function GlobalShortcutRow({
 
   return (
     <ShortcutRowFrame label={label} helper={helper} info={info} ruled={ruled} recording={recording}>
-      <div {...stylex.props(styles.controls)}>
-        <div {...stylex.props(styles.shortcutSlot)}>
-          {recording ? (
-            <RecordingSlot preview={preview} onCancel={cancel} />
-          ) : (
-            <ShortcutTrigger
-              primary={binding}
-              onClick={() => {
-                setError(null);
-                start();
-              }}
-            />
-          )}
-        </div>
-        <div {...stylex.props(styles.actionSlot, styles.reveal)}>
-          {!recording && binding && (
-            <UnbindButton
-              onUnbind={() => {
-                setError(null);
-                void onSet(id, null);
-              }}
-            />
-          )}
-        </div>
-      </div>
+      <EditableShortcutControls
+        primary={binding}
+        recording={recording}
+        preview={preview}
+        onStart={() => {
+          setError(null);
+          start();
+        }}
+        onCancel={cancel}
+        onUnbind={() => {
+          setError(null);
+          applyBinding(null);
+        }}
+      />
     </ShortcutRowFrame>
   );
 }
@@ -974,7 +960,9 @@ function ShortcutRow({
         setRejected({ binding, otherTitle: globalConflictTitle });
         return false;
       }
-      commands.setUserKeybindings(command.id, [binding]);
+      const matchesDefault =
+        defaultBindings.length === 1 && bindingsEqual(defaultBindings[0], binding);
+      commands.setUserKeybindings(command.id, matchesDefault ? null : [binding]);
       setRejected(null);
       return true;
     },
@@ -983,33 +971,31 @@ function ShortcutRow({
     },
   });
 
-  const handleUnbind = useCallback(() => {
+  const handleUnbind = () => {
     commands.setUserKeybindings(command.id, defaultBindings.length === 0 ? null : []);
     setRejected(null);
-  }, [command.id, defaultBindings.length]);
+  };
 
-  const handleReset = useCallback(() => {
+  const handleReset = () => {
     commands.setUserKeybindings(command.id, null);
     setRejected(null);
-  }, [command.id]);
+  };
 
-  const handleClickPrimary = useCallback(() => {
+  const handleClickPrimary = () => {
     setRejected(null);
     start();
-  }, [start]);
+  };
 
   const recording = status === 'recording';
-  const showDefaultHint =
-    isOverridden && defaultBindings[0] && defaultBindings[0] !== primary
-      ? defaultBindings[0]
-      : null;
+  const defaultPrimary = defaultBindings[0] ?? null;
+  const showDefaultReset = isOverridden && !bindingsEqual(defaultPrimary, primary);
 
   // Helper cascade by urgency: just-rejected attempt > live collision on saved
-  // binding > passive "Default: X" reminder with inline Reset when overridden.
+  // binding > passive "Default: X" / "No default" reminder with inline Reset when overridden.
   let helper: ReactNode = undefined;
   if (rejected) {
     helper = (
-      <span {...stylex.props(styles.error)}>
+      <span role="status" aria-live="polite" {...stylex.props(styles.error)}>
         {t('settings.keyboardShortcuts.alreadyUsed', {
           binding: formatKeyBinding(rejected.binding),
           command: rejected.otherTitle,
@@ -1018,19 +1004,17 @@ function ShortcutRow({
     );
   } else if (conflictTargetTitle) {
     helper = (
-      <span {...stylex.props(styles.error)}>
+      <span role="status" aria-live="polite" {...stylex.props(styles.error)}>
         {t('settings.keyboardShortcuts.conflict', { command: conflictTargetTitle })}
       </span>
     );
-  } else if (showDefaultHint) {
-    helper = (
-      <DefaultHintWithReset
-        hint={t('settings.keyboardShortcuts.defaultHint', {
-          binding: formatKeyBinding(showDefaultHint),
-        })}
-        onReset={handleReset}
-      />
-    );
+  } else if (showDefaultReset) {
+    const defaultCopy = defaultPrimary
+      ? t('settings.keyboardShortcuts.defaultHint', {
+          binding: formatKeyBinding(defaultPrimary),
+        })
+      : t('settings.keyboardShortcuts.noDefaultHint');
+    helper = <DefaultHintWithReset hint={defaultCopy} onReset={handleReset} />;
   }
 
   return (
@@ -1042,19 +1026,83 @@ function ShortcutRow({
       recording={recording}
       tabular={tabular}
     >
-      <div {...stylex.props(styles.controls)}>
-        <div {...stylex.props(styles.shortcutSlot)}>
-          {recording ? (
-            <RecordingSlot preview={preview} onCancel={cancel} />
-          ) : (
-            <ShortcutTrigger primary={primary} onClick={handleClickPrimary} />
-          )}
-        </div>
-        <div {...stylex.props(styles.actionSlot, styles.reveal)}>
-          {!recording && primary && <UnbindButton onUnbind={handleUnbind} />}
-        </div>
-      </div>
+      <EditableShortcutControls
+        primary={primary}
+        recording={recording}
+        preview={preview}
+        onStart={handleClickPrimary}
+        onCancel={cancel}
+        onUnbind={handleUnbind}
+      />
     </ShortcutRowFrame>
+  );
+}
+
+/**
+ * Shared right-side control rail for editable shortcut rows. Keeping a single
+ * `<button>` element across `idle ↔ recording` preserves keyboard focus when a
+ * user starts or cancels recording.
+ */
+function EditableShortcutControls({
+  primary,
+  recording,
+  preview,
+  onStart,
+  onCancel,
+  onUnbind,
+}: {
+  primary: string | null;
+  recording: boolean;
+  preview: string | null;
+  onStart: () => void;
+  onCancel: () => void;
+  onUnbind: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div {...stylex.props(styles.controls)}>
+      <div {...stylex.props(styles.shortcutSlot)}>
+        <button
+          type="button"
+          onClick={recording ? onCancel : onStart}
+          title={
+            recording
+              ? t('settings.keyboardShortcuts.recordingCancelTooltip')
+              : t('settings.keyboardShortcuts.editTooltip')
+          }
+          {...stylex.props(
+            recording ? styles.recordingSlot : styles.keyTrigger,
+            recording && preview != null && styles.recordingSlotWithPreview
+          )}
+        >
+          {recording ? (
+            <>
+              <span aria-hidden="true" {...stylex.props(styles.recordingDot)} />
+              {preview ? (
+                <Kbd binding={preview} size="medium" />
+              ) : (
+                <span>{t('settings.keyboardShortcuts.recording')}</span>
+              )}
+            </>
+          ) : primary ? (
+            <Kbd binding={primary} size="medium" />
+          ) : (
+            <UnboundKeycap label={t('settings.keyboardShortcuts.unbound')} />
+          )}
+        </button>
+      </div>
+      <div {...stylex.props(styles.actionSlot, styles.reveal)}>
+        {!recording && primary && <UnbindButton onUnbind={onUnbind} />}
+      </div>
+    </div>
+  );
+}
+
+function UnboundKeycap({ label }: { label: string }) {
+  return (
+    <span {...stylex.props(styles.unboundKeycap)}>
+      <KbdPrimitive size="medium">{label}</KbdPrimitive>
+    </span>
   );
 }
 
@@ -1107,44 +1155,5 @@ function UnbindButton({ onUnbind }: { onUnbind: () => void }) {
     >
       <Trash2 aria-hidden="true" {...stylex.props(styles.trashGlyph)} />
     </Button>
-  );
-}
-
-function ShortcutTrigger({ primary, onClick }: { primary: string | null; onClick: () => void }) {
-  const { t } = useTranslation();
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      title={t('settings.keyboardShortcuts.editTooltip')}
-      {...stylex.props(styles.keyTrigger)}
-    >
-      {primary ? (
-        <Kbd binding={primary} size="medium" />
-      ) : (
-        <span {...stylex.props(styles.unboundKeycap)}>
-          <KbdPrimitive size="medium">{t('settings.keyboardShortcuts.unbound')}</KbdPrimitive>
-        </span>
-      )}
-    </button>
-  );
-}
-
-function RecordingSlot({ preview, onCancel }: { preview: string | null; onCancel: () => void }) {
-  const { t } = useTranslation();
-  return (
-    <button
-      type="button"
-      onClick={onCancel}
-      title={t('settings.keyboardShortcuts.recordingCancelTooltip')}
-      {...stylex.props(styles.recordingSlot, preview != null && styles.recordingSlotWithPreview)}
-    >
-      <span aria-hidden="true" {...stylex.props(styles.recordingDot)} />
-      {preview ? (
-        <Kbd binding={preview} size="medium" />
-      ) : (
-        <span>{t('settings.keyboardShortcuts.recording')}</span>
-      )}
-    </button>
   );
 }
