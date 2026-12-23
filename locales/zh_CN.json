@@ -7583,7 +7583,7 @@
   "e2ee.recovery.restoreStatus.restoring": "正在恢复…",
   "e2ee.recovery.restoreStatus.restored": "已恢复",
   "e2ee.recovery.restoreStatus.partial": "部分恢复",
-  "e2ee.recovery.restoreStatus.partialHelp": "当前访问已恢复，但部分较早的历史暂不可用。在另一台已授权设备上更新恢复备份即可补全。",
+  "e2ee.recovery.restoreStatus.partialHelp": "这个工作区已经解锁，但恢复备份里还没有最新内容的密钥。请先在另一台已授权设备上更新备份，再恢复一次。",
   "e2ee.recovery.restoreStatus.waiting": "等待密钥",
   "e2ee.recovery.restoreStatus.waitingHelp": "请稍后再试。",
   "e2ee.recovery.restoreStatus.notBackedUp": "不在此备份中",

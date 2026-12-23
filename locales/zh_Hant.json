@@ -7584,7 +7584,7 @@
   "e2ee.recovery.restoreStatus.restoring": "正在復原…",
   "e2ee.recovery.restoreStatus.restored": "已復原",
   "e2ee.recovery.restoreStatus.partial": "部分復原",
-  "e2ee.recovery.restoreStatus.partialHelp": "目前存取權已復原，但部分較早的歷史暫時無法使用。在另一台已授權裝置上更新復原備份即可補齊。",
+  "e2ee.recovery.restoreStatus.partialHelp": "此工作區已解鎖，但復原備份中還沒有最新內容的金鑰。請先在另一台已授權裝置上更新備份，再復原一次。",
   "e2ee.recovery.restoreStatus.waiting": "等待金鑰",
   "e2ee.recovery.restoreStatus.waitingHelp": "請稍後再試。",
   "e2ee.recovery.restoreStatus.notBackedUp": "不在此備份中",

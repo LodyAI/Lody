@@ -7304,7 +7304,7 @@
   "e2ee.recovery.restoreStatus.restoring": "Восстановление…",
   "e2ee.recovery.restoreStatus.restored": "Восстановлено",
   "e2ee.recovery.restoreStatus.partial": "Восстановлено частично",
-  "e2ee.recovery.restoreStatus.partialHelp": "Текущий доступ восстановлен, но часть старой истории недоступна. Обновите резервную копию на другом авторизованном устройстве, чтобы её дополнить.",
+  "e2ee.recovery.restoreStatus.partialHelp": "Это рабочее пространство разблокировано, но в резервной копии ещё нет ключей для его новейших изменений. Обновите резервную копию на другом авторизованном устройстве, затем повторите восстановление.",
   "e2ee.recovery.restoreStatus.waiting": "Ожидание ключей",
   "e2ee.recovery.restoreStatus.waitingHelp": "Повторите попытку чуть позже.",
   "e2ee.recovery.restoreStatus.notBackedUp": "Нет в этой копии",

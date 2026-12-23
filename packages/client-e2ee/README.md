@@ -118,8 +118,8 @@ and only a verified committed outcome makes the entry pin ready.
 
 A partial restore also makes the entry pin ready, although the current workspace key is
 still missing. Its journal stays partial, so restoring that workspace again finishes it.
-The recovery plan then lists the workspace as covered, and `recoveryWorkspacesPort.restore`
-restores only uncovered workspaces, so that port does not offer it again.
+Until then the recovery plan lists the workspace as uncovered, as on desktop, and
+`recoveryWorkspacesPort.restore`, which restores uncovered workspaces, offers it again.
 
 ## Transport composition
 

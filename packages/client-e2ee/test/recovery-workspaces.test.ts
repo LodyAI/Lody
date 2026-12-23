@@ -26,7 +26,7 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-it('advances a partial key restore pin to ready while reporting partialEpochKey and allowing later key completion', async () => {
+it('offers a partly restored workspace again until a later restore brings its newest key', async () => {
   const f = await load();
   await f.commitStagedEpoch({ publish: false });
   const first = await f.portRestore();
@@ -44,19 +44,20 @@ it('advances a partial key restore pin to ready while reporting partialEpochKey 
     expect.arrayContaining(first.restored.outcome === 'restored' ? [...first.restored.results] : [])
   );
   expect(await f.pinPhase('A')).toBe('ready');
-  expect((await f.portPlan()).uncovered).toEqual([]);
-  expect((await f.portPlan()).covered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
-  expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: false });
+  expect((await f.portPlan()).uncovered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
+  const partial = await f.openStatus('A');
+  expect(partial).toMatchObject({ hasCurrentKey: false });
 
   f.publishStagedEpoch();
-  const second = await f.execute()(
-    f.controller().restore({ file: new Uint8Array(f.fileBytes()) }, ['A', 'B', 'C'])
-  );
-  expect(second).toEqual(
-    ['A', 'B', 'C'].map((id) => ({ workspaceId: id, name: id, outcome: 'Committed' }))
-  );
+  const second = await f.portRestore();
+  expect(second.restored).toEqual({
+    outcome: 'restored',
+    results: ['A', 'B', 'C'].map((id) => ({ workspaceId: id, name: id, outcome: 'Committed' })),
+  });
   expect(await f.pinPhase('A')).toBe('ready');
   expect((await f.portPlan()).uncovered).toEqual([]);
+  expect((await f.portPlan()).covered.map((row) => row.id)).toEqual(['A', 'B', 'C']);
+  expect(signingKey(await f.openStatus('A'))).toBe(signingKey(partial));
   expect(await f.openStatus('A')).toMatchObject({ hasCurrentKey: true });
 }, 60_000);
 
