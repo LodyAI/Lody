@@ -68,6 +68,7 @@ pub(crate) struct WarmLoroAgent {
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
     pub github_credential_lease: Option<Arc<crate::git_credential_broker::GitCredentialLease>>,
+    pub credential_owner_user_id: Option<String>,
 }
 
 impl Drop for WarmLoroAgent {
@@ -329,9 +330,26 @@ impl SessionSlot {
         }
     }
 
-    pub(crate) fn sync_warm_for_turn(&mut self, cwd: &Path, fallback_user_id: Option<&str>) {
+    pub(crate) fn sync_warm_for_turn(
+        &mut self,
+        cwd: &Path,
+        fallback_user_id: Option<&str>,
+        expected_owner_user_id: Option<&str>,
+        expected_session_id: &str,
+        expected_machine_id: &str,
+    ) {
+        let credentials_stale = self.warm.as_ref().is_some_and(|warm| {
+            crate::git_credential_broker::validate_warm_credentials(
+                warm.credential_owner_user_id.as_deref(),
+                warm.github_credential_lease.as_deref(),
+                expected_session_id,
+                expected_machine_id,
+                expected_owner_user_id,
+            )
+            .is_err()
+        });
         if let Some(warm) = &self.warm
-            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd)
+            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd || credentials_stale)
         {
             // Retire dead warm handle inside kernel phase if still cached.
             if let Some(w) = self.warm.take() {
@@ -1526,6 +1544,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub gitlab_config_entries: &'a [(String, String)],
     pub git_identity_patch: &'a crate::git_identity::GitIdentityEnvPatch,
     pub github_cred_launch: Option<&'a crate::gh_shim::GithubSessionEnvLaunch>,
+    pub credential_owner_user_id: Option<&'a str>,
     pub resume_session_id: Option<&'a str>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
@@ -1558,7 +1577,16 @@ pub(crate) async fn install_warm_acp_port(
                 active_generation: Arc::clone(&active_generation),
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
-                github_credential_lease: req.github_cred_launch.map(|g| Arc::clone(&g.lease)),
+                github_credential_lease: req
+                    .github_cred_launch
+                    .and_then(|g| g.lease.as_ref().map(Arc::clone)),
+                credential_owner_user_id: req
+                    .credential_owner_user_id
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        req.github_cred_launch
+                            .and_then(|g| g.bound_owner_user_id.clone())
+                    }),
             });
             guard
                 .native_watch_tx

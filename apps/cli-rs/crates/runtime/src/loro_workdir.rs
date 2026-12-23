@@ -901,7 +901,13 @@ pub(crate) async fn prepare_loro_turn_start(
             || meta.is_worktree
             || meta.repo_full_name.is_some()
             || meta.gitlab_base_url.is_some();
-        guard.sync_warm_for_turn(&cwd, turn.user_id.as_deref());
+        guard.sync_warm_for_turn(
+            &cwd,
+            turn.user_id.as_deref(),
+            meta.owner_user_id.as_deref().or(turn.user_id.as_deref()),
+            &meta.session_id,
+            &deps.machine_id.0,
+        );
     }
     Ok(PreparedLoroTurnStart {
         cfg,

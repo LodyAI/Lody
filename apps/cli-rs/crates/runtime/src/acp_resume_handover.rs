@@ -820,6 +820,10 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 gitlab_config_entries: &args.gitlab_config_entries,
                 git_identity_patch: &args.git_identity_patch,
                 github_cred_launch: args.github_cred_launch.as_ref(),
+                credential_owner_user_id: args
+                    .github_cred_launch
+                    .as_ref()
+                    .and_then(|g| g.bound_owner_user_id.as_deref()),
                 resume_session_id: resume_owned.as_deref(),
                 session_config: args.session_config.clone(),
                 generation: args.generation,

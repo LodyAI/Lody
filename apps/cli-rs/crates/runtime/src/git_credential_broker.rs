@@ -393,6 +393,55 @@ impl Drop for GitCredentialLease {
     }
 }
 
+/// Reason a warm agent's bound GitHub/session credentials can no longer be reused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialValidationError {
+    ContextInvalid,
+    ContextReleased,
+    OwnerChanged,
+}
+
+impl CredentialValidationError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ContextInvalid => "github_runtime_context_invalid",
+            Self::ContextReleased => "github_runtime_context_released",
+            Self::OwnerChanged => "github_owner_changed",
+        }
+    }
+}
+
+/// Validates a warm agent's lease and/or bound owner identity against the current
+/// session owner, session ID, and machine ID.
+pub fn validate_warm_credentials(
+    bound_owner_user_id: Option<&str>,
+    lease: Option<&GitCredentialLease>,
+    expected_session_id: &str,
+    expected_machine_id: &str,
+    current_owner_user_id: Option<&str>,
+) -> Result<(), CredentialValidationError> {
+    if let Some(l) = lease {
+        if !l.is_active() {
+            return Err(CredentialValidationError::ContextReleased);
+        }
+        if l.context.session_id != expected_session_id
+            || l.context.machine_id != expected_machine_id
+        {
+            return Err(CredentialValidationError::ContextInvalid);
+        }
+        if current_owner_user_id.map(str::trim) != Some(l.context.requester_user_id.trim()) {
+            return Err(CredentialValidationError::OwnerChanged);
+        }
+        return Ok(());
+    }
+    if let Some(bound) = bound_owner_user_id
+        && current_owner_user_id.map(str::trim) != Some(bound.trim())
+    {
+        return Err(CredentialValidationError::OwnerChanged);
+    }
+    Ok(())
+}
+
 struct BrokerServerState {
     bearer_token: String,
     workspace_id: WorkspaceId,
@@ -1427,6 +1476,103 @@ mod tests {
 
         non_owner.revoke();
         lease.revoke();
+        broker.shutdown();
+    }
+
+    #[tokio::test]
+    async fn validate_warm_credentials_detects_owner_change_and_revoked_leases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let provider = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("synth_tok".to_string()),
+            mode: Mutex::new("ok".to_string()),
+        });
+        let broker = GitCredentialBroker::start(
+            tmp.path(),
+            WorkspaceId("ws_val".to_string()),
+            Some("owner_a".to_string()),
+            provider,
+            clock,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let lease = broker
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_1".to_string(),
+                requester_user_id: "owner_a".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+
+        assert!(
+            validate_warm_credentials(
+                Some("owner_a"),
+                Some(&lease),
+                "sess_1",
+                "m1",
+                Some("owner_a")
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_warm_credentials(
+                Some("owner_a"),
+                Some(&lease),
+                "sess_1",
+                "m1",
+                Some("owner_b")
+            ),
+            Err(CredentialValidationError::OwnerChanged)
+        );
+        assert_eq!(
+            validate_warm_credentials(
+                Some("owner_a"),
+                Some(&lease),
+                "sess_2",
+                "m1",
+                Some("owner_a")
+            ),
+            Err(CredentialValidationError::ContextInvalid)
+        );
+        assert_eq!(
+            validate_warm_credentials(
+                Some("owner_a"),
+                Some(&lease),
+                "sess_1",
+                "m2",
+                Some("owner_a")
+            ),
+            Err(CredentialValidationError::ContextInvalid)
+        );
+        // Native-bound owner session still detects ownership change.
+        assert_eq!(
+            validate_warm_credentials(Some("owner_a"), None, "sess_1", "m1", Some("owner_b")),
+            Err(CredentialValidationError::OwnerChanged)
+        );
+        assert!(
+            validate_warm_credentials(Some("owner_a"), None, "sess_1", "m1", Some("owner_a"))
+                .is_ok()
+        );
+        // Revoked lease fails immediately.
+        lease.revoke();
+        assert_eq!(
+            validate_warm_credentials(
+                Some("owner_a"),
+                Some(&lease),
+                "sess_1",
+                "m1",
+                Some("owner_a")
+            ),
+            Err(CredentialValidationError::ContextReleased)
+        );
+        assert_eq!(
+            CredentialValidationError::OwnerChanged.code(),
+            "github_owner_changed"
+        );
         broker.shutdown();
     }
 }

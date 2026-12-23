@@ -21,6 +21,19 @@ pub const LODY_GITHUB_REPO_FULL_NAME_ENV: &str = "LODY_GITHUB_REPO_FULL_NAME";
 pub const LODY_GIT_LOCAL_CONFIG_ENV: &str = "LODY_GIT_LOCAL_CONFIG";
 pub const LODY_MANAGED_GH_TOKEN_SHA256_ENV: &str = "LODY_MANAGED_GH_TOKEN_SHA256";
 pub const TRANSPORT_MARKER_NAME: &str = "lody-git-transport.json";
+pub const GITHUB_CREDENTIAL_ENV_KEYS: [&str; 5] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    LODY_MANAGED_GH_TOKEN_SHA256_ENV,
+];
+pub const LODY_CREDENTIAL_ENV_KEYS: [&str; 4] = [
+    "LODY_TOKEN",
+    "LODY_CLI_TOKEN",
+    "LODY_API_KEY",
+    "LODY_CONFIG_DIR",
+];
 
 /// JS `encodeURIComponent` parity so both TS and Rust engines share identical
 /// per-workspace broker state filenames (`broker-<encoded>.json`).
@@ -80,6 +93,12 @@ pub fn pinned_context_file_path(state_file_path: &Path, context_token: &str) -> 
 
 pub fn credential_helper_path(data_dir: &Path, state_file_path: &Path) -> PathBuf {
     gh_shim_host_bin_dir(data_dir, state_file_path).join("git-credential-lody.cjs")
+}
+
+/// Fallback broker state path for non-owner sessions without an enrolled broker.
+/// Never falls back to the shared ambient `broker.json`.
+pub fn unavailable_broker_state_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("shell-env").join("unavailable-broker.json")
 }
 
 fn absolute_path(path: &Path) -> PathBuf {
@@ -721,13 +740,12 @@ child.on('exit', (code, signal) => {{ if (signal) process.kill(process.pid, sign
 }
 
 /// Materializes the TS-compatible `gh` shim, `git-credential-lody.cjs`, and
-/// Git HTTP transport wrappers under `<data_dir>/gh-session-bin/<hash>/`.
-pub fn ensure_gh_shim_and_git_transport(
+/// `package.json` under `<data_dir>/gh-session-bin/<hash>/`.
+pub fn ensure_gh_shim_script(
     data_dir: &Path,
     state_file_path: &Path,
     node_exe: &Path,
     real_gh: Option<&Path>,
-    real_git: Option<&Path>,
 ) -> std::io::Result<PathBuf> {
     let resolved_state = absolute_path(state_file_path);
     let shim_dir = gh_shim_host_bin_dir(data_dir, &resolved_state);
@@ -748,6 +766,20 @@ pub fn ensure_gh_shim_and_git_transport(
         "{\"type\":\"commonjs\"}\n",
         0o644,
     )?;
+    Ok(shim_dir)
+}
+
+/// Materializes the TS-compatible `gh` shim, `git-credential-lody.cjs`, and
+/// Git HTTP transport wrappers under `<data_dir>/gh-session-bin/<hash>/`.
+pub fn ensure_gh_shim_and_git_transport(
+    data_dir: &Path,
+    state_file_path: &Path,
+    node_exe: &Path,
+    real_gh: Option<&Path>,
+    real_git: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    let resolved_state = absolute_path(state_file_path);
+    let shim_dir = ensure_gh_shim_script(data_dir, &resolved_state, node_exe, real_gh)?;
 
     if let Some(git_bin) = real_git
         && let Ok(out) = Command::new(git_bin)
@@ -907,30 +939,168 @@ pub fn build_credential_helper_value(node_exe: &Path, helper_path: &Path) -> Str
     format!("!exec {node_q} {helper_q}")
 }
 
-/// Prepared managed GitHub broker/shim overlay attached to one ACP agent spawn.
+/// Removes all GitHub credential environment variables (case-insensitive)
+/// before handing an environment to a non-owner process.
+pub fn clear_github_token_env(env: &mut BTreeMap<String, String>) {
+    env.retain(|key, _| {
+        let upper = key.to_ascii_uppercase();
+        !GITHUB_CREDENTIAL_ENV_KEYS
+            .iter()
+            .any(|blocked| *blocked == upper)
+    });
+}
+
+fn clear_lody_credential_env(env: &mut BTreeMap<String, String>) {
+    env.retain(|key, _| {
+        let upper = key.to_ascii_uppercase();
+        !LODY_CREDENTIAL_ENV_KEYS
+            .iter()
+            .any(|blocked| *blocked == upper)
+    });
+}
+
+/// Applies non-owner shell isolation matching TS `apps/cli/src/lib/non-owner-shell-env.ts`.
+/// Strips host GitHub and Lody credentials, redirects `LODY_DATA_DIR` to a `0o700`
+/// isolated directory, prepends the `gh` shim (or failing stub if Node is unavailable),
+/// and installs POSIX shell startup files that never source owner dotfiles.
+pub fn apply_non_owner_shell_env(
+    env: &mut BTreeMap<String, String>,
+    data_dir: &Path,
+    broker_state_file_path: Option<&Path>,
+    node_exe: Option<&Path>,
+    real_gh: Option<&Path>,
+    host_shell: &GitHubShellEnv,
+) -> std::io::Result<PathBuf> {
+    clear_github_token_env(env);
+    clear_lody_credential_env(env);
+
+    let state_path = broker_state_file_path
+        .map(absolute_path)
+        .unwrap_or_else(|| unavailable_broker_state_file_path(data_dir));
+    let shim_dir = match node_exe {
+        Some(node) => ensure_gh_shim_script(data_dir, &state_path, node, real_gh)?,
+        None => {
+            let dir = gh_shim_host_bin_dir(data_dir, &state_path);
+            fs::create_dir_all(&dir)?;
+            let stub = "#!/bin/sh\necho '[Lody GitHub] {\"source\":\"gh\",\"stage\":\"failed\",\"code\":\"machine_identity_not_allowed\"}' >&2\nexit 1\n";
+            write_if_changed(&dir.join("gh"), stub, 0o755)?;
+            dir
+        }
+    };
+
+    if cfg!(windows) {
+        let existing_path = env
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone());
+        env.retain(|k, _| k == "PATH" || !k.eq_ignore_ascii_case("PATH"));
+        if let Some(val) = existing_path {
+            env.entry("PATH".to_string()).or_insert(val);
+        }
+    }
+    let current_path = env
+        .get("PATH")
+        .map(String::as_str)
+        .or(host_shell.path.as_deref());
+    env.insert(
+        "PATH".to_string(),
+        prepend_shim_dir_to_path(current_path, &shim_dir),
+    );
+
+    let isolated_lody_data_dir = shim_dir.join("non-owner-lody-data");
+    fs::create_dir_all(&isolated_lody_data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&isolated_lody_data_dir, fs::Permissions::from_mode(0o700))?;
+    }
+    env.insert(
+        "LODY_DATA_DIR".to_string(),
+        isolated_lody_data_dir.to_string_lossy().into_owned(),
+    );
+
+    #[cfg(unix)]
+    {
+        let startup_dir = shim_dir.join("non-owner-shell");
+        fs::create_dir_all(&startup_dir)?;
+        let bash_env = startup_dir.join("bashenv");
+        let unset_keys = GITHUB_CREDENTIAL_ENV_KEYS
+            .iter()
+            .chain(LODY_CREDENTIAL_ENV_KEYS.iter())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let source = format!(
+            "# Auto-generated by Lody for non-owner sessions.\nunset {unset_keys}\nexport LODY_DATA_DIR={}\nexport BASH_ENV={}\nexport ZDOTDIR={}\nexport PATH={}:\"$PATH\"\n",
+            to_single_quoted_shell_string(&isolated_lody_data_dir.to_string_lossy()),
+            to_single_quoted_shell_string(&bash_env.to_string_lossy()),
+            to_single_quoted_shell_string(&startup_dir.to_string_lossy()),
+            to_single_quoted_shell_string(&shim_dir.to_string_lossy()),
+        );
+        for filename in [
+            "bashenv",
+            ".zshenv",
+            ".zprofile",
+            ".zshrc",
+            ".zlogin",
+            ".zlogout",
+        ] {
+            write_if_changed(&startup_dir.join(filename), &source, 0o644)?;
+        }
+        env.insert(
+            "BASH_ENV".to_string(),
+            bash_env.to_string_lossy().into_owned(),
+        );
+        env.insert(
+            "ZDOTDIR".to_string(),
+            startup_dir.to_string_lossy().into_owned(),
+        );
+    }
+
+    Ok(shim_dir)
+}
+
+/// Prepared managed GitHub broker/shim overlay (or non-owner shell isolation)
+/// attached to one ACP agent spawn.
 #[derive(Clone)]
 pub struct GithubSessionEnvLaunch {
     pub data_dir: PathBuf,
-    pub node_exe: PathBuf,
-    pub lease: std::sync::Arc<crate::git_credential_broker::GitCredentialLease>,
+    pub node_exe: Option<PathBuf>,
+    pub real_gh: Option<PathBuf>,
+    pub lease: Option<std::sync::Arc<crate::git_credential_broker::GitCredentialLease>>,
     pub github_repo: Option<String>,
+    pub non_owner_isolation: bool,
+    pub bound_owner_user_id: Option<String>,
 }
 
 impl GithubSessionEnvLaunch {
     pub fn apply(&self, env: &mut BTreeMap<String, String>) {
         let host_shell = GitHubShellEnv::from_process();
-        apply_github_session_env(
-            env,
-            &self.data_dir,
-            &self.node_exe,
-            &self.lease.broker_url,
-            &self.lease.broker_token,
-            &self.lease.state_file_path,
-            &self.lease.context_token,
-            &self.lease.context_file_path,
-            self.github_repo.as_deref(),
-            &host_shell,
-        );
+        if let (Some(node_exe), Some(lease)) = (&self.node_exe, &self.lease) {
+            apply_github_session_env(
+                env,
+                &self.data_dir,
+                node_exe,
+                &lease.broker_url,
+                &lease.broker_token,
+                &lease.state_file_path,
+                &lease.context_token,
+                &lease.context_file_path,
+                self.github_repo.as_deref(),
+                &host_shell,
+            );
+        }
+        if self.non_owner_isolation {
+            let state_path = self.lease.as_ref().map(|l| l.state_file_path.as_path());
+            drop(apply_non_owner_shell_env(
+                env,
+                &self.data_dir,
+                state_path,
+                self.node_exe.as_deref(),
+                self.real_gh.as_deref(),
+                &host_shell,
+            ));
+        }
     }
 }
 
@@ -1220,5 +1390,132 @@ mod tests {
         assert!(keys.contains(&"url.https://github.com/.insteadOf"));
         assert!(keys.contains(&"credential.https://github.com.helper"));
         assert!(keys.contains(&"credential.https://github.com.useHttpPath"));
+    }
+
+    #[test]
+    fn clear_github_token_env_is_case_insensitive_and_keeps_unrelated_vars() {
+        let mut env = BTreeMap::from([
+            ("GH_TOKEN".to_string(), "tok1".to_string()),
+            ("github_token".to_string(), "tok2".to_string()),
+            ("Gh_Enterprise_Token".to_string(), "tok3".to_string()),
+            ("GITHUB_ENTERPRISE_TOKEN".to_string(), "tok4".to_string()),
+            (
+                LODY_MANAGED_GH_TOKEN_SHA256_ENV.to_string(),
+                "deadbeef".to_string(),
+            ),
+            ("UNRELATED".to_string(), "keep".to_string()),
+        ]);
+        clear_github_token_env(&mut env);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env.get("UNRELATED").map(String::as_str), Some("keep"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_owner_shell_env_strips_credentials_isolates_data_dir_and_blocks_owner_dotfiles() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let owner_home = tmp.path().join("owner-home");
+        fs::create_dir_all(&owner_home).unwrap();
+        fs::write(
+            owner_home.join(".zshenv"),
+            "export GH_TOKEN=owner_dotfile_secret\n",
+        )
+        .unwrap();
+
+        let mut env = BTreeMap::from([
+            (
+                "HOME".to_string(),
+                owner_home.to_string_lossy().into_owned(),
+            ),
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("GH_TOKEN".to_string(), "owner_gh_tok".to_string()),
+            ("GITHUB_TOKEN".to_string(), "owner_github_tok".to_string()),
+            ("LODY_TOKEN".to_string(), "owner_lody_tok".to_string()),
+            ("LODY_CLI_TOKEN".to_string(), "owner_cli_tok".to_string()),
+            ("LODY_API_KEY".to_string(), "owner_api_key".to_string()),
+            ("LODY_CONFIG_DIR".to_string(), "/owner/cfg".to_string()),
+        ]);
+        let shim_dir = apply_non_owner_shell_env(
+            &mut env,
+            tmp.path(),
+            None,
+            None,
+            None,
+            &GitHubShellEnv::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            shim_dir.parent(),
+            Some(gh_shim_session_bin_root(tmp.path()).as_path())
+        );
+        // Never falls back to shared ambient broker.json.
+        assert_ne!(
+            shim_dir,
+            gh_shim_host_bin_dir(tmp.path(), &broker_state_file_path(tmp.path()))
+        );
+        assert_eq!(
+            shim_dir,
+            gh_shim_host_bin_dir(tmp.path(), &unavailable_broker_state_file_path(tmp.path()))
+        );
+
+        for k in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "LODY_TOKEN",
+            "LODY_CLI_TOKEN",
+            "LODY_API_KEY",
+            "LODY_CONFIG_DIR",
+        ] {
+            assert!(!env.contains_key(k), "{k} must be stripped");
+        }
+        let isolated_data = PathBuf::from(&env["LODY_DATA_DIR"]);
+        assert_eq!(isolated_data, shim_dir.join("non-owner-lody-data"));
+        assert_eq!(
+            fs::metadata(&isolated_data).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let startup_dir = PathBuf::from(&env["ZDOTDIR"]);
+        for name in [
+            "bashenv",
+            ".zshenv",
+            ".zprofile",
+            ".zshrc",
+            ".zlogin",
+            ".zlogout",
+        ] {
+            let content = fs::read_to_string(startup_dir.join(name)).unwrap();
+            assert!(content.contains("unset GH_TOKEN"));
+            assert!(content.contains("LODY_TOKEN"));
+            assert!(!content.contains("$HOME"));
+            assert!(!content.contains("owner-home"));
+        }
+
+        // Stub `gh` blocks fallback to any host `gh` login when Node is absent.
+        let stub_out = Command::new(shim_dir.join("gh"))
+            .arg("auth")
+            .arg("token")
+            .output()
+            .unwrap();
+        assert!(!stub_out.status.success());
+        assert!(String::from_utf8_lossy(&stub_out.stderr).contains("machine_identity_not_allowed"));
+
+        // Sourcing bashenv clears any token re-injected into the child shell env.
+        let sh_out = Command::new("/bin/sh")
+            .args([
+                "-c",
+                ". \"$BASH_ENV\"; printf 'GH=%s|LODY=%s|DATA=%s' \"$GH_TOKEN\" \"$LODY_TOKEN\" \"$LODY_DATA_DIR\"",
+            ])
+            .env("BASH_ENV", &env["BASH_ENV"])
+            .env("GH_TOKEN", "reinjected_gh")
+            .env("LODY_TOKEN", "reinjected_lody")
+            .output()
+            .unwrap();
+        assert!(sh_out.status.success());
+        let stdout = String::from_utf8_lossy(&sh_out.stdout);
+        assert!(stdout.starts_with("GH=|LODY=|DATA="));
+        assert!(stdout.contains(&isolated_data.to_string_lossy().into_owned()));
     }
 }
