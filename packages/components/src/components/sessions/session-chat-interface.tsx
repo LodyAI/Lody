@@ -446,7 +446,6 @@ import {
   type ContextChipAction,
   type ContextChipAutoDeliveryAction,
   type PrCiRun,
-  type WorkspaceLocationKind,
 } from './session-info-chips';
 import {
   resolveSessionInfoBarAutoDeliveryAction,
