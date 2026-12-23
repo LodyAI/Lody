@@ -1037,6 +1037,38 @@ fn mutate_roost_session_entries_locked(
             }
             Ok(None)
         }
+        LoroSessionDocMutation::AppendAssistantItems {
+            assistant_id,
+            items,
+        } => {
+            if items.is_empty() {
+                return Ok(None);
+            }
+            let updated = roost_update_entry_by_id_locked(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                |found| {
+                    let Some(obj) = found.as_object_mut() else {
+                        return false;
+                    };
+                    let items_val = obj
+                        .entry("items".to_string())
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if !items_val.is_array() {
+                        *items_val = Value::Array(Vec::new());
+                    }
+                    if let Some(arr) = items_val.as_array_mut() {
+                        arr.extend(items.iter().cloned());
+                        return true;
+                    }
+                    false
+                },
+                doc_guard,
+            )?;
+            Ok(updated.then(|| "matched".to_string()))
+        }
         LoroSessionDocMutation::UpsertAssistantToolCall {
             assistant_id,
             tool_call_id,
@@ -1605,6 +1637,21 @@ pub(crate) fn mutate_loro_session_doc(
         LoroSessionDocMutation::AppendAssistantThought { assistant_id, text } => {
             if let Some(map) = find_history_entry_map(&history, assistant_id) {
                 append_streaming_text_item(&map, "thought", text)?;
+            }
+        }
+        LoroSessionDocMutation::AppendAssistantItems {
+            assistant_id,
+            items,
+        } => {
+            if !items.is_empty()
+                && let Some(map) = find_history_entry_map(&history, assistant_id)
+            {
+                let list = get_or_create_items_list(&map)?;
+                for item in items {
+                    list.push(json_to_loro_value(item))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
+                returned_id = Some("matched".to_string());
             }
         }
         LoroSessionDocMutation::UpsertAssistantToolCall {

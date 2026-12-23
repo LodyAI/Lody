@@ -2041,6 +2041,20 @@ impl LoroSessionRunner {
 
             let mut text_buf = String::new();
             let mut thought_buf = String::new();
+            let mut image_gen = crate::codex_image_gen::TurnImageGenState::new();
+            let image_gen_ctx = crate::codex_image_gen::ImageGenUploadContext {
+                deps: Arc::clone(&self.deps),
+                data_plane: Arc::clone(&self.data_plane),
+                attachments: Arc::clone(&self.attachments),
+                local_e2ee_control: Arc::clone(&self.local_e2ee_control),
+                push_sink: Arc::clone(&self.push_sink),
+                roost_mutated: Arc::clone(&self.roost_mutated),
+                workspace_id: workspace_id.clone(),
+                session_id: session_id.to_string(),
+                workspace_encrypted,
+                is_roost: slot.lock().is_roost,
+                host_workdir: Some(cwd.to_path_buf()),
+            };
             let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
             flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -2223,15 +2237,62 @@ impl LoroSessionRunner {
                         {
                             continue;
                         }
-                        let pending_events = match translate_running_acp_event(
-                            ev,
-                            slot,
-                            generation,
-                            workspace_encrypted,
-                            &workspace_id.0,
-                            session_id,
-                            now_ms,
-                        ) {
+                        match ev {
+                            lody_ports::AcpInboundEvent::ImageGenerationBegin { call_id } => {
+                                image_gen.handle_begin(slot, sink, &call_id).await;
+                                continue;
+                            }
+                            lody_ports::AcpInboundEvent::ImageGenerationEnd {
+                                call_id,
+                                status,
+                                saved_path,
+                                image,
+                                ..
+                            } => {
+                                self.flush_text_thought(
+                                    sink,
+                                    turn_id,
+                                    assistant_id,
+                                    &mut thought_buf,
+                                    &mut text_buf,
+                                )
+                                .await;
+                                image_gen
+                                    .handle_end(
+                                        &image_gen_ctx,
+                                        slot,
+                                        sink,
+                                        assistant_id,
+                                        call_id,
+                                        status,
+                                        saved_path,
+                                        image,
+                                    )
+                                    .await;
+                                continue;
+                            }
+                            lody_ports::AcpInboundEvent::InlineImageChunk { image } => {
+                                self.flush_text_thought(
+                                    sink,
+                                    turn_id,
+                                    assistant_id,
+                                    &mut thought_buf,
+                                    &mut text_buf,
+                                )
+                                .await;
+                                image_gen.handle_inline_image(&image_gen_ctx, assistant_id, image);
+                                continue;
+                            }
+                            ev => {
+                                let pending_events = match translate_running_acp_event(
+                                    ev,
+                                    slot,
+                                    generation,
+                                    workspace_encrypted,
+                                    &workspace_id.0,
+                                    session_id,
+                                    now_ms,
+                                ) {
                             RunningAcpEventStep::Permission {
                                 request_id,
                                 tool_call_id,
@@ -2310,6 +2371,8 @@ impl LoroSessionRunner {
                         if let Some(exit) = exit_decision {
                             break exit;
                         }
+                            }
+                        }
                     }
                 }
             };
@@ -2317,6 +2380,7 @@ impl LoroSessionRunner {
             drop(ev_rx);
             self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf)
                 .await;
+            image_gen.flush(slot).await;
 
             self.flush_subagent_batch(workspace_id, session_id);
             match loop_exit {

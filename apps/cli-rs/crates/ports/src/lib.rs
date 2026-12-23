@@ -157,7 +157,7 @@ pub use execution::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
     AcpCapabilityRefreshRequest, AcpCommandSummary, AcpConfigOptionChoice, AcpConfigOptionSummary,
-    AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpModeSummary,
+    AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpInlineImage, AcpLauncherPort, AcpModeSummary,
     AcpModelSummary, AcpNativeActivity, AcpObservedSessionCapabilities, AcpPromptBlock,
     AcpProtocolVersion, AcpRuntimeUpdate, AcpSessionArchiveMode, AcpSessionArchiveOutcome,
     AcpSessionPort, AcpSessionStartupConfig, AcpSpawnSpec, ActiveInvocationContext,

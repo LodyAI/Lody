@@ -133,6 +133,7 @@ pub(crate) struct SessionSlot {
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
+    pub image_gen_active_calls: std::collections::BTreeSet<String>,
 }
 
 impl SessionSlot {
@@ -178,6 +179,7 @@ impl SessionSlot {
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
+            image_gen_active_calls: std::collections::BTreeSet::new(),
         }
     }
 
@@ -807,7 +809,10 @@ pub(crate) fn translate_running_acp_event(
         }
         AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
-        | AcpInboundEvent::SubagentEvent { .. } => {}
+        | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -912,6 +917,9 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
     matches!(
         event,
         AcpInboundEvent::MessageChunk { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
             | AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolStatus { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
@@ -1293,6 +1301,9 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
