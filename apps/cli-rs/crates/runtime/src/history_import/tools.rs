@@ -145,6 +145,42 @@ fn is_image(content: &Value) -> bool {
                 || starts(&content["resource"]["uri"], "data:image/")))
 }
 
+/// The MIME type a tool image declares, by block, resource or data URI, as
+/// `readToolImageMimeType` in `packages/shared/src/acp/tool-call-history.ts`.
+fn tool_image_mime_type(content: &Value) -> String {
+    let declared = match &content["mimeType"] {
+        Value::String(text) => Some(text.as_str()),
+        _ => content["resource"]["mimeType"].as_str(),
+    };
+    if let Some(declared) = declared.map(js_trim).filter(|text| !text.is_empty()) {
+        return declared.to_lowercase();
+    }
+    content["resource"]["uri"]
+        .as_str()
+        .map(|uri| uri.trim_start_matches(super::js_text::is_js_space))
+        .filter(|uri| {
+            uri.get(..11)
+                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:image/"))
+        })
+        .map(|uri| &uri[5..])
+        .and_then(|rest| {
+            let end = rest.find([';', ',']).unwrap_or(rest.len());
+            (end > "image/".len()).then(|| rest[..end].to_lowercase())
+        })
+        .unwrap_or_else(|| "image".to_owned())
+}
+
+/// History never keeps tool image bytes. An imported image was never saved by the
+/// daemon, so it becomes the marker the conversation shows as "Image not saved".
+fn omitted_tool_image(content: &Value) -> Value {
+    json!({
+        "type": "image",
+        "data": "",
+        "mimeType": tool_image_mime_type(content),
+        "_meta": { "lody": { "imageOmitted": true } },
+    })
+}
+
 fn is_data_uri(uri: &Value) -> bool {
     uri.as_str().is_some_and(|uri| {
         let uri = uri.trim_start_matches(super::js_text::is_js_space);
@@ -166,7 +202,11 @@ fn strip_payloads(kind: Option<&str>, blocks: &mut Vec<Value>) {
         Some("read") => blocks.retain(|b| is(b, "terminal_command")),
         Some("edit") => blocks.retain(|b| !is(b, "diff") && !is(b, "content")),
         _ => {
-            blocks.retain(|b| !is(b, "content") || !is_image(&b["content"]));
+            for block in blocks.iter_mut() {
+                if is(block, "content") && is_image(&block["content"]) {
+                    block["content"] = omitted_tool_image(&block["content"]);
+                }
+            }
             for block in blocks {
                 if is(block, "diff") {
                     bound_text_field(block, "newText");

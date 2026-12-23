@@ -130,6 +130,8 @@ references.
 
 The shared projection keeps a valid reference with empty `data` and turns every
 other image into the marker, so imports and replays show a marker rather than
-nothing. The tool card renders a reference with the conversation's image block
+nothing. The Rust importer (`apps/cli-rs/crates/runtime/src/history_import/tools.rs`)
+emits the same marker, checked by the shared import goldens; it never honors a
+reference, because a native agent history never contains one. The tool card renders a reference with the conversation's image block
 and its own preview dialog, and a marker as "Image not saved". Existing histories
 are not migrated: images dropped earlier stay absent.
