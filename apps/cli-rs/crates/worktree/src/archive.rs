@@ -127,6 +127,15 @@ fn is_dirty(worktree_path: &Path) -> Option<bool> {
     Some(!bytes.is_empty())
 }
 
+fn has_unsaved_submodule_commits(worktree_path: &Path) -> Option<bool> {
+    let bytes = read_git_ok(worktree_path, &["submodule", "status", "--recursive"])?;
+    let text = String::from_utf8_lossy(&bytes);
+    Some(
+        text.lines()
+            .any(|line| line.starts_with('+') || line.starts_with('U')),
+    )
+}
+
 fn verify_repo_root(worktree_path: &Path) -> Option<PathBuf> {
     let repo_dir = resolve_common_git_repo_root(worktree_path)?;
     if !repo_dir.is_dir() {
@@ -201,6 +210,13 @@ pub(crate) fn inspect_and_backup_worktree_for_archive(
             backup_commit_created: false,
         });
     };
+    if has_unsaved_submodule_commits(&canonical_wt) != Some(false) {
+        return Ok(ArchiveBackupOutcome::Retained {
+            reason: "submodule_unsaved_commits",
+            branch_name: Some(branch_name),
+            backup_commit_created: false,
+        });
+    }
     let backup_commit_created = match run_backup_commit(&canonical_wt, &safe_sid) {
         Ok(created) => created,
         Err(reason) => {
@@ -250,6 +266,12 @@ pub(crate) fn remove_archived_worktree(
         return Err(PortError::new(
             PortErrorKind::Conflict,
             "Worktree became dirty before removal; keeping worktree",
+        ));
+    }
+    if has_unsaved_submodule_commits(&canonical_wt) != Some(false) {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "Submodule has unsaved commits; keeping worktree",
         ));
     }
     let wt_str = canonical_wt.to_string_lossy();
@@ -514,5 +536,68 @@ mod tests {
             }
         );
         assert!(wt.exists());
+    }
+
+    #[test]
+    fn keeps_worktree_when_submodule_has_unsaved_commit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let sub_origin = tmp.path().join("sub-origin");
+        fs::create_dir_all(&sub_origin).expect("mkdir sub");
+        git(&sub_origin, &["init", "-b", "main"]);
+        fs::write(sub_origin.join("sub.txt"), "v1\n").expect("write sub");
+        git(&sub_origin, &["add", "."]);
+        git(&sub_origin, &["commit", "-m", "sub init"]);
+
+        let (repos_root, project, wt, branch) = setup_repo_and_worktree(tmp.path(), "s-sub");
+        // Allow local file:// transport only for this temp-dir git submodule fixture.
+        git(
+            &project,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin.to_str().expect("utf8 path"),
+                "sub",
+            ],
+        );
+        git(&project, &["commit", "-m", "add submodule"]);
+        git(&wt, &["merge", "--ff-only", "main"]);
+        git(
+            &wt,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "sub",
+            ],
+        );
+
+        // Advance submodule HEAD with a commit not recorded in the parent gitlink.
+        let sub_wt = wt.join("sub");
+        fs::write(sub_wt.join("sub.txt"), "v2\n").expect("edit sub");
+        git(&sub_wt, &["add", "sub.txt"]);
+        git(&sub_wt, &["commit", "-m", "sub unsaved commit"]);
+
+        let outcome =
+            inspect_and_backup_worktree_for_archive(&repos_root, &wt, "s-sub").expect("outcome");
+        assert_eq!(
+            outcome,
+            ArchiveBackupOutcome::Retained {
+                reason: "submodule_unsaved_commits",
+                branch_name: Some(branch),
+                backup_commit_created: false,
+            }
+        );
+        assert!(
+            wt.exists(),
+            "worktree with unsaved submodule commit must stay"
+        );
+        assert_eq!(
+            fs::read_to_string(sub_wt.join("sub.txt")).expect("read"),
+            "v2\n"
+        );
     }
 }

@@ -189,7 +189,7 @@ fn list_managed_worktree_session_ids(repos_root: &std::path::Path) -> Vec<String
         let Some(repo_str) = repo_name.to_str() else {
             continue;
         };
-        if !is_safe_worktree_segment(repo_str) {
+        if !is_safe_worktree_segment(repo_str) || repo_str.starts_with("project-") {
             continue;
         }
         let Ok(repo_meta) = repo_entry.path().symlink_metadata() else {
