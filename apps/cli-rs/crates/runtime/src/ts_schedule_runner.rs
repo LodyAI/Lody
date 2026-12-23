@@ -1362,6 +1362,7 @@ pub(crate) async fn process_ts_active_run(
                     msg,
                     agent_prompt.as_deref(),
                     &rt.deps.machine_id.0,
+                    e2ee_genesis_p2.is_some(),
                 )
             {
                 let defer_from = if run_c.state == ScheduleRunState::SessionPrepared {

@@ -88,13 +88,8 @@ pub(crate) fn plan_ts_manual_requests(
         {
             continue;
         }
-        if matches!(
-            gate,
-            TsWorkspaceExecutionGate::ConnectedReady {
-                encrypted_genesis_hex: Some(_),
-                ..
-            }
-        ) && (req.actor_id != sched.author_user_id.0 || req.requested_at > now_ms)
+        if matches!(gate, TsWorkspaceExecutionGate::ConnectedReady { .. })
+            && (req.actor_id != sched.author_user_id.0 || req.requested_at > now_ms)
         {
             continue;
         }
@@ -361,6 +356,7 @@ pub(crate) fn apply_scheduled_message_to_prepared_turn(
     message: &Value,
     agent_prompt: Option<&str>,
     expected_machine_id: &str,
+    is_encrypted_workspace: bool,
 ) -> Result<(), &'static str> {
     let Some(msg_obj) = message.as_object() else {
         return Ok(());
@@ -392,12 +388,15 @@ pub(crate) fn apply_scheduled_message_to_prepared_turn(
                 }
             }
             "local_attachment" => {
+                if is_encrypted_workspace {
+                    return Err("SESSION_UNAVAILABLE");
+                }
                 let attachment_machine = block_obj
                     .get("machineId")
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if attachment_machine.is_some_and(|mid| mid != expected_machine_id) {
+                if attachment_machine != Some(expected_machine_id) {
                     return Err("SESSION_UNAVAILABLE");
                 }
                 items.push(block.clone());
@@ -613,6 +612,25 @@ pub(crate) fn is_session_finished_for_backend(
         return Ok(false);
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
+    if let Ok(Some(fields)) = dp.read_session_meta_fields_map(workspace_id, &session_id.0) {
+        let mq_updated = fields
+            .get("messageQueueUpdatedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let mq_checked = fields
+            .get("messageQueueCheckedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        if mq_updated > mq_checked {
+            return Ok(false);
+        }
+    }
+    if dp
+        .has_ready_loro_mq_entry(workspace_id, &session_id.0)
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
     let history = if is_roost {
         dp.roost_read_raw_entries(workspace_id, &session_id.0)?
     } else {
@@ -659,4 +677,48 @@ pub(crate) fn is_session_active_for_backend(
     meta.processing_user_msg_id.as_deref() == Some(turn_id.0.as_str())
         || (meta.latest_user_msg_id.as_deref() == Some(turn_id.0.as_str())
             && meta.last_handled_user_msg_id.as_deref() != Some(turn_id.0.as_str()))
+}
+
+#[cfg(test)]
+mod row56_tests {
+    use super::apply_scheduled_message_to_prepared_turn;
+    use serde_json::json;
+
+    #[test]
+    fn rejects_local_attachment_without_machine_id_or_in_encrypted_workspace() {
+        let msg_missing = json!({
+            "inputBlocks": [{ "type": "local_attachment", "path": "/tmp/a.txt" }]
+        });
+        let mut prepared = json!({ "userTurn": { "inputConfig": {} } });
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(
+                &mut prepared,
+                &msg_missing,
+                None,
+                "m1",
+                false
+            ),
+            Err("SESSION_UNAVAILABLE")
+        );
+
+        let msg_wrong = json!({
+            "inputBlocks": [{ "type": "local_attachment", "machineId": "m2", "path": "/tmp/a.txt" }]
+        });
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(&mut prepared, &msg_wrong, None, "m1", false),
+            Err("SESSION_UNAVAILABLE")
+        );
+
+        let msg_ok = json!({
+            "inputBlocks": [{ "type": "local_attachment", "machineId": "m1", "path": "/tmp/a.txt" }]
+        });
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(&mut prepared, &msg_ok, None, "m1", true),
+            Err("SESSION_UNAVAILABLE")
+        );
+        assert_eq!(
+            apply_scheduled_message_to_prepared_turn(&mut prepared, &msg_ok, None, "m1", false),
+            Ok(())
+        );
+    }
 }
