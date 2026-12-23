@@ -2,7 +2,7 @@ use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
 use crate::delivery_runner::advance_workspace_delivery;
-use crate::pr_poller_runner::{collect_workspace_pr_poll_targets, poll_github_targets};
+use crate::pr_poller_runner::collect_workspace_pr_poll_targets;
 use crate::remote_sync_runner::{
     RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
 };
@@ -543,6 +543,7 @@ pub(crate) fn spawn_workspace_supervisor(
             let mut startup_loro_notified = false;
             let mut remote_trigger = RemoteSyncWakeReason::Timer;
             let gitlab_bg = crate::gitlab_mr_poller::GitLabBgPoller::default();
+            let pr_association = crate::pr_poller_runner::pr_association::PrAssociationGate::default();
             loop {
                 if cancel.is_cancelled() {
                     break;
@@ -611,16 +612,24 @@ pub(crate) fn spawn_workspace_supervisor(
                 let gh_status_next = if pr_targets.is_empty() {
                     None
                 } else {
-                    poll_github_targets(&rt_clone, &pr_targets, now_ms)
-                        .await
-                        .ok()
-                        .and_then(|s| s.next_due_at_ms)
+                    crate::pr_poller_runner::poll_github_targets_with_association(
+                        &rt_clone,
+                        &pr_targets,
+                        now_ms,
+                        Some(&pr_association),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|s| s.next_due_at_ms)
                 };
                 let gh_discover_next = if cancel.is_cancelled() {
                     None
                 } else {
-                    crate::pr_poller_runner::pr_branch_discovery::discover_github_branches(
-                        &rt_clone, &ws_clone, now_ms,
+                    crate::pr_poller_runner::pr_branch_discovery::discover_github_branches_with_association(
+                        &rt_clone,
+                        &ws_clone,
+                        now_ms,
+                        Some(&pr_association),
                     )
                     .await
                     .ok()

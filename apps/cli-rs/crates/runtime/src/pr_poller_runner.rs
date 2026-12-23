@@ -18,6 +18,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::process::Stdio;
 use std::time::Duration;
 
+#[path = "pr_association.rs"]
+pub(crate) mod pr_association;
 #[path = "pr_branch_discovery.rs"]
 pub(crate) mod pr_branch_discovery;
 
@@ -623,6 +625,15 @@ pub async fn poll_github_targets(
     targets: &[PrPollTargetSpec],
     now_ms: i64,
 ) -> PortResult<PrPollPassSummary> {
+    poll_github_targets_with_association(runtime, targets, now_ms, None).await
+}
+
+pub(crate) async fn poll_github_targets_with_association(
+    runtime: &DaemonRuntime,
+    targets: &[PrPollTargetSpec],
+    now_ms: i64,
+    pr_association: Option<&pr_association::PrAssociationGate>,
+) -> PortResult<PrPollPassSummary> {
     if runtime.deps.storage_lease_mode != StorageLeaseMode::OnlineHost || targets.is_empty() {
         return Ok(PrPollPassSummary::default());
     }
@@ -891,8 +902,18 @@ pub async fn poll_github_targets(
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
         let pr_head_sha = pr_snap.head_sha.clone();
-        let (should_wake, wf_retry_after) =
-            tokio::task::spawn_blocking(move || -> PortResult<(bool, Option<i64>)> {
+        let pr_assoc_input = pr_association.map(|_| lody_ports::PullRequestAssociation {
+            workspace_id: spec.workspace_id.clone(),
+            session_id: spec.session_id.clone(),
+            repo_full_name: pr_snap.repository.clone(),
+            pr_number: pr_snap.pr_number,
+            pr_url: canonical_github_pr_url(&pr_snap.repository, pr_snap.pr_number),
+            branch: pr_snap.branch.clone().unwrap_or_default(),
+            status: effective_status.clone(),
+        });
+        let pr_assoc_key = canonical_github_pr_key(&pr_snap.repository, pr_snap.pr_number);
+        let (should_wake, wf_retry_after, needs_assoc) =
+            tokio::task::spawn_blocking(move || -> PortResult<(bool, Option<i64>, bool)> {
                 let mut pr_changed_any = false;
                 let mut pr_head_changed_any = false;
                 let mut invalidated_any = false;
@@ -940,6 +961,26 @@ pub async fn poll_github_targets(
                     &pr_snap,
                     &effective_status,
                 );
+
+                let is_open_explicit_link = matches!(effective_status.as_str(), "open" | "draft")
+                    && rt_clone
+                        .loro_runner
+                        .as_ref()
+                        .and_then(|r| {
+                            r.data_plane
+                                .read_session_meta_fields_map(&spec_ws_id, &spec_session_id.0)
+                                .ok()
+                                .flatten()
+                        })
+                        .is_some_and(|raw| {
+                            raw.get(&format!(
+                                "prLink:{}",
+                                canonical_github_pr_key(&pr_snap.repository, pr_snap.pr_number)
+                            ))
+                            .and_then(|v| v.get("k"))
+                            .and_then(Value::as_str)
+                                == Some("l")
+                        });
 
                 let mut wf_changed = pr_changed_any || pr_head_changed_any;
                 let mut wf_transient_retry = None;
@@ -1056,10 +1097,17 @@ pub async fn poll_github_targets(
                         || meta_updated
                         || has_waiting_receipt,
                     wf_transient_retry,
+                    is_open_explicit_link,
                 ))
             })
             .await
             .map_err(|e| lody_app::PortError::new(PortErrorKind::Internal, e.to_string()))??;
+
+        if needs_assoc && let (Some(gate), Some(assoc)) = (pr_association, pr_assoc_input) {
+            let _outcome = gate
+                .associate_github_pr(runtime, assoc, &pr_assoc_key, now_ms)
+                .await;
+        }
 
         if let Some(retry_at) = wf_retry_after {
             summary.failed += 1;
