@@ -371,15 +371,20 @@ describe('SessionBrowserPanel controller', () => {
     );
     return box!;
   };
-  const enterAddr = async (el: HTMLElement, v: string) => {
-    const input = q<HTMLInputElement>(el, 'input[aria-label="Address"]')!;
+  const typeInput = async (input: HTMLInputElement, v: string) => {
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, v);
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await actFlush(() =>
+  };
+  const submitInputForm = (input: HTMLInputElement) =>
+    actFlush(() =>
       input.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     );
+  const enterAddr = async (el: HTMLElement, v: string) => {
+    const input = q<HTMLInputElement>(el, 'input[aria-label="Address"]')!;
+    await typeInput(input, v);
+    await submitInputForm(input);
   };
   const clickBtn = (el: ParentNode, label: string) =>
     actFlush(() => q<HTMLButtonElement>(el, `button[aria-label="${label}"]`)!.click());
@@ -1716,5 +1721,81 @@ describe('SessionBrowserPanel controller', () => {
     expect(rtRemote.create).not.toHaveBeenCalled();
     expect(addr(box!)).toBe('http://127.0.0.1:5173/admin');
     expect(box?.textContent).toContain('Press Enter to authorize');
+  });
+
+  it('syncs the empty-state URL input with the toolbar address bar and opens on submit or Open click', async () => {
+    const t = mkRt();
+    const el = await mountPanel(t.runtime);
+    const emptyState = q(el, '[data-testid="browser-preview-empty-state"]');
+    expect(emptyState).not.toBeNull();
+
+    const toolbarInput = q<HTMLInputElement>(el, 'input[aria-label="Address"]')!;
+    const emptyInput = q<HTMLInputElement>(emptyState!, 'input[aria-label="Preview URL"]')!;
+    const openButton = q<HTMLButtonElement>(emptyState!, 'button[type="submit"]')!;
+
+    expect(openButton.textContent).toContain('Open');
+    expect(openButton.disabled).toBe(true);
+
+    await submitInputForm(emptyInput);
+    expect([pub(el), q(el, '[role="alert"]')]).toEqual([null, null]);
+
+    await typeInput(emptyInput, 'example.com/preview');
+    expect([toolbarInput.value, emptyInput.value, openButton.disabled]).toEqual([
+      'example.com/preview',
+      'example.com/preview',
+      false,
+    ]);
+
+    await typeInput(toolbarInput, 'example.com/docs');
+    expect(emptyInput.value).toBe('example.com/docs');
+
+    await act(async () => {
+      emptyInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect([toolbarInput.value, emptyInput.value]).toEqual([
+      'example.com/docs',
+      'example.com/docs',
+    ]);
+
+    await act(async () => {
+      emptyInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect([toolbarInput.value, emptyInput.value, openButton.disabled]).toEqual(['', '', true]);
+
+    await typeInput(emptyInput, 'example.com/preview');
+    await submitInputForm(emptyInput);
+    expect(pub(el)?.getAttribute('data-url')).toBe('https://example.com/preview');
+    expect(q(el, '[data-testid="browser-preview-empty-state"]')).toBeNull();
+  });
+
+  it('pre-fills the empty-state URL input when a candidate is available and opens via Open button', async () => {
+    const t = mkRt({ plane: 'cloud', preview: { candidate: reported.candidate } });
+    const el = await mountPanel(t.runtime);
+    const emptyState = q(el, '[data-testid="browser-preview-empty-state"]');
+    expect(emptyState).not.toBeNull();
+
+    const emptyInput = q<HTMLInputElement>(emptyState!, 'input[aria-label="Preview URL"]')!;
+    const openButton = q<HTMLButtonElement>(emptyState!, 'button[type="submit"]')!;
+    expect([emptyInput.value, openButton.disabled]).toEqual([DASH, false]);
+
+    await actFlush(() => openButton.click());
+    expect(t.create).toHaveBeenCalledWith(
+      mid,
+      sid,
+      'user-1',
+      tgt,
+      expect.objectContaining({ source: 'browser_address', target: tgt }),
+      { restart: undefined }
+    );
+    expect(mgd(el)).not.toBeNull();
   });
 });
