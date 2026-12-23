@@ -151,6 +151,14 @@ fn first_control_migration_imports_own_valid_meta_and_flock_skips_deleted_and_un
     );
 
     // 3. First control op saves unrelated cfg-parity-v2 -> triggers migration of cfg-alternate without losing it.
+    DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: mf_room.id.clone(),
+        },
+    )
+    .unwrap();
     let saved_v2 = hub
         .control_machine_agents(
             &ws,
@@ -386,7 +394,15 @@ fn first_control_migration_imports_own_valid_meta_and_flock_skips_deleted_and_un
             .is_none()
     );
 
-    // Calling `list` completes migration: sets migrated:true and preserves all pre-existing store fields.
+    // Calling `list` after first sync completes migration: sets migrated:true and preserves all pre-existing store fields.
+    DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: mf_room.id.clone(),
+        },
+    )
+    .unwrap();
     let after_list = hub
         .control_machine_agents(&ws, json!({"action": "list"}))
         .unwrap();
@@ -531,7 +547,15 @@ fn unmigrated_private_enumeration_and_migrated_empty_store_authority() {
     ));
     let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
 
-    // 1. After `list` establishes `migrated: true` empty private store, late Flock-only writes are rejected.
+    // 1. After first sync + `list` establishes `migrated: true` empty private store, late Flock-only writes are rejected.
+    DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: mf_room.id.clone(),
+        },
+    )
+    .unwrap();
     assert_eq!(
         hub.control_machine_agents(&ws, json!({ "action": "list" }))
             .unwrap()["ok"],
