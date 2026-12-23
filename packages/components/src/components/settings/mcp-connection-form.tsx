@@ -1,4 +1,4 @@
-import { useId, useState, type FormEvent, type ReactNode } from 'react';
+import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { KeyRound, Plus, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -240,6 +240,9 @@ export function McpConnectionForm({
 }) {
   const { t } = useTranslation();
   const fieldId = useId();
+  const nameRef = useRef<HTMLInputElement>(null);
+  const [submitted, setSubmitted] = useState(false);
+  const [nameTouched, setNameTouched] = useState(false);
   const [access] = useState(() => mcpEditorAccess(official, initialEntry));
   const hideDescription = Boolean(official);
   const advancedCredentials = Boolean(official);
@@ -262,8 +265,15 @@ export function McpConnectionForm({
       ...emptyConnectionFields(transport),
     }));
   };
+  const nameMissing = draft.name.trim().length === 0;
+  const showNameRequired = nameMissing && (submitted || nameTouched);
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (nameMissing) {
+      setSubmitted(true);
+      nameRef.current?.focus();
+      return;
+    }
     void onSubmit(buildMcpConnectionFormValue(draft, initialEntry));
   };
   const isStdio = draft.transport === 'stdio';
@@ -302,13 +312,23 @@ export function McpConnectionForm({
   const identitySection = (
     <>
       <Section title={t('settings.mcp.form.sectionIdentity')}>
-        <Field htmlFor={`${fieldId}-name`} label={t('settings.mcp.form.name')}>
+        <Field
+          htmlFor={`${fieldId}-name`}
+          label={t('settings.mcp.form.name')}
+          error={
+            showNameRequired
+              ? t('settings.mcp.errors.nameRequired', 'Give this server a name.')
+              : undefined
+          }
+        >
           <Input
+            ref={nameRef}
             id={`${fieldId}-name`}
-            required
             autoComplete="off"
             placeholder={t('settings.mcp.form.namePlaceholder')}
+            aria-invalid={showNameRequired || undefined}
             value={draft.name}
+            onBlur={() => setNameTouched(true)}
             onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
           />
         </Field>
@@ -421,7 +441,11 @@ export function McpConnectionForm({
   );
 
   return (
-    <form {...withClassName(stylex.props(catalog.editorForm, xstyle), className)} onSubmit={submit}>
+    <form
+      {...withClassName(stylex.props(catalog.editorForm, xstyle), className)}
+      noValidate
+      onSubmit={submit}
+    >
       <div {...withClassName(stylex.props(catalog.editorBody), 'scrollbar-pro')}>
         {machineFirst ? (
           <>
@@ -473,7 +497,7 @@ export function McpConnectionForm({
         <Button type="button" variant="secondary" disabled={submitting} onClick={onCancel}>
           {t('common.close')}
         </Button>
-        <Button type="submit" disabled={submitting || draft.name.trim().length === 0}>
+        <Button type="submit" disabled={submitting}>
           {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
           {submitting
             ? t('settings.mcp.form.saving')

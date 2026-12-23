@@ -9608,5 +9608,10 @@
   "commands.palette.recentSessions": "Chats recientes",
   "commands.palette.emptyTitle": "Sin resultados",
   "commands.palette.emptyForQuery": "Ningún comando ni chat coincide con «{{query}}».",
-  "commands.palette.clearSearch": "Borrar búsqueda"
+  "commands.palette.clearSearch": "Borrar búsqueda",
+  "settings.agentRoles.errors.agentConfigRequired": "Selecciona una configuración de agente.",
+  "settings.agentRoles.errors.nameRequired": "Asigna un nombre a este rol.",
+  "settings.mcp.errors.nameRequired": "Asigna un nombre a este servidor.",
+  "settings.projectGroups.wizard.details.membersRequired": "Añade al menos una carpeta o repositorio.",
+  "settings.projectGroups.wizard.details.nameRequired": "Asigna un nombre a este proyecto."
 }

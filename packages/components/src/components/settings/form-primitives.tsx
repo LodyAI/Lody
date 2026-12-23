@@ -14,8 +14,20 @@ import { SettingsInfo } from './settings-info';
 
 const styles = stylex.create({
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
-  fieldHead: { display: 'flex', alignItems: 'center', gap: space[1.5] },
-  sectionHead: { display: 'flex', alignItems: 'center', gap: space[1] },
+  fieldHead: { display: 'flex', alignItems: 'center', gap: space[1.5], minWidth: 0 },
+  sectionHead: { display: 'flex', alignItems: 'center', gap: space[1.5], minWidth: 0 },
+  headLabel: { flexShrink: 0 },
+  headError: {
+    marginInlineStart: 'auto',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '12px',
+    fontWeight: 500,
+    lineHeight: 1,
+    color: colors.destructive,
+  },
   fieldIcon: { display: 'inline-flex', color: colors.secondaryLabel },
   fieldHint: { margin: 0, fontSize: '11px', lineHeight: 1.375, color: colors.secondaryLabel },
   /**
@@ -131,19 +143,27 @@ export function Section({
   title,
   hint,
   info,
+  error,
   children,
 }: {
   title: string;
   hint?: string;
   info?: ReactNode;
+  /** Inline validation message placed in the section header so revealing it causes no layout shift. */
+  error?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <section {...stylex.props(surface.formGroup)}>
       <header>
         <div {...stylex.props(styles.sectionHead)}>
-          <h3 {...stylex.props(surface.formGroupTitle)}>{title}</h3>
+          <h3 {...stylex.props(surface.formGroupTitle, styles.headLabel)}>{title}</h3>
           {info != null ? <SettingsInfo label={title}>{info}</SettingsInfo> : null}
+          {error != null ? (
+            <span role="alert" {...stylex.props(styles.headError)}>
+              {error}
+            </span>
+          ) : null}
         </div>
         {hint ? <p {...stylex.props(surface.formGroupHint)}>{hint}</p> : null}
       </header>
@@ -159,6 +179,7 @@ export function Field({
   hint,
   info,
   icon,
+  error,
   children,
 }: {
   /** Associates the label with a control that owns an id; omit for a group. */
@@ -169,16 +190,27 @@ export function Field({
   hint?: ReactNode;
   info?: ReactNode;
   icon?: ReactNode;
+  /** Inline validation message placed in the label row so revealing it causes no layout shift. */
+  error?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <div {...stylex.props(styles.field)}>
       <div {...stylex.props(styles.fieldHead)}>
         {icon ? <span {...stylex.props(styles.fieldIcon)}>{icon}</span> : null}
-        <UiField.Label id={labelId} htmlFor={htmlFor}>
+        <UiField.Label
+          id={labelId}
+          htmlFor={htmlFor}
+          className={stylex.props(styles.headLabel).className}
+        >
           {label}
         </UiField.Label>
         {info != null ? <SettingsInfo label={label}>{info}</SettingsInfo> : null}
+        {error != null ? (
+          <span role="alert" {...stylex.props(styles.headError)}>
+            {error}
+          </span>
+        ) : null}
       </div>
       {children}
       {hint ? <p {...stylex.props(styles.fieldHint)}>{hint}</p> : null}

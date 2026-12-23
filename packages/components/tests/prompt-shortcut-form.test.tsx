@@ -312,4 +312,38 @@ describe('PromptShortcutForm command field', () => {
     });
     expect(saved.map((value) => value.name)).toEqual(['Draft']);
   });
+
+  it('reveals name error on blur when empty and focuses invalid command on submit', async () => {
+    const saved: PromptShortcut[] = [];
+    await renderForm(shortcut({ name: '', slug: '', prompt: '' }), true, async (value) => {
+      saved.push(value);
+    });
+    const nameInput = document.body.querySelector<HTMLInputElement>('#shortcut-name')!;
+    const commandInput = slugInput();
+
+    expect(document.body.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0);
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+
+    // Blurring an empty name shows the inline error immediately.
+    await act(async () => {
+      nameInput.focus();
+      nameInput.blur();
+    });
+    expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.body.querySelector('[role="alert"]')?.textContent).toBe(
+      'Give this Prompt a name.'
+    );
+
+    // Entering a non-ASCII name leaves slug empty; submitting focuses the command field instead of failing with a generic error.
+    await type(nameInput, '代码审查');
+    expect(commandInput.value).toBe('');
+    const form = document.body.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(saved).toEqual([]);
+    expect(commandInput.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(commandInput);
+    expect(document.body.querySelector('[role="alert"]')).toBeNull();
+  });
 });

@@ -1,4 +1,13 @@
-import { Fragment, useId, type ComponentType, type FormEvent, type ReactNode } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ComponentType,
+  type FormEvent,
+  type ReactNode,
+} from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
@@ -138,6 +147,36 @@ const styles = stylex.create({
   /** One rhythm for the whole form: a group's parts sit close, groups keep apart. */
   groups: { display: 'flex', flexDirection: 'column', gap: space[6], minWidth: 0 },
   group: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
+  /** The Name input carries its inline error inside the existing inter-group gap so revealing it causes zero vertical shift. */
+  nameField: { position: 'relative', display: 'flex', flexDirection: 'column', minWidth: 0 },
+  floatingFieldError: {
+    position: 'absolute',
+    top: 'calc(100% + 4px)',
+    insetInlineStart: 0,
+    insetInlineEnd: 0,
+    margin: 0,
+    fontSize: '12px',
+    fontWeight: 500,
+    lineHeight: '16px',
+    color: colors.destructive,
+    whiteSpace: 'nowrap',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+  },
+  inlineError: {
+    margin: 0,
+    fontSize: '12px',
+    fontWeight: 500,
+    lineHeight: '16px',
+    color: colors.destructive,
+  },
+  sectionHeadAside: {
+    display: 'flex',
+    alignItems: 'center',
+    gap: space[2],
+    marginInlineStart: 'auto',
+    minWidth: 0,
+  },
   dot: {
     flexShrink: 0,
     width: '6px',
@@ -146,7 +185,13 @@ const styles = stylex.create({
     backgroundColor: colors.tertiaryLabel,
   },
   dotOnline: { backgroundColor: colors.success },
-  removeTarget: { display: 'flex', justifyContent: 'flex-end' },
+  removeTarget: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  removeTargetEnd: { marginInlineStart: 'auto', flexShrink: 0 },
   issuesTitle: { display: 'block' },
   issues: {
     display: 'flex',
@@ -244,6 +289,20 @@ export function AgentRoleForm({
 }: AgentRoleFormProps) {
   const { t } = useTranslation();
   const fieldId = useId();
+  const nameRef = useRef<HTMLInputElement>(null);
+  const agentConfigTriggerRef = useRef<HTMLButtonElement>(null);
+  const addMachineButtonRef = useRef<HTMLButtonElement>(null);
+  const aliasRef = useRef<HTMLInputElement>(null);
+  const pendingFocusRef = useRef<'agentConfig' | 'alias' | null>(null);
+  const [submitted, setSubmitted] = useState(false);
+  const [touched, setTouched] = useState({
+    name: false,
+    targets: false,
+    agentConfig: false,
+    alias: false,
+  });
+  const markTouched = (field: keyof typeof touched) =>
+    setTouched((previous) => (previous[field] ? previous : { ...previous, [field]: true }));
   const modelSearch = {
     searchPlaceholder: t('chat.runConfig.modelSearchPlaceholder', 'Search models'),
     emptyText: t('chat.runConfig.modelSearchEmpty', 'No models match'),
@@ -276,8 +335,40 @@ export function AgentRoleForm({
       multiTarget,
     });
 
+  useEffect(() => {
+    const focusTarget = pendingFocusRef.current;
+    if (!focusTarget) return;
+    pendingFocusRef.current = null;
+    if (focusTarget === 'agentConfig') agentConfigTriggerRef.current?.focus();
+    else if (focusTarget === 'alias') aliasRef.current?.focus();
+  }, [value.activeMachineId]);
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (errors.length > 0) {
+      setSubmitted(true);
+      if (errors.includes('name_required') || errors.includes('name_taken')) {
+        nameRef.current?.focus();
+      } else if (errors.includes('machine_required')) {
+        addMachineButtonRef.current?.focus();
+      } else if (errors.includes('agent_config_required')) {
+        const incomplete =
+          target && !target.agentConfigId
+            ? target
+            : value.targets.find((candidate) => !candidate.agentConfigId);
+        if (incomplete) {
+          if (incomplete.machineId !== value.activeMachineId) {
+            pendingFocusRef.current = 'agentConfig';
+            update({ activeMachineId: incomplete.machineId });
+          } else {
+            agentConfigTriggerRef.current?.focus();
+          }
+        }
+      } else if (errors.includes('alias_taken')) {
+        aliasRef.current?.focus();
+      }
+      return;
+    }
     onSubmit();
   };
 
@@ -286,6 +377,16 @@ export function AgentRoleForm({
     : [];
   const capabilitiesUnavailable = selectorOptions?.capabilityAuthority === 'unavailable';
   const hasError = (code: AgentRoleFormError) => errors.includes(code);
+  const showNameRequired = hasError('name_required') && (submitted || touched.name);
+  const showNameTaken =
+    hasError('name_taken') && (submitted || touched.name || value.name.trim().length > 0);
+  const showMachineRequired =
+    value.targets.length === 0 && machines.length > 0 && (submitted || touched.targets);
+  const showAgentConfigError = submitted || touched.agentConfig || touched.targets;
+  const showOtherMachineIncomplete =
+    hasError('agent_config_required') &&
+    (!target || Boolean(target.agentConfigId)) &&
+    (submitted || touched.targets);
 
   /** One answer of the open machine: its name on the left, its control on the right. */
   const prop = (label: string, control: ReactNode, id?: string, info?: ReactNode) => (
@@ -310,6 +411,9 @@ export function AgentRoleForm({
           }))}
           value={open.agentConfigId ?? null}
           disabled={agentConfigs.length === 0}
+          onOpenChange={(isOpen) => {
+            if (!isOpen) markTouched('agentConfig');
+          }}
           onValueChange={(agentConfigId) => {
             if (agentConfigId == null) return;
             updateTarget({
@@ -323,8 +427,17 @@ export function AgentRoleForm({
           }}
         >
           <Select.Trigger
+            ref={agentConfigTriggerRef}
             aria-label={t('settings.agentRoles.form.agentConfig')}
-            aria-invalid={(hasError('agent_config_required') && !open.agentConfigId) || undefined}
+            aria-invalid={
+              (showAgentConfigError && hasError('agent_config_required') && !open.agentConfigId) ||
+              undefined
+            }
+            onBlur={(event) => {
+              if (event.currentTarget.getAttribute('aria-expanded') !== 'true') {
+                markTouched('agentConfig');
+              }
+            }}
           >
             <Select.Value placeholder={t('settings.agentRoles.form.agentConfigPlaceholder')} />
           </Select.Trigger>
@@ -357,21 +470,22 @@ export function AgentRoleForm({
       {multiTarget
         ? prop(
             t('settings.agentRoles.form.alias'),
-            <>
-              <Input
-                id={`${fieldId}-alias`}
-                autoComplete="off"
-                maxLength={AGENT_ROLE_ALIAS_MAX_LENGTH}
-                leading={<span aria-hidden="true">@</span>}
-                placeholder={mentionOf({ ...open, alias: '' })}
-                aria-invalid={hasError('alias_taken') || undefined}
-                value={open.alias}
-                onChange={(event) => updateTarget({ alias: event.target.value })}
-              />
-              {hasError('alias_taken') ? (
-                <FormMessage tone="error">{t('settings.agentRoles.errors.aliasTaken')}</FormMessage>
-              ) : null}
-            </>,
+            <Input
+              ref={aliasRef}
+              id={`${fieldId}-alias`}
+              autoComplete="off"
+              maxLength={AGENT_ROLE_ALIAS_MAX_LENGTH}
+              leading={<span aria-hidden="true">@</span>}
+              placeholder={mentionOf({ ...open, alias: '' })}
+              aria-invalid={
+                (hasError('alias_taken') &&
+                  (submitted || touched.alias || open.alias.trim().length > 0)) ||
+                undefined
+              }
+              value={open.alias}
+              onBlur={() => markTouched('alias')}
+              onChange={(event) => updateTarget({ alias: event.target.value })}
+            />,
             `${fieldId}-alias`
           )
         : null}
@@ -471,17 +585,36 @@ export function AgentRoleForm({
         </div>
       ) : null}
       <div {...stylex.props(styles.span, styles.removeTarget)}>
-        <Button
-          type="button"
-          size="small"
-          variant="ghost"
-          tone="destructive"
-          onClick={() => onChange(removeAgentRoleFormTarget(value, open.machineId))}
-        >
-          {t('settings.agentRoles.form.removeFromMachine', {
-            machine: activeMachine?.label ?? '',
-          })}
-        </Button>
+        {showAgentConfigError &&
+        hasError('agent_config_required') &&
+        !open.agentConfigId &&
+        agentConfigs.length > 0 ? (
+          <span role="alert" {...stylex.props(styles.inlineError)}>
+            {t('settings.agentRoles.errors.agentConfigRequired', 'Select an agent config.')}
+          </span>
+        ) : multiTarget &&
+          hasError('alias_taken') &&
+          (submitted || touched.alias || open.alias.trim().length > 0) ? (
+          <span role="alert" {...stylex.props(styles.inlineError)}>
+            {t('settings.agentRoles.errors.aliasTaken')}
+          </span>
+        ) : null}
+        <span {...stylex.props(styles.removeTargetEnd)}>
+          <Button
+            type="button"
+            size="small"
+            variant="ghost"
+            tone="destructive"
+            onClick={() => {
+              markTouched('targets');
+              onChange(removeAgentRoleFormTarget(value, open.machineId));
+            }}
+          >
+            {t('settings.agentRoles.form.removeFromMachine', {
+              machine: activeMachine?.label ?? '',
+            })}
+          </Button>
+        </span>
       </div>
     </>
   );
@@ -492,8 +625,9 @@ export function AgentRoleForm({
         <div {...stylex.props(styles.groups)}>
           {/* The Role's own label, shown as itself: an emoji and a name need no
               heading to be read. */}
-          <div {...stylex.props(styles.group)}>
+          <div {...stylex.props(styles.nameField)}>
             <Input
+              ref={nameRef}
               id={`${fieldId}-name`}
               autoComplete="off"
               aria-label={t('settings.agentRoles.form.name')}
@@ -506,12 +640,19 @@ export function AgentRoleForm({
               }
               maxLength={AGENT_ROLE_NAME_MAX_LENGTH}
               placeholder={t('settings.agentRoles.form.name')}
-              aria-invalid={hasError('name_required') || undefined}
+              aria-invalid={showNameRequired || showNameTaken || undefined}
               value={value.name}
+              onBlur={() => markTouched('name')}
               onChange={(event) => update({ name: event.target.value })}
             />
-            {hasError('name_taken') ? (
-              <FormMessage tone="error">{t('settings.agentRoles.errors.nameTaken')}</FormMessage>
+            {showNameRequired ? (
+              <p role="alert" {...stylex.props(styles.floatingFieldError)}>
+                {t('settings.agentRoles.errors.nameRequired', 'Give this role a name.')}
+              </p>
+            ) : showNameTaken ? (
+              <p role="alert" {...stylex.props(styles.floatingFieldError)}>
+                {t('settings.agentRoles.errors.nameTaken')}
+              </p>
             ) : null}
           </div>
 
@@ -524,41 +665,71 @@ export function AgentRoleForm({
               <h3 id={`${fieldId}-targets`} {...stylex.props(styles.sectionTitle)}>
                 {t('settings.agentRoles.form.sectionTarget')}
               </h3>
-              {addable.length > 0 ? (
-                <span {...stylex.props(styles.headAction)}>
-                  <Menu.Root>
-                    <Menu.Trigger
-                      render={
-                        <Button type="button" size="small" variant="ghost">
-                          <Plus aria-hidden="true" {...stylex.props(catalog.icon)} />
-                          {t('settings.agentRoles.form.addMachine')}
-                        </Button>
-                      }
-                    />
-                    <Menu.Content align="end" width="compact">
-                      {addable.map((machine) => (
-                        <AddMachineItem
-                          key={machine.machineId}
-                          machine={machine}
-                          onAdd={(added) =>
-                            onChange({
-                              ...putAgentRoleFormTarget(value, added),
-                              activeMachineId: added.machineId,
-                            })
-                          }
-                        />
-                      ))}
-                    </Menu.Content>
-                  </Menu.Root>
-                </span>
-              ) : null}
+              <span {...stylex.props(styles.sectionHeadAside)}>
+                {showOtherMachineIncomplete ? (
+                  <Button
+                    role="alert"
+                    type="button"
+                    variant="link"
+                    size="small"
+                    tone="destructive"
+                    onClick={() => {
+                      const incomplete = value.targets.find(
+                        (candidate) => !candidate.agentConfigId
+                      );
+                      if (incomplete) update({ activeMachineId: incomplete.machineId });
+                    }}
+                  >
+                    {t('settings.agentRoles.errors.otherMachineIncomplete')}
+                  </Button>
+                ) : null}
+                {addable.length > 0 ? (
+                  <span {...stylex.props(styles.headAction)}>
+                    <Menu.Root>
+                      <Menu.Trigger
+                        render={
+                          <Button
+                            ref={addMachineButtonRef}
+                            type="button"
+                            size="small"
+                            variant="ghost"
+                          >
+                            <Plus aria-hidden="true" {...stylex.props(catalog.icon)} />
+                            {t('settings.agentRoles.form.addMachine')}
+                          </Button>
+                        }
+                      />
+                      <Menu.Content align="end" width="compact">
+                        {addable.map((machine) => (
+                          <AddMachineItem
+                            key={machine.machineId}
+                            machine={machine}
+                            onAdd={(added) =>
+                              onChange({
+                                ...putAgentRoleFormTarget(value, added),
+                                activeMachineId: added.machineId,
+                              })
+                            }
+                          />
+                        ))}
+                      </Menu.Content>
+                    </Menu.Root>
+                  </span>
+                ) : null}
+              </span>
             </div>
             {value.targets.length === 0 ? (
-              <FormMessage tone={machines.length === 0 ? 'warning' : 'error'}>
-                {machines.length === 0
-                  ? t('settings.agentRoles.form.noMachines')
-                  : t('settings.agentRoles.errors.machineRequired')}
-              </FormMessage>
+              machines.length === 0 ? (
+                <FormMessage tone="warning">{t('settings.agentRoles.form.noMachines')}</FormMessage>
+              ) : showMachineRequired ? (
+                <p role="alert" {...stylex.props(catalog.meta, styles.inlineError)}>
+                  {t('settings.agentRoles.errors.machineRequired')}
+                </p>
+              ) : (
+                <p {...stylex.props(catalog.meta)}>
+                  {t('settings.agentRoles.form.machinePlaceholder', 'Select a machine')}
+                </p>
+              )
             ) : (
               <div {...stylex.props(settingsRecordsCard)}>
                 {value.targets.map((candidate, index) => {
@@ -591,7 +762,9 @@ export function AgentRoleForm({
                         <span
                           {...stylex.props(
                             styles.targetAgent,
-                            !candidate.agentConfigId && styles.targetAgentMissing
+                            !candidate.agentConfigId &&
+                              showAgentConfigError &&
+                              styles.targetAgentMissing
                           )}
                         >
                           {candidate.agentConfigId
@@ -621,21 +794,6 @@ export function AgentRoleForm({
                 })}
               </div>
             )}
-            {hasError('agent_config_required') && target?.agentConfigId ? (
-              <FormMessage tone="error">
-                <Button
-                  type="button"
-                  variant="link"
-                  size="small"
-                  onClick={() => {
-                    const incomplete = value.targets.find((candidate) => !candidate.agentConfigId);
-                    if (incomplete) update({ activeMachineId: incomplete.machineId });
-                  }}
-                >
-                  {t('settings.agentRoles.errors.otherMachineIncomplete')}
-                </Button>
-              </FormMessage>
-            ) : null}
           </section>
 
           <Field
@@ -691,7 +849,7 @@ export function AgentRoleForm({
         <Button type="button" variant="secondary" disabled={submitting} onClick={onCancel}>
           {t('common.cancel')}
         </Button>
-        <Button type="submit" disabled={submitting || errors.length > 0}>
+        <Button type="submit" disabled={submitting}>
           {submitting ? <Spinner size="small" aria-hidden="true" /> : null}
           {isEditing ? t('common.save') : t('settings.agentRoles.form.create')}
         </Button>

@@ -132,3 +132,171 @@ describe('AgentRoleEditorDialog leave guard', () => {
     expect(mocks.opens).toEqual([{ tab: 'agents', options: { machineId } }]);
   });
 });
+
+describe('AgentRoleForm deferred validation', () => {
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    document.body.innerHTML = '';
+  });
+
+  it('keeps untouched create forms calm, reveals errors on blur or submit, and focuses the first invalid field', async () => {
+    const { AgentRoleForm: RealAgentRoleForm } = await vi.importActual<
+      typeof import('../src/components/settings/agent-role-form')
+    >('../src/components/settings/agent-role-form');
+    const onSubmit = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <RealAgentRoleForm
+          value={{
+            ...EMPTY_AGENT_ROLE_FORM_VALUE,
+            name: '',
+            activeMachineId: machineId,
+            targets: [createAgentRoleTargetFormValue(machineId)],
+          }}
+          onChange={() => {}}
+          machines={[{ machineId, label: 'Build machine', online: true }]}
+          agentConfigs={[
+            {
+              agentConfigId: 'config-1' as import('@lody/shared').AgentConfigId,
+              label: 'Codex',
+            },
+          ]}
+          selectorOptions={null}
+          issues={[]}
+          errors={['name_required', 'agent_config_required']}
+          onSubmit={onSubmit}
+          onCancel={() => {}}
+        />
+      )
+    );
+
+    const nameInput = container.querySelector<HTMLInputElement>('input[aria-label="Name"]')!;
+    const agentConfigTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Agent config"]'
+    )!;
+    const submitButton = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+
+    expect(container.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0);
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0);
+    expect(submitButton.disabled).toBe(false);
+
+    // Blurring an empty name reveals only the name error.
+    await act(async () => {
+      nameInput.focus();
+      nameInput.blur();
+    });
+    expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+    expect(agentConfigTrigger.getAttribute('aria-invalid')).toBeNull();
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(container.textContent).toContain('Give this role a name.');
+
+    // Submitting with errors blocks save, reveals remaining errors, and focuses Name first.
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(nameInput);
+    expect(agentConfigTrigger.getAttribute('aria-invalid')).toBe('true');
+    expect(container.textContent).toContain('Select an agent config.');
+  });
+
+  it('expands and focuses an incomplete target agent config when name is valid on submit', async () => {
+    const { AgentRoleForm: RealAgentRoleForm } = await vi.importActual<
+      typeof import('../src/components/settings/agent-role-form')
+    >('../src/components/settings/agent-role-form');
+    const onSubmit = vi.fn();
+
+    function Harness() {
+      const [formValue, setFormValue] = useState<AgentRoleFormValue>({
+        ...EMPTY_AGENT_ROLE_FORM_VALUE,
+        name: 'Reviewer',
+        activeMachineId: null,
+        targets: [createAgentRoleTargetFormValue(machineId)],
+      });
+      return (
+        <RealAgentRoleForm
+          value={formValue}
+          onChange={setFormValue}
+          machines={[{ machineId, label: 'Build machine', online: true }]}
+          agentConfigs={[
+            {
+              agentConfigId: 'config-1' as import('@lody/shared').AgentConfigId,
+              label: 'Codex',
+            },
+          ]}
+          selectorOptions={null}
+          issues={[]}
+          errors={['agent_config_required']}
+          onSubmit={onSubmit}
+          onCancel={() => {}}
+        />
+      );
+    }
+
+    await act(async () => root.render(<Harness />));
+    expect(container.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0);
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0);
+
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    const agentConfigTrigger = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Agent config"]'
+    )!;
+    expect(agentConfigTrigger).toBeTruthy();
+    expect(agentConfigTrigger.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(agentConfigTrigger);
+  });
+
+  it('reveals missing-machine error only after removing a target or submitting', async () => {
+    const { AgentRoleForm: RealAgentRoleForm } = await vi.importActual<
+      typeof import('../src/components/settings/agent-role-form')
+    >('../src/components/settings/agent-role-form');
+    const onSubmit = vi.fn();
+
+    await act(async () =>
+      root.render(
+        <RealAgentRoleForm
+          value={{
+            ...EMPTY_AGENT_ROLE_FORM_VALUE,
+            name: 'Reviewer',
+            activeMachineId: null,
+            targets: [],
+          }}
+          onChange={() => {}}
+          machines={[{ machineId, label: 'Build machine', online: true }]}
+          agentConfigs={[]}
+          selectorOptions={null}
+          issues={[]}
+          errors={['machine_required']}
+          onSubmit={onSubmit}
+          onCancel={() => {}}
+        />
+      )
+    );
+
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).toContain('Select a machine');
+
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Add the role to at least one machine.');
+  });
+});

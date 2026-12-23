@@ -63,7 +63,6 @@ const styles = stylex.create({
   trigger: { display: 'flex', flexGrow: 1, alignItems: 'center', gap: space[1.5], minWidth: 0 },
   value: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
   issuesTitle: { display: 'block' },
-  fieldError: { margin: 0, fontSize: '12px', lineHeight: 1.375, color: colors.destructive },
   issues: {
     display: 'flex',
     flexDirection: 'column',
@@ -165,6 +164,7 @@ export function PromptShortcutForm({
   // name, so renaming an existing Shortcut never silently moves its command.
   const [slugTouched, setSlugTouched] = useState(() => !isNew || initial.slug.length > 0);
   const slugFieldRef = useRef<HTMLDivElement>(null);
+  const slugInputRef = useRef<HTMLInputElement>(null);
   // The field keeps what is typed rather than rejecting mid-token characters:
   // `a-` is a draft on the way to `a-b`, not an error to undo. Validity is
   // reported, not enforced — a valid draft is already the value when focus
@@ -209,6 +209,11 @@ export function PromptShortcutForm({
     }
     // A rejected save is when the field warning has to be honest too: a
     // command that never passed validation stops following the name.
+    if (slugInvalid) {
+      setSlugTouched(true);
+      slugInputRef.current?.focus();
+      return;
+    }
     setSlugTouched(true);
     try {
       const parsed = parsePromptShortcut({
@@ -253,12 +258,10 @@ export function PromptShortcutForm({
               <Field
                 htmlFor="shortcut-name"
                 label={t('settings.promptShortcuts.name', 'Name')}
-                hint={
-                  nameMissing ? (
-                    <span role="alert" {...stylex.props(styles.fieldError)}>
-                      {t('settings.promptShortcuts.nameRequired', 'Give this Prompt a name.')}
-                    </span>
-                  ) : undefined
+                error={
+                  nameMissing
+                    ? t('settings.promptShortcuts.nameRequired', 'Give this Prompt a name.')
+                    : undefined
                 }
               >
                 <Input
@@ -269,6 +272,9 @@ export function PromptShortcutForm({
                   maxLength={PROMPT_SHORTCUT_LIMITS.name}
                   aria-invalid={nameMissing || undefined}
                   disabled={saving}
+                  onBlur={() => {
+                    if (!value.name.trim()) setNameMissing(true);
+                  }}
                   onChange={(event) => {
                     const name = event.target.value;
                     if (name.trim()) setNameMissing(false);
@@ -287,6 +293,7 @@ export function PromptShortcutForm({
                 label={t('settings.promptShortcuts.command', 'Slash command')}
               >
                 <Input
+                  ref={slugInputRef}
                   id="shortcut-slug"
                   autoComplete="off"
                   leading={<span aria-hidden="true">/</span>}
@@ -294,6 +301,7 @@ export function PromptShortcutForm({
                   maxLength={PROMPT_SHORTCUT_LIMITS.slug}
                   disabled={saving}
                   aria-invalid={showSlugWarning || undefined}
+                  onBlur={() => setSlugTouched(true)}
                   onChange={(event) => {
                     setSlugTouched(true);
                     setValue((previous) => ({ ...previous, slug: event.target.value }));

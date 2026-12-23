@@ -16,6 +16,7 @@ import type { WorkspaceRuntime } from '../src/atoms/runtime';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { Tooltip } from '@lody/ui/tooltip';
 import { McpSetting } from '../src/components/settings/mcp-setting';
+import { McpConnectionForm } from '../src/components/settings/mcp-connection-form';
 import { SettingsPaneHeaderProvider } from '../src/components/settings/settings-page-header';
 import {
   deriveMcpAvailability,
@@ -1327,5 +1328,61 @@ it('switches per-machine MCP defaults independently across Mac, Windows, and rea
     container.remove();
     vi.unstubAllGlobals();
     catalog.machineDefaults = new Map();
+  }
+});
+
+it('McpConnectionForm stays calm on open and reveals inline name error with auto-focus on blur or submit', async () => {
+  await initI18n('en');
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const onSubmit = vi.fn();
+
+  try {
+    await act(async () =>
+      root.render(<McpConnectionForm onSubmit={onSubmit} onCancel={() => {}} />)
+    );
+
+    const nameInput = container.querySelector<HTMLInputElement>('input[placeholder]')!;
+    const submitButton = container.querySelector<HTMLButtonElement>('button[type="submit"]')!;
+    expect(container.querySelectorAll('[aria-invalid="true"]')).toHaveLength(0);
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0);
+    expect(submitButton.disabled).toBe(false);
+
+    // Blurring an empty name shows the inline error.
+    await act(async () => {
+      nameInput.focus();
+      nameInput.blur();
+    });
+    expect(nameInput.getAttribute('aria-invalid')).toBe('true');
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Give this server a name.'
+    );
+
+    // Submitting while empty blocks save and returns focus to the name field.
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(nameInput);
+
+    // Typing a name clears the error and submits cleanly.
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!;
+    await act(async () => {
+      setter.call(nameInput, 'Workspace files');
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(nameInput.getAttribute('aria-invalid')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0]?.name).toBe('Workspace files');
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
   }
 });

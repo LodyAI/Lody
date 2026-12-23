@@ -9605,5 +9605,10 @@
   "commands.palette.recentSessions": "Recent chats",
   "commands.palette.emptyTitle": "No matching results",
   "commands.palette.emptyForQuery": "No commands or chats match “{{query}}”.",
-  "commands.palette.clearSearch": "Clear search"
+  "commands.palette.clearSearch": "Clear search",
+  "settings.agentRoles.errors.agentConfigRequired": "Select an agent config.",
+  "settings.agentRoles.errors.nameRequired": "Give this role a name.",
+  "settings.mcp.errors.nameRequired": "Give this server a name.",
+  "settings.projectGroups.wizard.details.membersRequired": "Add at least one folder or repository.",
+  "settings.projectGroups.wizard.details.nameRequired": "Give this project a name."
 }

@@ -175,7 +175,7 @@ const MCP_ADD_DIALOG_WIDTH = '860px';
  * configures an official service before it is saved; `edit` an existing entry.
  */
 type EditorState =
-  | { mode: 'pick'; tab: AddTab }
+  | { mode: 'pick'; tab: AddTab; draftId: McpServerId }
   | { mode: 'add'; template: OfficialMcpTemplate; draft: WorkspaceMcpServerMeta }
   | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
 
@@ -206,7 +206,6 @@ export function McpSetting() {
   const [defaultError, setDefaultError] = useState<string>();
   const [pendingRemoval, setPendingRemoval] = useState<WorkspaceMcpServerMeta | null>(null);
   const [removing, setRemoving] = useState(false);
-  const draftId = useRef<McpServerId | undefined>(undefined);
 
   /** The first entry made from each official template shows as that service. */
   const { cardEntries, officialByServerId } = useMemo(() => {
@@ -323,10 +322,11 @@ export function McpSetting() {
   }, [runtime, localMachineId, user?.id]);
 
   const openEditor = (next: EditorState) => {
-    draftId.current = next.mode === 'pick' ? (crypto.randomUUID() as McpServerId) : undefined;
     setError(undefined);
     setEditor(next);
   };
+  const openAddDialog = (tab: AddTab = 'integrations') =>
+    openEditor({ mode: 'pick', tab, draftId: crypto.randomUUID() as McpServerId });
 
   const [actionIntent, setActionIntent] = useAtom(settingsActionIntentAtom);
   useEffect(() => {
@@ -338,7 +338,7 @@ export function McpSetting() {
     }
     if (act.create) {
       setActionIntent(null);
-      openEditor({ mode: 'pick', tab: 'integrations' });
+      openAddDialog('integrations');
       return;
     }
     if (act.serverId) {
@@ -369,7 +369,11 @@ export function McpSetting() {
     const entry: WorkspaceMcpServerMeta = {
       id:
         existing?.id ??
-        (editor?.mode === 'add' ? editor.draft.id : draftId.current) ??
+        (editor?.mode === 'add'
+          ? editor.draft.id
+          : editor?.mode === 'pick'
+            ? editor.draftId
+            : undefined) ??
         (crypto.randomUUID() as McpServerId),
       name: value.name,
       transport: value.transport,
@@ -550,11 +554,7 @@ export function McpSetting() {
   const editorState = shownEditor?.mode === 'edit' ? rowState(shownEditor.entry) : undefined;
   const addLabel = t('settings.mcp.add');
   const addButton = (
-    <Button
-      size="small"
-      variant="secondary"
-      onClick={() => openEditor({ mode: 'pick', tab: 'integrations' })}
-    >
+    <Button size="small" variant="secondary" onClick={() => openAddDialog('integrations')}>
       <Plus {...stylex.props(catalog.icon)} />
       {addLabel}
     </Button>
@@ -780,7 +780,9 @@ export function McpSetting() {
               key={
                 shownEditor.mode === 'edit'
                   ? shownEditor.entry.id
-                  : `new:${shownEditor.mode === 'add' ? shownEditor.template.id : ''}`
+                  : shownEditor.mode === 'add'
+                    ? shownEditor.draft.id
+                    : shownEditor.draftId
               }
               {...(shownEditor.mode === 'edit'
                 ? {

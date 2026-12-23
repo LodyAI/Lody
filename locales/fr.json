@@ -9608,5 +9608,10 @@
   "commands.palette.recentSessions": "Discussions récentes",
   "commands.palette.emptyTitle": "Aucun résultat",
   "commands.palette.emptyForQuery": "Aucune commande ni discussion ne correspond à « {{query}} ».",
-  "commands.palette.clearSearch": "Effacer la recherche"
+  "commands.palette.clearSearch": "Effacer la recherche",
+  "settings.agentRoles.errors.agentConfigRequired": "Sélectionnez une configuration d’agent.",
+  "settings.agentRoles.errors.nameRequired": "Donnez un nom à ce rôle.",
+  "settings.mcp.errors.nameRequired": "Donnez un nom à ce serveur.",
+  "settings.projectGroups.wizard.details.membersRequired": "Ajoutez au moins un dossier ou un dépôt.",
+  "settings.projectGroups.wizard.details.nameRequired": "Donnez un nom à ce projet."
 }
