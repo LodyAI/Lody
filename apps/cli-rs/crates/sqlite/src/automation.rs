@@ -2744,20 +2744,64 @@ impl AutomationStorePort for SqliteAutomationStore {
         )
     }
 
-    fn count_capacity_work_attempts(
+    fn read_capacity_work(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work_id: &str,
+    ) -> PortResult<Option<Value>> {
+        automation_capacity::read_capacity_work_impl(self, scope, work_id)
+    }
+    fn update_capacity_work_state(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work_id: &str,
+        state: &str,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        automation_capacity::update_capacity_work_state_impl(self, scope, work_id, state, now_ms)
+    }
+    fn supersede_capacity_work(
         &self,
         scope: &AutomationWorkspaceScope,
         session_id: &str,
         turn_id: &str,
-    ) -> PortResult<u32> {
-        automation_capacity::count_capacity_work_attempts_impl(self, scope, session_id, turn_id)
+        invocation_id: Option<&str>,
+        now_ms: i64,
+    ) -> PortResult<()> {
+        automation_capacity::supersede_capacity_work_impl(
+            self,
+            scope,
+            session_id,
+            turn_id,
+            invocation_id,
+            now_ms,
+        )
     }
-
+    fn claim_capacity_work(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work_id: &str,
+        invocation_id: &str,
+    ) -> PortResult<bool> {
+        automation_capacity::claim_capacity_work_impl(self, scope, work_id, invocation_id)
+    }
+    fn activate_current_capacity_failure(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        session_id: &str,
+        turn_id: &str,
+        prompt: &str,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        automation_capacity::activate_current_capacity_failure_impl(
+            self, scope, session_id, turn_id, prompt, now_ms,
+        )
+    }
     fn record_pending_work_and_receipt(
         &self,
         scope: &AutomationWorkspaceScope,
         work: &Value,
-        rule: &Value,
+        rule: Option<&Value>,
         event: &Value,
         prompt: &str,
         not_before_ms: i64,
@@ -2839,44 +2883,7 @@ impl AutomationStorePort for SqliteAutomationStore {
     }
 }
 
-fn query_enabled_policy_rules_conn(
-    conn: &Connection,
-    machine_id: &str,
-    policy: &str,
-    owner_user_id: Option<&str>,
-) -> PortResult<Vec<Value>> {
-    let mut stmt = conn
-        .prepare("SELECT payload FROM rules")
-        .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))
-        .map_err(map_sql_err)?;
-    let mut out = Vec::new();
-    for row in rows {
-        let raw = row.map_err(map_sql_err)?;
-        let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        if doc.get("enabled").and_then(Value::as_bool) != Some(true)
-            || doc.pointer("/handler/kind").and_then(Value::as_str) != Some("policy")
-            || doc.pointer("/handler/policy").and_then(Value::as_str) != Some(policy)
-            || doc.get("ownerMachineId").and_then(Value::as_str) != Some(machine_id)
-            || doc
-                .pointer("/scope/sessionId")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-        {
-            continue;
-        }
-        if let Some(req_owner) = owner_user_id
-            && doc.get("ownerUserId").and_then(Value::as_str) != Some(req_owner)
-        {
-            continue;
-        }
-        out.push(doc);
-    }
-    Ok(out)
-}
+use automation_capacity::query_enabled_policy_rules_conn;
 
 fn read_session_settings_conn(conn: &Connection, session_id: &str) -> PortResult<Value> {
     let mut out = Map::new();

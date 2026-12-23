@@ -233,14 +233,110 @@ fn wake_blocked_quota_recovery_receipts(
     woken
 }
 
-/// Records `pending_work` and emits a `recover-capacity` receipt when a turn fails with
-/// `acp_quota_exhausted` or `acp_provider_overloaded` in a plaintext workspace.
+/// Observes every finalized turn for `recover-capacity`:
+/// 1. Cancels pending work on older turns when this turn is the current input (`supersedeWork`).
+/// 2. Updates any resumed work referenced by `_lodyAutomation.workIntentId` with the turn outcome.
+/// 3. Records `pending_work` and its capacity event whenever a turn fails with
+///    `acp_quota_exhausted` or `acp_provider_overloaded` (even if `recoverCapacity` is not yet
+///    enabled), chaining `attempts` through `resumed.attempts + 1`, and emits a receipt when the
+///    policy rule is enabled.
+///
 /// Returns `true` if a new actionable recovery receipt was published.
-pub(crate) fn maybe_record_capacity_failure_from_settlement(
+pub(crate) fn maybe_handle_turn_settlement_for_capacity(
     deps: &DaemonDependencies,
     dp: &dyn DataPlaneSyncPort,
     settlement: &LoroTurnSettlement,
 ) -> bool {
+    if !matches!(
+        deps.engine
+            .read_workspace_security_mode(&settlement.workspace_id),
+        Ok(WorkspaceSecurityMode::Plaintext)
+    ) {
+        return false;
+    }
+    let Some(turn_id) = settlement.turn_ids.first().map(String::as_str) else {
+        return false;
+    };
+    let Ok(Some(meta)) =
+        dp.read_session_meta_entry(&settlement.workspace_id, &settlement.session_id)
+    else {
+        return false;
+    };
+    if meta.is_deleted {
+        return false;
+    }
+    let scope = AutomationWorkspaceScope {
+        machine_id: deps.machine_id.clone(),
+        workspace_id: settlement.workspace_id.clone(),
+    };
+    let now_ms = deps.clock.now_epoch_ms().as_i64();
+    let is_roost = meta.history_backend.as_deref() == Some("roost");
+    let turn_entry = if is_roost {
+        dp.roost_read_raw_entries(&settlement.workspace_id, &settlement.session_id)
+            .ok()
+            .and_then(|rows| {
+                rows.into_iter()
+                    .rev()
+                    .find(|row| row.get("id").and_then(Value::as_str) == Some(turn_id))
+            })
+    } else {
+        dp.read_loro_session_history_entry(
+            &settlement.workspace_id,
+            &settlement.session_id,
+            turn_id,
+        )
+        .ok()
+        .flatten()
+    };
+    let origin = turn_entry
+        .as_ref()
+        .and_then(|e| e.pointer("/inputConfig/_lodyAutomation"));
+    let origin_invocation_id = origin
+        .and_then(|o| o.get("invocationId"))
+        .and_then(Value::as_str);
+    let origin_work_intent_id = origin
+        .and_then(|o| o.get("workIntentId"))
+        .and_then(Value::as_str);
+
+    let current_input = meta
+        .latest_user_msg_id
+        .as_deref()
+        .is_none_or(|id| id == turn_id);
+    if current_input {
+        deps.automation_store
+            .supersede_capacity_work(
+                &scope,
+                &settlement.session_id,
+                turn_id,
+                origin_invocation_id,
+                now_ms,
+            )
+            .log_warn_if_err("automation.supersede_capacity_work");
+    }
+
+    let resumed = origin_work_intent_id.and_then(|wid| {
+        deps.automation_store
+            .read_capacity_work(&scope, wid)
+            .ok()
+            .flatten()
+    });
+    if let Some(ref work) = resumed
+        && work.get("invocationId").and_then(Value::as_str) == origin_invocation_id
+        && work.get("state").and_then(Value::as_str) != Some("cancelled")
+        && let Some(resumed_id) = work.get("id").and_then(Value::as_str)
+    {
+        let outcome = if settlement.succeeded {
+            "settled"
+        } else if settlement.cancelled {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        deps.automation_store
+            .update_capacity_work_state(&scope, resumed_id, outcome, now_ms)
+            .log_warn_if_err("automation.update_resumed_work_state");
+    }
+
     if settlement.succeeded || settlement.cancelled || settlement.user_stop {
         return false;
     }
@@ -257,46 +353,24 @@ pub(crate) fn maybe_record_capacity_failure_from_settlement(
         "acp_quota_exhausted" => false,
         _ => return false,
     };
-    if !matches!(
-        deps.engine
-            .read_workspace_security_mode(&settlement.workspace_id),
-        Ok(WorkspaceSecurityMode::Plaintext)
-    ) {
-        return false;
-    }
-    let Some(turn_id) = settlement.turn_ids.first().map(String::as_str) else {
-        return false;
-    };
-    let scope = AutomationWorkspaceScope {
-        machine_id: deps.machine_id.clone(),
-        workspace_id: settlement.workspace_id.clone(),
-    };
-    let Ok(rules) = deps
-        .automation_store
-        .list_enabled_policy_rules(&scope, "recover-capacity")
-    else {
-        return false;
-    };
-    let Some(rule) = rules.into_iter().find(|r| {
-        r.pointer("/scope/sessionId").and_then(Value::as_str)
-            == Some(settlement.session_id.as_str())
-    }) else {
-        return false;
-    };
-    let Ok(Some(meta)) =
-        dp.read_session_meta_entry(&settlement.workspace_id, &settlement.session_id)
-    else {
-        return false;
-    };
     let Some(binding_id) = meta.agent_config_id.as_deref().filter(|s| !s.is_empty()) else {
         return false;
     };
-    let now_ms = deps.clock.now_epoch_ms().as_i64();
-    let attempts = deps
+    let rule = deps
         .automation_store
-        .count_capacity_work_attempts(&scope, &settlement.session_id, turn_id)
+        .list_enabled_policy_rules(&scope, "recover-capacity")
+        .ok()
+        .and_then(|rules| {
+            rules.into_iter().find(|r| {
+                r.pointer("/scope/sessionId").and_then(Value::as_str)
+                    == Some(settlement.session_id.as_str())
+            })
+        });
+    let attempts = resumed
+        .as_ref()
+        .and_then(|w| w.get("attempts").and_then(Value::as_u64))
+        .map(|a| u32::try_from(a).unwrap_or(u32::MAX).saturating_add(1))
         .unwrap_or(0);
-    let current_input = meta.latest_user_msg_id.as_deref() == Some(turn_id);
     let state = if !current_input {
         "cancelled"
     } else if overloaded && attempts >= OVERLOAD_MAX_ATTEMPTS {
@@ -327,7 +401,10 @@ pub(crate) fn maybe_record_capacity_failure_from_settlement(
     let owner_uid = meta
         .owner_user_id
         .as_deref()
-        .or_else(|| rule.get("ownerUserId").and_then(Value::as_str))
+        .or_else(|| {
+            rule.as_ref()
+                .and_then(|r| r.get("ownerUserId").and_then(Value::as_str))
+        })
         .unwrap_or("");
     let work = json!({
         "id": work_id,
@@ -377,13 +454,51 @@ pub(crate) fn maybe_record_capacity_failure_from_settlement(
             .record_pending_work_and_receipt(
                 &scope,
                 &work,
-                &rule,
+                rule.as_ref(),
                 &event,
                 RECOVER_CAPACITY_PROMPT,
                 not_before_ms,
                 now_ms,
             )
             .warn_on_err("automation.record_capacity_work"),
+        Some(Some(_))
+    )
+}
+
+/// Activates an existing recorded `blocked_on_capacity` work row for the session's current turn
+/// when the user enables `recoverCapacity: true` after the failure occurred.
+pub(crate) fn activate_current_capacity_failure_if_enabled(
+    deps: &DaemonDependencies,
+    scope: &AutomationWorkspaceScope,
+    session_id: &lody_app::SessionId,
+    now_ms: i64,
+) -> bool {
+    if !matches!(
+        deps.engine
+            .read_workspace_security_mode(&scope.workspace_id),
+        Ok(WorkspaceSecurityMode::Plaintext)
+    ) {
+        return false;
+    }
+    let Ok(Some(meta)) = deps
+        .engine
+        .read_session_meta(&scope.workspace_id, session_id)
+    else {
+        return false;
+    };
+    let Some(turn_id) = meta.latest_user_msg_id.as_ref() else {
+        return false;
+    };
+    matches!(
+        deps.automation_store
+            .activate_current_capacity_failure(
+                scope,
+                &session_id.0,
+                &turn_id.0,
+                RECOVER_CAPACITY_PROMPT,
+                now_ms,
+            )
+            .warn_on_err("automation.activate_current_capacity_failure"),
         Some(Some(_))
     )
 }

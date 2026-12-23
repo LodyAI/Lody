@@ -111,7 +111,7 @@ impl DaemonRuntime {
                     &settlement,
                 );
             }
-            if crate::automation_capacity::maybe_record_capacity_failure_from_settlement(
+            if crate::automation_capacity::maybe_handle_turn_settlement_for_capacity(
                 &plugin_deps,
                 dp_for_plugin.as_ref(),
                 &settlement,

@@ -562,12 +562,14 @@ pub(crate) async fn configure_session_settings_with_delivery(
     now_ms: i64,
 ) -> PortResult<Value> {
     let delivery_lock = delivery_status_lock_for(runtime, &scope.workspace_id);
-    let (payload, cancel_event_id) = {
+    let ws_for_wake = scope.workspace_id.clone();
+    let activate_recovery = settings.get("recoverCapacity") == Some(&Value::Bool(true));
+    let (payload, cancel_event_id, activated_recovery) = {
         let _status_guard = delivery_lock.lock().await;
         let rt_clone = runtime.clone();
         let scope_c = scope.clone();
         let sid_c = session_id.clone();
-        tokio::task::spawn_blocking(move || -> PortResult<(Value, Option<String>)> {
+        tokio::task::spawn_blocking(move || -> PortResult<(Value, Option<String>, bool)> {
             let store = rt_clone.deps.automation_store.as_ref();
             let previous = store
                 .read_session_settings(&scope_c, &sid_c)
@@ -582,7 +584,14 @@ pub(crate) async fn configure_session_settings_with_delivery(
             let cancel_ev = apply_auto_deliver_configure_locked(
                 &rt_clone, &scope_c, &sid_c, &previous, &settings, now_ms,
             );
-            Ok((updated, cancel_ev))
+            let activated = activate_recovery
+                && crate::automation_capacity::activate_current_capacity_failure_if_enabled(
+                    &rt_clone.deps,
+                    &scope_c,
+                    &sid_c,
+                    now_ms,
+                );
+            Ok((updated, cancel_ev, activated))
         })
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??
@@ -594,6 +603,9 @@ pub(crate) async fn configure_session_settings_with_delivery(
         })
         .await
         .log_warn_if_err("delivery.cancel_receipts_join");
+    }
+    if activated_recovery {
+        runtime.wake_workspace_supervisor(&ws_for_wake);
     }
     Ok(payload)
 }

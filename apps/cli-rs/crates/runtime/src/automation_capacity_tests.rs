@@ -297,11 +297,13 @@ fn capacity_snapshots_isolate_models_and_defer_schedule_runs() {
 #[test]
 fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() {
     use crate::automation_capacity::{
-        check_capacity_recovery_guard, maybe_record_capacity_failure_from_settlement,
+        activate_current_capacity_failure_if_enabled, check_capacity_recovery_guard,
+        maybe_handle_turn_settlement_for_capacity,
     };
     use crate::loro_session_runner::LoroTurnSettlement;
     use lody_ports::{
-        DataPlaneSyncPort, EnginePort, SessionId, SessionMetaSnapshot, SessionRunStatus, UserId,
+        DataPlaneSyncPort, EnginePort, LoroSessionDocMutation, SessionId, SessionMetaSnapshot,
+        SessionRunStatus, UserId,
     };
 
     let temp = tempfile::tempdir().expect("tempdir");
@@ -385,7 +387,7 @@ fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() 
         "asst-q1",
         "quota exhausted for this usage window",
     );
-    assert!(maybe_record_capacity_failure_from_settlement(
+    assert!(maybe_handle_turn_settlement_for_capacity(
         &deps,
         &*hub,
         &quota_fail
@@ -393,6 +395,12 @@ fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() 
     let receipts = store.actionable_receipts(&scope, i64::MAX, 16).unwrap();
     assert_eq!(receipts.len(), 1);
     let q_rcpt = &receipts[0];
+    let q_work_id = q_rcpt
+        .event
+        .pointer("/data/workId")
+        .and_then(Value::as_str)
+        .expect("quota workId")
+        .to_string();
     assert_eq!(
         q_rcpt.event.get("type").and_then(Value::as_str),
         Some("provider.quota.exhausted")
@@ -431,22 +439,84 @@ fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() 
         None
     );
 
-    // Overload retries up to 3 attempts on a fresh turn, then stops emitting receipts.
-    let mut turn2_patch = BTreeMap::new();
-    turn2_patch.insert("latestUserMsgId".to_string(), json!("turn-2"));
-    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &turn2_patch).unwrap();
+    // A newer turn completing supersedes the old quota work so claim_capacity_work refuses it.
+    let mut user_next_patch = BTreeMap::new();
+    user_next_patch.insert("latestUserMsgId".to_string(), json!("turn-user-next"));
+    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &user_next_patch)
+        .unwrap();
+    let user_done = LoroTurnSettlement {
+        workspace_id: ws.clone(),
+        session_id: sid.0.clone(),
+        turn_ids: vec!["turn-user-next".to_string()],
+        assistant_id: "asst-user-next".to_string(),
+        succeeded: true,
+        cancelled: false,
+        user_stop: false,
+        error_message: None,
+    };
+    assert!(!maybe_handle_turn_settlement_for_capacity(
+        &deps, &*hub, &user_done
+    ));
+    assert_eq!(
+        store
+            .read_capacity_work(&scope, &q_work_id)
+            .unwrap()
+            .and_then(|w| w
+                .get("state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)),
+        Some("cancelled".to_string())
+    );
+    assert!(
+        !store
+            .claim_capacity_work(&scope, &q_work_id, &q_rcpt.id)
+            .unwrap(),
+        "superseded work must be refused before dispatch"
+    );
+
+    // Chained overload retries use distinct turn IDs linked via _lodyAutomation.workIntentId.
+    // Attempts 0, 1, 2 emit receipts with 5s, 10s, 20s backoff; attempt 3 ends as failed with no receipt.
     let expected_delays = [5_000i64, 10_000i64, 20_000i64];
+    let mut prev_link: Option<(String, String)> = None;
     for (idx, delay) in expected_delays.iter().enumerate() {
+        let turn_id = format!("ov-turn-{idx}");
+        let mut tpatch = BTreeMap::new();
+        tpatch.insert("latestUserMsgId".to_string(), json!(&turn_id));
+        DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &tpatch).unwrap();
+        let input_config = match prev_link.take() {
+            Some((inv_id, work_id)) => json!({
+                "_lodyAutomation": {
+                    "invocationId": inv_id,
+                    "workIntentId": work_id,
+                }
+            }),
+            None => json!({}),
+        };
+        DataPlaneSyncPort::mutate_loro_session_doc(
+            &*hub,
+            &ws,
+            &sid.0,
+            false,
+            &LoroSessionDocMutation::AppendUserTurn {
+                turn_id: turn_id.clone(),
+                user_id: uid.0.clone(),
+                author: None,
+                status: "failed".to_string(),
+                text: "retry".to_string(),
+                items: None,
+                input_config,
+                timestamp: "2026-12-23T00:00:00.000Z".to_string(),
+            },
+        )
+        .unwrap();
         let ov = LoroTurnSettlement::failed(
             &ws,
             &sid.0,
-            vec!["turn-2".to_string()],
+            vec![turn_id],
             &format!("asst-ov-{idx}"),
             "upstream provider overloaded",
         );
-        assert!(maybe_record_capacity_failure_from_settlement(
-            &deps, &*hub, &ov
-        ));
+        assert!(maybe_handle_turn_settlement_for_capacity(&deps, &*hub, &ov));
         let all = store.actionable_receipts(&scope, i64::MAX, 16).unwrap();
         let ov_rcpt = all
             .iter()
@@ -457,15 +527,140 @@ fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() 
             })
             .expect("overload receipt with exponential backoff");
         assert_eq!(ov_rcpt.retry_at, Some(now_ms + delay));
+        let ov_work_id = ov_rcpt
+            .event
+            .pointer("/data/workId")
+            .and_then(Value::as_str)
+            .expect("overload workId")
+            .to_string();
+        assert!(
+            store
+                .claim_capacity_work(&scope, &ov_work_id, &ov_rcpt.id)
+                .unwrap()
+        );
+        prev_link = Some((ov_rcpt.id.clone(), ov_work_id));
     }
+    let (last_inv, last_work) = prev_link.expect("last overload link");
+    let turn4 = "ov-turn-3".to_string();
+    let mut t4patch = BTreeMap::new();
+    t4patch.insert("latestUserMsgId".to_string(), json!(&turn4));
+    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &t4patch).unwrap();
+    DataPlaneSyncPort::mutate_loro_session_doc(
+        &*hub,
+        &ws,
+        &sid.0,
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: turn4.clone(),
+            user_id: uid.0.clone(),
+            author: None,
+            status: "failed".to_string(),
+            text: "retry 4".to_string(),
+            items: None,
+            input_config: json!({
+                "_lodyAutomation": {
+                    "invocationId": last_inv,
+                    "workIntentId": last_work,
+                }
+            }),
+            timestamp: "2026-12-23T00:00:00.000Z".to_string(),
+        },
+    )
+    .unwrap();
     let ov_fourth = LoroTurnSettlement::failed(
         &ws,
         &sid.0,
-        vec!["turn-2".to_string()],
+        vec![turn4.clone()],
         "asst-ov-3",
         "upstream provider overloaded",
     );
-    assert!(!maybe_record_capacity_failure_from_settlement(
+    assert!(!maybe_handle_turn_settlement_for_capacity(
         &deps, &*hub, &ov_fourth
     ));
+    let fourth_work_id =
+        lody_kernel::automation_identity(&[&sid.0, &turn4, "asst-ov-3", "pending-work"]);
+    let fourth_work = store
+        .read_capacity_work(&scope, &fourth_work_id)
+        .unwrap()
+        .expect("fourth overload work recorded as failed");
+    assert_eq!(
+        fourth_work.get("state").and_then(Value::as_str),
+        Some("failed")
+    );
+    assert_eq!(fourth_work.get("attempts").and_then(Value::as_u64), Some(3));
+    assert_eq!(
+        store
+            .read_capacity_work(&scope, &last_work)
+            .unwrap()
+            .and_then(|w| w
+                .get("state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)),
+        Some("failed".to_string()),
+        "resumed overload work row must be marked failed"
+    );
+
+    // Enabling recoverCapacity AFTER a failure activates the recorded work on that turn.
+    store
+        .configure_session_settings(
+            &scope,
+            &sid,
+            &uid,
+            &json!({ "recoverCapacity": false }),
+            now_ms + 2_000,
+        )
+        .unwrap();
+    let late_turn = "turn-late-enable".to_string();
+    let mut late_patch = BTreeMap::new();
+    late_patch.insert("latestUserMsgId".to_string(), json!(&late_turn));
+    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &late_patch).unwrap();
+    let late_fail = LoroTurnSettlement::failed(
+        &ws,
+        &sid.0,
+        vec![late_turn.clone()],
+        "asst-late",
+        "quota exhausted for this usage window",
+    );
+    assert!(
+        !maybe_handle_turn_settlement_for_capacity(&deps, &*hub, &late_fail),
+        "no receipt emitted while recoverCapacity is disabled"
+    );
+    let late_work_id =
+        lody_kernel::automation_identity(&[&sid.0, &late_turn, "asst-late", "pending-work"]);
+    let late_work = store
+        .read_capacity_work(&scope, &late_work_id)
+        .unwrap()
+        .expect("work recorded even when recoverCapacity is disabled");
+    assert_eq!(
+        late_work.get("state").and_then(Value::as_str),
+        Some("blocked_on_capacity")
+    );
+    assert!(late_work.get("invocationId").is_none());
+
+    store
+        .configure_session_settings(
+            &scope,
+            &sid,
+            &uid,
+            &json!({ "recoverCapacity": true }),
+            now_ms + 3_000,
+        )
+        .unwrap();
+    assert!(
+        activate_current_capacity_failure_if_enabled(&deps, &scope, &sid, now_ms + 3_000),
+        "enabling recoverCapacity must activate recorded failure on the current turn"
+    );
+    let activated_work = store
+        .read_capacity_work(&scope, &late_work_id)
+        .unwrap()
+        .expect("activated work");
+    let activated_inv = activated_work
+        .get("invocationId")
+        .and_then(Value::as_str)
+        .expect("activated work must carry invocationId");
+    assert!(store.get_receipt(&scope, activated_inv).unwrap().is_some());
+    assert!(
+        !activate_current_capacity_failure_if_enabled(&deps, &scope, &sid, now_ms + 3_500),
+        "second activation must be idempotent"
+    );
 }
