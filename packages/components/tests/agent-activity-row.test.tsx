@@ -837,4 +837,42 @@ describe('live agent status', () => {
     await act(async () => workedButton().click());
     expect(workedButton().getAttribute('aria-expanded')).toBe('false');
   });
+
+  it('suppresses (Worked for 0s) on live status while elapsed time is under one second', async () => {
+    vi.setSystemTime(new Date('2026-09-19T00:00:01.400Z'));
+    await render(liveTurn([]), { label: 'Thinking' });
+    expect(statusRow()?.textContent).toBe('Thinking');
+    expect(statusRow()?.textContent).not.toContain('0s');
+  });
+
+  it('uses pending-approval wording instead of Ran 1 command and cleans backticks when a command awaits permission', async () => {
+    const pendingCommand = {
+      type: 'tool_call' as const,
+      toolCallId: 'cmd-awaiting',
+      title: 'Run `pnpm --filter @relay/web test -- --watch=false`',
+      kind: 'execute' as const,
+      status: 'pending' as const,
+      permissionRequest: {
+        requestId: 'req-awaiting',
+        options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' as const }],
+      },
+    };
+    await render(liveTurn([pendingCommand]), {
+      label: 'Waiting for your permission',
+      tone: 'warning',
+    });
+    expect(container.textContent).toContain('Wants to run 1 command');
+    expect(container.textContent).not.toContain('Ran 1 command');
+
+    const groupButton = [
+      ...container.querySelectorAll<HTMLButtonElement>(
+        'button[data-conversation-disclosure="group"]'
+      ),
+    ].find((button) => button.textContent?.includes('Wants to run 1 command'))!;
+    await act(async () => groupButton.click());
+    expect(container.textContent).toContain(
+      'Wants to run pnpm --filter @relay/web test -- --watch=false'
+    );
+    expect(container.textContent).not.toContain('`');
+  });
 });

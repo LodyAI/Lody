@@ -36,3 +36,38 @@ export function fuzzyMatch(query: string, text: string): number | null {
   if (qi < q.length) return null;
   return score;
 }
+
+/**
+ * Returns merged half-open `[start, end)` highlight spans for `query` inside `text`
+ * following the same prefix -> substring -> subsequence tiers as `fuzzyMatch`, or
+ * `null` when `query` is empty or does not match `text`.
+ */
+export function fuzzyMatchRanges(
+  query: string,
+  text: string
+): ReadonlyArray<readonly [number, number]> | null {
+  const q = query.trim().toLowerCase();
+  if (q.length === 0 || text.length === 0) return null;
+  const t = text.toLowerCase();
+
+  const idx = t.indexOf(q);
+  if (idx >= 0) {
+    return [[idx, idx + q.length]];
+  }
+
+  const ranges: Array<[number, number]> = [];
+  let qi = 0;
+  for (let ti = 0; ti < t.length && qi < q.length; ti++) {
+    if (t[ti] === q[qi]) {
+      const last = ranges[ranges.length - 1];
+      if (last && last[1] === ti) {
+        last[1] = ti + 1;
+      } else {
+        ranges.push([ti, ti + 1]);
+      }
+      qi++;
+    }
+  }
+  if (qi < q.length) return null;
+  return ranges;
+}

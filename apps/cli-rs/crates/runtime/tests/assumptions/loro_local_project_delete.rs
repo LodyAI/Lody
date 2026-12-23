@@ -388,6 +388,7 @@ fn build_delete_runtime_with_hub(
     .with_data_dir(data_dir.to_path_buf())
     .with_permission_timeout(Duration::from_secs(60))
     .with_data_plane(dp);
+    runtime.set_offered_message_wait(std::time::Duration::ZERO);
     runtime.set_data_plane_push_sink(Arc::clone(&push_sink) as Arc<dyn DataPlanePushSink>);
     (runtime, hub, push_sink)
 }

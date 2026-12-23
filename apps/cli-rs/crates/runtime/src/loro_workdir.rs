@@ -2,7 +2,8 @@ use crate::DaemonDependencies;
 use crate::kernel_action_exec::SessionSlot;
 use crate::session_history_sink::{
     LoroHistorySink, SessionHistorySink, build_loro_adapter_fingerprint,
-    finish_loro_simple_failure, resolve_loro_turn_config_for_start,
+    fail_loro_agent_config_resolution, finish_loro_simple_failure,
+    resolve_loro_turn_config_with_profile,
 };
 use lody_ports::{
     AgentConfigRecord, ClockPort, DataPlaneSyncPort, ErrorCode, LocalProjectId,
@@ -822,6 +823,7 @@ async fn prepare_loro_session_workdir_for_start_result(
 
 pub(crate) struct PreparedLoroTurnStart {
     pub cfg: AgentConfigRecord,
+    pub managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     pub cwd: PathBuf,
     pub fingerprint: String,
     pub gitlab_config_entries: Vec<(String, String)>,
@@ -845,18 +847,30 @@ pub(crate) async fn prepare_loro_turn_start(
     if matches!(turn.status.as_str(), "pending" | "") {
         sink.mark_turn_seen(turn_id).await;
     }
-    let cfg = resolve_loro_turn_config_for_start(
+    let (cfg, managed_profile) = match resolve_loro_turn_config_with_profile(
         data_plane,
+        data_dir,
         &deps.machine_id.0,
         workspace_id,
         meta,
         turn,
-        sink,
-        &deps.clock,
-        slot,
     )
     .await
-    .ok_or_else(|| "Failed to prepare agent config or working directory".to_string())?;
+    {
+        Ok(pair) => pair,
+        Err(error) => {
+            fail_loro_agent_config_resolution(
+                sink,
+                &deps.clock,
+                slot,
+                turn_id,
+                assistant_id,
+                &error,
+            )
+            .await;
+            return Err("Failed to prepare agent config or working directory".to_string());
+        }
+    };
     let (cwd, gitlab_config_entries) = prepare_loro_session_workdir_for_start_result(
         deps,
         data_plane,
@@ -869,7 +883,11 @@ pub(crate) async fn prepare_loro_turn_start(
         slot,
     )
     .await?;
-    let fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);
+    let mut fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);
+    if let Some(ref p) = managed_profile {
+        fingerprint.push_str("#acct=");
+        fingerprint.push_str(&p.profile.profile_id);
+    }
     {
         let mut guard = slot.lock();
         guard.turn_cancel = CancellationToken::new();
@@ -887,6 +905,7 @@ pub(crate) async fn prepare_loro_turn_start(
     }
     Ok(PreparedLoroTurnStart {
         cfg,
+        managed_profile,
         cwd,
         fingerprint,
         gitlab_config_entries,

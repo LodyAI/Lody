@@ -430,7 +430,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
-        Some(Arc::clone(&self.machine_monitor))
+        Some(self.machine_monitor.clone())
     }
 
     fn machine_status(
@@ -479,6 +479,26 @@ impl ApplicationService for DaemonRuntime {
         self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
         if let Some(runner) = &self.loro_runner {
             return runner.offer_rpc_turn(workspace_id, &session_id.0, turn);
+        }
+        Ok("not-owned".to_string())
+    }
+
+    fn dispatch_session_turn_with_origin(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn: lody_ports::LoroPendingUserTurn,
+        input_origin: Option<&str>,
+    ) -> PortResult<String> {
+        self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
+        if let Some(runner) = &self.loro_runner {
+            return runner.offer_rpc_turn_with_origin(
+                workspace_id,
+                &session_id.0,
+                turn,
+                input_origin,
+            );
         }
         Ok("not-owned".to_string())
     }

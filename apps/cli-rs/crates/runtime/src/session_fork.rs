@@ -10,10 +10,11 @@
 use crate::DaemonRuntime;
 use crate::loro_workdir::resolve_loro_session_workdir;
 use lody_ports::{
-    AcpForkRequest, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo, LoroSessionDocMutation,
-    PortError, PortErrorKind, PortResult, SessionForkErrorCode, SessionForkPort,
-    SessionForkResponse, SessionForkSpec, SessionForkTargetContext, SessionForkWarning,
-    SessionForkWarningCode, SessionId, VerifiedPrincipal, WorkspaceId, format_iso_millis,
+    AcpForkRequest, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo,
+    LoroSessionDocMutation, PortError, PortErrorKind, PortResult, SessionForkErrorCode,
+    SessionForkPort, SessionForkResponse, SessionForkSpec, SessionForkTargetContext,
+    SessionForkWarning, SessionForkWarningCode, SessionId, VerifiedPrincipal, WorkspaceId,
+    format_iso_millis,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -254,6 +255,7 @@ pub(crate) fn pending_fork_replays_on_failure(
 pub(crate) async fn launch_pending_fork_port(
     deps: Arc<crate::DaemonDependencies>,
     cfg: lody_ports::AgentConfigRecord,
+    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     cwd: std::path::PathBuf,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
     fork: AcpForkRequest,
@@ -262,21 +264,25 @@ pub(crate) async fn launch_pending_fork_port(
     gitlab_config_entries: Vec<(String, String)>,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
-        let mut spec = deps
-            .artifacts
-            .resolve_acp_launch_spec(&cfg, &cwd, mcp_mounts)?;
-        let host_env = (deps.agent_env_builder)(&spec.command);
-        spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, host_env, spec.env);
-        if !gitlab_config_entries.is_empty() {
-            let overlay =
-                lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
-            spec.env.extend(overlay);
-            spec.env
-                .insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
-        }
-        spec.resume_session_id = None;
-        spec.session_config = session_config;
-        deps.acp.launch_session_fork(&spec, &fork, sink)
+        crate::managed_profile::launch_acp_session_with_profile(
+            &deps,
+            &cfg,
+            &cwd,
+            mcp_mounts,
+            managed_profile.as_ref(),
+            |spec| {
+                if !gitlab_config_entries.is_empty() {
+                    let overlay =
+                        lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
+                    spec.env.extend(overlay);
+                    spec.env
+                        .insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+                }
+                spec.resume_session_id = None;
+                spec.session_config = session_config;
+            },
+            |spec| deps.acp.launch_session_fork(spec, &fork, sink),
+        )
     })
     .await
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
@@ -616,7 +622,17 @@ impl RuntimeSessionFork {
             }),
         );
         dp.create_loro_session_meta(workspace_id, target, &meta)
-            .map_err(write_err)
+            .map_err(write_err)?;
+        // The client joins the child's rooms as it asks for the fork, and those rooms
+        // receive only announced writes. Roost history announces itself.
+        if let Some(runner) = &self.runtime.loro_runner {
+            if !is_roost {
+                let doc_id = format!("session-{target}");
+                runner.notify_room_public(&workspace_id.0, DataPlaneRoom::Doc { doc_id });
+            }
+            runner.notify_room_public(&workspace_id.0, DataPlaneRoom::Meta);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

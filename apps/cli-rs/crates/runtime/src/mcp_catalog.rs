@@ -11,7 +11,7 @@ use lody_app::{
 use lody_ports::backend::GithubRepository;
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, MachineAccessCheck, MachineAccessDecision,
-    MachineId, RemoteMachinePresence,
+    MachineId, MachineMonitorSampler as _, RemoteMachinePresence,
 };
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};

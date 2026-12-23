@@ -7,9 +7,10 @@ use crate::kernel_action_exec::{
     forward_loro_permission_reply, is_turn_scoped_acp_event, map_idle_acp_event_to_kernel,
 };
 use crate::loro_session_lifecycle::{
-    SupervisorWakeCallback, collect_active_session_ids, collect_busy_or_draining_session_ids,
-    wait_for_slot_drain_finish,
+    SessionSlotMap, SupervisorWakeCallback, collect_active_session_ids,
+    collect_busy_or_draining_session_ids, wait_for_slot_drain_finish,
 };
+use crate::machine_monitor::ResidentAgent;
 use crate::session_history_sink::{
     PermissionOwner, active_turn_id, publish_running_presence_for_slot,
 };
@@ -29,6 +30,64 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
+
+/// The agent processes a Workspace's Sessions keep running, for the machine monitor.
+pub(crate) fn resident_agents(
+    slots: &Mutex<SessionSlotMap>,
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &str,
+) -> Vec<ResidentAgent> {
+    let workspace = WorkspaceId(workspace_id.to_string());
+    let candidates: Vec<_> = slots
+        .lock()
+        .iter()
+        .filter(|((ws, _), _)| ws == workspace_id)
+        .map(|((_, session_id), slot)| (session_id.clone(), Arc::clone(slot)))
+        .collect();
+    candidates
+        .into_iter()
+        .filter_map(|(session_id, slot)| {
+            let (pid, status, last_activity_at_ms) = {
+                let guard = slot.lock();
+                let warm = guard.warm.as_ref()?;
+                if warm.exited.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let (status, last_activity) = match &guard.state.phase {
+                    SessionPhase::Idle { .. } => ("idle", None),
+                    SessionPhase::Preparing { .. } => ("initializing", None),
+                    SessionPhase::Running(turn) => {
+                        let status = if turn.cancelling {
+                            "stopping"
+                        } else if turn.pending_permissions.is_empty() {
+                            "running"
+                        } else {
+                            "waiting_permission"
+                        };
+                        (status, Some(turn.last_output_at_ms))
+                    }
+                    SessionPhase::Settling { .. } => ("finalizing", None),
+                    SessionPhase::Archived => ("stopping", None),
+                };
+                (warm.port.process_id()?, status, last_activity)
+            };
+            let meta = data_plane
+                .read_session_meta_entry(&workspace, &session_id)
+                .debug_on_err("machine_monitor.read_session_meta")
+                .flatten();
+            let named = |value: &String| (!value.is_empty()).then(|| value.clone());
+            Some(ResidentAgent {
+                parent_session_id: meta.as_ref().and_then(|m| m.parent_session_id.clone()),
+                cli_type: meta.as_ref().and_then(|m| named(&m.cli_type)),
+                agent_type: meta.as_ref().and_then(|m| named(&m.agent_type)),
+                session_id,
+                status,
+                last_activity_at_ms,
+                pid,
+            })
+        })
+        .collect()
+}
 
 impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {

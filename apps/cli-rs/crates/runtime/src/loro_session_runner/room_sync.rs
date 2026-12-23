@@ -7,8 +7,7 @@ use crate::loro_local_project_delete::process_delete_local_project_commands;
 use crate::loro_session_lifecycle::{
     clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked,
     dp_read_session_meta_entry, dp_scan_machine_session_lifecycle, evict_archived_idle_slot,
-    evict_slot_and_take_rescan, evict_slot_if_same, wait_for_slot_drain_finish,
-    workspace_slot_session_ids,
+    evict_slot_and_take_rescan, wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
 use crate::loro_workdir::ts_local_repo_keys;
 use crate::session_history_sink::active_turn_id;
@@ -26,12 +25,21 @@ use std::time::Duration;
 impl LoroSessionRunner {
     pub(crate) async fn archive_session(&self, workspace_id: &WorkspaceId, session_id: &str) {
         self.close_session_preview(workspace_id, session_id);
-        self.stop_session_runtime(workspace_id, session_id).await;
+        // Restored while it was stopping: what arrived then still has to run.
+        if self.stop_session_runtime(workspace_id, session_id).await {
+            self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                .await;
+        }
     }
 
     /// Cancels this Session's turn, stops its agent process and drops its runtime slot.
-    /// The next message starts them again.
-    pub(crate) async fn stop_session_runtime(&self, workspace_id: &WorkspaceId, session_id: &str) {
+    /// The next message starts them again. Returns whether a change arrived meanwhile,
+    /// which the caller must schedule if the Session goes on.
+    pub(crate) async fn stop_session_runtime(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> bool {
         self.clear_all_rpc_pending_turns(&workspace_id.0, session_id);
         self.clear_startup_recovery_for_session(&workspace_id.0, session_id);
         let slot_opt = self
@@ -43,6 +51,9 @@ impl LoroSessionRunner {
             let (is_roost, port, turn_id) = {
                 let mut guard = slot.lock();
                 let turn_id = active_turn_id(&guard.state).map(ToOwned::to_owned);
+                // Set before the cancel, so the drain that sees the turn end does not
+                // treat it as one a crashed process left behind.
+                guard.stopping = true;
                 guard.turn_cancel.cancel();
                 guard.resolve_cancel_waiters();
                 guard.drain_wake.notify_one();
@@ -89,9 +100,37 @@ impl LoroSessionRunner {
                 // drop the lease handle without calling `release_worktree`.
                 drop(guard.worktree_lease.take());
             }
-            if evict_slot_if_same(&self.slots, workspace_id, session_id, &slot) {
+            let (evicted, rescan_requested) =
+                evict_slot_and_take_rescan(&self.slots, workspace_id, session_id, &slot);
+            if evicted {
                 self.push_presence(&workspace_id.0, session_id, None);
             }
+            return rescan_requested;
+        }
+        false
+    }
+
+    pub(crate) async fn reschedule_if_owned_in_meta(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
+        if self.shutdown_token.is_cancelled() {
+            return;
+        }
+        let restored = dp_read_session_meta_entry(
+            Arc::clone(&self.data_plane),
+            workspace_id.clone(),
+            session_id.to_string(),
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|info| {
+            info.machine_id == self.deps.machine_id.0 && !info.is_archived && !info.is_deleted
+        });
+        if restored {
+            self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
         }
     }
 
@@ -191,6 +230,13 @@ impl LoroSessionRunner {
                         );
                     }
                     process_delete_local_project_commands(self, &workspace_id).await;
+                    crate::managed_profile::schedule_workspace_profile_reconcile_parts(
+                        Arc::clone(&self.data_plane),
+                        Arc::clone(&self.deps),
+                        self.data_dir.clone(),
+                        workspace_id.clone(),
+                        self.shutdown_token.clone(),
+                    );
                 } else if flock_doc_id == expected_wf {
                     process_delete_local_project_commands(self, &workspace_id).await;
                 }
