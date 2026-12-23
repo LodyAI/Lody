@@ -2280,5 +2280,194 @@ mod tests {
         )
         .expect_err("cross-machine signing with derivedFrom must be refused");
         assert_eq!(cross_derived_err.kind, PortErrorKind::Forbidden);
+
+        // 6. Compacted plain-text TS/web turn (no inputBlocks) and image+file turn both verify
+        //    and preserve their signed content via apply_verified_encrypted_turn.
+        let compacted_cfg = json!({
+            "prompt": "plain text from web",
+            "cliType": "builtin",
+            "agentType": "claude"
+        });
+        let compacted_digest = turn_execution_digest(&compacted_cfg, None, None).expect("digest");
+        let compacted_sig = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-media".to_string(),
+            message_id: "t-compacted".to_string(),
+            content_digest: compacted_digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(&member_scalar)
+        .expect("sign compacted");
+        let compacted_entry = json!({
+            "id": "t-compacted",
+            "role": "user",
+            "items": [{ "type": "text", "text": "TAMPERED" }],
+            "inputConfig": compacted_cfg,
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MemberMessage,
+                member_device_id,
+                1,
+                ledger_head,
+                compacted_sig,
+            )
+            .encode_base64url()
+            .expect("encode"),
+        });
+        let TurnAuthDecision::Authorized {
+            requester_user_id: req_uid,
+            signed_input: compacted_signed,
+        } = verify_synced_turn_intent(
+            gateway.as_ref(),
+            &dp,
+            &ws,
+            &mid,
+            "sess-media",
+            "t-compacted",
+            &compacted_entry,
+            None,
+        )
+        .await
+        else {
+            panic!("compacted TS/web plain-text message must authorize");
+        };
+        let mut compacted_turn = LoroPendingUserTurn {
+            turn_id: "t-compacted".to_string(),
+            user_id: Some("spoofed".to_string()),
+            prompt: "TAMPERED".to_string(),
+            input_blocks: vec![json!({ "type": "text", "text": "TAMPERED" })],
+            mcp_server_ids: vec![],
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+        apply_verified_encrypted_turn(&mut compacted_turn, &req_uid, compacted_signed.as_ref());
+        assert_eq!(compacted_turn.prompt, "plain text from web");
+        assert_eq!(
+            compacted_turn.input_blocks,
+            vec![json!({ "type": "text", "text": "plain text from web" })]
+        );
+        assert_eq!(compacted_turn.user_id.as_deref(), Some("user-1"));
+
+        let media_cfg = json!({
+            "prompt": "inspect these",
+            "cliType": "builtin",
+            "agentType": "claude",
+            "inputBlocks": [
+                {
+                    "type": "image",
+                    "imageId": "img-1",
+                    "transport": "r2",
+                    "mimeType": "image/png",
+                    "fileName": "img-1.png",
+                    "sizeBytes": 1234
+                },
+                {
+                    "type": "file",
+                    "fileId": "file-1",
+                    "fileName": "doc-1.pdf",
+                    "mimeType": "application/pdf",
+                    "sizeBytes": 5678,
+                    "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "textPreview": false,
+                    "transport": "r2",
+                    "uploadedAt": 1_700_000_000_000i64
+                },
+                { "type": "text", "text": "inspect these" }
+            ]
+        });
+        let media_digest = turn_execution_digest(&media_cfg, None, None).expect("media digest");
+        let media_sig = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-media".to_string(),
+            message_id: "t-media".to_string(),
+            content_digest: media_digest,
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(&member_scalar)
+        .expect("sign media");
+        let media_entry = json!({
+            "id": "t-media",
+            "role": "user",
+            "items": [{ "type": "text", "text": "TAMPERED ITEMS" }],
+            "inputConfig": media_cfg,
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MemberMessage,
+                member_device_id,
+                1,
+                ledger_head,
+                media_sig,
+            )
+            .encode_base64url()
+            .expect("encode media"),
+        });
+        let TurnAuthDecision::Authorized {
+            requester_user_id: media_uid,
+            signed_input: media_signed,
+        } = verify_synced_turn_intent(
+            gateway.as_ref(),
+            &dp,
+            &ws,
+            &mid,
+            "sess-media",
+            "t-media",
+            &media_entry,
+            None,
+        )
+        .await
+        else {
+            panic!("signed message with image and file must authorize");
+        };
+        let mut media_turn = LoroPendingUserTurn {
+            turn_id: "t-media".to_string(),
+            user_id: None,
+            prompt: "TAMPERED".to_string(),
+            input_blocks: vec![json!({ "type": "text", "text": "TAMPERED" })],
+            mcp_server_ids: vec![],
+            agent_config_id: None,
+            cli_type: None,
+            agent_type: None,
+            mode_id: None,
+            model_id: None,
+            config_option_values: BTreeMap::new(),
+            status: "pending".to_string(),
+        };
+        apply_verified_encrypted_turn(&mut media_turn, &media_uid, media_signed.as_ref());
+        assert_eq!(media_turn.prompt, "inspect these");
+        assert!(
+            media_turn
+                .input_blocks
+                .iter()
+                .any(|b| b["type"] == "image" && b["imageId"] == "img-1"),
+            "signed image block must be preserved: {:?}",
+            media_turn.input_blocks
+        );
+        assert!(
+            media_turn
+                .input_blocks
+                .iter()
+                .any(|b| b["type"] == "file" && b["fileId"] == "file-1"),
+            "signed file block must be preserved: {:?}",
+            media_turn.input_blocks
+        );
+        assert!(
+            media_turn
+                .input_blocks
+                .iter()
+                .all(|b| b["text"] != "TAMPERED" && b["text"] != "TAMPERED ITEMS"),
+            "tampered items must not leak into verified media turn: {:?}",
+            media_turn.input_blocks
+        );
     }
 }
