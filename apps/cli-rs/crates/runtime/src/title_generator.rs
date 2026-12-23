@@ -548,7 +548,6 @@ impl AcpEventSink for TitleCollectorSink {
             | AcpInboundEvent::AvailableCommandsUpdated { .. }
             | AcpInboundEvent::ConfigOptionsUpdated { .. }
             | AcpInboundEvent::GoalUpdated { .. }
-            | AcpInboundEvent::PromptSuggestion { .. }
             | AcpInboundEvent::SessionTitleUpdated { .. }
             | AcpInboundEvent::SubagentEvent { .. } => {}
         }
@@ -619,7 +618,6 @@ impl AcpEventSink for AsyncTitleCollectorSink {
             | AcpInboundEvent::AvailableCommandsUpdated { .. }
             | AcpInboundEvent::ConfigOptionsUpdated { .. }
             | AcpInboundEvent::GoalUpdated { .. }
-            | AcpInboundEvent::PromptSuggestion { .. }
             | AcpInboundEvent::SessionTitleUpdated { .. }
             | AcpInboundEvent::SubagentEvent { .. } => {}
         }

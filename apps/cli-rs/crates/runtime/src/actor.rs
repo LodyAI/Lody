@@ -482,9 +482,9 @@ impl AcpEventSink for ActorAcpSink {
                     config_options: Value::Array(config_options),
                 })
             }
-            AcpInboundEvent::GoalUpdated { .. }
-            | AcpInboundEvent::PromptSuggestion { .. }
-            | AcpInboundEvent::SessionTitleUpdated { .. } => None,
+            AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {
+                None
+            }
             AcpInboundEvent::SubagentEvent { event } => {
                 self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;

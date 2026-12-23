@@ -672,16 +672,6 @@ pub enum AcpInboundEvent {
     GoalUpdated {
         update: AcpGoalUpdate,
     },
-    PromptSuggestion {
-        session_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        source_turn_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        suggestion_id: Option<String>,
-        result_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        text: Option<String>,
-    },
     SessionTitleUpdated {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

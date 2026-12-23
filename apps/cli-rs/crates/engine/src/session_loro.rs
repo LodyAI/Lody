@@ -2080,38 +2080,73 @@ pub(crate) fn mutate_loro_session_doc(
                 if let Some(ValueOrContainer::Container(c)) = history.get(idx)
                     && let Ok(map) = c.into_map()
                 {
-                    let entry = loro_to_json(&map.get_deep_value());
-                    if entry.get("role").and_then(Value::as_str) == Some("assistant") {
-                        if target_turn_id.as_deref() == entry.get("id").and_then(Value::as_str) {
+                    let role = map.get("role").and_then(|v| match v {
+                        ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                        _ => None,
+                    });
+                    if role.as_deref() == Some("assistant") {
+                        let entry_id = map.get("id").and_then(|v| match v {
+                            ValueOrContainer::Value(LoroValue::String(s)) => Some(s.to_string()),
+                            _ => None,
+                        });
+                        if target_turn_id.is_some()
+                            && target_turn_id.as_deref() == entry_id.as_deref()
+                        {
                             target_idx = Some(idx);
                         }
-                        let unfinished = entry.get("finished").and_then(Value::as_bool)
-                            != Some(true)
-                            && !entry.get("endedAt").is_some_and(Value::is_number);
-                        if unfinished {
+                        let finished = matches!(
+                            map.get("finished"),
+                            Some(ValueOrContainer::Value(LoroValue::Bool(true)))
+                        );
+                        let has_ended_at = matches!(
+                            map.get("endedAt"),
+                            Some(ValueOrContainer::Value(
+                                LoroValue::I64(_) | LoroValue::Double(_)
+                            ))
+                        );
+                        if !finished && !has_ended_at {
                             fallback_idx = Some(idx);
                         }
                     }
-                    if let Some(items) = entry.get("items").and_then(Value::as_array) {
-                        let mut changed = false;
-                        let mut next_items = Vec::with_capacity(items.len());
-                        for item in items {
-                            if item.get("type").and_then(Value::as_str) == Some("goal") {
-                                if item.get("threadId").and_then(Value::as_str) == Some(thread_id) {
-                                    next_items.push(goal.clone());
-                                    replaced = true;
-                                    changed = true;
-                                    continue;
-                                }
-                                if item.get("status").and_then(Value::as_str) == Some("cleared") {
-                                    changed = true;
-                                    continue;
+                    // Mutate only goal items in place so sibling LoroText/LoroMap containers
+                    // stay intact for in-flight streaming text and tool-call updates.
+                    if let Some(ValueOrContainer::Container(ic)) = map.get("items")
+                        && let Ok(items_list) = ic.into_list()
+                    {
+                        let mut ops: Vec<(usize, bool)> = Vec::new();
+                        for item_idx in 0..items_list.len() {
+                            let item_json = match items_list.get(item_idx) {
+                                Some(ValueOrContainer::Value(v)) => loro_to_json(&v),
+                                Some(ValueOrContainer::Container(c)) => match c.into_map() {
+                                    Ok(item_map) => loro_to_json(&item_map.get_deep_value()),
+                                    Err(_) => continue,
+                                },
+                                None => continue,
+                            };
+                            if item_json.get("type").and_then(Value::as_str) == Some("goal") {
+                                if item_json.get("threadId").and_then(Value::as_str)
+                                    == Some(thread_id)
+                                {
+                                    ops.push((item_idx, true));
+                                } else if item_json.get("status").and_then(Value::as_str)
+                                    == Some("cleared")
+                                {
+                                    ops.push((item_idx, false));
                                 }
                             }
-                            next_items.push(item.clone());
                         }
-                        if changed {
-                            replace_loro_items_list(&map, &next_items)?;
+                        for (item_idx, is_match) in ops.into_iter().rev() {
+                            items_list.delete(item_idx, 1).map_err(|e| {
+                                PortError::new(PortErrorKind::Internal, e.to_string())
+                            })?;
+                            if is_match {
+                                items_list
+                                    .insert(item_idx, json_to_loro_value(goal))
+                                    .map_err(|e| {
+                                        PortError::new(PortErrorKind::Internal, e.to_string())
+                                    })?;
+                                replaced = true;
+                            }
                         }
                     }
                 }
@@ -2149,31 +2184,61 @@ pub(crate) fn mutate_loro_session_doc(
             for idx in 0..history.len() {
                 if let Some(ValueOrContainer::Container(c)) = history.get(idx)
                     && let Ok(map) = c.into_map()
+                    && let Some(ValueOrContainer::Container(ic)) = map.get("items")
+                    && let Ok(items_list) = ic.into_list()
                 {
-                    let entry = loro_to_json(&map.get_deep_value());
-                    if let Some(items) = entry.get("items").and_then(Value::as_array) {
-                        let mut changed = false;
-                        let mut next_items = Vec::with_capacity(items.len());
-                        for item in items {
-                            if item.get("type").and_then(Value::as_str) == Some("goal")
-                                && item.get("threadId").and_then(Value::as_str) == Some(thread_id)
-                                && item.get("status").and_then(Value::as_str) != Some("cleared")
-                            {
-                                let mut updated = item.clone();
-                                if let Some(obj) = updated.as_object_mut() {
+                    let mut to_replace: Vec<(usize, Value)> = Vec::new();
+                    for item_idx in 0..items_list.len() {
+                        match items_list.get(item_idx) {
+                            Some(ValueOrContainer::Container(c)) => {
+                                if let Ok(item_map) = c.into_map() {
+                                    let item_json = loro_to_json(&item_map.get_deep_value());
+                                    if item_json.get("type").and_then(Value::as_str) == Some("goal")
+                                        && item_json.get("threadId").and_then(Value::as_str)
+                                            == Some(thread_id)
+                                        && item_json.get("status").and_then(Value::as_str)
+                                            != Some("cleared")
+                                    {
+                                        item_map.insert("status", "cleared").map_err(|e| {
+                                            PortError::new(PortErrorKind::Internal, e.to_string())
+                                        })?;
+                                        item_map.insert("updatedAt", *updated_at as f64).map_err(
+                                            |e| {
+                                                PortError::new(
+                                                    PortErrorKind::Internal,
+                                                    e.to_string(),
+                                                )
+                                            },
+                                        )?;
+                                        matched = true;
+                                    }
+                                }
+                            }
+                            Some(ValueOrContainer::Value(v)) => {
+                                let mut item_json = loro_to_json(&v);
+                                if item_json.get("type").and_then(Value::as_str) == Some("goal")
+                                    && item_json.get("threadId").and_then(Value::as_str)
+                                        == Some(thread_id)
+                                    && item_json.get("status").and_then(Value::as_str)
+                                        != Some("cleared")
+                                    && let Some(obj) = item_json.as_object_mut()
+                                {
                                     obj.insert("status".to_owned(), json!("cleared"));
                                     obj.insert("updatedAt".to_owned(), json!(updated_at));
+                                    to_replace.push((item_idx, item_json));
                                 }
-                                next_items.push(updated);
-                                changed = true;
-                                matched = true;
-                            } else {
-                                next_items.push(item.clone());
                             }
+                            None => {}
                         }
-                        if changed {
-                            replace_loro_items_list(&map, &next_items)?;
-                        }
+                    }
+                    for (item_idx, updated) in to_replace.into_iter().rev() {
+                        items_list
+                            .delete(item_idx, 1)
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        items_list
+                            .insert(item_idx, json_to_loro_value(&updated))
+                            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                        matched = true;
                     }
                 }
             }
@@ -2335,17 +2400,6 @@ pub(crate) fn encode_session_presence(
     }
 }
 
-fn replace_loro_items_list(map: &LoroMap, items: &[Value]) -> PortResult<()> {
-    let list = map
-        .insert_container("items", LoroList::new())
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    for item in items {
-        list.push(json_to_loro_value(item))
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    }
-    Ok(())
-}
-
 fn apply_upsert_thread_goal_entries(
     entries: &mut [Value],
     goal: &Value,
@@ -2455,5 +2509,7 @@ fn apply_clear_thread_goal_entries(
     changed
 }
 
+#[cfg(test)]
+mod goal_tests;
 #[cfg(test)]
 mod tests;

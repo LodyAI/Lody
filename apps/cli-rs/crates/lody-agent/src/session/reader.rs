@@ -1121,17 +1121,6 @@ fn run_stdout_reader_with_limit<R: BufRead>(
 
         match normalized_method {
             "session/update" => handle_session_update(rpc, &params),
-            "lody/session/prompt_suggestion" => {
-                let maybe_ev = {
-                    let st = rpc.state.lock();
-                    st.acp_session_id().and_then(|expected_sid| {
-                        parse_prompt_suggestion_event(&params, expected_sid)
-                    })
-                };
-                if let Some(ev) = maybe_ev {
-                    rpc.sink.on_acp_event(ev);
-                }
-            }
             "lody/session/activity_update" => {
                 let maybe_activity = {
                     let st = rpc.state.lock();
@@ -1216,42 +1205,6 @@ fn run_stdout_reader_with_limit<R: BufRead>(
             }
         }
     }
-}
-
-fn parse_prompt_suggestion_event(params: &Value, expected_sid: &str) -> Option<AcpInboundEvent> {
-    let obj = params.as_object()?;
-    let session_id = obj.get("sessionId").and_then(Value::as_str)?;
-    if session_id.is_empty() || session_id != expected_sid || session_id.len() > 256 {
-        return None;
-    }
-    let source_turn_id = match obj.get("sourceTurnId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
-        Some(_) => return None,
-    };
-    let suggestion_id = match obj.get("suggestionId") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
-        Some(_) => return None,
-    };
-    let result = obj.get("result")?.as_object()?;
-    let result_type = result.get("type")?.as_str()?;
-    let text = match result_type {
-        "completed" => match result.get("text") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) if s.len() <= 16_384 => Some(s.clone()),
-            Some(_) => return None,
-        },
-        "failed" => None,
-        _ => return None,
-    };
-    Some(AcpInboundEvent::PromptSuggestion {
-        session_id: session_id.to_owned(),
-        source_turn_id,
-        suggestion_id,
-        result_type: result_type.to_owned(),
-        text,
-    })
 }
 
 fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: ReaderCallbacks) {

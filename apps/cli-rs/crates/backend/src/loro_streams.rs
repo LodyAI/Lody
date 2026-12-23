@@ -169,13 +169,6 @@ pub fn machine_monitor_stream_url(gateway_base_url: &str, workspace_id: &str) ->
     )
 }
 
-pub fn prompt_suggestion_stream_url(gateway_base_url: &str, workspace_id: &str) -> String {
-    format!(
-        "{}?ephemeral=prompt-suggestions",
-        meta_stream_url(gateway_base_url, workspace_id)
-    )
-}
-
 pub fn machine_flock_stream_url_in_bucket(
     gateway_base_url: &str,
     bucket_id: &str,

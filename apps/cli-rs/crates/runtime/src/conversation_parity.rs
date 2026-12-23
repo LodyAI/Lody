@@ -1,25 +1,17 @@
 //! Conversation-visible parity helpers matching TS `apps/cli/src/lib/message-handler.ts`:
 //! - Goal updates and clears in history (`:1989-2045`, `history-actions.ts:223-263`)
-//! - `agent_warning` notices (`:14334-14379`, `history-actions.ts:330-343`)
-//! - Prompt suggestions contract (`lib/loro/prompt-suggestions.ts`, plaintext only)
 //! - Out-of-turn visible output unread marker (`:6736-6754`, `:7370-7389`)
 //! - Structured `code` and readable message for `chat_failed` (`:2151-2187`, `ai.ts:1621`)
 //! - `session.turn.completed` plugin event (`:7876-7908`, `session-turn-events.ts:63-98`)
 
 use crate::plugin_worker::PluginWorkerSupervisor;
 use lody_ports::{
-    AcpInboundEvent, ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-    IdGeneratorPort, LoroMetaSessionInfo, LoroSessionDocMutation, WorkspaceId,
+    AcpInboundEvent, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo,
+    LoroSessionDocMutation, WorkspaceId,
 };
-use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::Arc;
-
-pub(crate) const PROMPT_SUGGESTION_MAX_TEXT_LEN: usize = 16_384;
-pub(crate) const PROMPT_SUGGESTION_MAX_SESSIONS: usize = 256;
-#[allow(dead_code)]
-pub(crate) const PROMPT_SUGGESTION_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// Returns `true` only when the next `latestGoal` meta value differs from the current one.
 /// Repo meta is expensive sync state, so callers skip writes when unchanged.
@@ -116,228 +108,6 @@ pub(crate) fn clear_goal_in_history(
                 doc_id: format!("session-{session_id}"),
             },
         );
-    }
-}
-
-/// Records an `agent_warning` system notice matching TS `message-handler.ts:14334-14379`.
-/// When `notice_id` is `None`, dedupes by existing `agent_warning` with the same `message`.
-#[allow(clippy::too_many_arguments, dead_code)]
-pub(crate) fn record_agent_warning(
-    dp: &Arc<dyn DataPlaneSyncPort>,
-    push_sink: Option<&Arc<dyn DataPlanePushSink>>,
-    clock: &Arc<dyn ClockPort>,
-    ids: &Arc<dyn IdGeneratorPort>,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-    is_roost: bool,
-    message: &str,
-    source: Option<&str>,
-    branch: Option<&str>,
-    notice_id: Option<&str>,
-) -> bool {
-    let msg = message.trim();
-    if msg.is_empty() {
-        return false;
-    }
-    if notice_id.is_none() {
-        let existing = if is_roost {
-            dp.roost_read_raw_entries(workspace_id, session_id)
-        } else {
-            dp.read_loro_session_history_entries(workspace_id, session_id)
-        };
-        if let Ok(entries) = existing
-            && entries.iter().any(|entry| {
-                entry
-                    .get("items")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item.get("type").and_then(Value::as_str) == Some("system_notice")
-                                && item.get("name").and_then(Value::as_str) == Some("agent_warning")
-                                && item
-                                    .get("meta")
-                                    .and_then(|m| m.get("message"))
-                                    .and_then(Value::as_str)
-                                    == Some(msg)
-                        })
-                    })
-            })
-        {
-            return false;
-        }
-    }
-    let id = notice_id
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("agent-warning-{}", ids.next_uuid()));
-    let mut meta = Map::new();
-    meta.insert("message".to_owned(), json!(msg));
-    if let Some(src) = source.filter(|s| !s.is_empty()) {
-        meta.insert("source".to_owned(), json!(src));
-    }
-    if let Some(br) = branch.filter(|s| !s.is_empty()) {
-        meta.insert("branch".to_owned(), json!(br));
-    }
-    let timestamp = clock.now_iso_utc();
-    let entry = json!({
-        "id": id,
-        "role": "system",
-        "timestamp": timestamp,
-        "fileDiff": [],
-        "items": [{
-            "type": "system_notice",
-            "name": "agent_warning",
-            "meta": Value::Object(meta.clone()),
-        }]
-    });
-    let written = if is_roost {
-        dp.roost_upsert_raw_entry(workspace_id, session_id, &entry)
-            .is_ok()
-    } else if notice_id.is_some() {
-        dp.mutate_loro_session_doc(
-            workspace_id,
-            session_id,
-            false,
-            &LoroSessionDocMutation::UpsertTurnSystemNotice {
-                notice_id: id,
-                user_turn_id: None,
-                timestamp,
-                name: "agent_warning".to_owned(),
-                meta: Value::Object(meta),
-            },
-        )
-        .is_ok()
-    } else {
-        dp.mutate_loro_session_doc(
-            workspace_id,
-            session_id,
-            false,
-            &LoroSessionDocMutation::UpsertSystemNotice {
-                notice_id: id,
-                entry,
-                before_turn_id: None,
-            },
-        )
-        .is_ok()
-    };
-    if written && let Some(sink) = push_sink {
-        sink.notify_room_updated(
-            &workspace_id.0,
-            DataPlaneRoom::Doc {
-                doc_id: format!("session-{session_id}"),
-            },
-        );
-    }
-    written
-}
-
-fn encode_uri_component(input: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(input.len());
-    for byte in input.bytes() {
-        match byte {
-            b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'-'
-            | b'_'
-            | b'.'
-            | b'!'
-            | b'~'
-            | b'*'
-            | b'\''
-            | b'('
-            | b')' => out.push(byte as char),
-            _ => {
-                out.push('%');
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0f) as usize] as char);
-            }
-        }
-    }
-    out
-}
-
-/// In-memory prompt suggestion store enforcing TS `packages/shared/src/prompt-suggestions.ts`
-/// contract fields, length bounds, LRU cap (256 sessions), and plaintext-only restriction.
-pub(crate) struct PromptSuggestionStore {
-    entries: Mutex<VecDeque<(String, Value)>>,
-}
-
-impl Default for PromptSuggestionStore {
-    fn default() -> Self {
-        Self {
-            entries: Mutex::new(VecDeque::new()),
-        }
-    }
-}
-
-impl PromptSuggestionStore {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn publish(
-        &self,
-        workspace_encrypted: bool,
-        machine_id: &str,
-        session_id: &str,
-        source_turn_id: Option<&str>,
-        suggestion_id: Option<&str>,
-        result_type: &str,
-        text: Option<&str>,
-    ) -> Option<(String, Value)> {
-        if workspace_encrypted
-            || machine_id.is_empty()
-            || machine_id.len() > 256
-            || session_id.is_empty()
-            || session_id.len() > 256
-            || source_turn_id.is_some_and(|s| s.len() > 256)
-            || suggestion_id.is_some_and(|s| s.len() > 256)
-        {
-            return None;
-        }
-        let result = match result_type {
-            "completed" => {
-                if text.is_some_and(|t| t.len() > PROMPT_SUGGESTION_MAX_TEXT_LEN) {
-                    return None;
-                }
-                match text {
-                    Some(t) => json!({ "type": "completed", "text": t }),
-                    None => json!({ "type": "completed", "text": null }),
-                }
-            }
-            "failed" => json!({ "type": "failed" }),
-            _ => return None,
-        };
-        let mut obj = Map::new();
-        obj.insert("machineId".to_owned(), json!(machine_id));
-        obj.insert("sessionId".to_owned(), json!(session_id));
-        if let Some(st) = source_turn_id.filter(|s| !s.is_empty()) {
-            obj.insert("sourceTurnId".to_owned(), json!(st));
-        }
-        if let Some(sg) = suggestion_id.filter(|s| !s.is_empty()) {
-            obj.insert("suggestionId".to_owned(), json!(sg));
-        }
-        obj.insert("result".to_owned(), result);
-        let value = Value::Object(obj);
-        let key = format!(
-            "{}:{}",
-            encode_uri_component(machine_id),
-            encode_uri_component(session_id)
-        );
-        let mut entries = self.entries.lock();
-        entries.retain(|(k, _)| k != &key);
-        while entries.len() >= PROMPT_SUGGESTION_MAX_SESSIONS {
-            drop(entries.pop_front());
-        }
-        entries.push_back((key.clone(), value.clone()));
-        Some((key, value))
-    }
-
-    #[cfg(test)]
-    fn get(&self, key: &str) -> Option<Value> {
-        self.entries
-            .lock()
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())
     }
 }
 
@@ -577,8 +347,41 @@ pub(crate) fn build_turn_completed_plugin_event(
     }))
 }
 
-/// Emits `session.turn.completed` from a `LoroTurnSettlement` when the finished assistant
-/// entry exists in history with a numeric `endedAt` and the plugin worker is already alive.
+/// Emits `session.turn.completed` to the live plugin worker if one is already running.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_turn_completed_plugin_event(
+    worker: &PluginWorkerSupervisor,
+    workspace_id: &str,
+    local_machine_id: &str,
+    local_user_id: &str,
+    meta: &LoroMetaSessionInfo,
+    session_id: &str,
+    turn_id: &str,
+    user_turn_id: Option<&str>,
+    ended_at: u64,
+    started_ms: Option<u64>,
+    stop_reason: &str,
+    agent_role_id: Option<&str>,
+) {
+    if let Some(frame) = build_turn_completed_plugin_event(
+        workspace_id,
+        local_machine_id,
+        local_user_id,
+        meta,
+        session_id,
+        turn_id,
+        user_turn_id,
+        ended_at,
+        started_ms,
+        stop_reason,
+        agent_role_id,
+    ) {
+        worker.emit_session_event_if_alive(&frame);
+    }
+}
+
+/// Emits `session.turn.completed` from a `LoroTurnSettlement` when the plugin worker is
+/// already alive and the finished assistant entry exists in history with a numeric `endedAt`.
 pub(crate) fn maybe_emit_turn_completed_from_settlement(
     worker: &PluginWorkerSupervisor,
     dp: &Arc<dyn DataPlaneSyncPort>,
@@ -586,6 +389,9 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
     local_user_id: &str,
     settlement: &crate::loro_session_runner::LoroTurnSettlement,
 ) {
+    if !worker.is_alive() {
+        return;
+    }
     let Ok(Some(fields)) =
         dp.read_session_meta_fields_map(&settlement.workspace_id, &settlement.session_id)
     else {
@@ -705,64 +511,20 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
     );
 }
 
-/// Emits `session.turn.completed` to the live plugin worker if one is already running.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_turn_completed_plugin_event(
-    worker: &PluginWorkerSupervisor,
-    workspace_id: &str,
-    local_machine_id: &str,
-    local_user_id: &str,
-    meta: &LoroMetaSessionInfo,
-    session_id: &str,
-    turn_id: &str,
-    user_turn_id: Option<&str>,
-    ended_at: u64,
-    started_ms: Option<u64>,
-    stop_reason: &str,
-    agent_role_id: Option<&str>,
-) {
-    if let Some(frame) = build_turn_completed_plugin_event(
-        workspace_id,
-        local_machine_id,
-        local_user_id,
-        meta,
-        session_id,
-        turn_id,
-        user_turn_id,
-        ended_at,
-        started_ms,
-        stop_reason,
-        agent_role_id,
-    ) {
-        worker.emit_session_event_if_alive(&frame);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lody_ports::{
-        DataPlaneDelta, DataPlaneSyncResult, LoroSessionDocMutation, PortResult,
-        SequentialIdGenerator, VirtualClock,
-    };
+    use lody_ports::{DataPlaneDelta, DataPlaneSyncResult, PortResult};
+    use parking_lot::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[derive(Default)]
     struct MockDp {
         meta: Mutex<BTreeMap<String, Value>>,
+        meta_reads: AtomicUsize,
         meta_writes: AtomicUsize,
-        entries: Mutex<Vec<Value>>,
+        history_reads: AtomicUsize,
         mutations: Mutex<Vec<LoroSessionDocMutation>>,
-    }
-
-    impl Default for MockDp {
-        fn default() -> Self {
-            Self {
-                meta: Mutex::new(BTreeMap::new()),
-                meta_writes: AtomicUsize::new(0),
-                entries: Mutex::new(Vec::new()),
-                mutations: Mutex::new(Vec::new()),
-            }
-        }
     }
 
     impl DataPlaneSyncPort for MockDp {
@@ -792,6 +554,7 @@ mod tests {
             _: &WorkspaceId,
             _: &str,
         ) -> PortResult<Option<Map<String, Value>>> {
+            self.meta_reads.fetch_add(1, Ordering::SeqCst);
             Ok(Some(
                 self.meta
                     .lock()
@@ -820,7 +583,8 @@ mod tests {
             _: &WorkspaceId,
             _: &str,
         ) -> PortResult<Vec<Value>> {
-            Ok(self.entries.lock().clone())
+            self.history_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
         }
 
         fn mutate_loro_session_doc(
@@ -832,16 +596,6 @@ mod tests {
         ) -> PortResult<Option<String>> {
             self.mutations.lock().push(mutation.clone());
             Ok(Some("ok".to_owned()))
-        }
-
-        fn roost_upsert_raw_entry(
-            &self,
-            _: &WorkspaceId,
-            _: &str,
-            entry: &Value,
-        ) -> PortResult<()> {
-            self.entries.lock().push(entry.clone());
-            Ok(())
         }
     }
 
@@ -866,83 +620,6 @@ mod tests {
         );
         clear_goal_in_history(&dp, None, &ws, "s_1", "th_1", 1_700_000_000_000);
         assert_eq!(dp_raw.mutations.lock().len(), 2);
-    }
-
-    #[test]
-    fn agent_warning_dedupes_by_message_and_upserts_by_notice_id() {
-        let dp_raw = Arc::new(MockDp::default());
-        dp_raw.entries.lock().push(json!({
-            "id": "w_1",
-            "role": "system",
-            "items": [{ "type": "system_notice", "name": "agent_warning", "meta": { "message": "dup msg" } }]
-        }));
-        let dp: Arc<dyn DataPlaneSyncPort> = dp_raw.clone();
-        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
-        let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
-        let ws = WorkspaceId("ws_1".to_owned());
-
-        // Same message without noticeId is deduped.
-        assert!(!record_agent_warning(
-            &dp, None, &clock, &ids, &ws, "s_1", false, "dup msg", None, None, None
-        ));
-        // Same message WITH explicit noticeId upserts.
-        assert!(record_agent_warning(
-            &dp,
-            None,
-            &clock,
-            &ids,
-            &ws,
-            "s_1",
-            false,
-            "dup msg",
-            Some("runtime"),
-            Some("main"),
-            Some("turn-1-warn")
-        ));
-        // Distinct message appends.
-        assert!(record_agent_warning(
-            &dp, None, &clock, &ids, &ws, "s_1", false, "new msg", None, None, None
-        ));
-        assert_eq!(dp_raw.mutations.lock().len(), 2);
-    }
-
-    #[test]
-    fn prompt_suggestions_enforce_contract_and_plaintext_only() {
-        let store = PromptSuggestionStore::default();
-        assert!(
-            store
-                .publish(true, "m_1", "s_1", None, None, "completed", Some("secret"))
-                .is_none()
-        );
-        let (key, val) = store
-            .publish(
-                false,
-                "m/1",
-                "s 1",
-                Some("t_1"),
-                Some("sg_1"),
-                "completed",
-                Some("Run tests"),
-            )
-            .expect("plaintext suggestion must publish");
-        assert_eq!(key, "m%2F1:s%201");
-        assert_eq!(
-            val,
-            json!({
-                "machineId": "m/1",
-                "sessionId": "s 1",
-                "sourceTurnId": "t_1",
-                "suggestionId": "sg_1",
-                "result": { "type": "completed", "text": "Run tests" }
-            })
-        );
-        assert_eq!(store.get(&key), Some(val));
-        let over = "x".repeat(PROMPT_SUGGESTION_MAX_TEXT_LEN + 1);
-        assert!(
-            store
-                .publish(false, "m_1", "s_2", None, None, "completed", Some(&over))
-                .is_none()
-        );
     }
 
     #[test]
@@ -1002,6 +679,23 @@ mod tests {
     }
 
     #[test]
+    fn turn_completed_skips_history_reads_when_plugin_worker_is_not_alive() {
+        let worker = PluginWorkerSupervisor::default();
+        let dp_raw = Arc::new(MockDp::default());
+        let dp: Arc<dyn DataPlaneSyncPort> = dp_raw.clone();
+        let settlement = crate::loro_session_runner::LoroTurnSettlement::failed(
+            &WorkspaceId("ws_1".to_owned()),
+            "s_1",
+            vec!["t_1".to_owned()],
+            "a_1",
+            "boom",
+        );
+        maybe_emit_turn_completed_from_settlement(&worker, &dp, "m_1", "u_1", &settlement);
+        assert_eq!(dp_raw.meta_reads.load(Ordering::SeqCst), 0);
+        assert_eq!(dp_raw.history_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn turn_completed_plugin_event_matches_ts_frame_and_guards() {
         let meta = LoroMetaSessionInfo {
             session_id: "s_1".to_owned(),
@@ -1057,7 +751,6 @@ mod tests {
         assert_eq!(frame["payload"]["userTurnId"], "t_1");
         assert_eq!(frame["payload"]["project"]["projectId"], "p_1");
 
-        // Archived session never emits session.turn.completed.
         let archived = LoroMetaSessionInfo {
             is_archived: true,
             ..meta

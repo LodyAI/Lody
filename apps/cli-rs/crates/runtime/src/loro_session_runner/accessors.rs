@@ -315,26 +315,6 @@ impl LoroSessionRunner {
                 );
                 true
             }
-            AcpInboundEvent::PromptSuggestion {
-                source_turn_id,
-                suggestion_id,
-                result_type,
-                text,
-                ..
-            } => {
-                if !self.is_workspace_encrypted(workspace_id) {
-                    drop(self.prompt_suggestions.publish(
-                        false,
-                        &self.deps.machine_id.0,
-                        session_id,
-                        source_turn_id.as_deref(),
-                        suggestion_id.as_deref(),
-                        result_type,
-                        text.as_deref(),
-                    ));
-                }
-                true
-            }
             AcpInboundEvent::SessionTitleUpdated { title, source } => {
                 let push_sink = self.push_sink.read().clone();
                 crate::title_generator::persist_agent_pushed_title(
@@ -445,18 +425,37 @@ impl LoroSessionRunner {
         let mut rx = events_rx.lock().await;
         let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
         flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut pending_unread_ms: Option<u64> = None;
+        let flush_unread = |pending: &mut Option<u64>| {
+            if let Some(unread_ms) = pending.take() {
+                let is_idle = matches!(slot.lock().state.phase, SessionPhase::Idle { .. });
+                let push_sink = self.push_sink.read().clone();
+                crate::conversation_parity::maybe_mark_out_of_turn_unread(
+                    &self.data_plane,
+                    push_sink.as_ref(),
+                    &workspace_id,
+                    &session_id,
+                    is_idle,
+                    false,
+                    unread_ms,
+                );
+            }
+        };
         loop {
             tokio::select! {
                 _ = stop_wait.notified() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
+                    flush_unread(&mut pending_unread_ms);
                     break;
                 }
                 _ = flush_ticker.tick() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
+                    flush_unread(&mut pending_unread_ms);
                 }
                 maybe_ev = rx.recv() => {
                     let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {
                         self.flush_subagent_batch(&workspace_id, &session_id);
+                        flush_unread(&mut pending_unread_ms);
                         let actions = self.step_slot(
                             &slot,
                             &session_id,
@@ -480,18 +479,10 @@ impl LoroSessionRunner {
                     if self.handle_session_info_acp_event(&workspace_id, &session_id, &ev, now_ms) {
                         continue;
                     }
-                    if crate::conversation_parity::should_mark_session_unread(&ev) {
-                        let is_idle = matches!(slot.lock().state.phase, SessionPhase::Idle { .. });
-                        let push_sink = self.push_sink.read().clone();
-                        crate::conversation_parity::maybe_mark_out_of_turn_unread(
-                            &self.data_plane,
-                            push_sink.as_ref(),
-                            &workspace_id,
-                            &session_id,
-                            is_idle,
-                            false,
-                            now_ms,
-                        );
+                    if crate::conversation_parity::should_mark_session_unread(&ev)
+                        && matches!(slot.lock().state.phase, SessionPhase::Idle { .. })
+                    {
+                        pending_unread_ms = Some(now_ms);
                     }
                     let Some(kernel_ev) = map_idle_acp_event_to_kernel(ev, generation, now_ms, || {
                         if let Some(w) = slot.lock().warm.as_ref() {
@@ -504,6 +495,7 @@ impl LoroSessionRunner {
                         matches!(kernel_ev, KernelEvent::NativeWorkProcessExited { .. });
                     if should_break {
                         self.flush_subagent_batch(&workspace_id, &session_id);
+                        flush_unread(&mut pending_unread_ms);
                     }
                     let actions = self.step_slot(&slot, &session_id, kernel_ev, "idle_acp_pump");
                     for action in &actions {

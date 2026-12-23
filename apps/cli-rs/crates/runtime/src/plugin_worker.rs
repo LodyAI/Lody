@@ -300,12 +300,16 @@ impl PluginWorkerSupervisor {
         *self.script_override.lock() = Some((node, script));
     }
 
-    #[cfg(test)]
-    pub(crate) fn is_running(&self) -> bool {
+    pub(crate) fn is_alive(&self) -> bool {
         self.active
             .lock()
             .as_ref()
             .is_some_and(ActiveWorker::is_alive)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_running(&self) -> bool {
+        self.is_alive()
     }
 
     pub(crate) fn shutdown(&self) {
