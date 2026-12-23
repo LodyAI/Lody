@@ -1994,3 +1994,75 @@ fn detect_available_default_builtin_cli_types_matches_ts_credential_rules() {
         vec!["claude"]
     );
 }
+
+#[tokio::test]
+async fn encrypted_workspace_reads_private_machine_provider_setup_configs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-e2ee-setup-read";
+    let ws = WorkspaceId("ws-e2ee-setup-read".to_string());
+    let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+    hub.configure_workspace_e2ee(&ws, [0xa1; 32], [0xa2; 32], &[])
+        .expect("configure unlocked e2ee");
+
+    // Provider setup settles in awaiting-auth so the providerSetup row remains active.
+    rt.set_provider_setup_checker(Arc::new(|_ws, _params| {
+        Ok(json!({
+            "success": true,
+            "authRequired": true,
+            "authMethods": [{ "id": "oauth", "name": "Sign in" }]
+        }))
+    }));
+    let owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+    let saved = rt
+        .control_machine_agent_config(
+            &owner,
+            &ws,
+            json!({
+                "action": "save",
+                "setup": true,
+                "operationId": "00000000-0000-4000-8000-000000000601",
+                "expectedRevision": null,
+                "config": {
+                    "id": "e2ee-awaiting-auth",
+                    "machineId": mid,
+                    "name": "Awaiting Auth Claude",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {}
+                }
+            }),
+        )
+        .expect("save provider setup in encrypted workspace");
+    assert_eq!(saved["ok"], json!(true), "{saved}");
+
+    let configs = hub
+        .read_private_machine_provider_setup_configs(&ws, mid)
+        .expect("read_private_machine_provider_setup_configs in unlocked encrypted workspace");
+    assert_eq!(
+        configs.len(),
+        1,
+        "unlocked encrypted workspace must expose active providerSetup configs: {configs:?}"
+    );
+    assert_eq!(configs[0]["id"], json!("e2ee-awaiting-auth"));
+
+    // Locked encrypted workspace returns empty.
+    let locked_ws = WorkspaceId("ws-e2ee-setup-locked".to_string());
+    hub.flock_put_batch(
+        &locked_ws,
+        &DataPlaneRoom::Meta,
+        &[(
+            &["workspace", "securityMode"],
+            &json!({ "mode": "encrypted", "genesis_hash": "a3".repeat(32) }),
+        )],
+    )
+    .expect("mark locked e2ee");
+    assert!(
+        hub.read_private_machine_provider_setup_configs(&locked_ws, mid)
+            .expect("locked e2ee returns empty")
+            .is_empty()
+    );
+    rt.shutdown().await;
+}
