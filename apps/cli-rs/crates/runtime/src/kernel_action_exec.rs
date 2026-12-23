@@ -71,6 +71,7 @@ pub(crate) struct WarmLoroAgent {
     pub is_builtin_grok: bool,
     pub github_credential_lease: Option<Arc<crate::git_credential_broker::GitCredentialLease>>,
     pub credential_owner_user_id: Option<String>,
+    pub _mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl Drop for WarmLoroAgent {
@@ -1726,6 +1727,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],
+    pub mcp_relay_leases: Vec<Arc<dyn std::any::Any + Send + Sync>>,
     pub mcp_selection_digest: &'a str,
     pub gitlab_config_entries: &'a [(String, String)],
     pub git_identity_patch: &'a crate::git_identity::GitIdentityEnvPatch,
@@ -1775,6 +1777,7 @@ pub(crate) async fn install_warm_acp_port(
                         req.github_cred_launch
                             .and_then(|g| g.bound_owner_user_id.clone())
                     }),
+                _mcp_relay_leases: req.mcp_relay_leases.clone(),
             });
             guard
                 .native_watch_tx

@@ -49,11 +49,13 @@ mod machine_metadata_prefs_tests;
 pub mod machine_monitor;
 pub mod managed_profile;
 mod managed_runtime_updates;
+pub(crate) mod mcp_auth;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
 mod mcp_cloud_wake;
 mod mcp_mounts;
+pub(crate) mod mcp_relay;
 mod mcp_remote_dispatch;
 mod mcp_session_orchestration;
 mod mcp_session_read;
@@ -299,6 +301,7 @@ pub struct DaemonRuntime {
     code_collab_v3_diff_detail: Arc<parking_lot::Mutex<code_collab_rpc::DiffDetailV3Registry>>,
     code_collab_v3_browse: Arc<code_collab_rpc::BrowseV3Registry>,
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
+    pub(crate) mcp_auth: Arc<mcp_auth::McpAuthService>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
     memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
     provider_setup_checker: Arc<RwLock<Option<ProviderSetupChecker>>>,
@@ -345,6 +348,13 @@ impl DaemonRuntime {
         let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
         let data_plane_slot = Arc::new(RwLock::new(None));
         let push_sink_slot = Arc::new(RwLock::new(None));
+        let mcp_auth = Arc::new(mcp_auth::McpAuthService::new(
+            deps.machine_id.clone(),
+            None,
+            Arc::clone(&deps.clock),
+            Arc::clone(&data_plane_slot),
+            Arc::clone(&push_sink_slot),
+        ));
         let diff_stats = Arc::new(turn_diff_stats::DiffStatsCoordinator::new(
             Arc::clone(&deps),
             Arc::clone(&data_plane_slot),
@@ -442,6 +452,7 @@ impl DaemonRuntime {
             code_collab_v3_diff_detail: Arc::default(),
             code_collab_v3_browse: Arc::new(code_collab_rpc::BrowseV3Registry::default()),
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
+            mcp_auth,
             diff_stats,
             memory_providers: Arc::new(std::sync::OnceLock::new()),
             provider_setup_checker: Arc::new(RwLock::new(None)),
@@ -1219,6 +1230,7 @@ impl DaemonRuntime {
             Arc::clone(&self.acp_start_semaphore),
             self.data_plane.clone(),
             Some(self.mcp_workspace_trust()),
+            Some(mcp_auth::build_http_relay_preparer(&self.mcp_auth)),
             Some(Arc::clone(&self.diff_stats)),
         );
         mount.insert_session(session_id.clone(), handle.clone());
@@ -2351,6 +2363,7 @@ impl DaemonRuntime {
         self.preview_worker.shutdown();
         self.plugin_worker.shutdown();
         self.attachment_backfill.disable_all();
+        self.mcp_auth.shutdown();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
@@ -2857,20 +2870,5 @@ impl DaemonRuntime {
                 Ok(AppResponse::PreviewCandidatesListed { candidates })
             }
         }
-    }
-}
-
-impl DaemonRuntime {
-    fn run_acp_capability_refresh(
-        &self,
-        request: &AcpCapabilityRefreshRequest,
-        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
-    ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let (cfg, profile) = self.resolve_agent_config_with_profile(
-            &request.workspace_id,
-            &request.config_id,
-            true,
-        )?;
-        self.probe_config(request, on_progress, cfg, None, profile.as_ref())
     }
 }

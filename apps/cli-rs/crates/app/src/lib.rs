@@ -1506,6 +1506,24 @@ pub trait ApplicationService: Send + Sync {
     }
     fn set_data_plane_push_sink(&self, _sink: Arc<dyn DataPlanePushSink>) {}
     fn set_remote_sync_handle(&self, _handle: Arc<dyn RemoteSyncHandle>) {}
+    fn mcp_list_tools(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _requester_user_id: Option<&UserId>,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("mcpToolDiscovery"))
+    }
+    fn mcp_authentication(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _requester_user_id: &UserId,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("mcpLocalAuthentication"))
+    }
     fn cloud_diagnostics(&self) -> Option<RemoteCloudDiagnostics> {
         None
     }
