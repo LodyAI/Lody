@@ -1157,6 +1157,11 @@ pub enum LoroSessionDocMutation {
     PromotePendingApplyUserTurn {
         turn_id: String,
     },
+    /// Updates a user turn's status only when its current status is `pending_apply`.
+    SetUserTurnStatusIfPendingApply {
+        turn_id: String,
+        status: String,
+    },
     EnsureAssistantTurn {
         assistant_id: String,
         user_turn_id: String,

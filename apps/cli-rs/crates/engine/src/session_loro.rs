@@ -1027,6 +1027,26 @@ fn mutate_roost_session_entries_locked(
                 doc_guard,
             )
         }
+        LoroSessionDocMutation::SetUserTurnStatusIfPendingApply { turn_id, status } => {
+            let _updated = roost_update_entry_by_id_locked(
+                hub,
+                workspace_id,
+                session_id,
+                turn_id,
+                |found| {
+                    let Some(obj) = found.as_object_mut() else {
+                        return false;
+                    };
+                    if obj.get("status").and_then(Value::as_str) != Some("pending_apply") {
+                        return false;
+                    }
+                    obj.insert("status".to_string(), json!(status));
+                    true
+                },
+                doc_guard,
+            )?;
+            Ok(None)
+        }
         LoroSessionDocMutation::EnsureAssistantTurn {
             assistant_id,
             user_turn_id,
@@ -1849,6 +1869,17 @@ pub(crate) fn mutate_loro_session_doc(
                     }
                 }
                 returned_id = Some("promoted".to_string());
+            }
+        }
+        LoroSessionDocMutation::SetUserTurnStatusIfPendingApply { turn_id, status } => {
+            if let Some(map) = find_history_entry_map(&history, turn_id) {
+                let entry = loro_to_json(&map.get_deep_value());
+                if entry.get("role").and_then(Value::as_str) == Some("user")
+                    && entry.get("status").and_then(Value::as_str) == Some("pending_apply")
+                {
+                    map.insert("status", status.as_str())
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
             }
         }
         LoroSessionDocMutation::EnsureAssistantTurn {

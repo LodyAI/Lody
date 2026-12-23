@@ -1272,6 +1272,7 @@ impl DaemonRuntime {
                     (&metas, &machines_by_id),
                     (&session_id, &user_turn_id),
                 )
+                .await
             }
             McpSessionManageAction::Share {
                 request_id,
@@ -2055,9 +2056,10 @@ impl DaemonRuntime {
             (&metas, &machines_by_id),
             (target_session_id, user_turn_id),
         )
+        .await
     }
 
-    fn execute_withdraw_input_on_target(
+    async fn execute_withdraw_input_on_target(
         &self,
         dp: &dyn DataPlaneSyncPort,
         workspace_id: &WorkspaceId,
@@ -2105,8 +2107,51 @@ impl DaemonRuntime {
         });
         // Only the executing machine can serialize withdrawal against dispatch.
         if meta.machine_id != self.deps.machine_id.0 {
+            let supports_withdraw = machines_by_id
+                .get(&meta.machine_id)
+                .and_then(|m| m.protocol_capabilities.get("sessionInputWithdraw"))
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v >= 1);
+            if !supports_withdraw {
+                response["outcome"] = json!("error");
+                response["error"] =
+                    json!("Update the target machine daemon to withdraw queued inputs");
+                return Ok(ok_json(response));
+            }
+            let Some(rh) = self.remote_sync_handle.read().clone() else {
+                response["outcome"] = json!("error");
+                response["error"] = json!("Target machine did not answer");
+                return Ok(ok_json(response));
+            };
+            let rpc_input = lody_ports::RemoteMachineRpcProxyInput {
+                workspace_id: workspace_id.0.clone(),
+                target_machine_id: meta.machine_id.clone(),
+                method: "session/withdraw-input".to_string(),
+                params: json!({
+                    "sessionId": sid,
+                    "userTurnId": user_turn_id,
+                    "requesterSessionId": invoking_session_id.0,
+                    "userId": requester_uid.0,
+                }),
+                timeout_ms: 10_000,
+                verified_session_control: true,
+                requester_user_id: requester_uid.0.clone(),
+            };
+            let reply = tokio::task::spawn_blocking(move || rh.proxy_remote_machine_rpc(rpc_input))
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let inner = reply.and_then(|v| {
+                let candidate = v.get("result").cloned().unwrap_or(v);
+                (candidate.get("type").and_then(Value::as_str)
+                    == Some("session/withdraw-input_response"))
+                .then_some(candidate)
+            });
+            if let Some(remote_resp) = inner {
+                return Ok(ok_json(remote_resp));
+            }
             response["outcome"] = json!("error");
-            response["error"] = json!("Update the target machine daemon to withdraw queued inputs");
+            response["error"] = json!("Target machine did not answer");
         } else {
             let (outcome, changed) =
                 withdraw_input(dp, workspace_id, meta, invoking_session_id, user_turn_id)?;
