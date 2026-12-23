@@ -291,6 +291,7 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
         None,
         "claude",
         linux_host("x64", true),
+        None,
         &|_| {},
     );
     assert!(!outcome.success);
@@ -344,6 +345,7 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
         None,
         "claude",
         linux_host("riscv64", true),
+        None,
         &|ev| events.lock().expect("events lock").push(ev),
     );
     assert!(!unsupported_out.success);
@@ -351,4 +353,168 @@ fn status_and_offline_install_use_musl_cache_slot_without_glibc_cross_contaminat
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].status, "unsupported-platform");
     assert_eq!(events[0].platform_arch.as_deref(), Some("linux-riscv64"));
+}
+
+fn seed_claude_install(
+    install_root: &Path,
+    version: &str,
+    platform_arch: &str,
+    installed_at: &str,
+    sha256: &str,
+    size: u64,
+) -> PathBuf {
+    let dir = install_root
+        .join("claude-code")
+        .join(version)
+        .join(platform_arch);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("claude"), b"bin").unwrap();
+    fs::write(dir.join(COMPLETE_MARKER), b"").unwrap();
+    fs::write(
+        dir.join("metadata.json"),
+        serde_json::to_vec(&InstallMetadataV1 {
+            schema_version: 1,
+            runtime_name: "claude-code".to_string(),
+            runtime_version: version.to_string(),
+            platform_arch: platform_arch.to_string(),
+            command: "claude".to_string(),
+            min_node_version: None,
+            archive_sha256: sha256.to_string(),
+            archive_size: size,
+            installed_at: installed_at.to_string(),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    dir
+}
+
+#[test]
+fn list_available_updates_returns_only_installed_stale_runtimes() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_root = temp.path().join("runtimes");
+    let host = linux_host("x64", false);
+
+    // Nothing installed -> no updates.
+    assert!(list_available_updates_with_host(&install_root, host).is_empty());
+
+    // Install an older claude-code version -> reported as available update.
+    let manifest: MultiPlatformManifest = serde_json::from_str(CLAUDE_MANIFEST_JSON).unwrap();
+    let entry = &manifest.artifacts["linux-x64"];
+    seed_claude_install(
+        &install_root,
+        "0.0.1-old",
+        "linux-x64",
+        "2026-01-01T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        3,
+    );
+    let updates = list_available_updates_with_host(&install_root, host);
+    assert_eq!(
+        updates,
+        vec![("claude-code".to_string(), manifest.version.clone())]
+    );
+
+    // Once target version is installed -> no longer listed.
+    seed_claude_install(
+        &install_root,
+        &manifest.version,
+        "linux-x64",
+        "2026-01-02T00:00:00Z",
+        &entry.sha256,
+        entry.size,
+    );
+    assert!(list_available_updates_with_host(&install_root, host).is_empty());
+}
+
+#[test]
+fn prune_superseded_versions_keeps_target_fallback_repair_and_corrupt_dirs() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_root = temp.path().join("runtimes");
+    let host = linux_host("x64", false);
+    let manifest: MultiPlatformManifest = serde_json::from_str(CLAUDE_MANIFEST_JSON).unwrap();
+    let entry = &manifest.artifacts["linux-x64"];
+
+    // Target (current), newest previous (fallback), and an older superseded version.
+    seed_claude_install(
+        &install_root,
+        &manifest.version,
+        "linux-x64",
+        "2026-01-03T00:00:00Z",
+        &entry.sha256,
+        entry.size,
+    );
+    seed_claude_install(
+        &install_root,
+        "0.0.2-prev",
+        "linux-x64",
+        "2026-01-02T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000002",
+        3,
+    );
+    seed_claude_install(
+        &install_root,
+        "0.0.1-oldest",
+        "linux-x64",
+        "2026-01-01T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        3,
+    );
+
+    // A version dir containing a `.gen-*` repair tree must not be pruned.
+    let repair_ver = install_root.join("claude-code").join("0.0.0-repair");
+    fs::create_dir_all(repair_ver.join("linux-x64.gen-abc")).unwrap();
+
+    // A corrupt/unreadable version dir without valid metadata must not be pruned.
+    let corrupt_ver = install_root.join("claude-code").join("0.0.0-corrupt");
+    fs::create_dir_all(corrupt_ver.join("linux-x64")).unwrap();
+    fs::write(corrupt_ver.join("linux-x64").join("metadata.json"), b"{").unwrap();
+
+    prune_superseded_versions_with_host(&install_root, "claude-code", host);
+
+    let root = install_root.join("claude-code");
+    assert!(root.join(&manifest.version).exists(), "target must remain");
+    assert!(
+        root.join("0.0.2-prev").exists(),
+        "most-recent fallback must remain to protect running sessions"
+    );
+    assert!(
+        !root.join("0.0.1-oldest").exists(),
+        "older superseded valid version must be pruned"
+    );
+    assert!(repair_ver.exists(), "repair tree must not be pruned");
+    assert!(corrupt_ver.exists(), "corrupt dir must not be pruned");
+}
+
+#[test]
+fn install_cancellable_aborts_immediately_when_cancelled_and_preserves_existing() {
+    let temp = tempfile::tempdir().unwrap();
+    let install_root = temp.path().join("runtimes");
+    let host = linux_host("x64", false);
+    seed_claude_install(
+        &install_root,
+        "0.0.1-old",
+        "linux-x64",
+        "2026-01-01T00:00:00Z",
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        3,
+    );
+
+    let reg = InFlightRegistry::default();
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let outcome = install_acp_binary_deduped_with_host(
+        &reg,
+        &ManagedArtifactSource::Disabled,
+        &install_root,
+        None,
+        "claude-code",
+        host,
+        Some(&cancel),
+        &|_| {},
+    );
+    assert!(!outcome.success);
+    assert!(
+        install_root.join("claude-code").join("0.0.1-old").exists(),
+        "existing installation must remain intact after cancelled update"
+    );
 }

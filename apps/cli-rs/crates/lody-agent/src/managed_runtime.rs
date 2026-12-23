@@ -61,6 +61,16 @@ struct NodePackageManifest {
     artifact: NodePackageArtifactEntry,
 }
 
+pub const MANAGED_RUNTIME_NAMES: &[&str] = &[
+    "antigravity",
+    "pi",
+    "codex",
+    "claude-code",
+    "kimi-code",
+    "grok-build",
+    "devin",
+];
+
 pub fn pi_extensions_supported() -> bool {
     serde_json::from_str::<NodePackageManifest>(PI_MANIFEST_JSON)
         .ok()
@@ -826,6 +836,128 @@ pub(crate) fn query_acp_binary_status(install_root: &Path, agent_type: &str) -> 
     query_acp_binary_status_with_host(install_root, agent_type, current_host_target())
 }
 
+pub(crate) fn list_available_updates(install_root: &Path) -> Vec<(String, String)> {
+    list_available_updates_with_host(install_root, current_host_target())
+}
+
+fn list_available_updates_with_host(
+    install_root: &Path,
+    host: HostTarget<'_>,
+) -> Vec<(String, String)> {
+    let mut updates = Vec::new();
+    for &name in MANAGED_RUNTIME_NAMES {
+        let Ok(Ok(archive)) = resolve_archive_with_host(name, host) else {
+            continue;
+        };
+        if read_current_installation(install_root, &archive)
+            .is_some_and(|inst| check_host_node_compat(inst.min_node_version.as_deref()).is_none())
+        {
+            continue;
+        }
+        let has_reusable_fallback = find_reusable_installation(install_root, &archive)
+            .is_some_and(|inst| check_host_node_compat(inst.min_node_version.as_deref()).is_none());
+        let target_installable =
+            check_host_node_compat(archive.min_node_version.as_deref()).is_none();
+        if has_reusable_fallback && target_installable {
+            updates.push((name.to_string(), archive.version));
+        }
+    }
+    updates
+}
+
+pub(crate) fn prune_superseded_versions(install_root: &Path, agent_type: &str) {
+    prune_superseded_versions_with_host(install_root, agent_type, current_host_target());
+}
+
+fn prune_superseded_versions_with_host(
+    install_root: &Path,
+    agent_type: &str,
+    host: HostTarget<'_>,
+) {
+    let Ok(Ok(archive)) = resolve_archive_with_host(agent_type, host) else {
+        return;
+    };
+    let mut retained = std::collections::HashSet::new();
+    retained.insert(sanitize_segment(&archive.version));
+    if let Some(current) = read_current_installation(install_root, &archive) {
+        retained.insert(sanitize_segment(&current.version));
+    }
+    if let Some(fallback) = find_reusable_installation(install_root, &archive) {
+        retained.insert(sanitize_segment(&fallback.version));
+    }
+
+    let runtime_root = install_root.join(sanitize_segment(archive.runtime_name));
+    let Ok(entries) = fs::read_dir(&runtime_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let version_dir = entry.path();
+        if !version_dir.is_dir() {
+            continue;
+        }
+        let Some(ver) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if retained.contains(&ver) {
+            continue;
+        }
+        let Ok(children) = fs::read_dir(&version_dir) else {
+            lody_telemetry::tracing::warn!(
+                runtime = archive.runtime_name,
+                version = %ver,
+                "skipping managed runtime cache cleanup: unreadable version directory"
+            );
+            continue;
+        };
+        // Never collect a repair tree (`.gen-*`) or an unreadable/corrupt original
+        // merely because another version became current.
+        let has_repair_tree = children.flatten().any(|child| {
+            child.path().is_dir()
+                && child
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.contains(".gen-"))
+        });
+        if has_repair_tree {
+            continue;
+        }
+        let has_valid_install = candidate_platform_dirs(&version_dir, &archive.platform_arch)
+            .into_iter()
+            .any(|dir| {
+                read_install_dir(
+                    archive.runtime_name,
+                    &ver,
+                    &archive.platform_arch,
+                    &archive.cmd,
+                    &dir,
+                )
+                .is_some()
+            });
+        if !has_valid_install {
+            lody_telemetry::tracing::warn!(
+                runtime = archive.runtime_name,
+                version = %ver,
+                "skipping managed runtime cache cleanup: unrecognized or corrupt installation"
+            );
+            continue;
+        }
+        if let Err(err) = fs::remove_dir_all(&version_dir) {
+            lody_telemetry::tracing::warn!(
+                runtime = archive.runtime_name,
+                version = %ver,
+                error = %err,
+                "failed to prune superseded managed runtime version"
+            );
+        }
+    }
+}
+
+pub(crate) fn prepare_cache(install_root: &Path) {
+    for &name in MANAGED_RUNTIME_NAMES {
+        prune_superseded_versions(install_root, name);
+    }
+}
+
 fn query_acp_binary_status_with_host(
     install_root: &Path,
     agent_type: &str,
@@ -1041,6 +1173,7 @@ fn extract_tar_zst(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_archive(
     base_url: &str,
     proxy_url: Option<&str>,
@@ -1048,8 +1181,15 @@ fn download_archive(
     archive: &ResolvedArchive,
     part_path: &Path,
     clock: &dyn ClockPort,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     emit: &dyn Fn(AcpBinaryProgress),
 ) -> PortResult<()> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "managed runtime download cancelled",
+        ));
+    }
     if let Some(parent) = part_path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| PortError::new(PortErrorKind::Unavailable, e.to_string()))?;
@@ -1153,6 +1293,12 @@ fn download_archive(
         let mut last_emit = clock.now_monotonic_ms();
 
         loop {
+            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "managed runtime download cancelled",
+                ));
+            }
             let chunk_res = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, resp.chunk())
                 .await
                 .map_err(|_| {
@@ -1209,8 +1355,15 @@ fn run_install_uncached(
     archive: &ResolvedArchive,
     clock: &dyn ClockPort,
     ids: &dyn IdGeneratorPort,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     emit: &dyn Fn(AcpBinaryProgress),
 ) -> PortResult<AcpBinaryInstallOutcome> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "managed runtime install cancelled",
+        ));
+    }
     if let Some(inst) = read_current_installation(install_root, archive)
         && check_host_node_compat(inst.min_node_version.as_deref()).is_none()
     {
@@ -1276,8 +1429,14 @@ fn run_install_uncached(
         .join(format!("{part_key}.part"));
 
     download_archive(
-        base_url, proxy_url, agent_type, archive, &part_path, clock, emit,
+        base_url, proxy_url, agent_type, archive, &part_path, clock, cancel, emit,
     )?;
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "managed runtime install cancelled",
+        ));
+    }
     finalize_install_from_archive(
         install_root,
         agent_type,
@@ -1489,10 +1648,33 @@ pub(crate) fn install_acp_binary_deduped(
         proxy_url,
         agent_type,
         current_host_target(),
+        None,
         on_progress,
     )
 }
 
+pub(crate) fn install_acp_binary_deduped_cancellable(
+    registry: &InFlightRegistry,
+    source: &ManagedArtifactSource,
+    install_root: &Path,
+    proxy_url: Option<&str>,
+    agent_type: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+    on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+) -> AcpBinaryInstallOutcome {
+    install_acp_binary_deduped_with_host(
+        registry,
+        source,
+        install_root,
+        proxy_url,
+        agent_type,
+        current_host_target(),
+        Some(cancel),
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn install_acp_binary_deduped_with_host(
     registry: &InFlightRegistry,
     source: &ManagedArtifactSource,
@@ -1500,6 +1682,7 @@ fn install_acp_binary_deduped_with_host(
     proxy_url: Option<&str>,
     agent_type: &str,
     host: HostTarget<'_>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
 ) -> AcpBinaryInstallOutcome {
     let archive = match resolve_archive_with_host(agent_type, host) {
@@ -1672,6 +1855,7 @@ fn install_acp_binary_deduped_with_host(
         &archive,
         registry.clock.as_ref(),
         registry.ids.as_ref(),
+        cancel,
         &emit,
     ) {
         Ok(ok) => {
