@@ -140,3 +140,4 @@ Ownership: [README.md](README.md).
   same-machine reads are automatic; remote ones need a per-image click. Anonymous
   shares never get this resolver. Release own Blob URLs; drop late reads.
 - Allowlist `lody://today/...` via `parseTodayLink` in `markdownUrlTransform`, rendering clickable chips only when `useTodayLinkNavigator()` is live and `!readonly` (inert `<span>` in read-only shares).
+- Native Markdown selection copy (`markdown-selection-copy.ts`) stays DOM-free on import, installs ref-counted per `ownerDocument` with `@lody/ui/dom-realm` guards after `useConversationTextSelection`'s capture guard, emits `style="font-weight: 700"` on copied headings without `<strong>`, keeps message/code copy buttons raw text, and keeps GitHub chip kinds in `aria-label` via `useGitHubReferenceChip` rather than hidden text nodes.

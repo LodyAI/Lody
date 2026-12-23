@@ -237,10 +237,11 @@ End of synthetic document.`,
       const url = 'https://github.com/LodyAI/Lody/pull/262';
       // The link ends exactly at the URL; a bare PR URL renders as its reference label.
       const link = container?.querySelector(`strong a[href="${url}"]`);
+      expect(link?.getAttribute('aria-label')).toBe('PR LodyAI/Lody#262');
       expect(link?.querySelector('[data-github-reference="pull"]')?.textContent).toBe(
-        'PR LodyAI/Lody#262'
+        'LodyAI/Lody#262'
       );
-      expect(container?.querySelector('strong')?.textContent).toBe('PR LodyAI/Lody#262');
+      expect(container?.querySelector('strong')?.textContent).toBe('LodyAI/Lody#262');
       expect(container?.querySelector('code')?.textContent).toBe('fix/some-branch');
       expect(container?.textContent).toContain('fix/some-branch -> main');
       expect(container?.textContent).not.toContain('**');
@@ -290,13 +291,21 @@ End of synthetic document.`,
 
     const reference = (href: string) =>
       container?.querySelector(`a[href="${href}"] [data-github-reference]`) ?? null;
+    const anchor = (href: string) => container?.querySelector(`a[href="${href}"]`) ?? null;
     expect(reference('https://github.com/LodyAI/Lody/pull/954')?.textContent).toBe(
+      'LodyAI/Lody#954'
+    );
+    expect(anchor('https://github.com/LodyAI/Lody/pull/954')?.getAttribute('aria-label')).toBe(
       'PR LodyAI/Lody#954'
     );
-    expect(reference('https://github.com/acme/app/issues/12')?.textContent).toBe(
+    expect(reference('https://github.com/acme/app/issues/12')?.textContent).toBe('acme/app#12');
+    expect(anchor('https://github.com/acme/app/issues/12')?.getAttribute('aria-label')).toBe(
       'Issue acme/app#12'
     );
     expect(reference('https://github.com/LodyAI/Lody/pull/7/files')?.textContent).toBe(
+      'LodyAI/Lody#7'
+    );
+    expect(anchor('https://github.com/LodyAI/Lody/pull/7/files')?.getAttribute('aria-label')).toBe(
       'PR LodyAI/Lody#7'
     );
     // Descriptive text, or a number that does not match the URL, keeps the plain link.
@@ -312,7 +321,8 @@ End of synthetic document.`,
 
     const url = 'https://github.com/LodyAI/Lody/pull/317';
     const link = container?.querySelector(`strong a[href="${url}"]`);
-    expect(link?.textContent).toBe('PR LodyAI/Lody#317');
+    expect(link?.getAttribute('aria-label')).toBe('PR LodyAI/Lody#317');
+    expect(link?.textContent).toBe('LodyAI/Lody#317');
     expect(container?.querySelector('code')?.textContent).toBe('fix/mobile-staged-background-sync');
     expect(container?.textContent).toContain('，分支');
     expect(container?.textContent).not.toContain('**');
@@ -401,82 +411,6 @@ End of synthetic document.`,
 
     expect(container?.querySelectorAll('.katex')).toHaveLength(2);
     expect(container?.querySelectorAll('.katex-display')).toHaveLength(0);
-  });
-
-  const copyRange = async (range: Range) => {
-    await vi.dynamicImportSettled();
-    const selection = document.getSelection()!;
-    selection.removeAllRanges();
-    selection.addRange(range);
-    const contents = new Map<string, string>();
-    const event = new Event('copy', { bubbles: true, cancelable: true });
-    Object.defineProperty(event, 'clipboardData', {
-      value: { setData: (format: string, value: string) => contents.set(format, value) },
-    });
-    container!.dispatchEvent(event);
-    return { event, contents };
-  };
-
-  it.each([false, true])(
-    'copies inline math with surrounding prose while streaming=%s',
-    async (isStreaming) => {
-      const store = createStore();
-      store.set(inlineMathEnabledAtom, true);
-      await renderMarkdownWithStore(String.raw`Before $\frac{a}{b}$ after.`, store, {
-        isStreaming,
-      });
-      if (isStreaming)
-        await act(async () => {
-          await import('@lobehub/streamdown');
-        });
-
-      const range = document.createRange();
-      range.selectNodeContents(container!.querySelector('p')!);
-      const { event, contents } = await copyRange(range);
-
-      expect(event.defaultPrevented).toBe(true);
-      expect(contents.get('text/plain')).toBe(String.raw`Before $\frac{a}{b}$ after.`);
-      const html = document.createElement('div');
-      html.innerHTML = contents.get('text/html')!;
-      expect(html.querySelector('.katex')).not.toBeNull();
-      expect(html.textContent).toContain('Before ');
-      expect(html.textContent).toContain(' after.');
-    }
-  );
-
-  it.each([false, true])('copies display math as LaTeX while streaming=%s', async (isStreaming) => {
-    await renderMarkdown('$$\nx^2 + y^2 = z^2\n$$', { isStreaming });
-    if (isStreaming)
-      await act(async () => {
-        await import('@lobehub/streamdown');
-      });
-
-    const range = document.createRange();
-    range.selectNode(container!.querySelector('.katex-display')!);
-    const { contents } = await copyRange(range);
-
-    expect(contents.get('text/plain')?.trim()).toBe('$$x^2 + y^2 = z^2$$');
-  });
-
-  it('copies the complete formula when only part of its rendered text is selected', async () => {
-    const store = createStore();
-    store.set(inlineMathEnabledAtom, true);
-    await renderMarkdownWithStore('Before $x+y$ after.', store);
-
-    const range = document.createRange();
-    range.selectNodeContents(container!.querySelector('.katex-html .mord')!);
-    expect(range.toString()).toBe('x');
-    expect((await copyRange(range)).contents.get('text/plain')).toBe('$x+y$');
-  });
-
-  it('leaves ordinary prose copying to the browser', async () => {
-    await renderMarkdown('Plain text and `literal code`.');
-    const range = document.createRange();
-    range.selectNodeContents(container!.querySelector('p')!);
-    const { event, contents } = await copyRange(range);
-
-    expect(event.defaultPrevented).toBe(false);
-    expect(contents.size).toBe(0);
   });
 
   it('updates an existing renderer when the inline math preference changes', async () => {
