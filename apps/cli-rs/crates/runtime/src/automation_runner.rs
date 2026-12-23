@@ -6,7 +6,7 @@ use lody_app::{PortError, PortErrorKind, PortResult, SessionId, StorageLeaseMode
 use lody_kernel::{
     ManagedRunExitOutcome, ManagedRunSummaryInput, WaitCheckInput, WaitTransitionDecision,
     decide_wait_transition, evaluate_capacity_observation, format_managed_run_summary,
-    parse_github_pr_url, pull_request_checkpoint_id, workflow_checkpoint_id,
+    parse_pull_request_url, pull_request_checkpoint_id, workflow_checkpoint_id,
 };
 use lody_ports::{
     AutomationEvidenceEntry, AutomationHostOps, AutomationMatchResult, AutomationProgramContext,
@@ -38,22 +38,31 @@ const WORKFLOW_OBSERVATION_FRESHNESS_MS: i64 = 120_000;
 pub(crate) const SIGNING_RETRY_DELAY_MS: i64 = 15_000;
 pub(crate) const DISPATCH_RECONCILE_DELAY_MS: i64 = 5_000;
 
+fn pull_request_repo_key(url: &str) -> Option<String> {
+    let (provider, base, repo, _) = parse_pull_request_url(url)?;
+    Some(format!(
+        "{provider}|{}|{}",
+        base.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
+    ))
+}
+
 /// Keep only the last linked PR per repository, matching the TS reader selection.
 fn current_pull_requests_by_repository(
     links: &[SessionPullRequestLink],
 ) -> Vec<&SessionPullRequestLink> {
     let mut last_idx_by_repo: HashMap<String, usize> = HashMap::new();
     for (idx, link) in links.iter().enumerate() {
-        if let Some((repo, _)) = parse_github_pr_url(&link.url) {
-            last_idx_by_repo.insert(repo.to_ascii_lowercase(), idx);
+        if let Some(key) = pull_request_repo_key(&link.url) {
+            last_idx_by_repo.insert(key, idx);
         }
     }
     links
         .iter()
         .enumerate()
         .filter(|(idx, link)| {
-            parse_github_pr_url(&link.url)
-                .and_then(|(repo, _)| last_idx_by_repo.get(&repo.to_ascii_lowercase()).copied())
+            pull_request_repo_key(&link.url)
+                .and_then(|key| last_idx_by_repo.get(&key).copied())
                 .is_none_or(|last| last == *idx)
         })
         .map(|(_, link)| link)
@@ -635,7 +644,7 @@ impl RuntimeAutomationHostOps {
         let mut oldest_observed_at: Option<i64> = None;
 
         for link in links {
-            let parsed = parse_github_pr_url(&link.url);
+            let parsed = parse_pull_request_url(&link.url);
             let cp_id = pull_request_checkpoint_id(&self.session_id.0, &link.url);
             let cp = self
                 .deps
@@ -655,11 +664,11 @@ impl RuntimeAutomationHostOps {
                 .and_then(|o| o.get("repository").or_else(|| o.get("repoFullName")))
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
-                .or_else(|| parsed.as_ref().map(|(r, _)| r.clone()));
+                .or_else(|| parsed.as_ref().map(|(_, _, r, _)| r.clone()));
             let pr_number = cp_obj
                 .and_then(|o| o.get("prNumber"))
                 .and_then(Value::as_u64)
-                .or_else(|| parsed.as_ref().map(|(_, n)| *n));
+                .or_else(|| parsed.as_ref().map(|(_, _, _, n)| *n));
             let state = cp_obj
                 .and_then(|o| o.get("state").or_else(|| o.get("status")))
                 .and_then(Value::as_str)
@@ -726,7 +735,7 @@ impl RuntimeAutomationHostOps {
         let mut oldest_observed_at = self.now_ms;
 
         for link in open_links {
-            let Some((parsed_repo, parsed_num)) = parse_github_pr_url(&link.url) else {
+            let Some((_, _, parsed_repo, parsed_num)) = parse_pull_request_url(&link.url) else {
                 return Ok(AutomationReadObservation {
                     value: json!({
                         "status": "unknown",

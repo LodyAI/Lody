@@ -589,11 +589,16 @@ pub(crate) async fn configure_session_settings_with_delivery(
     };
     if let Some(event_id) = cancel_event_id {
         let store = std::sync::Arc::clone(&runtime.deps.automation_store);
-        tokio::task::spawn_blocking(move || {
-            cancel_unsent_delivery_receipts(store.as_ref(), &scope, &event_id, now_ms);
+        let ws_id = scope.workspace_id.clone();
+        let needs_wake = tokio::task::spawn_blocking(move || {
+            cancel_unsent_delivery_receipts(store.as_ref(), &scope, &event_id, now_ms)
         })
         .await
-        .log_warn_if_err("delivery.cancel_receipts_join");
+        .warn_on_err("delivery.cancel_receipts_join")
+        .unwrap_or(false);
+        if needs_wake {
+            runtime.wake_workspace_supervisor(&ws_id);
+        }
     }
     Ok(payload)
 }
@@ -643,40 +648,48 @@ fn apply_auto_deliver_configure_locked(
 }
 
 /// Cancels unsent delivery receipts via CAS (`update_receipt_if_state`). Must run outside `delivery_status_lock`.
+/// Receipts that may already be in the session queue (`Submitting`/`Queued`) transition to
+/// `Cancelling` so `drive_cancelling_receipt` withdraws them.
+/// Returns `true` if any receipt moved to `Cancelling` and the workspace supervisor should wake.
 fn cancel_unsent_delivery_receipts(
     store: &dyn AutomationStorePort,
     scope: &AutomationWorkspaceScope,
     event_id: &str,
     now_ms: i64,
-) {
+) -> bool {
+    let mut needs_wake = false;
     for receipt in store
         .find_event_receipts(scope, DELIVERY_EVENT_SOURCE, event_id)
         .unwrap_or_default()
     {
-        if matches!(
-            receipt.state,
+        let (target_state, retry_at) = match receipt.state {
             AutomationReceiptState::Accepted
-                | AutomationReceiptState::Waiting
-                | AutomationReceiptState::Resolved
-                | AutomationReceiptState::Blocked
-                | AutomationReceiptState::Submitting
-                | AutomationReceiptState::Queued
-        ) {
-            store
-                .update_receipt_if_state(
-                    scope,
-                    &receipt.id,
-                    receipt.state,
-                    &AutomationReceiptPatch {
-                        state: AutomationReceiptState::Cancelled,
-                        reason: Some("delivery_option_disabled".to_string()),
-                        turn_id: receipt.turn_id,
-                        attempts: receipt.attempts,
-                        retry_at: None,
-                        now_ms,
-                    },
-                )
-                .log_warn_if_err("delivery.cancel_receipt_on_disable");
+            | AutomationReceiptState::Waiting
+            | AutomationReceiptState::Resolved
+            | AutomationReceiptState::Blocked => (AutomationReceiptState::Cancelled, None),
+            AutomationReceiptState::Submitting | AutomationReceiptState::Queued => {
+                (AutomationReceiptState::Cancelling, Some(now_ms))
+            }
+            _ => continue,
+        };
+        let updated = store
+            .update_receipt_if_state(
+                scope,
+                &receipt.id,
+                receipt.state,
+                &AutomationReceiptPatch {
+                    state: target_state,
+                    reason: Some("delivery_option_disabled".to_string()),
+                    turn_id: receipt.turn_id,
+                    attempts: receipt.attempts,
+                    retry_at,
+                    now_ms,
+                },
+            )
+            .warn_on_err("delivery.cancel_receipt_on_disable");
+        if target_state == AutomationReceiptState::Cancelling && updated == Some(true) {
+            needs_wake = true;
         }
     }
+    needs_wake
 }
