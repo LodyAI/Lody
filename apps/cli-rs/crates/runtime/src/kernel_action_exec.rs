@@ -68,6 +68,7 @@ pub(crate) struct WarmLoroAgent {
     pub active_generation: Arc<AtomicU64>,
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
+    pub is_builtin_grok: bool,
 }
 
 pub(crate) struct IdlePumpHandle {
@@ -121,6 +122,7 @@ pub(crate) struct SessionSlot {
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
+    pub was_grok_always_approve: bool,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
     pub active_assistant_id: Option<String>,
@@ -170,6 +172,7 @@ impl SessionSlot {
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
+            was_grok_always_approve: false,
             native_watch_tx,
             turn_generation_active: None,
             active_assistant_id: None,
@@ -552,6 +555,79 @@ pub(crate) async fn forward_loro_permission_reply(
         });
     }
     ok
+}
+
+fn is_grok_always_approve_enabled(config_options: &[Value]) -> bool {
+    config_options.iter().any(|opt| {
+        opt.get("id").and_then(Value::as_str) == Some("permission_mode")
+            && opt.get("type").and_then(Value::as_str) == Some("select")
+            && opt.get("currentValue").and_then(Value::as_str) == Some("always-approve")
+    })
+}
+
+pub(crate) struct AutoApprovedPermission {
+    pub request_id: String,
+    pub perm_meta: PendingPermMeta,
+    pub selected_option_id: Option<String>,
+    pub cancelled: bool,
+}
+
+/// Collects and removes queued permissions that must auto-resolve when Grok transitions
+/// `permission_mode` into `always-approve`. The caller in `loro_session_runner.rs` drives
+/// `kernel::session::step()` (preserving I-5) and forwards replies via `forward_loro_permission_reply`.
+pub(crate) fn collect_grok_always_approve_permissions(
+    slot: &Arc<Mutex<SessionSlot>>,
+    config_options: &Value,
+) -> (Vec<AutoApprovedPermission>, Option<Arc<dyn AcpSessionPort>>) {
+    let Some(opts) = config_options.as_array() else {
+        return (Vec::new(), None);
+    };
+    let mut guard = slot.lock();
+    let is_grok = guard.warm.as_ref().is_some_and(|w| w.is_builtin_grok);
+    if !is_grok {
+        guard.was_grok_always_approve = false;
+        return (Vec::new(), None);
+    }
+    let now_always = is_grok_always_approve_enabled(opts);
+    let entered = now_always && !guard.was_grok_always_approve;
+    // Unrelated config updates must not drain requests queued while already in always-approve.
+    guard.was_grok_always_approve = now_always;
+    if !entered {
+        return (Vec::new(), None);
+    }
+    let keys: Vec<String> = guard.pending_perm_meta.keys().cloned().collect();
+    let mut items = Vec::new();
+    for request_id in keys {
+        let Some(perm_meta) = guard.pending_perm_meta.get(&request_id).cloned() else {
+            continue;
+        };
+        let req = serde_json::json!({ "options": perm_meta.options });
+        let Some(outcome) = lody_agent::quirks::grok::auto_permission_outcome(opts, &req, true)
+        else {
+            continue;
+        };
+        let (selected_option_id, cancelled) =
+            if outcome.get("outcome").and_then(Value::as_str) == Some("selected") {
+                (
+                    outcome
+                        .get("optionId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    false,
+                )
+            } else {
+                (None, true)
+            };
+        guard.pending_perm_meta.remove(&request_id);
+        items.push(AutoApprovedPermission {
+            request_id,
+            perm_meta,
+            selected_option_id,
+            cancelled,
+        });
+    }
+    let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
+    (items, port)
 }
 
 pub(crate) enum DispatchPromptOutcome {
@@ -1575,6 +1651,7 @@ pub(crate) async fn install_warm_acp_port(
                 SessionPhase::Preparing { generation: g, .. } if *g == req.generation
             );
         if still_preparing {
+            guard.was_grok_always_approve = false;
             guard.warm = Some(WarmLoroAgent {
                 instance_id: instance_id.clone(),
                 fingerprint: req.fingerprint.to_string(),
@@ -1584,6 +1661,7 @@ pub(crate) async fn install_warm_acp_port(
                 active_generation: Arc::clone(&active_generation),
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
+                is_builtin_grok: req.cfg.cli_type == "builtin" && req.cfg.agent_type == "grok",
             });
             guard
                 .native_watch_tx

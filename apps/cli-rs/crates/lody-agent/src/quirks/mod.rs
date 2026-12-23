@@ -91,6 +91,10 @@ impl ProviderQuirks {
         self.provider_id = ProviderId::resolve(&self.cli_type, &self.agent_type, agent_info_name);
     }
 
+    pub(crate) fn provider_id(&self) -> ProviderId {
+        self.provider_id
+    }
+
     pub(crate) fn default_terminal_enabled(&self) -> bool {
         self.provider_id != ProviderId::Grok
     }

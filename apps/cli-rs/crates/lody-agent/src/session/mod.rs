@@ -238,6 +238,9 @@ pub(crate) struct ConnState {
     pub steer_waiters: PendingSteerTable,
     pub pending_permissions: HashMap<String, Value>,
     pub pending_elicitations: HashMap<String, (Value, elicitation::AskUserQuestionElicitation)>,
+    pub turn_saw_assistant_output: bool,
+    pub antigravity_verification_error: Option<&'static str>,
+    pub close_session_on_shutdown: bool,
     pub quirks: ProviderQuirks,
     pub router_obs: RouterObservationState,
     pub advertises_session_activity: bool,
@@ -261,6 +264,9 @@ impl ConnState {
             steer_waiters: PendingSteerTable::default(),
             pending_permissions: HashMap::new(),
             pending_elicitations: HashMap::new(),
+            turn_saw_assistant_output: false,
+            antigravity_verification_error: None,
+            close_session_on_shutdown: false,
             quirks: ProviderQuirks::from_adapter_id(adapter_id),
             router_obs: RouterObservationState::default(),
             advertises_session_activity: false,
@@ -503,6 +509,8 @@ impl ConnState {
                             v2_prompt_accepted: false,
                         };
                         self.last_op_phase = AcpPhase::Prompt;
+                        self.turn_saw_assistant_output = false;
+                        self.antigravity_verification_error = None;
                         effects.push(ConnEffect::WriteJson(payload));
                         Ok(effects)
                     }
@@ -746,6 +754,8 @@ impl ConnState {
                             session_id,
                         };
                         self.last_op_phase = AcpPhase::Running;
+                        self.turn_saw_assistant_output = false;
+                        self.antigravity_verification_error = None;
                         for ev in router::flush_quirks_turn_end(&mut self.quirks) {
                             effects.push(ConnEffect::EmitEvent(ev));
                         }
@@ -766,6 +776,9 @@ impl ConnState {
                                     && !matches!(failure, AcpFailure::AuthRequired { .. })
                                 {
                                     failure = AcpFailure::TurnCancelled;
+                                }
+                                if matches!(failure, AcpFailure::AuthRequired { .. }) {
+                                    self.close_session_on_shutdown = true;
                                 }
                                 let message = match &failure {
                                     AcpFailure::AgentRpc { message, .. } => message.clone(),

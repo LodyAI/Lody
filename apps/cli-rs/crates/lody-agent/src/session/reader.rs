@@ -523,18 +523,32 @@ fn handle_rpc_response(rpc: &RpcChannel, msg: &Value) {
                 }
             );
             if let Some(sr) = explicit_stop_reason {
+                let outcome = match st.antigravity_verification_error.take() {
+                    Some(detail) => Err(AcpFailure::AuthRequired {
+                        method_hint: None,
+                        detail: detail.to_string(),
+                    }),
+                    None => Ok(sr.to_string()),
+                };
                 st.apply(ConnEvent::FinishTurn {
                     rpc_id: Some(id_num),
-                    outcome: Ok(sr.to_string()),
+                    outcome,
                 })
                 .ok()
             } else if is_v2 {
                 st.apply(ConnEvent::V2PromptAccepted { rpc_id: id_num })
                     .ok()
             } else {
+                let outcome = match st.antigravity_verification_error.take() {
+                    Some(detail) => Err(AcpFailure::AuthRequired {
+                        method_hint: None,
+                        detail: detail.to_string(),
+                    }),
+                    None => Ok("end_turn".to_string()),
+                };
                 st.apply(ConnEvent::FinishTurn {
                     rpc_id: Some(id_num),
-                    outcome: Ok("end_turn".to_string()),
+                    outcome,
                 })
                 .ok()
             }
@@ -640,6 +654,23 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
             if let Some(turn_id) = super::handshake::read_adapter_turn_id(update) {
                 st.last_adapter_turn_id = Some(turn_id);
             }
+            let in_active_turn = !is_opening
+                && matches!(
+                    st.phase,
+                    ConnPhase::InTurn { .. } | ConnPhase::Cancelling { .. }
+                );
+            if in_active_turn
+                && st.quirks.provider_id() == crate::quirks::ProviderId::Antigravity
+                && !st.turn_saw_assistant_output
+                && let Some(msg) = crate::quirks::antigravity::read_verification_error(update)
+            {
+                st.antigravity_verification_error = Some(msg);
+                lody_telemetry::tracing::debug!(
+                    adapter_id = %rpc.supervisor.adapter_id(),
+                    "intercepted Antigravity account verification error"
+                );
+                return;
+            }
             let mut routed = {
                 let super::ConnState {
                     ref mut quirks,
@@ -648,6 +679,21 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                 } = *st;
                 route_session_update(quirks, router_obs, &sid_owned, update, is_v2)
             };
+
+            if in_active_turn
+                && routed.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::ThoughtChunk { .. }
+                            | AcpInboundEvent::ToolStatus { .. }
+                            | AcpInboundEvent::ToolCallDetail { .. }
+                            | AcpInboundEvent::PlanUpdated { .. }
+                    )
+                })
+            {
+                st.turn_saw_assistant_output = true;
+            }
 
             // Load/resume can replay prior turns before the first prompt. Keep session
             // metadata, but never publish replayed content as output of that prompt.
@@ -3348,5 +3394,117 @@ rl.on('line', (line) => {
             ])
         );
         session.rpc.shutdown();
+    }
+
+    #[test]
+    fn antigravity_verification_banner_fails_turn_as_auth_required_and_closes_v1_session() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("agy-auth-agent.js");
+        let closed_record = temp.path().join("closed.json");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require('node:fs');
+const readline = require('node:readline');
+const recordPath = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.0' },
+        agentCapabilities: {},
+      },
+    });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'agy-s1' } });
+  } else if (msg.method === 'session/prompt') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'agy-s1',
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: '\n⚠ Verification Required\n' },
+        },
+      },
+    });
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  } else if (msg.method === 'session/close') {
+    fs.writeFileSync(recordPath, JSON.stringify({ sessionId: msg.params.sessionId }));
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+"#,
+        )
+        .expect("write script");
+
+        struct CaptureAuthSink {
+            chunks: parking_lot::Mutex<Vec<String>>,
+            failed_tx: std::sync::mpsc::Sender<(String, Option<AcpFailure>)>,
+        }
+        impl AcpEventSink for CaptureAuthSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                match event {
+                    AcpInboundEvent::MessageChunk { text } => self.chunks.lock().push(text),
+                    AcpInboundEvent::PromptFailed { message, failure } => {
+                        self.failed_tx
+                            .send((message, failure))
+                            .log_warn_if_err("agy_test.failed_signal");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(CaptureAuthSink {
+            chunks: parking_lot::Mutex::new(Vec::new()),
+            failed_tx: tx,
+        });
+        let session = crate::session::StdioAcpSession::spawn(
+            &lody_ports::AcpSpawnSpec {
+                adapter_id: "builtin:antigravity".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![
+                    script.to_string_lossy().into_owned(),
+                    closed_record.to_string_lossy().into_owned(),
+                ],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: vec![],
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::clone(&sink) as Arc<dyn AcpEventSink>,
+            Duration::from_secs(10),
+        )
+        .expect("spawn agy test");
+
+        lody_ports::AcpSessionPort::send_prompt(&session, "hello").expect("send prompt");
+        let (_msg, failure) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("prompt failed signal");
+        assert!(
+            sink.chunks.lock().is_empty(),
+            "banner must not leak as assistant text"
+        );
+        assert!(matches!(
+            failure,
+            Some(AcpFailure::AuthRequired { ref detail, .. })
+                if detail == crate::quirks::antigravity::ANTIGRAVITY_VERIFICATION_MESSAGE
+        ));
+        assert!(session.rpc.state.lock().close_session_on_shutdown);
+        session.rpc.shutdown();
+        let closed: Value =
+            serde_json::from_str(&std::fs::read_to_string(&closed_record).expect("read closed"))
+                .expect("parse closed");
+        assert_eq!(closed, json!({ "sessionId": "agy-s1" }));
     }
 }
