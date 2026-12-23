@@ -1,7 +1,8 @@
 use super::AppServerControlBackendPortAdapter;
 use lody_ports::{
-    CloudNotificationPort, PermissionNotificationRequest, PermissionResolutionRequest, PortError,
-    PortResult, TurnOutcomeNotificationRequest,
+    CloudNotificationPort, LiveActivitySummaryRequest, LiveActivitySyncResult,
+    PermissionNotificationRequest, PermissionResolutionRequest, PortError, PortResult,
+    TurnOutcomeNotificationRequest,
 };
 
 impl CloudNotificationPort for AppServerControlBackendPortAdapter {
@@ -40,5 +41,15 @@ impl CloudNotificationPort for AppServerControlBackendPortAdapter {
             return Err(PortError::capability_unavailable("notifications"));
         };
         Self::run_sync(port.resolve_permission_requested(request))
+    }
+
+    fn sync_live_activity_summary(
+        &self,
+        request: &LiveActivitySummaryRequest,
+    ) -> PortResult<LiveActivitySyncResult> {
+        let Some(port) = self.control.notifications() else {
+            return Err(PortError::capability_unavailable("notifications"));
+        };
+        Self::run_sync(port.sync_live_activity_summary(request))
     }
 }

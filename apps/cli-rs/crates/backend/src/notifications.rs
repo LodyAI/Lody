@@ -10,8 +10,8 @@
 
 use crate::convex_client::ConvexAsyncClient;
 use lody_ports::{
-    PermissionNotificationRequest, PermissionResolutionRequest, PortResult,
-    TurnOutcomeNotificationRequest,
+    LiveActivitySummaryRequest, LiveActivitySyncResult, PermissionNotificationRequest,
+    PermissionResolutionRequest, PortResult, TurnOutcomeNotificationRequest,
 };
 use serde_json::{Map, Value, json};
 
@@ -187,6 +187,37 @@ pub(crate) async fn resolve_permission_requested(
     Ok(())
 }
 
+pub(crate) async fn sync_live_activity_summary(
+    convex: &ConvexAsyncClient,
+    cli_token: &str,
+    req: &LiveActivitySummaryRequest,
+) -> PortResult<LiveActivitySyncResult> {
+    let args = json!({
+        "cliToken": cli_token,
+        "workspaceId": req.workspace_id.0,
+        "userId": req.user_id.0,
+        "activityId": req.activity_id,
+        "totalCount": req.total_count,
+        "statusCounts": req.status_counts,
+        "items": req.items,
+        "updatedAt": req.updated_at,
+    });
+    let value = convex
+        .call_convex("action", "notifications:syncLiveActivitySummary", args)
+        .await?;
+    let sent = value.get("sent").and_then(Value::as_bool).unwrap_or(false);
+    if sent {
+        let ended = value.get("ended").and_then(Value::as_bool).unwrap_or(false);
+        Ok(LiveActivitySyncResult::sent(ended))
+    } else {
+        let reason = value
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        Ok(LiveActivitySyncResult::not_sent(reason))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,6 +391,84 @@ mod tests {
         let a3 = &bodies[3]["args"];
         assert_eq!(a3["requestId"], "req-1");
         assert_eq!(a3["toolCallId"], "tc-1");
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sync_live_activity_summary_wire_contract_matches_ts() {
+        let state = RecordedActions::default();
+        let app = Router::new()
+            .route(
+                "/api/action",
+                post(
+                    |State(state): State<RecordedActions>, Json(body): Json<Value>| async move {
+                        state.bodies.lock().push(body);
+                        Json(json!({ "status": "success", "value": { "sent": true, "ended": false } }))
+                    },
+                ),
+            )
+            .with_state(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let profile = test_profile(&origin, true);
+        let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+        let control = Arc::new(
+            ConvexControlBackend::from_profile(profile, Some("cli_tok_la".to_string()), clock)
+                .expect("convex backend"),
+        );
+        let adapter = ControlBackendPortAdapter::from(control);
+        let port = adapter.notifications().expect("notifications capability");
+
+        let result = port
+            .sync_live_activity_summary(&lody_ports::LiveActivitySummaryRequest {
+                workspace_id: WorkspaceId("ws-1".into()),
+                user_id: UserId("user-1".into()),
+                activity_id: "lody-conversations:v5:ws-1:user-1".into(),
+                total_count: 1,
+                status_counts: lody_ports::LiveActivityStatusCounts {
+                    permission: 0,
+                    question: 0,
+                    running: 1,
+                    unread: 0,
+                },
+                items: vec![lody_ports::LiveActivityConversationItem {
+                    id: "sess-1".into(),
+                    status: lody_ports::LiveActivityConversationStatus::Running,
+                    status_label: "Running".into(),
+                    permission_request_id: None,
+                    permission_command: None,
+                    agent_logo_kind: "claude".into(),
+                    agent_logo_text: "CC".into(),
+                    title: "Fix build".into(),
+                    updated_at: 1_700_000_000_000,
+                    updated_at_label: "now".into(),
+                }],
+                updated_at: 1_700_000_000_000,
+            })
+            .expect("sync_live_activity_summary");
+        assert!(result.sent);
+        assert!(!result.ended);
+
+        let bodies = state.bodies.lock();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["path"], "notifications:syncLiveActivitySummary");
+        let args = &bodies[0]["args"];
+        assert_eq!(args["cliToken"], "cli_tok_la");
+        assert_eq!(args["workspaceId"], "ws-1");
+        assert_eq!(args["userId"], "user-1");
+        assert_eq!(args["activityId"], "lody-conversations:v5:ws-1:user-1");
+        assert_eq!(args["totalCount"], 1);
+        assert_eq!(args["statusCounts"]["running"], 1);
+        assert_eq!(args["items"][0]["id"], "sess-1");
+        assert_eq!(args["items"][0]["agentLogoKind"], "claude");
+        assert!(args["items"][0].get("permissionRequestId").is_none());
+        assert!(args.get("permissionAlert").is_none());
 
         server.abort();
     }

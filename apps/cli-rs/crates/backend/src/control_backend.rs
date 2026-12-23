@@ -1260,6 +1260,14 @@ impl NotificationPort for ConvexControlBackend {
         crate::notifications::resolve_permission_requested(&self.current_convex(), &token, req)
             .await
     }
+
+    async fn sync_live_activity_summary(
+        &self,
+        req: &lody_ports::LiveActivitySummaryRequest,
+    ) -> PortResult<lody_ports::LiveActivitySyncResult> {
+        let token = self.require_token()?;
+        crate::notifications::sync_live_activity_summary(&self.current_convex(), &token, req).await
+    }
 }
 
 impl ConvexControlBackend {
@@ -1715,6 +1723,16 @@ impl lody_ports::CloudNotificationPort for ControlBackendPortAdapter {
             return Err(PortError::capability_unavailable("notifications"));
         };
         Self::run_sync(port.resolve_permission_requested(request))
+    }
+
+    fn sync_live_activity_summary(
+        &self,
+        request: &lody_ports::LiveActivitySummaryRequest,
+    ) -> PortResult<lody_ports::LiveActivitySyncResult> {
+        let Some(port) = self.control.notifications() else {
+            return Err(PortError::capability_unavailable("notifications"));
+        };
+        Self::run_sync(port.sync_live_activity_summary(request))
     }
 }
 

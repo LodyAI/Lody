@@ -1681,6 +1681,12 @@ impl LoroSessionRunner {
             "submit_input",
         ));
 
+        self.notifications.note_turn_started(
+            workspace_id,
+            session_id,
+            turn.user_id.as_deref().unwrap_or(""),
+        );
+
         self.execute_turn_inner(
             workspace_id,
             session_id,

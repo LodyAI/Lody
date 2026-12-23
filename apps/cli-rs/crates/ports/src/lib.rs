@@ -199,8 +199,10 @@ pub use machine_monitor::{
 };
 pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};
 pub use notifications::{
-    CloudNotificationPort, NotificationOutcome, NotificationPresentation,
-    PermissionNotificationRequest, PermissionResolutionRequest, TurnOutcomeNotificationRequest,
+    CloudNotificationPort, LiveActivityConversationItem, LiveActivityConversationStatus,
+    LiveActivityStatusCounts, LiveActivitySummaryRequest, LiveActivitySyncResult,
+    NotificationOutcome, NotificationPresentation, PermissionNotificationRequest,
+    PermissionResolutionRequest, TurnOutcomeNotificationRequest,
 };
 pub use operations::{
     AcceptOperationOutcome, AcceptOperationRequest, CHAIN_DEPTH_MAX, CHAIN_DEPTH_WARN_THRESHOLD,
