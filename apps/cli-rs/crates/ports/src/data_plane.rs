@@ -2309,6 +2309,19 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(WorkspaceSecurityMode::Plaintext)
     }
 
+    /// Verifies the workspace is unlocked and readable enough to export a plaintext bundle.
+    fn check_workspace_bundle_export_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        match self.workspace_bundle_security_mode(workspace_id)? {
+            WorkspaceSecurityMode::Plaintext => Ok(()),
+            WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown => {
+                Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace bundle export is only supported for plaintext workspaces in Rust daemon yet",
+                ))
+            }
+        }
+    }
+
     /// Exports raw CRDT room snapshots and metadata for a workspace bundle without mutating state.
     fn export_workspace_bundle_rooms(
         &self,

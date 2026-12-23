@@ -245,14 +245,21 @@ fn map_meta_key(key: &[Value], source_workspace_id: &str, target_workspace_id: &
     key.to_vec()
 }
 
-/// Meta rows withheld from import: rows for explicitly withheld rooms, and on
-/// cross-workspace import, rows for machine-scoped rooms.
+/// Meta rows withheld from import: target-owned `["workspace", "securityMode"]`,
+/// rows for explicitly withheld rooms, and on cross-workspace import, rows for
+/// machine-scoped rooms.
 fn skip_meta_row(
     key: &[Value],
     withheld: &BTreeSet<&str>,
     cross_workspace: bool,
     source_workspace_id: &str,
 ) -> bool {
+    if key.len() == 2
+        && key[0].as_str() == Some("workspace")
+        && key[1].as_str() == Some("securityMode")
+    {
+        return true;
+    }
     let Some(doc_id) = meta_row_doc_id(key) else {
         return false;
     };
@@ -584,13 +591,39 @@ fn room_write_rank(model: WorkspaceBundleRoomModel) -> u8 {
 }
 
 impl LoroEngineHub {
+    pub(crate) fn require_bundle_export_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let state = self.workspace_e2ee_lifecycle_state(workspace_id);
+        match state.mode {
+            WorkspaceSecurityMode::Plaintext => Ok(()),
+            WorkspaceSecurityMode::Encrypted { .. } => {
+                if state.receiving_held {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "encrypted workspace is locked or receiving is held; unlock it on this machine before exporting",
+                    ));
+                }
+                if state.installed_epochs.is_empty() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "encrypted workspace is locked (no epoch keys installed); unlock it on this machine before exporting",
+                    ));
+                }
+                Ok(())
+            }
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace security mode is unknown; refusing bundle export",
+            )),
+        }
+    }
+
     fn require_plaintext_bundle_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         match self.workspace_security_mode(workspace_id) {
             WorkspaceSecurityMode::Plaintext => Ok(()),
             WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown => {
                 Err(PortError::new(
                     PortErrorKind::Forbidden,
-                    "workspace bundle export/import is only supported for plaintext workspaces in Rust daemon yet",
+                    "workspace bundle import is only supported for plaintext workspaces in Rust daemon yet",
                 ))
             }
         }
@@ -681,7 +714,7 @@ impl LoroEngineHub {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Vec<DataPlaneRoom>> {
-        self.require_plaintext_bundle_workspace(workspace_id)?;
+        self.require_bundle_export_ready(workspace_id)?;
         let meta_bytes = self.export_flock_bytes_or_empty(workspace_id, &RoomKey::meta())?;
         let mut meta_flock = open_flock_from_bytes(Some(&meta_bytes), &self.machine_id().0)?;
         let live_meta = scan_live_flock_rows(&mut meta_flock)?;
@@ -725,7 +758,7 @@ impl LoroEngineHub {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceBundleEngineExport> {
-        self.require_plaintext_bundle_workspace(workspace_id)?;
+        self.require_bundle_export_ready(workspace_id)?;
 
         let meta_bytes = self.export_flock_bytes_or_empty(workspace_id, &RoomKey::meta())?;
         let mut meta_flock = open_flock_from_bytes(Some(&meta_bytes), &self.machine_id().0)?;

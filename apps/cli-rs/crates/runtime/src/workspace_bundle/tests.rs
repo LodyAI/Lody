@@ -1793,3 +1793,116 @@ fn encrypted_workspace_role_check_uses_verified_ledger_and_fails_closed() {
         );
     }
 }
+
+#[test]
+fn encrypted_export_requires_unlocked_keys_and_writes_plaintext_bundle() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::EpochKeyMaterial;
+
+    let src_dir = TempDir::new().expect("src");
+    let dst_dir = TempDir::new().expect("dst");
+    let ws_enc = WorkspaceId("ws_enc_export".into());
+    let ws_dst = WorkspaceId("ws_plain_dst".into());
+    let (hub, svc) = setup_service(src_dir.path(), "m-enc-src");
+
+    hub.configure_workspace_e2ee(&ws_enc, [7u8; 32], [9u8; 32], &[])
+        .expect("configure e2ee");
+
+    // 1. Locked (no epoch keys): refused before creating any output file.
+    let locked_out = src_dir.path().join("locked.lodybundle");
+    let err = svc
+        .export_bundle_with_options(&ws_enc, &locked_out, "owner-1", true)
+        .expect_err("locked encrypted workspace must refuse export");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert!(err.message().contains("locked"), "err: {}", err.message());
+    assert!(!locked_out.exists(), "locked export must create no file");
+
+    // 2. Key installed but receiving held: refused before creating any output file.
+    hub.install_epoch_keys(
+        &ws_enc,
+        &[EpochKeyMaterial {
+            epoch: 1,
+            key_bytes: vec![0x42u8; 32],
+        }],
+    )
+    .expect("install epoch key");
+    hub.set_workspace_receive_hold(&ws_enc, true)
+        .expect("hold receiving");
+    let held_out = src_dir.path().join("held.lodybundle");
+    let err = svc
+        .export_bundle_with_options(&ws_enc, &held_out, "owner-1", true)
+        .expect_err("receive-held encrypted workspace must refuse export");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert!(!held_out.exists(), "held export must create no file");
+
+    // 3. Unlocked: seed decrypted room data, export succeeds with 0600 plaintext bundle.
+    hub.set_workspace_receive_hold(&ws_enc, false)
+        .expect("release receive hold");
+    let doc = loro::LoroDoc::new();
+    let history = doc.get_list("history");
+    let turn = history.push_container(loro::LoroMap::new()).expect("turn");
+    turn.insert("role", "user").expect("role");
+    turn.insert("id", "u-enc-1").expect("id");
+    turn.insert("text", "secret encrypted text").expect("text");
+    doc.commit();
+    hub.import_room_delta(
+        &ws_enc,
+        &DataPlaneRoom::Doc {
+            doc_id: "session-enc1".into(),
+        },
+        DataPlaneDelta::DocUpdate {
+            data_base64: STANDARD.encode(doc.export(loro::ExportMode::Snapshot).expect("snap")),
+        },
+    )
+    .expect("seed session");
+    let meta_ops: [(&[&str], &Value); 4] = [
+        (&["e", "session-enc1"], &json!(true)),
+        (&["m", "session-enc1", "id"], &json!("enc1")),
+        (&["m", "session-enc1", "title"], &json!("Encrypted Chat")),
+        (&["m", "session-enc1", "machineId"], &json!("m-enc-src")),
+    ];
+    hub.flock_put_batch(&ws_enc, &DataPlaneRoom::Meta, &meta_ops)
+        .expect("seed meta");
+
+    let ok_out = src_dir.path().join("unlocked.lodybundle");
+    let summary = svc
+        .export_bundle_with_options(&ws_enc, &ok_out, "owner-1", true)
+        .expect("unlocked encrypted export must succeed");
+    assert_eq!(summary.rooms, 2);
+    assert!(summary.gaps.is_empty(), "gaps: {:?}", summary.gaps);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&ok_out).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "exported bundle must be 0600");
+    }
+
+    // Plaintext target imports the bundle cleanly and reads the decrypted text.
+    let (dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-plain-dst");
+    let outcome = dst_svc
+        .import_bundle_with_actor(&ws_dst, &ok_out, false, "owner-1")
+        .expect("import unlocked encrypted bundle into plaintext workspace");
+    assert!(outcome.result.expect("result").imported >= 2);
+    assert_eq!(
+        dst_hub.workspace_security_mode(&ws_dst),
+        WorkspaceSecurityMode::Plaintext,
+        "importing an encrypted workspace bundle must never flip target securityMode"
+    );
+    let title = dst_hub
+        .flock_get_value(
+            &ws_dst,
+            &DataPlaneRoom::Meta,
+            &["m", "session-enc1", "title"],
+        )
+        .expect("read title");
+    assert_eq!(title, Some(json!("Encrypted Chat")));
+    let entries = dst_hub
+        .read_loro_session_history_entries(&ws_dst, "enc1")
+        .expect("read history");
+    assert!(
+        entries
+            .iter()
+            .any(|e| { e["id"] == "u-enc-1" && e["text"] == "secret encrypted text" }),
+        "decrypted text missing: {entries:?}"
+    );
+}
