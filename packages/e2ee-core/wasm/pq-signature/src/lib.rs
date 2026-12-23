@@ -280,16 +280,18 @@ pub extern "C" fn pqsig_output_ptr() -> *const u8 {
     }
 }
 
-/// Bytes of shadow stack cleared by `pqsig_wipe`. Operations peak near 271 KiB
-/// (ML-DSA-65 signing); the wasm32 stack is 1 MiB.
-const STACK_WIPE_BYTES: usize = 320 * 1024;
+/// Bytes of shadow stack cleared by `pqsig_wipe`. Operations peak near 420 KiB
+/// (ML-DSA-65 key generation); the wasm32 stack is 1 MiB. The peak depends on
+/// `opt-level`: `test/pq-signature.test.ts` measures it against this region.
+const STACK_WIPE_BYTES: usize = 512 * 1024;
 
 /// Overwrites the stack region the operations used: PRKs, scalars, ξ-derived
 /// seeds and by-value returns left in dead frames are not reachable by
 /// `Zeroize` on their owners.
 #[inline(never)]
 fn wipe_stack() {
-    let mut scratch = [0u8; STACK_WIPE_BYTES];
+    // Words rather than bytes: `zeroize` does one volatile write per element.
+    let mut scratch = [0u64; STACK_WIPE_BYTES / 8];
     core::hint::black_box(&mut scratch);
     scratch.zeroize();
     core::hint::black_box(&scratch);
