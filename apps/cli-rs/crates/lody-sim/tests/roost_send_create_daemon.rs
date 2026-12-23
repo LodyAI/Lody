@@ -276,14 +276,14 @@ impl LodyControlBackend for LocalTestBackend {
 
 struct PlaintextClientE2ee {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl PlaintextClientE2ee {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            seed,
+            owner,
         }
     }
     fn set_plaintext(&self, ws: &WorkspaceId) {
@@ -328,8 +328,8 @@ impl ClientE2eeEngine for PlaintextClientE2ee {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -771,7 +771,7 @@ async fn client_guide_steer_c2_fallback_state_patch_admitted_by_real_rust_daemon
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                owner_b64: hub.roost_owner_b64().to_string(),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -908,7 +908,7 @@ async fn client_guide_steer_c2_fallback_state_patch_admitted_by_real_rust_daemon
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                owner_b64: hub.roost_owner_b64().to_string(),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1032,7 +1032,7 @@ async fn real_daemon_rejects_unconfirmed_roost_pending_apply_replay() {
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                owner_b64: hub.roost_owner_b64().to_string(),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -1120,9 +1120,9 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
     assert_eq!(created["state"], json!("created"));
 
     let roost = ns.roost(format!("{}:sh:{}", ws.0, sid.0));
-    let writer_seed_b64 = STANDARD.encode([0x44u8; 32]);
+    let owner_b64 = STANDARD.encode([0x44u8; 32]);
     let seal_user = |roost: loro_repo_client::RoostHandle,
-                     seed: String,
+                     owner_b64: String,
                      biz: &'static str,
                      text: &'static str| async move {
         let key_b64 =
@@ -1157,7 +1157,7 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
                     },
                 ],
                 RoostWriteBatchOpts {
-                    writer_seed_b64: seed,
+                    owner_b64,
                     ..Default::default()
                 },
             )
@@ -1172,28 +1172,28 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
     // 1. Seal older offline turn `u-offline-1` (`P1`), then newer turn `u-newer-settled` (`P2 > P1`).
     let p1a = seal_user(
         roost.clone(),
-        writer_seed_b64.clone(),
+        owner_b64.clone(),
         "u-offline-1",
         "offline turn 1",
     )
     .await;
     let p1b = seal_user(
         roost.clone(),
-        writer_seed_b64.clone(),
+        owner_b64.clone(),
         "u-offline-2",
         "offline turn 2",
     )
     .await;
     let p1c = seal_user(
         roost.clone(),
-        writer_seed_b64.clone(),
+        owner_b64.clone(),
         "u-offline-3",
         "offline turn 3",
     )
     .await;
     let p2 = seal_user(
         roost.clone(),
-        writer_seed_b64.clone(),
+        owner_b64.clone(),
         "u-newer-settled",
         "newer settled turn",
     )
@@ -1260,7 +1260,7 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
     // `:meta.latestUserMsgId`.
     let p3 = seal_user(
         roost.clone(),
-        writer_seed_b64.clone(),
+        owner_b64.clone(),
         "u-roost-terminal",
         "roost terminal turn",
     )
@@ -1322,7 +1322,7 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: writer_seed_b64.clone(),
+                owner_b64: owner_b64.clone(),
                 ..Default::default()
             },
         )
@@ -1368,7 +1368,7 @@ async fn roost_latest_user_msg_advances_past_retired_higher_turn_id_and_preserve
     // `P4 > P1c`) owns `:meta.latestUserMsgId`, replaying older `u-offline-3` MUST preserve it.
     let p4 = seal_user(
         roost,
-        writer_seed_b64,
+        owner_b64,
         "u-newer-active",
         "genuinely active newer turn",
     )

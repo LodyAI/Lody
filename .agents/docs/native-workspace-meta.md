@@ -862,7 +862,8 @@ rather than maintaining a browser IndexedDB Roost replica.
 - **Author identity and desktop seeds**: `roostAcceptUserTurn` derives
   `expectedUserId` strictly in main from the admitted account or local snapshot.
   Account-scoped 32-byte Ed25519 Roost author seeds stay in main (`0o600` files
-  under the native engine data directory) and are never exposed to renderers.
+  under the native engine data directory) and are never exposed to renderers;
+  callers receive only the public owner derived from them.
 - **Bounded caching, view buckets, and teardown**: main caches at most 128
   `NativeRoostSessionHandle` entries in an LRU map keyed by
   `(workspaceId, accountScope, sessionId)`, protecting entries with

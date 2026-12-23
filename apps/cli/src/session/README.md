@@ -113,7 +113,7 @@ A notification failure cannot replay Agent execution.
   `allowMissingStream: true`, on-demand backward paging, same-turn sequence-gap backfill, LRU
   room cap, idle sweep, terminal 401/403/410 cache purge) in an isolated disposable SQLite cache
   (`roost-remote-cache.sqlite3`, canonical stream ID `{workspaceId}:sh:{sessionId}`) so
-  remote partial cursors never collide with owned full replicas while matching peer Ed25519 seals.
+  remote partial cursors never collide with owned full replicas while verifying peer seals.
 - `roost-remote-session.ts` — hybrid Stage 1 daemon backend for remote-owned plaintext Roost
   sessions: routes all reads and live `observe()` through `RoostRemoteReadSync` (working even
   when the executing machine is offline) while lazily delegating writes to owner Machine RPC.
@@ -121,8 +121,10 @@ A notification failure cannot replay Agent execution.
   tail-item split; `roost-message-state.ts` preserves an unchanged large patch
   when its array position changes. Both stage and compare the exact final JSON
   before using cheaper existing ContentOps, otherwise retaining the ordinary diff.
-- `roost-writer-identity.ts` — persists the replica's signing identity in private
-  application data, independent of login credentials and the system credential store.
+- `roost-writer-identity.ts` — persists the replica's writer identity in private
+  application data, independent of login credentials and the system credential store. It
+  stores the seed that wire v1 signed with and returns only the public owner derived from it
+  ([decision](../../../../.agents/notes/implemented/architecture/2026-12-22-roost-unsigned-writer-ids.md)).
 - `roost-history-generation.ts` — stages structural replacements privately and
   atomically activates them, fencing writes through superseded handles.
 - `roost-history-changes.ts` — durable semantic receipts over verified native event intervals;
@@ -626,7 +628,7 @@ The owner keeps SQLite history (`history.sqlite3`), its remote-read replica
 (`remote-read.sqlite3`), sidecars, and writer identity in the retained device's content
 directory under `roost/`. Owned and remote-read Roost streams sync over bucket `lody-ec`
 using `LSCE v2` (`roost-update`, purpose code `10`, update batches only — never snapshots),
-with independent Roost author signing keys. Member removal and device revocation drain the
+with independent Roost writer identities. Member removal and device revocation drain the
 owner and erase `roost/`. A durable identity receipt retries cleanup before reopen. Other
 devices and workspaces keep their own files.
 
@@ -882,11 +884,11 @@ application data directory's account ACL. Neither seed nor identity metadata ent
 history streams, exports, RPC or diagnostics. Back up the history database and its
 identity database together, using a consistent SQLite backup while writers are stopped.
 
-The execution replica signs physical Turns, while each input retains the actual
+The execution replica writes physical Turns under its owner ID, while each input retains the actual
 human `userId` and `author`. Multiple users and devices access a shared execution
 machine through the existing authorized history RPC; clients do not copy its seed.
 An independently writable local machine gets its own identity, and a browser replica
-signs with its own device identity. Writers are not enrolled or revoked individually. See the
+writes under its own device identity. Writers are not enrolled or revoked individually. See the
 [writer identity decision](../../../../.agents/notes/implemented/architecture/2026-10-11-roost-writer-identity.md).
 
 Roost never opens the system keyring or reads `LODY_ROOST_SEED_HEX`. Login credentials
@@ -901,7 +903,7 @@ daemon and select a new, unused `LODY_ROOST_DB_PATH` on the execution machine. D
 expect old keyring-backed conversations to become available in the fresh database.
 Failures carry `identityMissing`, `identityInvalid`, `identityConflict` or
 `identityStorage` and the existing diagnostic reference. The native identity service
-owns a short-lived SQLite handle; its deprecated `loadRoostOwnerSeedLegacy` facade
+owns a short-lived SQLite handle; its deprecated `loadRoostOwnerLegacy` facade
 remains until the Promise owner pool receives the service from the daemon runtime.
 
 ### Paging and observations

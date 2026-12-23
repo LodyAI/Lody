@@ -44,8 +44,8 @@ use super::turns_helpers::{
     classify_missing_retry_input_from_meta, meta_fields_retire_retry_input, meta_steer_turn_status,
 };
 use super::{
-    best_effort_feature_rpc, derive_owner_hex_from_seed, load_session_meta_fields_cas,
-    now_epoch_ms, read_session_doc_root, trimmed_str,
+    best_effort_feature_rpc, load_session_meta_fields_cas, now_epoch_ms, read_session_doc_root,
+    trimmed_str,
 };
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
 use crate::e2ee_runtime::SIGN_PERMISSION_RESPONSE;
@@ -1354,8 +1354,6 @@ pub(crate) struct RoostRespondPermissionArgs<'a> {
     pub has_explicit_outcome: bool,
     pub explicit_outcome: Option<&'a Value>,
     pub answers_val: Option<&'a Value>,
-    pub writer_seed_b64: Option<&'a str>,
-    pub owner_hex: Option<&'a str>,
 }
 
 /// Handles `respondPermission` for a Roost-backed session:
@@ -1367,20 +1365,7 @@ pub(crate) struct RoostRespondPermissionArgs<'a> {
 pub(crate) async fn respond_roost_permission(
     args: RoostRespondPermissionArgs<'_>,
 ) -> PortResult<RespondPermissionResultState> {
-    let (seed_b64, derived_owner_hex) = match args
-        .writer_seed_b64
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(seed) => (seed.to_string(), derive_owner_hex_from_seed(seed)?),
-        None => load_roost_writer_identity(args.runtime).await?,
-    };
-    let owner_hex = args
-        .owner_hex
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| derived_owner_hex.to_ascii_lowercase());
+    let (owner_b64, owner_hex) = load_roost_writer_identity(args.runtime).await?;
 
     let mut roost_opts = args.session_coord.roost_projection_options();
     roost_opts.encrypted = args.encrypted;
@@ -1487,7 +1472,7 @@ pub(crate) async fn respond_roost_permission(
     let key_b64 = roost_binding_key_b64("permission_response", args.request_id, &segment_id);
 
     let write_res = atomic_write_and_seal_roost_turn(
-        args.ns, args.ws, args.sid, &seed_b64, &key_b64, &envelope,
+        args.ns, args.ws, args.sid, &owner_b64, &key_b64, &envelope,
     )
     .await?;
 
@@ -2142,7 +2127,7 @@ pub(crate) async fn write_roost_notice_meta(
         ));
     }
 
-    let (writer_seed_b64, owner_hex) = load_roost_writer_identity(runtime).await?;
+    let (owner_b64, owner_hex) = load_roost_writer_identity(runtime).await?;
     let (mut segment_id, mut envelope) = build_roost_notice_state_envelope(
         &notice.primary_turn_id,
         notice.latest_state_turn_id.as_deref(),
@@ -2189,8 +2174,7 @@ pub(crate) async fn write_roost_notice_meta(
     }
     let key_b64 = roost_binding_key_b64("message", &notice.business_id, &segment_id);
     let sealed =
-        atomic_write_and_seal_roost_turn(ns, ws, sid, &writer_seed_b64, &key_b64, &envelope)
-            .await?;
+        atomic_write_and_seal_roost_turn(ns, ws, sid, &owner_b64, &key_b64, &envelope).await?;
     let tracker = RoostPendingUploadTracker::begin(
         runtime,
         ns,

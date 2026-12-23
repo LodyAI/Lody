@@ -429,3 +429,123 @@ describe('sidebar project group row', () => {
     expect(handlers.onNewInProjectGroup).not.toHaveBeenCalled();
   });
 });
+
+describe('long sidebar titles', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    // Browsers parse the title's transform; jsdom has no DOMMatrix.
+    vi.stubGlobal(
+      'DOMMatrixReadOnly',
+      class {
+        m41 = 0;
+      }
+    );
+    // Desktop layout: the title swipe is a desktop-row gesture.
+    Object.defineProperty(window, 'matchMedia', {
+      configurable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    if (root) act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    vi.unstubAllGlobals();
+  });
+
+  /** A row whose title overflows its clip by 200px, laid out the way a browser would. */
+  function renderLongTitleRow() {
+    act(() => {
+      root?.render(
+        <SessionList
+          sessions={[
+            {
+              sessionId: 'long',
+              title: 'Polish the animated sidebar title for long conversations',
+              repoFullName: 'acme/web',
+              branchName: '',
+              latestMessageAt: '2026-10-18T00:00:00.000Z',
+              addedLines: 0,
+              deletedLines: 0,
+              isWorking: false,
+              hasUnreadMessages: false,
+              isOffline: false,
+              isWaitingPermission: false,
+            },
+          ]}
+          repos={[{ repoFullName: 'acme/web', collapsed: false }]}
+        />
+      );
+    });
+    const row = container?.querySelector<HTMLElement>('[data-sidebar-session-id="long"]');
+    const clip = row?.querySelector<HTMLElement>('[data-sidebar-title-clip]');
+    const title = row?.querySelector<HTMLElement>('[data-sidebar-session-title]');
+    if (!row || !clip || !title) throw new Error('long title row did not render');
+    Object.defineProperty(title, 'scrollWidth', { configurable: true, value: 400 });
+    Object.defineProperty(clip, 'clientWidth', { configurable: true, value: 200 });
+    clip.getBoundingClientRect = () => new DOMRect(0, 0, 200, 20);
+    row.setPointerCapture = vi.fn();
+    return row;
+  }
+
+  function pointer(target: HTMLElement, type: string, pointerType: string, clientX: number) {
+    const event = new PointerEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      clientX,
+      clientY: 10,
+      pointerId: 1,
+      pointerType,
+    });
+    act(() => {
+      target.dispatchEvent(event);
+    });
+  }
+
+  /** Pulls the title sideways, then lets the browser start its drag. */
+  function pullTitleSideways(row: HTMLElement, pointerType: string) {
+    pointer(row, 'pointerdown', pointerType, 20);
+    for (const x of [28, 40, 60]) pointer(row, 'pointermove', pointerType, x);
+    const setData = vi.fn();
+    const dragStart = new Event('dragstart', { bubbles: true, cancelable: true });
+    Object.defineProperty(dragStart, 'dataTransfer', {
+      value: { setData, effectAllowed: 'none', types: [] },
+    });
+    act(() => {
+      row.dispatchEvent(dragStart);
+    });
+    return { dragStart, setData };
+  }
+
+  it('drags the conversation, not its title, when a mouse pulls it sideways', () => {
+    const row = renderLongTitleRow();
+    const { dragStart, setData } = pullTitleSideways(row, 'mouse');
+    expect(row.hasAttribute('data-sidebar-title-swiping')).toBe(false);
+    expect(dragStart.defaultPrevented).toBe(false);
+    expect(setData).toHaveBeenCalledWith('application/x-lody-session-mention', 'long');
+  });
+
+  it('keeps sliding the title under a finger', () => {
+    const row = renderLongTitleRow();
+    const { dragStart } = pullTitleSideways(row, 'touch');
+    expect(row.hasAttribute('data-sidebar-title-swiping')).toBe(true);
+    expect(dragStart.defaultPrevented).toBe(true);
+  });
+});

@@ -73,7 +73,7 @@ import {
 import { findNextDispatchableUserTurn } from '../src/session/session-dispatch-logic';
 import type { SessionMeta } from '@lody/shared';
 import { ROOST_HEAD_KEY } from '../src/session/roost-history-head';
-import { loadRoostOwnerSeedLegacy } from '../src/session/roost-writer-identity';
+import { loadRoostOwnerLegacy } from '../src/session/roost-writer-identity';
 import { defineSessionBackendContract } from './session-backend-contract';
 import {
   coldHistoryHandlerFixture,
@@ -1240,10 +1240,10 @@ describe('Production Roost history semantics', () => {
 describe('Production Roost compact agent receipts', () => {
   it('preserves exact identity and digest bytes, rejecting malformed receipts instead of falling through', async () => {
     const seed = new Uint8Array(32).fill(47);
-    const owner = Identity.fromSeed(seed).owner();
+    const owner = Identity.fromLegacySeed(seed).owner();
     const client = new RoostNativeClient({
       dbPath: join(nativeDirectory, 'receipt-encoding.db'),
-      seed,
+      owner: Identity.fromLegacySeed(seed).owner(),
       allowedOwners: [owner],
       maxQueuedRequests: 32,
       maxQueuedBytes: 8 * 1024 * 1024,
@@ -1317,11 +1317,10 @@ describe('Production Roost compact agent receipts', () => {
     'rejects old and mixed %s receipt formats before opening or mutating a session, without deleting data',
     async (kind) => {
       const dbPath = join(nativeDirectory, 'history.db');
-      const seed = await loadRoostOwnerSeedLegacy(dbPath);
-      const owner = Identity.fromSeed(seed).owner();
+      const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath);
       const client = new RoostNativeClient({
         dbPath,
-        seed,
+        owner,
         allowedOwners: [owner],
         maxQueuedRequests: 32,
         maxQueuedBytes: 8 * 1024 * 1024,

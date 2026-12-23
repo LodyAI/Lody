@@ -307,15 +307,15 @@ impl ClientHostBridge for TestHostBridge {
 struct ConfigurableE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
     states: Mutex<BTreeMap<WorkspaceId, E2eeStateV2>>,
-    seed_b64: String,
+    owner_b64: String,
 }
 
 impl ConfigurableE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
             states: Mutex::new(BTreeMap::new()),
-            seed_b64: STANDARD.encode(seed),
+            owner_b64: STANDARD.encode(owner),
         }
     }
 
@@ -387,8 +387,8 @@ impl ClientE2eeEngine for ConfigurableE2eeEngine {
 
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
         match method {
-            "lodyInternal/roostWriterSeed" => Ok(json!({
-                "seedB64": self.seed_b64,
+            "lodyInternal/roostWriterOwner" => Ok(json!({
+                "ownerB64": self.owner_b64,
             })),
             _ => Err(PortError::new(
                 PortErrorKind::CapabilityUnavailable,
@@ -642,7 +642,7 @@ async fn append_and_seal_turn(
     ns: &Namespace,
     ws: &WorkspaceId,
     sid: &SessionId,
-    seed_b64: &str,
+    owner_b64: &str,
     create_key: &str,
     envelope: Value,
 ) -> (String, String) {
@@ -662,7 +662,7 @@ async fn append_and_seal_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: seed_b64.to_string(),
+                owner_b64: owner_b64.to_string(),
                 ..Default::default()
             },
         )
@@ -1789,9 +1789,9 @@ fn all_four_turns_cas_handlers_return_conflict_on_8_attempt_exhaustion() {
 fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
     run_test(async {
         let dir = make_temp_dir("cold-deep-consumers");
-        let seed = [0x33u8; 32];
-        let e2ee = Arc::new(ConfigurableE2eeEngine::new(seed));
-        let seed_b64 = e2ee.seed_b64.clone();
+        let owner = [0x33u8; 32];
+        let e2ee = Arc::new(ConfigurableE2eeEngine::new(owner));
+        let owner_b64 = e2ee.owner_b64.clone();
         let rpc = Arc::new(StubRpcPort::new());
         let (_engine, client, runtime) =
             start_real_engine_runtime(&dir, Arc::clone(&e2ee), Arc::clone(&rpc)).await;
@@ -1872,7 +1872,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns_plain,
         &ws_plain,
         &sid_sys,
-        &seed_b64,
+        &owner_b64,
         "sys-only",
         json!({
             "lodyHistory": { "version": "1", "kind": "message", "businessId": "sys-1", "segmentId": "primary" },
@@ -1999,7 +1999,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-u-1",
         make_user_primary_envelope(
             "u-1",
@@ -2018,7 +2018,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_deep,
-            &seed_b64,
+            &owner_b64,
             "deep-a-1",
             make_assistant_primary_envelope("a-1", "u-1", "Assistant reply 1", false, None),
         )
@@ -2028,7 +2028,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-a-1-state",
         json!({
             "lodyHistory": {
@@ -2069,7 +2069,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                 &ns,
                 &ws,
                 &sid_deep,
-                &seed_b64,
+                &owner_b64,
                 &format!("deep-{u_id}"),
                 make_user_primary_envelope(
                     &u_id,
@@ -2085,7 +2085,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                     &ns,
                     &ws,
                     &sid_deep,
-                    &seed_b64,
+                    &owner_b64,
                     &format!("deep-{a_id}"),
                     make_assistant_primary_envelope(
                         &a_id,
@@ -2104,7 +2104,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         &ns,
         &ws,
         &sid_deep,
-        &seed_b64,
+        &owner_b64,
         "deep-prop-sched",
         json!({
             "lodyHistory": { "version": "1", "kind": "message", "businessId": "e-prop", "segmentId": "primary" },
@@ -2133,7 +2133,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_deep,
-            &seed_b64,
+            &owner_b64,
             "deep-u-suppressed",
             make_user_primary_envelope(
                 "u-suppressed",
@@ -2485,7 +2485,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             "unedit-a-unfinished",
             make_assistant_primary_envelope("a-unfinished", "u-0", "still working", false, None),
         )
@@ -2495,7 +2495,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             &format!("unedit-sys-{n}"),
             json!({
                 "lodyHistory": { "version": "1", "kind": "message", "businessId": format!("sys-sep-{n}"), "segmentId": "primary" },
@@ -2509,7 +2509,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns,
             &ws,
             &sid_unedit,
-            &seed_b64,
+            &owner_b64,
             "unedit-u-last",
             make_user_primary_envelope("u-last", "cannot edit me", "handled", None, None),
         )
@@ -2558,7 +2558,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns_plain,
             &ws_plain,
             &sid_inherit,
-            &seed_b64,
+            &owner_b64,
             "inh-u-1",
             make_user_primary_envelope("u-inh-1", "Turn 1", "handled", Some(vec!["mcp-b"]), None),
         )
@@ -2567,7 +2567,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             &ns_plain,
             &ws_plain,
             &sid_inherit,
-            &seed_b64,
+            &owner_b64,
             "inh-u-supp",
             make_user_primary_envelope(
                 "u-inh-supp",
@@ -2753,7 +2753,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
             &ns,
             &ws,
             &sid,
-            &e2ee.seed_b64,
+            &e2ee.owner_b64,
             "cap-u-1",
             make_user_primary_envelope("u-1", "hi", "handled", None, None),
         )
@@ -2762,7 +2762,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
             &ns,
             &ws,
             &sid,
-            &e2ee.seed_b64,
+            &e2ee.owner_b64,
             "cap-a-1",
             make_assistant_primary_envelope("a-1", "u-1", "reply", true, Some("acp-1")),
         )
@@ -2915,7 +2915,7 @@ fn machine_capability_downgrade_meta_vs_mf_and_legacy_commands_roost_rejection()
                 json!({
                     "requestId": "req-1",
                     "optionId": "allow",
-                    "writerSeedB64": e2ee.seed_b64,
+                    "ownerB64": e2ee.owner_b64,
                     "ownerHex": cap_owner_hex,
                     "assistantId": "a-1",
                 }),
