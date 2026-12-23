@@ -854,6 +854,78 @@ fn terminal_unavailable_err(message: impl Into<String>) -> TerminalRpcError {
     }
 }
 
+fn handle_fs_request(
+    rpc: &Arc<RpcChannel>,
+    pool: &InboundRpcPool,
+    method: &str,
+    raw_id: Value,
+    params: Value,
+) {
+    let (expected_sid, workdir) = {
+        let st = rpc.state.lock();
+        let sid = match &st.phase {
+            ConnPhase::Ready { session_id, .. }
+            | ConnPhase::InTurn { session_id, .. }
+            | ConnPhase::Cancelling { session_id, .. } => session_id.clone(),
+            ConnPhase::Closing { .. } | ConnPhase::Closed { .. } => {
+                drop(st);
+                write_unavailable_error(rpc, raw_id, "ACP session is closing or closed");
+                return;
+            }
+            _ => {
+                drop(st);
+                write_unavailable_error(rpc, raw_id, "ACP session has not been initialized yet.");
+                return;
+            }
+        };
+        let dir = st
+            .session_workdir
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        (sid, dir)
+    };
+
+    let Some(got_sid) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        let err = super::client_fs::FsRpcError::invalid_params("Missing or invalid sessionId");
+        rpc.write_json(&json!({ "jsonrpc": "2.0", "id": raw_id, "error": err.to_json() }))
+            .log_warn_if_err("acp.fs_reply_write");
+        return;
+    };
+    if got_sid != expected_sid {
+        let err = super::client_fs::FsRpcError::invalid_params(format!(
+            "Mismatched ACP session. Expected {expected_sid} but got {got_sid}"
+        ));
+        rpc.write_json(&json!({ "jsonrpc": "2.0", "id": raw_id, "error": err.to_json() }))
+            .log_warn_if_err("acp.fs_reply_write");
+        return;
+    }
+
+    let is_write = method == "fs/write_text_file";
+    let rpc_clone = Arc::clone(rpc);
+    let reply_id = raw_id.clone();
+    if let Err(msg) = pool.dispatch(move || {
+        let outcome = if is_write {
+            super::client_fs::handle_write_text_file(&workdir, &params)
+        } else {
+            super::client_fs::handle_read_text_file(&workdir, &params)
+        };
+        let reply = match outcome {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": reply_id, "result": result }),
+            Err(err) => json!({ "jsonrpc": "2.0", "id": reply_id, "error": err.to_json() }),
+        };
+        rpc_clone
+            .write_json(&reply)
+            .log_warn_if_err("acp.fs_reply_write");
+    }) {
+        write_unavailable_error(rpc, raw_id, msg);
+    }
+}
+
 fn handle_terminal_request(
     rpc: &Arc<RpcChannel>,
     pool: &InboundRpcPool,
@@ -1187,6 +1259,11 @@ fn run_stdout_reader_with_limit<R: BufRead>(
                         }))
                         .log_warn_if_err("acp.elicitation_decline_reply_write");
                     }
+                }
+            }
+            "fs/read_text_file" | "fs/write_text_file" => {
+                if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
+                    handle_fs_request(rpc, pool, normalized_method, raw_id, params);
                 }
             }
             "terminal/create"
@@ -2531,5 +2608,223 @@ rl.on("line", (line) => {
             ]
         );
         rpc.shutdown();
+    }
+
+    #[test]
+    fn v1_live_session_advertises_fs_and_handles_read_write_missing_and_mismatch() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("fs-agent.js");
+        let record = temp.path().join("results.json");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require('node:fs');
+const readline = require('node:readline');
+const recordPath = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const results = {};
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+let pendingPromptId = null;
+let step = 0;
+
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    results.fsCap = msg.params.clientCapabilities.fs;
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: 1, agentInfo: { name: 'fs-test', version: '1' }, agentCapabilities: {} },
+    });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'fs-s1' } });
+  } else if (msg.method === 'session/prompt') {
+    pendingPromptId = msg.id;
+    step = 1;
+    send({
+      jsonrpc: '2.0',
+      id: 101,
+      method: 'fs/write_text_file',
+      params: { sessionId: 'fs-s1', path: 'sub/note.txt', content: 'l1\nl2\nl3\n' },
+    });
+  } else if (msg.id === 101) {
+    results.writeRes = msg.result;
+    send({
+      jsonrpc: '2.0',
+      id: 102,
+      method: 'fs/read_text_file',
+      params: { sessionId: 'fs-s1', path: 'sub/note.txt', line: 2, limit: 1 },
+    });
+  } else if (msg.id === 102) {
+    results.readRes = msg.result;
+    send({
+      jsonrpc: '2.0',
+      id: 103,
+      method: 'fs/read_text_file',
+      params: { sessionId: 'fs-s1', path: 'missing.txt' },
+    });
+  } else if (msg.id === 103) {
+    results.missingErr = msg.error;
+    send({
+      jsonrpc: '2.0',
+      id: 104,
+      method: 'fs/read_text_file',
+      params: { sessionId: 'wrong-sid', path: 'sub/note.txt' },
+    });
+  } else if (msg.id === 104) {
+    results.mismatchErr = msg.error;
+    fs.writeFileSync(recordPath, JSON.stringify(results));
+    send({ jsonrpc: '2.0', id: pendingPromptId, result: { stopReason: 'end_turn' } });
+  }
+});
+"#,
+        )
+        .expect("write script");
+
+        struct DoneSink(std::sync::mpsc::Sender<()>);
+        impl AcpEventSink for DoneSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                if matches!(event, AcpInboundEvent::PromptFinished { .. }) {
+                    self.0.send(()).log_warn_if_err("fs_test.done_signal");
+                }
+            }
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(DoneSink(done_tx));
+        let session = crate::session::StdioAcpSession::spawn(
+            &lody_ports::AcpSpawnSpec {
+                adapter_id: "fs-test".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![
+                    script.to_string_lossy().into_owned(),
+                    record.to_string_lossy().into_owned(),
+                ],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: vec![],
+                resume_session_id: None,
+                session_config: None,
+            },
+            sink,
+            Duration::from_secs(10),
+        )
+        .expect("spawn fs-test");
+
+        lody_ports::AcpSessionPort::send_prompt(&session, "run fs checks").expect("send prompt");
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("prompt finished signal");
+        let recorded: Value =
+            serde_json::from_str(&std::fs::read_to_string(&record).expect("read results"))
+                .expect("parse results");
+        assert_eq!(
+            recorded["fsCap"],
+            json!({ "readTextFile": true, "writeTextFile": true })
+        );
+        assert_eq!(recorded["writeRes"], json!({}));
+        assert_eq!(recorded["readRes"], json!({ "content": "l2" }));
+        assert_eq!(recorded["missingErr"]["code"], json!(-32002));
+        assert_eq!(
+            recorded["missingErr"]["data"]["uri"],
+            json!(temp.path().join("missing.txt").to_string_lossy())
+        );
+        assert_eq!(recorded["mismatchErr"]["code"], json!(-32602));
+        assert!(
+            recorded["mismatchErr"]["message"]
+                .as_str()
+                .expect("msg")
+                .contains("Mismatched ACP session")
+        );
+        session.rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_live_session_expands_leading_slash_skill_from_session_new_commands() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("v2-skill-agent.js");
+        let record = temp.path().join("prompt.json");
+        std::fs::write(
+            &script,
+            r#"
+const fs = require('node:fs');
+const readline = require('node:readline');
+const recordPath = process.argv[2];
+const rl = readline.createInterface({ input: process.stdin });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\n');
+
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        protocolVersion: 2,
+        info: { name: 'skill-test', version: '1' },
+        capabilities: { session: { prompt: { skill: {} } } },
+      },
+    });
+  } else if (msg.method === 'session/new') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        sessionId: 'sk-s1',
+        availableCommands: [{ type: 'skill', name: 'effect-ts', description: 'Effect' }],
+      },
+    });
+  } else if (msg.method === 'session/prompt') {
+    fs.writeFileSync(recordPath, JSON.stringify(msg.params.prompt));
+    send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+"#,
+        )
+        .expect("write script");
+
+        struct DoneSink(std::sync::mpsc::Sender<()>);
+        impl AcpEventSink for DoneSink {
+            fn on_acp_event(&self, event: AcpInboundEvent) {
+                if matches!(event, AcpInboundEvent::PromptFinished { .. }) {
+                    self.0.send(()).log_warn_if_err("skill_test.done_signal");
+                }
+            }
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let session = crate::session::StdioAcpSession::spawn(
+            &lody_ports::AcpSpawnSpec {
+                adapter_id: "skill-test".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![
+                    script.to_string_lossy().into_owned(),
+                    record.to_string_lossy().into_owned(),
+                ],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: vec![],
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::new(DoneSink(done_tx)),
+            Duration::from_secs(10),
+        )
+        .expect("spawn skill-test");
+
+        lody_ports::AcpSessionPort::send_prompt(&session, "  /effect-ts   review this")
+            .expect("send prompt");
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("prompt finished signal");
+        let prompt: Value =
+            serde_json::from_str(&std::fs::read_to_string(&record).expect("read prompt"))
+                .expect("parse prompt");
+        assert_eq!(
+            prompt,
+            json!([
+                { "type": "skill", "name": "effect-ts" },
+                { "type": "text", "text": "review this" }
+            ])
+        );
+        session.rpc.shutdown();
     }
 }

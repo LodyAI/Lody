@@ -542,6 +542,56 @@ pub(crate) fn flush_quirks_turn_end(quirks: &mut ProviderQuirks) -> Vec<AcpInbou
     events
 }
 
+/// Expands a leading `/<skill>` text prompt block into an ACP v2 `{ type: "skill", name }`
+/// block when the agent announced a matching `type: "skill"` command.
+/// Matches TS `agent-client.ts:1411-1449`.
+pub(crate) fn expand_leading_slash_skill_blocks(
+    blocks: &[Value],
+    available_commands: &[Value],
+) -> Vec<Value> {
+    let Some(first) = blocks.first() else {
+        return Vec::new();
+    };
+    if first.get("type").and_then(Value::as_str) != Some("text") {
+        return blocks.to_vec();
+    }
+    let Some(text) = first.get("text").and_then(Value::as_str) else {
+        return blocks.to_vec();
+    };
+    let after_ws = text.trim_start();
+    let Some(after_slash) = after_ws.strip_prefix('/') else {
+        return blocks.to_vec();
+    };
+    let token_end = after_slash
+        .find(char::is_whitespace)
+        .unwrap_or(after_slash.len());
+    let raw_skill_token = &after_slash[..token_end];
+    if raw_skill_token.is_empty() {
+        return blocks.to_vec();
+    }
+    let trailing_args = after_slash[token_end..].trim_start();
+
+    let slash_token = format!("/{raw_skill_token}");
+    let matched_name = available_commands.iter().find_map(|cmd| {
+        if cmd.get("type").and_then(Value::as_str) != Some("skill") {
+            return None;
+        }
+        let name = cmd.get("name").and_then(Value::as_str)?;
+        (name == raw_skill_token || name == slash_token).then_some(name)
+    });
+    let Some(matched_name) = matched_name else {
+        return blocks.to_vec();
+    };
+    let normalized_name = matched_name.strip_prefix('/').unwrap_or(matched_name);
+    let mut expanded = Vec::with_capacity(blocks.len() + 1);
+    expanded.push(json!({ "type": "skill", "name": normalized_name }));
+    if !trailing_args.trim().is_empty() {
+        expanded.push(json!({ "type": "text", "text": trailing_args }));
+    }
+    expanded.extend(blocks[1..].iter().cloned());
+    expanded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,5 +708,46 @@ mod tests {
                 update: lody_ports::AcpGoalUpdate::Cleared { thread_id }
             } if thread_id == "acp-s1"
         )));
+    }
+
+    #[test]
+    fn expands_leading_slash_skill_blocks_for_v2_only_for_announced_skills() {
+        let cmds = vec![
+            json!({ "type": "skill", "name": "effect-ts", "description": "Effect" }),
+            json!({ "type": "skill", "name": "/review", "description": "Review" }),
+            json!({ "type": "command", "name": "plan", "description": "Slash command" }),
+        ];
+
+        assert_eq!(
+            expand_leading_slash_skill_blocks(
+                &[json!({ "type": "text", "text": "  /effect-ts   check this\nnow" })],
+                &cmds
+            ),
+            vec![
+                json!({ "type": "skill", "name": "effect-ts" }),
+                json!({ "type": "text", "text": "check this\nnow" }),
+            ]
+        );
+        assert_eq!(
+            expand_leading_slash_skill_blocks(
+                &[json!({ "type": "text", "text": "/review   " })],
+                &cmds
+            ),
+            vec![json!({ "type": "skill", "name": "review" })]
+        );
+        // Non-skill commands and unknown tokens stay as plain text.
+        let plan = vec![json!({ "type": "text", "text": "/plan details" })];
+        assert_eq!(expand_leading_slash_skill_blocks(&plan, &cmds), plan);
+        let unknown = vec![json!({ "type": "text", "text": "/missing details" })];
+        assert_eq!(expand_leading_slash_skill_blocks(&unknown, &cmds), unknown);
+        // Non-text leading block is untouched.
+        let non_text = vec![
+            json!({ "type": "image", "data": "AA==", "mimeType": "image/png" }),
+            json!({ "type": "text", "text": "/effect-ts" }),
+        ];
+        assert_eq!(
+            expand_leading_slash_skill_blocks(&non_text, &cmds),
+            non_text
+        );
     }
 }

@@ -35,6 +35,7 @@ pub struct NegotiatedAcpCapabilities {
     pub mcp_http: bool,
     pub mcp_sse: bool,
     pub mcp_stdio: bool,
+    pub prompt_skill_block: bool,
     pub acknowledged_steer: bool,
     pub goal_actions: Vec<String>,
     pub goal_capability: Option<AcpGoalCapability>,
@@ -175,6 +176,9 @@ pub fn extract_negotiated_capabilities(
                 .and_then(Value::as_bool)
                 != Some(false);
 
+        let prompt_caps = session.and_then(|s| s.get("prompt"));
+        let prompt_skill_block = prompt_caps.and_then(|p| p.get("skill")).is_some();
+
         return NegotiatedAcpCapabilities {
             protocol_version,
             agent_name,
@@ -196,6 +200,7 @@ pub fn extract_negotiated_capabilities(
                 .and_then(|m| m.get("stdio"))
                 .map(|v| bool_or_obj(Some(v)))
                 .unwrap_or(true),
+            prompt_skill_block,
             acknowledged_steer,
             goal_actions: parse_goal_actions(meta),
             goal_capability: lody_ext.goal_capability,
@@ -256,6 +261,7 @@ pub fn extract_negotiated_capabilities(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         mcp_stdio: true,
+        prompt_skill_block: false,
         acknowledged_steer,
         goal_actions: parse_goal_actions(meta),
         goal_capability: lody_ext.goal_capability,
@@ -500,15 +506,42 @@ fn build_mcp_servers_and_bridges(
                 }));
             }
             McpServerTransport::Stdio { command, args, env } => {
-                if negotiated.protocol_version == AcpProtocolVersion::V2
-                    && (!negotiated.mcp_stdio || (m.name != "lody" && !command.is_absolute()))
-                {
-                    lody_telemetry::tracing::warn!(
-                        server_name = ?m.name,
-                        "could not mount stdio MCP server: ACP v2 requires stdio support and an absolute command path"
-                    );
-                    continue;
-                }
+                let resolved_command = if negotiated.protocol_version == AcpProtocolVersion::V2 {
+                    if !negotiated.mcp_stdio {
+                        lody_telemetry::tracing::warn!(
+                            server_name = ?m.name,
+                            "could not mount stdio MCP server: ACP v2 requires stdio support"
+                        );
+                        continue;
+                    }
+                    if command.is_absolute() {
+                        command.clone()
+                    } else {
+                        let raw = command.to_string_lossy();
+                        let trimmed = raw.trim();
+                        let is_bare = is_bare_mcp_command(trimmed);
+                        let path_override = spec
+                            .env
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                            .map(|(_, v)| v.as_str());
+                        let resolved = is_bare
+                            .then(|| resolve_command_from_path(trimmed, path_override))
+                            .flatten();
+                        let Some(resolved) = resolved else {
+                            let message =
+                                format_unresolvable_stdio_mcp_message(&m.name, &raw, is_bare);
+                            lody_telemetry::tracing::warn!(
+                                server_name = ?m.name,
+                                "{message}"
+                            );
+                            continue;
+                        };
+                        resolved
+                    }
+                } else {
+                    command.clone()
+                };
                 let env_json: Vec<Value> = env
                     .iter()
                     .map(|e| json!({ "name": e.name, "value": e.value }))
@@ -517,14 +550,14 @@ fn build_mcp_servers_and_bridges(
                     servers.push(json!({
                         "type": "stdio",
                         "name": m.name,
-                        "command": command,
+                        "command": resolved_command,
                         "args": args,
                         "env": env_json,
                     }));
                 } else {
                     servers.push(json!({
                         "name": m.name,
-                        "command": command,
+                        "command": resolved_command,
                         "args": args,
                         "env": env_json,
                     }));
@@ -704,6 +737,13 @@ pub(crate) fn open_session_with_policy(
                 });
         }
     }
+    if let Some(cmds) = session_resp
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .filter(|cmds| !cmds.is_empty())
+    {
+        rpc.state.lock().router_obs.available_commands = cmds.clone();
+    }
 
     rpc.apply_and_run(ConnEvent::SessionOpened {
         session_id: sid.clone(),
@@ -835,6 +875,13 @@ pub(crate) fn fork_session_over_channel(
                 });
         }
     }
+    if let Some(cmds) = res
+        .get("availableCommands")
+        .and_then(Value::as_array)
+        .filter(|cmds| !cmds.is_empty())
+    {
+        rpc.state.lock().router_obs.available_commands = cmds.clone();
+    }
     rpc.apply_and_run(ConnEvent::SessionOpened {
         session_id: sid.clone(),
     })
@@ -890,6 +937,59 @@ pub(crate) fn set_session_archived_over_channel(
 
 pub(crate) fn source_version_hint(spec: &AcpSpawnSpec) -> String {
     format!("{}:{}", spec.command.display(), spec.args.join(" "))
+}
+
+fn is_bare_mcp_command(command: &str) -> bool {
+    !command.is_empty()
+        && !command.contains('\0')
+        && !command.contains('/')
+        && !command.contains('\\')
+}
+
+fn format_unresolvable_stdio_mcp_message(name: &str, command: &str, is_bare: bool) -> String {
+    if is_bare {
+        format!(
+            "MCP server “{name}” was not started because “{command}” could not be found in PATH. Install it or set an absolute executable path in Settings → MCP."
+        )
+    } else {
+        format!(
+            "MCP server “{name}” was not started because “{command}” is not an absolute executable path. Install it or set an absolute executable path in Settings → MCP."
+        )
+    }
+}
+
+/// Resolves a bare command name through absolute `PATH` entries only, matching TS
+/// `packages/shared/src/node/process.ts:163-187`.
+fn resolve_command_from_path(
+    command: &str,
+    path_override: Option<&str>,
+) -> Option<std::path::PathBuf> {
+    if !is_bare_mcp_command(command) {
+        return None;
+    }
+    let path_value = path_override?;
+    for entry in std::env::split_paths(path_value) {
+        if entry.as_os_str().is_empty() || !entry.is_absolute() {
+            continue;
+        }
+        let candidate = entry.join(command);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 #[cfg(test)]
@@ -992,6 +1092,84 @@ mod tests {
         assert_eq!(
             select_session_open_plan(AcpProtocolVersion::V1, true, true, false, Some("  ")),
             SessionOpenPlan::New
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v2_stdio_mcp_resolves_bare_commands_from_absolute_path_entries_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let exec_path = dir.path().join("nmem");
+        std::fs::write(&exec_path, "#!/bin/sh\n").expect("write exec");
+        let mut perms = std::fs::metadata(&exec_path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&exec_path, perms).expect("chmod");
+
+        let mut env = std::collections::BTreeMap::new();
+        env.insert(
+            "PATH".to_string(),
+            format!("relative/dir:{}", dir.path().to_string_lossy()),
+        );
+        let spec = AcpSpawnSpec {
+            adapter_id: "test-v2".to_string(),
+            command: std::path::PathBuf::from("node"),
+            args: vec![],
+            cwd: dir.path().to_path_buf(),
+            env,
+            mcp_mounts: vec![
+                lody_ports::McpServerMount {
+                    name: "bare".to_string(),
+                    transport: McpServerTransport::Stdio {
+                        command: std::path::PathBuf::from("nmem"),
+                        args: vec!["--stdio".to_string()],
+                        env: vec![],
+                    },
+                },
+                lody_ports::McpServerMount {
+                    name: "rel".to_string(),
+                    transport: McpServerTransport::Stdio {
+                        command: std::path::PathBuf::from("./nmem"),
+                        args: vec![],
+                        env: vec![],
+                    },
+                },
+                lody_ports::McpServerMount {
+                    name: "missing".to_string(),
+                    transport: McpServerTransport::Stdio {
+                        command: std::path::PathBuf::from("does-not-exist-mcp"),
+                        args: vec![],
+                        env: vec![],
+                    },
+                },
+            ],
+            resume_session_id: None,
+            session_config: None,
+        };
+        let negotiated = extract_negotiated_capabilities(
+            AcpProtocolVersion::V2,
+            &json!({
+                "protocolVersion": 2,
+                "info": { "name": "agent", "version": "1" },
+                "capabilities": {
+                    "mcpTransports": { "stdio": true },
+                    "session": { "prompt": { "skill": {} } }
+                }
+            }),
+        );
+        assert!(negotiated.prompt_skill_block);
+        let (servers, _) = build_mcp_servers_and_bridges(&spec, &negotiated);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0]["name"], json!("bare"));
+        assert_eq!(servers[0]["command"], json!(exec_path.to_string_lossy()));
+        assert!(
+            format_unresolvable_stdio_mcp_message("missing", "does-not-exist-mcp", true)
+                .contains("could not be found in PATH")
+        );
+        assert!(
+            format_unresolvable_stdio_mcp_message("rel", "./nmem", false)
+                .contains("is not an absolute executable path")
         );
     }
 }
