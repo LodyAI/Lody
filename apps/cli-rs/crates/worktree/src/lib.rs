@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod archive;
 mod bounded_git;
 pub mod code_collab;
 pub mod diff_stats;
@@ -589,6 +590,31 @@ impl WorktreePort for GitWorktreeManager {
         alternate_worktree: &Path,
     ) -> PortResult<bool> {
         local_files::adopt_held_local_files(worktree, alternate_worktree)
+    }
+
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+    ) -> PortResult<lody_ports::ArchiveBackupOutcome> {
+        archive::inspect_and_backup_worktree_for_archive(
+            &self.repos_root,
+            worktree_path,
+            session_id,
+        )
+    }
+
+    fn remove_archived_worktree(
+        &self,
+        worktree_path: &Path,
+        session_id: &str,
+        branch_name: &str,
+    ) -> PortResult<()> {
+        archive::remove_archived_worktree(&self.repos_root, worktree_path, session_id, branch_name)
+    }
+
+    fn discard_worktree_local_artifacts(&self, worktree_path: &Path) -> PortResult<()> {
+        archive::discard_worktree_local_artifacts(&self.repos_root, worktree_path)
     }
 
     fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {

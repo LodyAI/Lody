@@ -903,6 +903,20 @@ pub struct WorktreeLease {
     pub worktree_path: PathBuf,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveBackupOutcome {
+    Missing,
+    Retained {
+        reason: &'static str,
+        branch_name: Option<String>,
+        backup_commit_created: bool,
+    },
+    ReadyToRemove {
+        branch_name: String,
+        backup_commit_created: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitHostInstanceDescriptor {
@@ -1294,6 +1308,38 @@ pub trait WorktreePort: Send + Sync {
         _alternate_worktree: &Path,
     ) -> PortResult<bool> {
         Ok(false)
+    }
+    /// Verifies containment, repo availability, and named branch, commits any dirty changes
+    /// (keeping repository hooks enabled), and reports whether the worktree is clean and safe to
+    /// remove.
+    fn inspect_and_backup_worktree_for_archive(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+    ) -> PortResult<ArchiveBackupOutcome> {
+        Ok(ArchiveBackupOutcome::Retained {
+            reason: "unsupported",
+            branch_name: None,
+            backup_commit_created: false,
+        })
+    }
+    /// Removes an archived session worktree directory after verifying it is still contained,
+    /// clean, and on `expected_branch`, preserving the branch and discarding sibling held/marker
+    /// artifacts.
+    fn remove_archived_worktree(
+        &self,
+        _worktree: &Path,
+        _session_id: &str,
+        _expected_branch: &str,
+    ) -> PortResult<()> {
+        Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "Archive worktree removal is not supported by this worktree port",
+        ))
+    }
+    /// Discards sibling `reclaimed/<session_id>*` and `artifact-cleaned/<session_id>` files.
+    fn discard_worktree_local_artifacts(&self, _worktree: &Path) -> PortResult<()> {
+        Ok(())
     }
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {

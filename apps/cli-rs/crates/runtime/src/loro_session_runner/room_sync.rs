@@ -9,8 +9,8 @@ use crate::loro_session_lifecycle::{
     dp_read_session_meta_entry, dp_scan_machine_session_lifecycle, evict_archived_idle_slot,
     evict_slot_and_take_rescan, wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
-use crate::loro_workdir::ts_local_repo_keys;
 use crate::session_history_sink::active_turn_id;
+use crate::worktree_archive::is_safe_worktree_segment;
 use lody_kernel::{KernelEvent, SessionPhase};
 use lody_ports::{
     DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, SessionId, WorkspaceId, WorktreeLease,
@@ -27,6 +27,7 @@ impl LoroSessionRunner {
         self.close_session_all_resources(workspace_id, session_id, true)
             .await;
         self.schedule_native_session_archive(workspace_id, session_id, true);
+        self.schedule_archived_worktree_removal(workspace_id, session_id);
     }
 
     /// Cancels this Session's turn, stops its agent process and drops its runtime slot.
@@ -413,6 +414,7 @@ impl LoroSessionRunner {
                     }
                 }
 
+                let mut archive_worktree_candidates: Vec<String> = Vec::new();
                 for info in &sessions {
                     if info.machine_id != mid {
                         continue;
@@ -452,8 +454,15 @@ impl LoroSessionRunner {
                                 true,
                             );
                         }
+                        if info.parent_session_id.is_none()
+                            && (info.use_worktree || info.is_worktree)
+                        {
+                            archive_worktree_candidates.push(info.session_id.clone());
+                        }
                         continue;
                     }
+                    self.worktree_archive
+                        .clear_retry(&workspace_id.0, &info.session_id);
                     self.observe_native_archive_state(&workspace_id, &info.session_id, false);
                     if self.record_active_session_observed(
                         &workspace_id.0,
@@ -509,7 +518,12 @@ impl LoroSessionRunner {
                     self.reconcile_tombstoned_deleted_sessions(&workspace_id, &mid, &sessions)
                         .await;
                 }
+                self.worktree_archive
+                    .mark_initial_meta_sync_done(&workspace_id.0);
                 drop(_meta_guard);
+                for sid in archive_worktree_candidates {
+                    self.schedule_archived_worktree_removal(&workspace_id, &sid);
+                }
                 process_delete_local_project_commands(self, &workspace_id).await;
             }
             DataPlaneRoom::Doc { doc_id } => {
@@ -842,33 +856,7 @@ impl LoroSessionRunner {
             return;
         }
         let sid = SessionId(info.session_id.clone());
-        let mut candidate_keys: Vec<String> = Vec::new();
-        if let Some(pid) = info
-            .local_project_id
-            .as_deref()
-            .filter(|p| is_safe_worktree_segment(p))
-        {
-            candidate_keys.push(pid.to_string());
-        }
-        if let Some(project_root) = self
-            .resolve_local_project_root_for_cleanup(workspace_id, info)
-            .await
-        {
-            for ts_key in ts_local_repo_keys(&project_root) {
-                if !candidate_keys.contains(&ts_key) {
-                    candidate_keys.push(ts_key);
-                }
-            }
-        }
-        if let Some(repo) = info.repo_full_name.as_deref() {
-            let sanitized = repo.trim().replace('/', "---");
-            if is_safe_worktree_segment(&sanitized) {
-                let key = format!("github---{sanitized}");
-                if !candidate_keys.contains(&key) {
-                    candidate_keys.push(key);
-                }
-            }
-        }
+        let candidate_keys = self.worktree_candidate_repo_keys(workspace_id, info).await;
 
         let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
         for repo_key in candidate_keys {
@@ -907,7 +895,7 @@ impl LoroSessionRunner {
         }
     }
 
-    async fn resolve_local_project_root_for_cleanup(
+    pub(crate) async fn resolve_local_project_root_for_cleanup(
         &self,
         workspace_id: &WorkspaceId,
         info: &LoroMetaSessionInfo,
@@ -937,15 +925,6 @@ impl LoroSessionRunner {
         }
         info.local_project_path.as_deref().map(PathBuf::from)
     }
-}
-
-fn is_safe_worktree_segment(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.trim() == raw
-        && raw != "."
-        && raw != ".."
-        && !raw.contains(['/', '\\', '\0'])
-        && !raw.contains("..")
 }
 
 fn non_empty_trimmed_str(val: Option<&Value>) -> Option<String> {

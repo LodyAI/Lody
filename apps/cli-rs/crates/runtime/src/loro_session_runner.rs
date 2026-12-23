@@ -136,6 +136,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) notifications: Arc<crate::notifications::NotificationDispatcher>,
     pub(crate) usage: Arc<crate::session_usage::SessionUsageCoordinator>,
     pub(crate) native_archive: Arc<crate::native_session_archive::NativeArchiveSyncState>,
+    pub(crate) worktree_archive: Arc<crate::worktree_archive::WorktreeArchiveState>,
     pub(crate) shutdown_token: CancellationToken,
 }
 
@@ -227,6 +228,7 @@ impl LoroSessionRunner {
             native_archive: Arc::new(
                 crate::native_session_archive::NativeArchiveSyncState::default(),
             ),
+            worktree_archive: Arc::new(crate::worktree_archive::WorktreeArchiveState::default()),
             shutdown_token,
         }
     }
@@ -347,7 +349,7 @@ impl LoroSessionRunner {
         actions
     }
 
-    fn notify_room(&self, workspace_id: &str, room: DataPlaneRoom) {
+    pub(crate) fn notify_room(&self, workspace_id: &str, room: DataPlaneRoom) {
         if let Some(sink) = self.push_sink.read().clone() {
             sink.notify_room_updated(workspace_id, room);
         }
