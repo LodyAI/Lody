@@ -19,6 +19,10 @@ mod machine_agent_config;
 #[path = "assumptions/machine_memory.rs"]
 mod machine_memory;
 
+#[cfg(unix)]
+#[path = "assumptions/plugin_worker.rs"]
+mod plugin_worker;
+
 fn binary_is_fresh(bin_path: &Path, stamp_path: &Path) -> bool {
     let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
         return false;

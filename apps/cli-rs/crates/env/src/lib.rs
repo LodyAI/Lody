@@ -70,6 +70,7 @@ pub mod keys {
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
@@ -1091,6 +1092,11 @@ fn managed_cloud_host(raw: Option<&str>) -> bool {
 /// Returns `true` when `LODY_SCHEDULES_DISABLED=1` disables schedule execution on this host.
 pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
+}
+
+/// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
+pub fn plugin_safe_mode_from_process() -> bool {
+    std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
 }
 
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
