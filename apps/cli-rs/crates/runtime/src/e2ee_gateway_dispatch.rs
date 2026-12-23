@@ -379,6 +379,11 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/git-host-control" => {
+            context
+                .service
+                .control_machine_git_host(principal, workspace_id, params.clone())
+        }
         "machine/memory" => {
             if params
                 .get("providerId")
@@ -395,6 +400,10 @@ fn dispatch(
                 .memory_provider_rpc(principal, workspace_id, false, params)
         }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/session-create" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "plugin_session_create_unavailable",
+        )),
         "file/preview"
         | "file/download-chunk"
         | "code-collab/open-current-diff"
@@ -1549,7 +1558,6 @@ mod tests {
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
             trust: None,
-            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };
@@ -1615,6 +1623,7 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };
