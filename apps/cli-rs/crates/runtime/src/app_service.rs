@@ -38,6 +38,48 @@ fn e2ee_pairing_unavailable() -> PortError {
 }
 
 impl ApplicationService for DaemonRuntime {
+    fn verify_session_machine_access(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        requester_user_id: &str,
+    ) -> PortResult<bool> {
+        let requester = requester_user_id.trim();
+        if requester.is_empty() {
+            return Ok(false);
+        }
+        let local_project_id = self
+            .data_plane
+            .as_ref()
+            .and_then(|dp| {
+                dp.read_session_meta_entry(workspace_id, &session_id.0)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|meta| meta.local_project_id)
+            .map(|pid| pid.trim().to_string())
+            .filter(|pid| !pid.is_empty())
+            .map(LocalProjectId);
+        let backend = self.deps.backend.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Machine access verification is unavailable.",
+            )
+        })?;
+        match backend
+            .control_plane()
+            .verify_machine_access(&lody_ports::MachineAccessCheck {
+                workspace_id: workspace_id.clone(),
+                requester_user_id: UserId(requester.to_string()),
+                machine_id: Some(self.deps.machine_id.clone()),
+                local_project_id,
+            }) {
+            Ok(lody_ports::MachineAccessDecision::Allowed) => Ok(true),
+            Ok(lody_ports::MachineAccessDecision::Denied { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn verified_session_control(
         &self,
         caller: &VerifiedPrincipal,

@@ -1036,13 +1036,13 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
     }
 }
 
-type ProviderCheckFn = Arc<
+pub type ProviderCheckFn = Arc<
     dyn Fn(&WorkspaceId, &str, &Value, &(dyn Fn(Value) + Send + Sync)) -> PortResult<Value>
         + Send
         + Sync,
 >;
 
-pub(crate) fn build_remote_provider_check(
+pub fn build_remote_provider_check(
     rt_handle: tokio::runtime::Handle,
     service: std::sync::Weak<dyn lody_app::ApplicationService>,
     data_dir: std::path::PathBuf,

@@ -63,6 +63,7 @@ use lody_app::{
     MachineIdentityRestoreOutcome, PortError, PortErrorKind, PortResult, SessionId, TurnId,
     VerifiedPrincipal, WorkspaceId,
 };
+pub use machine_rpc_ops::build_remote_provider_check;
 pub use mcp_http::{
     MCP_HTTP_MACHINE_ID_HEADER, MCP_HTTP_SESSION_ID_HEADER, MCP_HTTP_WORKDIR_B64_HEADER,
     MCP_HTTP_WORKSPACE_ID_HEADER, McpDispatcher, McpHttpTokenRegistry, McpHttpTokenScope,

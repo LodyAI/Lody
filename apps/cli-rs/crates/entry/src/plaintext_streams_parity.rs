@@ -1,9 +1,9 @@
 //! Plaintext Streams RPC parity handlers reusing existing local `lody-entry` implementations.
 
 use lody_app::{
-    PortError, PortErrorKind, PortResult, SessionForkErrorCode, SessionForkResponse,
+    PortError, PortErrorKind, PortResult, ProfileId, SessionForkErrorCode, SessionForkResponse,
     SessionForkSpec, SessionGenerateTitleErrorCode, SessionGenerateTitleOutcome,
-    SessionGoalDisposition, SessionGoalOutcome, VerifiedPrincipal, WorkspaceId,
+    SessionGoalDisposition, SessionGoalOutcome, SessionId, UserId, VerifiedPrincipal, WorkspaceId,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -73,6 +73,26 @@ fn to_value<T: serde::Serialize>(val: T) -> PortResult<Value> {
         .map_err(|e| PortError::from_source(PortErrorKind::Internal, "wire serialize failed", e))
 }
 
+fn requester_has_session_access(
+    service: &Arc<dyn lody_app::ApplicationService>,
+    ws: &WorkspaceId,
+    session_id: &str,
+    requester_user_id: &str,
+    local_user_id: &str,
+) -> bool {
+    if requester_user_id == local_user_id {
+        return true;
+    }
+    matches!(
+        service.verify_session_machine_access(
+            ws,
+            &SessionId(session_id.to_string()),
+            requester_user_id,
+        ),
+        Ok(true)
+    )
+}
+
 pub(crate) fn dispatch_plaintext_streams_parity_rpc(
     rt_handle: &tokio::runtime::Handle,
     service: Arc<dyn lody_app::ApplicationService>,
@@ -84,14 +104,27 @@ pub(crate) fn dispatch_plaintext_streams_parity_rpc(
 ) -> PortResult<Value> {
     match method {
         "session/fork" => {
-            reject_mismatched_optional_owner(params, "requestedByUserId", local_user_id)?;
-            reject_mismatched_optional_owner(params, "userId", local_user_id)?;
+            // `SessionForkSpec::parse` requires non-empty `requestedByUserId` (matching TS).
             let spec = SessionForkSpec::parse(params).map_err(|msg| {
                 PortError::new(
                     PortErrorKind::InvalidInput,
                     format!("invalid session/fork params: {msg}"),
                 )
             })?;
+            if !requester_has_session_access(
+                &service,
+                ws,
+                &spec.source_session_id,
+                &spec.requested_by_user_id,
+                local_user_id,
+            ) {
+                return to_value(SessionForkResponse::failure(
+                    &spec.source_session_id,
+                    &spec.target_session_id,
+                    SessionForkErrorCode::MachineAccessDenied,
+                    "Fork access verification denied.",
+                ));
+            }
             let Some(port) = service.session_fork() else {
                 return to_value(SessionForkResponse::failure(
                     &spec.source_session_id,
@@ -100,9 +133,13 @@ pub(crate) fn dispatch_plaintext_streams_parity_rpc(
                     "Session fork is unavailable on this machine.",
                 ));
             };
+            let requester_caller = VerifiedPrincipal::ConnectedMember {
+                profile_id: ProfileId("cloud".into()),
+                user_id: UserId(spec.requested_by_user_id.clone()),
+            };
             let fork_spec = spec.clone();
             let ws_owned = ws.clone();
-            match port.fork_session(&caller, &ws_owned, &fork_spec) {
+            match port.fork_session(&requester_caller, &ws_owned, &fork_spec) {
                 Ok(resp) => to_value(resp),
                 Err(err) => to_value(SessionForkResponse::failure(
                     &spec.source_session_id,
@@ -113,10 +150,23 @@ pub(crate) fn dispatch_plaintext_streams_parity_rpc(
             }
         }
         "session/generate-title" => {
-            require_owner_field(params, "requestedByUserId", local_user_id)?;
             let req =
                 crate::session_title_goal_ipc::parse_generate_title_request(ws.clone(), params)?;
             let session_id = req.session_id.0.clone();
+            if !requester_has_session_access(
+                &service,
+                ws,
+                &session_id,
+                &req.requested_by_user_id,
+                local_user_id,
+            ) {
+                return Ok(SessionGenerateTitleOutcome::err(
+                    session_id,
+                    SessionGenerateTitleErrorCode::MachineAccessDenied,
+                    "Title generation access verification denied.",
+                )
+                .to_wire_json());
+            }
             let Some(port) = service.session_title_goal() else {
                 return Ok(SessionGenerateTitleOutcome::err(
                     session_id,
@@ -128,11 +178,20 @@ pub(crate) fn dispatch_plaintext_streams_parity_rpc(
             Ok(port.generate_session_title(req)?.to_wire_json())
         }
         "session/goal" => {
-            require_owner_field(params, "userId", local_user_id)?;
             let req =
                 crate::session_title_goal_ipc::parse_session_goal_request(ws.clone(), params)?;
             let session_id = req.session_id.0.clone();
             let action = req.action.clone();
+            if !requester_has_session_access(&service, ws, &session_id, &req.user_id, local_user_id)
+            {
+                return Ok(SessionGoalOutcome::with_disposition(
+                    session_id,
+                    action,
+                    SessionGoalDisposition::Error,
+                    Some("Goal access verification denied.".to_string()),
+                )
+                .to_wire_json());
+            }
             let Some(port) = service.session_title_goal() else {
                 return Ok(SessionGoalOutcome::with_disposition(
                     session_id,
@@ -181,16 +240,64 @@ mod tests {
     use super::*;
     use lody_app::{
         AppCommand, AppQuery, AppResponse, ApplicationService, ClockPort, IdGeneratorPort,
-        ProfileId, SequentialIdGenerator, UserId, VirtualClock,
+        ProfileId, SequentialIdGenerator, SessionForkPort, UserId, VirtualClock,
     };
+    use parking_lot::Mutex;
     use serde_json::json;
+
+    #[derive(Clone, Copy)]
+    enum AccessMode {
+        Allow,
+        Deny,
+        Error,
+    }
+
+    struct RecordingForkPort {
+        captured: Arc<Mutex<Option<(VerifiedPrincipal, SessionForkSpec)>>>,
+    }
+
+    impl SessionForkPort for RecordingForkPort {
+        fn fork_session(
+            &self,
+            caller: &VerifiedPrincipal,
+            _ws: &WorkspaceId,
+            spec: &SessionForkSpec,
+        ) -> PortResult<SessionForkResponse> {
+            *self.captured.lock() = Some((caller.clone(), spec.clone()));
+            Ok(SessionForkResponse::failure(
+                &spec.source_session_id,
+                &spec.target_session_id,
+                SessionForkErrorCode::ForkUnavailable,
+                "recorded",
+            ))
+        }
+    }
 
     struct StubService {
         clock: Arc<VirtualClock>,
         ids: Arc<SequentialIdGenerator>,
+        access: Arc<Mutex<AccessMode>>,
+        fork_port: Option<Arc<dyn SessionForkPort>>,
     }
 
     impl ApplicationService for StubService {
+        fn verify_session_machine_access(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            match *self.access.lock() {
+                AccessMode::Allow => Ok(true),
+                AccessMode::Deny => Ok(false),
+                AccessMode::Error => Err(PortError::new(PortErrorKind::Unavailable, "offline")),
+            }
+        }
+
+        fn session_fork(&self) -> Option<Arc<dyn SessionForkPort>> {
+            self.fork_port.clone()
+        }
+
         fn pair_remote_machine_offer(&self, _: &str, _: bool) -> PortResult<Value> {
             Err(PortError::new(PortErrorKind::Unavailable, "unused"))
         }
@@ -212,13 +319,6 @@ mod tests {
         }
     }
 
-    fn stub_service() -> Arc<dyn ApplicationService> {
-        Arc::new(StubService {
-            clock: Arc::new(VirtualClock::new(1_800_000_000_000)),
-            ids: Arc::new(SequentialIdGenerator::new(1)),
-        })
-    }
-
     fn owner_principal() -> VerifiedPrincipal {
         VerifiedPrincipal::ConnectedMember {
             profile_id: ProfileId("cloud".into()),
@@ -227,26 +327,89 @@ mod tests {
     }
 
     #[test]
-    fn parity_dispatch_enforces_owner_identity_and_reuses_unavailable_outcomes() {
+    fn parity_dispatch_enforces_owner_and_verified_member_access() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
         let ws = WorkspaceId("ws_1".into());
-        let svc = stub_service();
+        let access = Arc::new(Mutex::new(AccessMode::Deny));
+        let captured = Arc::new(Mutex::new(None));
+        let svc: Arc<dyn ApplicationService> = Arc::new(StubService {
+            clock: Arc::new(VirtualClock::new(1_800_000_000_000)),
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            access: Arc::clone(&access),
+            fork_port: Some(Arc::new(RecordingForkPort {
+                captured: Arc::clone(&captured),
+            })),
+        });
 
-        let fork_bad = dispatch_plaintext_streams_parity_rpc(
+        // Missing requestedByUserId on fork is an error, never treated as owner.
+        let fork_missing = dispatch_plaintext_streams_parity_rpc(
             rt.handle(),
             Arc::clone(&svc),
             owner_principal(),
             "u_owner",
             &ws,
             "session/fork",
-            &json!({ "requestedByUserId": "u_other" }),
+            &json!({
+                "sourceSessionId": "s_src",
+                "sourceTurnId": "t_1",
+                "targetSessionId": "s_dst"
+            }),
         )
         .unwrap_err();
-        assert_eq!(fork_bad.kind, PortErrorKind::Forbidden);
+        assert_eq!(fork_missing.kind, PortErrorKind::InvalidInput);
 
-        let fork_ok = dispatch_plaintext_streams_parity_rpc(
+        // Non-owner denied when access check returns Denied or Error.
+        for mode in [AccessMode::Deny, AccessMode::Error] {
+            *access.lock() = mode;
+            let fork_bad = dispatch_plaintext_streams_parity_rpc(
+                rt.handle(),
+                Arc::clone(&svc),
+                owner_principal(),
+                "u_owner",
+                &ws,
+                "session/fork",
+                &json!({
+                    "sourceSessionId": "s_src",
+                    "sourceTurnId": "t_1",
+                    "targetSessionId": "s_dst",
+                    "requestedByUserId": "u_member"
+                }),
+            )
+            .unwrap();
+            assert_eq!(fork_bad["error"]["code"], "MACHINE_ACCESS_DENIED");
+            assert!(captured.lock().is_none());
+
+            let title_bad = dispatch_plaintext_streams_parity_rpc(
+                rt.handle(),
+                Arc::clone(&svc),
+                owner_principal(),
+                "u_owner",
+                &ws,
+                "session/generate-title",
+                &json!({ "sessionId": "s_1", "requestedByUserId": "u_member" }),
+            )
+            .unwrap();
+            assert_eq!(title_bad["error"]["code"], "MACHINE_ACCESS_DENIED");
+
+            let goal_bad = dispatch_plaintext_streams_parity_rpc(
+                rt.handle(),
+                Arc::clone(&svc),
+                owner_principal(),
+                "u_owner",
+                &ws,
+                "session/goal",
+                &json!({ "sessionId": "s_1", "action": "pause", "userId": "u_member" }),
+            )
+            .unwrap();
+            assert_eq!(goal_bad["disposition"], "error");
+        }
+
+        // Non-owner allowed when verify_session_machine_access returns Ok(true), and fork runs
+        // as the real requester (not the machine owner).
+        *access.lock() = AccessMode::Allow;
+        let fork_member = dispatch_plaintext_streams_parity_rpc(
             rt.handle(),
             Arc::clone(&svc),
             owner_principal(),
@@ -257,11 +420,41 @@ mod tests {
                 "sourceSessionId": "s_src",
                 "sourceTurnId": "t_1",
                 "targetSessionId": "s_dst",
-                "requestedByUserId": "u_owner"
+                "requestedByUserId": "u_member"
             }),
         )
         .unwrap();
-        assert_eq!(fork_ok["error"]["code"], "FORK_UNAVAILABLE");
+        assert_eq!(fork_member["error"]["code"], "FORK_UNAVAILABLE");
+        let (fork_caller, fork_spec) = captured.lock().take().expect("fork recorded");
+        assert_eq!(
+            fork_caller.effective_user_id().map(|u| u.0.as_str()),
+            Some("u_member")
+        );
+        assert_eq!(fork_spec.requested_by_user_id, "u_member");
+
+        let title_member = dispatch_plaintext_streams_parity_rpc(
+            rt.handle(),
+            Arc::clone(&svc),
+            owner_principal(),
+            "u_owner",
+            &ws,
+            "session/generate-title",
+            &json!({ "sessionId": "s_1", "requestedByUserId": "u_member" }),
+        )
+        .unwrap();
+        assert_eq!(title_member["error"]["code"], "UNSUPPORTED");
+
+        let goal_member = dispatch_plaintext_streams_parity_rpc(
+            rt.handle(),
+            Arc::clone(&svc),
+            owner_principal(),
+            "u_owner",
+            &ws,
+            "session/goal",
+            &json!({ "sessionId": "s_1", "action": "pause", "userId": "u_member" }),
+        )
+        .unwrap();
+        assert_eq!(goal_member["disposition"], "unsupported");
 
         let title_missing = dispatch_plaintext_streams_parity_rpc(
             rt.handle(),
@@ -274,54 +467,6 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(title_missing.kind, PortErrorKind::InvalidInput);
-
-        let title_bad = dispatch_plaintext_streams_parity_rpc(
-            rt.handle(),
-            Arc::clone(&svc),
-            owner_principal(),
-            "u_owner",
-            &ws,
-            "session/generate-title",
-            &json!({ "sessionId": "s_1", "requestedByUserId": "u_other" }),
-        )
-        .unwrap_err();
-        assert_eq!(title_bad.kind, PortErrorKind::Forbidden);
-
-        let title_ok = dispatch_plaintext_streams_parity_rpc(
-            rt.handle(),
-            Arc::clone(&svc),
-            owner_principal(),
-            "u_owner",
-            &ws,
-            "session/generate-title",
-            &json!({ "sessionId": "s_1", "requestedByUserId": "u_owner" }),
-        )
-        .unwrap();
-        assert_eq!(title_ok["error"]["code"], "UNSUPPORTED");
-
-        let goal_bad = dispatch_plaintext_streams_parity_rpc(
-            rt.handle(),
-            Arc::clone(&svc),
-            owner_principal(),
-            "u_owner",
-            &ws,
-            "session/goal",
-            &json!({ "sessionId": "s_1", "action": "pause", "userId": "u_other" }),
-        )
-        .unwrap_err();
-        assert_eq!(goal_bad.kind, PortErrorKind::Forbidden);
-
-        let goal_ok = dispatch_plaintext_streams_parity_rpc(
-            rt.handle(),
-            Arc::clone(&svc),
-            owner_principal(),
-            "u_owner",
-            &ws,
-            "session/goal",
-            &json!({ "sessionId": "s_1", "action": "pause", "userId": "u_owner" }),
-        )
-        .unwrap();
-        assert_eq!(goal_ok["disposition"], "unsupported");
 
         let save_missing = dispatch_plaintext_streams_parity_rpc(
             rt.handle(),
