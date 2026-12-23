@@ -89,7 +89,8 @@ pub use lody_ports::{
     PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
     PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
-    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
+    ProjectFileReadResult, ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider,
+    ProjectHistoryRequest, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
     RemoteCloudDiagnostics, RemoteMachinePresence, RemoteRegistrationState, RemoteSyncBridge,
     RemoteSyncContext, RemoteSyncHandle, RemoteWorkspaceDiagnostic, ResolveLocalAttachmentRequest,
@@ -1547,6 +1548,9 @@ pub trait ApplicationService: Send + Sync {
     }
     /// `session/fork` service; `None` answers every fork with `FORK_UNAVAILABLE`.
     fn session_fork(&self) -> Option<Arc<dyn SessionForkPort>> {
+        None
+    }
+    fn project_history(&self) -> Option<Arc<dyn ProjectHistoryPort>> {
         None
     }
     fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {

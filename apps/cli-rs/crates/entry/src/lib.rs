@@ -27,6 +27,7 @@ pub mod mcp_skills;
 mod named_pipe;
 mod pair_cli;
 mod preview_ipc;
+mod project_history_ipc;
 mod project_ipc;
 pub mod runner;
 mod session_call_tool;

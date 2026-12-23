@@ -512,6 +512,27 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
         "global-helper"
     );
 
+    for request in [
+        json!({ "type": "local-project/sync-history" }),
+        json!({ "type": "local-project/import-history", "acpSessionIds": ["a"] }),
+        json!({ "type": "local-project/resolve-history-conflict",
+                "sessionId": "s", "acpSessionId": "a" }),
+    ] {
+        let send = |request: &Value| {
+            send_unix_http(control_sock, "POST", "/project-control", tok, Some(request)).unwrap()
+        };
+        assert_eq!(send(&request).0, 400, "the project is missing: {request}");
+        let mut request = request;
+        request["workspaceId"] = json!("local");
+        request["localProjectId"] = json!("local-project-unknown");
+        request["provider"] = json!({ "cliType": "builtin", "agentType": "codex" });
+        let (code, body) = send(&request);
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(answer["type"], request["type"]);
+        assert_eq!(answer["error"], "local_project_not_found", "{body}");
+    }
+
     let (status, sess_body) = send_unix_http(
         control_sock,
         "POST",

@@ -425,6 +425,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["androidEmulator"] = json!(1);
     caps["androidEmulatorQuality"] = json!(1);
     caps["androidEmulatorShutdown"] = json!(1);
+    caps["localProjectHistoryProvider"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -1860,6 +1861,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::read_loro_session_control(self, workspace_id, session_id)
     }
 
+    fn read_external_history_cursor(&self, ws: &WorkspaceId, sid: &str) -> PortResult<Value> {
+        crate::session_loro::external_history::read_cursor(self, ws, sid)
+    }
+
     fn compare_and_update_diff_stats(
         &self,
         workspace_id: &WorkspaceId,
@@ -2684,5 +2689,6 @@ mod tests {
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["piExtensions"], 1);
+        assert_eq!(caps["localProjectHistoryProvider"], 1);
     }
 }
