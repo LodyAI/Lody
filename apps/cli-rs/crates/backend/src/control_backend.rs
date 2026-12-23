@@ -1241,6 +1241,108 @@ impl NotificationPort for ConvexControlBackend {
 }
 
 impl ConvexControlBackend {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn issue_github_credential_candidate(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+        credential_source: &str,
+        invalidated_personal_token: Option<&str>,
+    ) -> PortResult<lody_ports::GithubCredentialCandidate> {
+        if !self.profile.supports(PlatformCapability::ScmIntegration) {
+            return Err(PortError::capability_unavailable("scm_integration"));
+        }
+        if credential_source != "personal" && credential_source != "app" {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid credential source",
+            ));
+        }
+        let token = self.require_token()?;
+        let mut args = json!({
+            "cliToken": token,
+            "workspaceId": workspace_id.0,
+            "requesterUserId": requester.0,
+            "machineId": machine_id.0,
+            "repoFullName": repo_full_name,
+            "operation": "write",
+            "credentialSource": credential_source,
+        });
+        if let Some(invalidated) = invalidated_personal_token
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "invalidatedPersonalToken".to_string(),
+                Value::String(invalidated.to_string()),
+            );
+        }
+        let val = self
+            .current_convex()
+            .call_convex(
+                "action",
+                "github:getOperationAccessTokenByRepoNameForCli",
+                args,
+            )
+            .await?;
+        let success = val.get("success").and_then(Value::as_bool).unwrap_or(false);
+        if success {
+            let repo_token = val
+                .get("token")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty() && !t.contains(['\r', '\n']))
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "scm credential response missing token",
+                    )
+                })?;
+            let token_source = val
+                .get("tokenSource")
+                .and_then(Value::as_str)
+                .unwrap_or("app");
+            if token_source != credential_source {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "unexpected credential source",
+                ));
+            }
+            let expires_at_ms = val.get("expiresAt").and_then(|v| {
+                v.as_u64().or_else(|| {
+                    v.as_str()
+                        .and_then(crate::cloud_auth::parse_rfc3339_epoch_ms)
+                })
+            });
+            return Ok(lody_ports::GithubCredentialCandidate::Available {
+                token: repo_token.to_string(),
+                token_source: token_source.to_string(),
+                expires_at_ms,
+            });
+        }
+        let error_code = val.get("errorCode").and_then(Value::as_str).unwrap_or("");
+        let message = val
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .unwrap_or("scm token issuance rejected")
+            .to_string();
+        if error_code == "repo_not_linked" {
+            return Ok(lody_ports::GithubCredentialCandidate::RepoNotLinked);
+        }
+        if credential_source == "personal" && error_code == "personal_unavailable" {
+            return Ok(lody_ports::GithubCredentialCandidate::Unavailable { reason: message });
+        }
+        let err = match error_code {
+            "unauthorized" => PortError::auth_revoked(message),
+            "not_a_member" | "repo_not_authorized" => {
+                PortError::new(PortErrorKind::Forbidden, message)
+            }
+            "installation_not_found" => PortError::new(PortErrorKind::NotFound, message),
+            _ => PortError::new(PortErrorKind::Unavailable, message),
+        };
+        Err(err)
+    }
+
     pub async fn resolve_workspace_user_profile(
         &self,
         workspace_id: &WorkspaceId,
@@ -1522,6 +1624,28 @@ impl ControlPlanePort for ControlBackendPortAdapter {
                 .streams_tokens()
                 .mint_streams_sync_token(workspace_id),
         )
+    }
+
+    fn issue_github_credential_candidate(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester_user_id: &UserId,
+        machine_id: &MachineId,
+        credential_source: &str,
+        invalidated_personal_token: Option<&str>,
+    ) -> PortResult<lody_ports::GithubCredentialCandidate> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Err(PortError::capability_unavailable("scm_integration"));
+        };
+        Self::run_sync(convex_backend.issue_github_credential_candidate(
+            workspace_id,
+            repo_full_name,
+            requester_user_id,
+            machine_id,
+            credential_source,
+            invalidated_personal_token,
+        ))
     }
 
     fn resolve_workspace_user_profile(

@@ -17,6 +17,8 @@ pub(crate) mod delivery_runner;
 mod delivery_runner_tests;
 pub mod e2ee_gateway;
 mod finalize_runner;
+pub mod gh_shim;
+pub mod git_credential_broker;
 pub mod git_identity;
 pub mod github_poller;
 pub mod gitlab_mr_poller;
@@ -240,6 +242,7 @@ pub struct DaemonRuntime {
     gh_token_cache: AmbientGhTokenCache,
     pub(crate) gitlab_mr_poller: Arc<gitlab_mr_poller::GitLabMrPollerClient>,
     pub(crate) git_identity_cache: Arc<git_identity::GitIdentityCache>,
+    pub(crate) git_cred_brokers: Arc<git_credential_broker::WorkspaceBrokerRegistry>,
     pub(crate) refreshed_project_git_workspaces:
         Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
     settling_timeout: Duration,
@@ -374,6 +377,7 @@ impl DaemonRuntime {
             gh_token_cache: Arc::new(parking_lot::Mutex::new(None)),
             gitlab_mr_poller: Arc::new(gitlab_mr_poller::GitLabMrPollerClient::default()),
             git_identity_cache: Arc::new(git_identity::GitIdentityCache::default()),
+            git_cred_brokers: Arc::new(git_credential_broker::WorkspaceBrokerRegistry::default()),
             refreshed_project_git_workspaces: Arc::new(parking_lot::Mutex::new(
                 std::collections::HashSet::new(),
             )),
@@ -2154,6 +2158,7 @@ impl DaemonRuntime {
             drop(tokio::time::timeout(budget, runner.shutdown()).await);
         }
         self.deps.pty.close_all_terminals();
+        self.git_cred_brokers.shutdown_all();
         let (drained, in_flight) = self.workspaces.write().drain_all();
         shutdown_drained_workspaces(&self.deps, drained, in_flight, budget).await;
         let root_scope = self.root_scope.lock().take();

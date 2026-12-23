@@ -216,6 +216,20 @@ pub struct WorkspaceUserProfile {
     pub github_account_id: Option<String>,
 }
 
+/// Result of a per-command managed GitHub credential candidate lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubCredentialCandidate {
+    Available {
+        token: String,
+        token_source: String,
+        expires_at_ms: Option<u64>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    RepoNotLinked,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudScheduleAlarmDeleteResult {
@@ -262,6 +276,19 @@ pub trait ControlPlanePort: Send + Sync {
         machine_id: &MachineId,
     ) -> PortResult<()>;
     fn mint_streams_sync_token(&self, workspace_id: &WorkspaceId) -> PortResult<StreamsSyncToken>;
+    /// Requests a per-command managed GitHub credential candidate (`personal` or `app`).
+    #[allow(clippy::too_many_arguments)]
+    fn issue_github_credential_candidate(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _repo_full_name: &str,
+        _requester_user_id: &UserId,
+        _machine_id: &MachineId,
+        _credential_source: &str,
+        _invalidated_personal_token: Option<&str>,
+    ) -> PortResult<GithubCredentialCandidate> {
+        Err(PortError::capability_unavailable("scm_integration"))
+    }
     /// Resolves a workspace member's profile (name, email, GitHub login/account ID) for commit identity.
     fn resolve_workspace_user_profile(
         &self,

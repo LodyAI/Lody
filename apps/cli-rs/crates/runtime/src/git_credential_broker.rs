@@ -1,0 +1,1432 @@
+//! Loopback GitHub credential broker matching TS `apps/cli/src/lib/git-credential-broker.ts`
+//! and `apps/cli/src/lib/github-token-manager.ts`.
+//!
+//! Serves `/health`, `/github-token`, `/git-credential`, `/github-token/reject`,
+//! `/git-credential/reject`, and `/pull-request/report` on `127.0.0.1:0` with
+//! constant-time bearer authentication and host-authored context tokens.
+
+use crate::gh_shim::{
+    broker_state_file_path, broker_state_file_path_for_workspace, pinned_context_file_path,
+    write_exclusive_context_file, write_private_credential_file,
+};
+use lody_ports::{
+    BackendPort, ClockPort, GithubCredentialCandidate, MachineId, PortError, PortErrorKind, UserId,
+    WorkspaceId,
+};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub const CANDIDATE_CACHE_TTL_MS: u64 = 10 * 60_000;
+pub const CANDIDATE_REPO_NOT_LINKED_TTL_MS: u64 = 5 * 60_000;
+pub const CANDIDATE_FAILURE_BACKOFF_MAX_MS: u64 = 5_000;
+pub const CANDIDATE_FAILURE_BACKOFF_BASE_MS: u64 = 1_000;
+const CANDIDATE_EXPIRY_SAFETY_MS: u64 = 5_000;
+const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const TOKEN_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn random_hex_token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitCredentialSessionContext {
+    pub session_id: String,
+    pub requester_user_id: String,
+    pub machine_id: String,
+    pub native_repositories: Vec<String>,
+}
+
+/// Callback interface for fetching per-command GitHub credentials (real backend or test fake).
+#[async_trait::async_trait]
+pub trait GithubCredentialProvider: Send + Sync {
+    async fn fetch_candidate(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester_user_id: &str,
+        machine_id: &str,
+        source: &str,
+        invalidated_personal_token: Option<&str>,
+    ) -> Result<GithubCredentialCandidate, PortError>;
+}
+
+pub struct BackendCredentialProvider {
+    backend: Arc<dyn BackendPort>,
+}
+
+impl BackendCredentialProvider {
+    pub fn new(backend: Arc<dyn BackendPort>) -> Self {
+        Self { backend }
+    }
+}
+
+#[async_trait::async_trait]
+impl GithubCredentialProvider for BackendCredentialProvider {
+    async fn fetch_candidate(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester_user_id: &str,
+        machine_id: &str,
+        source: &str,
+        invalidated_personal_token: Option<&str>,
+    ) -> Result<GithubCredentialCandidate, PortError> {
+        let backend = Arc::clone(&self.backend);
+        let ws = workspace_id.clone();
+        let repo = repo_full_name.to_string();
+        let req = UserId(requester_user_id.to_string());
+        let mid = MachineId(machine_id.to_string());
+        let src = source.to_string();
+        let invalidated = invalidated_personal_token.map(ToOwned::to_owned);
+        tokio::time::timeout(
+            TOKEN_FETCH_TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                backend.control_plane().issue_github_credential_candidate(
+                    &ws,
+                    &repo,
+                    &req,
+                    &mid,
+                    &src,
+                    invalidated.as_deref(),
+                )
+            }),
+        )
+        .await
+        .map_err(|_| PortError::new(PortErrorKind::Timeout, "timeout"))?
+        .map_err(|_| PortError::new(PortErrorKind::Internal, "credential_task_failed"))?
+    }
+}
+
+/// Optional callback invoked when the managed `gh` shim reports a newly created PR URL.
+pub type PullRequestReportCallback =
+    Arc<dyn Fn(GitCredentialSessionContext, String) -> PullRequestReportResult + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestReportResult {
+    pub linked: bool,
+    pub reason: Option<String>,
+    pub session_id: Option<String>,
+    pub url: Option<String>,
+}
+
+#[derive(Clone)]
+enum CachedCandidate {
+    Available {
+        token: String,
+        token_source: String,
+        expires_at_ms: u64,
+    },
+    RepoNotLinked {
+        expires_at_ms: u64,
+    },
+    Unavailable {
+        reason: Option<String>,
+        expires_at_ms: u64,
+    },
+    Failed {
+        code: String,
+        failures: u32,
+        expires_at_ms: u64,
+    },
+}
+
+struct TokenCacheInner {
+    generation: u64,
+    entries: BTreeMap<(String, String, String, String), CachedCandidate>,
+}
+
+/// Generation-fenced per-command GitHub credential cache matching TS `GitHubTokenManager`.
+pub struct GitHubTokenCache {
+    clock: Arc<dyn ClockPort>,
+    inner: Mutex<TokenCacheInner>,
+}
+
+impl GitHubTokenCache {
+    pub fn new(clock: Arc<dyn ClockPort>) -> Self {
+        Self {
+            clock,
+            inner: Mutex::new(TokenCacheInner {
+                generation: 0,
+                entries: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn cache_key(
+        repo: &str,
+        requester: &str,
+        machine_id: &str,
+        source: &str,
+    ) -> (String, String, String, String) {
+        (
+            repo.to_ascii_lowercase(),
+            requester.to_string(),
+            machine_id.to_string(),
+            source.to_string(),
+        )
+    }
+
+    pub fn invalidate(&self, repo_full_name: &str, requester_user_id: Option<&str>) {
+        let repo_lower = repo_full_name.to_ascii_lowercase();
+        let mut guard = self.inner.lock();
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.entries.retain(|(repo, req, _, _), _| {
+            if repo != &repo_lower {
+                return true;
+            }
+            if let Some(target_req) = requester_user_id {
+                return req != target_req;
+            }
+            false
+        });
+    }
+
+    pub async fn get_candidate(
+        &self,
+        provider: &dyn GithubCredentialProvider,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        ctx: &GitCredentialSessionContext,
+        source: &str,
+        invalidated_personal_token: Option<&str>,
+    ) -> Result<Option<(String, String)>, (String, Option<String>)> {
+        let key = Self::cache_key(
+            repo_full_name,
+            &ctx.requester_user_id,
+            &ctx.machine_id,
+            source,
+        );
+        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let (generation, previous_failures) = {
+            let mut guard = self.inner.lock();
+            if let Some(entry) = guard.entries.get(&key) {
+                match entry {
+                    CachedCandidate::Available {
+                        token,
+                        token_source,
+                        expires_at_ms,
+                    } if now_ms < *expires_at_ms
+                        && invalidated_personal_token != Some(token.as_str()) =>
+                    {
+                        return Ok(Some((token.clone(), token_source.clone())));
+                    }
+                    CachedCandidate::RepoNotLinked { expires_at_ms } if now_ms < *expires_at_ms => {
+                        return Ok(None);
+                    }
+                    CachedCandidate::Unavailable {
+                        reason,
+                        expires_at_ms,
+                    } if now_ms < *expires_at_ms => {
+                        return Err(("unavailable".to_string(), reason.clone()));
+                    }
+                    CachedCandidate::Failed {
+                        code,
+                        expires_at_ms,
+                        ..
+                    } if now_ms < *expires_at_ms => {
+                        return Err((code.clone(), None));
+                    }
+                    _ => {}
+                }
+            }
+            let prev = match guard.entries.get(&key) {
+                Some(CachedCandidate::Failed { failures, .. }) => *failures,
+                _ => 0,
+            };
+            guard.entries.remove(&key);
+            (guard.generation, prev)
+        };
+
+        let fetched = provider
+            .fetch_candidate(
+                workspace_id,
+                repo_full_name,
+                &ctx.requester_user_id,
+                &ctx.machine_id,
+                source,
+                invalidated_personal_token,
+            )
+            .await;
+
+        let now_after = self.clock.now_epoch_ms().as_u64();
+        let mut guard = self.inner.lock();
+        let same_gen = guard.generation == generation;
+        match fetched {
+            Ok(GithubCredentialCandidate::Available {
+                token,
+                token_source,
+                expires_at_ms,
+            }) => {
+                let default_exp = now_after.saturating_add(CANDIDATE_CACHE_TTL_MS);
+                let exp = expires_at_ms
+                    .map(|e| {
+                        e.saturating_sub(CANDIDATE_EXPIRY_SAFETY_MS)
+                            .min(default_exp)
+                    })
+                    .unwrap_or(default_exp);
+                if same_gen && exp > now_after {
+                    guard.entries.insert(
+                        key,
+                        CachedCandidate::Available {
+                            token: token.clone(),
+                            token_source: token_source.clone(),
+                            expires_at_ms: exp,
+                        },
+                    );
+                }
+                Ok(Some((token, token_source)))
+            }
+            Ok(GithubCredentialCandidate::RepoNotLinked) => {
+                if same_gen {
+                    guard.entries.insert(
+                        key,
+                        CachedCandidate::RepoNotLinked {
+                            expires_at_ms: now_after
+                                .saturating_add(CANDIDATE_REPO_NOT_LINKED_TTL_MS),
+                        },
+                    );
+                }
+                Ok(None)
+            }
+            Ok(GithubCredentialCandidate::Unavailable { reason }) => {
+                if same_gen {
+                    guard.entries.insert(
+                        key,
+                        CachedCandidate::Unavailable {
+                            reason: Some(reason.clone()),
+                            expires_at_ms: now_after
+                                .saturating_add(CANDIDATE_FAILURE_BACKOFF_MAX_MS),
+                        },
+                    );
+                }
+                Err(("unavailable".to_string(), Some(reason)))
+            }
+            Err(err) => {
+                let code = match err.kind {
+                    PortErrorKind::Unauthorized => "unauthorized",
+                    PortErrorKind::Forbidden => "repo_not_authorized",
+                    PortErrorKind::NotFound => "installation_not_found",
+                    PortErrorKind::CapabilityUnavailable => "unavailable",
+                    PortErrorKind::Timeout => "timeout",
+                    _ => "token_generation_failed",
+                }
+                .to_string();
+                if same_gen && err.kind != PortErrorKind::Unauthorized {
+                    let backoff = if code == "token_generation_failed" || code == "timeout" {
+                        let mult = 1u64
+                            .checked_shl(previous_failures.min(10))
+                            .unwrap_or(u64::MAX);
+                        CANDIDATE_FAILURE_BACKOFF_BASE_MS
+                            .saturating_mul(mult)
+                            .min(CANDIDATE_FAILURE_BACKOFF_MAX_MS)
+                    } else {
+                        CANDIDATE_FAILURE_BACKOFF_MAX_MS
+                    };
+                    guard.entries.insert(
+                        key,
+                        CachedCandidate::Failed {
+                            code: code.clone(),
+                            failures: previous_failures.saturating_add(1),
+                            expires_at_ms: now_after.saturating_add(backoff),
+                        },
+                    );
+                }
+                Err((code, None))
+            }
+        }
+    }
+}
+
+/// Active broker lease owned by one agent runtime. Revoking or dropping removes the
+/// context entry and deletes its pinned JSON file immediately.
+pub struct GitCredentialLease {
+    pub context: GitCredentialSessionContext,
+    pub context_token: String,
+    pub context_file_path: PathBuf,
+    pub state_file_path: PathBuf,
+    pub broker_url: String,
+    pub broker_token: String,
+    pub allow_local_auth: bool,
+    contexts: Arc<Mutex<BTreeMap<String, GitCredentialSessionContext>>>,
+    revoked: AtomicBool,
+}
+
+impl GitCredentialLease {
+    pub fn is_active(&self) -> bool {
+        !self.revoked.load(Ordering::SeqCst)
+            && self.contexts.lock().contains_key(&self.context_token)
+    }
+
+    pub fn revoke(&self) {
+        if self.revoked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.contexts.lock().remove(&self.context_token);
+        drop(fs::remove_file(&self.context_file_path));
+    }
+}
+
+impl Drop for GitCredentialLease {
+    fn drop(&mut self) {
+        self.revoke();
+    }
+}
+
+struct BrokerServerState {
+    bearer_token: String,
+    workspace_id: WorkspaceId,
+    provider: Arc<dyn GithubCredentialProvider>,
+    cache: Arc<GitHubTokenCache>,
+    contexts: Arc<Mutex<BTreeMap<String, GitCredentialSessionContext>>>,
+    report_pr: Option<PullRequestReportCallback>,
+}
+
+/// Per-workspace loopback GitHub credential broker.
+pub struct GitCredentialBroker {
+    pub url: String,
+    pub port: u16,
+    pub token: String,
+    pub state_file_path: PathBuf,
+    legacy_state_file_path: PathBuf,
+    owner_user_id: Option<String>,
+    contexts: Arc<Mutex<BTreeMap<String, GitCredentialSessionContext>>>,
+    cancel: CancellationToken,
+}
+
+impl GitCredentialBroker {
+    pub async fn start(
+        data_dir: &Path,
+        workspace_id: WorkspaceId,
+        owner_user_id: Option<String>,
+        provider: Arc<dyn GithubCredentialProvider>,
+        clock: Arc<dyn ClockPort>,
+        report_pr: Option<PullRequestReportCallback>,
+    ) -> Result<Self, std::io::Error> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let url = format!("http://127.0.0.1:{port}");
+        let token = random_hex_token();
+        let state_file_path = broker_state_file_path_for_workspace(data_dir, &workspace_id.0);
+        let legacy_state_file_path = broker_state_file_path(data_dir);
+        let body = json!({
+            "url": url,
+            "port": port,
+            "token": token,
+        })
+        .to_string();
+        write_private_credential_file(&legacy_state_file_path, &body)?;
+        write_private_credential_file(&state_file_path, &body)?;
+
+        let contexts = Arc::new(Mutex::new(BTreeMap::new()));
+        let cancel = CancellationToken::new();
+        let state = Arc::new(BrokerServerState {
+            bearer_token: token.clone(),
+            workspace_id,
+            provider,
+            cache: Arc::new(GitHubTokenCache::new(clock)),
+            contexts: Arc::clone(&contexts),
+            report_pr,
+        });
+
+        let task_cancel = cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = task_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            continue;
+                        };
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            drop(handle_connection(stream, st).await);
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            url,
+            port,
+            token,
+            state_file_path,
+            legacy_state_file_path,
+            owner_user_id,
+            contexts,
+            cancel,
+        })
+    }
+
+    /// Acquires a pinned per-runtime lease. Never grants `allow_local_auth` unless
+    /// `requester_user_id` is explicitly known and equals the broker's `owner_user_id`.
+    pub fn acquire_context(
+        &self,
+        context: GitCredentialSessionContext,
+    ) -> Result<GitCredentialLease, std::io::Error> {
+        let context_token = random_hex_token();
+        let allow_local_auth = self
+            .owner_user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|owner| owner == context.requester_user_id.trim());
+        let file = pinned_context_file_path(&self.state_file_path, &context_token);
+        let payload = json!({
+            "version": 1,
+            "contextToken": context_token,
+            "allowLocalAuth": allow_local_auth,
+            "nativeRepositories": context.native_repositories,
+        })
+        .to_string();
+        write_exclusive_context_file(&file, &payload)?;
+        self.contexts
+            .lock()
+            .insert(context_token.clone(), context.clone());
+        Ok(GitCredentialLease {
+            context,
+            context_token,
+            context_file_path: file,
+            state_file_path: self.state_file_path.clone(),
+            broker_url: self.url.clone(),
+            broker_token: self.token.clone(),
+            allow_local_auth,
+            contexts: Arc::clone(&self.contexts),
+            revoked: AtomicBool::new(false),
+        })
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel.cancel();
+        let tokens: Vec<String> = self.contexts.lock().keys().cloned().collect();
+        self.contexts.lock().clear();
+        for tok in tokens {
+            drop(fs::remove_file(pinned_context_file_path(
+                &self.state_file_path,
+                &tok,
+            )));
+        }
+        drop(fs::remove_file(&self.state_file_path));
+        drop(fs::remove_file(&self.legacy_state_file_path));
+    }
+}
+
+/// Manages one lazily started loopback credential broker per workspace.
+#[derive(Default)]
+pub struct WorkspaceBrokerRegistry {
+    brokers: Mutex<BTreeMap<String, Arc<GitCredentialBroker>>>,
+}
+
+impl WorkspaceBrokerRegistry {
+    pub async fn get_or_start(
+        &self,
+        data_dir: &Path,
+        workspace_id: &WorkspaceId,
+        owner_user_id: Option<String>,
+        provider: Arc<dyn GithubCredentialProvider>,
+        clock: Arc<dyn ClockPort>,
+        report_pr: Option<PullRequestReportCallback>,
+    ) -> Result<Arc<GitCredentialBroker>, std::io::Error> {
+        if let Some(existing) = self.brokers.lock().get(&workspace_id.0).cloned() {
+            return Ok(existing);
+        }
+        let started = Arc::new(
+            GitCredentialBroker::start(
+                data_dir,
+                workspace_id.clone(),
+                owner_user_id,
+                provider,
+                clock,
+                report_pr,
+            )
+            .await?,
+        );
+        let mut guard = self.brokers.lock();
+        if let Some(existing) = guard.get(&workspace_id.0).cloned() {
+            started.shutdown();
+            return Ok(existing);
+        }
+        guard.insert(workspace_id.0.clone(), Arc::clone(&started));
+        Ok(started)
+    }
+
+    pub fn shutdown_all(&self) {
+        let brokers: Vec<Arc<GitCredentialBroker>> =
+            self.brokers.lock().values().cloned().collect();
+        self.brokers.lock().clear();
+        for broker in brokers {
+            broker.shutdown();
+        }
+    }
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &Value,
+) -> std::io::Result<()> {
+    let payload = body.to_string();
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
+    );
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(payload.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Option<(String, String, Option<String>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next()?;
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut auth = None;
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("authorization") {
+                auth = Some(v.trim().to_string());
+            } else if key.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok()?;
+                if content_length > MAX_REQUEST_BYTES {
+                    return None;
+                }
+            }
+        }
+    }
+    let body_start = header_end + 4;
+    let mut body = buf[body_start..].to_vec();
+    while body.len() < content_length {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+        if body.len() > MAX_REQUEST_BYTES {
+            return None;
+        }
+    }
+    body.truncate(content_length);
+    Some((method, path, auth, body))
+}
+
+fn is_context_current(
+    state: &BrokerServerState,
+    token: &str,
+    expected: &GitCredentialSessionContext,
+) -> bool {
+    state.contexts.lock().get(token).is_some_and(|cur| {
+        cur.session_id == expected.session_id
+            && cur.requester_user_id == expected.requester_user_id
+            && cur.machine_id == expected.machine_id
+    })
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    state: Arc<BrokerServerState>,
+) -> std::io::Result<()> {
+    let Some((method, path, auth, raw_body)) = read_http_request(&mut stream).await else {
+        return write_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "bad_request" }),
+        )
+        .await;
+    };
+
+    let is_health = method == "GET" && path == "/health";
+    let is_valid_post = method == "POST"
+        && matches!(
+            path.as_str(),
+            "/git-credential"
+                | "/github-token"
+                | "/git-credential/reject"
+                | "/github-token/reject"
+                | "/pull-request/report"
+        );
+    if !is_health && !is_valid_post {
+        return write_json_response(
+            &mut stream,
+            404,
+            "Not Found",
+            &json!({ "error": "not_found" }),
+        )
+        .await;
+    }
+
+    let expected_auth = format!("Bearer {}", state.bearer_token);
+    let supplied_auth = auth.unwrap_or_default();
+    if !constant_time_eq(supplied_auth.as_bytes(), expected_auth.as_bytes()) {
+        return write_json_response(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &json!({ "error": "unauthorized", "message": "Invalid or missing authorization token." }),
+        )
+        .await;
+    }
+
+    if is_health {
+        return write_json_response(&mut stream, 200, "OK", &json!({ "status": "ok" })).await;
+    }
+
+    let obj: Value = serde_json::from_slice(&raw_body).unwrap_or(Value::Null);
+    if path == "/pull-request/report" {
+        let ctx_token = obj.get("contextToken").and_then(Value::as_str);
+        let ctx = ctx_token.and_then(|t| state.contexts.lock().get(t).cloned());
+        let url = obj
+            .get("url")
+            .and_then(Value::as_str)
+            .map(|u| u.chars().take(2048).collect::<String>());
+        let resp = match (&state.report_pr, ctx, url) {
+            (None, _, _) => json!({ "linked": false, "reason": "unavailable" }),
+            (Some(_), None, _) => json!({ "linked": false, "reason": "invalid_context" }),
+            (Some(_), Some(_), None) => json!({ "linked": false, "reason": "bad_request" }),
+            (Some(cb), Some(c), Some(u)) => {
+                let res = cb(c, u);
+                if res.linked {
+                    json!({ "linked": true, "sessionId": res.session_id, "url": res.url })
+                } else {
+                    json!({ "linked": false, "reason": res.reason })
+                }
+            }
+        };
+        return write_json_response(&mut stream, 200, "OK", &resp).await;
+    }
+
+    let Some(repo_full_name) = obj.get("repoFullName").and_then(Value::as_str) else {
+        return write_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "bad_request", "message": "Missing required field: repoFullName." }),
+        )
+        .await;
+    };
+    let Some(ctx_token) = obj.get("contextToken").and_then(Value::as_str) else {
+        return write_json_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "invalid_context", "message": "Invalid or expired GitHub credential context." }),
+        )
+        .await;
+    };
+    let Some(ctx) = state.contexts.lock().get(ctx_token).cloned() else {
+        return write_json_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "invalid_context", "message": "Invalid or expired GitHub credential context." }),
+        )
+        .await;
+    };
+
+    if path == "/git-credential/reject" || path == "/github-token/reject" {
+        state
+            .cache
+            .invalidate(repo_full_name, Some(&ctx.requester_user_id));
+        return write_json_response(&mut stream, 200, "OK", &json!({ "ok": true })).await;
+    }
+
+    let source = obj.get("source").and_then(Value::as_str);
+    if let Some(src) = source
+        && src != "personal"
+        && src != "app"
+    {
+        return write_json_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            &json!({ "error": "invalid_source" }),
+        )
+        .await;
+    }
+
+    let target_source = source.unwrap_or("app");
+    let invalidated = obj.get("invalidatedPersonalToken").and_then(Value::as_str);
+    let res = state
+        .cache
+        .get_candidate(
+            state.provider.as_ref(),
+            &state.workspace_id,
+            repo_full_name,
+            &ctx,
+            target_source,
+            invalidated,
+        )
+        .await;
+
+    if !is_context_current(&state, ctx_token, &ctx) {
+        return write_json_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "invalid_context", "message": "GitHub requester changed during credential resolution." }),
+        )
+        .await;
+    }
+
+    match (source, res) {
+        (Some(_), Ok(Some((token, token_source)))) => {
+            write_json_response(
+                &mut stream,
+                200,
+                "OK",
+                &json!({ "available": true, "token": token, "tokenSource": token_source }),
+            )
+            .await
+        }
+        (Some(_), Ok(None)) => {
+            write_json_response(&mut stream, 200, "OK", &json!({ "available": false })).await
+        }
+        (Some(_), Err((code, reason))) if code == "unavailable" => {
+            let mut body = json!({ "available": false });
+            if let Some(r) = reason
+                && let Some(m) = body.as_object_mut()
+            {
+                m.insert("reason".to_string(), Value::String(r));
+            }
+            write_json_response(&mut stream, 200, "OK", &body).await
+        }
+        (Some(_), Err((code, _))) => {
+            let status = if code == "timeout" { 502 } else { 403 };
+            let reason = if status == 502 {
+                "Bad Gateway"
+            } else {
+                "Forbidden"
+            };
+            write_json_response(&mut stream, status, reason, &json!({ "error": code })).await
+        }
+        (None, Ok(Some((token, _)))) => {
+            let body = if path == "/github-token" {
+                json!({ "token": token })
+            } else {
+                json!({ "username": "x-access-token", "password": token })
+            };
+            write_json_response(&mut stream, 200, "OK", &body).await
+        }
+        (None, Ok(None)) => {
+            write_json_response(
+                &mut stream,
+                404,
+                "Not Found",
+                &json!({ "error": "no_token" }),
+            )
+            .await
+        }
+        (None, Err((code, _))) => {
+            let status = if code == "timeout" { 502 } else { 403 };
+            let reason = if status == 502 {
+                "Bad Gateway"
+            } else {
+                "Forbidden"
+            };
+            write_json_response(&mut stream, status, reason, &json!({ "error": code })).await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gh_shim::{ensure_gh_shim_and_git_transport, resolve_executable_in_path};
+    use lody_ports::VirtualClock;
+    use std::sync::atomic::AtomicUsize;
+
+    struct FakeProvider {
+        calls: AtomicUsize,
+        token: Mutex<String>,
+        mode: Mutex<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl GithubCredentialProvider for FakeProvider {
+        async fn fetch_candidate(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+            _: &str,
+            _: &str,
+            source: &str,
+            _: Option<&str>,
+        ) -> Result<GithubCredentialCandidate, PortError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mode = self.mode.lock().clone();
+            match mode.as_str() {
+                "unlinked" => Ok(GithubCredentialCandidate::RepoNotLinked),
+                "unavailable" => Ok(GithubCredentialCandidate::Unavailable {
+                    reason: "personal_auth_missing".to_string(),
+                }),
+                _ => Ok(GithubCredentialCandidate::Available {
+                    token: self.token.lock().clone(),
+                    token_source: source.to_string(),
+                    expires_at_ms: None,
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn broker_enforces_bearer_context_permissions_and_pr_report() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let provider = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("synth_ghp_tok_1".to_string()),
+            mode: Mutex::new("ok".to_string()),
+        });
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let reported_cb = Arc::clone(&reported);
+        let broker = GitCredentialBroker::start(
+            tmp.path(),
+            WorkspaceId("ws_test".to_string()),
+            Some("user_owner".to_string()),
+            provider.clone(),
+            clock,
+            Some(Arc::new(move |ctx, url| {
+                reported_cb
+                    .lock()
+                    .push((ctx.session_id.clone(), url.clone()));
+                PullRequestReportResult {
+                    linked: true,
+                    reason: None,
+                    session_id: Some(ctx.session_id),
+                    url: Some(url),
+                }
+            })),
+        )
+        .await
+        .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&broker.state_file_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        let lease = broker
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_1".to_string(),
+                requester_user_id: "user_owner".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+        assert!(lease.allow_local_auth);
+        assert!(lease.context_file_path.exists());
+
+        let non_owner_lease = broker
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_2".to_string(),
+                requester_user_id: "user_other".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+        assert!(!non_owner_lease.allow_local_auth);
+
+        let client = reqwest::Client::new();
+        // Wrong bearer token -> 401.
+        let r_unauth = client
+            .get(format!("{}/health", broker.url))
+            .bearer_auth("wrong")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_unauth.status().as_u16(), 401);
+
+        // Missing/unknown context -> 403 invalid_context.
+        let r_no_ctx = client
+            .post(format!("{}/github-token", broker.url))
+            .bearer_auth(&broker.token)
+            .json(&json!({ "repoFullName": "org/repo", "contextToken": "bad", "source": "app" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_no_ctx.status().as_u16(), 403);
+
+        // Valid owner context -> 200 with synthetic token.
+        let r_ok = client
+            .post(format!("{}/github-token", broker.url))
+            .bearer_auth(&broker.token)
+            .json(&json!({
+                "repoFullName": "org/repo",
+                "contextToken": lease.context_token,
+                "source": "app"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_ok.status().as_u16(), 200);
+        let body: Value = r_ok.json().await.unwrap();
+        assert_eq!(body["available"], true);
+        assert_eq!(body["token"], "synth_ghp_tok_1");
+        assert_eq!(body["tokenSource"], "app");
+
+        // PR report links URL to context's session.
+        let r_pr = client
+            .post(format!("{}/pull-request/report", broker.url))
+            .bearer_auth(&broker.token)
+            .json(&json!({
+                "contextToken": lease.context_token,
+                "url": "https://github.com/org/repo/pull/7"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_pr.status().as_u16(), 200);
+        assert_eq!(
+            reported.lock().as_slice(),
+            &[(
+                "sess_1".to_string(),
+                "https://github.com/org/repo/pull/7".to_string()
+            )]
+        );
+
+        // Revoking removes context file and subsequent calls fail 403.
+        let ctx_path = lease.context_file_path.clone();
+        lease.revoke();
+        assert!(!ctx_path.exists());
+        let r_revoked = client
+            .post(format!("{}/github-token", broker.url))
+            .bearer_auth(&broker.token)
+            .json(&json!({
+                "repoFullName": "org/repo",
+                "contextToken": lease.context_token,
+                "source": "app"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_revoked.status().as_u16(), 403);
+
+        let state_path = broker.state_file_path.clone();
+        broker.shutdown();
+        assert!(!state_path.exists());
+    }
+
+    #[tokio::test]
+    async fn token_cache_respects_ttl_invalidation_and_repo_not_linked() {
+        let clock = Arc::new(VirtualClock::new(10_000));
+        let cache = GitHubTokenCache::new(Arc::clone(&clock) as _);
+        let provider = FakeProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("tok_v1".to_string()),
+            mode: Mutex::new("ok".to_string()),
+        };
+        let ws = WorkspaceId("ws1".to_string());
+        let ctx = GitCredentialSessionContext {
+            session_id: "s1".to_string(),
+            requester_user_id: "u1".to_string(),
+            machine_id: "m1".to_string(),
+            native_repositories: vec![],
+        };
+
+        let first = cache
+            .get_candidate(&provider, &ws, "Org/Repo", &ctx, "app", None)
+            .await
+            .unwrap();
+        assert_eq!(first, Some(("tok_v1".to_string(), "app".to_string())));
+        let second = cache
+            .get_candidate(&provider, &ws, "org/repo", &ctx, "app", None)
+            .await
+            .unwrap();
+        assert_eq!(second, Some(("tok_v1".to_string(), "app".to_string())));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        // Invalidation clears cached entry immediately.
+        *provider.token.lock() = "tok_v2".to_string();
+        cache.invalidate("org/repo", Some("u1"));
+        let third = cache
+            .get_candidate(&provider, &ws, "org/repo", &ctx, "app", None)
+            .await
+            .unwrap();
+        assert_eq!(third, Some(("tok_v2".to_string(), "app".to_string())));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+
+        // Unlinked repo is cached for 5 minutes.
+        cache.invalidate("other/repo", None);
+        *provider.mode.lock() = "unlinked".to_string();
+        assert_eq!(
+            cache
+                .get_candidate(&provider, &ws, "other/repo", &ctx, "app", None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            cache
+                .get_candidate(&provider, &ws, "other/repo", &ctx, "app", None)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
+        clock.advance_ms(CANDIDATE_REPO_NOT_LINKED_TTL_MS);
+        *provider.mode.lock() = "ok".to_string();
+        assert_eq!(
+            cache
+                .get_candidate(&provider, &ws, "other/repo", &ctx, "app", None)
+                .await
+                .unwrap(),
+            Some(("tok_v2".to_string(), "app".to_string()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn node_credential_helper_and_gh_shim_talk_to_rust_broker() {
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let provider = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("synth_shim_tok_99".to_string()),
+            mode: Mutex::new("ok".to_string()),
+        });
+        let reported = Arc::new(Mutex::new(Vec::new()));
+        let reported_cb = Arc::clone(&reported);
+        let broker = GitCredentialBroker::start(
+            tmp.path(),
+            WorkspaceId("ws_shim".to_string()),
+            Some("user_owner".to_string()),
+            provider,
+            clock,
+            Some(Arc::new(move |ctx, url| {
+                reported_cb
+                    .lock()
+                    .push((ctx.session_id.clone(), url.clone()));
+                PullRequestReportResult {
+                    linked: true,
+                    reason: None,
+                    session_id: Some(ctx.session_id),
+                    url: Some(url),
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        let lease = broker
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_shim".to_string(),
+                requester_user_id: "user_owner".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+
+        // Fake `gh` executable that prints a PR URL and confirms GH_TOKEN arrived.
+        let fake_gh = tmp.path().join("fake-gh");
+        fs::write(
+            &fake_gh,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"gh fake\"; exit 0; fi\nif [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ] && [ \"$GH_TOKEN\" = \"synth_shim_tok_99\" ]; then echo \"https://github.com/org/repo/pull/42\"; exit 0; fi\nexit 1\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let shim_dir = ensure_gh_shim_and_git_transport(
+            tmp.path(),
+            &broker.state_file_path,
+            &node_exe,
+            Some(&fake_gh),
+            None,
+        )
+        .unwrap();
+
+        // 1. git-credential-lody.cjs get returns synthetic token.
+        let helper = shim_dir.join("git-credential-lody.cjs");
+        let mut child = tokio::process::Command::new(&node_exe)
+            .arg(&helper)
+            .arg("get")
+            .env("LODY_GIT_CRED_BROKER_STATE_FILE", &broker.state_file_path)
+            .env("LODY_GIT_CRED_CONTEXT_FILE", &lease.context_file_path)
+            .env("LODY_GIT_CRED_CONTEXT_TOKEN", &lease.context_token)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin
+                .write_all(b"protocol=https\nhost=github.com\npath=org/repo.git\n\n")
+                .await
+                .unwrap();
+        }
+        let out = child.wait_with_output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "helper stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("username=x-access-token"));
+        assert!(stdout.contains("password=synth_shim_tok_99"));
+
+        // 2. gh shim passes token to fake gh and reports created PR URL back to broker.
+        let gh_out = tokio::process::Command::new(shim_dir.join("gh"))
+            .args(["pr", "create", "-R", "org/repo"])
+            .env("LODY_GIT_CRED_BROKER_STATE_FILE", &broker.state_file_path)
+            .env("LODY_GIT_CRED_CONTEXT_FILE", &lease.context_file_path)
+            .env("LODY_GIT_CRED_CONTEXT_TOKEN", &lease.context_token)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            gh_out.status.success(),
+            "gh stderr: {}",
+            String::from_utf8_lossy(&gh_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&gh_out.stdout).contains("/pull/42"));
+        assert_eq!(
+            reported.lock().as_slice(),
+            &[(
+                "sess_shim".to_string(),
+                "https://github.com/org/repo/pull/42".to_string()
+            )]
+        );
+
+        lease.revoke();
+        broker.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn helper_reject_invalidates_cache_store_is_noop_and_local_http_never_leaks_token() {
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let real_git = resolve_executable_in_path("git", path_env.as_deref(), tmp.path(), None);
+        let clock = Arc::new(VirtualClock::new(1_000));
+        let provider = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("synth_tok_old".to_string()),
+            mode: Mutex::new("ok".to_string()),
+        });
+        let broker = GitCredentialBroker::start(
+            tmp.path(),
+            WorkspaceId("ws_reject".to_string()),
+            Some("user_owner".to_string()),
+            Arc::clone(&provider) as _,
+            clock,
+            None,
+        )
+        .await
+        .unwrap();
+        let lease = broker
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_reject".to_string(),
+                requester_user_id: "user_owner".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+        let shim_dir = ensure_gh_shim_and_git_transport(
+            tmp.path(),
+            &broker.state_file_path,
+            &node_exe,
+            None,
+            real_git.as_deref(),
+        )
+        .unwrap();
+        let helper = shim_dir.join("git-credential-lody.cjs");
+
+        let run_helper = |action: &str, stdin_payload: &str| {
+            let node_exe = node_exe.clone();
+            let helper = helper.clone();
+            let state_file = broker.state_file_path.clone();
+            let ctx_file = lease.context_file_path.clone();
+            let ctx_tok = lease.context_token.clone();
+            let action = action.to_string();
+            let payload = stdin_payload.to_string();
+            async move {
+                let mut child = tokio::process::Command::new(&node_exe)
+                    .arg(&helper)
+                    .arg(&action)
+                    .env("LODY_GIT_CRED_BROKER_STATE_FILE", state_file)
+                    .env("LODY_GIT_CRED_CONTEXT_FILE", ctx_file)
+                    .env("LODY_GIT_CRED_CONTEXT_TOKEN", ctx_tok)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                {
+                    let mut stdin = child.stdin.take().unwrap();
+                    stdin.write_all(payload.as_bytes()).await.unwrap();
+                }
+                child.wait_with_output().await.unwrap()
+            }
+        };
+
+        // 1. Seed cache with old token.
+        let get1 = run_helper(
+            "get",
+            "protocol=https\nhost=github.com\npath=org/repo.git\n\n",
+        )
+        .await;
+        assert!(get1.status.success());
+        assert!(String::from_utf8_lossy(&get1.stdout).contains("password=synth_tok_old"));
+
+        // 2. `store` is a no-op (does not write or fail).
+        let store_out = run_helper(
+            "store",
+            "protocol=https\nhost=github.com\npath=org/repo.git\nusername=u\npassword=synth_tok_old\n\n",
+        )
+        .await;
+        assert!(store_out.status.success());
+        assert!(store_out.stdout.is_empty());
+
+        // 3. `reject` invalidates the cache so the next `get` fetches the new token.
+        *provider.token.lock() = "synth_tok_new".to_string();
+        let reject_out = run_helper(
+            "reject",
+            "protocol=https\nhost=github.com\npath=org/repo.git\npassword=synth_tok_old\n\n",
+        )
+        .await;
+        assert!(reject_out.status.success());
+        let get2 = run_helper(
+            "get",
+            "protocol=https\nhost=github.com\npath=org/repo.git\n\n",
+        )
+        .await;
+        assert!(get2.status.success());
+        let get2_stdout = String::from_utf8_lossy(&get2.stdout);
+        assert!(get2_stdout.contains("password=synth_tok_new"));
+        assert!(!String::from_utf8_lossy(&get2.stderr).contains("synth_tok_new"));
+
+        // 4. Non-GitHub local HTTP remote delegates without asking broker or leaking token.
+        if real_git.is_some() {
+            let calls_before = provider.calls.load(Ordering::SeqCst);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    drop(
+                        s.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await,
+                    );
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    assert!(!req.contains("synth_tok_new"));
+                    assert!(!req.to_ascii_lowercase().contains("authorization:"));
+                }
+            });
+            drop(
+                tokio::process::Command::new(shim_dir.join("git"))
+                    .args([
+                        "ls-remote",
+                        &format!("http://127.0.0.1:{port}/public/repo.git"),
+                    ])
+                    .env("GIT_EXEC_PATH", &shim_dir)
+                    .env("LODY_GIT_CRED_BROKER_STATE_FILE", &broker.state_file_path)
+                    .env("LODY_GIT_CRED_CONTEXT_FILE", &lease.context_file_path)
+                    .env("LODY_GIT_CRED_CONTEXT_TOKEN", &lease.context_token)
+                    .output()
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(provider.calls.load(Ordering::SeqCst), calls_before);
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .expect("fake http server finished")
+                .expect("no authorization header leaked");
+        }
+
+        // 5. Non-owner context file keeps mode 0o600 and allowLocalAuth=false.
+        let non_owner = broker
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_other".to_string(),
+                requester_user_id: "user_other".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+        let raw_ctx = fs::read_to_string(&non_owner.context_file_path).unwrap();
+        let parsed_ctx: Value = serde_json::from_str(&raw_ctx).unwrap();
+        assert_eq!(parsed_ctx["allowLocalAuth"], false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&non_owner.context_file_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
+        non_owner.revoke();
+        lease.revoke();
+        broker.shutdown();
+    }
+}

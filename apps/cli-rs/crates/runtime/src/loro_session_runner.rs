@@ -127,6 +127,7 @@ pub(crate) struct LoroSessionRunner {
     next_background_task_id: Arc<AtomicU64>,
     pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
     pub(crate) git_identity_cache: Arc<crate::git_identity::GitIdentityCache>,
+    pub(crate) git_cred_brokers: Arc<crate::git_credential_broker::WorkspaceBrokerRegistry>,
     shutdown_token: CancellationToken,
 }
 
@@ -192,6 +193,9 @@ impl LoroSessionRunner {
             next_background_task_id: Arc::new(AtomicU64::new(1)),
             diff_stats,
             git_identity_cache: Arc::new(crate::git_identity::GitIdentityCache::default()),
+            git_cred_brokers: Arc::new(
+                crate::git_credential_broker::WorkspaceBrokerRegistry::default(),
+            ),
             shutdown_token,
         }
     }
@@ -212,6 +216,108 @@ impl LoroSessionRunner {
     ) -> Self {
         self.git_identity_cache = cache;
         self
+    }
+
+    pub(crate) fn with_git_cred_brokers(
+        mut self,
+        brokers: Arc<crate::git_credential_broker::WorkspaceBrokerRegistry>,
+    ) -> Self {
+        self.git_cred_brokers = brokers;
+        self
+    }
+
+    async fn prepare_github_cred_launch(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        meta: &LoroMetaSessionInfo,
+        requester_user_id: Option<&str>,
+    ) -> Option<crate::gh_shim::GithubSessionEnvLaunch> {
+        if meta.project_kind.as_deref() == Some("gitlab") {
+            return None;
+        }
+        let is_github =
+            meta.project_kind.as_deref() == Some("github") || meta.repo_full_name.is_some();
+        if !is_github {
+            return None;
+        }
+        let backend = Arc::clone(self.deps.backend.as_ref()?);
+        let data_dir = self.data_dir.clone()?;
+        let requester = requester_user_id.map(str::trim).filter(|s| !s.is_empty())?;
+        let owner_uid = backend.control_plane().cached_authenticated_user_id()?;
+        // PR 2 enrolls the session owner for GitHub repos. Non-owner shell isolation
+        // and owner-change session replacement follow in PR 3.
+        if owner_uid.0.trim() != requester {
+            return None;
+        }
+        let shell_env = lody_env::GitHubShellEnv::from_process();
+        let node_exe = crate::gh_shim::resolve_executable_in_path(
+            "node",
+            shell_env.path.as_deref(),
+            &data_dir,
+            None,
+        )?;
+        let real_gh = crate::gh_shim::resolve_executable_in_path(
+            "gh",
+            shell_env.path.as_deref(),
+            &data_dir,
+            None,
+        );
+        let real_git = crate::gh_shim::resolve_executable_in_path(
+            "git",
+            shell_env.path.as_deref(),
+            &data_dir,
+            None,
+        );
+        let provider =
+            Arc::new(crate::git_credential_broker::BackendCredentialProvider::new(backend));
+        let broker = self
+            .git_cred_brokers
+            .get_or_start(
+                &data_dir,
+                workspace_id,
+                Some(owner_uid.0),
+                provider,
+                Arc::clone(&self.deps.clock),
+                None,
+            )
+            .await
+            .ok()?;
+        let lease = Arc::new(
+            broker
+                .acquire_context(crate::git_credential_broker::GitCredentialSessionContext {
+                    session_id: session_id.to_string(),
+                    requester_user_id: requester.to_string(),
+                    machine_id: self.deps.machine_id.0.clone(),
+                    native_repositories: Vec::new(),
+                })
+                .ok()?,
+        );
+        let data_dir_shim = data_dir.clone();
+        let state_path = broker.state_file_path.clone();
+        let node_for_shim = node_exe.clone();
+        let shim_ok = tokio::task::spawn_blocking(move || {
+            crate::gh_shim::ensure_gh_shim_and_git_transport(
+                &data_dir_shim,
+                &state_path,
+                &node_for_shim,
+                real_gh.as_deref(),
+                real_git.as_deref(),
+            )
+        })
+        .await
+        .ok()?
+        .is_ok();
+        if !shim_ok {
+            lease.revoke();
+            return None;
+        }
+        Some(crate::gh_shim::GithubSessionEnvLaunch {
+            data_dir,
+            node_exe,
+            lease,
+            github_repo: meta.repo_full_name.clone(),
+        })
     }
 
     pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
@@ -1767,6 +1873,14 @@ impl LoroSessionRunner {
                         }
                         let history_sync_timeout = *self.history_sync_timeout.read();
                         let push_sink = self.push_sink.read().clone();
+                        let github_cred_launch = self
+                            .prepare_github_cred_launch(
+                                workspace_id,
+                                session_id,
+                                meta,
+                                turn.user_id.as_deref().or(meta.owner_user_id.as_deref()),
+                            )
+                            .await;
                         let Some(spawn_res) =
                             run_cancellable_prepare_agent_spawn(PrepareAgentSpawnArgs {
                                 deps: Arc::clone(&self.deps),
@@ -1789,6 +1903,7 @@ impl LoroSessionRunner {
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
                                 gitlab_config_entries: gitlab_config_entries.to_vec(),
                                 git_identity_patch: git_identity_patch.clone(),
+                                github_cred_launch,
                                 session_config:
                                     crate::session_history_sink::session_startup_config_from_turn(
                                         turn,

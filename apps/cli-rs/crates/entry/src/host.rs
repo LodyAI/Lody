@@ -440,6 +440,7 @@ macro_rules! open_standard_daemon_host {
                     )
                     .with_launch_paths((ctx.agent_env_builder)(::std::path::Path::new("")))
                     .with_proxy_url(ctx.https_proxy)
+                    .with_gh_shim_session_bin_root(ctx.effective_data_dir.join("gh-session-bin"))
                     .with_effects(
                         ::std::sync::Arc::clone(&ctx.clock),
                         ::std::sync::Arc::clone(&ctx.ids),
