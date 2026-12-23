@@ -3,7 +3,7 @@ pub mod git_hosts;
 #[path = "mcp_feedback_runtime.rs"]
 mod mcp_feedback_runtime;
 #[path = "mcp_simulator_runtime.rs"]
-mod mcp_simulator_runtime;
+pub(crate) mod mcp_simulator_runtime;
 #[path = "mcp_today_runtime.rs"]
 mod mcp_today_runtime;
 #[path = "session_edit.rs"]
@@ -413,6 +413,10 @@ impl ApplicationService for DaemonRuntime {
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
     }
 
+    fn refresh_local_project_git_metadata(&self) {
+        Self::refresh_local_project_git_metadata(self);
+    }
+
     fn bootstrap_trusted_local_workspace_supervisor(
         &self,
         workspace_id: &WorkspaceId,
@@ -687,6 +691,56 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        machine_owner: bool,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot invoke plugin RPCs",
+            ));
+        }
+        let resolver = self
+            .encrypted_plugin_root_resolver
+            .read()
+            .clone()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let encrypted_root = resolver
+            .encrypted_plugin_root(workspace_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_encrypted_machine_rpc(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            machine_owner,
+            &encrypted_root,
+            scope_grant,
+            method,
+            params,
+        )
+    }
+
     fn plugin_control_http(
         &self,
         caller: &VerifiedPrincipal,
@@ -703,6 +757,38 @@ impl ApplicationService for DaemonRuntime {
             .effective_user_id()
             .map(|u| u.0.clone())
             .unwrap_or_else(|| "local-host".to_string());
+        if let Some(enc_ws_id) = body
+            .get("encryptedWorkspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_ws = WorkspaceId(enc_ws_id.to_string());
+            let resolver = self
+                .encrypted_plugin_root_resolver
+                .read()
+                .clone()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Encrypted workspace not running",
+                    )
+                })?;
+            let encrypted_root = resolver.encrypted_plugin_root(&target_ws)?.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+            return self.plugin_worker.call_encrypted_plugin_control(
+                &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+                &target_ws,
+                &self.deps.machine_id.0,
+                &user_id,
+                &encrypted_root,
+                body,
+            );
+        }
         self.plugin_worker.call_plugin_control(
             &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
             workspace_id,
@@ -833,6 +919,22 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn ios_simulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_ios_simulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
+        )
+    }
+
     fn propose_schedule_with_options(
         &self,
         caller: &VerifiedPrincipal,
@@ -917,7 +1019,7 @@ impl ApplicationService for DaemonRuntime {
     }
 }
 
-fn git_host_service_for_dir(
+pub(crate) fn git_host_service_for_dir(
     data_dir: std::path::PathBuf,
     clock: Arc<dyn ClockPort>,
 ) -> Arc<git_hosts::GitHostService> {

@@ -407,6 +407,10 @@ fn default_machine_protocol_capabilities() -> Value {
         "memoryProviders": 4,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
+        "iosSimulator": 1,
+        "iosSimulatorControls": 2,
+        "iosSimulatorExterior": 1,
+        "iosSimulatorShutdown": 1,
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
