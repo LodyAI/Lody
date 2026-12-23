@@ -145,6 +145,86 @@ impl Fixture {
         );
     }
 
+    /// An encrypted workspace runs a synced turn only when a device in its ledger signed it.
+    fn send_signed(&self, runtime: &DaemonRuntime, turn_id: &str, genesis: [u8; 32]) {
+        use loro_e2ee_core::{ProtocolProfile, pq_sig::derive_device_p384_key};
+        use sha2::{Digest, Sha256};
+
+        let (device_id, ledger_head) = ([0x11u8; 32], [0x33u8; 32]);
+        let membership_id = hex::encode([0x22u8; 16]);
+        let key = derive_device_p384_key(&[0x55u8; 32], &ProtocolProfile::lody_v1());
+        let trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::new());
+        trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+            workspace_id: self.ws.clone(),
+            genesis,
+            owner_membership_id: membership_id.clone(),
+            generation: hex::encode([0x66u8; 32]),
+            protocol_profile: ProtocolProfile::lody_v1(),
+        });
+        trust.set_local_machine_device_id(self.ws.clone(), device_id);
+        trust.insert_ledger_head(self.ws.clone(), 1, ledger_head);
+        trust.upsert_device(
+            self.ws.clone(),
+            lody_runtime::E2eeLedgerDeviceRecord {
+                device_id,
+                membership_id,
+                user_id: UserId("user-local".to_string()),
+                is_owner: true,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: key.public_key().to_vec(),
+            },
+        );
+        runtime.e2ee_gateway().set_trust_port(trust);
+
+        let input_config = json!({ "prompt": "hello" });
+        let content =
+            lody_core::turn_execution_content(&input_config, None, None).expect("content");
+        let signature = lody_core::ExecutionIntentSubject {
+            kind: lody_core::IntentKind::MemberMessage,
+            genesis,
+            workspace_id: self.ws.0.clone(),
+            target_machine_id: MACHINE.to_string(),
+            scope: self.sid.clone(),
+            message_id: turn_id.to_string(),
+            content_digest: Sha256::digest(content.as_bytes()).into(),
+            ledger_position: 1,
+            ledger_head,
+        }
+        .sign_with_p384_scalar(key.private_scalar())
+        .expect("sign");
+        let intent = lody_core::ExecutionIntentV2::new(
+            lody_core::IntentKind::MemberMessage,
+            device_id,
+            1,
+            ledger_head,
+            signature,
+        )
+        .encode_base64url()
+        .expect("encode");
+        self.hub
+            .roost_upsert_raw_entry(
+                &self.ws,
+                &self.sid,
+                &json!({
+                    "id": turn_id,
+                    "role": "user",
+                    "userId": "user-local",
+                    "status": "pending",
+                    "items": [{ "type": "text", "text": "hello" }],
+                    "inputConfig": input_config,
+                    "e2eeIntent": intent,
+                }),
+            )
+            .expect("append signed turn");
+        runtime.notify_data_plane_room_changed(
+            &self.ws,
+            &DataPlaneRoom::Doc {
+                doc_id: format!("session-{}", self.sid),
+            },
+        );
+    }
+
     fn entries(&self) -> Vec<Value> {
         if self.legacy {
             self.hub
@@ -555,7 +635,11 @@ async fn run_shared_script(encrypted: bool) -> Fixture {
     };
     let acp = Arc::new(ScriptedWorkdirAcpState::default());
     let runtime = fx.start(&acp, Some(Arc::new(backend)));
-    fx.send(&runtime, "turn-1");
+    if encrypted {
+        fx.send_signed(&runtime, "turn-1", [7; 32]);
+    } else {
+        fx.send(&runtime, "turn-1");
+    }
     assert_eq!(fx.settled("turn-1").await, "handled", "{:?}", fx.entries());
     assert_eq!(launches(&acp), 1);
     runtime.shutdown().await;
