@@ -312,6 +312,11 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/git-host-control" => {
+            context
+                .service
+                .control_machine_git_host(principal, workspace_id, params.clone())
+        }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
         "file/preview"
         | "file/download-chunk"
