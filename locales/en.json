@@ -9593,5 +9593,9 @@
   "prs.toast.archivedSessions": "Archived {{count}} linked conversation(s)",
   "prs.toast.archiveFailed": "Failed to archive conversations",
   "sidebar.repo.viewPullRequests": "View Pull Requests",
-  "prs.row.openLinkedSession": "Open conversation"
+  "prs.row.openLinkedSession": "Open conversation",
+  "commands.palette.recentSessions": "Recent chats",
+  "commands.palette.emptyTitle": "No matching results",
+  "commands.palette.emptyForQuery": "No commands or chats match “{{query}}”.",
+  "commands.palette.clearSearch": "Clear search"
 }

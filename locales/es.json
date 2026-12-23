@@ -9596,5 +9596,9 @@
   "prs.toast.archivedSessions": "Se archivaron {{count}} conversaciones vinculadas",
   "prs.toast.archiveFailed": "Error al archivar las conversaciones",
   "sidebar.repo.viewPullRequests": "Ver Pull Requests",
-  "prs.row.openLinkedSession": "Abrir conversación"
+  "prs.row.openLinkedSession": "Abrir conversación",
+  "commands.palette.recentSessions": "Chats recientes",
+  "commands.palette.emptyTitle": "Sin resultados",
+  "commands.palette.emptyForQuery": "Ningún comando ni chat coincide con «{{query}}».",
+  "commands.palette.clearSearch": "Borrar búsqueda"
 }

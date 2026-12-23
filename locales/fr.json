@@ -9596,5 +9596,9 @@
   "prs.toast.archivedSessions": "{{count}} conversation(s) liée(s) archivée(s)",
   "prs.toast.archiveFailed": "Échec de l’archivage des conversations",
   "sidebar.repo.viewPullRequests": "Voir les Pull Requests",
-  "prs.row.openLinkedSession": "Ouvrir la conversation"
+  "prs.row.openLinkedSession": "Ouvrir la conversation",
+  "commands.palette.recentSessions": "Discussions récentes",
+  "commands.palette.emptyTitle": "Aucun résultat",
+  "commands.palette.emptyForQuery": "Aucune commande ni discussion ne correspond à « {{query}} ».",
+  "commands.palette.clearSearch": "Effacer la recherche"
 }

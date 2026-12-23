@@ -9592,5 +9592,9 @@
   "prs.toast.archivedSessions": "已归档 {{count}} 个关联对话",
   "prs.toast.archiveFailed": "归档对话失败",
   "sidebar.repo.viewPullRequests": "查看拉取请求",
-  "prs.row.openLinkedSession": "打开关联对话"
+  "prs.row.openLinkedSession": "打开关联对话",
+  "commands.palette.recentSessions": "最近对话",
+  "commands.palette.emptyTitle": "无匹配结果",
+  "commands.palette.emptyForQuery": "未找到与“{{query}}”匹配的命令或对话。",
+  "commands.palette.clearSearch": "清除搜索"
 }
