@@ -7882,7 +7882,7 @@
   "e2ee.auto.awaiting.title": "正在產生配對碼",
   "e2ee.auto.awaiting.help": "配對碼稍後會顯示在這裡。",
   "e2ee.auto.desktopQr.label": "用於核准此裝置的 QR Code",
-  "e2ee.auto.desktopQr.help": "已登入的手機掃一下即可免輸入",
+  "e2ee.auto.desktopQr.help": "用已能開啟此工作區的手機掃碼：在手機 Lody 的「設定」中開啟加密頁面，點一下「新增裝置」，再掃描這個 QR Code",
   "e2ee.auto.scanApprove": "掃描新裝置螢幕即可免輸入",
   "e2ee.auto.scan.unreadable": "不是有效的 Lody 配對碼，請掃描新裝置上的 QR 碼。",
   "e2ee.addDevice.title": "新增裝置",

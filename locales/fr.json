@@ -7601,7 +7601,7 @@
   "e2ee.auto.awaiting.title": "Préparation d’un code d’appairage",
   "e2ee.auto.awaiting.help": "Le code s’affichera ici dans un instant.",
   "e2ee.auto.desktopQr.label": "QR code pour approuver cet appareil",
-  "e2ee.auto.desktopQr.help": "Un téléphone connecté peut le scanner au lieu de saisir le code",
+  "e2ee.auto.desktopQr.help": "Sur un téléphone qui ouvre déjà cet espace de travail, allez dans les réglages de Lody, ouvrez la page de chiffrement, touchez « Ajouter un appareil », puis scannez ce code",
   "e2ee.auto.scanApprove": "Scanner l’écran du nouvel appareil au lieu de saisir",
   "e2ee.auto.scan.unreadable": "Ce n’est pas un code d’association Lody. Scannez celui du nouvel appareil.",
   "e2ee.addDevice.title": "Ajouter un nouvel appareil",

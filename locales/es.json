@@ -7601,7 +7601,7 @@
   "e2ee.auto.awaiting.title": "Preparando un código de vinculación",
   "e2ee.auto.awaiting.help": "El código aparecerá aquí en un momento.",
   "e2ee.auto.desktopQr.label": "Código QR para aprobar este dispositivo",
-  "e2ee.auto.desktopQr.help": "Un teléfono con sesión iniciada puede escanearlo en lugar de escribir",
+  "e2ee.auto.desktopQr.help": "En un teléfono que ya pueda abrir este espacio de trabajo, ve a los ajustes de Lody, abre la página de cifrado, toca «Añadir dispositivo» y escanea este código",
   "e2ee.auto.scanApprove": "Escanear la pantalla del nuevo dispositivo en lugar de escribir",
   "e2ee.auto.scan.unreadable": "No es un código de vinculación de Lody. Escanea el del nuevo dispositivo.",
   "e2ee.addDevice.title": "Agregar un dispositivo nuevo",

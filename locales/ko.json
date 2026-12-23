@@ -7600,7 +7600,7 @@
   "e2ee.auto.awaiting.title": "페어링 코드 준비 중",
   "e2ee.auto.awaiting.help": "잠시 후 여기에 코드가 표시됩니다.",
   "e2ee.auto.desktopQr.label": "이 기기를 승인하기 위한 QR 코드",
-  "e2ee.auto.desktopQr.help": "로그인된 휴대폰으로 스캔하면 입력하지 않아도 됩니다",
+  "e2ee.auto.desktopQr.help": "이 워크스페이스를 열 수 있는 휴대폰의 Lody 설정에서 암호화 페이지를 열고 ‘기기 추가’를 탭한 다음 이 코드를 스캔하세요",
   "e2ee.auto.scanApprove": "새 기기 화면을 스캔해 입력 생략",
   "e2ee.auto.scan.unreadable": "Lody 페어링 코드가 아닙니다. 새 기기의 코드를 스캔하세요.",
   "e2ee.addDevice.title": "새 기기 추가",

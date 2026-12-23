@@ -7886,7 +7886,7 @@
   "e2ee.auto.awaiting.title": "正在生成配对码",
   "e2ee.auto.awaiting.help": "配对码稍后会显示在这里。",
   "e2ee.auto.desktopQr.label": "用于批准这台设备的二维码",
-  "e2ee.auto.desktopQr.help": "已登录的手机扫一下可免打字",
+  "e2ee.auto.desktopQr.help": "用已能打开此工作区的手机扫码：在手机 Lody 的“设置”里打开加密页面，点“添加设备”，再扫描这个二维码",
   "e2ee.auto.scanApprove": "扫新设备屏幕免打字",
   "e2ee.auto.scan.unreadable": "不是有效的 Lody 配对码，请扫描新设备上的二维码。",
   "e2ee.addDevice.title": "添加新设备",
