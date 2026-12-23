@@ -35,6 +35,7 @@ pub mod runner;
 mod session_call_tool;
 pub mod session_cli;
 mod session_fork_ipc;
+mod session_inbox_ipc;
 mod session_title_goal_ipc;
 mod socket_paths;
 mod startup_workspaces;

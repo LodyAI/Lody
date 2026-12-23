@@ -3839,6 +3839,8 @@
   "sessions.retryUpload": "Retry upload",
   "sessions.route.loadingDescription": "Preparing conversation history.",
   "sessions.route.loadingTitle": "Loading session",
+  "sessions.route.reconnectingDescription": "Waiting for the workspace connection before loading this session.",
+  "sessions.route.reconnectingTitle": "Reconnecting…",
   "sessions.scrollToLatest": "Scroll to latest message",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
@@ -9631,5 +9633,17 @@
   "settings.agentRoles.errors.nameRequired": "Give this role a name.",
   "settings.mcp.errors.nameRequired": "Give this server a name.",
   "settings.projectGroups.wizard.details.membersRequired": "Add at least one folder or repository.",
-  "settings.projectGroups.wizard.details.nameRequired": "Give this project a name."
+  "settings.projectGroups.wizard.details.nameRequired": "Give this project a name.",
+  "sessions.fileDiff.viewModeLabel": "View mode",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "File",
+  "settings.keyboardShortcuts.collapseSessionRange": "Hide individual session shortcuts",
+  "settings.keyboardShortcuts.expandSessionRange": "Show individual session shortcuts",
+  "settings.keyboardShortcuts.switchToSessionRange": "Switch to Session {{range}}",
+  "settings.keyboardShortcuts.customRange": "Custom",
+  "settings.keyboardShortcuts.customRangeCount": "{{count}} customized",
+  "settings.keyboardShortcuts.resetTooltip": "Reset to default",
+  "settings.keyboardShortcuts.reset": "Reset",
+  "sessions.status.settledToast": "Session settled",
+  "sessions.status.archivedToast": "Session archived"
 }

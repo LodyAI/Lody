@@ -3669,6 +3669,8 @@
   "sessions.retryUpload": "업로드 다시 시도",
   "sessions.route.loadingDescription": "대화 기록을 준비하는 중입니다.",
   "sessions.route.loadingTitle": "세션 불러오는 중",
+  "sessions.route.reconnectingDescription": "워크스페이스 연결이 복구되면 이 세션을 불러옵니다.",
+  "sessions.route.reconnectingTitle": "다시 연결하는 중…",
   "sessions.scrollToLatest": "최신 메시지로 스크롤",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
@@ -9634,5 +9636,17 @@
   "settings.agentRoles.errors.nameRequired": "역할 이름을 입력해 주세요.",
   "settings.mcp.errors.nameRequired": "서버 이름을 입력해 주세요.",
   "settings.projectGroups.wizard.details.membersRequired": "폴더 또는 저장소를 하나 이상 추가해 주세요.",
-  "settings.projectGroups.wizard.details.nameRequired": "프로젝트 이름을 입력해 주세요."
+  "settings.projectGroups.wizard.details.nameRequired": "프로젝트 이름을 입력해 주세요.",
+  "sessions.fileDiff.viewModeLabel": "보기 모드",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "파일",
+  "settings.keyboardShortcuts.collapseSessionRange": "개별 세션 단축키 접기",
+  "settings.keyboardShortcuts.expandSessionRange": "개별 세션 단축키 펼치기",
+  "settings.keyboardShortcuts.switchToSessionRange": "세션 {{range}}로 전환",
+  "settings.keyboardShortcuts.customRange": "사용자 지정",
+  "settings.keyboardShortcuts.customRangeCount": "{{count}}개 사용자 지정됨",
+  "settings.keyboardShortcuts.resetTooltip": "기본값으로 초기화",
+  "settings.keyboardShortcuts.reset": "초기화",
+  "sessions.status.settledToast": "세션을 완료로 표시했습니다",
+  "sessions.status.archivedToast": "세션을 보관했습니다"
 }

@@ -3956,6 +3956,8 @@
   "sessions.retryUpload": "重試上傳",
   "sessions.route.loadingDescription": "正在準備對話紀錄。",
   "sessions.route.loadingTitle": "正在載入工作階段",
+  "sessions.route.reconnectingDescription": "正在等待工作區連線恢復，隨後將載入此工作階段。",
+  "sessions.route.reconnectingTitle": "正在重新連線…",
   "sessions.scrollToLatest": "捲動至最新訊息",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
@@ -9634,5 +9636,17 @@
   "settings.agentRoles.errors.nameRequired": "請為此角色輸入名稱。",
   "settings.mcp.errors.nameRequired": "請為此伺服器輸入名稱。",
   "settings.projectGroups.wizard.details.membersRequired": "請至少新增一個資料夾或存放庫。",
-  "settings.projectGroups.wizard.details.nameRequired": "請為此專案輸入名稱。"
+  "settings.projectGroups.wizard.details.nameRequired": "請為此專案輸入名稱。",
+  "sessions.fileDiff.viewModeLabel": "檢視模式",
+  "sessions.fileDiff.viewModeDiff": "差異",
+  "sessions.fileDiff.viewModeFile": "檔案",
+  "settings.keyboardShortcuts.collapseSessionRange": "收合個別工作階段快捷鍵",
+  "settings.keyboardShortcuts.expandSessionRange": "展開個別工作階段快捷鍵",
+  "settings.keyboardShortcuts.switchToSessionRange": "切換到工作階段 {{range}}",
+  "settings.keyboardShortcuts.customRange": "自訂",
+  "settings.keyboardShortcuts.customRangeCount": "已自訂 {{count}} 項",
+  "settings.keyboardShortcuts.resetTooltip": "重設為預設值",
+  "settings.keyboardShortcuts.reset": "重設",
+  "sessions.status.settledToast": "工作階段已完成",
+  "sessions.status.archivedToast": "工作階段已封存"
 }

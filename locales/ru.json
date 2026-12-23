@@ -3671,6 +3671,8 @@
   "sessions.retryUpload": "Повторить загрузку",
   "sessions.route.loadingDescription": "Подготовка истории диалога.",
   "sessions.route.loadingTitle": "Загрузка сессии",
+  "sessions.route.reconnectingDescription": "Ожидание подключения к рабочему пространству перед загрузкой этой сессии.",
+  "sessions.route.reconnectingTitle": "Переподключение…",
   "sessions.scrollToLatest": "Прокрутить к последнему сообщению",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
@@ -9780,5 +9782,17 @@
   "settings.agentRoles.errors.nameRequired": "Укажите название роли.",
   "settings.mcp.errors.nameRequired": "Укажите название сервера.",
   "settings.projectGroups.wizard.details.membersRequired": "Добавьте хотя бы одну папку или репозиторий.",
-  "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта."
+  "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта.",
+  "sessions.fileDiff.viewModeLabel": "Режим просмотра",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "Файл",
+  "settings.keyboardShortcuts.collapseSessionRange": "Скрыть сочетания для отдельных сессий",
+  "settings.keyboardShortcuts.expandSessionRange": "Показать сочетания для отдельных сессий",
+  "settings.keyboardShortcuts.switchToSessionRange": "Переключиться на сессию {{range}}",
+  "settings.keyboardShortcuts.customRange": "Изменено",
+  "settings.keyboardShortcuts.customRangeCount": "Изменено: {{count}}",
+  "settings.keyboardShortcuts.resetTooltip": "Сбросить по умолчанию",
+  "settings.keyboardShortcuts.reset": "Сбросить",
+  "sessions.status.settledToast": "Сессия завершена",
+  "sessions.status.archivedToast": "Сессия архивирована"
 }

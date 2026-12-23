@@ -12,6 +12,8 @@ import {
   WINDOWS_CAPTION_PAD_CLASS,
 } from '../src/ui/window-drag-region';
 import { WebArchiveScreen } from '../src/components/archive/web-archive-screen';
+import { SessionAccessWait } from '../src/components/sessions/session-access-states';
+import { SessionNotFound } from '../src/components/sessions/session-not-found';
 import { TodayToolbar, type TodayToolbarSurface } from '../src/components/today/today-view';
 import { TodayColumnSash, TodayPinnedCard } from '../src/components/today/today-pinned-column';
 import { createTestI18n, withTestI18n } from './test-i18n';
@@ -40,6 +42,7 @@ describe('Today toolbar window chrome', () => {
     container = undefined;
     desktop.platform = 'darwin';
     desktop.fullscreen = false;
+    window.localStorage?.clear();
   });
 
   async function renderToolbar(surface: TodayToolbarSurface, collapsed: boolean) {
@@ -373,5 +376,77 @@ describe('Today toolbar window chrome', () => {
       (cls) => !expandedHeaderClasses.has(cls)
     );
     expect(addedHeaderClasses).toHaveLength(1);
+  });
+
+  it('keeps SessionNotFound sidebar toggle and history controls reachable when the sidebar is collapsed', async () => {
+    const store = createStore();
+    store.set(todayPinnedAtom, false);
+    store.set(sidebarCollapsedAtom, true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () =>
+      root?.render(
+        withTestI18n(
+          <Provider store={store}>
+            <SessionNotFound onBack={() => {}} />
+          </Provider>,
+          createTestI18n({ keyLabels: true })
+        )
+      )
+    );
+
+    const header = container.querySelector('[data-collapsed-sidebar-shell-header]')!;
+    expect(header).not.toBeNull();
+    expect(header.classList.contains(WINDOW_DRAG_REGION_CLASS)).toBe(true);
+    const buttons = [...header.querySelectorAll('button')];
+    expect(buttons.map((button) => button.getAttribute('aria-label'))).toEqual([
+      'commands.sidebar.toggle',
+      'commands.nav.back',
+      'commands.nav.forward',
+    ]);
+    for (const button of buttons) {
+      expect(clickable(button, header)).toBe(true);
+    }
+
+    // Clicking Toggle Sidebar expands the navigation sidebar and removes the collapsed header.
+    await act(async () => {
+      buttons[0]!.click();
+    });
+    expect(store.get(sidebarCollapsedAtom)).toBe(false);
+    expect(container.querySelector('[data-collapsed-sidebar-shell-header]')).toBeNull();
+
+    // When Today is pinned while the sidebar is collapsed, Today owns the left edge instead.
+    await act(async () => {
+      store.set(sidebarCollapsedAtom, true);
+      store.set(todayPinnedAtom, true);
+    });
+    expect(container.querySelector('[data-collapsed-sidebar-shell-header]')).toBeNull();
+  });
+
+  it('keeps the collapsed sidebar shell header mounted on session access wait states', async () => {
+    const store = createStore();
+    store.set(todayPinnedAtom, false);
+    store.set(sidebarCollapsedAtom, true);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () =>
+      root?.render(
+        withTestI18n(
+          <Provider store={store}>
+            <SessionAccessWait />
+          </Provider>,
+          createTestI18n({ keyLabels: true })
+        )
+      )
+    );
+
+    const header = container.querySelector('[data-collapsed-sidebar-shell-header]')!;
+    expect(header).not.toBeNull();
+    expect(header.querySelector('button[aria-label="commands.sidebar.toggle"]')).not.toBeNull();
+    expect(container.querySelector('[data-loading-placeholder-scope="content"]')).not.toBeNull();
   });
 });

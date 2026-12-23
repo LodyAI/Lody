@@ -2536,6 +2536,10 @@ pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
             "/workspace-bundle",
             post(crate::controls_ipc::handle_workspace_bundle),
         )
+        .route(
+            "/session-inbox-deliver",
+            post(crate::session_inbox_ipc::handle_session_inbox_deliver),
+        )
         .merge(crate::e2ee_pairing_ipc::routes())
         .layer(DefaultBodyLimit::disable())
         .with_state(shared)

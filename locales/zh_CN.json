@@ -3839,6 +3839,8 @@
   "sessions.retryUpload": "重试上传",
   "sessions.route.loadingDescription": "正在准备对话历史。",
   "sessions.route.loadingTitle": "正在加载会话",
+  "sessions.route.reconnectingDescription": "正在等待工作区连接恢复，随后将加载此会话。",
+  "sessions.route.reconnectingTitle": "正在重新连接…",
   "sessions.scrollToLatest": "回到底部",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
@@ -9630,5 +9632,17 @@
   "settings.agentRoles.errors.nameRequired": "请为该角色填写名称。",
   "settings.mcp.errors.nameRequired": "请为该服务器填写名称。",
   "settings.projectGroups.wizard.details.membersRequired": "请至少添加一个文件夹或仓库。",
-  "settings.projectGroups.wizard.details.nameRequired": "请为该项目填写名称。"
+  "settings.projectGroups.wizard.details.nameRequired": "请为该项目填写名称。",
+  "sessions.fileDiff.viewModeLabel": "视图模式",
+  "sessions.fileDiff.viewModeDiff": "差异",
+  "sessions.fileDiff.viewModeFile": "文件",
+  "settings.keyboardShortcuts.collapseSessionRange": "收起单个会话快捷键",
+  "settings.keyboardShortcuts.expandSessionRange": "展开单个会话快捷键",
+  "settings.keyboardShortcuts.switchToSessionRange": "切换到会话 {{range}}",
+  "settings.keyboardShortcuts.customRange": "自定义",
+  "settings.keyboardShortcuts.customRangeCount": "已自定义 {{count}} 项",
+  "settings.keyboardShortcuts.resetTooltip": "恢复默认",
+  "settings.keyboardShortcuts.reset": "恢复默认",
+  "sessions.status.settledToast": "会话已完成",
+  "sessions.status.archivedToast": "会话已归档"
 }

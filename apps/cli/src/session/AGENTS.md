@@ -65,8 +65,8 @@ and the isolation of Roost reads alongside authorization, execution, and handove
 - Gate LIST writes on user-entry sync (`turn-history-gate.ts`, 60s), including pre-open
   writes, never status/meta. Timeout preserves live metadata creation; disposal aborts it and releases waiters.
 - Goals obey [this contract](../../../../specs/session-goal-control.md).
-- Stop ends steer waits, not the owner fiber. Drain raw ACP or confirm termination before
-  reusing an Agent. If release fails, detach that Agent, return the turn slot and report
+- Stop ends steer and permission waits, preserving the owner fiber. Before Agent reuse,
+  drain raw ACP or confirm termination. On release failure, detach the Agent, return the slot and report
   bounded background cleanup; the next input creates a new ACP. [Inbox admission](../orchestration/AGENTS.md); execution IDs stay fixed.
   Assistant ids use `userTurnId`; `invocation` owns source/requester/config; steer replaces it.
 - Only dispatch producers publish `latestUserMsgId`, with history in `appendUserTurn`
