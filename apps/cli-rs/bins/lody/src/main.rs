@@ -1267,7 +1267,7 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
-                    let auto_svc: Arc<dyn ApplicationService> = Arc::clone(&runtime);
+                    let auto_svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
                     bridge.set_remote_automation_hook(Some(
                         lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
                     ));
