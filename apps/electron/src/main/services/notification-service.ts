@@ -1,6 +1,5 @@
 import { productWindows } from '../window-state'
 import { app, Notification, shell, type BrowserWindow } from 'electron'
-import { resolveProcessMainWindowRuntimePolicy } from '../window-runtime-policy'
 import type { DevicePairingNotificationLanguage } from '@lody/shared/electron-ipc'
 import { normalizeSupportedLanguage, type SupportedLanguage } from '@lody/shared/language'
 import type {
@@ -52,23 +51,15 @@ const DEVICE_PAIRING_COPY: Record<SupportedLanguage, { title: string; body: stri
   }
 }
 
-function focusWindow(window: BrowserWindow): void {
-  if (!resolveProcessMainWindowRuntimePolicy(app.isPackaged).showWhenReady) {
-    return
-  }
-  if (window.isMinimized()) {
-    window.restore()
-  }
-  if (!window.isVisible()) {
-    window.show()
-  }
-  window.focus()
-}
-
 export class NotificationService {
   private readonly activeNotifications = new Set<Notification>()
 
-  constructor(private readonly getMainWindow: () => BrowserWindow | null) {}
+  constructor(
+    private readonly getTargetWindow: (options?: {
+      workspaceSlug?: string | null
+    }) => BrowserWindow | null,
+    private readonly focusTargetWindow: (window: BrowserWindow) => void
+  ) {}
 
   private readonly permissionHost = {
     platform: process.platform,
@@ -137,8 +128,8 @@ export class NotificationService {
       silent: true
     })
     notification.on('click', () => {
-      const window = this.getMainWindow()
-      if (window && !window.isDestroyed()) focusWindow(window)
+      const window = this.getTargetWindow()
+      if (window && !window.isDestroyed()) this.focusTargetWindow(window)
     })
     return showNativeNotification(notification, this.activeNotifications)
   }
@@ -165,13 +156,13 @@ export class NotificationService {
     })
 
     notification.on('click', () => {
-      const mainWindow = this.getMainWindow()
-      if (!mainWindow || mainWindow.isDestroyed()) {
+      const targetWindow = this.getTargetWindow({ workspaceSlug: input.workspaceSlug })
+      if (!targetWindow || targetWindow.isDestroyed()) {
         return
       }
 
-      focusWindow(mainWindow)
-      const contents = mainWindow.webContents
+      this.focusTargetWindow(targetWindow)
+      const contents = targetWindow.webContents
       if (!contents || contents.isDestroyed()) {
         return
       }

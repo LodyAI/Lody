@@ -34,8 +34,8 @@ than successful empty answers or implicit approval.
 
 ## Limits and evidence
 
-SDK 1.3's legacy AgentSideConnection cannot cancel an individual outgoing form
-request. A tool abort releases the adapter waiter but the host may retain the
+The adapter's legacy AgentSideConnection path does not cancel an individual
+outgoing form request. A tool abort releases the adapter waiter but the host may retain the
 already-sent card until dismissal or turn cancellation. This revision does not
 promise immediate card removal for independent tool aborts.
 

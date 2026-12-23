@@ -1,106 +1,172 @@
 ---
-title: 'Sesiones'
-description: 'Comprende las sesiones de Lody, incluida la configuración, bifurcación, chats laterales, selección de repositorio y modelo, listas de sesiones, pestañas, archivado, restauración y eliminación.'
+title: "Sesiones y pestañas"
+description: "Domina el ciclo de vida completo de una sesión en Lody: valores predeterminados del compositor, bifurcación, pestañas, paneles laterales, ventanas independientes, cambio de agente a mitad de sesión, vistas de estado, búsqueda en sesión, exportación a Markdown y archivado."
 ---
 
-# Sesiones
+# Sesiones y pestañas
 
-Una sesión es el concepto más fundamental en Lody. Inicias una nueva sesión desde el compositor de la página de inicio. Esto equivale a una conversación en Claude Code / Codex CLI.
+Una **Sesión** es una unidad de trabajo enfocada en Lody: una conversación en vivo sincronizada entre escritorio, web y móvil, acompañada de sus pestañas, diffs por ronda, vistas previas y un [Git worktree](/es/docs/worktrees) aislado opcional.
 
-Antes de comenzar, puedes configurar la sesión mediante los menús alrededor del compositor:
+## Iniciar una sesión y recordar valores predeterminados
 
-- repositorio y rama
-- configuración del agente
-- modelo
-- alcance de permisos
+Inicia una nueva sesión desde el compositor de inicio eligiendo cuatro ajustes alrededor del cuadro de texto:
 
-Lody inicia la sesión según estas selecciones.
+- **Máquina y Proyecto / Repositorio:** máquina de destino, carpeta local o repositorio Git, rama base y si deseas aislarla en un [Worktree](/es/docs/worktrees).
+- **Proveedor de IA o Rol de agente:** configuración de entorno de ejecución o [preajuste `@role`](/es/docs/agent-roles) guardado.
+- **Modelo:** modelo activo para el proveedor seleccionado.
+- **Alcance de permisos:** nivel de autonomía del agente (`Ask`, `Plan` o `Agent (full access)`).
 
-Una sesión también puede contener múltiples pestañas: el chat principal, los chats secundarios, las vistas previas de archivos y las vistas de diferencias (diffs) pueden permanecer dentro de la misma sesión. Si quieres seguir chateando mientras lees código o dividir una tarea en varios hilos de revisión, consulta [Pestañas de sesión](/es/docs/session-tabs).
+Cada nueva sesión recuerda automáticamente el último modelo y permiso que usaste con ese proveedor, incluidos los cambios hechos dentro de otra conversación. Si prefieres fijar un permiso inicial uniforme para todas las sesiones nuevas, abre el menú de permisos y elige **Usar en conversaciones nuevas** (o configura **Permiso predeterminado** en **Configuración → Proveedores de IA**). Esa preferencia se sincroniza en todos tus dispositivos.
 
-Para invitar a un compañero de equipo a una sesión existente para que continúe la misma conversación, los diffs y el worktree, consulta [Compartir una sesión de agente de programación](/es/docs/session-handoff). Bifurcar, como se describe a continuación, inicia una nueva sesión para ti; no añade a nadie a la sesión original.
+## Elegir el modo de bifurcación o multisuperficie adecuado
+
+Lody ofrece varias formas de ramificar trabajo, añadir vistas paralelas o incorporar a otra persona. Elige la que mejor encaje con lo que necesitas:
+
+| Modo | ¿Conserva el historial? | ¿Comparte archivos / worktree? | Ideal para |
+| --- | --- | --- | --- |
+| **Bifurcar en una nueva pestaña** | Sí (hasta esa respuesta) | Sí (mismos cambios sin confirmar) | Probar un prompt alternativo o seguimiento sobre las ediciones actuales |
+| **Bifurcar en un nuevo worktree** | Sí (hasta esa respuesta) | No (worktree limpio desde `HEAD`) | Explorar una implementación divergente sin tocar los archivos actuales |
+| **Editar en una pestaña nueva** | Sí (hasta la respuesta anterior) | Sí (mismos archivos actuales) | Reescribir un prompt anterior manteniendo intacto el hilo original |
+| **Chat secundario (Side Chat)** | Sí (última respuesta elegible) | Sí (mismo directorio) | Hacer una pregunta rápida de revisión o explicación junto al chat principal |
+| **Pestaña de chat hija (`+`)** | Conversación nueva | Sí (mismo worktree y archivos) | Ejecutar un segundo Rol de agente (p. ej., revisor) sobre las ediciones actuales |
+| **Cambiar agente en el sitio** | Reproducción acotada en el mismo hilo | Sí (misma sesión y archivos) | Continuar un hilo en otro proveedor cuando se agota la cuota |
+| **[Traspaso en vivo](/es/docs/session-handoff)** | Misma sesión en vivo | Mismo worktree y diffs en vivo | Traer a un compañero a la misma sesión exacta sin copiarla |
 
 ## Bifurcar una sesión
 
-Cuando tu Agente admite la bifurcación nativa de sesiones, la última respuesta completada del Agente muestra un botón **Fork session** debajo de la respuesta. Bifurcar crea una nueva sesión con el historial de la conversación hasta esa respuesta y te permite continuar en una dirección distinta sin modificar la sesión original.
+Cuando el agente activo admite bifurcación nativa de sesiones, la última respuesta completada del agente muestra la acción **Fork session**. Bifurcar crea una rama de la conversación hasta esa respuesta para que puedas explorar otra dirección sin modificar el hilo original.
 
-Codex y Claude Code también pueden bifurcar desde una respuesta completada anterior del Agente.
+- **Bifurcar desde un turno anterior:** **Claude Code** y **Codex** también permiten bifurcar desde cualquier respuesta completada anterior del agente, no solo desde la última.
+- **Espacio de trabajo actual vs. Nuevo worktree:** En sesiones respaldadas por Git que anuncian compatibilidad con bifurcación de worktrees, **Fork session** ofrece dos destinos:
+  - **Bifurcar en una nueva pestaña:** abre una nueva pestaña que comparte el mismo directorio y los cambios sin confirmar de la sesión de origen.
+  - **Bifurcar en un nuevo worktree:** crea una sesión independiente en un worktree limpio obtenido desde el último `HEAD` confirmado (los archivos sin confirmar o sin seguimiento permanecen en la sesión de origen).
+  - Si no se ofrece **Bifurcar en un nuevo worktree**, la bifurcación se mantiene en el espacio de trabajo actual. El Chat secundario siempre usa el espacio de trabajo compartido.
+- **Editar en una pestaña nueva:** En un prompt anterior de texto plano que hayas enviado, abre el menú de bifurcación y elige **Editar en una pestaña nueva** cuando esté disponible. La pestaña nueva conserva el historial hasta la respuesta previa y precarga tu prompt como borrador editable; al enviar, el hilo original queda intacto mientras ambas pestañas comparten los archivos actuales.
 
-En una sesión respaldada por Git que anuncia compatibilidad con bifurcación de worktrees, **Fork session** ofrece dos destinos:
+## Pestañas de sesión, paneles laterales y ventanas independientes
 
-- **Current workspace** — una nueva pestaña que comparte archivos y cambios sin confirmar con el origen
-- **New worktree** — una nueva sesión independiente a partir del último `HEAD` confirmado; los archivos sin confirmar y sin seguimiento permanecen en el origen
+Una misma sesión puede albergar múltiples superficies colaborativas alrededor de un mismo directorio de trabajo compartido.
 
-Si no se ofrece **New worktree**, la bifurcación permanece en el espacio de trabajo actual. Side Chat siempre utiliza la ruta de directorio compartido.
+### Pestañas de chat hijas
 
-La bifurcación solo está disponible cuando el Agente activo informa compatibilidad nativa con ella.
+Haz clic en `+` en la barra de pestañas de la sesión para abrir una nueva **pestaña de chat hija**:
 
-Abre el menú de bifurcación de uno de tus mensajes anteriores de texto sin formato y elige **Editar en una pestaña nueva** si está disponible. La pestaña incluye la conversación hasta la respuesta anterior completada y deja tu mensaje como borrador. Edítalo y envíalo cuando quieras. La conversación original conserva los mensajes posteriores. Ambas pestañas comparten los mismos archivos. Al abrir la nueva pestaña se conservan los cambios que ya hayas hecho en ellos.
+1. El borrador hereda la máquina, el proyecto/repositorio, la rama, el proveedor, el modelo y los permisos predeterminados de la sesión principal.
+2. Antes de enviar, puedes cambiar a cualquier [Rol de agente](/es/docs/agent-roles) vinculado a esa máquina, lo que permite que **distintos agentes compartan el mismo espacio de trabajo** (por ejemplo, Codex implementando en la pestaña principal mientras Claude revisa el diff sin confirmar en una pestaña hija).
+3. Al enviar se crea una sesión hija con su propio historial de conversación independiente. Haz doble clic en el título de cualquier pestaña para renombrarla o arrastra las pestañas para reordenarlas.
 
-## Barra lateral derecha: Browser y Side Chat
+Cerrar una pestaña principal o hija se refleja en todo el espacio de trabajo y **no** detiene al agente en ejecución, ni archiva la sesión ni elimina su worktree. Usa el botón **Historial** de las pestañas para reabrir pestañas cerradas (o archivadas) en cualquier momento; reabrir una pestaña archivada también la restaura del archivo.
 
-La barra lateral derecha permite mantener herramientas junto a la conversación principal. Abre **Browser** desde la barra de herramientas de la sesión para navegar por una página, o usa el menú `+` de la barra lateral para añadir paneles.
+### Pestañas de archivos y diffs
 
-**Side Chat** crea una bifurcación de la última respuesta elegible del Agente y la abre como un chat separado en la barra lateral derecha. Resulta útil para hacer una pregunta de seguimiento o de revisión mientras mantienes la sesión principal intacta. Puedes crear más de un Side Chat, cambiar entre ellos en la barra lateral y cerrar cualquiera con su botón `X` cuando ya no lo necesites. Side Chat está disponible cuando el Agente activo admite la bifurcación nativa de sesiones.
+Al hacer clic en una ruta de archivo del chat, un archivo en un diff por ronda o una entrada en la barra lateral de **Archivos** / **Cambios**, se abre una pestaña de visor. En escritorio, las pestañas de visor forman una vista dividida (chat a la izquierda, código/diff a la derecha); en móvil se abren enfocadas para facilitar la lectura.
 
-Consulta [Vista previa de Lody](/es/docs/preview) para obtener detalles sobre las URL y el acceso a puertos remotos.
+### Paneles laterales derechos: Chat secundario, Navegador y Simulador
 
-## Lista de sesiones
+Mantén herramientas auxiliares acopladas junto a tu conversación mediante la barra de herramientas de la sesión o el botón `+` del panel derecho:
 
-La barra lateral izquierda muestra las conversaciones de los chats, los worktrees de GitHub y los proyectos locales. En el filtro puedes elegir **Proyecto**, **Estado** o **Actualizado**.
+- **Chat secundario (Side Chat):** bifurca la última respuesta elegible del agente en el panel derecho para seguimientos rápidos o revisión de código sin salir del hilo principal. Puedes mantener varios chats secundarios abiertos y cerrar cualquier pestaña con `×`.
+- **Navegador y Simulador (multiinstancia y vista dividida):** abre varias instancias de **Navegador** o **Simulador** lado a lado en el panel derecho, arrastra el divisor para ver dos pestañas del panel lateral simultáneamente o **desacopla** un panel lateral en su propia ventana flotante en escritorio. Consulta [Lody Preview](/es/docs/preview) para URLs y acceso a puertos remotos.
 
-En el escritorio, pasa el cursor sobre el título de una sección y elige **…** → **Marcar todo como leído**. Esto incluye las conversaciones contraídas de esa sección que coincidan con los filtros actuales. En **Resuelto**, elige **…** → **Archivar** para archivar las conversaciones marcadas como resueltas hace más de 30 días, hace más de 7 días o todas las de la sección.
+### Ventanas independientes
 
-Cada sesión incluye un título semántico generado por IA y su estado actual. Pasa el cursor sobre una sesión para ver su repositorio, rama, estado del pull request y cambios de líneas respecto a la rama base en la tarjeta de información de la sesión.
+En escritorio, pulsa **`Cmd/Ctrl+Clic`** sobre cualquier sesión en la barra lateral —o haz clic derecho y elige **Abrir en una ventana nueva**— para sacar esa conversación a una ventana independiente. Esto te permite mantener varias sesiones, diffs o paneles laterales desacoplados visibles en varios monitores. En web, la misma acción abre la sesión en una nueva pestaña del navegador.
+
+## Cambiar de agente a mitad de sesión
+
+En máquinas compatibles, puedes cambiar a otro agente directamente desde el menú de configuración de ejecución del compositor dentro de una sesión existente — útil cuando se agota la cuota de un proveedor o quieres una segunda opinión en el mismo hilo.
+
+Seleccionar otro agente deja preparado el cambio en el compositor y entra en vigor cuando envías el siguiente mensaje. Volver al agente anterior o hacer clic en **Revertir** antes de enviar deja intacta la sesión activa. En iOS y Android, toca el icono del agente en el compositor para elegir otro agente en el mismo ordenador, y toca el icono de advertencia para revisar o deshacer el cambio preparado.
+
+<Callout type="warn" title="Compensaciones al cambiar de agente en la misma sesión">
+  Cambiar de agente a mitad de sesión inicia un nuevo entorno nativo en el agente de destino:
+
+  - **Reinicio de la caché de prompts:** El nuevo proveedor no puede reutilizar la caché de prompts anterior, por lo que el primer turno tras el cambio puede ser más lento o consumir más tokens de entrada.
+  - **Reproducción acotada del historial:** Lody reproduce el contexto previo de la conversación dentro de un límite presupuestado (los hilos largos pueden omitir turnos anteriores y se omiten los bloques de pensamiento extendido).
+  - **Estado de ejecución nuevo:** La selección de modelo, los comandos slash nativos del agente y los permisos de ejecución se restablecen a los valores predeterminados del agente de destino.
+
+  Para preservar un historial coherente a través de la frontera del cambio, se deshabilita editar/reenviar o bifurcar nativamente desde turnos anteriores a un cambio de agente.
+</Callout>
+
+## Vistas de la barra lateral y organización por estado
+
+La barra lateral izquierda muestra sesiones de chats, proyectos locales, GitHub y GitLab. Pasa el cursor por cualquier fila para inspeccionar su repositorio, rama, insignia de PR/MR, estado de CI y conteo de líneas del diff en la tarjeta emergente; haz clic derecho para acciones rápidas (renombrar, fijar, mover a sección, posponer, archivar, copiar URL, copiar rama o abrir en ventana nueva).
 
 <SessionListPreview locale="es" />
 
-Pasa el cursor sobre la fila de un repositorio y usa el controlador de arrastre a la derecha para reordenar los grupos de repositorios.
+Cambia entre tres organizaciones de la barra lateral:
 
-## Acciones de sesión
+- **Por proyecto:** agrupa las sesiones por repositorio o carpeta local. Pasa el cursor sobre el encabezado de un grupo de repositorio y arrastra su tirador para reordenar los grupos.
+- **Por actualización:** lista cronológica plana ordenada por actividad más reciente.
+- **Por estado:** clasificación orientada a la acción dividida en cuatro secciones:
+  - **Fijadas y secciones fijadas personalizadas:** fija hilos prioritarios arriba y crea grupos personalizados con nombre (**Nueva sección…**) para organizar líneas de trabajo (por ejemplo, `Lanzamiento`, `Revisiones` o `Esperando CI`). Arrastra sesiones entre secciones u oculta las secciones que no necesites ahora.
+  - **En foco (Focus):** todas las conversaciones que no has fijado, pospuesto, marcado como resueltas ni archivado. La inactividad por sí sola nunca saca una de aquí.
+  - **Más tarde (Later):** sesiones pospuestas que se ocultan de **En foco** hasta que vuelvan a vencer. Haz clic derecho en una sesión → **Más tarde** y elige un preajuste —**1h**, **3h**, **Mañana por la mañana**, **Próxima semana** o **Personalizado**— y la sesión volverá automáticamente a **En foco** al vencer el temporizador.
+  - **Resueltas (Settled):** conversaciones finalizadas. Pasa el cursor por el encabezado de la sección y abre **…** para **Marcar todo como leído** (respetando los filtros actuales, incluidos elementos contraídos) o **Archivar** en lote sesiones resueltas hace más de 30 días, hace más de 7 días o todas las de la sección.
 
-Haz clic derecho sobre una sesión en la barra lateral para abrir su menú contextual. Desde allí puedes cambiar el nombre, fijar, archivar, copiar la URL de la sesión o copiar el nombre de la rama actual.
+## Buscar en la sesión y Copiar / Compartir
 
-Las sesiones fijadas permanecen en la parte superior de su lista para que el trabajo importante o de larga duración sea fácil de encontrar. En la aplicación web, haz clic central o Cmd/Ctrl+clic en una tarea de la barra lateral para abrirla en una nueva pestaña del navegador.
+### Buscar en la sesión
 
-La barra de acciones de la conversación y los controles de información de la sesión agrupan las acciones relevantes para la tarea actual, incluidas las acciones de proyecto, rama, vista previa, pull request y cambios de código cuando están disponibles. Esto mantiene las acciones habituales de GitHub y del proyecto junto a la conversación en lugar de requerir una vista separada.
+Localiza texto dentro de conversaciones largas sin salir del compositor:
 
-Al compartir mensajes como imagen, elige el diseño **Chat** o **Publicación**. En **Ancho del PNG**, introduce un número entero de píxeles para cambiar el tamaño de la copia o descarga sin alterar los saltos de línea. Deja el campo vacío para usar el tamaño automático.
+- **Escritorio:** pulsa `Cmd+F` (macOS) o `Ctrl+F` (Windows/Linux).
+- **Web:** pulsa `Cmd+Alt+F` (macOS) o `Ctrl+Alt+F` (Windows/Linux) para mantener intacta la búsqueda del navegador.
+- **Cualquier cliente:** abre la paleta de comandos (`Cmd/Ctrl+K`) y ejecuta **Buscar en la sesión**, elige **Buscar en la sesión** desde el menú `…` de la sesión o invócalo desde el [Centro de comandos `/`](/es/docs/slash-commands).
 
-## Sesión rápida en escritorio
+Usa `Enter` / `Shift+Enter` para recorrer coincidencias (Lody expande automáticamente los grupos de trabajo contraídos o tarjetas de pensamiento que contengan la coincidencia activa), y pulsa `Esc` una vez para limpiar o dos veces para cerrar.
 
-Presiona `Cmd/Ctrl+Shift+N` para abrir la ventana independiente de Sesión rápida. Este es un atajo de escritorio a nivel del sistema, por lo que funciona incluso cuando Lody no tiene el foco. Usa el compositor compacto para elegir un proyecto, un agente y un modelo, y luego inicia la sesión sin abrir primero la ventana principal.
+A diferencia de la búsqueda global de navegación (`Cmd/Ctrl+K`, que busca títulos de sesiones, proyectos y ramas), **Buscar en la sesión** busca en el texto de la conversación del hilo abierto:
 
-El atajo se puede cambiar en **Settings** -> **Preferences** -> **Keyboard shortcuts**. Consulta [Paleta de comandos y atajos de teclado](/es/docs/keyboard-shortcuts).
+| Estado | Contenido dentro de la sesión |
+| --- | --- |
+| ✅ Indexado | Tus mensajes, respuestas del agente, bloques de pensamiento, planes propuestos (incluido texto dentro de grupos de trabajo contraídos) y rutas de archivos o código escritos directamente en prosa |
+| ❌ Excluido | Títulos/rutas/cargas JSON de llamadas a herramientas, comandos y salida de terminal, diffs de código, listas estructuradas de planes, objetivos (goals) y salida de scripts de worktree |
 
-## Abrir el espacio de trabajo en un editor
+Para buscar archivos o código fuente en todo el repositorio, usa el [Árbol de archivos y búsqueda de código](/es/docs/file-list).
 
-En el encabezado de la sesión de escritorio, usa **Open in** para abrir el worktree actual o el directorio del proyecto. Los lanzadores integrados incluyen editores compatibles como VS Code, Xcode y Sublime Text.
+### Copiar y compartir
 
-En **Settings** -> **Preferences** -> **This computer** -> **Open with**, puedes elegir el lanzador predeterminado o añadir un comando de shell personalizado. Las plantillas personalizadas deben usar `{path}` como argumento para la carpeta de la sesión y se almacenan únicamente en el escritorio actual.
+- **Copiar (mensaje individual):** haz clic en el icono **Copiar** debajo de cualquier burbuja de mensaje para copiar ese mensaje concreto.
+- **Copiar contexto como Markdown:** abre el menú de bifurcación/contexto de una respuesta completada y elige **Copiar contexto como Markdown** para copiar el historial de la conversación hasta ese punto.
+- **Copiar como Markdown (sesión completa):** abre el menú `…` de la sesión → **Copiar** → **Copiar como Markdown** (o ejecuta `/copy-markdown`). En hilos largos, Lody recorta automáticamente detalles extensos de llamadas a herramientas, bloques de pensamiento, salida de terminal o resultados largos para ajustarse a un presupuesto práctico de tokens y muestra un aviso indicando exactamente qué se recortó.
+- **Copiar URL / Copiar rama / Copiar ruta del espacio de trabajo:** disponibles desde el menú `…` de la sesión o el menú contextual de la barra lateral para compartir rápido o pasar a la terminal.
+- **Compartir como imagen:** elige **Compartir como imagen…** en el menú de la sesión, selecciona los mensajes a incluir, escoge diseño **Chat** o **Publicación**, elige un fondo y opcionalmente define un **ancho PNG** entero (escala la resolución de exportación/copiado sin alterar los saltos de línea; déjalo vacío para automático).
 
-Al abrir un proyecto que ya está abierto en el editor, se enfoca la ventana existente en lugar de abrir una nueva (por ejemplo, en Zed).
+<Callout type="info" title="Instantánea estática vs. colaboración en vivo">
+  Copiar Markdown, exportar un PNG o pegar la URL de una sesión comparte una instantánea o un enlace: **no** concede acceso al espacio de trabajo ni invita a nadie al turno en vivo del agente. Para colaborar en el mismo hilo y worktree, consulta [Compartir y traspasar una sesión](/es/docs/session-handoff) y [Enlace compartido vs. traspaso en vivo](/es/docs/compare/share-link-vs-live-handoff).
+</Callout>
 
-## Archivar sesiones
+## Abrir en editor
 
-Pasa el cursor sobre una sesión en la lista (o tócala en dispositivos móviles) para mostrar el botón de archivar en la esquina inferior derecha. Haz clic en él para archivar la sesión.
+<SessionActionSpotlightPreview locale="es" target="open-in" />
 
-Las sesiones archivadas pasan a la lista de archivo y conservan su historial de conversación. La máquina propietaria puede recuperar un directorio de worktree gestionado por Lody antes de su eliminación permanente, conservando la rama local y confirmando primero los cambios pendientes no ignorados. Los archivos ignorados pueden descartarse y un script de limpieza puede modificar archivos antes de la copia de seguridad. Guarda los archivos necesarios fuera del worktree antes de archivar. Consulta [Retención y recuperación de worktrees](/es/docs/worktrees#limpieza-automática) para conocer los plazos, los requisitos de recuperación y los límites de protección. Las sesiones que se ejecutan directamente en un directorio de proyecto local no ven eliminado ese directorio por la limpieza de worktrees gestionados.
+En el encabezado de la sesión de escritorio, haz clic en **Abrir en** para abrir el worktree actual o la carpeta del proyecto local en tu editor. Los lanzadores integrados son compatibles con **VS Code**, **Zed**, **Xcode**, **Sublime Text** y otros editores de escritorio detectados, enfocando una ventana existente cuando esa carpeta ya está abierta (por ejemplo, en Zed).
 
-## Desarchivar sesiones
+Configura tu lanzador predeterminado o añade una plantilla personalizada de comando shell en **Configuración → Preferencias → Este ordenador**. Las plantillas personalizadas deben incluir `{path}` como marcador de posición de la carpeta y se almacenan localmente en ese ordenador.
 
-En la esquina inferior derecha de la barra lateral izquierda, haz clic en el botón de la lista de archivo para abrir las sesiones archivadas. Usa la búsqueda y el ordenamiento para encontrar una sesión y luego haz clic en su botón de restaurar para devolverla a la lista activa y seguir chateando en cualquier momento.
+## Archivar, restaurar y eliminar
 
-<img src="/_docs-assets/cancel-archive.png" alt="" />
+Cuando una tarea termina, limpia tu barra lateral manteniendo el control total sobre la recuperación:
 
-## Eliminar sesiones
+- **Archivar:** pasa el cursor por una sesión en la barra lateral (o toca en móvil) y haz clic en el botón de archivar. Las sesiones archivadas salen de la lista activa preservando el historial completo de la conversación. La máquina propietaria puede entonces recuperar el [directorio worktree](/es/docs/worktrees#limpieza-automática) gestionado por Lody tras confirmar localmente los cambios no ignorados (los directorios originales de proyectos locales nunca se borran).
+- **Restaurar (Desarchivar):** haz clic en el botón de Archivo en la esquina inferior derecha de la barra lateral izquierda, busca u ordena sesiones archivadas y haz clic en **Restaurar** para devolver una sesión a tu lista activa. Al continuar una sesión restaurada se recrea su worktree a partir de la rama local conservada y se vuelve a ejecutar el script de configuración.
+- **Eliminar permanentemente:** dentro de la vista de Archivo, haz clic en el icono de eliminar junto a una sesión para borrar permanentemente la conversación y su historial (no se puede deshacer). Cualquier rama local de Git y sus commits siguen conservándose bajo las [reglas de limpieza de worktrees](/es/docs/worktrees#limpieza-automática). En chats sin proyecto, la eliminación borra permanentemente la carpeta gestionada por Lody del chat y todos los archivos en su interior sin copia de seguridad.
+- **Restaurar y eliminar en lote:** pasa el cursor sobre una fila archivada y marca su casilla para entrar en modo de selección múltiple, selecciona más filas y usa los controles por lote de la esquina superior derecha para restaurarlas o eliminarlas juntas.
 
-En la esquina inferior derecha de la barra lateral izquierda, haz clic en el botón de la lista de archivo para abrir las sesiones archivadas. Haz clic en el botón de eliminar junto a una sesión para borrarla de forma permanente junto con su historial de conversación. Esta acción no se puede deshacer. Cualquier worktree gestionado restante sigue siendo elegible para limpieza según la [misma regla de respaldo](/es/docs/worktrees#limpieza-automática); la rama Git local y los commits se conservan.
+## Siguiente paso
 
-En el caso de sesiones sin ningún proyecto seleccionado, la eliminación también borra el directorio de trabajo de chat gestionado por Lody y todos los archivos que contiene, sin copia de seguridad ni recuperación; el archivado solo recupera directorios vacíos.
-
-<img src="/_docs-assets/delete-archive.png" alt="" />
-
-## Restauración y eliminación masivas
-
-Pasa el cursor sobre una conversación y haz clic en la casilla de verificación al principio para entrar en el modo de selección múltiple. Luego haz clic en más acciones para la selección por lotes y elige restaurar o eliminar de forma masiva desde los controles de la esquina superior derecha.
+<Cards>
+  <Card href="/es/docs/worktrees" title="Worktrees">
+    Comprende los checkouts aislados por sesión, los scripts de configuración y las reglas de limpieza automática.
+  </Card>
+  <Card href="/es/docs/session-handoff" title="Compartir y traspasar una sesión">
+    Invita a un compañero a la misma conversación en vivo, vista de diffs y worktree.
+  </Card>
+  <Card href="/es/docs/slash-commands" title="Centro de comandos /">
+    Cambia modelos, roles, servidores MCP y acciones de sesión directamente desde el compositor.
+  </Card>
+  <Card href="/es/docs/preview" title="Vista previa de navegador y simulador">
+    Previsualiza aplicaciones web locales y remotas o simuladores móviles justo al lado de tu chat.
+  </Card>
+</Cards>

@@ -6,7 +6,10 @@ import { useTranslation } from 'react-i18next';
 import {
   getDeviceTimeZone,
   getServerNow,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsProtocolCapability,
   machineSupportsScheduledMessagesProtocol,
+  requiredSchedulesProtocolVersion,
   scheduledMessagePrompt,
   type MachineMeta,
   type SessionMeta,
@@ -35,24 +38,37 @@ import { toast } from '@/lib/toast';
 import {
   SCHEDULED_MESSAGE_POLICY,
   prepareScheduledMessage,
+  repeatingMessageDraft,
   saveScheduledMessage,
   scheduledAttachmentProgress,
 } from './scheduled-message-write';
+import {
+  parseScheduledRepeat,
+  scheduledSendTrigger,
+  type ScheduledSendTime,
+} from './scheduled-message-repeat';
 
 const PREFIX = 'lody:scheduledMessageDraft:';
-type Draft = { at: string; scheduleId: string; activationId: string; activityId: string };
+type Draft = ScheduledSendTime & { scheduleId: string; activationId: string; activityId: string };
 function read(key: string): Draft | null {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(key) ?? 'null');
     if (!raw || typeof raw !== 'object') return null;
     const value = raw as Partial<Draft>;
-    return typeof value.at === 'string' &&
-      Number.isFinite(Date.parse(value.at)) &&
-      typeof value.scheduleId === 'string' &&
-      typeof value.activationId === 'string' &&
-      typeof value.activityId === 'string'
-      ? (value as Draft)
-      : null;
+    if (
+      typeof value.at !== 'string' ||
+      !Number.isFinite(Date.parse(value.at)) ||
+      typeof value.scheduleId !== 'string' ||
+      typeof value.activationId !== 'string' ||
+      typeof value.activityId !== 'string'
+    )
+      return null;
+    const { at, scheduleId, activationId, activityId } = value;
+    const base = { at, scheduleId, activationId, activityId };
+    if (value.repeat === undefined) return base;
+    // A repeating draft must never degrade into a single send.
+    const repeat = parseScheduledRepeat(value.repeat);
+    return repeat ? { ...base, repeat } : null;
   } catch {
     return null;
   }
@@ -161,18 +177,20 @@ export function useScheduledMessageDraft(
     featureUnavailable: !!featureReason,
     disabledReason,
     at: draft?.at ?? null,
+    repeat: draft?.repeat,
+    targetIsCloudMachine: isHostedCloudMachineTarget({
+      machine,
+      workspaceId: runtime?.workspaceId,
+      cloudMachinesById,
+    }),
     timeZone: getDeviceTimeZone(machine?.timeZone),
-    apply: (at: string) =>
-      setDraft(
-        draft
-          ? { ...draft, at }
-          : {
-              at,
-              scheduleId: crypto.randomUUID(),
-              activationId: crypto.randomUUID(),
-              activityId: crypto.randomUUID(),
-            }
-      ),
+    apply: (time: ScheduledSendTime) =>
+      setDraft({
+        ...time,
+        scheduleId: draft?.scheduleId ?? crypto.randomUUID(),
+        activationId: draft?.activationId ?? crypto.randomUUID(),
+        activityId: draft?.activityId ?? crypto.randomUUID(),
+      }),
     cancel: () => setDraft(null),
   };
 }
@@ -201,8 +219,8 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
     pickerOpen: pickerKey === key,
     openPicker: () => setPickerKey(key),
     closePicker: () => setPickerKey(null),
-    apply: (at: string) => {
-      shared.apply(at);
+    apply: (time: ScheduledSendTime) => {
+      shared.apply(time);
       setPickerKey(null);
     },
     cancel: () => {
@@ -228,6 +246,25 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
         toast.error(disabledReason ?? t('scheduledMessage.saveError'));
         return false;
       }
+      const repeating = draft.repeat ? repeatingMessageDraft(args) : null;
+      if (draft.repeat && !repeating) {
+        toast.error(t('scheduledMessage.repeatTextOnly'));
+        return false;
+      }
+      if (
+        repeating &&
+        !machineSupportsProtocolCapability(
+          machine,
+          MACHINE_PROTOCOL_CAPABILITIES.schedules,
+          requiredSchedulesProtocolVersion({
+            hasMcpServers: repeating.mcpServerIds !== undefined,
+            hasAgentRole: repeating.agent.agentRole !== undefined,
+          })
+        )
+      ) {
+        toast.error(t('scheduledMessage.upgrade'));
+        return false;
+      }
       const owned = owner.current;
       shared.setSaving(true);
       try {
@@ -246,28 +283,37 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
             );
             return receipt?.ready ? { ...item, ready: receipt.ready } : item;
           });
-          const message = await prepareScheduledMessage({
-            scheduleId: draft.scheduleId,
-            runtime,
-            sessionId: session.id,
-            machineId: session.machineId as MachineId,
-            actorId: user.id,
-            ...args,
-            attachments,
-            token,
-            localMachineId,
-            signal,
-            onAttachments: (next) => {
-              prepared.current = { key, attachments: next };
-              if (owner.current === owned) setProgress(scheduledAttachmentProgress(next));
-            },
-          });
+          const message = repeating
+            ? undefined
+            : await prepareScheduledMessage({
+                scheduleId: draft.scheduleId,
+                runtime,
+                sessionId: session.id,
+                machineId: session.machineId as MachineId,
+                actorId: user.id,
+                ...args,
+                attachments,
+                token,
+                localMachineId,
+                signal,
+                onAttachments: (next) => {
+                  prepared.current = { key, attachments: next };
+                  if (owner.current === owned) setProgress(scheduledAttachmentProgress(next));
+                },
+              });
           signal.throwIfAborted();
-          const prompt = scheduledMessagePrompt(message);
+          const content = repeating ?? {
+            prompt: scheduledMessagePrompt(message!),
+            message,
+            agent: args.agent,
+          };
           const savedWorkspaceId = runtime.workspaceId;
           const isEncrypted = runtime.contentMode === 'e2ee';
-          const trigger = { kind: 'once' as const, at: draft.at };
-          const activeFrom = Date.parse(draft.at);
+          const trigger = scheduledSendTrigger(draft.at, draft.repeat);
+          const now = getServerNow();
+          // The repository's own activation floor: the slot itself for a single
+          // message, the moment of saving for a repeating one.
+          const activeFrom = repeating ? now : Date.parse(draft.at);
           const didSyncAlarm = !isEncrypted
             ? await syncUpsertScheduleAlarm({
                 workspaceId: savedWorkspaceId,
@@ -284,16 +330,19 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
             await saveScheduledMessage({
               runtime,
               actorId: user.id,
-              ...draft,
+              scheduleId: draft.scheduleId,
+              activationId: draft.activationId,
+              activityId: draft.activityId,
+              now,
               create: true,
               draft: {
-                title: prompt.trim().split('\n')[0]?.slice(0, 200) || t('scheduledMessage.title'),
-                prompt,
-                message,
+                ...content,
+                title:
+                  content.prompt.trim().split('\n')[0]?.slice(0, 200) ||
+                  t('scheduledMessage.title'),
                 trigger,
                 destination: { kind: 'existing_session', sessionId: session.id },
                 machineId: session.machineId,
-                agent: args.agent,
                 ...SCHEDULED_MESSAGE_POLICY,
               },
             });
@@ -316,7 +365,7 @@ export function useScheduledMessage(session: SessionMeta, machine: MachineMeta |
           setPickerKey(null);
           setProgress(null);
         }
-        toast.success(t('scheduledMessage.saved'));
+        toast.success(t(repeating ? 'scheduledMessage.repeatSaved' : 'scheduledMessage.saved'));
         return true;
       } catch (error) {
         if (owner.current === owned) {

@@ -6,8 +6,7 @@ use crate::socket_paths::{
 use lody_app::{
     ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
-    PortResult, RemoteCatalogBootstrap, SequentialIdGenerator,
-    VirtualClock, WorkspaceId,
+    PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event};
 use parking_lot::Mutex;

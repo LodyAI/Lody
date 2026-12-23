@@ -303,10 +303,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-15
-            target: mac-arm64
-          - os: macos-15
-            target: mac-x64
           - os: windows-2022
             target: win
           - os: ubuntu-latest
@@ -387,24 +383,9 @@ jobs:
       # without the switch) and says so on the run. There is deliberately no Rust cache here: the
       # loro-dev dependencies are private, and a cache would store their sources where pull-request
       # runs can restore them.
-      - name: Detect lody-app-server packaging support
-        id: appserver
-        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # An emergency rollback may check out a candidate older than this support. It packages
-          # exactly as it always did.
-          if [ -f apps/electron/scripts/app-server-packaging.mjs ]; then
-            echo "supported=true" >> "$GITHUB_OUTPUT"
-            echo "LODY_APP_SERVER_STAGE_DIR=${RUNNER_TEMP}/lody-app-server" >> "$GITHUB_ENV"
-          else
-            echo "supported=false" >> "$GITHUB_OUTPUT"
-            echo "::notice title=lody-app-server::This candidate predates lody-app-server packaging and is packaged without it."
-          fi
       - name: Check loro-dev App credential availability (lody-app-server)
         id: loro-app-creds
-        if: steps.appserver.outputs.supported == 'true'
+        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
         env:
           APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
           PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
@@ -417,7 +398,7 @@ jobs:
           fi
       - name: Mint read-only token for loro-dev git dependencies
         id: loro-app-token
-        if: steps.appserver.outputs.supported == 'true' && steps.loro-app-creds.outputs.ready == 'true'
+        if: steps.cached.outputs.id == '0' && matrix.target != 'win' && steps.loro-app-creds.outputs.ready == 'true'
         continue-on-error: true
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
@@ -427,7 +408,7 @@ jobs:
           permission-contents: read
       - name: Set up the lody-app-server toolchain
         id: appserver-toolchain
-        if: steps.appserver.outputs.supported == 'true'
+        if: steps.cached.outputs.id == '0' && matrix.target != 'win'
         continue-on-error: true
         timeout-minutes: 15
         env:
@@ -435,6 +416,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          echo "LODY_APP_SERVER_STAGE_DIR=${RUNNER_TEMP}/lody-app-server" >> "$GITHUB_ENV"
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustc --version
@@ -468,7 +450,6 @@ jobs:
           fi
           cargo fetch --locked --manifest-path apps/cli-rs/Cargo.toml
       - name: Build and stage lody-app-server (--features connected)
-        id: appserver-build
         if: steps.appserver-fetch.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 45
@@ -477,40 +458,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          rm -rf -- "${LODY_APP_SERVER_STAGE_DIR}"
           node apps/electron/scripts/app-server-packaging.mjs build-stage \
             --target "${{ matrix.target }}" \
             --stage-dir "${LODY_APP_SERVER_STAGE_DIR}"
-      - name: Keep lody-app-server staged only from a successful build
-        if: ${{ !cancelled() && steps.appserver.outputs.supported == 'true' }}
-        env:
-          TARGET: ${{ matrix.target }}
-          TOOLCHAIN: ${{ steps.appserver-toolchain.outcome }}
-          FETCH: ${{ steps.appserver-fetch.outcome }}
-          BUILD: ${{ steps.appserver-build.outcome }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          # A failed or killed build can leave a partial binary, which would fail afterPack and
-          # block this platform's release. Only a build that succeeded keeps its staged file; the
-          # script clears the stage and warns otherwise. If it cannot run, clear the stage here.
-          if ! node apps/electron/scripts/app-server-packaging.mjs finalize \
-            --target "${TARGET}" \
-            --stage-dir "${LODY_APP_SERVER_STAGE_DIR}" \
-            --toolchain "${TOOLCHAIN}" \
-            --fetch "${FETCH}" \
-            --build "${BUILD}"; then
-            rm -rf -- "${LODY_APP_SERVER_STAGE_DIR}"
-            echo "::warning title=lody-app-server not built::${TARGET} ships without lody-app-server and its Lody Rust Engine switch (the stage check could not run)"
-          fi
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
+        if: steps.cached.outputs.id == '0' && matrix.target == 'linux'
         with:
           artifact-ids: ${{ needs.compile-desktop.outputs.artifact-id }}
           path: desktop-compilation
           merge-multiple: true
       - name: Restore desktop bundles and stage native CLI dependencies
-        if: steps.cached.outputs.id == '0' && (matrix.target == 'linux' || startsWith(matrix.target, 'mac'))
+        if: steps.cached.outputs.id == '0' && matrix.target == 'linux'
         run: |
           (cd desktop-compilation && shasum -a 256 -c desktop-compilation.sha256)
           tar -xzf desktop-compilation/desktop-compilation.tar.gz
@@ -519,15 +477,238 @@ jobs:
         if: steps.cached.outputs.id == '0' && (matrix.target == 'win' || matrix.target == 'linux-arm64')
         run: corepack pnpm --dir apps/electron build
       - name: Package native Windows and Linux installers
-        if: steps.cached.outputs.id == '0' && !startsWith(matrix.target, 'mac')
+        if: steps.cached.outputs.id == '0'
         env:
           TARGET: ${{ matrix.target }}
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
         run: |
           corepack pnpm --dir apps/electron "package:nightly:${TARGET}"
           node apps/electron/nightly-artifacts.mjs stage "$TARGET" candidate/candidate.json release-assets
+      - name: Verify cached release assets
+        env:
+          SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
+        if: steps.cached.outputs.id != '0'
+        run: node apps/electron/nightly-artifacts.mjs verify ${{ matrix.target }} candidate/candidate.json release-assets
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.cached.outputs.id == '0'
+        with:
+          compression-level: 0
+          name: nightly-build-${{ github.run_id }}-${{ matrix.target }}
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 30
+    defaults:
+      run:
+        shell: bash
+  # macOS desktop builds wait for publish-daemon-rs (which waits for publish-daemon) and serialize
+  # with max-parallel: 1 so at most one macos-15 runner is requested at a time across the workflow,
+  # avoiding 15-minute runner queue cancellations while reusing the prebuilt lody-app-server binaries.
+  build-macos:
+    needs:
+      - candidate
+      - prepare
+      - compile-desktop
+      - publish-daemon-rs
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish == 'true' &&
+      needs.compile-desktop.result == 'success' &&
+      needs.publish-daemon-rs.result != 'cancelled'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - os: macos-15
+            target: mac-arm64
+            daemon_platform: darwin-arm64
+          - os: macos-15
+            target: mac-x64
+            daemon_platform: darwin-x64
+    runs-on: ${{ matrix.os }}
+    environment: cloud-nightly
+    env: *desktop-build-env
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.candidate.outputs.private-sha }}
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: nightly-candidate-${{ github.run_id }}
+          path: candidate
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22.23.4
+          cache: pnpm
+      - name: Install exact composition dependencies
+        env:
+          LODY_SKIP_ELECTRON_POSTINSTALL: '1'
+        run: corepack pnpm --filter '{./apps/electron}...' --filter '{./apps/cli}...' --fail-if-no-match install --frozen-lockfile --prefer-offline
+      - name: Export frozen identity
+        id: identity
+        run: |
+          node apps/electron/nightly-candidate.mjs export candidate/candidate.json
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          import {resolveElectronReleaseProfile} from "./apps/electron/release-profile.mjs";
+          const candidate=JSON.parse(fs.readFileSync("candidate/candidate.json"));
+          Object.assign(process.env,{LODY_SOURCE_SHA:candidate.sourceSha??candidate.ossSha,LODY_NIGHTLY_BUILD_NUMBER:candidate.buildNumber,LODY_BUILD_RUN_ID:candidate.runId,LODY_BUILD_TIMESTAMP:candidate.builtAt});
+          const {version}=JSON.parse(fs.readFileSync("apps/electron/package.json"));
+          const profile=resolveElectronReleaseProfile({environment:"production",baseVersion:version});
+          fs.appendFileSync(process.env.GITHUB_OUTPUT,`version=${profile.version}\nnative-version=${profile.nativeVersion}\nupdate-url=${process.env.VITE_ELECTRON_UPDATE_URL.replace(/\/$/u, "")}\n`);
+          NODE
+      - name: Find immutable platform artifact from an earlier attempt
+        id: cached
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: nightly-build-${{ github.run_id }}-${{ matrix.target }}
+        run: >
+          set -euo pipefail
+
+          artifact_id="$(gh api --paginate
+          "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" |
+            jq -s --arg name "${ARTIFACT_NAME}" '[.[].artifacts[] | select(.name == $name)] | if length == 0 then 0 elif length != 1 or .[0].expired then error("Ambiguous or expired build artifact") else .[0].id end')"
+          echo "id=${artifact_id}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.cached.outputs.id != '0'
+        with:
+          artifact-ids: ${{ steps.cached.outputs.id }}
+          path: release-assets
+          merge-multiple: true
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+        if: steps.cached.outputs.id == '0'
+      # Prefer the stripped lody-app-server already compiled by publish-daemon-rs in this same run;
+      # fall back to building it locally only if that artifact was not produced.
+      - name: Find prebuilt lody-app-server artifact from publish-daemon-rs
+        id: prebuilt-app-server
+        if: steps.cached.outputs.id == '0'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_NAME: nightly-app-server-${{ github.run_id }}-${{ matrix.daemon_platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "LODY_APP_SERVER_STAGE_DIR=${RUNNER_TEMP}/lody-app-server" >> "$GITHUB_ENV"
+          artifact_id="$(gh api --paginate \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" |
+            jq -s --arg name "${ARTIFACT_NAME}" '[.[].artifacts[] | select(.name == $name and (.expired | not))] | if length == 1 then .[0].id else 0 end')"
+          echo "id=${artifact_id}" >> "$GITHUB_OUTPUT"
+      - name: Download prebuilt lody-app-server
+        id: download-app-server
+        if: steps.cached.outputs.id == '0' && steps.prebuilt-app-server.outputs.id != '0' && steps.prebuilt-app-server.outputs.id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          artifact-ids: ${{ steps.prebuilt-app-server.outputs.id }}
+          path: ${{ runner.temp }}/lody-app-server/${{ matrix.daemon_platform }}
+          merge-multiple: true
+      - name: Stage prebuilt lody-app-server
+        id: stage-prebuilt-app-server
+        if: steps.download-app-server.outcome == 'success'
+        continue-on-error: true
+        env:
+          DAEMON_PLATFORM: ${{ matrix.daemon_platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          staged="${LODY_APP_SERVER_STAGE_DIR}/${DAEMON_PLATFORM}/lody-app-server"
+          test -s "${staged}"
+          chmod 0755 "${staged}"
+          echo "Reused prebuilt lody-app-server from publish-daemon-rs: ${staged}"
+      - name: Check loro-dev App credential availability (lody-app-server)
+        id: loro-app-creds
+        if: steps.cached.outputs.id == '0' && steps.stage-prebuilt-app-server.outcome != 'success'
+        env:
+          APP_ID: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          PRIVATE_KEY: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          if [ -n "$APP_ID" ] && [ -n "$PRIVATE_KEY" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Mint read-only token for loro-dev git dependencies
+        id: loro-app-token
+        if: steps.cached.outputs.id == '0' && steps.stage-prebuilt-app-server.outcome != 'success' && steps.loro-app-creds.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.PRIVATE_SOURCE_APP_ID }}
+          private-key: ${{ secrets.PRIVATE_SOURCE_APP_PRIVATE_KEY }}
+          owner: loro-dev
+          permission-contents: read
+      - name: Set up the lody-app-server toolchain
+        id: appserver-toolchain
+        if: steps.cached.outputs.id == '0' && steps.stage-prebuilt-app-server.outcome != 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "LODY_APP_SERVER_STAGE_DIR=${RUNNER_TEMP}/lody-app-server" >> "$GITHUB_ENV"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Fetch lody-app-server Rust dependencies
+        id: appserver-fetch
+        if: steps.appserver-toolchain.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 15
+        # The loro-dev token reaches git config for this step only, so build scripts in the step
+        # after it cannot read it; that build runs offline.
+        env:
+          LORO_GIT_TOKEN: ${{ steps.loro-app-token.outputs.token || secrets.LORO_REPO_TOKEN }}
+          CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          remove_git_credentials() {
+            while IFS= read -r key; do
+              [ -n "$key" ] && git config --global --unset-all "$key" || true
+            done < <(git config --global --name-only --get-regexp '^url\..*github\.com/loro-dev/\.insteadOf$' || true)
+          }
+          trap remove_git_credentials EXIT
+          if [ -n "$LORO_GIT_TOKEN" ]; then
+            git config --global "url.https://x-access-token:${LORO_GIT_TOKEN}@github.com/loro-dev/.insteadOf" "https://github.com/loro-dev/"
+          fi
+          cargo fetch --locked --manifest-path apps/cli-rs/Cargo.toml
+      - name: Build and stage lody-app-server (--features connected)
+        if: steps.appserver-fetch.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          CARGO_NET_OFFLINE: 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          node apps/electron/scripts/app-server-packaging.mjs build-stage \
+            --target "${{ matrix.target }}" \
+            --stage-dir "${LODY_APP_SERVER_STAGE_DIR}"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: steps.cached.outputs.id == '0'
+        with:
+          artifact-ids: ${{ needs.compile-desktop.outputs.artifact-id }}
+          path: desktop-compilation
+          merge-multiple: true
+      - name: Restore desktop bundles and stage native CLI dependencies
+        if: steps.cached.outputs.id == '0'
+        run: |
+          (cd desktop-compilation && shasum -a 256 -c desktop-compilation.sha256)
+          tar -xzf desktop-compilation/desktop-compilation.tar.gz
+          corepack pnpm --dir apps/electron sync:cli
       - name: Prepare macOS Passkey credentials and native addons (nightly)
-        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
+        if: steps.cached.outputs.id == '0'
         shell: bash
         env:
           MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64: ${{ secrets.MACOS_PASSKEY_PROVISIONING_PROFILE_BASE64 }}
@@ -543,7 +724,7 @@ jobs:
           fi
           bash .github/scripts/prepare-macos-passkey.sh
       - name: Package, sign and notarize on macOS
-        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
+        if: steps.cached.outputs.id == '0'
         shell: bash
         env:
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
@@ -574,7 +755,7 @@ jobs:
           APPLE_API_KEY="${key_file}" bash .github/scripts/observe-macos-build.sh corepack pnpm --dir
           apps/electron run "${PACKAGE_SCRIPT}"
       - name: Verify signed and notarized macOS archives
-        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
+        if: steps.cached.outputs.id == '0'
         shell: bash
         env:
           NIGHTLY_VERSION: ${{ steps.identity.outputs.version }}
@@ -634,7 +815,7 @@ jobs:
       - name: Stage and verify signed macOS assets
         env:
           SPARKLE_ED_PUBLIC_KEY: ${{ secrets.SPARKLE_ED_PUBLIC_KEY }}
-        if: steps.cached.outputs.id == '0' && startsWith(matrix.target, 'mac')
+        if: steps.cached.outputs.id == '0'
         run: node apps/electron/nightly-artifacts.mjs stage ${{ matrix.target }} candidate/candidate.json release-assets
       - name: Verify cached release assets
         env:
@@ -829,11 +1010,21 @@ jobs:
         env:
           DAEMON_EXPECTED_VERSION: ${{ needs.prepare.outputs.version }}
         run: node apps/cli/check-installer.mjs . nightly "$DAEMON_EXPECTED_VERSION"
+  # Staggered after build-macos so iOS does not compete with desktop/daemon builds for macOS
+  # runner slots, while still running even if desktop build-macos fails.
   publish-ios:
     needs:
       - candidate
       - prepare
-    if: needs.prepare.outputs.publish == 'true'
+      - verify-daemon-installation
+      - build-macos
+    if: >-
+      !cancelled() &&
+      needs.candidate.result == 'success' &&
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.publish == 'true' &&
+      needs.verify-daemon-installation.result == 'success' &&
+      needs.build-macos.result != 'cancelled'
     uses: ./.github/workflows/publish-ios-native.yml
     secrets: inherit
     with:
@@ -844,6 +1035,7 @@ jobs:
       - candidate
       - prepare
       - build
+      - build-macos
       - verify-daemon-installation
     runs-on: ubuntu-latest
     environment: cloud-nightly
@@ -1069,14 +1261,17 @@ jobs:
       version: ${{ needs.prepare.outputs.version }}
       target-environment: cloud-nightly
     secrets: inherit
-  # Experimental and independent: no job waits for it and its jobs set continue-on-error, so a Rust
-  # daemon failure cannot hold back, gate or fail the release.
+  # Experimental and non-gating: its jobs set continue-on-error so a Rust daemon failure cannot
+  # hold back, gate or fail the release. Staggered after publish-daemon so macOS runner demand
+  # stays bounded to at most two concurrent jobs, and ahead of build-macos so macOS desktop
+  # packaging can reuse the prebuilt lody-app-server artifacts.
   publish-daemon-rs:
     permissions:
       contents: read
     needs:
       - candidate
       - prepare
+      - publish-daemon
     if: needs.prepare.outputs.publish == 'true'
     uses: ./.github/workflows/publish-daemon-rs.yml
     with:
@@ -1129,6 +1324,7 @@ jobs:
       - prepare
       - compile-desktop
       - build
+      - build-macos
       - build-android
       - publish-daemon
       - verify-daemon-installation

@@ -420,49 +420,20 @@ impl DaemonCleanupState {
     }
 }
 
-/// True when the process a `daemon.json` names is gone and no lock a running daemon holds for its
-/// whole life is held: the record is what a crash or power loss leaves behind. A held lock, a
-/// live process or a lock that cannot be probed keeps the record, since the daemon may be alive.
-pub(crate) fn recorded_daemon_is_gone(
+/// A crash or power loss leaves `daemon.json` behind with nothing to answer a stop request.
+/// Removes it and returns `true` when the process it names is gone.
+pub(crate) fn clear_record_of_dead_daemon(
     meta: &DaemonRunMetadata,
     data_dir: &Path,
-    locks_dir: &Path,
-) -> bool {
-    !process_is_alive(meta.pid)
-        && ![
-            data_dir.join("app-server.lock"),
-            locks_dir.join("online-host.lock"),
-            locks_dir.join("storage.lock"),
-        ]
-        .iter()
-        .any(|path| daemon_lock_is_held(path))
-}
-
-/// Removes the record `meta` was read from, unless a newer daemon has replaced it since.
-pub(crate) fn remove_stale_run_record(
-    data_dir: &Path,
-    meta: &DaemonRunMetadata,
-) -> Result<(), String> {
-    let unchanged = DaemonRunMetadata::read(data_dir)
-        .is_none_or(|now| now.pid == meta.pid && now.started_at == meta.started_at);
-    if !unchanged {
-        return Ok(());
+) -> Result<bool, String> {
+    if process_is_alive(meta.pid) {
+        return Ok(false);
     }
     match fs::remove_file(DaemonRunMetadata::file_path(data_dir)) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(err) => Err(format!("remove stale lody daemon record: {err}")),
     }
-}
-
-fn daemon_lock_is_held(path: &Path) -> bool {
-    let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
-        Ok(file) => file,
-        Err(err) => return err.kind() != io::ErrorKind::NotFound,
-    };
-    let mut lock = fd_lock::RwLock::new(file);
-    // Any failure to take the lock, not only contention, keeps the record: the holder may be alive.
-    lock.try_write().is_err()
 }
 
 fn process_is_alive(pid: u32) -> bool {
@@ -609,7 +580,6 @@ mod stop_stale_record_tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let run = dir.path().join("run");
             fs::create_dir_all(&run).expect("run dir");
-            fs::create_dir_all(dir.path().join("locks")).expect("locks dir");
             let meta = DaemonRunMetadata {
                 pid,
                 socket_path: run.join("p.sock").to_string_lossy().into_owned(),
@@ -628,56 +598,18 @@ mod stop_stale_record_tests {
             Self { dir }
         }
 
-        fn data_dir(&self) -> &Path {
-            self.dir.path()
-        }
-
-        fn locks_dir(&self) -> PathBuf {
-            self.dir.path().join("locks")
-        }
-
         fn record_exists(&self) -> bool {
-            DaemonRunMetadata::file_path(self.data_dir()).exists()
-        }
-
-        /// The files a running daemon holds, present but unheld, as after its process died.
-        fn leave_released_lock_files(&self) {
-            for path in [
-                self.data_dir().join("app-server.lock"),
-                self.locks_dir().join("online-host.lock"),
-                self.locks_dir().join("storage.lock"),
-            ] {
-                fs::write(path, b"").expect("lock file");
-            }
+            DaemonRunMetadata::file_path(self.dir.path()).exists()
         }
 
         fn stop(&self) -> Result<(), String> {
-            crate::stop_running_daemon(
-                self.data_dir(),
-                &self.locks_dir(),
-                &SteppingClock(AtomicU64::new(0)),
-            )
+            crate::stop_running_daemon(self.dir.path(), &SteppingClock(AtomicU64::new(0)))
         }
     }
 
-    /// Holds the lock like a running daemon until the guard drops. The lock object is leaked
-    /// so the guard can outlive this function.
-    fn hold(path: &Path) -> fd_lock::RwLockWriteGuard<'static, fs::File> {
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)
-            .expect("open lock file");
-        let lock = Box::leak(Box::new(fd_lock::RwLock::new(file)));
-        lock.try_write().expect("take lock")
-    }
-
     #[test]
-    fn a_record_left_by_a_dead_daemon_with_released_locks_counts_as_stopped_and_is_cleaned() {
+    fn a_record_left_by_a_dead_daemon_counts_as_stopped_and_is_cleaned() {
         let fixture = Fixture::with_record(UNUSED_PID);
-        fixture.leave_released_lock_files();
 
         fixture.stop().expect("a crashed daemon is already stopped");
 
@@ -685,21 +617,8 @@ mod stop_stale_record_tests {
     }
 
     #[test]
-    fn a_dead_pid_does_not_stop_a_held_daemon_lock_from_failing_the_stop() {
-        let fixture = Fixture::with_record(UNUSED_PID);
-        fixture.leave_released_lock_files();
-        let _held = hold(&fixture.locks_dir().join("online-host.lock"));
-
-        let err = fixture.stop().expect_err("a held lock means a live daemon");
-
-        assert!(err.contains("timed out"), "{err}");
-        assert!(fixture.record_exists());
-    }
-
-    #[test]
     fn a_live_process_with_no_answering_daemon_still_fails_the_stop() {
         let fixture = Fixture::with_record(std::process::id());
-        fixture.leave_released_lock_files();
 
         let err = fixture.stop().expect_err("the recorded process is alive");
 

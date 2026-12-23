@@ -55,7 +55,10 @@ import { useAtom, useAtomValue, useSetAtom, useStore } from 'jotai';
 import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
+  DEFAULT_GITHUB_BASE_URL,
+  buildSessionPullRequestIndex,
   machineSupportsLocalProjectRemovalProtocol,
+  remoteRepoKey,
   resolveSessionHistoryBackendKind,
   type LocalProjectId,
   type LocalProjectMeta,
@@ -74,7 +77,10 @@ import {
   type StatusViewLayoutInput,
   type StatusViewSession,
 } from '@lody/shared';
-import { resolveSessionRepoIdentity } from '@/lib/session-repo';
+import {
+  resolveSessionRepoIdentity,
+  type SessionRepoNavigationTarget,
+} from '@/lib/session-repo';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import {
@@ -542,7 +548,12 @@ import {
   type EffectiveSessionActivitySummary,
   type SessionListScope,
 } from './sessions/session-list-rows';
-import { getSelectedLocalProjectKey, parseChatLandingSearch } from './chat/chat-landing-derived';
+import {
+  getSelectedLocalProjectKey,
+  parseChatLandingSearch,
+  pickChatLandingSelectionParams,
+  type ChatLandingSearch,
+} from './chat/chat-landing-derived';
 import { useSessionActions } from '@/hooks/use-session-actions';
 import {
   useLocalProjectRemovalResultNotifications,
@@ -2259,7 +2270,8 @@ export function LoroAppSidebar({
     const search = location.search as Record<string, unknown>;
     const context = search?.context;
     if (context === 'chat') return ONLY_CHATS_KEY;
-    if (context === 'github' && typeof search?.repo === 'string') return search.repo;
+    if ((context === 'github' || context === 'gitlab') && typeof search?.repo === 'string')
+      return search.repo;
     // Local project selection is handled by selectedLocalProjectKey, but we still need
     // to suppress the "home" nav highlight when a local project is selected via search params.
     if (context === 'local') return '__local_project__';
@@ -2279,11 +2291,28 @@ export function LoroAppSidebar({
       if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
     },
   });
+  useCommand({
+    id: 'prs.open',
+    title: t('commands.prs.open', 'Open Pull Requests'),
+    titleKey: 'commands.prs.open',
+    category: 'Navigation',
+    keybindings: getCommandKeybindings('prs.open'),
+    when: () => Boolean(workspaceSlug),
+    run: () => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      void router.navigate({
+        to: '/$workspaceName/prs',
+        params: { workspaceName: workspaceSlug },
+      });
+    },
+  });
   const activeNav = useMemo(() => {
     if (isArchiveRoute(location.pathname, workspaceSlug)) return 'archive';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/schedules`))
       return 'schedules';
     if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/today`)) return 'today';
+    if (workspaceSlug && location.pathname.startsWith(`/${workspaceSlug}/prs`)) return 'prs';
     if (
       isHomeRoute(location.pathname, workspaceSlug) &&
       !selectedSessionId &&
@@ -3027,15 +3056,23 @@ export function LoroAppSidebar({
   );
 
   const handleNavigateToNewSession = useCallback(
-    (repoFullName?: string) => {
+    (target?: SessionRepoNavigationTarget) => {
       if (!workspaceSlug) return;
       closeMobileDrawer();
+      const search: ChatLandingSearch = !target
+        ? { context: 'chat' }
+        : target.provider === 'gitlab'
+          ? {
+              context: 'gitlab',
+              repo: target.remoteRepo.repoPath,
+              baseUrl: target.remoteRepo.baseUrl,
+              ...(target.machineId ? { machine: target.machineId } : {}),
+            }
+          : { context: 'github', repo: target.repoFullName };
       void router.navigate({
         to: '/$workspaceName/chat',
         params: { workspaceName: workspaceSlug },
-        search: repoFullName
-          ? { context: 'github' as const, repo: repoFullName }
-          : { context: 'chat' as const },
+        search,
       });
     },
     [closeMobileDrawer, router, workspaceSlug]
@@ -3755,12 +3792,14 @@ export function LoroAppSidebar({
       onNewChat: (sectionId) => {
         if (!workspaceSlug) return;
         const { pathname, search } = router.state.location;
-        const { context, machine, project, repo, group } =
-          pathname === `/${workspaceSlug}/chat` ? parseChatLandingSearch(search) : {};
+        const selection =
+          pathname === `/${workspaceSlug}/chat`
+            ? pickChatLandingSelectionParams(parseChatLandingSearch(search))
+            : {};
         void router.navigate({
           to: '/$workspaceName/chat',
           params: { workspaceName: workspaceSlug },
-          search: { context, machine, project, repo, group, pinSection: sectionId },
+          search: { ...selection, pinSection: sectionId },
         });
       },
     };
@@ -4449,6 +4488,41 @@ export function LoroAppSidebar({
       }),
     [handleFolderReady, requestProjectEditor]
   );
+  const handleViewRepoPullRequests = useCallback(
+    (repoFullName: string) => {
+      if (!workspaceSlug) return;
+      closeMobileDrawer();
+      const repoKey = remoteRepoKey({
+        provider: 'github',
+        baseUrl: DEFAULT_GITHUB_BASE_URL,
+        repoPath: repoFullName,
+      });
+      void router.navigate({
+        to: '/$workspaceName/prs',
+        params: { workspaceName: workspaceSlug },
+        search: { repo: repoKey },
+      });
+    },
+    [closeMobileDrawer, router, workspaceSlug]
+  );
+  const pullRequestsAttentionCount = useMemo(() => {
+    const scopedSessions =
+      taskOwnerFilter === null
+        ? allActiveSessions
+        : allActiveSessions.filter((session) =>
+            isSessionInTaskOwnerFilter(session, taskOwnerFilter)
+          );
+    const items = buildSessionPullRequestIndex({
+      sessions: scopedSessions,
+      nowMs: statusViewInput.nowMs,
+      liveSessionStatuses,
+    });
+    let count = 0;
+    for (const item of items) {
+      if (item.needsAttention) count += 1;
+    }
+    return count;
+  }, [allActiveSessions, liveSessionStatuses, statusViewInput.nowMs, taskOwnerFilter]);
   const handleToggleProjectGroupCollapsed = useCallback(
     (groupKey: string) => {
       setRepoCollapseState((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
@@ -4517,6 +4591,7 @@ export function LoroAppSidebar({
         onShareSessionWithTeam={handleRequestShareSession}
         onToggleRepoCollapsed={handleToggleRepoCollapsed}
         onEditRepoProject={handleEditRepoProject}
+        onViewRepoPullRequests={handleViewRepoPullRequests}
         onArchiveRepoChats={handleArchiveProjectChats}
         onMarkSectionRead={handleMarkRead}
         onOpenPullRequest={handleOpenTaskPullRequest}
@@ -5132,6 +5207,7 @@ export function LoroAppSidebar({
       onArchiveProjectGroupChats: handleArchiveProjectChats,
       onMoveProjectGroup: isMobile ? undefined : handleMoveProjectGroup,
       onEditRepoProject: handleEditRepoProject,
+      onViewRepoPullRequests: handleViewRepoPullRequests,
       onArchiveRepoChats: handleArchiveProjectChats,
       isLoading: githubWorktreesSectionCollapsed ? false : sessionsListLoading,
       selectedSessionId: selectedSessionId,
@@ -5174,6 +5250,7 @@ export function LoroAppSidebar({
       handleToggleRepoCollapsed,
       handleArchiveProjectChats,
       handleEditRepoProject,
+      handleViewRepoPullRequests,
       handleMoveProjectGroup,
       handleNewInProjectGroup,
       handleOpenProjectGroupSettings,
@@ -5603,6 +5680,15 @@ export function LoroAppSidebar({
         onTodayClicked={() => {
           if (workspaceSlug) openToday({ workspaceSlug, sameWorkspace: true });
         }}
+        onPullRequestsClicked={() => {
+          if (!workspaceSlug) return;
+          closeMobileDrawer();
+          void router.navigate({
+            to: '/$workspaceName/prs',
+            params: { workspaceName: workspaceSlug },
+          });
+        }}
+        pullRequestsAttentionCount={pullRequestsAttentionCount}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
         onJoinCommunityClicked={handleJoinCommunityClicked}

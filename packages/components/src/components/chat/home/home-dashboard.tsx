@@ -245,7 +245,7 @@ export function HomeDashboard({
   /** The moment ages and resets are counted from. */
   nowMs: number;
   onOpenSession?: (sessionId: string) => void;
-  /** Roll the week's numbers up on first show. Off for tests and for a still frame. */
+  /** Roll the week's numbers up and wave the attention hand once on first show. Off for tests and still frames. */
   animate?: boolean;
 }) {
   const { t } = useTranslation();
@@ -389,7 +389,11 @@ export function HomeDashboard({
   }, [shown]);
 
   const segments: { id: HomeBoard; label: string; summary: ReactNode }[] = [
-    { id: 'now', label: t('home.board.now', 'Now'), summary: <NowSummary model={now} /> },
+    {
+      id: 'now',
+      label: t('home.board.now', 'Now'),
+      summary: <NowSummary model={now} animate={animate} />,
+    },
     {
       id: 'week',
       label: t('home.board.week', 'Last 7 days'),

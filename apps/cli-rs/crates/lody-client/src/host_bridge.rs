@@ -24,6 +24,8 @@ pub struct PasskeyRegistrationOutcome {
 #[serde(rename_all = "camelCase")]
 pub struct PasskeyAssertionOutcome {
     pub credential_id: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_handle: Option<Vec<u8>>,
     pub user_verified: bool,
     pub prf_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +140,55 @@ pub trait PasskeyAssertionPort: Send + Sync {
     ) -> PortResult<PasskeyAssertionOutcome> {
         Err(PortError::capability_unavailable("typed_passkey_prf"))
     }
+
+    /// Returns whether this host can attempt a passkey PRF ceremony.
+    async fn is_available(&self) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// Returns a human-readable default passkey label for this device (never hostname).
+    async fn default_label(&self) -> PortResult<String> {
+        Ok("This device".to_string())
+    }
+
+    /// Desktop vault passkey registration. Returns `Ok(None)` when the user dismisses the prompt.
+    async fn register_vault_passkey(
+        &self,
+        rp_id: &str,
+        user_handle: &[u8],
+        _user_name: &str,
+        _prf_input: &[u8],
+        _exclude_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyRegistrationOutcome>> {
+        let user_id = hex::encode(user_handle);
+        self.create_credential_typed(&[0u8; 32], rp_id, &user_id)
+            .await
+            .map(Some)
+    }
+
+    /// Desktop vault passkey assertion. Returns `Ok(None)` when the user dismisses the prompt.
+    async fn authenticate_vault_passkey(
+        &self,
+        rp_id: &str,
+        _prf_input: &[u8],
+        allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyAssertionOutcome>> {
+        self.get_assertion_typed(&[0u8; 32], rp_id, allow_credential_ids)
+            .await
+            .map(Some)
+    }
+}
+
+/// Native save/open file dialog bridge for `.lodyrecovery` files.
+///
+/// The host only selects a file path; `lody-app-server` reads and writes the secret file directly.
+#[async_trait]
+pub trait RecoveryFileDialogPort: Send + Sync {
+    /// Opens a native save dialog and returns the selected path, or `None` when cancelled.
+    async fn choose_save_path(&self, default_path: &str) -> PortResult<Option<String>>;
+
+    /// Opens a native open dialog and returns the selected path, or `None` when cancelled.
+    async fn choose_open_path(&self) -> PortResult<Option<String>>;
 }
 
 /// Host capability bridge supplied by the embedding shell (Desktop Electron, iOS, or Android).
@@ -219,6 +270,11 @@ pub trait ClientHostBridge: Send + Sync {
 
     /// Optional native passkey assertion bridge.
     fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
+        None
+    }
+
+    /// Optional native file dialog bridge for `.lodyrecovery` save/open paths.
+    fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
         None
     }
 

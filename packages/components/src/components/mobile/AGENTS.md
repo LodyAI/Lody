@@ -99,7 +99,7 @@ before touching gestures.
   Markdown-only). Keep contents mounted across closes. Both Markdown modes keep
   native long-press selection; source mode must not expose Monaco's menu.
 - The frosted header is an absolute overlay: session-detail sets
-  `--conversation-top-inset`, the ai-gui `VList` adds it to paddingTop, and
+  `--conversation-top-inset`, the ai-gui conversation list adds it to paddingTop, and
   viewer tabs pad by it. Header buttons are `GlassIconButton` (canvas, no CSS
   filters/SVG; CSS-only press).
 

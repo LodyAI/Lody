@@ -1,68 +1,98 @@
 ---
 title: Lody Review
-description: Turn an agent-generated code review into an interactive, shareable HTML report with lody review, without signing in to Lody.
+description: Turn any coding agent's code review into a standalone, interactive HTML report with npx lody review — local, read-only, and no Lody account required.
 ---
 
 # Lody Review
 
-`lody review` turns a structured code review into a self-contained HTML report. It runs locally
-against your Git repository, does not require a Lody account, and opens the result directly from a
-`file://` URL without starting a server.
+`lody review` converts a structured code review into a **single, self-contained HTML file** you can open directly over `file://` in any browser — no server, no Lody sign-in, and read-only against your local Git repository.
 
-## Create a review
+## Generate a review report
 
-The simplest workflow is to ask a coding agent to run the whole process:
+The quickest way is to tell any coding agent (inside Lody or in your own terminal):
 
 ```text
 Use `npx lody review` to help me review <pull-request-url>.
 ```
 
-The underlying steps are:
+Under the hood, the workflow has three steps:
 
-1. Print the authoritative review format:
+<Steps>
+<Step>
 
-   ```bash
-   npx lody review prompt
-   ```
-
-2. Ask the agent to inspect the target branch or pull request and write a `.review.md` file that
-   follows the printed format.
-3. Render and open the report:
-
-   ```bash
-   npx lody review <name>.review.md
-   ```
-
-By default, the generated `.review.html` is written under the system temporary directory so it
-does not accidentally become part of the repository. The CLI prints its absolute path so you can
-reopen, move, or share the file.
-
-## What the report contains
-
-The report groups related changes, renders file diffs, links findings to their relevant lines, and
-supports severity levels and review checklists. You can also add comments while reading the report
-and copy them as Markdown.
-
-## Requirements
-
-- Run the command inside the reviewed Git working tree, or pass `--repo <dir>`.
-- Commits referenced by the review must exist locally. Fetch or check out the pull request branch
-  before rendering.
-- A `.review.md` file is resolved against the local repository in read-only mode.
-- A previously exported `.review.json`, `.review.json.gz`, or `.review.json.br` snapshot is
-  self-contained and can be rendered without Git.
-
-The first render may download the matching review viewer. Lody verifies it and caches it locally
-for later use.
-
-## Options
+### 1. Print the authoritative review format
 
 ```bash
-npx lody review <file> --repo <dir>
-npx lody review <file> --output <report.html>
+npx lody review prompt
+```
+
+This prints the exact `.review.md` specification (grouped changes, P0/P1/P2 severity annotations, line references, and checklists) for your agent to follow.
+
+</Step>
+<Step>
+
+### 2. Have the agent write a `.review.md` file
+
+Ask your agent to inspect the target PR or branch and write `<name>.review.md` outside the repository (such as in your system temporary directory) so it is never committed accidentally.
+
+</Step>
+<Step>
+
+### 3. Render and open the standalone HTML report
+
+```bash
+npx lody review <name>.review.md
+```
+
+By default, Lody writes `<name>.review.html` under the system temporary directory, prints its absolute path, and opens it in your browser. Inside the report you can read grouped diffs, check off review checklists, add inline comments, and copy your comments back as Markdown.
+
+</Step>
+</Steps>
+
+## CLI options & requirements
+
+```bash
+npx lody review <file> -r <dir>      # or --repo <dir>
+npx lody review <file> -o <out.html> # or --output <out.html>
 npx lody review <file> --no-open
 ```
 
-- `--repo` selects the repository used to resolve a `.review.md`.
-- `--output` overrides the generated HTML path.
-- `--no-open` writes the report without opening the browser.
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `-r`, `--repo <dir>` | Current directory | Git repository used to resolve `.review.md` line references in read-only mode. |
+| `-o`, `--output <path>` | OS temp dir (`lody-review/<name>.review.html`) | Override where the self-contained HTML report is written. |
+| `--no-open` | Opens browser | Write the HTML file without launching the browser automatically. |
+
+- Referenced commits must exist locally (fetch or check out the PR branch first).
+- Previously exported `.review.json`, `.review.json.gz`, or `.review.json.br` snapshots are self-contained and render without a Git repository.
+
+<Callout type="warn" title="Important caveats: browser comments and first-run viewer download">
+  - **Save comments before closing (`file://` `localStorage`):** comments you add inside a `file://` HTML report are stored in browser `localStorage` and **may not persist** if you reopen the file in another browser, move or rename it, or clear local site data. Always click **Copy as Markdown** to save your comments before closing or moving the file.
+  - **Network required on first run:** the first render downloads, verifies, and caches the matching standalone viewer bundle locally. Once cached, subsequent renders work offline.
+</Callout>
+
+## Lody Review vs. In-App Diff & PR Review
+
+| Capability | `lody review` (Standalone HTML) | In-App [Diff Viewer](/docs/diff-viewer) & [GitHub](/docs/github) / [GitLab](/docs/gitlab) |
+| --- | --- | --- |
+| **Lody account required?** | No — works with any agent or terminal | Yes (local or cloud Lody workspace) |
+| **Best for** | Sharing a curated, self-contained HTML review report with anyone | Interactive per-round review while an agent is editing code |
+| **Reply to the agent** | Copy comments as Markdown and paste into your chat | Hover any diff line, click `+`, and click **Send to chat** directly |
+| **PR / MR & CI sync** | Offline snapshot only | Live PR/MR checks, review threads, and [Auto Delivery](/docs/automations) |
+
+## Next
+
+<Cards>
+  <Card href="/docs/diff-viewer" title="Diff Viewer & Line Comments">
+    Review per-round changes inside Lody and send line comments straight back to the agent.
+  </Card>
+  <Card href="/docs/github" title="GitHub Integration">
+    Link PRs, review threads, and CI status directly inside your Lody sessions.
+  </Card>
+  <Card href="/docs/gitlab" title="GitLab Integration">
+    Connect GitLab repositories for merge request reviews and pipeline tracking.
+  </Card>
+  <Card href="/docs/cli" title="Lody CLI">
+    Explore all `lody` terminal commands, daemon mode, and headless workflows.
+  </Card>
+</Cards>

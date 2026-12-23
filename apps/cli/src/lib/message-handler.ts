@@ -432,7 +432,10 @@ import {
 } from 'src/agent/agent-client';
 import type { SessionUsageUpdate } from 'acp-extension-core';
 import { getWorktreeManager, WorktreeManager } from '@/session/worktree/worktree-manager';
+import { isWorktreeReclaimed } from '@/session/worktree/worktree-reclaim';
+import { activeMachineTurnCount } from '@/session/machine-turn-admission';
 import {
+  resolveReclaimBusyReason,
   resolveSettledSinceMs,
   WorktreeGarbageCollector,
   type WorktreeOwnerState,
@@ -668,6 +671,13 @@ type CodeCollabWorkspaceRootResolution =
     };
 
 const CODE_COLLAB_WORKSPACE_WAIT_TIMEOUT_MS = 8_000;
+/** The renderer recognises this wording (`session-file-error-state.tsx`); keep them in step. */
+const WORKSPACE_RECLAIMED_RESOLUTION: CodeCollabWorkspaceRootResolution = {
+  ok: false,
+  error: 'workspace_reclaimed',
+  message:
+    'Session workspace was reclaimed to free disk space. Send a message to restore it from its branch.',
+};
 const CODE_COLLAB_WORKSPACE_WAIT_INTERVAL_MS = 100;
 
 async function withTimeoutOrUndefined<T>(
@@ -1164,6 +1174,8 @@ export class MessageHandler {
     evictedSessionIds: [],
     pressureReason: null,
   });
+  /** Late-bound memory pressure probe, set by MachineRuntime after GC init */
+  private readMemoryPressureReasonFn: () => Promise<string | null> = async () => null;
   private executionService: SessionExecutionService;
   /** Encrypted workspaces only: claims, derivation origins and agent-control grants. */
   private readonly encryptedExecution?: EncryptedAgentExecution;
@@ -4484,6 +4496,11 @@ export class MessageHandler {
         this.isWorktreeRuntimeActive(sessionId, worktreePath),
       now: () => getServerNow(),
       runCleanupScript: (input) => this.runArchivedWorktreeCleanupScript(input),
+      reclaimBusyReason: async () =>
+        resolveReclaimBusyReason({
+          activeTurns: Math.max(activeMachineTurnCount(), this.getActiveTurnCount()),
+          memoryPressure: await this.readMemoryPressureReasonFn().catch(() => null),
+        }),
       archiveProjectGroup: (input) =>
         archiveProjectGroup({
           ...input,
@@ -4496,7 +4513,7 @@ export class MessageHandler {
         }),
       // Restore reattaches by `branchName`; a branch renamed in a terminal is
       // only known to git, so the name archiving reports is written back.
-      recordArchivedBranch: async (sessionId, branchName) => {
+      recordWorktreeBranch: async (sessionId, branchName) => {
         await this.workspaceDocument.repo.upsertDocMeta(getSessionRoomId(sessionId), {
           branchName,
         } as Partial<SessionMeta>);
@@ -4743,12 +4760,16 @@ export class MessageHandler {
             this.encryptedAttachments || !this.sorbetCredentials
               ? undefined
               : async (operation) => {
-                  const response = await this.handleLocalMachineRpc({
-                    ...operation,
-                    machineId: this.machineId,
-                    workspaceId: this.workspaceId,
-                    timeoutMs: 35_000,
-                  } as LocalMachineRpcRequestValidated);
+                  const response = await this.handleLocalMachineRpc(
+                    {
+                      ...operation,
+                      machineId: this.machineId,
+                      workspaceId: this.workspaceId,
+                      timeoutMs: 35_000,
+                    } as LocalMachineRpcRequestValidated,
+                    undefined,
+                    { allowMachineOwnerGitHubCredentials: false }
+                  );
                   if (!response.ok) throw new Error('Sorbet remote operation failed.');
                   return response.result;
                 },
@@ -4757,6 +4778,7 @@ export class MessageHandler {
             : async (operation) =>
                 await handleMachineGitHostControl(operation, undefined, {
                   listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+                  allowMachineOwnerGitHubCredentials: false,
                 }),
           controlAgentConfig: this.encryptedAttachments
             ? undefined
@@ -8333,6 +8355,11 @@ export class MessageHandler {
       };
     };
 
+    /** No turn is recreating the reclaimed worktree, so waiting for one would only time out. */
+    const awaitsNextTurn = (worktreePath: string): boolean =>
+      isWorktreeReclaimed(worktreePath) &&
+      !this.sessionManager.isWorktreeSessionBusy(path.basename(worktreePath) as SessionId);
+
     const waitForSessionWorkspaceRoot = async (input: {
       readonly targetSessionId: SessionId;
       readonly activeSource: string;
@@ -8509,6 +8536,10 @@ export class MessageHandler {
         };
       }
 
+      if (awaitsNextTurn(worktreeManager.getWorktreeHostPath(ownerSessionId))) {
+        return WORKSPACE_RECLAIMED_RESOLUTION;
+      }
+
       // Fork metadata is persisted before asynchronous worktree creation starts. Never fall
       // back to originalRootPath here: it is the shared main checkout, so All Changes would
       // show another checkout's edits. Wait for the session, then recheck the worktree manager.
@@ -8608,6 +8639,10 @@ export class MessageHandler {
               : `github-worktree-existing:${ownerSessionId}`,
           ...ownerSessionIdField(ownerSessionId),
         };
+      }
+
+      if (awaitsNextTurn(worktreeManager.getWorktreeHostPath(ownerSessionId))) {
+        return WORKSPACE_RECLAIMED_RESOLUTION;
       }
 
       this.logCodeCollabDebug(
@@ -9765,7 +9800,8 @@ export class MessageHandler {
   }
   async handleLocalMachineRpc(
     request: LocalMachineRpcRequestValidated,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { allowMachineOwnerGitHubCredentials?: boolean }
   ): Promise<LocalMachineRpcResponse> {
     if (!isPluginMachineRequest(request) && isCodeCollabV3Method(request.method)) {
       const reader = this.collabReads;
@@ -9835,7 +9871,7 @@ export class MessageHandler {
             }
             return await this.handlePluginMachineRpc(request, this.userId, true, signal, grant);
           }
-          const result = await this.dispatchLocalMachineRpc(request, signal);
+          const result = await this.dispatchLocalMachineRpc(request, signal, options);
           return { ok: true, result };
         } catch (error) {
           if (isCodeCollabV2ServiceErrorForLocalRpc(error)) {
@@ -10014,7 +10050,8 @@ export class MessageHandler {
 
   private async dispatchLocalMachineRpc(
     request: Exclude<LocalMachineRpcRequestValidated, PluginMachineRequest>,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { allowMachineOwnerGitHubCredentials?: boolean }
   ): Promise<LocalMachineRpcResult> {
     const assertOwner = async (sessionId: SessionId): Promise<void> => {
       if (!request.ownerSessionId) {
@@ -10569,6 +10606,8 @@ export class MessageHandler {
       case 'machine/git-host-control':
         return await handleMachineGitHostControl(request.params, undefined, {
           listLocalProjects: () => this.listRegisteredLocalProjectsForGitHostDiscovery(),
+          allowMachineOwnerGitHubCredentials: options?.allowMachineOwnerGitHubCredentials ?? true,
+          signal,
         });
       case 'machine/pi-extensions':
         return await this.executionService.listMachinePiExtensions(
@@ -13738,6 +13777,11 @@ export class MessageHandler {
       // Ordinary push owns the alert. Live Activity remains a silent projection;
       // provider acceptance is not proof that the user saw a permission request.
       void this.runTurnCloudSideEffect(sessionId, 'permission notification', async () => {
+        if (this.isRecipientDesktopOpen(permissionUserId)) {
+          // The open Lody desktop shows the request; only the mobile push is skipped.
+          this.logger.debug(`[${sessionId}] Permission push skipped: recipient desktop is open`);
+          return;
+        }
         const invocation = this.executionService.getActiveInvocationContext(sessionId);
         const presentation =
           invocation && invocation.requesterUserId === permissionUserId
@@ -15270,10 +15314,10 @@ export class MessageHandler {
     }
     const notificationService = this.notificationService;
     await this.runTurnCloudSideEffect(sessionId, 'turn outcome notification', async () => {
-      if (this.isRecipientAtFocusedDesktop(userId)) {
-        // The user is at a Lody desktop: the desktop channel is enough. Only the
+      if (this.isRecipientDesktopOpen(userId)) {
+        // The user has a Lody desktop open: the desktop channel is enough. Only the
         // mobile push is skipped; the silent Live Activity summary stays current.
-        this.logger.debug(`[${sessionId}] Mobile push skipped: recipient desktop is focused`);
+        this.logger.debug(`[${sessionId}] Mobile push skipped: recipient desktop is open`);
         await this.syncLiveActivitySummary(userId);
         return;
       }
@@ -15296,11 +15340,12 @@ export class MessageHandler {
   }
 
   /**
-   * True only on positive evidence: a fresh `desktop-foreground` presence entry for
-   * the recipient in a hosted workspace. Unjoined rooms, read failures and stale
-   * entries answer false, so the mobile push is sent as before.
+   * True only on positive evidence: a fresh `desktop-foreground` presence entry
+   * (published while a Lody desktop app is open and awake) for the recipient in a
+   * hosted workspace. Unjoined rooms, read failures and stale entries answer
+   * false, so the mobile push is sent as before.
    */
-  private isRecipientAtFocusedDesktop(userId: string): boolean {
+  private isRecipientDesktopOpen(userId: string): boolean {
     try {
       const snapshots = this.readHostedPresenceStates?.() ?? [
         this.workspaceDocument.getPresenceStates() ?? {},
@@ -15694,6 +15739,10 @@ export class MessageHandler {
     fn: (excludeSessionId?: SessionId) => Promise<MemoryPressureEvictionResult>
   ): void {
     this.evictForMemoryPressureFn = fn;
+  }
+
+  setReadMemoryPressureReason(fn: () => Promise<string | null>): void {
+    this.readMemoryPressureReasonFn = fn;
   }
 
   /**

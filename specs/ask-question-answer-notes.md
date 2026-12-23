@@ -54,7 +54,7 @@ running older renderer is not upgraded by this CLI advertisement.
 
 ## Evidence
 
-- [Core published contract](../packages/acp-extension-core/README.md#elicitation-answer-notes-016)
+- [Core published contract](../packages/acp-extension-core/README.md#shared-rules)
 - [Shared bridge and history tests](../packages/shared/tests/ask-user-question.test.ts)
 - [Component behavior tests](../packages/components/tests/ask-user-question-card.test.ts)
 - [Real component stories](../packages/components/src/stories/AskUserQuestionCard.stories.tsx)

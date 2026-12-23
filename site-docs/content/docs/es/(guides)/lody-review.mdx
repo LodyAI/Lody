@@ -1,68 +1,98 @@
 ---
 title: "Lody Review"
-description: "Convierte una revisión de código generada por un agente en un informe HTML interactivo y compartible con lody review, sin iniciar sesión en Lody."
+description: "Convierte la revisión de código de cualquier agente en un informe HTML interactivo e independiente con npx lody review: local, de solo lectura y sin necesidad de cuenta de Lody."
 ---
 
 # Lody Review
 
-`lody review` convierte una revisión de código estructurada en un informe HTML autocontenido. Se ejecuta localmente
-sobre tu repositorio de Git, no requiere una cuenta de Lody y abre el resultado directamente desde una
-URL `file://` sin iniciar un servidor.
+`lody review` convierte una revisión de código estructurada en un **único archivo HTML autónomo** que puedes abrir directamente por `file://` en cualquier navegador: sin servidor, sin iniciar sesión en Lody y en modo de solo lectura sobre tu repositorio Git local.
 
-## Crear una revisión
+## Genera un informe de revisión
 
-El flujo de trabajo más sencillo es pedirle a un agente de programación que ejecute todo el proceso:
+La forma más rápida es pedírselo a cualquier agente de programación (dentro de Lody o en tu propia terminal):
 
 ```text
 Use `npx lody review` to help me review <pull-request-url>.
 ```
 
-Los pasos subyacentes son:
+Por debajo, el flujo consta de tres pasos:
 
-1. Imprime el formato de revisión de referencia:
+<Steps>
+<Step>
 
-   ```bash
-   npx lody review prompt
-   ```
-
-2. Pide al agente que inspeccione la rama o el pull request de destino y escriba un archivo `.review.md` que
-   siga el formato impreso.
-3. Renderiza y abre el informe:
-
-   ```bash
-   npx lody review <name>.review.md
-   ```
-
-De forma predeterminada, el archivo `.review.html` generado se escribe en el directorio temporal del sistema para que
-no pase a formar parte del repositorio accidentalmente. La CLI imprime su ruta absoluta para que puedas
-volver a abrir, mover o compartir el archivo.
-
-## Qué contiene el informe
-
-El informe agrupa los cambios relacionados, renderiza los diffs de archivos, vincula los hallazgos con sus líneas correspondientes y
-admite niveles de gravedad y listas de verificación para la revisión. También puedes agregar comentarios mientras lees el informe
-y copiarlos como Markdown.
-
-## Requisitos
-
-- Ejecuta el comando dentro del árbol de trabajo de Git revisado o pasa `--repo <dir>`.
-- Los commits a los que hace referencia la revisión deben existir localmente. Obtén o haz checkout de la rama del pull request
-  antes de renderizar.
-- Un archivo `.review.md` se resuelve sobre el repositorio local en modo de solo lectura.
-- Una instantánea `.review.json`, `.review.json.gz` o `.review.json.br` exportada previamente es
-  autocontenida y puede renderizarse sin Git.
-
-El primer renderizado puede descargar el visor de revisiones correspondiente. Lody lo verifica y lo almacena en caché localmente
-para su uso posterior.
-
-## Opciones
+### 1. Imprime el formato oficial de revisión
 
 ```bash
-npx lody review <file> --repo <dir>
-npx lody review <file> --output <report.html>
+npx lody review prompt
+```
+
+Esto imprime la especificación exacta `.review.md` (cambios agrupados, anotaciones de severidad P0/P1/P2, referencias de línea y listas de comprobación) para que tu agente la siga.
+
+</Step>
+<Step>
+
+### 2. Haz que el agente escriba un archivo `.review.md`
+
+Pide a tu agente que inspeccione el PR o la rama objetivo y escriba `<nombre>.review.md` fuera del repositorio (por ejemplo, en el directorio temporal del sistema) para que nunca se confirme por accidente.
+
+</Step>
+<Step>
+
+### 3. Renderiza y abre el informe HTML autónomo
+
+```bash
+npx lody review <name>.review.md
+```
+
+De forma predeterminada, Lody escribe `<nombre>.review.html` dentro del directorio temporal del sistema, imprime su ruta absoluta y lo abre en tu navegador. Dentro del informe puedes leer diffs agrupados, marcar casillas de comprobación, añadir comentarios en línea y copiar tus comentarios de vuelta como Markdown.
+
+</Step>
+</Steps>
+
+## Opciones de la CLI y requisitos
+
+```bash
+npx lody review <file> -r <dir>      # or --repo <dir>
+npx lody review <file> -o <out.html> # or --output <out.html>
 npx lody review <file> --no-open
 ```
 
-- `--repo` selecciona el repositorio utilizado para resolver un `.review.md`.
-- `--output` sobrescribe la ruta del HTML generado.
-- `--no-open` escribe el informe sin abrir el navegador.
+| Opción | Valor predeterminado | Propósito |
+| --- | --- | --- |
+| `-r`, `--repo <dir>` | Directorio actual | Repositorio Git usado para resolver las referencias de línea de `.review.md` en modo de solo lectura. |
+| `-o`, `--output <path>` | Directorio temporal del SO (`lody-review/<name>.review.html`) | Sobrescribe dónde se guarda el informe HTML autónomo. |
+| `--no-open` | Abre el navegador | Genera el archivo HTML sin lanzar el navegador automáticamente. |
+
+- Los commits referenciados deben existir localmente (haz `fetch` o `checkout` de la rama del PR primero).
+- Las instantáneas previamente exportadas `.review.json`, `.review.json.gz` o `.review.json.br` son autónomas y se renderizan sin repositorio Git.
+
+<Callout type="warn" title="Advertencias importantes: comentarios en navegador y descarga inicial del visor">
+  - **Guarda los comentarios antes de cerrar (`localStorage` en `file://`):** los comentarios que añades en un informe HTML abierto por `file://` se guardan en el `localStorage` del navegador y **pueden no conservarse** si reabres el archivo en otro navegador, lo mueves o renombras, o borras los datos locales del sitio. Haz siempre clic en **Copiar como Markdown** para guardar tus comentarios antes de cerrar o mover el archivo.
+  - **Se requiere red en la primera ejecución:** el primer renderizado descarga, verifica y almacena en caché localmente el paquete de visor independiente correspondiente. Una vez en caché, los renderizados posteriores funcionan sin conexión.
+</Callout>
+
+## Lody Review vs. Revisión de Diffs y PR integrada en la app
+
+| Capacidad | `lody review` (HTML autónomo) | [Visor de diffs](/es/docs/diff-viewer) y [GitHub](/es/docs/github) / [GitLab](/es/docs/gitlab) en la app |
+| --- | --- | --- |
+| **¿Requiere cuenta de Lody?** | No — funciona con cualquier agente o terminal | Sí (espacio de trabajo local o en la nube de Lody) |
+| **Ideal para** | Compartir con cualquiera un informe HTML de revisión estructurado y autónomo | Revisión interactiva por ronda mientras un agente edita código |
+| **Responder al agente** | Copia los comentarios como Markdown y pégalos en tu chat | Pasa el cursor sobre cualquier línea del diff, haz clic en `+` y pulsa **Enviar al chat** directamente |
+| **Sincronización de PR / MR y CI** | Solo instantánea sin conexión | Comprobaciones de PR/MR en vivo, hilos de revisión y [Auto Delivery](/es/docs/automations) |
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/diff-viewer" title="Visor de diffs y comentarios en línea">
+    Revisa cambios por ronda dentro de Lody y envía comentarios en línea directamente al agente.
+  </Card>
+  <Card href="/es/docs/github" title="Integración con GitHub">
+    Vincula PRs, hilos de revisión y estado de CI directamente dentro de tus sesiones de Lody.
+  </Card>
+  <Card href="/es/docs/gitlab" title="Integración con GitLab">
+    Conecta repositorios de GitLab para revisión de merge requests y seguimiento de pipelines.
+  </Card>
+  <Card href="/es/docs/cli" title="CLI de Lody">
+    Explora todos los comandos de terminal de `lody`, el modo daemon y los flujos en servidores remotos.
+  </Card>
+</Cards>

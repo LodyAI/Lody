@@ -396,8 +396,10 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import {
   buildAssistantTurnTimingRows,
+  formatAssistantTurnOutputTpsNumber,
   formatSilenceCompact,
   formatTurnClockTime,
+  resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
   type AssistantTurnTimingRow,
@@ -507,7 +509,7 @@ const EMPTY_GALLERY_ENTRIES: readonly SessionImageGalleryEntry[] = [];
  * Colours read the app theme's variables; sizes keep the existing scale.
  * Opacity declarations must match the locked compiler's exact HSL or color-mix
  * expression. Legacy conversions still need per-state visual verification;
- * `style/MIGRATION.md` owns that contract.
+ * `style/README.md` owns that contract.
  *
  * Retained dark variants and child-spacing utilities preserve their current
  * theme selectors, DOM ownership and cascade until those contracts are migrated.
@@ -7408,12 +7410,21 @@ type AssistantTurnUsageRow = {
   title?: string;
 };
 
-/** Tokens and estimated cost this turn consumed, in compact product-language units. */
-const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => {
+/** Tokens, average output rate, and estimated cost this turn consumed. */
+const AssistantTurnUsageRows = ({
+  usage,
+  durationMs,
+}: {
+  usage: SessionTurnTokenUsage;
+  durationMs?: number | null;
+}) => {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const exact = new Intl.NumberFormat(locale);
   const costUSD = usage.costUSD;
+  const outputTps = resolveAssistantTurnOutputTps(usage, durationMs);
+  const outputTpsRate =
+    outputTps === null ? '' : formatAssistantTurnOutputTpsNumber(outputTps, locale);
   /* Per-turn costs are small enough that cents hide the number; keep two
      fraction digits and spend more only where they carry information. */
   const formatCost = (value: number): string => {
@@ -7451,6 +7462,22 @@ const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => 
         write: exact.format(usage.cacheCreationInputTokens),
       }),
     },
+    ...(outputTps !== null && outputTpsRate
+      ? [
+          {
+            key: 'speed',
+            label: t('sessions.turnConfig.outputSpeed', 'Output speed'),
+            value: outputTps,
+            display: t('sessions.turnConfig.outputSpeedValue', '{{rate}} tok/s', {
+              rate: outputTpsRate,
+            }),
+            title: t(
+              'sessions.turnConfig.outputSpeedHint',
+              "Average output tokens per second over the turn's effective duration, including reasoning and tool calls."
+            ),
+          },
+        ]
+      : []),
     ...(typeof costUSD === 'number'
       ? [
           {
@@ -7476,6 +7503,7 @@ const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => 
           <div
             key={row.key}
             data-turn-cost={row.key === 'cost' ? '' : undefined}
+            data-turn-speed={row.key === 'speed' ? '' : undefined}
             {...stylex.props(activityTypography.caption, viewStyles.turnMetaRow)}
           >
             <dt {...stylex.props(viewStyles.turnMetaLabel)}>{row.label}</dt>
@@ -7924,7 +7952,12 @@ const AssistantTurnConfigInfoButton = ({
           ) : null}
         </dl>
         <AssistantTurnTimingRows message={message} isLive={isLive} />
-        {tokenUsage ? <AssistantTurnUsageRows usage={tokenUsage} /> : null}
+        {tokenUsage ? (
+          <AssistantTurnUsageRows
+            usage={tokenUsage}
+            durationMs={isLive ? null : resolveSessionHistoryDurationMs(message)}
+          />
+        ) : null}
       </Popover.Content>
     </Popover.Root>
   );

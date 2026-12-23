@@ -1,0 +1,114 @@
+---
+title: Codex 또는 Claude Code에서 전환하기
+description: 기존 Codex 또는 Claude Code 구독과 CLI 습관을 그대로 유지하고 로컬 기록을 가져오면서, 격리된 병렬 워크트리, 시각적 diff 리뷰, 멀티 디바이스 제어를 추가해 보세요.
+---
+
+# Codex 또는 Claude Code에서 전환하기
+
+<Callout type="info" title="핵심 요약">
+기존 Codex / Claude Code 구독, API 키, MCP 서버, 스킬, 저장소 파일을 그대로 유지합니다. Lody는 해당 런타임을 내 머신에서 직접 실행하면서 데스크톱, 브라우저, 모바일에서 리뷰하고 제어할 수 있는 격리된 워크트리 워크스페이스를 제공합니다.
+</Callout>
+
+## 그대로 유지되는 것
+
+- **구독 및 키:** 본인 소유의 Claude 또는 OpenAI 계정(또는 커스텀 엔드포인트)으로 내 머신에서 직접 로그인하므로 별도 프록시 추가 비용이 없습니다.
+- **로컬 실행:** 코드는 내 컴퓨터나 서버에 그대로 남아 있으며, 에이전트는 로컬 Lody 데몬을 통해 실행됩니다.
+- **터미널 워크플로:** 원할 때 언제든 터미널에서 `claude`나 `codex`를 계속 사용할 수 있습니다. 아무 저장소 폴더에서나 `lody app .`을 실행하면 해당 디렉터리가 Lody 데스크톱에서 바로 열리며, 기존 CLI 채팅 기록도 Lody로 가져올 수 있습니다.
+- **저장소 지침 및 스킬:** `CLAUDE.md`, `AGENTS.md`, 로컬 스킬 폴더(`.agents/skills`, `.claude/skills`, `.codex/skills`)가 자동으로 그대로 작동합니다.
+
+## 기존 방식과의 대응 관계
+
+| 지금 CLI에서 하는 일 | Lody에서 작동하는 방식 |
+| --- | --- |
+| 터미널 탭을 열고 `claude` / `codex` 실행 | [세션](/ko/docs/session) 시작(또는 터미널에서 `lody app .` 실행) |
+| 같은 저장소에서 터미널 2~3개를 띄워 두고 파일 충돌 걱정 | GitHub 및 GitLab 세션에 격리된 [워크트리](/ko/docs/worktrees)와 브랜치 자동 생성, 로컬 프로젝트는 **Worktree** 선택 |
+| 터미널 출력을 위로 스크롤하며 변경 내용 확인 | 구조화된 라운드별 [Diff 및 줄 단위 코멘트](/ko/docs/diff-viewer) 검토 |
+| 터미널 로그나 스크린샷을 복사해 팀원에게 전달 | [실시간 세션 핸드오프](/ko/docs/session-handoff)로 팀원이 같은 스레드와 워크트리에서 이어서 작업 |
+| `/model`을 입력하거나 프로젝트별 플래그 기억하기 | [`/` 슬래시 명령어 허브](/ko/docs/slash-commands) 사용 또는 [에이전트 역할](/ko/docs/agent-roles)로 프리셋 저장 |
+| 장시간 실행이나 권한 승인 프롬프트를 책상 앞에서 대기 | [iOS / Android](/ko/docs/mobile)에서 권한 승인, diff 확인, 방향 전환(steer) 처리 |
+
+## Lody가 시각적으로 더해주는 경험
+
+원시 터미널 스크롤 로그를 쫓아가는 대신, 완료된 모든 라운드마다 대화형 수정 파일 요약과 diff 리뷰 화면이 제공됩니다.
+
+<ConversationDiffPreview locale="ko" />
+
+## 6단계 전환 체크리스트
+
+<Steps>
+<Step>
+
+### 1. Lody 데스크톱 설치 (또는 개발 서버에 CLI 설치)
+
+[빠른 시작](/ko/docs/quickstart)을 따라 설치하세요. 데스크톱 앱은 로컬 데몬을 내장해 자동으로 시작합니다.
+
+</Step>
+<Step>
+
+### 2. AI 프로바이더에서 Claude Code 및 Codex 연결
+
+**Settings → AI Providers**를 열고 **Claude Code** 및/또는 **Codex**(둘 다 Lody가 관리하며 자동 업데이트됨)를 추가한 뒤 로그인하고 **Test**를 클릭합니다. 여러 계정을 격리된 프로필로 구성할 수도 있습니다. 자세한 내용은 [AI 프로바이더](/ko/docs/ai-providers)를 참고하세요.
+
+</Step>
+<Step>
+
+### 3. 프로젝트 추가 및 기존 CLI 기록 동기화
+
+저장소 안에서 `lody app .`을 실행하거나 **Settings → Projects**에서 추가합니다. Lody는 기존 로컬 Codex 및 Claude Code 세션 기록을 가져올 수 있으므로 진행 중인 스레드를 잃지 않습니다. 자세한 내용은 [로컬 프로젝트](/ko/docs/local-project#기존-에이전트-기록-동기화)를 참고하세요.
+
+</Step>
+<Step>
+
+### 4. 라운드별 리뷰로 실제 작업 하나 끝내 보기
+
+[첫 번째 세션 실행하기](/ko/docs/first-session)를 따라 실시간 **방향 전환(Steer)**, 라운드별 diff, 줄 단위 코멘트, `/` 슬래시 명령어 허브를 경험해 보세요.
+
+</Step>
+<Step>
+
+### 5. 병렬 워크트리를 위해 GitHub 또는 GitLab 연결
+
+[GitHub](/ko/docs/github) 또는 [GitLab](/ko/docs/gitlab)을 연결하면 새 세션마다 격리된 워크트리가 자동 생성되고 CI를 추적하며 [자동 전달(Auto Delivery)](/ko/docs/automations)을 켤 수 있습니다.
+
+</Step>
+<Step>
+
+### 6. 자주 쓰는 조합을 에이전트 역할로 저장
+
+반복해서 쓰는 조합(예: Opus 리뷰어, 빠른 Codex 수정기)을 재사용 가능한 [에이전트 역할](/ko/docs/agent-roles)로 저장해 `@role`로 호출하세요.
+
+</Step>
+</Steps>
+
+## 일반 터미널 CLI가 여전히 더 나은 경우
+
+- 짧은 한 줄 셸 질의나 Unix 스크립트에서 stdin/stdout을 파이핑하는 경우(`cat err.log | claude -p ...`).
+- 백그라운드 데몬을 설치하고 싶지 않은 최소 SSH 환경.
+
+## 자주 묻는 질문
+
+### Lody가 Claude Code나 Codex의 기능을 제한하거나 감싸서 축소하나요?
+
+아니요. Lody는 Claude Code와 Codex 모두에 대해 공식 수준의 ACP 어댑터를 유지 관리하며 실시간 방향 전환(steer), `AskUserQuestion`, Fast / Ultrafast 모드, 백그라운드 작업, 목표(Goals), 컨텍스트 압축(compaction)을 모두 지원합니다. 자세한 내용은 [고급 세션 기능](/ko/docs/claude-codex-capabilities)과 [ACP 기능 지원](/ko/docs/acp-feature-support)을 참고하세요.
+
+### 같은 워크스페이스에서 Claude Code, Codex와 다른 에이전트를 함께 쓸 수 있나요?
+
+네. Claude Code, Codex, Antigravity, Kimi Code, Pi, DeepSeek Harness 또는 모든 ACP Registry 런타임을 나란히 실행할 수 있으며, 세션 도중에 자동 컨텍스트 인계와 함께 에이전트를 전환할 수도 있습니다.
+
+### Lody를 설치하면 기존 `claude`나 `codex` CLI 설정이 망가지나요?
+
+아니요. Lody는 `~/.lody/` 아래에서 자체적으로 격리된 런타임과 워크트리를 관리하므로 전역 터미널 바이너리나 기존 Git 체크아웃을 변경하지 않습니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/quickstart" title="빠른 시작">
+    3분 만에 Lody를 설치하고 첫 번째 프로바이더를 연결합니다.
+  </Card>
+  <Card href="/ko/docs/ai-providers" title="AI 프로바이더">
+    내장 프로바이더, 다중 계정 프로필, 커스텀 ACP 명령어를 관리합니다.
+  </Card>
+  <Card href="/ko/docs/acp-feature-support" title="ACP 기능 지원 매트릭스">
+    모든 내장 프로바이더의 지원 기능을 한눈에 비교합니다.
+  </Card>
+</Cards>

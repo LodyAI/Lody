@@ -244,7 +244,8 @@ function permissionModeIcon(modeId: string | null): ReactNode {
   if (face.kind !== 'hidden' && face.tone === 'warning') {
     return (
       <ShieldAlert
-        {...stylex.props(composerSurface.glyph14, composerSurface.faceWarning)}
+        {...stylex.props(composerSurface.glyph16, composerSurface.faceWarning)}
+        strokeWidth={1.5}
         aria-hidden="true"
       />
     );

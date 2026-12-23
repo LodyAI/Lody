@@ -3,7 +3,11 @@ import { getDesktopCallbackProtocol } from './desktop-channel'
 import { parseDeepLinkArg, resolveDesktopDeepLink } from './deep-link-url'
 import { app, dialog, shell } from 'electron'
 import { prepareAppLanguage, translateAppText } from './app-language'
-import { consumePendingDeepLink, getMainWindow, setPendingDeepLink } from './window-state'
+import {
+  consumePendingDeepLink,
+  getPreferredConversationWindow,
+  setPendingDeepLink
+} from './window-state'
 import { readDesktopLoginCallback } from './services/desktop-login'
 import { focusMainWindow } from './window'
 import { describeDeepLinkForAuthDebug, describeUrlForAuthDebug, logAuthDebug } from './auth-debug'
@@ -83,7 +87,7 @@ export function handleDeepLink(url: string): void {
   if (authToken !== null && authCallbackHandler) {
     // Authentication belongs to main even if there is no mounted product page.
     void authCallbackHandler(authToken)
-    const window = getMainWindow()
+    const window = getPreferredConversationWindow()
     if (window && !window.isDestroyed()) focusMainWindow(window)
     return
   }
@@ -99,7 +103,7 @@ export function handleDeepLink(url: string): void {
   })
   setPendingDeepLink(parsedDeepLink)
 
-  const window = getMainWindow()
+  const window = getPreferredConversationWindow()
   if (!window || window.isDestroyed()) {
     logAuthDebug('handleDeepLink deferred because main window is unavailable')
     return

@@ -1,8 +1,13 @@
 import { parseSessionLink } from '@lody/shared/session-link';
 import { selectTranscriptHistoryPositions } from '@lody/shared/session-data';
 import {
+  DEFAULT_GITLAB_BASE_URL,
+  GIT_HOST_CONTROL_MR_PROTOCOL_VERSION,
   isDefaultGitHubRemoteRepo,
   isManagedRemoteProject,
+  machineSupportsGitHostControl,
+  normalizeRemoteRepoRef,
+  type GitLabRepoRef,
   type RemoteRepoRef,
 } from '@lody/shared';
 import { getDefaultGitHostService } from '@/lib/git-hosts';
@@ -74,6 +79,7 @@ import {
   getAcpModelEffortChoices,
   getAcpModelFastSupport,
   getAcpModelSpeedTiers,
+  isAcpPermissionConfigOption,
   withAcpConfigOptionsForModel,
   machineSupportsPreparedSessionInputProtocol,
   machineSupportsMemoryProviders,
@@ -335,6 +341,8 @@ export type CreateOptions = CommonOptions &
     /** Mutually exclusive logical placement: standalone fire-and-forget vs sub-conversation. */
     conversationPlacement?: SessionCreatePlacement;
     repo?: string;
+    gitlabRepo?: string;
+    gitlabBaseUrl?: string;
     localProject?: string;
     worktree?: boolean;
     branch?: string;
@@ -2250,7 +2258,7 @@ export function validateTurnConfigOptionValues(
       );
       throw new SessionRunConfigValidationError(
         `Unknown ACP config option for the selected agent: ${id}.`,
-        'agent_config'
+        isAcpPermissionConfigOption({ id }) || id === 'mode' ? 'permission' : 'agent_config'
       );
     }
     const error = validateConfigOptionValue(option, value);
@@ -4175,6 +4183,99 @@ function resolveSessionCreateHistoryBackend(args: {
   });
 }
 
+export type CreateProjectSelection =
+  | { readonly kind: 'github'; readonly repoFullName: string; readonly branch: string }
+  | { readonly kind: 'gitlab'; readonly remoteRepo: GitLabRepoRef; readonly branch: string }
+  | {
+      readonly kind: 'local';
+      readonly selector: string;
+      readonly branch?: string;
+      readonly worktree: boolean;
+    };
+
+/**
+ * Pure validation and normalization of CLI/MCP project-target flags into a
+ * mutually exclusive selection. Runs before async catalog/wake I/O so invalid
+ * flags never wake a sleeping Cloud Machine.
+ */
+export function parseCreateProjectSelection(
+  options: Pick<
+    CreateOptions,
+    'repo' | 'gitlabRepo' | 'gitlabBaseUrl' | 'localProject' | 'worktree' | 'branch'
+  >,
+  context: { readonly hasParent: boolean }
+): CreateProjectSelection | undefined {
+  const normalizedRepo = normalizeCliValue(options.repo);
+  const normalizedGitLabRepo = normalizeCliValue(options.gitlabRepo);
+  const normalizedGitLabBaseUrl = normalizeCliValue(options.gitlabBaseUrl);
+  const normalizedLocalProject = normalizeCliValue(options.localProject);
+  const requestedBranch = normalizeCliValue(options.branch);
+
+  if (
+    context.hasParent &&
+    (normalizedRepo ||
+      normalizedGitLabRepo ||
+      normalizedGitLabBaseUrl ||
+      normalizedLocalProject ||
+      options.worktree ||
+      requestedBranch)
+  ) {
+    throw new Error(
+      '--parent cannot be used with --repo, --gitlab-repo, --gitlab-base-url, --local-project, --worktree, or --branch.'
+    );
+  }
+
+  const projectTargetCount =
+    Number(Boolean(normalizedRepo)) +
+    Number(Boolean(normalizedGitLabRepo)) +
+    Number(Boolean(normalizedLocalProject));
+  if (projectTargetCount > 1) {
+    throw new Error('Pass at most one of --repo, --gitlab-repo, or --local-project.');
+  }
+  if (normalizedGitLabBaseUrl && !normalizedGitLabRepo) {
+    throw new Error('Pass --gitlab-base-url together with --gitlab-repo.');
+  }
+  if (options.worktree === true && !normalizedLocalProject) {
+    throw new Error('Pass --worktree together with --local-project.');
+  }
+  if (requestedBranch && !normalizedRepo && !normalizedGitLabRepo && !normalizedLocalProject) {
+    throw new Error('Pass --branch together with --repo, --gitlab-repo, or --local-project.');
+  }
+
+  if (normalizedLocalProject) {
+    return {
+      kind: 'local',
+      selector: normalizedLocalProject,
+      ...(requestedBranch ? { branch: requestedBranch } : {}),
+      worktree: options.worktree === true,
+    };
+  }
+
+  if (!normalizedRepo && !normalizedGitLabRepo) {
+    return undefined;
+  }
+
+  const branch = resolveBaseBranchPreference({
+    preferredBranch: requestedBranch,
+    fallbackBranch: 'main',
+  });
+  if (normalizedRepo) {
+    return { kind: 'github', repoFullName: normalizedRepo, branch };
+  }
+
+  const remoteRepo = normalizeRemoteRepoRef({
+    provider: 'gitlab',
+    baseUrl: normalizedGitLabBaseUrl ?? DEFAULT_GITLAB_BASE_URL,
+    repoPath: normalizedGitLabRepo!,
+  });
+  if (!remoteRepo || remoteRepo.provider !== 'gitlab') {
+    throw new Error(
+      'Invalid GitLab repository reference: expected a valid repo path (e.g. group/repo) and http(s) baseUrl.'
+    );
+  }
+  return { kind: 'gitlab', remoteRepo, branch };
+}
+
 async function resolveCreateContext(args: {
   auth: AuthContext;
   workspace: WorkspaceSummary;
@@ -4199,17 +4300,9 @@ async function resolveCreateContext(args: {
     throw new Error('No current session is available for --use-current-session-as-parent.');
   }
 
-  const normalizedRepo = normalizeCliValue(args.options.repo);
-  const normalizedLocalProject = normalizeCliValue(args.options.localProject);
-  const requestedBranch = normalizeCliValue(args.options.branch);
-  if (
-    parentSessionId &&
-    (normalizedRepo || normalizedLocalProject || args.options.worktree || requestedBranch)
-  ) {
-    throw new Error(
-      '--parent cannot be used with --repo, --local-project, --worktree, or --branch.'
-    );
-  }
+  const projectSelection = parseCreateProjectSelection(args.options, {
+    hasParent: Boolean(parentSessionId),
+  });
 
   const currentSession = currentSessionId
     ? await resolveSessionMetaOrThrow(args.manager, currentSessionId)
@@ -4241,7 +4334,9 @@ async function resolveCreateContext(args: {
     const wakeLocalProjectId =
       parentSession?.project?.kind === 'local'
         ? parentSession.project.localProjectId
-        : normalizedLocalProject;
+        : projectSelection?.kind === 'local'
+          ? projectSelection.selector
+          : undefined;
     await ensureTargetMachineNotOffline({
       auth: args.auth,
       workspaceId,
@@ -4262,15 +4357,6 @@ async function resolveCreateContext(args: {
   });
 
   let project: ProjectRef | undefined;
-  if (normalizedRepo && normalizedLocalProject) {
-    throw new Error('Pass either --repo or --local-project, not both.');
-  }
-  if (args.options.worktree === true && !normalizedLocalProject) {
-    throw new Error('Pass --worktree together with --local-project.');
-  }
-  if (requestedBranch && !normalizedRepo && !normalizedLocalProject) {
-    throw new Error('Pass --branch together with --repo or --local-project.');
-  }
   if (parentSession) {
     project = resolveParentProjectRef(parentSession);
     const parentRepoFullName = project?.kind === 'github' ? project.repoFullName : undefined;
@@ -4282,28 +4368,53 @@ async function resolveCreateContext(args: {
         requesterUserId,
       });
     }
-  } else if (normalizedRepo) {
-    await assertGitHubRepoAccess({
-      auth: args.auth,
-      workspaceId,
-      repoFullName: normalizedRepo,
-      requesterUserId,
-    });
-    const branch = resolveBaseBranchPreference({
-      preferredBranch: requestedBranch,
-      fallbackBranch: 'main',
-    });
-    project = { kind: 'github', repoFullName: normalizedRepo, branch };
-  } else if (normalizedLocalProject) {
-    project = await resolveLocalProjectRefOnMachineOrThrow(
-      args.manager,
-      workspaceId,
-      args.auth,
-      targetMachine.id,
-      normalizedLocalProject,
-      args.requester,
-      requestedBranch,
-      args.options.worktree === true
+  } else if (projectSelection) {
+    switch (projectSelection.kind) {
+      case 'github':
+        await assertGitHubRepoAccess({
+          auth: args.auth,
+          workspaceId,
+          repoFullName: projectSelection.repoFullName,
+          requesterUserId,
+        });
+        project = {
+          kind: 'github',
+          repoFullName: projectSelection.repoFullName,
+          branch: projectSelection.branch,
+        };
+        break;
+      case 'gitlab':
+        project = {
+          kind: 'gitlab',
+          remoteRepo: projectSelection.remoteRepo,
+          branch: projectSelection.branch,
+        };
+        break;
+      case 'local':
+        project = await resolveLocalProjectRefOnMachineOrThrow(
+          args.manager,
+          workspaceId,
+          args.auth,
+          targetMachine.id,
+          projectSelection.selector,
+          args.requester,
+          projectSelection.branch,
+          projectSelection.worktree
+        );
+        break;
+      default: {
+        const _exhaustive: never = projectSelection;
+        throw new Error(`Unsupported create project selection: ${String(_exhaustive)}`);
+      }
+    }
+  }
+
+  if (
+    project?.kind === 'gitlab' &&
+    !machineSupportsGitHostControl(targetMachine, GIT_HOST_CONTROL_MR_PROTOCOL_VERSION)
+  ) {
+    throw new Error(
+      `Target machine ${targetMachine.id} does not support managed GitLab worktrees (update Lody on that machine).`
     );
   }
 
@@ -6068,9 +6179,11 @@ const sessionCreateCommand = new Command('create')
   .option('--use-current-session-as-parent', 'Use LODY_SESSION_ID as the parent session')
   .option('--title <title>', 'Fixed session title (default: generated from the prompt)')
   .option('--repo <owner/repo>', 'GitHub repository to attach')
+  .option('--gitlab-repo <group/repo>', 'GitLab repository path to attach')
+  .option('--gitlab-base-url <url>', 'GitLab host base URL (default: https://gitlab.com)')
   .option('--local-project <id|name|path>', 'Local project id, name, or root path')
   .option('--worktree', 'Create an isolated git worktree for --local-project')
-  .option('--branch <name>', 'Git branch to use for GitHub repos or local git projects')
+  .option('--branch <name>', 'Git branch to use for GitHub/GitLab repos or local git projects')
   .option('--mode <modeId>', 'ACP mode override')
   .option('--mcp-server-ids <json>', 'MCP ids as a JSON array; [] disables all')
   .option('--model <modelId>', 'ACP model override')
@@ -6730,6 +6843,7 @@ const sessionObserveCommand = new Command('observe')
                     })
                 );
                 if (selection.all) {
+                  const observeLogger = getLogger('session');
                   const reader = new WorkspaceSessionObserver({
                     listMetas: () => listSessionMetasForWorkspace(manager),
                     async readMeta(id) {
@@ -6738,16 +6852,24 @@ const sessionObserveCommand = new Command('observe')
                       if (!raw?.meta) throw new Error(`Session metadata is unavailable: ${id}`);
                       return raw.meta as SessionMeta;
                     },
-                    open: (id, onEvent) =>
+                    open: (id, onEvent, onError) =>
                       acquireSessionObservation({
                         manager,
                         sessionId: id,
                         signal: stop.signal,
                         emit: onEvent,
-                        onError: fail,
+                        onError,
                       }),
                     emit,
                     onError: fail,
+                    onSessionError: (id, error, retry) => {
+                      const action = retry
+                        ? `${retry.rateLimited ? 'rate limited' : 'sync failed'}, retrying in ${Math.round(retry.retryInMs / 1000)}s`
+                        : 'reader cleanup failed';
+                      observeLogger.warn(
+                        `[session.observe] [${id}] ${action}: ${formatErrorMessage(error)}`
+                      );
+                    },
                     follow: options.follow === true,
                   });
                   yield* Effect.acquireRelease(Effect.succeed(reader), (owned) =>

@@ -528,6 +528,34 @@ pub(crate) async fn resolve_canonical_forbidden_reason(
     canonicalize_forbidden_code(raw_msg, is_http_403)
 }
 
+/// Re-checks live runtime stop, read-only offline, role policy, `ReceiveHalted`, and E2EE
+/// custody before committing a local SQLite write after an earlier async step.
+pub(crate) async fn check_mid_call_local_write_block_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+) -> Option<String> {
+    if !runtime.is_running() {
+        return Some("runtime_stopped".to_string());
+    }
+    resolve_e2ee_and_role_block_reason(runtime, ws, None).await
+}
+
+/// Resolves a canonical failure reason after a durable local write has already landed.
+pub(crate) async fn resolve_post_commit_error_reason(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    err: &PortError,
+) -> String {
+    if err.kind == PortErrorKind::Forbidden {
+        return resolve_canonical_forbidden_reason(runtime, ws, &err.message, false).await;
+    }
+    if let Some(reason) = resolve_e2ee_and_role_block_reason(runtime, ws, Some(&err.message)).await
+    {
+        return reason;
+    }
+    err.message.clone()
+}
+
 /// Resolves a read-path `Forbidden` / HTTP 403 reason: surfaces higher-precedence read-blocking
 /// E2EE custody (`Terminal` / `AwaitingKeys` / explicit `E2EE_REASON_*` prefix excluding
 /// writer-only `e2ee_sealing_held`) when present, and otherwise preserves the upstream `raw_msg`

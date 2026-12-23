@@ -232,6 +232,91 @@ it.each(Object.keys(sorbetRemoteRequests) as Array<keyof typeof sorbetRemoteRequ
   }
 );
 
+it('restricts encrypted machine/git-host-control list-github-prs to the verified machine owner while passing fail-closed owner flag for list-gitlab-mrs', async () => {
+  const { runtime, handler } = createHarness(true);
+  const calls: Array<{
+    action: string;
+    options?: { allowMachineOwnerGitHubCredentials?: boolean };
+  }> = [];
+  Object.assign(handler, {
+    handleLocalMachineRpc: async (
+      request: import('@lody/shared/local-machine-rpc').LocalMachineRpcRequest,
+      _signal?: AbortSignal,
+      options?: { allowMachineOwnerGitHubCredentials?: boolean }
+    ) => {
+      if (request.method === 'machine/git-host-control') {
+        calls.push({ action: request.params.action, options });
+      }
+      return { ok: true, result: { type: 'machine/git-host-control', ok: true, pullRequests: [] } };
+    },
+  });
+
+  const githubRequest = {
+    method: 'machine/git-host-control' as const,
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    params: { action: 'list-github-prs' as const, repoFullName: 'LodyAI/Lody' },
+  };
+  const gitlabRequest = {
+    method: 'machine/git-host-control' as const,
+    workspaceId: 'workspace',
+    machineId: 'machine',
+    params: {
+      action: 'list-gitlab-mrs' as const,
+      remoteRepo: {
+        provider: 'gitlab' as const,
+        baseUrl: 'https://gitlab.com',
+        repoPath: 'team/app',
+      },
+    },
+  };
+
+  await expect(runtime.handleEncryptedFeatureRpc(githubRequest)).rejects.toThrow(
+    'e2ee_feature_unavailable'
+  );
+
+  const controller = new AbortController();
+  const nonOwnerRes = await runtime.handleEncryptedFeatureRpc(githubRequest, {
+    requestId: 'req-non-owner',
+    requesterDevice: 'member-device',
+    expiresAt: Date.now() + 60_000,
+    signal: controller.signal,
+    machineOwner: false,
+  });
+  expect(nonOwnerRes).toEqual({
+    ok: false,
+    code: 'e2ee_machine_not_owned',
+    error: 'Verified machine owner required',
+  });
+  expect(calls).toEqual([]);
+
+  const ownerRes = await runtime.handleEncryptedFeatureRpc(githubRequest, {
+    requestId: 'req-owner',
+    requesterDevice: 'owner-device',
+    expiresAt: Date.now() + 60_000,
+    signal: controller.signal,
+    machineOwner: true,
+  });
+  expect(ownerRes).toMatchObject({ ok: true });
+  expect(calls[0]).toEqual({
+    action: 'list-github-prs',
+    options: { allowMachineOwnerGitHubCredentials: true },
+  });
+
+  const sharedGitLabRes = await runtime.handleEncryptedFeatureRpc(gitlabRequest, {
+    requestId: 'req-shared-gitlab',
+    requesterDevice: 'member-device',
+    expiresAt: Date.now() + 60_000,
+    signal: controller.signal,
+    machineOwner: false,
+  });
+  expect(sharedGitLabRes).toMatchObject({ ok: true });
+  expect(calls[1]).toEqual({
+    action: 'list-gitlab-mrs',
+    options: { allowMachineOwnerGitHubCredentials: false },
+  });
+});
+
 it('admits encrypted file and preview features through machine dispatch while rejecting foreign routing and requester identity', async () => {
   const { runtime, handler } = createHarness(true);
   const files = new Map<string, string>();

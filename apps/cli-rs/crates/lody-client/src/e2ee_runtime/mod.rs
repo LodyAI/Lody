@@ -1,21 +1,19 @@
-//! Real E2EE 0.21 client runtime split along deep domain boundaries:
-//! - [`custody`]: unified single-unwrap workspace custody unsealing & KEK-sealed local state
-//! - [`lifecycle`]: explicit [`WorkspaceE2eeSlot`] lifecycle, `RepoClient` I/O gates, ledger/epoch ops
-//! - [`pairing`]: account-device pairing, member admission, and remote machine offer lifecycle
-//! - [`recovery`]: Recovery Vault (`E2eeCloudRpcPort` + `E2eeRuntime` commands) & v2 JSON bundles
-//! - [`ops`]: S5 RPC dispatch, workspace status/refresh/create, member invites, machine sharing
-//! - [`pins`]: persistent `WorkspaceModePins` quarantine (`R46`)
-//! - [`projection`]: single-oracle `status_snapshot()`, notification keys, `rpc-secret v2`, device notes
-//! - [`intent`]: member-signed `ExecutionIntentV2` records and the per-installation Roost writer seed
-//!
-//! Hard invariants (`apps/cli-rs/AGENTS.md`):
-//! - Credential non-leakage & AAD binding: never expose 32B device credentials to Streams/`RepoClient`/logs;
-//!   KEK AAD binds `(server_id, group_id, device_id)`.
-//! - `e2eeMachineOffer(poll)` never auto-approves; `approve` fences `ClaimVerified -> Admitting` under lock.
-//! - Re-check workspace/generation fencing across `await`s; `WorkspaceModePins` quarantine corrupt pins (`R46`).
+//! Real E2EE 0.21 client runtime over [`loro_e2ee::E2eeRuntime`].
+//! Hard invariants (`apps/cli-rs/AGENTS.md`): never expose 32B device credentials to
+//! Streams/`RepoClient`/logs; KEK AAD binds `(server_id, group_id, device_id)`;
+//! `e2eeMachineOffer(poll)` never auto-approves; `WorkspaceModePins` quarantines corrupt pins.
 
 mod at_rest;
 mod custody;
+mod desktop_content_rpc;
+mod desktop_lifecycle;
+mod desktop_local_agent;
+mod desktop_machines;
+mod desktop_management;
+mod desktop_members;
+mod desktop_pairing;
+mod desktop_recovery;
+mod desktop_reset;
 mod intent;
 mod lifecycle;
 mod member_admission;
@@ -27,6 +25,7 @@ mod recovery;
 
 pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
+pub use desktop_local_agent::LocalAgentE2eeControlPort;
 pub(crate) use intent::{
     ROOST_WRITER_SEED, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
 };
@@ -58,6 +57,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use tokio::sync::Mutex as AsyncMutex;
 use zeroize::Zeroizing;
@@ -196,6 +196,20 @@ pub struct LoroE2eeRuntimeEngine {
     legacy_ts_data_dir: RwLock<Option<PathBuf>>,
     legacy_ts_workspaces: RwLock<BTreeSet<WorkspaceId>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
+    pub(super) desktop_readers: RwLock<BTreeMap<WorkspaceId, BTreeMap<String, Option<String>>>>,
+    pub(super) desktop_creation_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_workspace_locks: RwLock<BTreeMap<WorkspaceId, Arc<AsyncMutex<()>>>>,
+    pub(super) desktop_reset_locks: RwLock<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pending_desktop_creations:
+        AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
+    pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
+    pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
+    desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
+    desktop_local_pairings:
+        RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
+    desktop_account_pairing: RwLock<desktop_pairing::DesktopAccountPairingState>,
+    local_agent_control: RwLock<Option<Arc<dyn LocalAgentE2eeControlPort>>>,
+    detached_keyring: AtomicBool,
 }
 
 impl std::fmt::Debug for LoroE2eeRuntimeEngine {
@@ -258,7 +272,48 @@ impl LoroE2eeRuntimeEngine {
             legacy_ts_data_dir: RwLock::new(None),
             legacy_ts_workspaces: RwLock::new(BTreeSet::new()),
             at_rest_keys: None,
+            desktop_readers: RwLock::new(desktop_lifecycle::desktop_readers_map()),
+            desktop_creation_locks: RwLock::new(BTreeMap::new()),
+            desktop_workspace_locks: RwLock::new(BTreeMap::new()),
+            desktop_reset_locks: RwLock::new(BTreeMap::new()),
+            pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
+            desktop_ledger_records: RwLock::new(BTreeMap::new()),
+            desktop_ledger_positions: RwLock::new(BTreeMap::new()),
+            desktop_rpc_originals: RwLock::new(BTreeMap::new()),
+            desktop_local_pairings: RwLock::new(BTreeMap::new()),
+            desktop_account_pairing: RwLock::new(
+                desktop_pairing::DesktopAccountPairingState::default(),
+            ),
+            local_agent_control: RwLock::new(None),
+            detached_keyring: AtomicBool::new(false),
         }
+    }
+
+    /// Detaches personal E2EE keyring/wipe calls from `RepoClient` so an embedded daemon in the
+    /// same process remains the sole keyring participant on the shared `LoroEngineHub`.
+    pub fn set_detached_keyring(&self, detached: bool) {
+        self.detached_keyring.store(detached, Ordering::SeqCst);
+    }
+
+    pub(super) fn active_keyring_sync(&self) -> Arc<dyn loro_e2ee::KeyringSync> {
+        if self.detached_keyring.load(Ordering::SeqCst) {
+            Arc::new(desktop_lifecycle::DetachedKeyringSync)
+        } else {
+            Arc::clone(&self.keyring_sync) as Arc<dyn loro_e2ee::KeyringSync>
+        }
+    }
+
+    pub(super) fn active_wiper(&self) -> Arc<dyn loro_e2ee::NamespaceWiper> {
+        if self.detached_keyring.load(Ordering::SeqCst) {
+            Arc::new(desktop_lifecycle::DetachedKeyringSync)
+        } else {
+            Arc::clone(&self.wiper) as Arc<dyn loro_e2ee::NamespaceWiper>
+        }
+    }
+
+    /// Attaches or replaces the embedded local-agent E2EE pairing/reset control port.
+    pub fn set_local_agent_control(&self, port: Option<Arc<dyn LocalAgentE2eeControlPort>>) {
+        *self.local_agent_control.write() = port;
     }
 
     /// Installs each unlocked encrypted workspace's legacy namespace migration key into `ring`,
@@ -419,12 +474,7 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
     async fn clear_runtime_secrets(&self) {
         // 1. Perform all synchronous, non-blocking secret erasure up front so a stalled cloud HTTP
         //    request or a `Reconnecting` `RepoClient` can never delay key scrubbing or teardown.
-        let vault_cleared_sync = if let Ok(mut guard) = self.cached_recovery_vault.try_lock() {
-            *guard = None;
-            true
-        } else {
-            false
-        };
+        let (vault_cleared_sync, vault_state_cleared_sync) = self.clear_cached_vault_sync();
         let mounted: Vec<(WorkspaceId, Arc<loro_e2ee::E2eeRuntime>)> = self
             .workspaces
             .read()
@@ -437,6 +487,11 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         for (ws, _) in &mounted {
             self.mark_workspace_unlocked(ws, false);
         }
+        self.desktop_readers.write().clear();
+        self.desktop_rpc_originals.write().clear();
+        self.desktop_local_pairings.write().clear();
+        self.desktop_account_pairing.write().clear();
+        *self.last_bound_account_id.write() = None;
         self.clear_slot_content_remotes();
         if let Some(ring) = self.at_rest_keys.as_ref() {
             ring.forget_all();
@@ -447,11 +502,8 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         //    so `stop()` / `shutdown_storage()` can proceed to `RepoClient::close()` and suspend.
         const SECRET_LOCK_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
         let async_scrub = async {
-            let vault_fut = async {
-                if !vault_cleared_sync {
-                    *self.cached_recovery_vault.lock().await = None;
-                }
-            };
+            let vault_fut =
+                self.clear_cached_vault_async(vault_cleared_sync, vault_state_cleared_sync);
             let lock_all_fut = async {
                 let mut join_set = tokio::task::JoinSet::new();
                 for (ws, rt) in mounted {
@@ -758,6 +810,10 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
             "unlock" => self.handle_unlock(workspace_id, &payload).await?,
             "complete_pending_wipe" => self.handle_complete_pending_wipe(workspace_id).await?,
             "security_code" => self.handle_security_code(workspace_id, &payload).await?,
+            other if other.starts_with("desktop_") => {
+                self.handle_desktop_e2ee_action(workspace_id, other, &payload)
+                    .await?
+            }
             other => {
                 return Err(PortError::new(
                     PortErrorKind::InvalidInput,

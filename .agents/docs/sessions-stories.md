@@ -8,7 +8,6 @@ pointer to this page live in
 this page is the full text of the rules summarised there.
 
 - Stories: composer/input-area/queue/draft variants under `src/stories/`;
-  attachment-rich list case is `SessionChatStream` → `HumanAndAgentAttachments`;
   shared full-page session conversation coverage is `SessionConversationPage.stories.tsx`
   using `session-conversation-page.tsx`.
 - `SessionHistoryReader` uses the real read-only view inside `WorkspaceCard` with
@@ -68,7 +67,7 @@ tests/e2e/browser-preview-stories.spec.ts --workers=1` for every registered Brow
   NEVER put appearance (color/spacing/border/sizing that changes how a component
   looks) in a story — it must live in the component under `src/components/**` or
   it never reaches production. To iterate on a component's look, edit the
-  component and preview via its DEDICATED story (e.g. `PermissionRequestCard.stories.tsx`,
+  component and preview via its DEDICATED story (e.g. `PermissionPrompt.stories.tsx`,
   which renders that real component directly). `SessionConversationPage.stories.tsx`
   is an INTEGRATION harness: the real page (`session-chat-interface.tsx` /
   `session-detail.tsx`) can't render in Storybook (needs the workspace
@@ -76,8 +75,8 @@ tests/e2e/browser-preview-stories.spec.ts --workers=1` for every registered Brow
   hand-composition MUST mirror production and drifts silently — keep it minimal
   and keep these in sync: (1) mobile vs desktop header mirrors `session-detail.tsx`
   `if (isMobile)` (mobile `BaseHeader`, `...` menu top-right via `actions`) and
-  the desktop merged `SessionTabBar` row + context strip (see the top-bar bullet
-  above); (2) `useIsMobile()` reads
+  the desktop merged `SessionTabBar` row + `SessionInfoBar` (see
+  [tabs and routing](sessions-tabs-routing.md)); (2) `useIsMobile()` reads
   `window.innerWidth` (not any CSS phone frame) → mobile stories resize the
   preview iframe via the `withMobileViewport` decorator so `isMobile` is true;
   (3) mobile renders full-bleed (no fake bezel/padding). After ANY UI change,

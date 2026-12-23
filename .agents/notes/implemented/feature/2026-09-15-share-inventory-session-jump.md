@@ -53,5 +53,5 @@ resolved workspace slug. The suite mocks the router, so it establishes the
 requested navigation, not that the destination route renders. Tab ordering has
 no test; it is a static array position in `settings-tabs.tsx`.
 
-Related: [static session sharing](../../proposed/architecture/2026-09-12-static-session-sharing.md),
+Related: [static session sharing](../architecture/2026-09-12-static-session-sharing.md),
 [the session header's share control](2026-09-14-session-header-share-control.md).

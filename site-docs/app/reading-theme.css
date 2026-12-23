@@ -87,19 +87,33 @@ html.dark {
   line-height: 1.78;
   overflow-wrap: anywhere;
 }
-#nd-page .prose :is(h2, h3, h4) {
+#nd-page .prose :is(h2, h3, h4):not(.lody-app-preview *, .not-prose *) {
   color: hsl(var(--landing-ink));
   font-weight: 570;
   letter-spacing: -0.022em;
 }
-#nd-page .prose a {
+#nd-page
+  .prose
+  a:not([data-card], .lody-app-preview *, .not-prose *, :is(h1, h2, h3, h4, h5, h6) *) {
+  color: var(--page-focus);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: hsl(var(--landing-primary) / 0.42);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition:
+    color 0.15s ease,
+    text-decoration-color 0.15s ease;
+}
+#nd-page
+  .prose
+  a:not([data-card], .lody-app-preview *, .not-prose *, :is(h1, h2, h3, h4, h5, h6) *):hover {
+  text-decoration-color: var(--page-focus);
+}
+#nd-page .prose a[data-card],
+#nd-page .prose :is(h1, h2, h3, h4, h5, h6) a {
   text-decoration: none;
   color: inherit;
-  font-weight: inherit;
-}
-#nd-page .prose a:hover {
-  text-decoration: underline;
-  text-underline-offset: 0.19em;
 }
 #nd-page [id],
 .docs-content #nd-page > h1 {

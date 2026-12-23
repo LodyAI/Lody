@@ -2,16 +2,14 @@
   "title": "實戰指南",
   "pages": [
     "workflow",
-    "parallel-agents",
     "agent-collaboration",
-    "session-orchestration",
     "agent-roles",
-    "session-handoff",
-    "diff-comments",
-    "magpie",
-    "mobile",
+    "today",
+    "automations",
     "scheduled-tasks",
+    "session-handoff",
     "team",
+    "mobile",
     "lody-review"
   ]
 }

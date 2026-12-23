@@ -1,41 +1,36 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto'
 import { link, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { E2eePasskeyCancelled, type E2eePasskeyPort } from '@lody/platform/e2ee-passkey'
 import { AppServerRpcError } from '@lody/shared/node/app-server-pipe'
 import { z } from 'zod'
 import { JSONRPC_ERROR_CODES } from '../../shared/app-server-wire'
 import type { DesktopSafeStorage } from '../e2ee-custody.mjs'
+import { base64url, desktopPasskeyPort } from './e2ee-passkey-macos.mjs'
 import type { HostControlRequestHandler } from './app-server-host-control'
 import type { AuthIdentitySource } from './app-server-runtime'
+
+export interface DesktopRecoveryFileDialogPort {
+  showSaveDialog(options: {
+    defaultPath: string
+    filters: { name: string; extensions: string[] }[]
+  }): Promise<{ canceled: boolean; filePath?: string }>
+  showOpenDialog(options: {
+    properties: 'openFile'[]
+    filters: { name: string; extensions: string[] }[]
+  }): Promise<{ canceled: boolean; filePaths: string[] }>
+}
 
 export interface DesktopDaemonCredentialStore {
   readonly inMemory: Map<string, SealedDaemonCredentialRecord>
   readonly inFlight: Map<string, Promise<Record<string, unknown>>>
-  readonly blockedAuthGenerations: Map<string, number>
-  signOutEpoch: number
-  isBlocked(userId: string, generation: number): boolean
-  markSigningOut(userId: string, generation: number): void
 }
 
 export function createDesktopDaemonCredentialStore(): DesktopDaemonCredentialStore {
-  const store: DesktopDaemonCredentialStore = {
+  return {
     inMemory: new Map(),
-    inFlight: new Map(),
-    blockedAuthGenerations: new Map(),
-    signOutEpoch: 0,
-    isBlocked(userId: string, generation: number): boolean {
-      const blockedGen = this.blockedAuthGenerations.get(userId)
-      return blockedGen !== undefined && generation <= blockedGen
-    },
-    markSigningOut(userId: string, generation: number): void {
-      this.signOutEpoch += 1
-      const prev = this.blockedAuthGenerations.get(userId)
-      if (prev === undefined || generation > prev) {
-        this.blockedAuthGenerations.set(userId, generation)
-      }
-    }
+    inFlight: new Map()
   }
-  return store
 }
 
 interface HostOptions {
@@ -49,6 +44,9 @@ interface HostOptions {
   controlApiOrigin?: string
   fetchFn?: typeof fetch
   credentialStore?: DesktopDaemonCredentialStore
+  passkeyPort?: E2eePasskeyPort
+  recoveryFileDialog?: DesktopRecoveryFileDialogPort
+  defaultPasskeyLabel?: () => string
 }
 
 const scope = { namespace: z.string().min(1), keyId: z.string().min(1) }
@@ -60,6 +58,65 @@ const auth = z.strictObject({
   targetOrigin: z.string().min(1).optional(),
   credentialKind: z.enum(['session', 'cli_api_key']).optional()
 })
+const recoveryFileDialogParams = z.strictObject({
+  mode: z.enum(['save', 'open']),
+  defaultPath: z.string().min(1).optional()
+})
+const passkeyAssertParams = z.strictObject({
+  challengeB64: z.string().optional(),
+  rpId: z.string().optional(),
+  allowCredentialIdsB64: z.array(z.string()).optional(),
+  mode: z.enum(['available', 'register', 'authenticate']).optional(),
+  userHandleB64: z.string().optional(),
+  userName: z.string().optional(),
+  prfInputB64: z.string().optional(),
+  excludeCredentialIdsB64: z.array(z.string()).optional()
+})
+
+function computeDefaultPasskeyLabel(): string {
+  if (process.platform !== 'darwin') return 'This device'
+  const ver = typeof process.getSystemVersion === 'function' ? process.getSystemVersion() : ''
+  return ver ? `Mac · macOS ${ver}` : 'Mac'
+}
+
+async function resolveDefaultPasskeyPort(options: HostOptions): Promise<E2eePasskeyPort> {
+  if (options.passkeyPort) return options.passkeyPort
+  const electron = await import('electron')
+  return desktopPasskeyPort({
+    packaged: electron.app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    appPath: electron.app.getAppPath(),
+    window: () => {
+      const win =
+        electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
+      if (!win) throw new Error('e2ee_recovery_failed')
+      return win.getNativeWindowHandle()
+    }
+  })
+}
+
+async function resolveDefaultRecoveryFileDialog(
+  options: HostOptions
+): Promise<DesktopRecoveryFileDialogPort> {
+  if (options.recoveryFileDialog) return options.recoveryFileDialog
+  const electron = await import('electron')
+  return {
+    showSaveDialog: async (dialogOptions) => {
+      const win =
+        electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
+      return win
+        ? await electron.dialog.showSaveDialog(win, dialogOptions)
+        : await electron.dialog.showSaveDialog(dialogOptions)
+    },
+    showOpenDialog: async (dialogOptions) => {
+      const win =
+        electron.BrowserWindow.getFocusedWindow() ?? electron.BrowserWindow.getAllWindows()[0]
+      return win
+        ? await electron.dialog.showOpenDialog(win, dialogOptions)
+        : await electron.dialog.showOpenDialog(dialogOptions)
+    }
+  }
+}
 
 interface SealedDaemonCredentialRecord {
   userId: string
@@ -290,13 +347,6 @@ export async function revokeDesktopDaemonCredential(options: HostOptions): Promi
   const expectedServerId = serverId(options.selfhostOrigin)
   const dir = hostStorageDir(options)
   const before = source.getCachedSessionIdentity()
-  // Immediately block further minting for this account and invalidate any in-flight mint
-  // BEFORE awaiting async session lookup so a racing mint cannot seal or publish.
-  if (before.userId) {
-    store?.markSigningOut(before.userId, before.generation)
-  } else if (store) {
-    store.signOutEpoch += 1
-  }
   let sessionToken: string | null = null
   if (source.getBootstrapSession) {
     const bootstrap = await source.getBootstrapSession().catch(() => null)
@@ -311,7 +361,6 @@ export async function revokeDesktopDaemonCredential(options: HostOptions): Promi
   const after = source.getCachedSessionIdentity()
   const userId = after.userId ?? before.userId
   if (!userId) return
-  store?.markSigningOut(userId, after.generation)
   const slotKey = `${expectedServerId}\0${expectedAuthSiteOrigin}\0${userId}`
   const memCached = store?.inMemory.get(slotKey) ?? null
   store?.inMemory.delete(slotKey)
@@ -566,30 +615,12 @@ export function createHostRequestHandlers(
       }
 
       const before = source.getCachedSessionIdentity()
-      if (
-        credentialKind === 'cli_api_key' &&
-        before.userId &&
-        store.isBlocked(before.userId, before.generation)
-      ) {
-        return {}
-      }
       let token: string | null = null
       let verifiedUserId: string | null = null
-      let canMintNewCliKey = true
       if (source.getBootstrapSession) {
         const bootstrap = await source.getBootstrapSession()
         token = bootstrap?.token ?? null
-        const onlineVerifiedUserId = bootstrap?.userId ?? null
-        // When online verification is unavailable (503 / offline cold start), accept
-        // the returned cookie only if it directly matches its own persisted account
-        // binding. Existing sealed/in-memory keys can be reused; minting still requires
-        // online verification.
-        const offlineCookieUserId =
-          !onlineVerifiedUserId && token && source.readOfflineIdentityForToken
-            ? source.readOfflineIdentityForToken(token)
-            : null
-        verifiedUserId = onlineVerifiedUserId ?? offlineCookieUserId
-        canMintNewCliKey = Boolean(onlineVerifiedUserId)
+        verifiedUserId = bootstrap?.userId ?? null
       } else if (source.getSessionToken) {
         token = await source.getSessionToken()
         verifiedUserId = source.getCachedSessionIdentity().userId
@@ -603,14 +634,14 @@ export function createHostRequestHandlers(
         return verifiedUserId ? { token, userId: verifiedUserId } : { token }
       }
 
-      // Never mint or seal a CLI API key when the token's owner could not be verified.
-      if (!verifiedUserId) return {}
+      // Offline launch: allow reusing an existing in-memory or sealed CLI key for the
+      // confirmed persisted account, but never mint, force-refresh, or revoke offline.
+      const allowOnlineMutation = Boolean(verifiedUserId)
+      const userId = verifiedUserId ?? source.getVerifiedSessionAccountId?.() ?? null
+      if (!userId || (before.userId && before.userId !== userId)) return {}
+      if (p.forceRefresh && !allowOnlineMutation) return {}
 
       const authSiteOrigin = expectedAuthSiteOrigin!
-      const userId = verifiedUserId
-      if (store.isBlocked(userId, after.generation)) {
-        return {}
-      }
       const slotKey = `${expectedServerId}\0${authSiteOrigin}\0${userId}`
       // If sealing was unavailable or failed earlier in this run, keep reusing the single
       // in-memory key for this run and never mint a second permanent key.
@@ -629,29 +660,6 @@ export function createHostRequestHandlers(
       if (existingInFlight) return await existingInFlight
 
       const work = (async (): Promise<Record<string, unknown>> => {
-        const signOutEpochBefore = store.signOutEpoch
-        const hasSignOutRaced = (): boolean => {
-          const current = source.getCachedSessionIdentity()
-          return (
-            store.signOutEpoch !== signOutEpochBefore ||
-            store.isBlocked(userId, before.generation) ||
-            current.generation !== before.generation ||
-            current.userId !== userId
-          )
-        }
-        if (hasSignOutRaced()) return {}
-        const memRecheck = store.inMemory.get(slotKey)
-        if (
-          memRecheck &&
-          memRecheck.userId === userId &&
-          memRecheck.serverId === expectedServerId &&
-          memRecheck.authSiteOrigin === authSiteOrigin
-        ) {
-          return hasSignOutRaced() ? {} : { token: memRecheck.apiKey, userId }
-        }
-
-        // Check safeStorage availability BEFORE minting so we know whether we are on the
-        // sealed-persistence path or the single-key-per-run in-memory path.
         const canSeal = await isDaemonCredentialSealingAvailable(options)
         let cached: SealedDaemonCredentialRecord | null = null
         if (canSeal) {
@@ -667,21 +675,21 @@ export function createHostRequestHandlers(
             cached.serverId === expectedServerId &&
             cached.authSiteOrigin === authSiteOrigin
           ) {
-            return hasSignOutRaced() ? {} : { token: cached.apiKey, userId }
+            return { token: cached.apiKey, userId }
           }
         }
 
-        if (!canMintNewCliKey) return {}
-        if (hasSignOutRaced()) return {}
+        if (!allowOnlineMutation) return {}
+
         const fetchImpl = await resolveDefaultFetch(options)
         if (p.forceRefresh && canSeal && cached?.apiKeyId) {
           await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, cached.apiKeyId)
         }
-        if (hasSignOutRaced()) return {}
         const minted = await mintCliApiKey(fetchImpl, authSiteOrigin, token)
         if (!minted || !minted.apiKey) return {}
 
-        if (hasSignOutRaced()) {
+        const current = source.getCachedSessionIdentity()
+        if (current.generation !== before.generation || current.userId !== userId) {
           if (minted.apiKeyId) {
             await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, minted.apiKeyId)
           }
@@ -699,43 +707,13 @@ export function createHostRequestHandlers(
         if (canSeal) {
           try {
             await writeSealedDaemonCredential(dir, options, aad, record)
-            if (hasSignOutRaced()) {
-              await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
-              if (record.apiKeyId) {
-                await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-              }
-              return {}
-            }
           } catch {
-            if (hasSignOutRaced()) {
-              await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
-              if (record.apiKeyId) {
-                await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-              }
-              return {}
-            }
             // Sealing failed after mint: retain this single key in memory for the run so
             // restarts never mint additional permanent keys, and revoke it on sign-out/quit.
             store.inMemory.set(slotKey, record)
           }
         } else {
-          if (hasSignOutRaced()) {
-            if (record.apiKeyId) {
-              await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-            }
-            return {}
-          }
           store.inMemory.set(slotKey, record)
-        }
-        if (hasSignOutRaced()) {
-          store.inMemory.delete(slotKey)
-          if (canSeal) {
-            await unlink(daemonCredentialPath(dir, aad)).catch(() => {})
-          }
-          if (record.apiKeyId) {
-            await revokeCliApiKeyBestEffort(fetchImpl, authSiteOrigin, token, record.apiKeyId)
-          }
-          return {}
         }
         return { token: minted.apiKey, userId }
       })()
@@ -747,6 +725,108 @@ export function createHostRequestHandlers(
         if (store.inFlight.get(slotKey) === work) {
           store.inFlight.delete(slotKey)
         }
+      }
+    }),
+    'host/recovery-file-dialog': guarded(async (params) => {
+      const p = recoveryFileDialogParams.safeParse(params).data ?? invalid()
+      const fileDialog = await resolveDefaultRecoveryFileDialog(options)
+      if (p.mode === 'save') {
+        const res = await fileDialog.showSaveDialog({
+          defaultPath: p.defaultPath ?? 'lody-recovery.lodyrecovery',
+          filters: [{ name: 'Lody Recovery File', extensions: ['lodyrecovery'] }]
+        })
+        if (res.canceled || !res.filePath) {
+          return { canceled: true }
+        }
+        return { canceled: false, filePath: res.filePath }
+      }
+      const res = await fileDialog.showOpenDialog({
+        properties: ['openFile'],
+        filters: [{ name: 'Lody Recovery File', extensions: ['lodyrecovery', 'json'] }]
+      })
+      const filePath = res.filePaths[0]
+      if (res.canceled || !filePath) {
+        return { canceled: true }
+      }
+      return { canceled: false, filePath }
+    }),
+    'host/passkey-assert': guarded(async (params) => {
+      const p = passkeyAssertParams.safeParse(params).data ?? invalid()
+      const mode = p.mode ?? 'authenticate'
+      const defaultLabel = (options.defaultPasskeyLabel ?? computeDefaultPasskeyLabel)()
+      if (mode === 'available') {
+        let available = false
+        try {
+          const port = await resolveDefaultPasskeyPort(options)
+          available = await port.available()
+        } catch {
+          available = false
+        }
+        return { assertionB64: '', available, defaultLabel }
+      }
+      const port = await resolveDefaultPasskeyPort(options)
+      const rpId = p.rpId?.trim() || 'lody.ai'
+      const prfInput = p.prfInputB64
+        ? new Uint8Array(Buffer.from(p.prfInputB64, 'base64'))
+        : new TextEncoder().encode('lody-e2ee/vault-v1/prf-input\0')
+      try {
+        if (mode === 'register') {
+          if (!p.userHandleB64) invalid()
+          const userHandle = new Uint8Array(Buffer.from(p.userHandleB64, 'base64'))
+          const excludeCredentialIds = (p.excludeCredentialIdsB64 ?? []).map((b64) =>
+            base64url.encode(new Uint8Array(Buffer.from(b64, 'base64')))
+          )
+          const created = await port.register({
+            rpId,
+            userHandle,
+            userName: p.userName ?? 'Lody recovery vault',
+            prfInput,
+            excludeCredentialIds
+          })
+          const credBytes = base64url.decode(created.credentialId)
+          return {
+            assertionB64: '',
+            credentialIdB64: Buffer.from(credBytes).toString('base64'),
+            prfEnabled: created.prfEnabled,
+            userVerified: true
+          }
+        }
+        const allowCredentialIds = (p.allowCredentialIdsB64 ?? []).map((b64) =>
+          base64url.encode(new Uint8Array(Buffer.from(b64, 'base64')))
+        )
+        const assertion = await port.authenticate({
+          rpId,
+          prfInput,
+          allowCredentialIds
+        })
+        const credBytes = base64url.decode(assertion.credentialId)
+        const prfFirst = assertion.prfFirst
+        let prfOutputB64: string | undefined
+        if (prfFirst && prfFirst.byteLength === 32) {
+          prfOutputB64 = Buffer.from(prfFirst).toString('base64')
+        }
+        prfFirst?.fill(0)
+        return {
+          assertionB64: '',
+          credentialIdB64: Buffer.from(credBytes).toString('base64'),
+          ...(assertion.userHandle
+            ? { userHandleB64: Buffer.from(assertion.userHandle).toString('base64') }
+            : {}),
+          userVerified: assertion.userVerified,
+          prfEnabled: Boolean(prfOutputB64),
+          ...(prfOutputB64 ? { prfOutputB64 } : {})
+        }
+      } catch (error) {
+        if (
+          error instanceof E2eePasskeyCancelled ||
+          (typeof error === 'object' &&
+            error !== null &&
+            'code' in error &&
+            error.code === 'e2ee_passkey_cancelled')
+        ) {
+          return { assertionB64: '', cancelled: true }
+        }
+        throw error
       }
     })
   }

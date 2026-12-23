@@ -1,6 +1,6 @@
 # Web and mobile personal-device custody
 
-Status: approved · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision: `signature-seed` purpose, no JavaScript fallback for private-key operations ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
+Status: approved · pre-freeze X-Wing custody alignment ([decision note](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-xwing-hpke.md)) and whitepaper 0.21 post-quantum signature revision: `signature-seed` purpose, no JavaScript fallback for private-key operations ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#post-quantum-signatures-and-checkpointed-ledger-whitepaper-021)
 Previously approved revision: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#same-origin-web-recovery) · [earlier](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#browser-self-unlock)
 
 Previously approved baseline: [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
@@ -14,10 +14,10 @@ not admit it. Each installation owns an independent device key set: a 32-byte
 signature seed, from which its control key (ML-DSA-65 plus ECDSA-P384) and its
 ECDSA-P384 device signing key are derived, an X-Wing (32-byte seed) encryption key
 and an Ed25519 transport key; its deviceId fingerprints the four public keys
-([proposal §2–§3](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
+([proposal §2–§3](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#2-device-keys)).
 Tabs and workers in one profile share one controlled installation. This Spec extends
 the platform boundary using core's ledger, signature, X-Wing HPKE and content formats
-as that proposal revises them; the revision is not implemented yet. It does not
+as that proposal revises them. It does not
 enable a product composition. The [owner approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#client-custody-revision-approval)
 identifies the earlier approved baseline and its scope. The recovery vault has
 its own approval and is outside this work.
@@ -43,7 +43,7 @@ temporary buffers. This keeps arithmetic on secret scalars out of JavaScript; it
 not hide unwrapped seeds from same-origin code. A client without WebAssembly, such as
 an iOS device in Lockdown Mode, fails closed with guidance and opens no encrypted
 workspace; a native iOS module covering X-Wing and the signature module is a planned
-follow-up ([proposal §13](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
+follow-up ([proposal §13](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#13-runtime)).
 Verification with public data alone may use an established JavaScript library where
 WebAssembly is unavailable. iOS/iPadOS 16.4 remains supported; WebCrypto P-384 signing
 and import of these PKCS#8 keys there still need on-device confirmation. No global WebCrypto replacement or injectable
@@ -162,10 +162,10 @@ their behavior; no unsupported channel may silently enter a plaintext path.
 The [shared fixed vectors](../../packages/e2ee-core/test/client-custody-vector.json)
 pin every purpose string, the NUL-terminated domain, canonical text/byte-string
 AAD and local version-1 wrapper bytes with public synthetic KEK/nonce/payloads.
-The closed purpose set gains `signature-seed`, which wraps the device's signature
-seed; the Ed25519 seed that custody already wraps becomes the transport key. The new
-purpose changes these vectors and the native keychain plugins; the current file
-predates it and pins five purposes.
+The closed set has six purposes: `signature-seed`, which wraps the device's signature
+seed, `transport-private-key` (the Ed25519 transport key), `encryption-private-key`,
+`device-credential`, `installed-epoch-key` and `rotation-candidate`. The current file
+pins all six, and both Capacitor keychain plugins accept exactly these six.
 The standalone generator uses a separate minimal CBOR encoder and OpenSSL; tests
 check the pinned DAG-CBOR codec, WebCrypto and noble AES-GCM, including binding and
 purpose substitution. Native adapters consume these same JSON bytes. Do not widen
@@ -173,12 +173,29 @@ the ledger's bounded CBOR subset, which intentionally omits text, to encode loca
 Exercise the public synthetic KEK inside native unit tests; these vectors authorize
 no production KEK import/export or additional plugin testing capability.
 
-This change defines ports, a pure replacement planner and fixed-vector checks.
-It does not implement a durable installation store. Browser cross-process
-KEK persistence, real IDB abort/quota/CAS, signature/HPKE byte equivalence, WebCrypto
-P-384 signing and PKCS#8 import on iOS 16.4 WebKit, portable host
-and runtime composition, native first unlock/reinstall and minimum-OS device
-acceptance remain separate implementation evidence. No deployment is established.
+The original change defined ports, a pure replacement planner and fixed-vector checks.
+The code now also contains the IndexedDB installation store and browser custody
+([adapters](../../packages/e2ee-core/src/adapters)), the
+[portable host](../../packages/e2ee-client/README.md), the
+[Web/mobile composition](../../packages/client-e2ee/README.md) and the Capacitor
+[custody adapter](../../apps/mobile-capacitor/e2ee-native-adapter.md). WebCrypto
+P-384 signing and PKCS#8 import on iOS 16.4 WebKit, native first unlock/reinstall and
+minimum-OS device acceptance remain separate evidence. No deployment is established.
+
+The standalone native iOS and Android apps don't use this wrapper, its purposes or its
+installation store, so the AAD and vectors in this Spec don't describe them:
+
+- **iOS, default WebView runtime:** one AES-256-GCM key per account, kept in the Keychain,
+  seals each workspace's device state directly. The AAD is `lody-ios-custody-v2` with the
+  account, workspace and slot.
+- **Optional Rust runtime on iOS and Android:** it seals one custody container per
+  workspace under a random data key, seals that data key under a fresh wrapping key, and
+  has the app's Keychain or Keystore key wrap the wrapping key. That last step uses the
+  same `0x01 || nonce || ciphertext || tag` framing with a platform-specific AAD.
+- **Android, default WebView runtime:** it does not open encrypted workspaces.
+
+Erasing this device's identity after confirmed removal or device revocation is
+implemented on [desktop](desktop-custody.md). Do not assume it on other clients.
 
 
 ## Pairing start and approver (owner approved 2026-11-01)
@@ -246,6 +263,11 @@ add passkeys. An unadmitted browser without a usable recovery package still need
 another personal device's approval. **Browser-first encrypted-workspace creation
 remains unsupported.**
 
+Current state (inspected 2026-12-22): the code goes beyond that last sentence. The shared
+creation engine has a `web` namespace, so a Web host can create an encrypted workspace
+with the browser as its first device. The approval above doesn't cover this, and this
+repository can't show whether a deployed Web build offers it.
+
 ### Recover within the existing device owner
 
 Authenticate the package before allocating identity, replay complete history from
@@ -278,7 +300,8 @@ Copy says “Open with passkey or recovery file”, “Save recovery file”, �
 “Signing in alone cannot open encrypted content” and “This empty file has no workspace
 backup yet”. Say “security code” and “membership and authorization information”, never
 ledger/version/key generation. Independent content/approval stays available on partial
-failure. Default-off gates remain; deployed/native acceptance is separate evidence.
+failure. The approval kept the gates off by default; the recovery setting now defaults
+to on. Deployed/native acceptance is separate evidence.
 
 ### Verified comparison scope
 

@@ -18,6 +18,7 @@ import {
   githubMergePullRequest,
   githubSetPullRequestState,
   isGitHubAutoMergeCleanStatusError,
+  type GitHostEnvironmentDeployment,
   type GitHubCheckRunsSummary,
   type GitHubIssueComment,
   type GitHubMergeMethod,
@@ -79,6 +80,7 @@ export interface GitHubPrDetailsData {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  environments?: GitHostEnvironmentDeployment[];
 }
 
 export type PrAutoMergeOutcome = 'auto-merge-enabled' | 'enqueued' | 'merged';

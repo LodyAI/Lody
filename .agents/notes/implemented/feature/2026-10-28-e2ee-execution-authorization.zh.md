@@ -12,7 +12,7 @@ PR: [#1991](https://github.com/LodyAI/Lody/pull/1991)
 
 ## 决定与流程
 
-本改动落实[白皮书](../../../../specs/e2ee/whitepaper.md)和[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)中的执行权限新鲜度要求，补充 [journal 边界](../../proposed/architecture/2026-10-26-e2ee-realtime-journal.md)。journal 和内容认证都不授予执行权限。
+本改动落实[白皮书](../../../../specs/e2ee/whitepaper.md)和[权限账本](../../../../specs/e2ee/permission-ledger.zh.md)中的执行权限新鲜度要求，补充 [journal 边界](../architecture/2026-10-26-e2ee-realtime-journal.md)。journal 和内容认证都不授予执行权限。
 
 ```text
 新执行（已认证的请求方公钥）
@@ -41,4 +41,4 @@ PR: [#1991](https://github.com/LodyAI/Lody/pull/1991)
 
 确定性测试扩展 `e2ee-runtime.test.ts`，使用真实签名账本与 SQLite、注入时钟及明确并发信号，覆盖计入读取耗时的 15 分钟精确边界、同一文件离线重启、设备／工作区隔离、并发成功／失败与重试、取消等待者、已知角色变化／撤销／移除、恢复与未知设备、回滚／损坏、超期读取、超时／晚回包和多页检查点一致性。受影响的 runtime/custody 测试、CLI 类型检查、限定范围的 lint/Effect 检查、格式、文档及公共／平台边界检查只证明本地实现。临时将新鲜度期限加倍后，15 分钟边界测试因错误返回 Authorized 而失败；恢复期限后通过。RPC 入口接入、请求完整性、journal claim 顺序、线上服务行为和真实网络／设备验收仍须分别完成；接口本身不启用执行派发。
 
-后续[执行 claim 集成](../../proposed/architecture/2026-10-28-encrypted-agent-execution-claim.zh.md)记录基于本基线的同成员机器限制及确定凭据撤权处理提案；授权调用签名不变。
+后续[执行 claim 集成](../architecture/2026-10-28-encrypted-agent-execution-claim.zh.md)记录基于本基线的同成员机器限制及确定凭据撤权处理提案；授权调用签名不变。

@@ -94,7 +94,7 @@ with the full access description in its accessible name/title.
 | `session-info-bar.tsx`, `session-info-chips.tsx`, `info-chip.tsx`            | Canonical cluster + fixed stage bar above the composer                                               |
 | `session-machine-info.tsx`                                                   | Execution target and its on-demand ownership details                                                 |
 | `session-info-action-state.ts`                                               | Which repository action the context stage offers                                                     |
-| `session-status-strip.tsx`                                                   | Priority-ordered connection/machine status (story coverage only)                                     |
+| `session-status-strip.tsx`                                                   | Priority-ordered connection/machine status; the component itself is rendered only in stories         |
 | `session-syncing-indicator.tsx`                                              | Catch-up spinner pinned to the bar's right edge                                                      |
 | `session-goal-banner.tsx`, `session-goal-control.ts`                         | Goal actions reused by the goal chip                                                                 |
 | `session-plan-bar.tsx`, `session-tasklist-mapping.ts`                        | Plan/tasklist presentation                                                                           |

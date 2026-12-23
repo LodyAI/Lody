@@ -49,6 +49,9 @@ this page is the full text of the rules summarised there.
 - Semantic close cues refresh on action-scope/layer mutations, including ancestor
   visibility. Ordinary message content updates do not trigger geometry reads;
   command dispatch still checks current visibility and modal ownership.
+- Each conversation surface is keyed by its session id, so a switch remounts it and no
+  local state crosses sessions
+  ([key boundary](../notes/implemented/architecture/2026-09-23-session-surface-key-boundary.md)).
 - `session-detail.tsx` owns session-switch local UI reset. Keep the reset in the
   render-phase `localStateSessionId !== sessionId` branch; do not add a second
   `useEffect([sessionId])` reset that replays the same state updates.
@@ -72,7 +75,8 @@ this page is the full text of the rules summarised there.
 Roost initialization pairs a directory page with its observation epoch. A
 validated owner page already includes the version advancement announced by its
 own reply, so that announcement must not require another foreground RPC before
-the page becomes readable. An ordinary page overtaken by a newer owner/control
+the page becomes readable
+([switch-cost measurements](../notes/implemented/architecture/2026-10-17-session-switch-rendering-cost.md)). An ordinary page overtaken by a newer owner/control
 revision cannot borrow that observation's epoch; later structural notifications
 still force a retry. Negotiated coherent checkpoints retain their ability to
 progress behind newer hints. Cached reads retain their pre-read epoch fence. The bridge persists accepted

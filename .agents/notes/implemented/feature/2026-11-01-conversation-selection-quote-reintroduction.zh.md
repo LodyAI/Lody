@@ -130,7 +130,7 @@ flowchart LR
 | Grok             | [包装层](https://github.com/LodyAI/acp-extension-grok/blob/2fc653bde0b1cc2570c9da308d4585526ed55591/src/proxy.js#L870-L879)原样转发 `session/prompt` 给运行时；没有检查运行时内部的模型请求。                                                                |
 | Devin            | [包装层](https://github.com/LodyAI/acp-extension-devin/blob/15c12e1cbbe98f5ae78aed9701080340c544665e/src/proxy.ts#L241-L251)转发 prompt 消息给运行时；没有检查运行时内部的模型请求。                                                                         |
 
-当前内置目录还包含 Bub 和 DimCode。在固定 main 的 `packages/shared/src/ai.ts` 与 `apps/cli/src/setting.ts` 中，Bub 使用用户设备的 `bub acp`，内置 DimCode 使用设备的 `dimcode acp`，都不是锁定的托管运行时产物。另一个 DimCode 注册表条目指定 `dimcode@0.5.12 acp`。注册表/自定义配置还可以选择其他 ACP 实现与版本。这些路径只有宿主边界证据，没有检查外部文字转换或完成运行时验收。
+当前内置目录还包含 Bub 和 DimCode。在固定 main 的 `packages/shared/src/ai.ts` 与 `apps/cli/src/agent/setting.ts` 中，Bub 使用用户设备的 `bub acp`，内置 DimCode 使用设备的 `dimcode acp`，都不是锁定的托管运行时产物。另一个 DimCode 注册表条目指定 `dimcode@0.5.12 acp`。注册表/自定义配置还可以选择其他 ACP 实现与版本。这些路径只有宿主边界证据，没有检查外部文字转换或完成运行时验收。
 
 这些路径都没有把 Lody 输入框节点或显示 spans 作为原生引用传输。聊天引用的共同格式化应位于共享 ACP 边界之前，而非 Codex 适配器中。文字传输兼容，不能证明引用语义、模型理解或桌面批注 UI 兼容。
 

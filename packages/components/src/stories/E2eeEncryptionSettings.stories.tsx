@@ -211,16 +211,6 @@ function Harness(props: HarnessProps) {
         <E2eeEncryptionStatus state={state} onRetry={fn()} onUpdate={fn()} onReview={fn()} />
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="devices">
-        <E2eeAddDeviceCard
-          runtime={{
-            accountPairingCode: never,
-            inspectAccountPairing: never,
-            approveAccountPairing: never,
-            declineAccountPairing: never,
-          }}
-        />
-      </E2eeConsoleSection>
-      <E2eeConsoleSection tab="devices">
         <E2eeDevicesPanel
           state={state}
           directory={directory}
@@ -229,6 +219,16 @@ function Harness(props: HarnessProps) {
           machines={new Map([['build', { name: 'Build server', os: 'linux' }]])}
           onRetry={fn()}
           onRevoke={fn()}
+        />
+      </E2eeConsoleSection>
+      <E2eeConsoleSection tab="devices">
+        <E2eeAddDeviceCard
+          runtime={{
+            accountPairingCode: never,
+            inspectAccountPairing: never,
+            approveAccountPairing: never,
+            declineAccountPairing: never,
+          }}
         />
       </E2eeConsoleSection>
       <E2eeConsoleSection tab="recovery">

@@ -9,6 +9,7 @@ import {
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
 import { useIsEncryptedWorkspace, useWorkspaceFeature } from '../../hooks/use-workspace-feature';
+import type { SettingsTabId } from './settings-tab-ids';
 import {
   Brain,
   Bot,
@@ -31,6 +32,8 @@ import {
   UserRoundCog,
   Users,
 } from 'lucide-react';
+
+export { SETTINGS_DEFAULT_TAB, type SettingsTabId } from './settings-tab-ids';
 
 export type SettingsSectionId =
   | 'account'
@@ -60,30 +63,6 @@ export const SETTINGS_NAV_SECTIONS: Array<{
   },
   { id: 'other', headingKey: null, defaultHeading: null },
 ];
-
-export type SettingsTabId =
-  | 'account'
-  | 'preferences'
-  | 'keyboard-shortcuts'
-  | 'workspace'
-  | 'shares'
-  | 'people'
-  | 'encryption'
-  | 'machines'
-  | 'agents'
-  | 'lody-agent'
-  | 'memory'
-  | 'agent-roles'
-  | 'prompt-shortcuts'
-  | 'mcp'
-  | 'projects'
-  | 'github'
-  | 'ai-usage'
-  | 'billing'
-  | 'data'
-  | 'plugins'
-  | 'feedback'
-  | 'about';
 
 export type SettingsPath =
   | '/$workspaceName/settings/account'
@@ -132,8 +111,6 @@ export type SettingsTabConfig = {
   parent?: SettingsTabId;
   path: SettingsPath;
 };
-
-export const SETTINGS_DEFAULT_TAB: SettingsTabId = 'preferences';
 
 export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {

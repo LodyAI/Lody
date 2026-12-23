@@ -1,139 +1,158 @@
 ---
 title: "Worktrees"
-description: "Aprende cómo Lody utiliza worktrees de Git para aislar tareas concurrentes de agentes de programación, sincronizar cambios y evitar colisiones."
+description: "Comprende cómo Lody usa Git worktrees aislados en GitHub, GitLab y proyectos Git locales, incluida su estructura de directorios, scripts de preparación y limpieza, y reglas de limpieza automática al archivar."
 ---
 
 # Worktrees
 
-Los worktrees son la base de cómo Lody aísla y gestiona las tareas concurrentes.
+Los **Git worktrees** son el mecanismo con el que Lody te permite ejecutar varios agentes de programación en paralelo sobre el mismo repositorio sin que se sobrescriban los archivos unos a otros. Lody gestiona worktrees aislados de forma coherente en **[GitHub](/es/docs/github)**, **[GitLab](/es/docs/gitlab)** y **[proyectos Git locales](/es/docs/local-project)**.
 
 ## ¿Qué es un worktree?
 
-Un worktree de Git es una copia de trabajo vinculada de tu repositorio. Cada worktree tiene su propio directorio de trabajo con una rama distinta en checkout, pero comparte el mismo historial de Git con tu repositorio principal.
+Un Git worktree es un directorio de trabajo vinculado a un repositorio Git compartido. Cada worktree hace checkout de su propia rama en su propia carpeta mientras comparte el mismo almacén subyacente de objetos Git, ofreciendo a cada sesión creación rápida, diffs limpios y cero colisiones de archivos entre tareas.
 
-## Cómo usa Lody los worktrees
+## Cómo crea y organiza Lody los worktrees
 
-Cuando creas una tarea en Lody, automáticamente:
+Al iniciar una sesión respaldada por Git con Worktree activado, Lody realiza automáticamente estos pasos:
 
-1. **Crea una nueva rama** - El nombre predeterminado es `session/<shortSessionId>` (los primeros 8 caracteres de `sessionId`; puedes renombrarla)
-2. **Configura un worktree** - Un directorio aislado donde trabaja el agente (uno por sesión)
-3. **Ejecuta el script de configuración** - Comandos opcionales a nivel de proyecto, como instalar dependencias o copiar plantillas de variables de entorno
-4. **Sincroniza los cambios** - Actualizaciones en tiempo real visibles en la interfaz web
+1. **Crea una rama aislada** — llamada `session/<shortSessionId>` por defecto (los primeros 8 caracteres del ID de sesión; puedes renombrarla en cualquier momento).
+2. **Hace checkout en un worktree dedicado** — un directorio aislado por sesión raíz.
+3. **Ejecuta tu script de preparación** — comandos opcionales a nivel de proyecto como copiar `.env.example` o instalar dependencias.
+4. **Transmite diffs en tiempo real** — los cambios se sincronizan en vivo a escritorio, web y móvil sin tocar tu checkout principal.
 
-```
-~/.lody/repos/<repoId>/
-├── bare.git/                # Repositorio Git bare (historial compartido)
-├── cache/                   # Caché de compilación, etc.
-└── worktrees/
-    ├── <sessionId-1>/       # Worktree para la sesión 1
-    └── <sessionId-2>/       # Worktree para la sesión 2
-```
+<Files>
+  <Folder name="~/.lody/repos/<repoId>" defaultOpen>
+    <Folder name="bare.git" />
+    <Folder name="cache" />
+    <Folder name="worktrees" defaultOpen>
+      <Folder name="<sessionId-1>" defaultOpen>
+        <File name="… (checkout aislado para la sesión 1)" />
+      </Folder>
+      <Folder name="<sessionId-2>" defaultOpen>
+        <File name="… (checkout aislado para la sesión 2)" />
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
 
-## Beneficios
+## Limpieza automática
 
-### Ejecución en paralelo
+Archivar una sesión raíz hace que su worktree gestionado por Lody quede elegible para limpieza automática de disco en la máquina propietaria. La conversación permanece en tu lista de Archivo hasta que la elimines permanentemente, mientras que el directorio de trabajo puede recuperarse antes.
 
-Cada tarea recibe su propio worktree, por lo que los agentes nunca interfieren con los cambios de los demás.
-
-### Aislamiento limpio
-
-- Sin cambios sin confirmar mezclándose entre tareas
-- Fácil de revisar, aprobar o descartar tareas individuales
-- Creación sencilla de PR por tarea
-
-### Limpieza automática
-
-Archivar hace que el worktree gestionado por Lody de una sesión raíz sea elegible para limpieza. La
-conversación permanece en la lista de archivados hasta su eliminación permanente; el directorio de
-trabajo puede eliminarse antes.
-
-| Recurso | Tras archivar y limpiar | Tras la eliminación permanente de la sesión |
+| Recurso | Tras archivar y limpiar | Tras eliminar permanentemente la sesión |
 | --- | --- | --- |
-| Historial de la conversación | Se conserva; la sesión se puede restaurar | Se elimina; la eliminación de la sesión no se puede deshacer |
-| Directorio del worktree gestionado por Lody | Eliminado por su máquina propietaria | Elegible para limpieza si aún está presente |
-| Rama local de Git y commits | Se conservan, incluido el commit de respaldo | Se conservan; la eliminación no borra la rama |
-| Cambios pendientes no ignorados | Preparados (staged) y confirmados (committed) localmente antes de la eliminación | Se aplica la misma regla de respaldo a los worktrees restantes |
-| Archivos ignorados, como `.env`, dependencias y resultados de compilación | Pueden descartarse junto con el directorio | Sin garantía de recuperación |
-| Directorio original del proyecto local | Fuera de la limpieza de worktrees gestionados | Fuera de la limpieza de worktrees gestionados |
+| **Historial de conversación** | Se conserva; la sesión se puede restaurar | Eliminado permanentemente (no se puede deshacer) |
+| **Directorio worktree gestionado por Lody** | Eliminado por su máquina propietaria | Elegible para limpieza si aún existe |
+| **Rama local de Git y commits** | Se conservan, incluido el commit de respaldo local | Se conservan; eliminar la sesión no borra la rama |
+| **Cambios pendientes no ignorados** | Preparados y confirmados localmente antes de borrar | Se aplica la misma regla de respaldo a worktrees restantes |
+| **Archivos ignorados por Git (`.env`, `node_modules`, salidas de compilación)** | **Sin respaldo** — se descartan junto con el directorio | Sin garantía de recuperación |
+| **Directorio original del proyecto local** | Nunca tocado por la limpieza de worktrees gestionados | Nunca tocado por la limpieza de worktrees gestionados |
 
-El daemon propietario limpia únicamente los worktrees bajo su directorio de datos de Lody después de
-que los metadatos del espacio de trabajo estén completos y el entorno de ejecución de la sesión se
-haya liberado. La limpieza puede retrasarse mientras esa máquina esté desconectada o si falla una
-eliminación. Los propietarios activos y desconocidos no se tocan; archivar únicamente una pestaña
-hija no elimina el worktree compartido de su sesión raíz. Si no se puede resolver el repositorio o
-falla un commit de respaldo, el directorio se conserva para reintentarlo.
+<Callout type="warn" title="Lee antes de archivar: archivos ignorados y scripts de limpieza">
+  El respaldo automático es un **commit local de Git**, no un push remoto ni un archivo completo del directorio:
 
-El respaldo es un commit local de Git, no un push remoto ni una copia de seguridad completa del
-directorio. Un script de limpieza configurado se ejecuta antes del respaldo, por lo que los archivos
-que elimine o modifique quedan fuera de esa protección; el fallo del script no impide la eliminación.
-Guarda fuera del worktree los archivos ignorados que necesites y cualquier archivo afectado por el
-script antes de archivar.
+  - **Los scripts de limpieza se ejecutan antes del commit de respaldo:** cualquier archivo borrado o modificado por tu script de limpieza queda fuera de la protección del respaldo, y si el script falla no detiene la eliminación.
+  - **`.env` y los archivos ignorados por Git no se respaldan:** secretos, artefactos ignorados sin seguimiento, dependencias y cachés de compilación se perderán cuando se recupere el worktree. Guarda fuera del worktree todo lo importante antes de archivar.
+</Callout>
 
-Cuando restauras y continúas una sesión cuyo worktree fue eliminado, Lody lo vuelve a crear a partir
-de la rama local conservada y ejecuta de nuevo el script de configuración. Los archivos ignorados
-deben recrearse por separado. La recuperación requiere que el repositorio propietario y la rama sigan
-existiendo; un proyecto local eliminado debe volver a añadirse. Eliminar manualmente los datos del
-repositorio de Lody también elimina esas ramas locales y respaldos, por lo que no equivale a
-archivar o eliminar una sesión.
+### Propiedad y comportamiento al restaurar
 
-## Scripts de configuración y limpieza de worktrees
+- **Límites seguros de propiedad:** El daemon propietario solo limpia directorios dentro de su directorio de datos de Lody después de que finalice la sincronización de metadatos del espacio de trabajo y se libere el entorno de ejecución de la sesión. Las sesiones activas nunca se tocan, y archivar solo una pestaña de chat hija no elimina el worktree compartido de la sesión raíz. Si falla un commit de respaldo, la limpieza vuelve a intentarlo más tarde en lugar de borrar trabajo sin confirmar.
+- **Restaurar una sesión ya limpiada:** Cuando desarchivas y continúas una sesión cuyo worktree fue recuperado, Lody recrea el worktree desde la rama local conservada y vuelve a ejecutar tu script de preparación. Los archivos ignorados por Git deberán recrearse aparte. Borrar manualmente `~/.lody/repos` elimina también esas ramas locales y respaldos, así que archiva siempre desde Lody en lugar de borrar carpetas a mano.
 
-Los scripts a nivel de proyecto te permiten preparar cada nueva sesión de manera consistente.
+## Scripts de preparación y limpieza de worktrees
 
-Usa un **script de configuración** para los comandos que deben ejecutarse después de que Lody cree el
-worktree y antes de que el agente reciba el primer prompt, por ejemplo:
+Los scripts a nivel de proyecto preparan cada nuevo worktree de forma uniforme antes de que el agente reciba su primer prompt y, opcionalmente, limpian artefactos pesados cuando se archiva una sesión.
 
-```bash
+<Steps>
+<Step>
+
+### 1. Abre la configuración del proyecto
+
+Abre **Configuración → Proyectos** y selecciona un proyecto Git local o un repositorio de GitHub.
+
+</Step>
+<Step>
+
+### 2. Añade comandos de preparación y limpieza
+
+Abre **Preparación de worktree (Worktree setup)** (se ejecuta justo tras crear el worktree, antes del turno 1) y **Limpieza de worktree (Worktree cleanup)** (se ejecuta al archivar, antes del commit de respaldo y la eliminación del directorio). Al salir del editor se guarda automáticamente.
+
+<Tabs items={['Bash (macOS / Linux)', 'PowerShell (Windows)']}>
+<Tab value="Bash (macOS / Linux)">
+
+```bash title="Worktree setup (Bash)"
 cp .env.example .env
-pnpm install
+pnpm install --frozen-lockfile
 ```
 
-Usa un **script de limpieza** para los comandos que deben ejecutarse cuando se archiva una conversación,
-antes de que Lody elimine el worktree del disco, por ejemplo:
-
-```bash
-rm -rf node_modules
+```bash title="Worktree cleanup (Bash)"
+rm -rf node_modules .next
 ```
 
-### Configurar scripts
+</Tab>
+<Tab value="PowerShell (Windows)">
 
-1. Abre **Configuración** -> **Proyectos**.
-2. Selecciona un proyecto local o un repositorio de GitHub.
-3. Abre **Configuración de worktree** y **Limpieza de worktree**.
-4. Añade los comandos para el shell que necesite tu proyecto y sal del editor para guardar.
-
-Para proyectos locales, Lody muestra el shell utilizado por la máquina de ese proyecto. Windows usa
-PowerShell; macOS, Linux y WSL usan Bash. Para repositorios de GitHub, puedes completar tanto Bash
-como PowerShell para que las sesiones funcionen en diferentes máquinas.
-
-Los scripts se ejecutan en el directorio del worktree. Las variables de entorno exportadas dentro del
-script solo viven durante ese proceso de script; si el agente en sí necesita una variable de entorno,
-configúrala en [Configuración del agente](/es/docs/quickstart).
-
-### Variables de entorno disponibles
-
-Lody define estas variables de entorno tanto para los scripts de configuración como para los de limpieza:
-
-| Variable                     | Descripción                                                              |
-| ---------------------------- | ------------------------------------------------------------------------ |
-| `LODY_WORKSPACE_ID`          | ID del espacio de trabajo actual                                         |
-| `LODY_SESSION_ID`            | ID de la conversación/sesión actual                                      |
-| `LODY_WORKTREE_PATH`         | Ruta absoluta al worktree de la sesión                                   |
-| `LODY_WORKTREE_BRANCH`       | Rama en checkout en el worktree                                          |
-| `LODY_WORKTREE_SCRIPT_PHASE` | `setup` o `cleanup`                                                      |
-| `LODY_GITHUB_REPO`           | Nombre completo del repositorio de GitHub, solo para proyectos de GitHub |
-| `LODY_LOCAL_PROJECT_ID`      | ID del proyecto local, solo para proyectos locales                       |
-
-El proceso del script también inicia con su directorio de trabajo actual establecido en `LODY_WORKTREE_PATH`, por lo que
-los comandos pueden usar `pwd` o la variable de entorno explícita:
-
-```bash
-echo "$LODY_SESSION_ID"
-echo "$LODY_WORKTREE_PATH"
-pnpm install
+```powershell title="Worktree setup (PowerShell)"
+Copy-Item .env.example .env
+pnpm install --frozen-lockfile
 ```
 
-## Próximos pasos
+```powershell title="Worktree cleanup (PowerShell)"
+Remove-Item -Recurse -Force node_modules, .next -ErrorAction SilentlyContinue
+```
 
-- [Configurar agentes](/es/docs/quickstart) - Configura tu agente de programación con IA preferido
-- [Agentes de programación en paralelo](/es/docs/parallel-agents) - Varias sesiones, worktrees aislados, visibilidad para el equipo
+</Tab>
+</Tabs>
+
+En proyectos locales, Lody muestra el shell nativo de la máquina de ese proyecto (PowerShell en Windows; Bash en macOS, Linux y WSL). En repositorios de GitHub multiplataforma, puedes configurar tanto scripts de Bash como de PowerShell.
+
+</Step>
+</Steps>
+
+<Callout type="info" title="Variables de entorno de scripts vs. del agente">
+  Las variables de entorno exportadas dentro de un script de worktree solo existen para el proceso de ese script. Si el propio agente de programación necesita variables de entorno en ejecución, configúralas en [Proveedores de IA](/es/docs/ai-providers).
+</Callout>
+
+<Accordions>
+  <Accordion title="Variables de entorno disponibles en los scripts de worktree">
+    Los scripts arrancan con su directorio de trabajo establecido en `LODY_WORKTREE_PATH` y reciben automáticamente estas variables:
+
+    | Variable | Descripción |
+    | --- | --- |
+    | `LODY_WORKSPACE_ID` | ID del espacio de trabajo actual |
+    | `LODY_SESSION_ID` | ID de la sesión actual |
+    | `LODY_WORKTREE_PATH` | Ruta absoluta al worktree de la sesión |
+    | `LODY_WORKTREE_BRANCH` | Rama Git activa en el worktree |
+    | `LODY_WORKTREE_SCRIPT_PHASE` | Ya sea `setup` o `cleanup` |
+    | `LODY_GITHUB_REPO` | Nombre completo `owner/repo` (solo proyectos de GitHub) |
+    | `LODY_LOCAL_PROJECT_ID` | ID del proyecto local (solo proyectos locales) |
+  </Accordion>
+</Accordions>
+
+## Preguntas frecuentes
+
+### ¿Usar worktrees modifica mi checkout local actual del repositorio?
+
+No. Lody mantiene los worktrees gestionados en `~/.lody/repos/<repoId>/worktrees/` sobre ramas dedicadas de sesión. Tu carpeta existente y la rama que tengas abierta permanecen intactas.
+
+### ¿Por qué archivar no liberó espacio en disco al instante?
+
+La limpieza se ejecuta en la máquina propietaria una vez que se libera el entorno de ejecución de la sesión y termina la sincronización de metadatos. Si esa máquina está desconectada, la recuperación espera hasta que vuelva a estar en línea.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/ai-providers" title="Proveedores de IA">
+    Configura entornos de agente y variables de entorno de ejecución por máquina.
+  </Card>
+  <Card href="/es/docs/workflow" title="Flujo de trabajo recomendado">
+    Aprovecha los worktrees aislados en paralelo a través de múltiples tareas a la vez.
+  </Card>
+  <Card href="/es/docs/session" title="Sesiones y pestañas">
+    Aprende cuándo bifurcar hacia un nuevo worktree frente a compartir el espacio de trabajo actual.
+  </Card>
+  <Card href="/es/docs/local-project" title="Proyectos locales">
+    Descubre cómo resuelven los proyectos Git locales las ramas locales vs. remotas al crear worktrees.
+  </Card>
+</Cards>

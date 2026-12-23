@@ -14,13 +14,13 @@ existing pages remain the content; this contract governs where they live and how
 
 Top-level docs groups under `content/docs/{en,zh}` express the reader's path:
 
-| Group                     | Reader question                                   |
-| ------------------------- | ------------------------------------------------- |
-| Getting Started           | How do I install Lody and finish one session?     |
-| Core Concepts             | What are the objects every screen assumes?        |
-| Guides                    | How do I complete a real workflow end to end?     |
-| Coming from another agent | I already use Codex or Claude Code; what changes? |
-| Feature List              | What does this one capability do?                 |
+| Group | Reader question |
+| --- | --- |
+| Getting Started | How do I install Lody, finish one session, or migrate from Codex / Claude Code? |
+| Core Concepts | What are the objects every screen assumes (workspaces, machines, projects, sessions, worktrees)? |
+| Guides | How do I complete an end-to-end workflow (parallelism, roles, Today, Automations, team handoff)? |
+| Workspace & Tools | How do I use daily conversation surfaces (Slash Hub, mentions, diffs, previews, GenUI, shortcuts)? |
+| Reference | How do I configure AI Providers, MCP, Skills, quotas, and CLI commands? |
 
 Parenthesized folder names are virtual groups: they change sidebar hierarchy without changing
 published URLs. The English and Chinese trees keep the same group names, page slugs, and
@@ -39,14 +39,16 @@ Every published docs page:
 - opens with the reader's outcome and who the page is for;
 - links prerequisites or a starting page before the steps;
 - ends with a next step rather than a dead end;
+- only documents generally available features reachable without Developer mode or Beta opt-ins;
 - uses `## FAQ` / `## 常见问题` only for real questions, because that section emits FAQPage JSON-LD;
 - prefers the registered rich MDX components over undifferentiated prose.
 
-## Stable URLs
+## Stable URLs and redirects
 
 Moving a page between parenthesized groups or between locales must not change its published URL.
-Renaming a slug is a redirect decision, not an editorial one; the site has no runtime redirect
-layer, so a slug change requires an explicit compatibility decision first.
+When consolidating redundant slugs into canonical pages, emit explicit 301 redirect rules across all
+8 locales in `out/client/_redirects` via `site-docs/scripts/finalize-prerender-html.mjs`
+(`RETIRED_DOC_SLUG_REDIRECTS`) and update internal links to point directly to the canonical page.
 
 ## Non-goals
 

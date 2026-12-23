@@ -53,6 +53,5 @@ Translation: current
 一个未提交的临时桌面 E2E 场景，在 1180px 宽的窗口里，于构建出的 Electron 应用中打开「设置 → Agent 角色 → 添加角色」。
 内容区中心和编辑器中心都在 710px。按下 Esc 后逐帧采样，编辑器在透明度降到 0 之前一直保留名称输入框和 606px 的高度，
 随后才卸载。`packages/ui/test/dialog.test.tsx` 覆盖了测得的中心、窗口缩放时的更新，以及以窗口居中的回退。
-`packages/components/tests/dialog-exit-snapshot.test.tsx` 保持退出动画不结束，断言 `data-ending-style`
-期间内容仍在；hook 改回直接返回实时值时，这个测试会失败。窄窗口下的夹紧只在独立的 Chromium 页面里验证过，
+目前没有随仓库提交的测试覆盖退出快照。窄窗口下的夹紧只在独立的 Chromium 页面里验证过，
 没有在 Electron 里验证。

@@ -286,7 +286,20 @@ describe('GitLab MR review hooks behavioral contracts', () => {
     let failMerge = false;
     const store = makeStore('ws-a' as WorkspaceId, async (_machineId, op) => {
       if (op.action === 'mr-get-details') {
-        return { type: 'machine/git-host-control', ok: true, mrDetails: makeMrDetails() };
+        return {
+          type: 'machine/git-host-control',
+          ok: true,
+          mrDetails: makeMrDetails({
+            environments: [
+              {
+                id: 11,
+                name: 'review/feat-mr',
+                url: 'https://feat-mr.preview.example.com',
+                status: 'success',
+              },
+            ],
+          }),
+        };
       }
       if (op.action === 'mr-action' && op.mrAction.kind === 'merge') {
         if (failMerge) {
@@ -316,6 +329,14 @@ describe('GitLab MR review hooks behavioral contracts', () => {
     );
 
     expect(hook.current.state).toBe('ready');
+    expect(hook.current.data?.environments).toEqual([
+      {
+        id: 11,
+        name: 'review/feat-mr',
+        url: 'https://feat-mr.preview.example.com',
+        status: 'success',
+      },
+    ]);
 
     let rebaseResult = true;
     await act(async () => {

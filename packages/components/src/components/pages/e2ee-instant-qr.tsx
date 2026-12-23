@@ -7,7 +7,7 @@ import { Button } from '@lody/ui/button';
 import { Card } from '@lody/ui/card';
 import { Collapsible } from '@lody/ui/collapsible';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { radius, space } from '@lody/ui/tokens/scales.stylex';
+import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useIsHandheldScanner } from '@/hooks/use-mobile';
 import { E2eeAccountPairingApprove } from './e2ee-account-pairing';
 import { canAddPhone, E2eeAddPhoneDialog } from './e2ee-add-phone';
@@ -15,7 +15,15 @@ import { useE2eeDeviceRequests } from './e2ee-device-requests';
 
 const styles = stylex.create({
   card: { display: 'flex', flexDirection: 'column', gap: space[3] },
-  cardLead: { margin: 0, color: colors.secondaryLabel },
+  // A quiet row title, not a card heading: adding a device is an occasional
+  // action beneath the device list, so it should not compete with that list.
+  cardTitle: { margin: 0, fontSize: text.bodySize, lineHeight: text.bodyLeading, fontWeight: 500 },
+  cardLead: {
+    margin: 0,
+    color: colors.secondaryLabel,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+  },
   phone: { display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: space[3] },
   disclosure: {
     display: 'flex',
@@ -56,10 +64,11 @@ type AddDeviceRuntime = Pick<
 >;
 
 /**
- * The Add device card in the encryption settings. A computer adds a phone by showing it a QR code.
- * Any new device can instead sign in and open an encrypted workspace; this device
- * then asks for the pairing code it shows. A request that did not reach this device
- * can still be approved with that code, entered below.
+ * The Add device card in the encryption settings, below the device list. Adding a device
+ * usually needs no visit here: the new phone or computer signs in and opens an encrypted
+ * workspace, and this device opens an approval window by itself. The card says so, and keeps
+ * the two fallbacks one step away: a QR code a phone can scan, and a pairing code entered by
+ * hand for a request that did not reach this device.
  */
 export function E2eeAddDeviceCard(props: { runtime: AddDeviceRuntime }) {
   const { t } = useTranslation();
@@ -74,13 +83,19 @@ export function E2eeAddDeviceCard(props: { runtime: AddDeviceRuntime }) {
   return (
     <Card.Root data-testid="e2ee-add-device">
       <div {...stylex.props(styles.card)}>
-        <Card.Title>{t('e2ee.addDevice.title')}</Card.Title>
+        <p {...stylex.props(styles.cardTitle)}>{t('e2ee.addDevice.title')}</p>
+        <p {...stylex.props(styles.cardLead)}>{t('e2ee.addDevice.lead')}</p>
+        {requests && requests.count > 0 && <E2eeWaitingRequestsCallout />}
         {addPhone && (
           <div {...stylex.props(styles.phone)}>
-            <p {...stylex.props(styles.cardLead)}>{t('e2ee.addPhone.cardLead')}</p>
-            <Button data-testid="e2ee-add-phone" onClick={() => setAddingPhone(true)}>
+            <Button
+              variant="secondary"
+              size="small"
+              data-testid="e2ee-add-phone"
+              onClick={() => setAddingPhone(true)}
+            >
               <Smartphone size={16} aria-hidden="true" />
-              {t('e2ee.addPhone.action')}
+              {t('e2ee.addDevice.phoneQr')}
             </Button>
             <E2eeAddPhoneDialog
               open={addingPhone}
@@ -89,10 +104,6 @@ export function E2eeAddDeviceCard(props: { runtime: AddDeviceRuntime }) {
             />
           </div>
         )}
-        <p {...stylex.props(styles.cardLead)}>
-          {t(addPhone ? 'e2ee.addPhone.computerLead' : 'e2ee.addDevice.lead')}
-        </p>
-        {requests && requests.count > 0 && <E2eeWaitingRequestsCallout />}
       </div>
       {manual && (
         <Collapsible.Root>

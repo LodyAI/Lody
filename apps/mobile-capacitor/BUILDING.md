@@ -35,9 +35,10 @@ The iOS publishing toolchain update selects `xcode-27` and Xcode 27.1 in
 
 ## CI release versioning
 
-Client publishing workflows are migrated separately. This package supplies the
-Capacitor build/sync commands; importing it does not enable publishing.
-Stable reads its version from `apps/mobile-capacitor/package.json`. Nightly retains
+No publishing workflow builds this package: Nightly and Stable ship the native clients
+in [`apps/mobile`](../mobile/README.md)
+([release guide](../../.github/client-releases.md#native-mobile-releases-ios-and-android)).
+Stable still reads its version from `apps/mobile-capacitor/package.json`. Nightly retains
 the same native identifiers, so Android version codes must remain comparable with
 Stable. The iOS build-number helper queries App Store Connect and increments the
 largest build number for the selected prerelease version.
@@ -136,15 +137,8 @@ Both commands run offline against an ephemeral `127.0.0.1` stub server without m
 - `--artifact-dir <dir>` saves a failure screenshot, WebView diagnostics JSON, and
   Android `logcat` excerpt when startup fails.
 
-In CI, both iOS Simulator and Android Emulator smoke jobs run in `release-e2e-gate.yml`,
-`upload-mobile-ios-to-app-store-connect` (`release-clients.yml`) and `publish-ios.yml`
-gate App Store archiving on the synced iOS Simulator smoke test, and
-`macos-product-tests.yml` runs the iOS Simulator smoke job daily on `main`.
-The iOS smoke jobs use the publishing toolchain on `xcode-27`. The Android
-release gate checks VM acceleration and verifies that the emulator can find the
-AVD in the job's temporary directory before building the app. The smoke script
-starts the AVD without Quick Boot snapshots and streams emulator output into the
-job log so failures before Android starts are visible.
+No CI workflow runs these smoke tests. The Android script starts the AVD without Quick
+Boot snapshots and streams emulator output so failures before Android starts are visible.
 
 ## iOS Simulator widget checks
 
@@ -215,13 +209,7 @@ in `PUSH_ANDROID_GOOGLE_SERVICES_JSON`. `configure:push` validates the package,
 project, app ID and API key, rejecting missing/invalid files and Admin service
 accounts before building. It never prints the configuration.
 
-For CI, add `PUSH_ANDROID_GOOGLE_SERVICES_JSON` as a GitHub Environment secret
-in `production` (Stable and Nightly) and in `staging` for staging builds, using
-that environment's Firebase client configuration. All three Android publishers
-(`release-cli.yml`, `publish-android.yml`, `nightly-electron.yml`) explicitly
-pass the secret into the consuming build step and require it even on persistent
-runners; a stale local file cannot substitute for a missing CI secret. Rebuild
-the APK after changing this configuration; it is not a runtime backend setting.
+Rebuild the APK after changing this configuration; it is not a runtime backend setting.
 
 Builds include both Capacitor PushNotifications and `onesignal-cordova-plugin`.
 Set `VITE_ONESIGNAL_APP_ID` for fallback; the backend `PUSH_SELF_HOSTED_ENABLED`

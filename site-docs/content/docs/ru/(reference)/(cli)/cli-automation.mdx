@@ -1,0 +1,196 @@
+---
+title: "CLI: агенты, MCP, Today и автоматизации"
+description: "Справочник команд lody agent-config, dsh, agent-role, mcp, today, schedule, automation и operation."
+---
+
+# CLI: агенты, MCP, Today и автоматизации
+
+Эта страница охватывает CLI-команды для AI-провайдеров, плагинов DeepSeek Harness, ролей агентов, MCP-серверов, заметок Today, задач по расписанию, событийных автоматизаций и операций. Об установке и режиме демона читайте в [Справочнике CLI](/ru/docs/cli).
+
+## lody agent-config
+
+Управление принадлежащими машине [AI-провайдерами](/ru/docs/ai-providers) из терминала. Команды `create`, `update` и `delete` требуют владельца машины и её онлайн-статус. Сохранённые значения переменных окружения работают только на запись и никогда не выводятся обратно.
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody agent-config list` | Список конфигураций агентов в пространстве (`--machine`, `--query`, `--limit`, `--cursor`, `--all-pages`, `--json`) |
+| `lody agent-config get <id>` | Получить безопасную сводку и метаданные возможностей одной конфигурации |
+| `lody agent-config show [idOrName]` | Показать поля конфигурации и список заданных имён env-переменных (поддерживается `LODY_AGENT_CONFIG_ID`) |
+| `lody agent-config create` | Создать конфигурацию встроенного провайдера или агента из реестра ACP |
+| `lody agent-config update <idOrName>` | Обновить название, описание, промпт либо добавить/удалить env-переменные |
+| `lody agent-config delete <idOrName>` | Удалить одну конфигурацию по ID или уникальному имени |
+| `lody agent-config refresh-capabilities <idOrName>` | Обновить кэшированные модели, режимы и опции на **текущей машине** |
+| `lody agent-config import-magpie` | Импортировать локальные шлюзы [Magpie](/ru/docs/magpie) на этой машине |
+
+### Встроенные типы vs реестр в `agent-config create`
+
+`--agent-type <type>` автоматически относит **9 встроенных идентификаторов** к встроенным средам: `claude`, `codex`, `antigravity`, `grok`, `pi`, `deepseek`, `bub`, `dimcode` и `minimax`. Все остальные идентификаторы — включая `kimi` и `devin`, сохранённые для обратной совместимости — разрешаются через реестр ACP.
+
+```bash
+lody agent-config create \
+  --workspace my-team \
+  --agent-type codex \
+  --name "Codex CI" \
+  --env OPENAI_API_KEY=... \
+  --prompt "Always run unit tests before finishing"
+
+lody agent-config update "Codex CI" --unset-env OLD_KEY --prompt ""
+lody agent-config refresh-capabilities "Codex CI" --workspace my-team
+```
+
+## lody dsh
+
+Запуск нативных команд плагинов DeepSeek Harness (`dsh`) внутри управляемого Lody профиля локального провайдера DeepSeek Harness:
+
+```bash
+lody dsh plugin add <package> --agent-config <configId>
+lody dsh plugin remove <package> --agent-config <configId>
+```
+
+- Опустите `--agent-config` в интерактивном терминале, чтобы выбрать из локальных провайдеров DSH.
+- **Не** передавайте `--profile` / `-p`: Lody сам привязывает профиль к выбранному провайдеру.
+
+## lody agent-role
+
+Просмотр [ролей агентов](/ru/docs/agent-roles) и отправка предложений по созданию/обновлению принадлежащей вам роли. Предложения появляются карточкой подтверждения в активной сессии (`--session <id>` или `LODY_SESSION_ID`) — нажмите **Save** в Lody для применения.
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody agent-role list` | Список ролей рабочего пространства (`--query`, `--limit`, `--cursor`, `--all-pages`, `--json`) |
+| `lody agent-role get <roleId>` | Показать полные данные роли, включая `promptPrefix` |
+| `lody agent-role create` | Предложить новую приватную роль (`--name`, `--machine-id`, `--agent-config-id`, опционально `--description`, `--prompt-prefix` или `--file role.json`) |
+| `lody agent-role update <roleId>` | Предложить обновления `--name`, `--description` или `--prompt-prefix` (передайте `""` для очистки; либо `--file patch.json`) |
+
+```bash
+lody agent-role list --workspace my-team --all-pages --json
+lody agent-role create --session SESSION_ID \
+  --name "Reviewer" --description "Review PRs for P0/P1 bugs" \
+  --prompt-prefix "$(cat reviewer.md)" \
+  --machine-id MACHINE_ID --agent-config-id CONFIG_ID
+lody agent-role update ROLE_ID --session SESSION_ID --file patch.json --request-id req-1
+```
+
+Повторно используйте `--request-id <id>` с теми же входными данными для безопасных ретраев. JSON-файлы используют ключи в camelCase (`name`, `machineId`, `agentConfigId`, `description`, `promptPrefix`) и не смешиваются с прямыми флагами полей.
+
+## lody mcp
+
+Управление [MCP-серверами](/ru/docs/mcp) рабочего пространства и авторизация OAuth или токенов на headless-машинах (пользовательские серверы поддерживают только **`stdio`** и **Streamable HTTP**):
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody mcp list` | Список настроенных MCP-серверов пространства (`--workspace`, `--offline`, `--json`) |
+| `lody mcp catalog` | Список всех 15 официальных интеграций в один клик и их статус добавления |
+| `lody mcp add` | Добавить официальный (`--official <id>`) или пользовательский (`--command`/`--arg`/`--env`/`--env-passthrough` либо `--url`/`--bearer-token`/`--header`) сервер; `--default` / `--no-default` |
+| `lody mcp set <idOrName>` | Обновить название, описание, подключение или включение по умолчанию |
+| `lody mcp remove <idOrName>` | Удалить MCP-сервер из рабочего пространства |
+| `lody mcp auth status` | Показать статус авторизации этой машины для каждого сервера |
+| `lody mcp auth login <server>` | Запустить OAuth-вход на этой машине (`--open` открывает локальный браузер; поддерживает вставку удалённого callback-URL `http://127.0.0.1/...`) |
+| `lody mcp auth token <server>` | Прочитать токен из stdin в локальное хранилище учётных данных машины (`--header <name>` или `--env <NAME>`) |
+| `lody mcp auth logout <server>` | Удалить сохранённые учётные данные сервера на этой машине |
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth token github
+lody mcp auth status
+```
+
+## lody today
+
+Чтение, поиск, редактирование и экспорт ежедневных заметок [Today](/ru/docs/today). Ссылки на узлы принимают канонические ссылки `lody://today/<userId>/<YYYY-MM-DD>?workspace=<id>&focus=<treeId>`, облачные веб-ссылки или голые `TreeID` в пределах страницы и автоматически переходят за узлами, перенесёнными на другой день.
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody today [date]` | Прочитать страницу Today (`today`, `yesterday` или `YYYY-MM-DD`) |
+| `lody today list` | Список страниц Today за диапазон дат |
+| `lody today search` | Поиск узлов по тексту, статусу todo или упоминанию |
+| `lody today add` | Добавить или вставить узел (`--todo`, `--outline`, `--kind code --lang <lang>`, `--markdown`) |
+| `lody today edit <ref>` | Заменить текст узла, блок кода или всю таблицу GFM (`--expect-text`, `--kind text\|code`) |
+| `lody today cell <ref> <row> <col> <text>` | Обновить одну ячейку таблицы (`row 0` — заголовок; одновременные правки сливаются поячеечно) |
+| `lody today todo <ref> [--done\|--open\|--clear]` | Установить или снять статус чекбокса задачи |
+| `lody today move` | Изменить порядок или родителя узлов на той же странице |
+| `lody today rm` | Удалить узлы (`--recursive` для поддеревьев) |
+| `lody today image <upload\|edit\|remove\|get>` | Прикрепить (локальный файл или публичный `http(s)` URL до 10 МБ), обновить `--alt` / `--display-width`, открепить или скачать изображение узла |
+| `lody today export` | Экспортировать страницы Today в Markdown или JSON |
+| `lody today open` | Открыть страницу Today или сфокусированный узел в Lody Desktop |
+
+```bash
+lody today
+lody today add --todo "Verify release checklist"
+lody today add --kind code --lang ts "const ok = true;"
+lody today image upload <ref> ./screenshot.png --alt "Latency chart"
+lody today cell <ref> 1 2 "Shipped"
+lody today search --todo open --json
+lody today export --from 2026-12-01 --to 2026-12-07 -o ./notes
+```
+
+## lody schedule
+
+Управление регулярными и разовыми [задачами по расписанию](/ru/docs/scheduled-tasks) (выполняются демоном целевой машины):
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody schedule list` | Список расписаний (`--query`, `--limit`, `--offset`, `--json`) |
+| `lody schedule show <schedule-id>` | Показать триггер, цель и политики одного расписания |
+| `lody schedule create --file <draft.json>` | Создать расписание (переопределение триггера: `--every 90m\|5h`, `--time-zone <IANA>`, `--mcp-server-ids <json>`, `--request-id`) |
+| `lody schedule edit <schedule-id> --file <draft.json>` | Обновить существующее расписание |
+| `lody schedule pause <schedule-id>` | Поставить расписание на паузу |
+| `lody schedule resume <schedule-id>` | Возобновить расписание после паузы |
+| `lody schedule run <schedule-id>` | Запустить задачу немедленно |
+| `lody schedule delete <schedule-id>` | Удалить расписание |
+
+```bash
+lody schedule list --workspace my-team --json
+lody schedule create --workspace my-team --file daily-triage.json --every 6h --time-zone America/Los_Angeles
+lody schedule run <schedule-id> --workspace my-team
+```
+
+## lody automation
+
+Регистрация JS-ожиданий условий и длительных команд под управлением Lody для автоматического возобновления сессии по срабатыванию условия или завершению команды (см. [Автоматизации](/ru/docs/automations)):
+
+| Подкоманда | Назначение |
+| --- | --- |
+| `lody automation register --file <check.js>` | Опрашивать JS-условие (`--key <slot>`, `--reason`, `--interval <ms>`, `--expires-at <ISO\|epochMs>`) |
+| `lody automation run <cmd> [args...]` | Запустить длительную команду напрямую без shell и разбудить сессию при выходе (`--cwd`, повторяемый `--env KEY=VALUE`, `--reason`) |
+| `lody automation list` | Список активных ожиданий и запусков сессии (`--session` или `LODY_SESSION_ID`) |
+| `lody automation show <id>` | Показать подробности одной записи автоматизации |
+| `lody automation cancel <id>` | Отменить незавершённое ожидание или запуск |
+| `lody automation activities` | Постраничный список недавних событий автоматизаций (`--limit`, `--before <cursor>`) |
+| `lody automation settings` | Показать текущие настройки автоматизаций сессии |
+| `lody automation configure --file <settings.json>` | Применить настройки автоматизаций сессии (например, параметры Auto Delivery) |
+
+```bash
+lody automation register --session SESSION_ID --file wait-for-ci.js --key ci --interval 30000 --reason "Wait for PR checks"
+lody automation run --session SESSION_ID --reason "Full integration suite" -- pnpm test:e2e
+lody automation list --session SESSION_ID --json
+```
+
+## lody operation
+
+Просмотр операций многосессионной оркестрации, записанных на **этой машине**, с ограничением по запрашивающей сессии и авторизованному пользователю (не агрегирует локальные хранилища других машин):
+
+```bash
+lody operation list --workspace my-team --session SESSION_ID --state active --json
+lody operation list --workspace my-team --session SESSION_ID --state finished --limit 20
+```
+
+Флаги: `--workspace`, `--session` (по умолчанию `LODY_SESSION_ID`), `--state <active|finished>`, `--limit` (1–100), `--cursor`, `--json`.
+
+## Дальше
+
+<Cards>
+  <Card href="/ru/docs/cli" title="Справочник CLI">
+    Вернуться к установке, режиму демона, обновлениям, рабочим пространствам и обзору 28 команд.
+  </Card>
+  <Card href="/ru/docs/cli-sessions" title="CLI: сессии, проекты и Git">
+    Команды `session`, `project`, `machine`, `github`, `git-host` и `git-identity`.
+  </Card>
+  <Card href="/ru/docs/mcp" title="MCP-серверы">
+    Изучите все 15 официальных MCP-интеграций в один клик и настройку OAuth.
+  </Card>
+  <Card href="/ru/docs/automations" title="Автоматизации">
+    Узнайте, как на практике работают ожидания условий, отслеживаемые команды и Auto Delivery.
+  </Card>
+</Cards>

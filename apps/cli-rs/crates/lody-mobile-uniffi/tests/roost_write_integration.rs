@@ -268,11 +268,11 @@ impl RemoteMachineRpcPort for RecordingRpcPort {
         self.calls.lock().expect("lock").push(RecordedRpcCall {
             method: method.to_string(),
             machine_id: machine_id.0.clone(),
-            params,
+            params: params.clone(),
         });
         match method {
             "session/cancel" => Ok(RemoteFeatureRpcReply {
-                result: json!({ "success": *self.dispatch_accepted.lock().expect("lock") }),
+                result: json!({ "type":"session/cancel_response", "sessionId": params["sessionId"], "success": *self.dispatch_accepted.lock().expect("lock") }),
                 responder_device_id: "dev-machine".to_string(),
             }),
             "session/dispatch-turn" => Ok(RemoteFeatureRpcReply {
@@ -1244,10 +1244,9 @@ async fn send_turn_roost_direct_queue_and_guide_preserve_invariants() {
     .expect("decode guide");
     assert_eq!(
         guided,
-        SendTurnResult::Uploaded {
+        SendTurnResult::Accepted {
             id: "u-guide-3".to_string(),
-            reason: None,
-            awaiting_guide: Some(true),
+            rpc_accepted: Some(true),
         }
     );
 
@@ -1488,7 +1487,16 @@ async fn interrupt_preserves_the_queue_across_rejection_and_retries_without_stee
             json!({
                 "op": "set", "path": ["mq"],
                 "value": [
-                    {"userTurnId": "q-head", "userId": "user-1", "acpSessionConfig": {"prompt": "first"}},
+                    {
+                        "userTurnId": "q-head", "userId": "user-1",
+                        "acpSessionConfig": {
+                            "prompt": "first", "cliType": "builtin", "agentType": "codex"
+                        },
+                        "e2eeIntent": format!(
+                            "sig:ws-interrupt:m-1:{}:q-head:builtin:codex:first",
+                            sid.0
+                        )
+                    },
                     {
                         "userTurnId": "draft", "operationId": "queue:draft",
                         "userId": "other", "paused": true,
@@ -1501,8 +1509,13 @@ async fn interrupt_preserves_the_queue_across_rejection_and_retries_without_stee
                     }
                 ]
             }),
+            json!({
+                "op": "set", "path": ["humanInputReceipts", "q-head"],
+                "value": {"userId": "user-1"}
+            }),
         ],
-    ).await;
+    )
+    .await;
     let head = read_doc_root(&doc).await["mq"][0].clone();
     let interrupt = |target: &str, message: &str| {
         runtime.runtime_call(
@@ -1609,7 +1622,11 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
         &doc,
         vec![
             json!({ "op": "set", "path": ["meta"], "value": { "sessionId": sid.0, "queuePaused": true } }),
-            json!({ "op": "set", "path": ["history"], "value": [] }),
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{ "id": "asst-running", "role": "assistant", "finished": false }]
+            }),
             json!({
                 "op": "set",
                 "path": ["mq"],
@@ -1658,9 +1675,10 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
     )
     .await;
 
-    // 1a. Non-recoveryOwned steer rejection preserves mq item.
+    // 1a. REQ-WRITE-05 Step C removes mq BEFORE session/steer RPC once the Roost primary is
+    // confirmed (preventing editable duplicates), and NEVER writes client Roost `state:` patches.
     rpc.set_steer_reply(Ok(
-        json!({ "applied": false, "recoveryOwned": false, "disposition": "busy" }),
+        json!({ "type":"session/steer_response", "sessionId":sid.0, "userTurnId":"q-steer-1", "applied": false, "recoveryOwned": false, "disposition": "busy" }),
     ));
     let busy_res: ControlTurnResult = serde_json::from_value(
         runtime
@@ -1686,11 +1704,12 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
     );
     assert_eq!(
         read_doc_root(&doc).await["mq"].as_array().map(Vec::len),
-        Some(4),
-        "non-recoveryOwned steer rejection must preserve mq item"
+        Some(3),
+        "REQ-WRITE-05 Step C must transfer ownership out of mq before session/steer RPC"
     );
 
-    // 1b. recoveryOwned=true replays sealed Roost turn (0 duplicates) and removes mq item.
+    // 1b. Calling steer again for the already-removed q-steer-1 returns message_not_queued and
+    // leaves the single sealed pending_apply turn untouched (0 duplicate turns, 0 state patches).
     rpc.set_steer_reply(Ok(
         json!({ "applied": false, "recoveryOwned": true, "disposition": "no-active-turn" }),
     ));
@@ -1707,13 +1726,13 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
                 }),
             )
             .await
-            .expect("controlTurn steer"),
+            .expect("controlTurn steer repeat"),
     )
-    .expect("decode steer");
+    .expect("decode steer repeat");
     assert_eq!(
         steer_res,
         ControlTurnResult::NotApplied {
-            reason: Some("no-active-turn".to_string()),
+            reason: Some("message_not_queued".to_string()),
         }
     );
 
@@ -1741,7 +1760,10 @@ async fn control_turn_steer_and_manage_mq_send_on_roost_re_sign_and_preserve_sea
 
     let doc_after_steer = read_doc_root(&doc).await;
     assert_eq!(doc_after_steer["mq"].as_array().map(Vec::len), Some(3));
-    assert_eq!(doc_after_steer["history"], json!([]));
+    assert_eq!(
+        doc_after_steer["history"],
+        json!([{ "id": "asst-running", "role": "assistant", "finished": false }])
+    );
     assert_eq!(
         doc_after_steer["lodySteerLinks"]["q-steer-1"],
         json!({ "targetId": "asst-running", "mode": "native" })
@@ -2308,11 +2330,18 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     let doc_403 = session_doc(&ns_403, &sid_403);
     patch_doc(
         &doc_403,
-        vec![json!({
-            "op": "set",
-            "path": ["mq"],
-            "value": [{ "userTurnId": "q-403-1", "task": "blocked promote", "acpSessionConfig": { "prompt": "blocked promote" } }]
-        })],
+        vec![
+            json!({
+                "op": "set",
+                "path": ["history"],
+                "value": [{ "id": "asst-active-403", "role": "assistant", "finished": false }]
+            }),
+            json!({
+                "op": "set",
+                "path": ["mq"],
+                "value": [{ "userTurnId": "q-403-1", "task": "blocked promote", "acpSessionConfig": { "prompt": "blocked promote" } }]
+            }),
+        ],
     )
     .await;
 
@@ -2368,22 +2397,31 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     );
 
     let new_sid_403 = SessionId("77777777-7777-4777-8777-777777777702".to_string());
-    let create_403_err = runtime_403
-        .runtime_call(
-            Some(&ws_403),
-            "createSession",
-            json!({
-                "sessionId": new_sid_403.0,
-                "machineId": "m-1",
-                "agentConfigId": "cfg-1",
-                "preferRoost": true,
-                "prompt": "blocked initial prompt",
-                "turnId": "t-create-403",
-            }),
-        )
-        .await
-        .expect_err("createSession initial turn 403 must abort before publishing :meta");
-    assert_eq!(create_403_err.kind, PortErrorKind::Forbidden);
+    let create_403: CreateSessionResult = serde_json::from_value(
+        runtime_403
+            .runtime_call(
+                Some(&ws_403),
+                "createSession",
+                json!({
+                    "sessionId": new_sid_403.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                    "prompt": "blocked initial prompt",
+                    "turnId": "t-create-403",
+                }),
+            )
+            .await
+            .expect("createSession initial turn 403 must return Unknown without publishing :meta"),
+    )
+    .expect("decode create 403");
+    assert!(
+        matches!(
+            &create_403,
+            CreateSessionResult::Unknown { session: Some(s) } if s.id == new_sid_403.0
+        ),
+        "post-seal createSession 403 must return Unknown with session, got {create_403:?}"
+    );
     assert!(
         load_session_meta_fields(&ns_403, &new_sid_403)
             .await
@@ -2441,9 +2479,9 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     assert!(
         matches!(
             &send_503,
-            SendTurnResult::Uploaded { id, awaiting_guide: None, .. } if id == "u-503-1"
+            SendTurnResult::Unknown { id, .. } if id == "u-503-1"
         ),
-        "transient 503 must return Uploaded (outbox durable), got {send_503:?}"
+        "transient 503 must return Unknown (outbox durable, REQ-WRITE-08), got {send_503:?}"
     );
     let meta_503 = load_session_meta_fields(&ns_503, &sid_503)
         .await
@@ -2451,22 +2489,31 @@ async fn roost_upload_ordering_preserves_mq_and_withholds_latest_user_msg_id_on_
     assert!(!meta_503.contains_key("latestUserMsgId"));
 
     let new_sid_503 = SessionId("77777777-7777-4777-8777-777777777704".to_string());
-    let create_503_err = runtime_503
-        .runtime_call(
-            Some(&ws_503),
-            "createSession",
-            json!({
-                "sessionId": new_sid_503.0,
-                "machineId": "m-1",
-                "agentConfigId": "cfg-1",
-                "preferRoost": true,
-                "prompt": "offline initial prompt",
-                "turnId": "t-create-503",
-            }),
-        )
-        .await
-        .expect_err("createSession initial turn 503 must abort before publishing :meta");
-    assert_eq!(create_503_err.kind, PortErrorKind::Unavailable);
+    let create_503: CreateSessionResult = serde_json::from_value(
+        runtime_503
+            .runtime_call(
+                Some(&ws_503),
+                "createSession",
+                json!({
+                    "sessionId": new_sid_503.0,
+                    "machineId": "m-1",
+                    "agentConfigId": "cfg-1",
+                    "preferRoost": true,
+                    "prompt": "offline initial prompt",
+                    "turnId": "t-create-503",
+                }),
+            )
+            .await
+            .expect("createSession initial turn 503 must return Unknown without publishing :meta"),
+    )
+    .expect("decode create 503");
+    assert!(
+        matches!(
+            &create_503,
+            CreateSessionResult::Unknown { session: Some(s) } if s.id == new_sid_503.0
+        ),
+        "post-seal createSession 503 must return Unknown with session, got {create_503:?}"
+    );
     assert!(
         load_session_meta_fields(&ns_503, &new_sid_503)
             .await

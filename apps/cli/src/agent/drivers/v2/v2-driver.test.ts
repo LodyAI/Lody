@@ -29,7 +29,8 @@ import {
   rootSessionScope,
   setRootWireSession,
 } from '@lody/shared/agent-domain';
-import { describe, expect, it, vi } from 'vitest';
+import type { LoroRepo } from 'loro-repo';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { Logger } from '../../../utils/logger';
 import {
   MCP_HTTP_MACHINE_ID_HEADER,
@@ -1750,6 +1751,106 @@ describe('V2 event mapper & legacy compat pure unit invariants', () => {
           ],
         }),
       }),
+    ]);
+  });
+
+  const createTerminalHistory = async () => {
+    const sessionId = 'v2-commands';
+    const repo: Pick<LoroRepo, 'getDocMeta'> = { getDocMeta: async () => undefined };
+    const doc = new SessionDocument(
+      repo as LoroRepo,
+      sessionId as SessionId,
+      async () => {},
+      createSilentLogger()
+    );
+    composeTestSessionDoc(doc);
+    onTestFinished(() => doc.destroy());
+    const backend = await createSessionBackend(doc, { historyBackend: 'loro' });
+    const store = createAcpEntityStore();
+    setRootWireSession(store, asAgentWireSessionId(sessionId));
+    const send = async (update: v2.UpdateSessionNotification['update']) => {
+      const events = mapV2SessionNotification({ sessionId, update });
+      const transitions = events.map((event) => applyDomainEventToEntityStore(store, event));
+      for (const notification of projectEntityTransitionsToLegacyNotifications(
+        transitions,
+        sessionId
+      )) {
+        await handleACPUpdateMessage(doc, notification, {
+          backend,
+          targetAssistantEntryId: 'turn-1',
+        });
+      }
+    };
+    const items = () => doc.sessionData.history.readAll().flatMap((turn) => turn.items);
+    return { send, items };
+  };
+
+  it('keeps one history row per command when V2 announces terminals before their tools', async () => {
+    const { send, items } = await createTerminalHistory();
+    const command = 'npm test';
+    // Codex sends terminal metadata first. Identical commands can run concurrently.
+    for (const [terminalId, toolCallId] of [
+      ['a', 'a'],
+      ['term-b', 'b'],
+    ] as const) {
+      await send({ sessionUpdate: 'terminal_update', terminalId, command, cwd: '/repo' });
+      await send({
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        title: command,
+        kind: 'execute',
+        status: 'in_progress',
+        rawInput: { command },
+        content: [{ type: 'terminal', terminalId }],
+      });
+    }
+    expect(items()).toMatchObject([
+      { toolCallId: 'a', status: 'in_progress' },
+      { toolCallId: 'b', status: 'in_progress' },
+    ]);
+    await send({
+      sessionUpdate: 'terminal_update',
+      terminalId: 'term-b',
+      exitStatus: { exitCode: 1 },
+    });
+    await send({ sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'failed' });
+    await send({
+      sessionUpdate: 'terminal_update',
+      terminalId: 'a',
+      output: { data: Buffer.from('ok').toString('base64') },
+      exitStatus: { exitCode: 0 },
+    });
+    await send({ sessionUpdate: 'tool_call_update', toolCallId: 'a', status: 'completed' });
+    expect(items()).toMatchObject([
+      {
+        toolCallId: 'a',
+        title: command,
+        status: 'completed',
+        content: expect.arrayContaining([
+          expect.objectContaining({ type: 'terminal_output', output: 'ok' }),
+        ]),
+      },
+      { toolCallId: 'b', title: command, status: 'failed' },
+    ]);
+  });
+
+  it('keeps the command and exit status for V2 terminals without a tool call', async () => {
+    const { send, items } = await createTerminalHistory();
+    const terminalId = 'standalone';
+    await send({ sessionUpdate: 'terminal_update', terminalId, command: 'echo ok' });
+    await send({
+      sessionUpdate: 'terminal_output_chunk',
+      terminalId,
+      data: Buffer.from('ok').toString('base64'),
+    });
+    expect(items()).toMatchObject([{ title: 'echo ok', kind: 'execute', status: 'in_progress' }]);
+    await send({ sessionUpdate: 'terminal_update', terminalId, exitStatus: { exitCode: 0 } });
+    expect(items()).toMatchObject([
+      {
+        title: 'echo ok',
+        status: 'completed',
+        content: [{ type: 'terminal_output', output: 'ok', exitStatus: { exitCode: 0 } }],
+      },
     ]);
   });
 

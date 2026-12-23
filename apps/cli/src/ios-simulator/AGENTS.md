@@ -2,25 +2,25 @@
 
 `CLAUDE.md` is a symlink to this file. CLI ancestor rules apply.
 
-- `service.ts` owns ephemeral workspace/session preview operations; `../device-preview/control-leases.ts`
+- `../device-preview/service.ts` owns ephemeral workspace/session preview operations; its `deviceControlLeases`
   is the machine Worker singleton that excludes other sessions across workspaces.
   Acquire before boot/download, revoke inputs and join cleanup before release. A stale
   operation must never release a replacement lease. Do not persist devices, frames,
   credentials or heartbeats in Repo metadata. Only the UUID `iosSimulatorPreviewRequestId`
   may publish agent-start discovery, never live state/authority; publication is best-effort.
-- `devices.ts` owns simctl listing/boot; `host-controls.ts` owns fixed device controls.
+- `service.ts` owns simctl listing/boot; `runSimulatorHostControl` in `controls.ts` owns fixed device controls.
   Validate foreign JSON and UDIDs; invoke argv directly. Listing never downloads a runtime, starts devices or opens a tunnel.
-- `gateway.ts` exposes only the fixed viewer, bound device stream and typed private
+- `../device-preview/gateway.ts` exposes only the fixed viewer, bound device stream and typed private
   control endpoint. It is behind the authenticated preview proxy; never forward arbitrary Baguette requests. Validate every input and active lease. Frames/status probes do not renew
   idle expiry; only explicit viewer heartbeat or valid input does.
 - WS/RTC share validation and teardown; never replay input. Local viewers stay offline.
   Lift single before dual; release both together. Keep ICE credentials ephemeral.
-- `guest-buttons.ts` owns the preview-local Home/App Switcher/Lock helper. Compile only
+- `createGuestButtons` in `controls.ts` owns the preview-local Home/App Switcher/Lock helper. Compile only
   bundled source with the installed simulator SDK into a private temporary directory;
   bind one guest service to the device; acknowledge releases, never replay uncertain
   commands, join teardown. Never restart SpringBoard. Prewarm failure preserves video.
-- `device-controls.ts` maps the shared control union to fixed loopback routes. Text
-  uses `host-controls.ts` to write the device clipboard, then sends acknowledged Cmd-V.
+- `createSimulatorDeviceControls` in `controls.ts` maps the shared control union to fixed loopback routes. Text
+  uses `runSimulatorHostControl` to write the device clipboard, then sends acknowledged Cmd-V.
   The IPC worker owns fixed simctl/devicectl commands for text, appearance,
   shake and deep links; abort joins child close before release. Do not delegate these to
   Baguette's subprocess paths: they can outlive the native server. Control bodies/errors never enter logs or RPC.
@@ -28,23 +28,23 @@
   notifies keyboard preferences so the guest software keyboard remains available.
   Never rewrite host-global Simulator preferences or reboot to change keyboards.
   Controls v1 supports the original actions; v2 adds the iPhone/iPad software keyboard toggle.
-- `exterior.ts` reads only the bound device's fixed definition/bezel routes, strips all
+- `readSimulatorExterior` in `controls.ts` reads only the bound device's fixed definition/bezel routes, strips all
   upstream URLs, and validates geometry plus bounded PNG dimensions. The gateway serves
   these behind the same private capability; resource reads never renew the lease.
   The separately negotiated `exterior {udid}` read uses fixed `chrome layout/composite`
   CLI arguments without boot, lease or server. Its bounded static artwork (256 KiB PNG)
   may cross authenticated RPC; never include screen pixels, paths or capabilities.
   Serialize reads, bound the in-memory cache, and recheck authorization before replying.
-- `h264-codec.ts` validates the pinned progressive AVC layout and `frame_num` continuity;
-  reject unknown layouts to MJPEG. `../device-preview/h264-flow.ts` owns ordered video credit,
+- The H.264 parser in `service.ts` validates the pinned progressive AVC layout and `frame_num` continuity;
+  reject unknown layouts to MJPEG. `DeviceH264Flow` in `../device-preview/gateway.ts` owns ordered video credit,
   bounded queues, fixed byte budgets and rate-limited IDR recovery. Never latest-drop encoded
   deltas; native backlog gaps invalidate the reference chain. Decoder ACK/recovery/config never
   renew leases.
-- `../device-preview/frame-flow.ts` owns sequenced JPEGs, bounded sliding credit, cumulative
+- `SimulatorFrameFlow` in `../device-preview/gateway.ts` owns sequenced JPEGs, bounded sliding credit, cumulative
   receiver ACK validation, latest-only pending replacement and bounded viewport scale. ACK/config
   traffic never renews the lease.
 - `../device-preview/viewer.ts` is fixed iframe HTML (with WebCodecs H.264, JPEG RAF decoding,
-  and `viewer-webrtc.ts`), without React/annotation injection. Probe actual avcC config, bound
+  and the WebRTC viewer script), without React/annotation injection. Probe actual avcC config, bound
   queues, close all VideoFrames and fence async probes. ACK decoded H.264 output independently
   of RAF; retain only one unpainted picture with a bounded paint timer. Reset recovery budget
   only after sustained decoded progress (30+ frames), never one output. Codec failures fall back

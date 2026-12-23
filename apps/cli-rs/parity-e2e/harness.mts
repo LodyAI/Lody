@@ -395,6 +395,8 @@ export interface StartDaemonOptions {
   startupTimeoutMs?: number;
   /** Explicit TS CLI entry (for example an external `dist-dev/index.js`); overrides the in-tree build. */
   nodeEntry?: string;
+  /** Start using the machine credential installed by the pairing protocol. */
+  pairedWorkspace?: string;
   /** Explicit Rust `lody` executable; overrides `LODY_PARITY_RUST_BIN` and `target/`. */
   rustBin?: string;
 }
@@ -463,6 +465,7 @@ export async function startDaemon(options: StartDaemonOptions = {}): Promise<Dae
       command = rustBin;
       args = ['start'];
     }
+    if (options.pairedWorkspace) args.push('--paired-workspace', options.pairedWorkspace);
   } catch (preSpawnErr) {
     if (ownsTmpRoot) {
       fs.rmSync(tmpRoot, { recursive: true, force: true });

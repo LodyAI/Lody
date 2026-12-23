@@ -280,6 +280,9 @@ impl RemoteMachineRpcPort for RecordingRpcPort {
                 result: json!({ "accepted": true }),
                 responder_device_id: "dev-machine".to_string(),
             }),
+            "session/edit-and-resend" if params["replacementUserTurnId"] == "u-lost" => {
+                Err(PortError::new(PortErrorKind::Timeout, "reply lost"))
+            }
             "session/edit-and-resend" => Ok(RemoteFeatureRpcReply {
                 result: json!({
                     "type": "session/edit-and-resend_response",
@@ -1626,32 +1629,15 @@ fn edit_session_roost_cold_read_and_send_write_gates() {
     // 4. Writable send dispatches strict `session/edit-and-resend` with NO `e2eeIntent`.
     runtime.set_role_policy(WorkspaceRolePolicy::ReadWrite);
     e2ee.set_state(&ws, unlocked_state(&ws));
-    let ok_res: EditSessionResult = serde_json::from_value(
-        runtime
-            .runtime_call(
-                Some(&ws),
-                "editSession",
-                json!({
-                    "action": "send",
-                    "sessionId": sid.0,
-                    "expectedUserTurnId": "u-edit-1",
-                    "id": "u-edit-2",
-                    "userId": "user-1",
-                    "text": "updated prompt",
-                }),
-            )
-            .await
-            .expect("writable editSession(send)"),
-    )
-    .expect("decode ok_res");
-    assert_eq!(
-        ok_res,
-        EditSessionResult::Accepted {
-            id: "u-edit-2".to_string()
-        }
-    );
+    let send = |id: &str| runtime.runtime_call(Some(&ws), "editSession", json!({
+        "action": "send", "sessionId": sid.0, "expectedUserTurnId": "u-edit-1",
+        "id": id, "userId": "user-1", "text": "updated prompt",
+    }));
+    let lost: EditSessionResult = serde_json::from_value(send("u-lost").await.unwrap()).unwrap();
+    assert!(matches!(lost, EditSessionResult::Unknown { .. }));
+    let ok_res: EditSessionResult = serde_json::from_value(send("u-edit-2").await.unwrap()).unwrap();
+    assert_eq!(ok_res, EditSessionResult::Accepted { id: "u-edit-2".to_string() });
     let calls = rpc.take_calls();
-    assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].method, "session/edit-and-resend");
     assert!(
         calls[0].params.get("e2eeIntent").is_none(),
@@ -1779,19 +1765,13 @@ fn retry_pending_input_and_forget_pending_input_roost_all_six_states() {
     )
     .await;
 
-    // (f) Mark `u-missing-meta` in `:meta` `missingHistoryUserMsgIds` -> Terminal.
+    // (f) Mark `u-missing-meta` missingHistory -> Terminal; `u-steer` daemon-owned pending -> Accepted.
     let doc_id = session_doc_id(&sid);
-    ns.meta()
-        .batch(
-            vec![set_doc_meta_field(
-                &doc_id,
-                "missingHistoryUserMsgIds",
-                wire_val(&json!({ "u-missing-meta": true })),
-            )],
-            None,
-        )
-        .await
-        .expect("mark missingHistoryUserMsgIds");
+    let meta_ops = vec![
+        set_doc_meta_field(&doc_id, "missingHistoryUserMsgIds", wire_val(&json!({ "u-missing-meta": true }))),
+        set_doc_meta_field(&doc_id, "steerTurnStatuses", wire_val(&json!({ "u-steer": "pending" }))),
+    ];
+    ns.meta().batch(meta_ops, None).await.expect("mark meta retry fields");
 
     let retry = |id: &str| {
         let rt = Arc::clone(&runtime);

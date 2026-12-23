@@ -15,6 +15,12 @@ apply; read this file before changing a workflow.
   head, and never use the possibly stale `pull_request.base.sha`.
 - Code CI runs on `pull_request` with read-only repository permissions and
   checks out all public submodules recursively.
+- A fork pull request can restore any Actions cache saved on the default branch,
+  and the Rust workspace in `apps/cli-rs` compiles private `loro-dev` crates. No
+  workflow caches `~/.cargo/git`, a cargo `target` directory, prebuilt Rust binaries
+  or `Swatinem/rust-cache`; the only Rust cache allowed is crates.io's
+  `~/.cargo/registry/index` and `~/.cargo/registry/cache`.
+  `.github/scripts/workflow-cache-safety.test.mjs` enforces this.
 - Desktop journey authoring runs on a maintainer machine. GitHub workflows never
   receive Codex credentials or publish author output; an ordinary PR exposes the
   reviewed patch to the existing read-only code checks.
@@ -74,7 +80,6 @@ explains why the build is not reproduced from public configuration.
 - Client release entry points run only on trusted `main` or `release`, never on PR
   events or `pull_request_target`. Every remote Action is pinned to a full commit SHA.
 - `CLIENT_RELEASES_ENABLED` must equal `true` before any release admission proceeds.
-  Keep it disabled until Track A/B integration and owner cutover are complete.
 - Cloud Nightly uses `cloud-nightly` on `main`; Next uses `cloud-staging` on `main`;
   stable uses `cloud-production` on `release`, with owner-configured required reviewers.
   Manual production recovery also dispatches from `release` and pins its full SHA.
@@ -87,7 +92,6 @@ explains why the build is not reproduced from public configuration.
 - `release-runner-retry.yml` checks out only the default branch, holds `actions: write`
   and no release secret, and reruns only runs whose failed jobs never reached a runner.
 - Private and public publishers must never write the same channel concurrently.
-  Cutover disables the private writer first; rollback disables the public writer first.
 
-The [migration guide](client-releases.md) records entry points, A/B script contracts,
-configuration and validation limits.
+The [release guide](client-releases.md) records entry points, configuration and
+validation limits.

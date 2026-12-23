@@ -28,6 +28,11 @@ import {
   type SlashTriggerMatch,
 } from '@/lib/slash-hub-trigger';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import {
+  computeSlashHubUsageScores,
+  readSlashHubUsage,
+  recordSlashHubUsage,
+} from '@/lib/slash-hub-usage';
 import { toast } from '@/lib/toast';
 import {
   getComposerSelection,
@@ -747,6 +752,12 @@ export const DesktopSlashCommandHub = React.forwardRef<
     [applyRewrite, effectiveScope, promptValue, triggerMatch]
   );
 
+  // Read once per trigger: rows must not reshuffle under the pointer while the menu is open.
+  const usageScores = React.useMemo(
+    () => (triggerKey ? computeSlashHubUsageScores(readSlashHubUsage(), Date.now()) : undefined),
+    [triggerKey]
+  );
+
   const view = React.useMemo(
     () =>
       resolveSlashHubView({
@@ -756,6 +767,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         availableCommands,
         promptShortcutSource,
         hasBodyText: triggerMatch?.hasBodyText ?? false,
+        usageScores,
         t,
       }),
     [
@@ -766,6 +778,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       promptShortcutSource,
       t,
       triggerMatch?.hasBodyText,
+      usageScores,
     ]
   );
 
@@ -856,6 +869,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       options?: { keepInRoot?: boolean; finishMcp?: boolean; altMention?: boolean }
     ) => {
       if (!triggerMatch || item.disabled) return;
+      recordSlashHubUsage(item.id, Date.now());
 
       if (options?.altMention && item.kind === 'role') {
         if (

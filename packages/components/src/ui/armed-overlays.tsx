@@ -76,16 +76,21 @@ function renderPlainTrigger(
   extra?: AnyProps
 ): React.ReactElement {
   const { render, ...rest } = props;
-  const own: AnyProps = { ...extra, ...rest, ref };
+  const own: AnyProps = { ...rest, ref };
   for (const key of TRIGGER_ONLY_PROPS) delete own[key];
   if (typeof own.className === 'function') own.className = own.className(CLOSED_STATE);
   if (typeof own.style === 'function') own.style = own.style(CLOSED_STATE);
-  if (typeof render === 'function') return render(own, CLOSED_STATE);
+  if (typeof render === 'function') return render({ ...extra, ...own }, CLOSED_STATE);
   if (React.isValidElement<AnyProps>(render)) {
-    return React.cloneElement(render, mergeTriggerProps(render.props, own));
+    // Keep `extra` below `render.props` to match Base UI's armed prop precedence.
+    return React.cloneElement(render, mergeTriggerProps({ ...extra, ...render.props }, own));
   }
   const Tag = defaultTag;
-  return defaultTag === 'button' ? <Tag type="button" {...own} /> : <Tag {...own} />;
+  return defaultTag === 'button' ? (
+    <Tag type="button" {...extra} {...own} />
+  ) : (
+    <Tag {...extra} {...own} />
+  );
 }
 
 /** A root opened by its owner rather than an interaction mounts for real. */
@@ -159,7 +164,9 @@ export const Tooltip = {
 export const Popover = {
   ...UiPopover,
   Root: armedRoot(UiPopover.Root, 'PopoverRoot'),
-  Trigger: armedTrigger(UiPopover.Trigger, 'PopoverTrigger', 'button'),
+  Trigger: armedTrigger(UiPopover.Trigger, 'PopoverTrigger', 'button', {
+    'data-popup-trigger': '',
+  }),
   Content: armedContent(UiPopover.Content, 'PopoverContent'),
 };
 
@@ -336,6 +343,8 @@ export const ContextMenu = {
 export const Menu = {
   ...UiMenu,
   Root: armedRoot(UiMenu.Root, 'MenuRoot'),
-  Trigger: armedTrigger(UiMenu.Trigger, 'MenuTrigger', 'button'),
+  Trigger: armedTrigger(UiMenu.Trigger, 'MenuTrigger', 'button', {
+    'data-popup-trigger': '',
+  }),
   Content: armedContent(UiMenu.Content, 'MenuContent'),
 };

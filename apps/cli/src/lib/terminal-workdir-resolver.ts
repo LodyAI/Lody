@@ -1,4 +1,5 @@
 import { projectGroupDirectory } from '@/session/worktree/project-worktrees';
+import { isWorktreeReclaimed } from '@/session/worktree/worktree-reclaim';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,6 +46,17 @@ function requireExistingDirectory(
     throw new Error(`workdir_unavailable:path_not_found:${filePath}`);
   }
   return filePath;
+}
+
+/** A Lody-managed worktree; a reclaimed one is recreated by the conversation's next turn. */
+function requireWorktreeDirectory(
+  worktreePath: string,
+  isDirectory: (path: string) => boolean
+): string {
+  if (isWorktreeReclaimed(worktreePath)) {
+    throw new Error(`workdir_unavailable:workspace_reclaimed:${worktreePath}`);
+  }
+  return requireExistingDirectory(worktreePath, isDirectory);
 }
 
 function resolveDefaultChatWorkdir(
@@ -102,7 +114,7 @@ async function resolveTerminalWorkdirForSession(
     }
     if (meta.isWorktree || project.useWorktree === true) {
       const repoId = deriveRepoIdFromLocalProjectPath(rootPath);
-      return requireExistingDirectory(
+      return requireWorktreeDirectory(
         getWorktreeHostPathFromDotlodyPath(repoId, sessionId, getLodyDataDir(undefined, homeDir)),
         isDirectory
       );
@@ -115,7 +127,7 @@ async function resolveTerminalWorkdirForSession(
     repoFullName: meta.repoFullName,
   });
   if (managedRepoId) {
-    return requireExistingDirectory(
+    return requireWorktreeDirectory(
       getWorktreeHostPathFromDotlodyPath(
         managedRepoId,
         sessionId,

@@ -191,8 +191,19 @@ async fn run_server_until_exit(
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// The desktop E2EE dispatch has large frames in unoptimized builds, and approving
+/// a machine pairing overflowed tokio's 2 MiB worker default there.
+const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn main() -> std::io::Result<ExitCode> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(WORKER_STACK_BYTES)
+        .build()?;
+    Ok(runtime.block_on(run_command()))
+}
+
+async fn run_command() -> ExitCode {
     let cli = AppServerCli::parse();
 
     match cli.command {

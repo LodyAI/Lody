@@ -203,6 +203,33 @@ it('forwards blocking workspace and step from desktop replacement Pending outcom
   });
 });
 
+it('desktop passkey creation hands main This workspace and returns its backup in the same call', async () => {
+  const { desktopRecoveryPort } =
+    await import('../src/components/settings/e2ee/recovery-desktop-port');
+  const requests: unknown[] = [];
+  let results = [{ workspaceId: 'here', outcome: 'Committed', recoverable: true }];
+  const e2ee = {
+    createRecoveryVault: async (input: unknown) => {
+      requests.push(input);
+      return { outcome: 'created', vaultId: 'vault', backup: { outcome: 'settled', results } };
+    },
+  } as unknown as Parameters<typeof desktopRecoveryPort>[0];
+  const port = desktopRecoveryPort(e2ee);
+  expect(await port.createWithPasskey!('Work Mac', 'here')).toEqual({
+    outcome: 'created',
+    vaultId: 'vault',
+    backup: { outcome: 'Committed', recoverable: true },
+  });
+  expect(requests).toEqual([{ method: 'passkey', label: 'Work Mac', backupWorkspaceId: 'here' }]);
+  // Main could not reach This workspace: the vault exists and the backup is still to do.
+  results = [];
+  expect(await port.createWithPasskey!('Work Mac', 'here')).toEqual({
+    outcome: 'created',
+    vaultId: 'vault',
+    backup: { outcome: 'Failed', recoverable: false },
+  });
+});
+
 it('identifies the blocking workspace when vault replacement returns Pending and falls back when omitted', async () => {
   const store = createStore();
   store.set(e2eeRecoveryVaultEnabledAtom, true);

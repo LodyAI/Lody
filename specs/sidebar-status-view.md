@@ -197,8 +197,7 @@ All three ship this; the design, its limits and what was verified are in the
 - Drag-to-reparent sidebar gestures (parent changes use menus and the searchable picker dialog in this phase).
 - Per-user private Focus ordering or per-session LoroDoc scratch pads / Today
   outliner (tracked for a later experimental phase).
-- Encrypted workspaces on the native iOS and Android clients, which do not open
-  encrypted workspaces at all yet. The phone WebView supports them.
+- Encrypted workspaces on the native iOS and Android clients. The phone WebView supports them.
 - Live session presence on the native clients.
 
 ## Evidence

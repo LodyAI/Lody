@@ -39,6 +39,8 @@ export const field = stylex.defineVars({
   switchHeight: '16px',
   switchThumbSize: '12px',
   switchInset: '2px',
+  sliderTrackHeight: '4px',
+  sliderThumbSize: '16px',
   // A Select or Combobox trigger holds a glyph beside its value. The rules put
   // a chevron in the hint colour, and the gap keeps the value off it.
   iconSize: '16px',

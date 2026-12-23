@@ -541,7 +541,8 @@ function JoinSession({
     checkpointHash: string;
   } | null>(null);
   const [anchorInput, setAnchorInput] = useState('');
-  const wake = useRef<((reset?: boolean) => void) | undefined>(undefined);
+  /** Rechecks now; `manual` marks a click, the only check that shows progress. */
+  const wake = useRef<((reset?: boolean, manual?: boolean) => void) | undefined>(undefined);
   // The fast claim window ended while committed: say why the member is still waiting.
   const [slowWait, setSlowWait] = useState(false);
   const live = useRef(true);
@@ -625,6 +626,9 @@ function JoinSession({
     let slowTimer: ReturnType<typeof setTimeout> | undefined;
     let checking = false;
     let wakePending = false;
+    // Only a check the person asked for shows progress; background polls stay silent so
+    // the buttons do not flash a spinner every few seconds.
+    let manualPending = false;
     let committedSince: number | undefined;
     let waitingSince = Date.now();
     let keyWaitAttempt = 0;
@@ -638,7 +642,8 @@ function JoinSession({
     const claim = async () => {
       let delay = claimPollDelayMs(Date.now() - waitingSince);
       checking = true;
-      setCheckingKey(true);
+      const manual = manualPending;
+      manualPending = false;
       try {
         const result = await runtime.claimMemberJoin!(
           offer.workspaceId,
@@ -687,7 +692,7 @@ function JoinSession({
         }
       } finally {
         checking = false;
-        if (!disposed) setCheckingKey(false);
+        if (manual && !disposed && !manualPending) setCheckingKey(false);
       }
       if (disposed) return;
       if (wakePending) {
@@ -711,7 +716,13 @@ function JoinSession({
       else void claim();
     };
     const reconnect = () => recheck(true);
-    wake.current = recheck;
+    wake.current = (reset, manual) => {
+      if (manual) {
+        manualPending = true;
+        setCheckingKey(true);
+      }
+      recheck(reset);
+    };
     window.addEventListener('online', reconnect);
     void claim();
     return () => {
@@ -720,6 +731,7 @@ function JoinSession({
       clearTimeout(timer);
       clearTimeout(slowTimer);
       window.removeEventListener('online', reconnect);
+      setCheckingKey(false);
     };
   }, [runtime, offer.workspaceId, requestId, claimActive, recoveryAnchor]);
   const accept = async () => {
@@ -1012,7 +1024,7 @@ function JoinSession({
                   )
                 )}
                 <div {...stylex.props(styles.actions)}>
-                  <Button disabled={checkingKey} onClick={() => wake.current?.(true)}>
+                  <Button disabled={checkingKey} onClick={() => wake.current?.(true, true)}>
                     {checkingKey && <Spinner size="small" />}
                     {t('e2ee.team.checkKeyAgain')}
                   </Button>
@@ -1113,7 +1125,7 @@ function JoinSession({
                   variant="secondary"
                   disabled={checkingKey}
                   onClick={() => {
-                    wake.current?.(true);
+                    wake.current?.(true, true);
                   }}
                 >
                   {checkingKey && <Spinner size="small" />}

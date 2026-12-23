@@ -4,7 +4,7 @@
 Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also apply.
 
 - Settings > Lody Agent renders this surface in the desktop pane: providers,
-  models, plugins, permissions, devices and support. The surface draws
+  models, tools, plugins, permissions, devices and support. The surface draws
   no chrome of its own — the pane owns the page title, close and scrolling, the
   device it is scoped to rides in that header, and the harness navigation is one
   tab row inside the pane.
@@ -19,7 +19,7 @@ Parent `AGENTS.md` files and the [Settings rules](../settings/AGENTS.md) also ap
   its own.
 - The device switcher in the pane header is the surface's only machine selection
   (`harness.select`, keyed by `MachineId`). The Sorbet bridge, the Providers rows and
-  every configuration page (Models, Plugins, Permissions, Support) read and write
+  every configuration page (Models, Tools, Plugins, Permissions, Support) read and write
   that selected device directly; never add a second machine picker or an "All
   devices" scope switcher.
 - Sorbet access follows advertised versions: local capabilities serve the local
