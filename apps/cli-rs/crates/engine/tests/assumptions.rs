@@ -276,6 +276,49 @@ impl ExecutionIntentAuthority for TestV2IntentAuthority {
 }
 
 #[test]
+fn agent_config_that_syncs_after_the_attach_job_probe_stays_readable() {
+    use lody_ports::{DataPlaneRoom, DataPlaneSyncPort};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mid = MachineId("m_fresh".into());
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    let ws = WorkspaceId("ws_cloud".into());
+    let machine_flock = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+    };
+
+    // A fresh daemon asks for pending setup jobs on attach, before the first sync.
+    let jobs = hub
+        .control_machine_agents_with_capabilities(&ws, json!({ "action": "_jobs" }), &[])
+        .expect("job probe");
+    assert_eq!(jobs, json!([]));
+
+    hub.flock_put_batch(
+        &ws,
+        &machine_flock,
+        &[(
+            &["agentConfig", "cfg-cloud"],
+            &json!({
+                "id": "cfg-cloud",
+                "machineId": mid.0,
+                "name": "Cloud Claude",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": {}
+            }),
+        )],
+    )
+    .expect("first sync delivers the config");
+    hub.mark_remote_room_bootstrapped(&ws, &machine_flock)
+        .expect("mark synced");
+
+    let config = hub
+        .read_agent_config(&ws, &mid.0, "cfg-cloud")
+        .expect("read config");
+    assert!(config.is_some(), "the synced config must be launchable");
+}
+
+#[test]
 fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization() {
     let mid = MachineId("m_e2ee_1".to_string());
     let ws = WorkspaceId("ws_e2ee_real".to_string());
