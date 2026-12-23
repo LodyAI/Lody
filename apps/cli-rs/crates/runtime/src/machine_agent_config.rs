@@ -259,6 +259,87 @@ fn kick_provider_setup_worker(
     });
 }
 
+pub(crate) fn pending_provider_setup_attempt(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    config_id: &str,
+) -> Option<Value> {
+    if runtime.provider_setup_checker.read().is_none() {
+        return None;
+    }
+    let dp = runtime.data_plane.as_ref()?;
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    dp.control_machine_agents_with_capabilities(
+        workspace_id,
+        json!({ "action": "_attempt", "id": config_id, "_now": now }),
+        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+    )
+    .ok()
+    .filter(Value::is_number)
+}
+
+pub(crate) fn settle_provider_setup_after_auth(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    config_id: &str,
+    attempt: Value,
+    status: &str,
+) {
+    if runtime.provider_setup_checker.read().is_none() {
+        return;
+    }
+    let Some(dp) = runtime.data_plane.as_ref() else {
+        return;
+    };
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    if dp
+        .control_machine_agents_with_capabilities(
+            workspace_id,
+            json!({
+                "action": "_settle",
+                "id": config_id,
+                "attempt": attempt,
+                "status": status,
+                "failureCode": Value::Null,
+                "_now": now,
+            }),
+            LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+        )
+        .is_ok_and(|v| v["ok"] == true)
+    {
+        notify_agent_config_rooms_changed(runtime, workspace_id);
+    }
+}
+
+pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_id: &WorkspaceId) {
+    if runtime.provider_setup_checker.read().is_none() || runtime.root_cancel.is_cancelled() {
+        return;
+    }
+    let Some(dp) = runtime.data_plane.as_ref() else {
+        return;
+    };
+    if runtime
+        .provider_setup_workers
+        .lock()
+        .contains_key(workspace_id)
+    {
+        return;
+    }
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    let has_jobs = dp
+        .control_machine_agents_with_capabilities(
+            workspace_id,
+            json!({ "action": "_jobs", "_now": now }),
+            LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+        )
+        .ok()
+        .and_then(|v| v.as_array().map(|arr| !arr.is_empty()))
+        .unwrap_or(false);
+    if has_jobs {
+        kick_provider_setup_worker(runtime, workspace_id, Arc::clone(dp));
+    }
+}
+
 fn verify_workspace_and_owner(
     runtime: &DaemonRuntime,
     dp: &dyn DataPlaneSyncPort,

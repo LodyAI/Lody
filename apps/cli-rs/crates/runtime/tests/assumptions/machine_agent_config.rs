@@ -431,23 +431,121 @@ fn machine_agent_config_enforces_principals_workspaces_setup_and_flock_isolation
 }
 
 #[tokio::test]
-async fn local_and_encrypted_provider_setup_save_fail_retry_ready_and_magpie_import() {
+async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume() {
+    use lody_ports::{
+        AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
+        AcpAuthenticationProgress, AcpBinaryProgress, AcpCapabilityRefreshOutcome,
+        AgentConfigRecord, ArtifactRegistryPort, InstalledArtifact, PortResult,
+    };
     use std::sync::atomic::Ordering;
+
+    struct AuthAndProbeArtifacts;
+    impl ArtifactRegistryPort for AuthAndProbeArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(lody_ports::PortError::capability_unavailable("artifacts"))
+        }
+        fn authenticate_acp(
+            &self,
+            cfg: Option<&AgentConfigRecord>,
+            req: &AcpAuthenticateRequest,
+            _: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+        ) -> PortResult<AcpAuthenticateOutcome> {
+            Ok(AcpAuthenticateOutcome {
+                request_id: req.request_id.clone(),
+                agent_type: cfg
+                    .map(|c| c.agent_type.clone())
+                    .unwrap_or_else(|| "claude".to_string()),
+                success: true,
+                disposition: "authenticated".to_string(),
+                error: None,
+                capabilities_refreshed: None,
+                auth_required: None,
+                auth_methods: None,
+            })
+        }
+        fn probe_acp_capabilities(
+            &self,
+            cfg: &AgentConfigRecord,
+            _read_model_options: bool,
+            _: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        ) -> PortResult<AcpCapabilityRefreshOutcome> {
+            Ok(AcpCapabilityRefreshOutcome {
+                config_id: cfg.id.clone(),
+                cli_type: cfg.cli_type.clone(),
+                agent_type: cfg.agent_type.clone(),
+                success: true,
+                modes: Vec::new(),
+                models: Vec::new(),
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                session_fork: false,
+                acknowledged_steer: false,
+                session_title: false,
+                goal_actions: Vec::new(),
+                source_version: "1".to_string(),
+                auth_required: false,
+                auth_methods: Vec::new(),
+                error: None,
+            })
+        }
+    }
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let mid = "machine-setup-e2e";
-    let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+    let machine_id = MachineId(mid.to_string());
+    let hub = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("open hub");
+    let make_runtime = |hub: Arc<LoroEngineHub>| {
+        DaemonRuntime::new(DaemonDependencies {
+            machine_id: machine_id.clone(),
+            identity: Arc::new(StaticMachineIdentity(machine_id.clone())),
+            default_cwd: PathBuf::from("."),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            history: Arc::new(MemoryHistory::default()),
+            inbox: Arc::new(MemoryInbox::default()),
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(AuthAndProbeArtifacts),
+            acp: Arc::new(FakeAcpLauncher {
+                cancel_calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+        })
+        .with_data_dir(tmp.path().to_path_buf())
+        .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+    };
+    let rt = make_runtime(Arc::clone(&hub));
 
     let attempts = Arc::new(AtomicUsize::new(0));
-    let settled_notify = Arc::new(tokio::sync::Notify::new());
     let attempts_cb = Arc::clone(&attempts);
-    let notify_cb = Arc::clone(&settled_notify);
     rt.set_provider_setup_checker(Arc::new(move |_ws, params| {
         assert_eq!(params["force"], json!(true));
+        if params["configId"] == "auth-claude" {
+            return Ok(json!({
+                "success": false,
+                "authRequired": true,
+            }));
+        }
         let n = attempts_cb.fetch_add(1, Ordering::SeqCst);
-        notify_cb.notify_one();
-        // Odd calls (0, 2) fail; even calls (1, 3) succeed.
-        if n.is_multiple_of(2) {
+        if n == 0 {
             Ok(json!({
                 "success": false,
                 "authRequired": false,
@@ -481,7 +579,6 @@ async fn local_and_encrypted_provider_setup_save_fail_retry_ready_and_magpie_imp
         panic!("timed out waiting for provider setup state transition");
     }
 
-    // 1. Local plaintext workspace: save(setup=true) -> failed -> setup-retry -> ready.
     let local_ws = WorkspaceId("local".to_string());
     let local_owner = VerifiedPrincipal::LocalHost {
         caller_pid: None,
@@ -495,6 +592,7 @@ async fn local_and_encrypted_provider_setup_save_fail_retry_ready_and_magpie_imp
     )
     .expect("seed meta caps");
 
+    // 1. save(setup=true) -> failed -> setup-retry -> ready.
     let saved = rt
         .control_machine_agent_config(
             &local_owner,
@@ -525,10 +623,6 @@ async fn local_and_encrypted_provider_setup_save_fail_retry_ready_and_magpie_imp
     })
     .await;
     assert_eq!(after_fail["configs"], json!([]));
-    assert_eq!(
-        after_fail["preparing"][0]["config"]["magpieGatewayUrl"],
-        json!("http://127.0.0.1:4310")
-    );
 
     let retried = rt
         .control_machine_agent_config(
@@ -562,65 +656,123 @@ async fn local_and_encrypted_provider_setup_save_fail_retry_ready_and_magpie_imp
     assert_eq!(caps["providerSetup"], json!(1));
     assert_eq!(caps["magpieImport"], json!(1));
 
-    // 2. Encrypted workspace: same save(setup=true) -> failed -> setup-retry -> ready.
-    let e2ee_ws = WorkspaceId("ws-e2ee-setup".to_string());
-    hub.configure_workspace_e2ee(&e2ee_ws, [0x11; 32], [0x22; 32], &[])
-        .expect("configure e2ee workspace");
-    let e2ee_member = VerifiedPrincipal::EncryptedMember {
-        profile_id: ProfileId::local_default(),
-        account_id: UserId("u-e2ee".to_string()),
-        execution_user_id: UserId("u-e2ee".to_string()),
-        device_pubkey_hex: "ab".repeat(32),
-    };
-    let e2ee_saved = rt
+    // 2. Post-auth settlement: awaiting-auth -> authenticate_acp(Start) -> verified.
+    let auth_saved = rt
         .control_machine_agent_config(
-            &e2ee_member,
-            &e2ee_ws,
+            &local_owner,
+            &local_ws,
             json!({
                 "action": "save",
                 "setup": true,
-                "operationId": "00000000-0000-4000-8000-000000000201",
+                "operationId": "00000000-0000-4000-8000-000000000103",
                 "expectedRevision": null,
                 "config": {
-                    "id": "magpie-codex",
+                    "id": "auth-claude",
                     "machineId": mid,
-                    "name": "Magpie Codex",
+                    "name": "Auth Claude",
                     "cliType": "builtin",
-                    "agentType": "codex",
-                    "magpieGatewayUrl": "http://127.0.0.1:4310",
-                    "env": { "OPENAI_BASE_URL": "http://127.0.0.1:4310" }
+                    "agentType": "claude",
+                    "env": {}
                 }
             }),
         )
-        .expect("encrypted save with setup");
-    assert_eq!(e2ee_saved["ok"], json!(true), "{e2ee_saved}");
-
-    let _ = wait_until(&rt, &e2ee_member, &e2ee_ws, |v| {
-        v["preparing"]
-            .as_array()
-            .is_some_and(|arr| arr.len() == 1 && arr[0]["status"] == "failed")
+        .expect("save awaiting-auth setup");
+    assert_eq!(auth_saved["ok"], json!(true));
+    let _ = wait_until(&rt, &local_owner, &local_ws, |v| {
+        v["preparing"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|p| p["config"]["id"] == "auth-claude" && p["status"] == "awaiting-auth")
+        })
     })
     .await;
 
-    let e2ee_retry = rt
-        .control_machine_agent_config(
-            &e2ee_member,
-            &e2ee_ws,
-            json!({
-                "action": "setup-retry",
-                "operationId": "00000000-0000-4000-8000-000000000202",
-                "id": "magpie-codex"
-            }),
+    let auth_out = rt
+        .authenticate_acp(
+            &local_owner,
+            &AcpAuthenticateRequest {
+                workspace_id: local_ws.clone(),
+                request_id: "req-auth-1".to_string(),
+                action: AcpAuthenticateAction::Start {
+                    config_id: "auth-claude".to_string(),
+                    method_id: None,
+                },
+            },
+            &|_| {},
         )
-        .expect("encrypted setup-retry");
-    assert_eq!(e2ee_retry["ok"], json!(true), "{e2ee_retry}");
+        .expect("authenticate_acp");
+    assert_eq!(auth_out.disposition, "authenticated");
+    assert_eq!(auth_out.capabilities_refreshed, Some(true));
 
-    let e2ee_ready = wait_until(&rt, &e2ee_member, &e2ee_ws, |v| {
+    let after_auth = rt
+        .control_machine_agent_config(&local_owner, &local_ws, json!({ "action": "list" }))
+        .expect("list after auth");
+    assert!(
+        after_auth["preparing"].as_array().unwrap().is_empty(),
+        "setup should settle out of preparing after auth: {after_auth}"
+    );
+    assert!(
+        after_auth["configs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "auth-claude"),
+        "authenticated provider must be promoted to configs: {after_auth}"
+    );
+
+    // 3. Restart resume: a queued setup persisted before restart resumes when workspace attaches.
+    let restart_ws = WorkspaceId("local".to_string());
+    let queued = hub
+        .control_machine_agents_with_capabilities(
+            &restart_ws,
+            json!({
+                "action": "save",
+                "setup": true,
+                "operationId": "00000000-0000-4000-8000-000000000104",
+                "expectedRevision": null,
+                "_now": 2_000,
+                "config": {
+                    "id": "restart-codex",
+                    "machineId": mid,
+                    "name": "Restart Codex",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "env": {}
+                }
+            }),
+            &["machineAgentConfig", "providerSetup", "magpieImport"],
+        )
+        .expect("seed queued setup before restart");
+    assert_eq!(queued["ok"], json!(true));
+    rt.shutdown().await;
+    drop(rt);
+    drop(hub);
+
+    // Reopen fresh hub + runtime on the same directory (simulating daemon restart).
+    let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("reopen hub");
+    let rt2 = make_runtime(Arc::clone(&hub2));
+    rt2.set_provider_setup_checker(Arc::new(move |_ws, _params| {
+        Ok(json!({
+            "success": true,
+            "authRequired": false,
+            "capability": { "configOptions": [] }
+        }))
+    }));
+    rt2.attach_workspace(&restart_ws, None)
+        .expect("attach workspace after restart");
+
+    let after_restart = wait_until(&rt2, &local_owner, &restart_ws, |v| {
         v["preparing"].as_array().is_some_and(Vec::is_empty)
             && v["configs"]
                 .as_array()
-                .is_some_and(|arr| arr.iter().any(|c| c["id"] == "magpie-codex"))
+                .is_some_and(|arr| arr.iter().any(|c| c["id"] == "restart-codex"))
     })
     .await;
-    assert_eq!(e2ee_ready["configs"][0]["id"], json!("magpie-codex"));
+    assert!(
+        after_restart["configs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "restart-codex")
+    );
+    rt2.shutdown().await;
 }

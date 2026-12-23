@@ -687,6 +687,7 @@ impl DaemonRuntime {
             .write()
             .attach(workspace_id, mode, &self.root_cancel)?;
         self.ensure_workspace_supervisor(workspace_id);
+        crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
         Ok(view)
     }
 
@@ -1958,6 +1959,10 @@ impl DaemonRuntime {
                                 mode,
                                 &self.root_cancel,
                             ));
+                            crate::machine_agent_config::resume_pending_provider_setups(
+                                self,
+                                &workspace_id,
+                            );
                         }
                         self.managed_runs_for_workspace(&workspace_id)
                     }
@@ -2965,14 +2970,17 @@ impl DaemonRuntime {
                 "local data plane is not attached to runtime",
             )
         })?;
-        let raw = dp
-            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("agent config '{config_id}' not found on machine"),
-                )
-            })?;
+        let raw = match dp.read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)? {
+            Some(v) => v,
+            None => dp
+                .read_provider_config(workspace_id, &self.deps.machine_id.0, config_id)?
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("agent config '{config_id}' not found on machine"),
+                    )
+                })?,
+        };
         Ok(parse_agent_config_record(config_id, &raw))
     }
 

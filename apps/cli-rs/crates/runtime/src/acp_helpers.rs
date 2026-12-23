@@ -577,13 +577,18 @@ pub(crate) fn run_authenticate_acp(
             "agent session principal cannot authenticate host ACP providers",
         ));
     }
-    let cfg = match &request.action {
-        lody_ports::AcpAuthenticateAction::Start { config_id, .. } => {
-            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?)
-        }
+    let (cfg, setup_attempt) = match &request.action {
+        lody_ports::AcpAuthenticateAction::Start { config_id, .. } => (
+            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?),
+            crate::machine_agent_config::pending_provider_setup_attempt(
+                runtime,
+                &request.workspace_id,
+                config_id,
+            ),
+        ),
         lody_ports::AcpAuthenticateAction::Cancel { .. }
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
-        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => None,
+        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None),
     };
     let mut outcome =
         runtime
@@ -632,6 +637,22 @@ pub(crate) fn run_authenticate_acp(
                 outcome.capabilities_refreshed = Some(false);
                 outcome.error = Some(err.message().to_string());
             }
+        }
+        if let Some(attempt) = setup_attempt {
+            let status = if outcome.capabilities_refreshed == Some(true) {
+                "verified"
+            } else if outcome.auth_required == Some(true) {
+                "awaiting-auth"
+            } else {
+                "failed"
+            };
+            crate::machine_agent_config::settle_provider_setup_after_auth(
+                runtime,
+                &request.workspace_id,
+                config_id,
+                attempt,
+                status,
+            );
         }
     }
     Ok(outcome)
