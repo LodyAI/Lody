@@ -347,7 +347,9 @@ pub(crate) fn maybe_handle_turn_settlement_for_capacity(
     else {
         return false;
     };
-    let reason = crate::conversation_parity::classify_chat_failed_notice("", error_message).reason;
+    let reason =
+        crate::conversation_parity::classify_chat_failed_notice("", error_message, None, now_ms)
+            .reason;
     let overloaded = match reason.as_str() {
         "acp_provider_overloaded" => true,
         "acp_quota_exhausted" => false,
