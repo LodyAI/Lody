@@ -200,6 +200,16 @@ import {
   type CommonCommandOptions,
 } from '@/lib/command-runtime';
 import { LoroDocumentManager, type SessionDocument } from '@/lib/loro/doc';
+import {
+  archiveLocalSessionViaRustIpc,
+  cancelLocalSessionViaRustIpc,
+  chatLocalSessionViaRustIpc,
+  createLocalSessionViaRustIpc,
+  historyLocalSessionViaRustIpc,
+  listLocalSessionsViaRustIpc,
+  resolveRustLocalControlTarget,
+  statusLocalSessionViaRustIpc,
+} from '@/lib/rust-local-session-ipc';
 import { renderTerminalTable } from '@/lib/terminal-table';
 import {
   canDelegateMachineUseForCliToken,
@@ -6219,6 +6229,35 @@ const sessionCreateCommand = new Command('create')
       const createStartMs = Date.now();
       captureSessionCommandEvent('session_create_started', { output_mode: outputMode });
       try {
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+        if (rustTarget) {
+          if (shouldWaitForSessionCompletion(options) || options.agentRole) {
+            throw new Error(
+              'Local workspace is owned by a running Rust daemon; --wait and --agent-role are not supported on the local IPC path. Omit them or use the desktop app.'
+            );
+          }
+          const prompt = await readPromptText(options, promptArg);
+          const mcpServerIds =
+            options.mcpServerIds !== undefined
+              ? parseCliMcpServerIds(options.mcpServerIds)
+              : undefined;
+          const response = await createLocalSessionViaRustIpc(rustTarget, prompt, {
+            agent: normalizeCliValue(options.agentConfig),
+            localProject: normalizeCliValue(options.localProject),
+            worktree: options.worktree,
+            branch: normalizeCliValue(options.branch),
+            mode: normalizeCliValue(options.mode),
+            model: normalizeCliValue(options.model),
+            mcpServerIds,
+            title: normalizeCliValue(options.title),
+          });
+          if (outputMode === 'human') {
+            console.log(response.sessionId);
+          } else {
+            printJson(response);
+          }
+          return;
+        }
         const auth = getAuthContextOrThrow();
         const workspace = await resolveWorkspaceOrThrow(auth, options.workspace);
         const prompt = await readPromptText(options, promptArg);
@@ -6422,7 +6461,6 @@ const sessionChatCommand = new Command('chat')
       await runSessionCommand(options, async () => {
         const outputMode = resolveStructuredOutputMode(options);
         const deliveryMode = resolveChatDeliveryMode(options);
-        const auth = getAuthContextOrThrow();
         const stdinState = shouldReadStdinForChatArgResolution({
           sessionIdArg,
           promptArg,
@@ -6446,7 +6484,39 @@ const sessionChatCommand = new Command('chat')
             }),
         });
         const { sessionId, linkWorkspaceId } = parseCliSessionTarget(rawSessionId);
+        const rustTarget = await resolveRustLocalControlTarget(
+          options.workspace ?? linkWorkspaceId
+        );
+        if (rustTarget) {
+          if (shouldWaitForSessionCompletion(options) || options.attach?.length) {
+            throw new Error(
+              'Local workspace is owned by a running Rust daemon; --wait and --attach are not supported on the local IPC path. Omit them or use the desktop app.'
+            );
+          }
+          const prompt = await readPromptText(options, positionalPrompt, stdinState);
+          const mcpServerIds =
+            options.mcpServerIds !== undefined
+              ? parseCliMcpServerIds(options.mcpServerIds)
+              : undefined;
+          const response = await chatLocalSessionViaRustIpc(rustTarget, sessionId, prompt, {
+            mode: normalizeCliValue(options.mode),
+            model: normalizeCliValue(options.model),
+            mcpServerIds,
+            deliveryMode,
+          });
+          if (outputMode === 'human') {
+            console.log(
+              response.delivery
+                ? `${response.userTurnId}\ndelivery: ${response.delivery}`
+                : response.userTurnId
+            );
+          } else {
+            printJson(response);
+          }
+          return;
+        }
 
+        const auth = getAuthContextOrThrow();
         const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
           workspace: options.workspace,
           linkWorkspaceId,
@@ -6664,12 +6734,30 @@ const sessionCancelCommand = new Command('cancel')
       options: CommonOptions & { turnId?: string; operationCancel?: boolean }
     ) => {
       await runSessionCommand(options, async () => {
-        const auth = getAuthContextOrThrow();
         const sessionId = (normalizeCliValue(sessionIdArg) ??
           normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
         if (!sessionId) {
           throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
         }
+        const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+        if (rustTarget) {
+          const result = await cancelLocalSessionViaRustIpc(rustTarget, sessionId, {
+            turnId: options.turnId,
+          });
+          if (options.json) {
+            printJson(result);
+          } else if (result.response) {
+            console.log(`Cancelled ${sessionId}`);
+          } else if (result.expectedTurnId) {
+            console.log(
+              `Target turn ${result.expectedTurnId} is no longer active in ${sessionId}.`
+            );
+          } else {
+            console.log(`Session ${sessionId} has no active turn.`);
+          }
+          return;
+        }
+        const auth = getAuthContextOrThrow();
 
         const workspace = await resolveWorkspaceForSessionOrThrow(
           auth,
@@ -6716,10 +6804,6 @@ const sessionListCommand = new Command('list')
   .option('--debug', 'Enable debug output')
   .action(async (options: ListOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
-      const workspace = await resolveWorkspaceOrThrow(auth, options.workspace, {
-        offline: options.offline,
-      });
       if (options.openedBy && options.openedByCurrent === true) {
         throw new Error('Pass either --opened-by or --opened-by-current, not both.');
       }
@@ -6730,6 +6814,33 @@ const sessionListCommand = new Command('list')
       if (options.openedByCurrent === true && !openedBySessionId) {
         throw new Error('No current session is available for --opened-by-current.');
       }
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+      if (rustTarget) {
+        const { workspaceId, sessions } = await listLocalSessionsViaRustIpc(rustTarget, {
+          archived: options.archived,
+          all: options.all,
+          query: options.query,
+          machineId: options.machineId,
+          agentConfigId: options.agentConfigId,
+          agentRoleId: options.agentRoleId,
+          openedBySessionId,
+          limit: options.limit,
+        });
+        if (options.json) {
+          printJson({
+            ok: true,
+            workspaceId,
+            sessions,
+          });
+          return;
+        }
+        printHumanSessionList(sessions);
+        return;
+      }
+      const auth = getAuthContextOrThrow();
+      const workspace = await resolveWorkspaceOrThrow(auth, options.workspace, {
+        offline: options.offline,
+      });
 
       await withWorkspaceManager(
         auth,
@@ -6993,8 +7104,37 @@ const sessionHistoryCommand = new Command('history')
         throw new Error('Pass either --limit or --all, not both.');
       }
 
-      const auth = getAuthContextOrThrow();
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace ?? linkWorkspaceId);
+      if (rustTarget) {
+        const { workspaceId, total, hasMore, entries } = await historyLocalSessionViaRustIpc(
+          rustTarget,
+          sessionId,
+          { all: options.all, limit: options.limit, reverse: options.reverse }
+        );
+        if (outputMode === 'json') {
+          printJson({
+            ok: true,
+            workspaceId,
+            sessionId,
+            ...(total === undefined ? {} : { total }),
+            hasMore,
+            returned: entries.length,
+            entries,
+          });
+          return;
+        }
+        if (outputMode === 'jsonl') {
+          for (const entry of entries) {
+            printJson({ workspaceId, sessionId, ...entry });
+          }
+          return;
+        }
+        console.log(renderSessionTranscript(entries));
+        return;
+      }
+
+      const auth = getAuthContextOrThrow();
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -7101,8 +7241,19 @@ const sessionStatusCommand = new Command('status')
   .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
       const { sessionId, linkWorkspaceId } = resolveCliSessionTarget(sessionIdArg);
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace ?? linkWorkspaceId);
+      if (rustTarget) {
+        const result = await statusLocalSessionViaRustIpc(rustTarget, sessionId);
+        if (options.json) {
+          printJson({ ok: true, ...result });
+          return;
+        }
+        printHumanSessionStatus(result);
+        return;
+      }
+
+      const auth = getAuthContextOrThrow();
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
@@ -7189,12 +7340,22 @@ const sessionArchiveCommand = new Command('archive')
   .argument('[sessionId]', 'Session ID; falls back to LODY_SESSION_ID')
   .action(async (sessionIdArg: string | undefined, options: CommonOptions) => {
     await runSessionCommand(options, async () => {
-      const auth = getAuthContextOrThrow();
       const sessionId = (normalizeCliValue(sessionIdArg) ??
         normalizeCliValue(process.env.LODY_SESSION_ID)) as SessionId | undefined;
       if (!sessionId) {
         throw new Error('Missing session ID. Pass one explicitly or set LODY_SESSION_ID.');
       }
+      const rustTarget = await resolveRustLocalControlTarget(options.workspace);
+      if (rustTarget) {
+        const result = await archiveLocalSessionViaRustIpc(rustTarget, sessionId);
+        if (options.json) {
+          printJson(result);
+          return;
+        }
+        console.log(`Archived ${sessionId}`);
+        return;
+      }
+      const auth = getAuthContextOrThrow();
 
       const workspace = await resolveWorkspaceForSessionOrThrow(auth, sessionId, {
         workspace: options.workspace,
