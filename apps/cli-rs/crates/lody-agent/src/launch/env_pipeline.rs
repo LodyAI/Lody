@@ -265,9 +265,6 @@ pub fn scrub_inherited_claude_auth_env(
     }
 }
 
-const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD: &str =
-    "__lody_agent_account_profile_legacy_launch_guard__";
-
 /// Scrubs inherited auth/loader environment variables when a managed account profile
 /// home (`CLAUDE_CONFIG_DIR`, `GROK_HOME`, `MINIMAX_DATA_DIR`) is explicitly provided
 /// on a builtin provider, matching TS `buildProfileEnvironment` + `restoreVerifiedRuntimeEnv`.
@@ -340,7 +337,8 @@ pub fn scrub_managed_profile_env(
                 "MCODE_INSTALL_DIR",
             ] {
                 if let Some(v) = env.get(key).filter(|s| {
-                    !s.trim().is_empty() && *s != AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD
+                    !s.trim().is_empty()
+                        && *s != lody_ports::AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD
                 }) {
                     saved_locators.push((key, v.clone()));
                 }

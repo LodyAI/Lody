@@ -680,7 +680,6 @@ impl DaemonRuntime {
             .write()
             .attach(workspace_id, mode, &self.root_cancel)?;
         self.ensure_workspace_supervisor(workspace_id);
-        self.reconcile_workspace_agent_profiles(workspace_id);
         Ok(view)
     }
 

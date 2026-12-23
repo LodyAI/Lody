@@ -152,17 +152,18 @@ pub use effects::{
 pub use error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult};
 pub use error_map::ErrorClass;
 pub use execution::{
-    AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
-    AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
-    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
-    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpEventSink, AcpForkRequest, AcpInboundEvent,
-    AcpLauncherPort, AcpModeSummary, AcpModelSummary, AcpNativeActivity,
-    AcpObservedSessionCapabilities, AcpPromptBlock, AcpProtocolVersion, AcpSessionArchiveMode,
-    AcpSessionArchiveOutcome, AcpSessionPort, AcpSessionStartupConfig, AcpSpawnSpec,
-    ActiveInvocationContext, AgentConfigRecord, ArtifactRegistryPort, AutomationHostOps,
-    AutomationProgramContext, AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage,
-    BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery,
-    BrowseEntryHints, BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST, CheckoutBranchOutcome,
+    AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD, AcpAuthMethodSummary, AcpAuthenticateAction,
+    AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
+    AcpCapabilityRefreshRequest, AcpCommandSummary, AcpConfigOptionChoice, AcpConfigOptionSummary,
+    AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpModeSummary,
+    AcpModelSummary, AcpNativeActivity, AcpObservedSessionCapabilities, AcpPromptBlock,
+    AcpProtocolVersion, AcpSessionArchiveMode, AcpSessionArchiveOutcome, AcpSessionPort,
+    AcpSessionStartupConfig, AcpSpawnSpec, ActiveInvocationContext, AgentConfigRecord,
+    ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext, AutomationProgramEvaluation,
+    AutomationSandboxPort, BranchListPage, BranchListQuery, BrowseDirectoryEntry,
+    BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo,
+    CHILD_CREDENTIAL_ENV_BLOCKLIST, CODEX_PROFILE_LEGACY_LAUNCH_GUARD, CheckoutBranchOutcome,
     CustomCommandSpec, DirectoryChildEntry, DirectoryListPage, FileSearchResult,
     GitHostInstanceDescriptor, GithubMergeQueueFailure, GithubPollError, GithubPollerClientPort,
     GithubPullRequestSnapshot, GithubWorkflowRunItem, GithubWorkflowRunsSnapshot,
@@ -176,7 +177,7 @@ pub use execution::{
     TerminalOpenSpec, TerminalOutboundEvent, TerminalSnapshot, UnavailableAutomationSandbox,
     UnavailableGithubPollerClient, UnavailablePtyPort, WorkspaceDiffGitResult,
     WorkspaceDiffLineCounts, WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorktreeLease,
-    WorktreePort,
+    WorktreePort, encode_managed_profile_legacy_guards, strip_managed_profile_legacy_guards,
 };
 pub use identity::{
     AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,

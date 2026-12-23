@@ -191,6 +191,13 @@ impl LoroSessionRunner {
                         );
                     }
                     process_delete_local_project_commands(self, &workspace_id).await;
+                    crate::managed_profile::schedule_workspace_profile_reconcile_parts(
+                        Arc::clone(&self.data_plane),
+                        Arc::clone(&self.deps),
+                        self.data_dir.clone(),
+                        workspace_id.clone(),
+                        self.shutdown_token.clone(),
+                    );
                 } else if flock_doc_id == expected_wf {
                     process_delete_local_project_commands(self, &workspace_id).await;
                 }

@@ -93,7 +93,7 @@ pub(crate) fn control_machine_agent_config(
     if !matches!(action.as_str(), "list" | "approvals")
         && outcome.get("ok").and_then(Value::as_bool) == Some(true)
     {
-        runtime.reconcile_workspace_agent_profiles(workspace_id);
+        runtime.schedule_workspace_profile_reconcile(workspace_id);
         notify_agent_config_rooms_changed(runtime, workspace_id);
     }
 

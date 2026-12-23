@@ -750,12 +750,32 @@ pub fn run_codex_profile_logout(
             )
         })?;
     lease.record_native_pid(child.id());
-    let status = child.wait().map_err(|_| {
-        PortError::new(
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+    const MAX_POLLS: u32 = 800; // 20 s timeout matching TS codex-profile-store.ts
+    let mut final_status = None;
+    for _ in 0..MAX_POLLS {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                final_status = Some(status);
+                break;
+            }
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(_) => {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "Codex account cleanup could not complete",
+                ));
+            }
+        }
+    }
+    let Some(status) = final_status else {
+        drop(child.kill());
+        drop(child.wait());
+        return Err(PortError::new(
             PortErrorKind::Internal,
-            "Codex account cleanup could not complete",
-        )
-    })?;
+            "Codex account cleanup timed out",
+        ));
+    };
     if !status.success() {
         return Err(PortError::new(
             PortErrorKind::Internal,

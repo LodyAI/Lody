@@ -18,7 +18,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::codex_broker::CodexCredentialBroker;
@@ -494,7 +497,14 @@ impl AgentProfileStore {
             res?;
         }
 
-        drop(fs::remove_dir_all(directory.join("home")));
+        if let Err(err) = fs::remove_dir_all(directory.join("home"))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                format!("Failed to remove agent account home: {err}"),
+            ));
+        }
         drop(fs::remove_dir_all(directory.join("shared-asset-markers")));
         drop(fs::remove_dir_all(directory.join("processes")));
         drop(fs::remove_file(directory.join("removing.json")));
@@ -588,103 +598,26 @@ pub fn resolve_profile_for_provider(
     Ok(None)
 }
 
-const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD: &str =
-    "__lody_agent_account_profile_legacy_launch_guard__";
-
-/// Produces the isolated environment for a managed agent account profile (`claude`,
-/// `grok`, or `minimax`), matching TS `buildProfileEnvironment`.
-pub fn build_profile_environment(
-    profile: &ResolvedAgentProfile,
-    inherited: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    for (k, v) in inherited {
-        let upper = k.to_ascii_uppercase();
-        if upper.starts_with("DYLD_")
-            || upper == "NODE_OPTIONS"
-            || upper == "LD_PRELOAD"
-            || upper == "LD_LIBRARY_PATH"
-        {
-            continue;
-        }
-        let strip_agent = match profile.agent_type.as_str() {
-            "claude" => {
-                upper.starts_with("CLAUDE_")
-                    || upper.starts_with("ANTHROPIC_")
-                    || upper == "AWS_BEARER_TOKEN_BEDROCK"
-                    || upper == "CLOUD_ML_REGION"
-            }
-            "grok" => upper.starts_with("GROK_") || upper.starts_with("XAI_"),
-            "minimax" => upper.starts_with("MINIMAX_") || upper.starts_with("MCODE_"),
-            _ => false,
-        };
-        if strip_agent {
-            continue;
-        }
-        env.insert(k.clone(), v.clone());
-    }
-    env.insert(profile.home_env_key().to_string(), profile.home_string());
-    env
-}
-
-/// Restores verified daemon runtime-locator variables after isolation scrubbing,
-/// matching TS `restoreVerifiedRuntimeEnv`.
-pub fn restore_verified_runtime_env(
-    profile: &ResolvedAgentProfile,
-    env: &mut BTreeMap<String, String>,
-    inherited: &BTreeMap<String, String>,
-) {
-    match profile.agent_type.as_str() {
-        "claude" => {
-            if let Some(exec_path) = inherited
-                .get("CLAUDE_CODE_EXECUTABLE")
-                .filter(|s| !s.trim().is_empty())
-            {
-                env.insert("CLAUDE_CODE_EXECUTABLE".to_string(), exec_path.clone());
-            }
-        }
-        "grok" => {
-            for key in ["GROK_PATH", "GROK_DISABLE_AUTOUPDATER"] {
-                if let Some(val) = inherited.get(key).filter(|s| !s.trim().is_empty()) {
-                    env.insert(key.to_string(), val.clone());
-                }
-            }
-        }
-        "minimax" => {
-            for key in [
-                "MINIMAX_CODE_PATH",
-                "MCODE_PATH",
-                "MINIMAX_CODE_NODE_PATH",
-                "MCODE_INSTALL_DIR",
-            ] {
-                if let Some(val) = inherited.get(key).filter(|s| {
-                    !s.trim().is_empty() && *s != AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD
-                }) {
-                    env.insert(key.to_string(), val.clone());
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Produces the complete isolated environment for a managed agent profile
-/// (`build_profile_environment` + `restore_verified_runtime_env`).
+/// (`claude`, `grok`, or `minimax`), delegating key scrubbing and runtime-locator
+/// preservation to `lody_agent::launch::env_pipeline::scrub_managed_profile_env`.
 pub fn prepare_profile_env(
     profile: &ResolvedAgentProfile,
     inherited: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let mut env = build_profile_environment(profile, inherited);
-    restore_verified_runtime_env(profile, &mut env, inherited);
+    let mut env = inherited.clone();
+    let mut explicit = BTreeMap::new();
+    let key = profile.home_env_key().to_string();
+    let home = profile.home_string();
+    explicit.insert(key.clone(), home.clone());
+    env.insert(key, home);
+    lody_agent::launch::env_pipeline::scrub_managed_profile_env(
+        "builtin",
+        &profile.agent_type,
+        &mut env,
+        &explicit,
+    );
     env
-}
-
-/// Backwards-compatible alias for Claude profile environment isolation.
-pub fn build_isolated_claude_env(
-    profile: &ResolvedAgentProfile,
-    inherited: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
-    prepare_profile_env(profile, inherited)
 }
 
 /// Produces the complete isolated environment for any managed profile (`AgentOauth` or `Codex`),
@@ -716,7 +649,9 @@ pub fn prepare_managed_profile_env(
                 env.insert(k.clone(), v.clone());
             }
             profile.apply_config_env(&mut env, broker_base_url, broker_capability);
-            if let Some(codex_path) = inherited.get("CODEX_PATH").filter(|s| !s.trim().is_empty()) {
+            if let Some(codex_path) = inherited.get("CODEX_PATH").filter(|s| {
+                !s.trim().is_empty() && *s != lody_ports::CODEX_PROFILE_LEGACY_LAUNCH_GUARD
+            }) {
                 env.insert("CODEX_PATH".to_string(), codex_path.clone());
             }
             env
@@ -954,11 +889,15 @@ where
     let live_configs = load_live_configs()?;
     let mut needs_retry = false;
     for profile in local_agents {
-        let still_referenced = live_configs
-            .get(&profile.config_id)
-            .and_then(|raw| parse_provider_account_binding(raw).ok())
-            .and_then(|b| b.account_profile)
-            .is_some_and(|spec| spec.profile_id == profile.profile.profile_id);
+        let still_referenced = match live_configs.get(&profile.config_id) {
+            None => false,
+            Some(raw) => match parse_provider_account_binding(raw) {
+                Err(_) => true,
+                Ok(binding) => binding
+                    .account_profile
+                    .is_some_and(|spec| spec.profile_id == profile.profile.profile_id),
+            },
+        };
         if still_referenced || profile.credentials_removed {
             continue;
         }
@@ -970,11 +909,15 @@ where
         }
     }
     for profile in local_codex {
-        let still_referenced = live_configs
-            .get(&profile.config_id)
-            .and_then(|raw| parse_provider_account_binding(raw).ok())
-            .and_then(|b| b.codex_auth)
-            .is_some_and(|spec| spec.profile_id() == profile.profile.profile_id());
+        let still_referenced = match live_configs.get(&profile.config_id) {
+            None => false,
+            Some(raw) => match parse_provider_account_binding(raw) {
+                Err(_) => true,
+                Ok(binding) => binding
+                    .codex_auth
+                    .is_some_and(|spec| spec.profile_id() == profile.profile.profile_id()),
+            },
+        };
         if still_referenced {
             drop(codex_store.reconcile_generations(&profile));
             continue;
@@ -1043,7 +986,7 @@ pub fn run_claude_profile_logout(
             "Claude account logout is unavailable",
         )
     })?;
-    let env = build_isolated_claude_env(profile, inherited_env);
+    let env = prepare_profile_env(profile, inherited_env);
     let mut child = Command::new(binary)
         .args(["auth", "logout"])
         .env_clear()
@@ -1059,12 +1002,32 @@ pub fn run_claude_profile_logout(
             )
         })?;
     lease.record_native_pid(child.id());
-    let status = child.wait().map_err(|_| {
-        PortError::new(
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
+    const MAX_POLLS: u32 = 800; // 20 s timeout matching TS agent-profile-store.ts
+    let mut final_status = None;
+    for _ in 0..MAX_POLLS {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                final_status = Some(status);
+                break;
+            }
+            Ok(None) => std::thread::sleep(POLL_INTERVAL),
+            Err(_) => {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "Claude account logout could not complete",
+                ));
+            }
+        }
+    }
+    let Some(status) = final_status else {
+        drop(child.kill());
+        drop(child.wait());
+        return Err(PortError::new(
             PortErrorKind::Internal,
-            "Claude account logout could not complete",
-        )
-    })?;
+            "Claude account logout timed out",
+        ));
+    };
     if !status.success() {
         return Err(PortError::new(
             PortErrorKind::Internal,
@@ -1115,7 +1078,265 @@ fn extract_submitted_api_key(raw: &str) -> String {
     raw.to_string()
 }
 
+struct ReconcileSlot {
+    notify: tokio::sync::Notify,
+    rescan: AtomicBool,
+}
+
+fn active_profile_reconcilers() -> &'static parking_lot::Mutex<BTreeMap<String, Arc<ReconcileSlot>>>
+{
+    static SLOTS: OnceLock<parking_lot::Mutex<BTreeMap<String, Arc<ReconcileSlot>>>> =
+        OnceLock::new();
+    SLOTS.get_or_init(|| parking_lot::Mutex::new(BTreeMap::new()))
+}
+
+struct ReconcileSlotGuard {
+    workspace_id: String,
+    slot: Arc<ReconcileSlot>,
+}
+
+impl Drop for ReconcileSlotGuard {
+    fn drop(&mut self) {
+        let mut map = active_profile_reconcilers().lock();
+        if map
+            .get(&self.workspace_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.slot))
+        {
+            map.remove(&self.workspace_id);
+        }
+    }
+}
+
+pub(crate) fn reconcile_workspace_agent_profiles_once(
+    dp: &dyn lody_ports::DataPlaneSyncPort,
+    deps: &crate::DaemonDependencies,
+    override_data_dir: Option<&Path>,
+    workspace_id: &lody_ports::WorkspaceId,
+) -> bool {
+    let Some(data_dir) = resolve_profile_data_dir(override_data_dir) else {
+        return false;
+    };
+    let mid = &deps.machine_id.0;
+    let load_live = || -> PortResult<BTreeMap<String, Value>> {
+        let mut live = BTreeMap::new();
+        if let Some(private_configs) = dp.read_private_machine_agent_configs(workspace_id, mid)? {
+            for raw in private_configs {
+                if let Some(id) = raw.get("id").and_then(Value::as_str).map(str::trim)
+                    && !id.is_empty()
+                {
+                    live.insert(id.to_string(), raw);
+                }
+            }
+            for raw in dp.read_private_machine_provider_setup_configs(workspace_id, mid)? {
+                if let Some(id) = raw.get("id").and_then(Value::as_str).map(str::trim)
+                    && !id.is_empty()
+                {
+                    live.entry(id.to_string()).or_insert(raw);
+                }
+            }
+            return Ok(live);
+        }
+        let machine_room = lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
+        };
+        let bundle = match dp
+            .export_room_delta(workspace_id, &machine_room, None)?
+            .payload
+        {
+            Some(lody_ports::DataPlaneDelta::FlockJson { bundle }) => bundle,
+            None => {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Machine Flock snapshot not synced yet",
+                ));
+            }
+            _ => {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "expected FlockJson export for workspace profile reconciliation",
+                ));
+            }
+        };
+        let configs =
+            crate::session_history_sink::session_config_resolution::machine_flock_live_provider_configs(
+                &bundle,
+            )?;
+        for (config_id, fallback_raw) in configs {
+            let raw = dp
+                .read_agent_config(workspace_id, mid, &config_id)?
+                .unwrap_or(fallback_raw);
+            live.insert(config_id, raw);
+        }
+        Ok(live)
+    };
+    let inherited = lody_env::process_env_map();
+    match reconcile_workspace_profiles(
+        &data_dir,
+        &workspace_id.0,
+        mid,
+        load_live,
+        |p, lease| {
+            let dummy_cfg = AgentConfigRecord {
+                id: p.config_id.clone(),
+                cli_type: "builtin".to_string(),
+                agent_type: p.agent_type.clone(),
+                name: p.agent_type.clone(),
+                env: BTreeMap::new(),
+                custom_acp: None,
+                runtime_overrides: None,
+            };
+            let claude_bin = deps
+                .artifacts
+                .resolve_acp_launch_spec(&dummy_cfg, Path::new("."), Vec::new())
+                .ok()
+                .and_then(|spec| {
+                    spec.env
+                        .get("CLAUDE_CODE_EXECUTABLE")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_file())
+                })
+                .or_else(|| {
+                    lody_env::env_var_trimmed("CLAUDE_CODE_EXECUTABLE")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_file())
+                });
+            run_claude_profile_logout(claude_bin.as_deref(), &inherited, p, lease)
+        },
+        |p, lease| {
+            let dummy_cfg = AgentConfigRecord {
+                id: p.config_id.clone(),
+                cli_type: "builtin".to_string(),
+                agent_type: "codex".to_string(),
+                name: "codex".to_string(),
+                env: BTreeMap::new(),
+                custom_acp: None,
+                runtime_overrides: None,
+            };
+            let codex_bin = deps
+                .artifacts
+                .resolve_acp_launch_spec(&dummy_cfg, Path::new("."), Vec::new())
+                .ok()
+                .and_then(|spec| {
+                    spec.env
+                        .get("CODEX_PATH")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_file())
+                })
+                .or_else(|| {
+                    lody_env::env_var_trimmed("CODEX_PATH")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_file())
+                });
+            run_codex_profile_logout(codex_bin.as_deref(), &inherited, p, lease)
+        },
+    ) {
+        Ok(needs_retry) => needs_retry,
+        Err(err) => {
+            lody_telemetry::tracing::warn!(
+                op = "managed_profile.reconcile",
+                error = %err.message,
+                "Skipped workspace profile reconciliation; config snapshot unavailable"
+            );
+            false
+        }
+    }
+}
+
+pub(crate) fn schedule_workspace_profile_reconcile_parts(
+    dp: Arc<dyn lody_ports::DataPlaneSyncPort>,
+    deps: Arc<crate::DaemonDependencies>,
+    override_data_dir: Option<PathBuf>,
+    workspace_id: lody_ports::WorkspaceId,
+    cancel: CancellationToken,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let ws_key = workspace_id.0.clone();
+    let slot = {
+        let mut map = active_profile_reconcilers().lock();
+        if let Some(existing) = map.get(&ws_key) {
+            existing.rescan.store(true, Ordering::Release);
+            existing.notify.notify_one();
+            return;
+        }
+        let slot = Arc::new(ReconcileSlot {
+            notify: tokio::sync::Notify::new(),
+            rescan: AtomicBool::new(false),
+        });
+        map.insert(ws_key.clone(), Arc::clone(&slot));
+        slot
+    };
+    drop(handle.spawn(async move {
+        let _guard = ReconcileSlotGuard {
+            workspace_id: ws_key.clone(),
+            slot: Arc::clone(&slot),
+        };
+        const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            slot.rescan.store(false, Ordering::Release);
+            let dp_c = Arc::clone(&dp);
+            let deps_c = Arc::clone(&deps);
+            let dir_c = override_data_dir.clone();
+            let ws_c = workspace_id.clone();
+            let needs_retry = tokio::task::spawn_blocking(move || {
+                reconcile_workspace_agent_profiles_once(
+                    dp_c.as_ref(),
+                    deps_c.as_ref(),
+                    dir_c.as_deref(),
+                    &ws_c,
+                )
+            })
+            .await
+            .unwrap_or(false);
+            if slot.rescan.swap(false, Ordering::AcqRel) {
+                continue;
+            }
+            if !needs_retry {
+                let mut map = active_profile_reconcilers().lock();
+                if slot.rescan.swap(false, Ordering::AcqRel) {
+                    continue;
+                }
+                if map
+                    .get(&ws_key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, &slot))
+                {
+                    map.remove(&ws_key);
+                }
+                break;
+            }
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = slot.notify.notified() => {}
+                () = tokio::time::sleep(RETRY_INTERVAL) => {}
+            }
+        }
+    }));
+}
+
 impl crate::DaemonRuntime {
+    pub(crate) fn schedule_workspace_profile_reconcile(
+        &self,
+        workspace_id: &lody_ports::WorkspaceId,
+    ) {
+        let Some(dp) = self.data_plane.as_ref() else {
+            return;
+        };
+        schedule_workspace_profile_reconcile_parts(
+            Arc::clone(dp),
+            Arc::clone(&self.deps),
+            self.project_catalog_data_dir.clone(),
+            workspace_id.clone(),
+            self.root_cancel.clone(),
+        );
+    }
+
     pub(crate) fn resolve_agent_config_with_profile(
         &self,
         workspace_id: &lody_ports::WorkspaceId,
@@ -1349,131 +1570,6 @@ impl crate::DaemonRuntime {
             }),
         }
     }
-
-    pub(crate) fn reconcile_workspace_agent_profiles(
-        &self,
-        workspace_id: &lody_ports::WorkspaceId,
-    ) {
-        let Some(data_dir) = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
-        else {
-            return;
-        };
-        let Some(dp) = self.data_plane.as_ref() else {
-            return;
-        };
-        let mid = &self.deps.machine_id.0;
-        let load_live = || -> PortResult<BTreeMap<String, Value>> {
-            let mut live = BTreeMap::new();
-            if let Some(private_configs) =
-                dp.read_private_machine_agent_configs(workspace_id, mid)?
-            {
-                for raw in private_configs {
-                    if let Some(id) = raw.get("id").and_then(Value::as_str).map(str::trim)
-                        && !id.is_empty()
-                    {
-                        live.insert(id.to_string(), raw);
-                    }
-                }
-                return Ok(live);
-            }
-            let machine_room = lody_ports::DataPlaneRoom::FlockDoc {
-                flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
-            };
-            let bundle = match dp
-                .export_room_delta(workspace_id, &machine_room, None)?
-                .payload
-            {
-                Some(lody_ports::DataPlaneDelta::FlockJson { bundle }) => bundle,
-                None => serde_json::json!({ "entries": {} }),
-                _ => {
-                    return Err(PortError::new(
-                        PortErrorKind::Internal,
-                        "expected FlockJson export for workspace profile reconciliation",
-                    ));
-                }
-            };
-            let configs: BTreeMap<String, Value> =
-                crate::session_history_sink::session_config_resolution::machine_flock_agent_configs(
-                    &bundle,
-                )?;
-            for config_id in configs.into_keys() {
-                if let Some(raw) = dp.read_agent_config(workspace_id, mid, &config_id)? {
-                    live.insert(config_id, raw);
-                }
-            }
-            Ok(live)
-        };
-        let inherited = lody_env::process_env_map();
-        if let Err(err) = reconcile_workspace_profiles(
-            &data_dir,
-            &workspace_id.0,
-            mid,
-            load_live,
-            |p, lease| {
-                let dummy_cfg = AgentConfigRecord {
-                    id: p.config_id.clone(),
-                    cli_type: "builtin".to_string(),
-                    agent_type: p.agent_type.clone(),
-                    name: p.agent_type.clone(),
-                    env: BTreeMap::new(),
-                    custom_acp: None,
-                    runtime_overrides: None,
-                };
-                let claude_bin = self
-                    .deps
-                    .artifacts
-                    .resolve_acp_launch_spec(&dummy_cfg, Path::new("."), Vec::new())
-                    .ok()
-                    .and_then(|spec| {
-                        spec.env
-                            .get("CLAUDE_CODE_EXECUTABLE")
-                            .map(PathBuf::from)
-                            .filter(|path| path.is_file())
-                    })
-                    .or_else(|| {
-                        lody_env::env_var_trimmed("CLAUDE_CODE_EXECUTABLE")
-                            .map(PathBuf::from)
-                            .filter(|path| path.is_file())
-                    });
-                run_claude_profile_logout(claude_bin.as_deref(), &inherited, p, lease)
-            },
-            |p, lease| {
-                let dummy_cfg = AgentConfigRecord {
-                    id: p.config_id.clone(),
-                    cli_type: "builtin".to_string(),
-                    agent_type: "codex".to_string(),
-                    name: "codex".to_string(),
-                    env: BTreeMap::new(),
-                    custom_acp: None,
-                    runtime_overrides: None,
-                };
-                let codex_bin = self
-                    .deps
-                    .artifacts
-                    .resolve_acp_launch_spec(&dummy_cfg, Path::new("."), Vec::new())
-                    .ok()
-                    .and_then(|spec| {
-                        spec.env
-                            .get("CODEX_PATH")
-                            .map(PathBuf::from)
-                            .filter(|path| path.is_file())
-                    })
-                    .or_else(|| {
-                        lody_env::env_var_trimmed("CODEX_PATH")
-                            .map(PathBuf::from)
-                            .filter(|path| path.is_file())
-                    });
-                run_codex_profile_logout(codex_bin.as_deref(), &inherited, p, lease)
-            },
-        ) {
-            lody_telemetry::tracing::warn!(
-                op = "managed_profile.reconcile",
-                error = %err.message,
-                "Skipped workspace profile reconciliation; config snapshot unavailable"
-            );
-        }
-    }
-
     pub(crate) fn mark_agent_profile_ready(
         &self,
         profile: &ResolvedManagedProfile,
