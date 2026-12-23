@@ -2329,26 +2329,13 @@ async fn serve_local_daemon_inner(
                         let svc = preview_service.upgrade().ok_or_else(|| {
                             PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                         })?;
-                        if method == "ios-simulator/control" {
-                            return svc.ios_simulator_control(
-                                &caller,
-                                ws,
-                                params,
-                                lody_app::DevicePreviewCallerPath::PlaintextRemote,
-                            );
-                        }
-                        if method == "android-emulator/control" {
-                            return svc.android_emulator_control(
-                                &caller,
-                                ws,
-                                params,
-                                lody_app::DevicePreviewCallerPath::PlaintextRemote,
-                            );
-                        }
-                        if !svc.has_web_preview() {
-                            return Err(PortError::capability_unavailable("previewControl"));
-                        }
-                        svc.web_preview(&caller, ws, method, params)
+                        crate::machine_rpc_ops::dispatch_plaintext_remote_preview(
+                            svc.as_ref(),
+                            &caller,
+                            ws,
+                            method,
+                            params,
+                        )
                     })),
                     data_dir: data_dir.to_path_buf(),
                     code_collab_rpc: service.code_collab_rpc(),
@@ -2697,26 +2684,13 @@ async fn serve_local_daemon_inner(
                     let svc = preview_service.upgrade().ok_or_else(|| {
                         PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                     })?;
-                    if method == "ios-simulator/control" {
-                        return svc.ios_simulator_control(
-                            &caller,
-                            ws,
-                            params,
-                            lody_app::DevicePreviewCallerPath::PlaintextRemote,
-                        );
-                    }
-                    if method == "android-emulator/control" {
-                        return svc.android_emulator_control(
-                            &caller,
-                            ws,
-                            params,
-                            lody_app::DevicePreviewCallerPath::PlaintextRemote,
-                        );
-                    }
-                    if !svc.has_web_preview() {
-                        return Err(PortError::capability_unavailable("previewControl"));
-                    }
-                    svc.web_preview(&caller, ws, method, params)
+                    crate::machine_rpc_ops::dispatch_plaintext_remote_preview(
+                        svc.as_ref(),
+                        &caller,
+                        ws,
+                        method,
+                        params,
+                    )
                 })),
                 data_dir: data_dir_bg.clone(),
                 code_collab_rpc: svc.code_collab_rpc(),

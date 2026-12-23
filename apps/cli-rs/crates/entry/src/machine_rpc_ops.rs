@@ -1128,3 +1128,32 @@ pub(crate) fn build_remote_provider_check(
         )
     })
 }
+
+pub(crate) fn dispatch_plaintext_remote_preview(
+    svc: &dyn lody_app::ApplicationService,
+    caller: &VerifiedPrincipal,
+    ws: &WorkspaceId,
+    method: &str,
+    params: Value,
+) -> PortResult<Value> {
+    if method == "ios-simulator/control" {
+        return svc.ios_simulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if method == "android-emulator/control" {
+        return svc.android_emulator_control(
+            caller,
+            ws,
+            params,
+            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+        );
+    }
+    if !svc.has_web_preview() {
+        return Err(PortError::capability_unavailable("previewControl"));
+    }
+    svc.web_preview(caller, ws, method, params)
+}
