@@ -190,16 +190,38 @@ pub(crate) fn clear_pause_inbox_and_mq(
     deps: &DaemonDependencies,
     workspace_id: &WorkspaceId,
     session_id: &str,
-) {
+) -> bool {
     let sid = SessionId(session_id.to_string());
-    deps.inbox
-        .set_inbox_paused(workspace_id, &sid, false)
-        .log_warn_if_err("loro_runner.clear_inbox_paused");
-    if deps.engine.is_connected() {
-        deps.engine
-            .set_message_queue_paused(workspace_id, &sid, false)
-            .log_warn_if_err("loro_runner.clear_mq_paused");
+    let mut cleared = false;
+    let inbox_paused = match deps.inbox.is_inbox_paused(workspace_id, &sid) {
+        Ok(paused) => paused,
+        Err(err) => {
+            lody_telemetry::tracing::warn!(error = %err, "loro_runner.check_inbox_paused");
+            false
+        }
+    };
+    if inbox_paused {
+        cleared = true;
+        deps.inbox
+            .set_inbox_paused(workspace_id, &sid, false)
+            .log_warn_if_err("loro_runner.clear_inbox_paused");
     }
+    if deps.engine.is_connected() {
+        let mq_paused = match deps.engine.is_message_queue_paused(workspace_id, &sid) {
+            Ok(paused) => paused,
+            Err(err) => {
+                lody_telemetry::tracing::warn!(error = %err, "loro_runner.check_mq_paused");
+                false
+            }
+        };
+        if mq_paused {
+            cleared = true;
+            deps.engine
+                .set_message_queue_paused(workspace_id, &sid, false)
+                .log_warn_if_err("loro_runner.clear_mq_paused");
+        }
+    }
+    cleared
 }
 
 pub(crate) fn is_human_history_entry(entry: &serde_json::Value) -> bool {

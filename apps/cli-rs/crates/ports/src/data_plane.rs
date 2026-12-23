@@ -263,6 +263,15 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<QueuedDraftItem>>;
+    fn is_message_queue_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(self
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| meta.queue_paused))
+    }
     fn set_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,

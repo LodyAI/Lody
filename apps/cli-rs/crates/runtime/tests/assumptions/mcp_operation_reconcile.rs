@@ -28,6 +28,7 @@ struct ReconcileTestInbox {
     get_overrides: Mutex<VecDeque<PortResult<Option<StoredOperationRecord>>>>,
     acked: Mutex<BTreeSet<(String, String)>>,
     paused_sessions: Mutex<BTreeSet<(String, String)>>,
+    set_inbox_paused_calls: AtomicUsize,
     receipt_delivered: tokio::sync::Notify,
     receipts: Mutex<BTreeSet<(String, String)>>,
 }
@@ -109,6 +110,7 @@ impl InboxStorePort for ReconcileTestInbox {
     }
 
     fn set_inbox_paused(&self, ws: &WorkspaceId, sid: &SessionId, paused: bool) -> PortResult<()> {
+        self.set_inbox_paused_calls.fetch_add(1, Ordering::SeqCst);
         let mut set = self.paused_sessions.lock().expect("paused_sessions");
         let key = (ws.0.clone(), sid.0.clone());
         if paused {
@@ -3902,12 +3904,56 @@ async fn stop_then_human_message_unpauses_and_delivers_pending_receipt_once() {
     let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
     let ws = WorkspaceId("ws-inbox-human-resume".into());
     seed_session_meta(&hub, &ws, "sess-caller", "loro");
+    seed_session_meta(&hub, &ws, "sess-never-paused", "loro");
 
-    // Stop the session while a delegated result is pending.
+    // A human message in a never-paused session must not write SQLite pause state or SessionMeta.queuePaused.
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: Some(1),
         account_id: Some(UserId("user-1".into())),
     };
+    let never_paused_turn = lody_ports::LoroPendingUserTurn {
+        turn_id: "never-paused-human-turn-1".to_string(),
+        user_id: Some("user-1".to_string()),
+        prompt: "ordinary message".to_string(),
+        input_blocks: vec![json!({"type": "text", "text": "ordinary message"})],
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: None,
+        agent_type: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let disp_np = runtime
+        .dispatch_session_turn_with_origin(
+            &caller,
+            &ws,
+            &SessionId("sess-never-paused".into()),
+            never_paused_turn,
+            Some("human"),
+        )
+        .unwrap();
+    assert_eq!(disp_np, "accepted");
+    assert_eq!(
+        inbox.set_inbox_paused_calls.load(Ordering::SeqCst),
+        0,
+        "never-paused session must not write SQLite inbox pause state"
+    );
+    let np_meta_fields = hub
+        .list_workspace_session_meta_fields(&ws)
+        .unwrap()
+        .into_iter()
+        .find(|(id, _)| id == "sess-never-paused")
+        .unwrap()
+        .1;
+    assert_eq!(
+        np_meta_fields.get("queuePaused"),
+        None,
+        "never-paused session must not write SessionMeta.queuePaused"
+    );
+
+    // Stop the session while a delegated result is pending.
     runtime
         .execute(
             &caller,

@@ -872,11 +872,22 @@ impl LoroSessionRunner {
 
     pub(crate) fn unpause_session_inbox(&self, workspace_id: &WorkspaceId, session_id: &str) {
         let key = (workspace_id.0.clone(), session_id.to_owned());
+        let mut was_paused = false;
         if let Some(slot) = self.slots.lock().get(&key).cloned() {
-            slot.lock().state.inbox.paused = false;
+            let mut guard = slot.lock();
+            if guard.state.inbox.paused {
+                guard.state.inbox.paused = false;
+                was_paused = true;
+            }
         }
-        crate::loro_cancel::clear_pause_inbox_and_mq(&self.deps, workspace_id, session_id);
-        crate::loro_session_lifecycle::notify_supervisor_wake(&self.supervisor_wake, workspace_id);
+        if crate::loro_cancel::clear_pause_inbox_and_mq(&self.deps, workspace_id, session_id)
+            || was_paused
+        {
+            crate::loro_session_lifecycle::notify_supervisor_wake(
+                &self.supervisor_wake,
+                workspace_id,
+            );
+        }
     }
 
     pub(crate) fn offer_rpc_turn(
