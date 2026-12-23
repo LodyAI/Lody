@@ -321,12 +321,22 @@ pub(crate) fn parse_meta_session_info(
     let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
     let branch_name = non_empty_trimmed_str(fields.get("branchName"));
     let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
-    let repo_full_name = non_empty_trimmed_str(fields.get("repoFullName").or_else(|| {
-        project_obj.and_then(|p| {
-            p.get("repoFullName")
-                .or_else(|| p.get("githubRepoFullName"))
-        })
-    }));
+    let is_gitlab_project = project_kind.as_deref() == Some("gitlab");
+    let repo_full_name = if is_gitlab_project {
+        None
+    } else {
+        non_empty_trimmed_str(fields.get("repoFullName").or_else(|| {
+            project_obj.and_then(|p| {
+                p.get("repoFullName")
+                    .or_else(|| p.get("githubRepoFullName"))
+            })
+        }))
+    };
+    let gitlab_remote = is_gitlab_project
+        .then(|| project_obj.and_then(|p| p.get("remoteRepo")))
+        .flatten();
+    let gitlab_base_url = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("baseUrl")));
+    let gitlab_repo_path = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("repoPath")));
     let acp_session_id = external_history::resumable_acp_session_id(fields);
     let history_backend = non_empty_trimmed_str(fields.get("historyBackend"));
     let message_queue_updated_at = fields
@@ -363,6 +373,8 @@ pub(crate) fn parse_meta_session_info(
         branch_name,
         parent_session_id,
         repo_full_name,
+        gitlab_base_url,
+        gitlab_repo_path,
         acp_session_id,
         history_backend,
         message_queue_updated_at,

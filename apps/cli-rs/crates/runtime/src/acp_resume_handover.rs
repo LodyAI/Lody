@@ -621,6 +621,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 fork,
                 req.session_config.clone(),
                 acp_sink,
+                req.gitlab_config_entries.to_vec(),
             )
             .await
         }
@@ -634,6 +635,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.session_config.clone(),
                 acp_sink,
                 !switching_agent && resume_owned.is_some(),
+                req.gitlab_config_entries.to_vec(),
             )
             .await
         }
@@ -705,6 +707,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.session_config.clone(),
                 fresh_sink,
                 false,
+                req.gitlab_config_entries.to_vec(),
             )
             .await
             .map_err(|fallback_err| fallback_err.message().to_string())?;
@@ -765,6 +768,7 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub fingerprint: String,
     pub external_mcp_mounts: Vec<McpServerMount>,
     pub mcp_selection_digest: String,
+    pub gitlab_config_entries: Vec<(String, String)>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
     pub slot: Arc<Mutex<SessionSlot>>,
@@ -800,6 +804,7 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 fingerprint: &args.fingerprint,
                 external_mcp_mounts: &args.external_mcp_mounts,
                 mcp_selection_digest: &args.mcp_selection_digest,
+                gitlab_config_entries: &args.gitlab_config_entries,
                 resume_session_id: resume_owned.as_deref(),
                 session_config: args.session_config.clone(),
                 generation: args.generation,
