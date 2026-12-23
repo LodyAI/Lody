@@ -648,4 +648,116 @@ describe('createRustPluginWorker', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('requires encrypted owner targetDevice and declaredGrantSignature for manage-workflow-grant', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-plugin-worker-grant-'));
+    try {
+      const w = startWorker({ dataDir });
+      const targetDevice = '43'.repeat(32);
+      const grant = {
+        action: 'grant' as const,
+        grant_id: '11111111-1111-4111-8111-111111111111',
+        workspace_id: 'ws-enc',
+        machine_id: 'm-1',
+        plugin_id: 'instabox',
+        issued_by_user_id: 'u-owner',
+        issued_at_ms: 1700000000000,
+        machineDigest: 'aa'.repeat(32),
+        targetDevice,
+        allowed_ops: ['sessions.create' as const],
+        allowed_project_ids: '*' as const,
+        allowed_role_ids: '*' as const,
+      };
+      const req = {
+        method: 'plugin/control',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        params: { action: 'manage-workflow-grant', grant },
+      };
+
+      // Plaintext must refuse even for machineOwner.
+      const plain = await w.call({
+        id: 1,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        userId: 'u-owner',
+        machineOwner: true,
+        request: req,
+      });
+      expect(plain.ok).toBe(false);
+      expect(plain.code).toBe('forbidden');
+      expect(plain.error).toBe('Signed owner grant required');
+
+      const encRoot = join(
+        dataDir,
+        'e2ee',
+        'a'.repeat(64),
+        'ws-enc',
+        'content',
+        'b'.repeat(64),
+        'c'.repeat(64),
+        'plugins'
+      );
+
+      // Encrypted without declaredGrantSignature must refuse.
+      const unsigned = await w.call({
+        id: 2,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        userId: 'u-owner',
+        machineOwner: true,
+        encrypted: true,
+        encryptedRoot: encRoot,
+        targetDevice,
+        request: req,
+      });
+      expect(unsigned.ok).toBe(false);
+      expect(unsigned.code).toBe('forbidden');
+      expect(unsigned.error).toBe('Signed owner grant required');
+
+      // Encrypted non-owner must refuse even with signature.
+      const nonOwner = await w.call({
+        id: 3,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        userId: 'u-member',
+        machineOwner: false,
+        encrypted: true,
+        encryptedRoot: encRoot,
+        targetDevice,
+        declaredGrantSignature: 'aa'.repeat(80),
+        request: req,
+      });
+      expect(nonOwner.ok).toBe(false);
+      expect(nonOwner.code).toBe('forbidden');
+      expect(nonOwner.error).toBe('Signed owner grant required');
+
+      // Encrypted owner catalog includes workflowInstallation when targetDevice is supplied.
+      const cat = await w.call({
+        id: 4,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-enc',
+        machineId: 'm-1',
+        userId: 'u-owner',
+        machineOwner: true,
+        encrypted: true,
+        encryptedRoot: encRoot,
+        targetDevice,
+        request: {
+          method: 'plugin/catalog',
+          workspaceId: 'ws-enc',
+          machineId: 'm-1',
+          params: {},
+        },
+      });
+      expect(cat.ok).toBe(true);
+
+      await w.call({ id: 5, kind: 'shutdown' });
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

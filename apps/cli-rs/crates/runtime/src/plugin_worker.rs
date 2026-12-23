@@ -755,6 +755,7 @@ impl PluginWorkerSupervisor {
         machine_owner: bool,
         encrypted_root: &Path,
         scope_grant: Option<Value>,
+        workflow_ctx: Option<&lody_app::EncryptedPluginWorkflowContext>,
         method: &str,
         params: &Value,
     ) -> PortResult<Value> {
@@ -764,8 +765,12 @@ impl PluginWorkerSupervisor {
                 "plugin_session_create_unavailable",
             ));
         }
-        if method == "plugin/control"
-            && params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant")
+        let is_manage_workflow_grant = method == "plugin/control"
+            && params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant");
+        if is_manage_workflow_grant
+            && (!machine_owner
+                || workflow_ctx
+                    .is_none_or(|c| c.target_device.is_none() || c.grant_signature.is_none()))
         {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -796,7 +801,22 @@ impl PluginWorkerSupervisor {
         {
             obj.insert("scopeGrant".to_string(), grant);
         }
-        self.send_and_wait(ctx, user_id, frame, MACHINE_RPC_TIMEOUT)
+        if let Some(wf) = workflow_ctx
+            && let Some(obj) = frame.as_object_mut()
+        {
+            if let Some(target_device) = wf.target_device.as_deref() {
+                obj.insert("targetDevice".to_string(), json!(target_device));
+            }
+            if let Some(sig) = wf.grant_signature.as_deref() {
+                obj.insert("declaredGrantSignature".to_string(), json!(sig));
+            }
+        }
+        let timeout = if method == "plugin/control" {
+            PLUGIN_CONTROL_TIMEOUT
+        } else {
+            MACHINE_RPC_TIMEOUT
+        };
+        self.send_and_wait(ctx, user_id, frame, timeout)
     }
 
     pub(crate) fn call_encrypted_plugin_control(

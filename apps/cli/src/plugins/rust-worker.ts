@@ -40,6 +40,8 @@ type MachineRpcFrame = {
   encrypted?: boolean;
   encryptedRoot?: string;
   scopeGrant?: { projectId?: string; sessionId?: string };
+  targetDevice?: string;
+  declaredGrantSignature?: string;
   request: PluginMachineRequest;
 };
 
@@ -295,7 +297,11 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
     if (
       frame.request.method === 'plugin/control' &&
-      frame.request.params.action === 'manage-workflow-grant'
+      frame.request.params.action === 'manage-workflow-grant' &&
+      (!frame.encrypted ||
+        !frame.machineOwner ||
+        !frame.targetDevice ||
+        !frame.declaredGrantSignature)
     ) {
       send({
         id: frame.id,
@@ -329,6 +335,13 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
             ...frame.scopeGrant,
             userId: frame.userId,
             machineOwner: frame.machineOwner,
+            ...(frame.targetDevice ? { targetDevice: frame.targetDevice } : {}),
+            ...(frame.declaredGrantSignature
+              ? {
+                  declaredGrantSignature: frame.declaredGrantSignature,
+                  workflowCurrent: () => !shuttingDown,
+                }
+              : {}),
             checkProjectWrite: () => {
               if (shuttingDown) throw new Error('Plugin worker is shutting down');
             },
@@ -431,9 +444,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     try {
       const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
       await runtime.runPromise(
-        Effect.flatMap(PluginHost, (host) =>
-          host.broadcast(frame.frame, async () => !shuttingDown)
-        )
+        Effect.flatMap(PluginHost, (host) => host.broadcast(frame.frame, async () => !shuttingDown))
       );
       send({ id: frame.id, ok: true, result: { delivered: true } });
     } catch (err) {
@@ -481,12 +492,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       encRoot ?? path.join(resolveDataDir(), 'plugins', encodeURIComponent(frame.workspaceId));
     try {
       const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
-      const servers = await sessionMcp.bindSessionMcp(
-        runtime,
-        root,
-        frame,
-        () => shuttingDown
-      );
+      const servers = await sessionMcp.bindSessionMcp(runtime, root, frame, () => shuttingDown);
       send({ id: frame.id, ok: true, result: { servers } });
     } catch (err) {
       const code =

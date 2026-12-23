@@ -145,6 +145,11 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
         Ok(None)
     }
 
+    /// Returns whether the workspace's verified ledger currently requires epoch key rotation.
+    fn rotation_required(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(false)
+    }
+
     /// Fetches the current `MachineSharingReadHeadReply` for `scope`.
     async fn read_machine_sharing_head(
         &self,
@@ -263,11 +268,13 @@ type LocalSigningKeyMap = BTreeMap<WorkspaceId, (Zeroizing<[u8; 48]>, u64, [u8; 
 pub struct InMemoryE2eeWorkspaceTrust {
     workspaces: RwLock<BTreeMap<WorkspaceId, E2eeWorkspaceTrustState>>,
     devices: RwLock<BTreeMap<(WorkspaceId, [u8; 32]), E2eeLedgerDeviceRecord>>,
+    device_transport_keys: RwLock<BTreeMap<(WorkspaceId, [u8; 32]), String>>,
     local_device_ids: RwLock<BTreeMap<WorkspaceId, [u8; 32]>>,
     local_signing_keys: RwLock<LocalSigningKeyMap>,
     ledger_heads: RwLock<BTreeMap<(WorkspaceId, u64), [u8; 32]>>,
     rpc_secret_seeds: RwLock<RpcSecretSeedMap>,
     epoch_keys: RwLock<EpochKeyMap>,
+    rotation_required_map: RwLock<BTreeMap<WorkspaceId, bool>>,
     sharing_heads: RwLock<BTreeMap<String, MachineSharingReadHeadReply>>,
     sharing_versions: RwLock<BTreeMap<(String, u64), MachineSharingV4>>,
 }
@@ -297,6 +304,25 @@ impl InMemoryE2eeWorkspaceTrust {
         self.local_device_ids
             .write()
             .insert(workspace_id, device_id);
+    }
+
+    /// Registers or updates a device's 64-hex transport public key for `workspace_id`.
+    pub fn set_device_transport_key_hex(
+        &self,
+        workspace_id: WorkspaceId,
+        device_id: [u8; 32],
+        transport_key_hex: String,
+    ) {
+        self.device_transport_keys
+            .write()
+            .insert((workspace_id, device_id), transport_key_hex);
+    }
+
+    /// Sets whether the workspace currently requires epoch key rotation.
+    pub fn set_rotation_required(&self, workspace_id: WorkspaceId, required: bool) {
+        self.rotation_required_map
+            .write()
+            .insert(workspace_id, required);
     }
 
     /// Registers the local machine's P-384 private scalar and current ledger tip for
@@ -389,6 +415,27 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
             .read()
             .get(&(workspace_id.clone(), *device_id))
             .cloned())
+    }
+
+    fn resolve_device_transport_key_hex(
+        &self,
+        workspace_id: &WorkspaceId,
+        device_id: &[u8; 32],
+    ) -> PortResult<Option<String>> {
+        Ok(self
+            .device_transport_keys
+            .read()
+            .get(&(workspace_id.clone(), *device_id))
+            .cloned())
+    }
+
+    fn rotation_required(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        Ok(self
+            .rotation_required_map
+            .read()
+            .get(workspace_id)
+            .copied()
+            .unwrap_or(false))
     }
 
     fn verify_ledger_position(
@@ -573,6 +620,7 @@ pub struct AuthorizedRemoteE2eeRequest {
     pub sharing_reason: MachineExecutionAllowReason,
     pub sorbet_config_id: Option<String>,
     pub plugin_scope_grant: Option<Value>,
+    pub workflow_grant_signature: Option<String>,
 }
 
 impl AuthorizedRemoteE2eeRequest {
@@ -1744,6 +1792,7 @@ impl E2eeRemoteRpcGateway {
             sharing_reason,
             sorbet_config_id,
             plugin_scope_grant,
+            workflow_grant_signature: None,
         })
     }
 
@@ -1863,9 +1912,20 @@ impl E2eeRemoteRpcGateway {
             JournaledRpc::Direct(request) => (request, RpcAdmission::JournaledDirect),
             JournaledRpc::Feature(request) => (request, RpcAdmission::JournaledFeature),
         };
-        let authorized = self
+        let mut authorized = self
             .authorize_request_with_replay_async(&request, admission)
             .await?;
+        if admission == RpcAdmission::JournaledFeature
+            && request.method == "plugin/control"
+            && request.params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant")
+            && !journal_request.encrypted_frame.is_empty()
+        {
+            authorized.workflow_grant_signature = Some(hex::encode(
+                crate::e2ee_workflow_grant::pack_feature_frames(
+                    &[&journal_request.encrypted_frame],
+                ),
+            ));
+        }
         if request.method == "session/dispatch-turn" && journal_request.expires_at_ms != 0 {
             // `E2EE_DISPATCH_NO_DEADLINE`: a dispatch original has no deadline (owner decision
             // 2026-11-10) so offline machines start it once; non-zero deadlines are rejected.
