@@ -9642,5 +9642,7 @@
   "settings.keyboardShortcuts.customRange": "自定义",
   "settings.keyboardShortcuts.customRangeCount": "已自定义 {{count}} 项",
   "settings.keyboardShortcuts.resetTooltip": "恢复默认",
-  "settings.keyboardShortcuts.reset": "恢复默认"
+  "settings.keyboardShortcuts.reset": "恢复默认",
+  "sessions.status.settledToast": "会话已完成",
+  "sessions.status.archivedToast": "会话已归档"
 }
