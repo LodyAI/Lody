@@ -148,153 +148,58 @@ fn sort_entries_by_order<'a>(
     entries.sort_by_key(|(k, _)| pos(k.as_str()));
 }
 
-fn skip_json_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
-        *i += 1;
-    }
-}
+struct OrderedKeys(Vec<String>);
 
-fn parse_json_string_token(b: &[u8], i: &mut usize) -> Option<String> {
-    if b.get(*i) != Some(&b'"') {
-        return None;
-    }
-    let start = *i;
-    *i += 1;
-    while *i < b.len() {
-        match b[*i] {
-            b'\\' => *i = (*i + 2).min(b.len()),
-            b'"' => {
-                *i += 1;
-                let s = std::str::from_utf8(&b[start..*i]).ok()?;
-                let decoded = serde_json::from_str::<String>(s).ok()?;
-                return Some(decoded);
+impl<'de> serde::Deserialize<'de> for OrderedKeys {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct KeysVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeysVisitor {
+            type Value = OrderedKeys;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
             }
-            _ => *i += 1,
-        }
-    }
-    None
-}
-
-fn skip_json_value(b: &[u8], i: &mut usize) -> Option<()> {
-    skip_json_ws(b, i);
-    match *b.get(*i)? {
-        b'"' => {
-            parse_json_string_token(b, i)?;
-        }
-        b'{' | b'[' => {
-            let open = b[*i];
-            let close = if open == b'{' { b'}' } else { b']' };
-            *i += 1;
-            let mut depth = 1usize;
-            while *i < b.len() && depth > 0 {
-                skip_json_ws(b, i);
-                match *b.get(*i)? {
-                    b'"' => {
-                        parse_json_string_token(b, i)?;
-                    }
-                    ch if ch == open => {
-                        depth += 1;
-                        *i += 1;
-                    }
-                    ch if ch == close => {
-                        depth -= 1;
-                        *i += 1;
-                    }
-                    _ => *i += 1,
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut keys = Vec::new();
+                while let Some((key, _)) = map.next_entry::<String, serde::de::IgnoredAny>()? {
+                    keys.push(key);
                 }
-            }
-            if depth != 0 {
-                return None;
+                Ok(OrderedKeys(keys))
             }
         }
-        _ => {
-            while *i < b.len()
-                && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
-            {
-                *i += 1;
-            }
-        }
-    }
-    Some(())
-}
-
-fn find_direct_object_key_offset(b: &[u8], obj_start: usize, target: &str) -> Option<usize> {
-    let mut i = obj_start;
-    skip_json_ws(b, &mut i);
-    if b.get(i) != Some(&b'{') {
-        return None;
-    }
-    i += 1;
-    loop {
-        skip_json_ws(b, &mut i);
-        if b.get(i) == Some(&b'}') {
-            return None;
-        }
-        let key = parse_json_string_token(b, &mut i)?;
-        skip_json_ws(b, &mut i);
-        if b.get(i) != Some(&b':') {
-            return None;
-        }
-        i += 1;
-        skip_json_ws(b, &mut i);
-        if key == target {
-            return Some(i);
-        }
-        skip_json_value(b, &mut i)?;
-        skip_json_ws(b, &mut i);
-        match b.get(i)? {
-            b',' => i += 1,
-            b'}' => return None,
-            _ => return None,
-        }
+        deserializer.deserialize_map(KeysVisitor)
     }
 }
 
 /// Extracts the direct key order of `params.requestedSchema.properties` from a raw JSON
 /// `elicitation/create` line without enabling `serde_json/preserve_order` globally.
 pub(crate) fn extract_requested_schema_property_order(raw_json: &str) -> Vec<String> {
-    let b = raw_json.as_bytes();
-    let Some(params_pos) = find_direct_object_key_offset(b, 0, "params") else {
-        return Vec::new();
-    };
-    let Some(schema_pos) = find_direct_object_key_offset(b, params_pos, "requestedSchema") else {
-        return Vec::new();
-    };
-    let Some(props_pos) = find_direct_object_key_offset(b, schema_pos, "properties") else {
-        return Vec::new();
-    };
-    let mut i = props_pos;
-    skip_json_ws(b, &mut i);
-    if b.get(i) != Some(&b'{') {
-        return Vec::new();
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(default)]
+        params: Option<Params>,
     }
-    i += 1;
-    let mut keys = Vec::new();
-    loop {
-        skip_json_ws(b, &mut i);
-        if b.get(i) == Some(&b'}') {
-            break;
-        }
-        let Some(key) = parse_json_string_token(b, &mut i) else {
-            return Vec::new();
-        };
-        keys.push(key);
-        skip_json_ws(b, &mut i);
-        if b.get(i) != Some(&b':') {
-            return Vec::new();
-        }
-        i += 1;
-        if skip_json_value(b, &mut i).is_none() {
-            return Vec::new();
-        }
-        skip_json_ws(b, &mut i);
-        match b.get(i) {
-            Some(b',') => i += 1,
-            Some(b'}') => break,
-            _ => return Vec::new(),
-        }
+    #[derive(serde::Deserialize)]
+    struct Params {
+        #[serde(default, rename = "requestedSchema")]
+        requested_schema: Option<Schema>,
     }
-    keys
+    #[derive(serde::Deserialize)]
+    struct Schema {
+        #[serde(default)]
+        properties: Option<OrderedKeys>,
+    }
+    match serde_json::from_str::<Envelope>(raw_json) {
+        Ok(env) => env
+            .params
+            .and_then(|p| p.requested_schema)
+            .and_then(|s| s.properties)
+            .map(|k| k.0)
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 fn parse_droid_elicitation(
