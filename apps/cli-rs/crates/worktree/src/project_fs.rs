@@ -2031,7 +2031,8 @@ pub fn resolve_session_worktree_path(
 
     let is_direct_repo_id = (trimmed_repo.starts_with("local---")
         || trimmed_repo.starts_with("local-project-")
-        || trimmed_repo.starts_with("github---"))
+        || trimmed_repo.starts_with("github---")
+        || crate::github::is_valid_gitlab_repo_id(trimmed_repo))
         && !trimmed_repo.contains(['/', '\\', '\0'])
         && !trimmed_repo.contains("..");
 
