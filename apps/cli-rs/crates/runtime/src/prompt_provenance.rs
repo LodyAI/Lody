@@ -369,6 +369,7 @@ mod tests {
     use crate::e2ee_gateway::{
         E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
     };
+    use lody_core::ExecutionIntentSubject;
     use lody_ports::{
         DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, EnginePort, MachineId, PortResult,
         SessionMetaSnapshot, SessionRunStatus, UserId, WorkspaceSecurityMode,
@@ -376,6 +377,7 @@ mod tests {
     use loro_e2ee_core::ProtocolProfile;
     use loro_e2ee_core::pq_sig::derive_device_p384_key;
     use serde_json::json;
+    use sha2::{Digest, Sha256};
     use std::collections::HashMap;
 
     struct StubDataPlane {
