@@ -44,8 +44,6 @@ pub(crate) struct AgentStore {
     provider_requests: BTreeMap<String, u64>,
     #[serde(flatten)]
     other: Rows,
-    #[serde(skip)]
-    empty_recovery_checked: bool,
 }
 
 #[derive(Deserialize)]
@@ -141,8 +139,17 @@ fn missing() -> Value {
     json!({"ok":false,"code":"not-found","error":"This entry no longer exists."})
 }
 
+fn strip_display_only_fields(c: &mut Value) {
+    if let Some(obj) = c.as_object_mut() {
+        obj.remove("needsReview");
+        obj.remove("accountKind");
+        obj.remove("usesManagedRuntime");
+    }
+}
+
 fn view(c: &Value, revision: u64) -> Value {
     let mut v = lody_ports::strip_managed_profile_legacy_guards(c);
+    strip_display_only_fields(&mut v);
     v["revision"] = json!(revision);
     if let Some(env) = v["env"].as_object_mut() {
         for val in env.values_mut() {
@@ -152,7 +159,57 @@ fn view(c: &Value, revision: u64) -> Value {
     v
 }
 
+fn managed_builtin_runtime_path_key(agent_type: &str) -> Option<&'static str> {
+    match agent_type {
+        "antigravity" => Some("antigravityPath"),
+        "kimi" => Some("kimiPath"),
+        "devin" => Some("devinPath"),
+        "grok" => Some("grokPath"),
+        "claude" => Some("claudeCodeExecutable"),
+        "codex" => Some("codexPath"),
+        "pi" => Some("piPath"),
+        _ => None,
+    }
+}
+
+fn resolve_agent_account_kind(config: &Value) -> Option<&'static str> {
+    if config
+        .get("magpieGatewayUrl")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Some("gateway");
+    }
+    if config
+        .get("codexAuth")
+        .and_then(|v| v.get("mode"))
+        .and_then(Value::as_str)
+        == Some("api-key")
+    {
+        return Some("custom-api");
+    }
+    let has_managed_profile = config.get("codexAuth").is_some_and(|v| !v.is_null())
+        || config.get("accountProfile").is_some_and(|v| !v.is_null());
+    if has_managed_profile {
+        return Some(
+            if config.get("profileSharedAssets").and_then(Value::as_bool) == Some(true) {
+                "isolated-shared"
+            } else {
+                "isolated"
+            },
+        );
+    }
+    match config.get("accountKind").and_then(Value::as_str) {
+        Some("custom-api") => Some("custom-api"),
+        Some("isolated") => Some("isolated"),
+        Some("isolated-shared") => Some("isolated-shared"),
+        Some("gateway") => Some("gateway"),
+        _ => None,
+    }
+}
+
 fn display(config: &Value) -> Value {
+    let clean = lody_ports::strip_managed_profile_legacy_guards(config);
     let mut result = json!({"env":{}});
     for key in [
         "id",
@@ -165,17 +222,43 @@ fn display(config: &Value) -> Value {
         "sessionDefaults",
         "brandId",
     ] {
-        if let Some(v) = config.get(key) {
+        if let Some(v) = clean.get(key).filter(|v| !v.is_null()) {
             result[key] = v.clone();
         }
+    }
+    if let Some(account_kind) = resolve_agent_account_kind(&clean) {
+        result["accountKind"] = json!(account_kind);
+    }
+    if clean["cliType"].as_str() == Some("builtin")
+        && let Some(path_key) = clean["agentType"]
+            .as_str()
+            .and_then(managed_builtin_runtime_path_key)
+        && clean
+            .get("runtimeOverrides")
+            .and_then(|o| o.get(path_key))
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        result["usesManagedRuntime"] = json!(true);
     }
     result
 }
 
+fn is_own_machine_flock_row(family: &str, row: &Value, mid: &str) -> bool {
+    let row_machine_id = if family == "providerSetup" {
+        row.get("machineId")
+            .or_else(|| row.get("config").and_then(|c| c.get("machineId")))
+            .and_then(Value::as_str)
+    } else {
+        row.get("machineId").and_then(Value::as_str)
+    };
+    row_machine_id.is_none_or(|m| m == mid)
+}
+
 impl AgentStore {
-    fn is_untouched_empty_migration(&self) -> bool {
-        self.migrated
-            && self.sequence == 0
+    /// Nothing was ever saved, imported or deleted here.
+    fn is_untouched_empty(&self) -> bool {
+        self.sequence == 0
             && self.rows.is_empty()
             && self.revisions.is_empty()
             && self.deleted.is_empty()
@@ -208,7 +291,15 @@ impl AgentStore {
     }
     fn load(root: &Path, ws: &WorkspaceId, mid: &str, path: &Path) -> PortResult<Self> {
         let store: Self = match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| unavailable())?,
+            Ok(bytes) => {
+                let mut store: Self = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+                // Older builds recorded an empty migration when Agent settings opened before the
+                // first sync. Treat it as not migrated, so the synced Agents are imported.
+                if store.is_untouched_empty() {
+                    store.migrated = false;
+                }
+                store
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let legacy = root.join(format!(
                     "agents-{}.json",
@@ -843,12 +934,9 @@ impl LoroEngineHub {
         } else {
             self.is_remote_room_bootstrapped(ws, room)
         };
-        let needs_empty_recovery = |store: &AgentStore| {
-            store.is_untouched_empty_migration() && !store.empty_recovery_checked
-        };
         if stores
             .get(ws)
-            .is_some_and(|store| !can_migrate || (store.migrated && !needs_empty_recovery(store)))
+            .is_some_and(|store| store.migrated || !can_migrate)
         {
             return Ok(());
         }
@@ -865,9 +953,9 @@ impl LoroEngineHub {
             return Ok(());
         }
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
-        let recovering_empty = existed && store.migrated && needs_empty_recovery(store);
-        if !existed || !store.migrated || recovering_empty {
-            let mut changed = !existed || !store.migrated;
+        if !existed || !store.migrated {
+            // An untouched empty store that stays empty is already on disk.
+            let mut changed = !existed || !store.is_untouched_empty();
             let mut migrated = if keep_all {
                 self.collect_legacy_meta_agent_configs(ws, mid)?
             } else {
@@ -891,7 +979,7 @@ impl LoroEngineHub {
                     migrated.insert(id.clone(), row);
                 }
             }
-            for (id, cfg) in migrated {
+            for (id, mut cfg) in migrated {
                 if store.deleted.contains(&id)
                     || store.revisions.contains_key(&id)
                     || store.has_pending_review(&id)
@@ -900,9 +988,11 @@ impl LoroEngineHub {
                 {
                     continue;
                 }
+                let had_account_kind = cfg.get("accountKind").is_some_and(|v| !v.is_null());
+                strip_display_only_fields(&mut cfg);
                 store.sequence += 1;
                 store.revisions.insert(id.clone(), store.sequence);
-                if keep_all || is_plain_local_agent(&cfg) {
+                if keep_all || (!had_account_kind && is_plain_local_agent(&cfg)) {
                     store.put("agentConfig", &id, cfg);
                 } else {
                     store
@@ -946,13 +1036,11 @@ impl LoroEngineHub {
                     changed = true;
                 }
             }
-            if recovering_empty {
-                store.empty_recovery_checked = true;
-            }
+            store.migrated = true;
             if changed {
-                store.migrated = true;
                 store.persist(file)?;
             }
+            self.publish_agent_store_to_flock(ws, room, mid, store)?;
         }
         Ok(())
     }
@@ -1143,7 +1231,7 @@ impl LoroEngineHub {
                 }
             }
         };
-        let _changed = self.publish_agent_store_to_flock(ws, &room, store)?;
+        self.publish_agent_store_to_flock(ws, &room, mid, store)?;
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
         }
@@ -1154,8 +1242,16 @@ impl LoroEngineHub {
         &self,
         ws: &WorkspaceId,
         room: &RoomKey,
+        mid: &str,
         store: &AgentStore,
     ) -> PortResult<bool> {
+        if !store.migrated {
+            return Ok(false);
+        }
+        // In an encrypted workspace a shared row this machine does not know is never usable, so
+        // it is removed. An ordinary workspace keeps it: a store that once missed the first sync
+        // must not erase the synced Agents it failed to import.
+        let prune_unknown = !self.is_ordinary_workspace(ws);
         let mut changed = false;
         for family in ["agentConfig", "providerSetup"] {
             let mut desired = Rows::new();
@@ -1172,6 +1268,17 @@ impl LoroEngineHub {
                 }
                 desired.insert(id.into(), v);
             }
+            if family == "agentConfig" {
+                for r in &store.pending_review {
+                    if r["key"][0] != "agentConfig" {
+                        continue;
+                    }
+                    let id = r["key"][1].as_str().ok_or_else(unavailable)?;
+                    let mut v = display(&r["value"]);
+                    v["needsReview"] = json!(true);
+                    desired.insert(id.into(), v);
+                }
+            }
             for (key, old) in self.flock_scan_prefix(ws, room, &[family])? {
                 let Some(id) = key.get(1) else { continue };
                 match desired.remove(id) {
@@ -1180,7 +1287,8 @@ impl LoroEngineHub {
                         changed = true;
                     }
                     None if store.deleted.contains(id)
-                        || store.get("agentConfig", id).is_some() =>
+                        || store.get("agentConfig", id).is_some()
+                        || (prune_unknown && is_own_machine_flock_row(family, &old, mid)) =>
                     {
                         self.flock_delete(ws, room, &[family, id])?;
                         changed = true;
@@ -1210,7 +1318,7 @@ impl LoroEngineHub {
                     self.flock_put(ws, room, &["builtinAgentOptOut", agent_type], &v)?;
                     changed = true;
                 }
-                None if store.migrated => {
+                None => {
                     self.flock_delete(ws, room, &["builtinAgentOptOut", agent_type])?;
                     changed = true;
                 }
@@ -1231,9 +1339,10 @@ impl LoroEngineHub {
         if !self.can_use_agent_store(ws) || self.data_dir().is_none() {
             return Ok(false);
         }
-        let room = RoomKey::flock(format!("{}:mf:{}", ws.0, self.machine_id().0));
+        let mid = &self.machine_id().0;
+        let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
         match self.with_migrated_owner_store(ws, |store| {
-            self.publish_agent_store_to_flock(ws, &room, store)
+            self.publish_agent_store_to_flock(ws, &room, mid, store)
         })? {
             Some(res) => res,
             None => Ok(false),
