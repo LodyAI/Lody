@@ -3650,15 +3650,15 @@ async fn encrypted_workspace_automation_queues_machine_signed_input_and_preserve
         .expect("configure encrypted workspace");
     let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
 
-    // Seed agent config for the encrypted workspace so Turn 1 can launch deterministically.
-    hub.flock_put_batch(
+    // An encrypted workspace reads its Agents from this machine's private store.
+    let saved = DataPlaneSyncPort::control_machine_agents(
+        &*hub,
         &ws,
-        &DataPlaneRoom::FlockDoc {
-            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
-        },
-        &[(
-            &["agentConfig", "cfg-e2ee-auto"],
-            &json!({
+        json!({
+            "action": "save",
+            "operationId": "33333333-3333-4333-8333-333333333333",
+            "expectedRevision": null,
+            "config": {
                 "id": "cfg-e2ee-auto",
                 "machineId": mid.0,
                 "name": "Custom",
@@ -3666,10 +3666,11 @@ async fn encrypted_workspace_automation_queues_machine_signed_input_and_preserve
                 "agentType": "ok",
                 "customAcp": { "command": "/bin/echo", "args": [] },
                 "env": {}
-            }),
-        )],
+            },
+        }),
     )
-    .expect("seed agent config");
+    .expect("save agent config");
+    assert_eq!(saved["ok"], true, "{saved}");
 
     // Seed session metadata owned by `uid` on `mid` in the encrypted workspace, plus an active
     // pending turn so ControlledAcpLauncher holds the single-slot drain loop deterministically.

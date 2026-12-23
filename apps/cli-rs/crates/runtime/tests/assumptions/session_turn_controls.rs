@@ -3364,7 +3364,7 @@ mod wave_b_controls {
         let (acp_sid_role_child, sent_child_prompt) = wait_for_prompt_count(&acp_state, 2).await;
         assert_eq!(
             sent_child_prompt,
-            "Provider A system EDITED v2\n\nEDITED role instruction\n\nCheck PR"
+            "[Lody] This message was sent by another agent, not by a human.\nSource Session: s-role-frozen, Agent\n\nProvider A system EDITED v2\n\nEDITED role instruction\n\nCheck PR"
         );
         let child_meta = hub
             .read_session_meta_fields_map(&ws, &role_child_sid)
@@ -3439,7 +3439,7 @@ mod wave_b_controls {
             other => panic!("expected provider B session json, got {other:?}"),
         };
         let (acp_sid_b, sent_b_prompt) = wait_for_prompt_count(&acp_state, 3).await;
-        assert_eq!(sent_b_prompt, "Alternate provider B prompt\n\nTask B");
+        assert_eq!(sent_b_prompt, "[Lody] This message was sent by another agent, not by a human.\nSource Session: s-role-frozen, Agent\n\nAlternate provider B prompt\n\nTask B");
         finish_prompt(&acp_state, &acp_sid_b, "b done");
         let b_meta = hub
             .read_session_meta_fields_map(&ws, &b_sid)
