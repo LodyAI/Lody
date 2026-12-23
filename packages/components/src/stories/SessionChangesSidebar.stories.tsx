@@ -58,17 +58,6 @@ type Story = StoryObj<typeof meta>;
 
 export const Types: Story = {};
 
-const singleFileChangeEntries: SessionDiffChangeEntry[] = [
-  { filePath: 'src/auth.ts', add: 24, del: 11 },
-];
-
-export const SingleFile: Story = {
-  args: {
-    changeEntries: singleFileChangeEntries,
-    changeFilePaths: singleFileChangeEntries.map((entry) => entry.filePath),
-  },
-};
-
 const codeOnlyChangeEntries: SessionDiffChangeEntry[] = [
   { filePath: 'packages/components/src/components/sessions/session-detail.tsx', add: 12, del: 4 },
   { filePath: 'apps/cli/src/lib/message-handler.ts', add: 88, del: 16 },
@@ -133,28 +122,5 @@ export const FilesMany: Story = {
     initialViewMode: 'files',
     changeEntries: heavyChangeEntries,
     changeFilePaths: heavyChangeEntries.map((entry) => entry.filePath),
-  },
-};
-
-const largeCountChangeEntries: SessionDiffChangeEntry[] = Array.from({ length: 128 }, (_, i) => ({
-  filePath: `packages/components/src/modules/feature-${String(i + 1).padStart(3, '0')}.ts`,
-  add: i === 0 ? 1113 : 1,
-  del: i === 0 ? 765 : 1,
-}));
-
-export const LargeCount: Story = {
-  args: {
-    changeEntries: largeCountChangeEntries,
-    changeFilePaths: largeCountChangeEntries.map((entry) => entry.filePath),
-  },
-};
-
-const hundredPlusChangeEntries: SessionDiffChangeEntry[] = largeCountChangeEntries.slice(0, 100);
-
-export const HundredPlus: Story = {
-  args: {
-    hasMoreChanges: true,
-    changeEntries: hundredPlusChangeEntries,
-    changeFilePaths: hundredPlusChangeEntries.map((entry) => entry.filePath),
   },
 };
