@@ -106,7 +106,7 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
         None,
         "precondition: no identity before bootstrap"
     );
-    let offline = resolve_embedded_remote_sync(&cfg, "machine-1", None).await;
+    let offline = resolve_embedded_remote_sync(&cfg, "machine-1", None, None).await;
     // PR #4864 (`cloud_config.rs:822-830`) returns `Ok(CloudCredentials)` with `expected_user_id`
     // when the backend is unreachable so `CloudSyncBridge` can reconnect once network returns.
     assert_eq!(
@@ -178,7 +178,7 @@ async fn desktop_offline_cold_start_knows_owner_isolates_other_users_and_clears_
             machine_name: None,
         }))
         .expect("seed previous owner");
-    let rejected = resolve_embedded_remote_sync(&reject_cfg, "machine-1", None).await;
+    let rejected = resolve_embedded_remote_sync(&reject_cfg, "machine-1", None, None).await;
     assert!(rejected.is_none());
     let reject_adapter = lody_backend::ControlBackendPortAdapter::new(reject_convex);
     assert_eq!(
