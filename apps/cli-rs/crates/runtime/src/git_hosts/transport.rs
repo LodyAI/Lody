@@ -1,9 +1,10 @@
 use super::protocol::{
     GitLabConnectionTestResult, GitLabUnauthenticatedReason, GitLabUnreachableReason,
     GitLabVersionProbeOutcome, GitLabViewerInfo, classify_gitlab_version_response,
-    is_tls_error_message, sanitize_secret_error,
+    is_tls_error_message, normalize_repo_path_segments, sanitize_secret_error,
 };
 use super::types::{GitHostTlsConfig, GitLabInstanceConfig};
+use lody_ports::encode_uri_component;
 use parking_lot::Mutex;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use reqwest::{Certificate, Client, redirect};
@@ -58,6 +59,37 @@ struct ClientCacheKey {
     insecure_skip_verify: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct GitLabHttpError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl std::fmt::Display for GitLabHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+pub fn build_gitlab_project_api_base(instance: &GitLabInstanceConfig, repo_path: &str) -> String {
+    let clean = match normalize_repo_path_segments(repo_path) {
+        Some(segs) => segs.join("/"),
+        None => {
+            let trimmed = repo_path.trim().trim_matches('/');
+            if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".git") {
+                trimmed[..trimmed.len() - 4].to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+    };
+    format!(
+        "{}/api/v4/projects/{}",
+        instance.base_url,
+        encode_uri_component(&clean)
+    )
+}
+
 pub enum ViewerFetchOutcome {
     Ok(GitLabViewerInfo),
     Err {
@@ -85,6 +117,53 @@ impl GitLabTransport {
 
     pub fn clear_instance_state(&self, instance_id: &str) {
         self.clients.lock().remove(instance_id);
+    }
+
+    pub async fn rest_json(
+        &self,
+        instance: &GitLabInstanceConfig,
+        token: &str,
+        method: reqwest::Method,
+        url: &str,
+        json_body: Option<&Value>,
+    ) -> Result<(Value, HeaderMap, u16), GitLabHttpError> {
+        let res = self
+            .send_request(instance, method, url, Some(token), json_body, None)
+            .await
+            .map_err(|(message, _)| GitLabHttpError { status: 0, message })?;
+        let status = res.status().as_u16();
+        let headers = res.headers().clone();
+        if !res.status().is_success() {
+            let text = res.text().await.unwrap_or_default();
+            let message = extract_gitlab_error_message(status, &text);
+            return Err(GitLabHttpError {
+                status,
+                message: sanitize_secret_error(&message, Some(token)),
+            });
+        }
+        if status == 204 {
+            return Ok((Value::Null, headers, status));
+        }
+        let text = res.text().await.unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok((Value::Null, headers, status));
+        }
+        let data: Value = serde_json::from_str(&text).map_err(|err| GitLabHttpError {
+            status,
+            message: format!("Invalid GitLab JSON response: {err}"),
+        })?;
+        Ok((data, headers, status))
+    }
+
+    pub async fn rest_raw(
+        &self,
+        instance: &GitLabInstanceConfig,
+        token: &str,
+        method: reqwest::Method,
+        url: &str,
+    ) -> Result<reqwest::Response, (String, bool)> {
+        self.send_request(instance, method, url, Some(token), None, None)
+            .await
     }
 
     fn build_client(
@@ -519,5 +598,37 @@ impl GitLabTransport {
             server_version,
             graphql_supported,
         }
+    }
+}
+
+fn extract_gitlab_error_message(status: u16, text: &str) -> String {
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text)
+        && let Some(msg) = map.get("message").or_else(|| map.get("error"))
+    {
+        if let Some(s) = msg.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return s.to_owned();
+        }
+        if let Some(arr) = msg.as_array()
+            && !arr.is_empty()
+        {
+            let parts: Vec<String> = arr
+                .iter()
+                .map(|v| match v.as_str() {
+                    Some(s) => s.to_owned(),
+                    None => v.to_string(),
+                })
+                .collect();
+            return parts.join("; ");
+        }
+        if msg.is_object() {
+            return msg.to_string();
+        }
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        format!("GitLab HTTP {status}")
+    } else {
+        let preview: String = trimmed.chars().take(300).collect();
+        format!("GitLab HTTP {status}: {preview}")
     }
 }

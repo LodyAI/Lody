@@ -4,6 +4,7 @@ use super::code_collab_v3_streams::{
     CodeCollabV3StreamsAuthCache, is_code_collab_v3_remote_method,
     parse_rpc_request_batch_with_raw_sizes,
 };
+use super::git_host_rpc::{GIT_HOST_CONTROL_METHOD, GitHostExchanges, expire_git_host_exchanges};
 use super::{
     CloudCoordinator, DataPlaneRoom, WorkspaceCloudLink, WorkspaceId,
     code_collab_envelope::OwnerEnvelopeCipher,
@@ -22,6 +23,7 @@ const METHOD: &str = "machine/agent-config";
 struct Receiver {
     offset: Option<String>,
     open: Exchanges,
+    git_host_open: GitHostExchanges,
     seen: BTreeMap<String, u64>,
     wake: Arc<tokio::sync::Notify>,
     preview_slots: Arc<tokio::sync::Semaphore>,
@@ -36,6 +38,7 @@ impl Default for Receiver {
         Self {
             offset: None,
             open: BTreeMap::new(),
+            git_host_open: BTreeMap::new(),
             seen: BTreeMap::new(),
             wake: Arc::new(tokio::sync::Notify::new()),
             preview_slots: Arc::new(tokio::sync::Semaphore::new(6)),
@@ -91,6 +94,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     let supported = matches!(
         method,
         METHOD
+            | GIT_HOST_CONTROL_METHOD
             | "machine/preview-control"
             | "session/preview-create"
             | "session/preview-status"
@@ -475,6 +479,7 @@ impl CloudCoordinator {
         let Receiver {
             offset,
             open,
+            git_host_open,
             seen,
             wake,
             preview_slots,
@@ -637,6 +642,7 @@ impl CloudCoordinator {
         }
         seen.retain(|_, exp| *exp > self.ctx.clock.now_epoch_ms().as_u64());
         open.retain(|_, (exp, _)| *exp > self.ctx.clock.now_epoch_ms().as_u64());
+        expire_git_host_exchanges(git_host_open, self.ctx.clock.now_epoch_ms().as_u64());
         for (req, raw_request_bytes) in requests {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
                 code_collab_v3_auth_cache.purge_workspace(ws);
@@ -689,6 +695,21 @@ impl CloudCoordinator {
                         wake.notify_one();
                     }
                     result
+                }
+                GIT_HOST_CONTROL_METHOD => {
+                    match self
+                        .git_host_exchange(link, git_host_open, &req["params"])
+                        .await
+                    {
+                        Ok(val) => Some(val),
+                        Err(msg) => {
+                            response["error"] = json!({
+                                "code": "request_failed",
+                                "message": msg,
+                            });
+                            None
+                        }
+                    }
                 }
                 "machine/preview-control"
                 | "session/preview-create"
@@ -940,25 +961,46 @@ impl CloudCoordinator {
                     });
                     None
                 }
-                "machine/upgrade" => Some(self.handle_machine_upgrade(&req["params"])),
-                "machine/status" => {
-                    let (launch_mode, _, _) = self.session.remote_lifecycle();
-                    let lifecycle =
-                        lody_ports::MachineLifecycleCapability::unsupported_for_mode(&launch_mode);
-                    let mut status = json!({
-                        "type": "machine/status_response",
-                        "machineId": mid,
-                        "success": true,
-                        "lifecycle": lifecycle,
-                    });
-                    if let Some(mut r) = self.machine_resources().await {
-                        status["resources"] = r["resources"].take();
-                        if req["params"]["includeDisk"] == true && r.get("disk").is_some() {
-                            status["disk"] = r["disk"].take();
-                        }
+                "machine/upgrade" => {
+                    if let Ok(permit) = safe_slots.clone().try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let params = req["params"].clone();
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                                return;
+                            }
+                            let (result, trigger) =
+                                owner.handle_machine_upgrade(&scope, &params).await;
+                            response["result"] = result;
+                            owner.send_provider_result(&scope, &target, &response).await;
+                            if let Some(trigger) = trigger {
+                                // Tie the wait task to coordinator shutdown, not this workspace link,
+                                // so link teardown during a long `when-idle` wait does not cancel it.
+                                let waiter_owner = owner.clone();
+                                let waiter_cancel = owner.root_cancel.clone();
+                                drop(tokio::spawn(async move {
+                                    waiter_owner
+                                        .execute_prepared_upgrade_trigger(
+                                            &waiter_cancel,
+                                            trigger,
+                                            Duration::from_secs(1),
+                                        )
+                                        .await;
+                                }));
+                            }
+                        });
+                        continue;
                     }
-                    Some(status)
+                    response["error"] = json!({
+                        "code": "request_failed",
+                        "message": "Machine lifecycle worker busy; retry."
+                    });
+                    None
                 }
+                "machine/status" => Some(self.handle_machine_status(link, &req["params"]).await),
                 m if is_safe_machine_rpc_method(m) => {
                     self.start_safe_machine_rpc(
                         link,
