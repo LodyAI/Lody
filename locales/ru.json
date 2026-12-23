@@ -5732,6 +5732,7 @@
   "mention.category.skill.label": "Навыки",
   "mention.category.command.label": "Команды агента",
   "mention.menu.backFrom": "{{category}}, назад ко всем категориям",
+  "mention.menu.backToParent": "Назад к «{{category}}»",
   "mention.menu.noResults": "Ничего не найдено",
   "mention.menu.noMatch": "Ничего не найдено по запросу «{{term}}»",
   "mention.menu.loading": "Загрузка…",

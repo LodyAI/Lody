@@ -5727,6 +5727,7 @@
   "mention.category.skill.label": "スキル",
   "mention.category.command.label": "エージェントコマンド",
   "mention.menu.backFrom": "{{category}}、すべてのカテゴリに戻る",
+  "mention.menu.backToParent": "{{category}} に戻る",
   "mention.menu.noResults": "結果がありません",
   "mention.menu.noMatch": "「{{term}}」に一致する項目はありません",
   "mention.menu.loading": "読み込み中…",

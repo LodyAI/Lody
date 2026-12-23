@@ -6009,6 +6009,7 @@
   "mention.category.skill.label": "技能",
   "mention.category.command.label": "Agent 指令",
   "mention.menu.backFrom": "{{category}}，返回所有分類",
+  "mention.menu.backToParent": "返回 {{category}}",
   "mention.menu.noResults": "找不到結果",
   "mention.menu.noMatch": "沒有符合「{{term}}」的項目",
   "mention.menu.loading": "載入中…",

@@ -5727,6 +5727,7 @@
   "mention.category.skill.label": "스킬",
   "mention.category.command.label": "에이전트 명령",
   "mention.menu.backFrom": "{{category}}, 모든 카테고리로 돌아가기",
+  "mention.menu.backToParent": "{{category}}(으)로 돌아가기",
   "mention.menu.noResults": "결과 없음",
   "mention.menu.noMatch": "“{{term}}”과(와) 일치하는 항목이 없습니다",
   "mention.menu.loading": "불러오는 중…",
