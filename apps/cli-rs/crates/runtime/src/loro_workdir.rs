@@ -871,25 +871,6 @@ pub(crate) async fn prepare_loro_turn_start(
             return Err("Failed to prepare agent config or working directory".to_string());
         }
     };
-    {
-        let mut guard = slot.lock();
-        let current_profile_id = managed_profile
-            .as_ref()
-            .map(|p| p.profile.profile_id.as_str());
-        if let Some(ref frozen) = guard.frozen_account_profile_id {
-            match current_profile_id {
-                None => {
-                    return Err("This provider account is no longer available".to_string());
-                }
-                Some(curr) if curr != frozen.as_str() => {
-                    return Err("Provider account changed before session launch".to_string());
-                }
-                Some(_) => {}
-            }
-        } else if let Some(curr) = current_profile_id {
-            guard.frozen_account_profile_id = Some(curr.to_string());
-        }
-    }
     let (cwd, gitlab_config_entries) = prepare_loro_session_workdir_for_start_result(
         deps,
         data_plane,

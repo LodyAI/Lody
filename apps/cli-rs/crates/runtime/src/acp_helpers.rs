@@ -265,6 +265,8 @@ fn normalize_cli_and_agent_type(
 }
 
 pub(crate) fn parse_agent_config_record(config_id: &str, raw: &Value) -> AgentConfigRecord {
+    let raw = lody_ports::strip_managed_profile_legacy_guards(raw);
+    let raw = &raw;
     let (cli_type, agent_type) = normalize_cli_and_agent_type(
         raw.get("cliType").and_then(Value::as_str),
         raw.get("agentType").and_then(Value::as_str),

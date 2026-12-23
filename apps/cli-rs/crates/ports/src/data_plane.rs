@@ -1702,6 +1702,14 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    fn read_private_machine_provider_setup_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
     /// Reads `agentConfig` entries staged in an unmigrated (`version == 1 && !migrated`)
     /// private store on an ordinary workspace so implicit turn-config resolution
     /// considers private-only candidates alongside shared Flock/Meta rows without

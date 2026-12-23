@@ -200,6 +200,7 @@ impl DaemonRuntime {
             .ok_or_else(invalid)?
             .read_provider_config(ws, &self.deps.machine_id.0, id)?
             .ok_or_else(invalid)?;
+        let raw = lody_ports::strip_managed_profile_legacy_guards(&raw);
         if raw["id"] != id
             || raw["cliType"] != "builtin"
             || raw["machineId"] != self.deps.machine_id.0
