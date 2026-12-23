@@ -52,7 +52,7 @@ use zeroize::Zeroizing;
 #[path = "e2ee_gateway_dispatch.rs"]
 pub mod e2ee_gateway_dispatch;
 
-pub use e2ee_gateway_dispatch::DaemonE2eeBusinessRpcExecutor;
+pub use e2ee_gateway_dispatch::{DaemonE2eeBusinessRpcExecutor, E2eeLocalProjectControlPort};
 
 impl crate::DaemonRuntime {
     pub async fn execute_remote_e2ee_rpc_async(
@@ -607,6 +607,15 @@ impl E2eeRemoteRpcGateway {
     /// Binds the optional business RPC executor used after E2EE authorization.
     pub fn set_business_rpc_executor(&self, executor: Arc<dyn E2eeBusinessRpcExecutor>) {
         *self.business_rpc_executor.write() = Some(Arc::downgrade(&executor));
+    }
+
+    /// Returns whether a live business RPC executor is currently attached to this gateway.
+    pub fn has_business_rpc_executor(&self) -> bool {
+        self.business_rpc_executor
+            .read()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some()
     }
 
     /// Replaces the active [`E2eeWorkspaceTrustPort`] implementation.
@@ -1465,11 +1474,11 @@ impl E2eeRemoteRpcGateway {
             .await?;
 
         // TS routes machine writes through authorizeOwnedExecution. A team grant
-        // for session/project work cannot authorize a machine-wide feature write.
-        if feature
-            && policy.lane == E2eeRpcLane::Write
+        // for session/project work cannot authorize a machine-wide write, whether
+        // admitted via direct or feature framing.
+        if policy.lane == E2eeRpcLane::Write
             && policy.scope == E2eeRpcScope::Machine
-            && sharing_reason != MachineExecutionAllowReason::Owner
+            && (!caller_is_owner || sharing_reason != MachineExecutionAllowReason::Owner)
         {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -2302,6 +2311,205 @@ mod tests {
             assert_eq!(ok.sharing_reason, MachineExecutionAllowReason::Owner);
             assert!(ok.caller_is_owner);
         }
+    }
+
+    #[tokio::test]
+    async fn a2_machine_write_methods_require_owner_auth_and_reject_team_sharing() {
+        let ctx = setup_gateway();
+        let profile = ProtocolProfile::lody_v1();
+        let scope = MachineSharingScope {
+            workspace_id: ctx.ws.clone(),
+            genesis_hash: hex::encode(ctx.genesis),
+            machine_id: ctx.machine.clone(),
+            owner_membership_id: ctx.owner_mem.clone(),
+            generation: ctx.generation.clone(),
+        };
+        publish_active_v4(&ctx, &scope, true, true);
+
+        let sign_for = |keys: &TestKeys, req_id: &str, method: &str, params: &Value| {
+            let content_digest = canonical_intent_digest(&json!({
+                "v": 1,
+                "method": method,
+                "params": params,
+            }))
+            .expect("digest");
+            ExecutionIntentSubject {
+                kind: IntentKind::MemberMessage,
+                genesis: ctx.genesis,
+                workspace_id: ctx.ws.0.clone(),
+                target_machine_id: ctx.machine.0.clone(),
+                scope: ctx.machine.0.clone(),
+                message_id: req_id.to_string(),
+                content_digest,
+                ledger_position: 1,
+                ledger_head: ctx.ledger_head,
+            }
+            .sign_record_with_device_seed(&keys.seed, keys.device_id, &profile)
+            .expect("sign intent")
+            .encode_base64url()
+            .expect("encode")
+        };
+
+        let owner_only = [
+            (
+                "local-project/control",
+                json!({ "request": { "type": "local-project/list-roots" } }),
+            ),
+            (
+                "machine/acp-binary-install",
+                json!({ "agentType": "claude" }),
+            ),
+            (
+                "machine/agent-config",
+                json!({ "action": "prepare", "exchangeId": "ex-a2-1" }),
+            ),
+        ];
+
+        for (idx, (method, params)) in owner_only.iter().enumerate() {
+            let rid = format!("req-a2-team-deny-{idx}");
+            let intent = sign_for(&ctx.member, &rid, method, params);
+            let err = ctx
+                .gateway
+                .authorize_request_async(&RemoteE2eeRpcEnvelope {
+                    workspace_id: ctx.ws.clone(),
+                    machine_id: ctx.machine.clone(),
+                    request_id: rid.clone(),
+                    method: (*method).to_string(),
+                    params: params.clone(),
+                    requester_device_id_hex: hex::encode(ctx.member.device_id),
+                    e2ee_intent: Some(intent),
+                })
+                .await
+                .expect_err("non-owner team member must be rejected for machine-write methods");
+            assert_eq!(err.kind, PortErrorKind::Forbidden, "method={method}");
+
+            let owner_rid = format!("req-a2-owner-allow-{idx}");
+            let owner_intent = sign_for(&ctx.owner, &owner_rid, method, params);
+            let ok = ctx
+                .gateway
+                .authorize_request_async(&RemoteE2eeRpcEnvelope {
+                    workspace_id: ctx.ws.clone(),
+                    machine_id: ctx.machine.clone(),
+                    request_id: owner_rid,
+                    method: (*method).to_string(),
+                    params: params.clone(),
+                    requester_device_id_hex: hex::encode(ctx.owner.device_id),
+                    e2ee_intent: Some(owner_intent),
+                })
+                .await
+                .expect("owner succeeds on machine-write method");
+            assert_eq!(ok.sharing_reason, MachineExecutionAllowReason::Owner);
+            assert!(ok.caller_is_owner);
+        }
+
+        // Team-shared member CAN call machine-read (`machine/acp-binary-status`),
+        // is rejected on unshared project/session targets (`ProjectNotShared` / unknown session),
+        // and the owner is allowed on those project reads.
+        let status_auth = ctx
+            .gateway
+            .authorize_request_async(&RemoteE2eeRpcEnvelope {
+                workspace_id: ctx.ws.clone(),
+                machine_id: ctx.machine.clone(),
+                request_id: "req-a2-team-read-status".to_string(),
+                method: "machine/acp-binary-status".to_string(),
+                params: json!({ "agentType": "claude" }),
+                requester_device_id_hex: hex::encode(ctx.member.device_id),
+                e2ee_intent: None,
+            })
+            .await
+            .expect("shared team member allowed on machine/acp-binary-status");
+        assert_eq!(
+            status_auth.sharing_reason,
+            MachineExecutionAllowReason::Team
+        );
+        assert!(!status_auth.caller_is_owner);
+
+        for (idx, (method, params)) in [
+            (
+                "local-project/git-state",
+                json!({ "localProjectId": "proj-unshared", "requestedByUserId": "u-member" }),
+            ),
+            (
+                "local-project/list-branches",
+                json!({ "localProjectId": "proj-unshared", "requestedByUserId": "u-member" }),
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let denied = ctx
+                .gateway
+                .authorize_request_async(&RemoteE2eeRpcEnvelope {
+                    workspace_id: ctx.ws.clone(),
+                    machine_id: ctx.machine.clone(),
+                    request_id: format!("req-a2-team-unshared-proj-{idx}"),
+                    method: (*method).to_string(),
+                    params: params.clone(),
+                    requester_device_id_hex: hex::encode(ctx.member.device_id),
+                    e2ee_intent: None,
+                })
+                .await
+                .expect_err("team member cannot read unshared project");
+            assert_eq!(denied.kind, PortErrorKind::Forbidden, "method={method}");
+
+            let owner_ok = ctx
+                .gateway
+                .authorize_request_async(&RemoteE2eeRpcEnvelope {
+                    workspace_id: ctx.ws.clone(),
+                    machine_id: ctx.machine.clone(),
+                    request_id: format!("req-a2-owner-proj-{idx}"),
+                    method: (*method).to_string(),
+                    params: params.clone(),
+                    requester_device_id_hex: hex::encode(ctx.owner.device_id),
+                    e2ee_intent: None,
+                })
+                .await
+                .expect("owner allowed on project read");
+            assert_eq!(owner_ok.sharing_reason, MachineExecutionAllowReason::Owner);
+            assert!(owner_ok.caller_is_owner);
+        }
+
+        let goal_params = json!({
+            "sessionId": "unknown-session",
+            "action": "clear",
+            "userId": "u-member"
+        });
+        let goal_rid = "req-a2-team-goal-unshared";
+        let goal_digest = canonical_intent_digest(&json!({
+            "v": 1,
+            "method": "session/goal",
+            "params": &goal_params,
+        }))
+        .expect("digest");
+        let goal_intent = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis: ctx.genesis,
+            workspace_id: ctx.ws.0.clone(),
+            target_machine_id: ctx.machine.0.clone(),
+            scope: "unknown-session".to_string(),
+            message_id: goal_rid.to_string(),
+            content_digest: goal_digest,
+            ledger_position: 1,
+            ledger_head: ctx.ledger_head,
+        }
+        .sign_record_with_device_seed(&ctx.member.seed, ctx.member.device_id, &profile)
+        .expect("sign intent")
+        .encode_base64url()
+        .expect("encode");
+        let denied_goal = ctx
+            .gateway
+            .authorize_request_async(&RemoteE2eeRpcEnvelope {
+                workspace_id: ctx.ws.clone(),
+                machine_id: ctx.machine.clone(),
+                request_id: goal_rid.to_string(),
+                method: "session/goal".to_string(),
+                params: goal_params,
+                requester_device_id_hex: hex::encode(ctx.member.device_id),
+                e2ee_intent: Some(goal_intent),
+            })
+            .await
+            .expect_err("team member cannot control unshared session goal");
+        assert_eq!(denied_goal.kind, PortErrorKind::Forbidden);
     }
 
     #[tokio::test]

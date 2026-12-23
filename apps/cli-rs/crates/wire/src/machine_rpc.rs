@@ -343,17 +343,21 @@ pub struct SessionToolResultResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LocalProjectGitStatePayloadWire {
-    pub git: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub branches: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_branch: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub github_repo_full_name: Option<String>,
+#[serde(untagged)]
+pub enum LocalProjectGitStatePayloadWire {
+    Git {
+        git: bool,
+        branches: Vec<String>,
+        #[serde(rename = "currentBranch")]
+        current_branch: Option<String>,
+        #[serde(rename = "defaultBranch")]
+        default_branch: Option<String>,
+        #[serde(rename = "githubRepoFullName")]
+        github_repo_full_name: Option<String>,
+    },
+    NonGit {
+        git: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

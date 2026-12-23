@@ -374,6 +374,27 @@ impl ConvexControlBackend {
         Arc::clone(&self.convex.read())
     }
 
+    /// Returns the shared Convex client slot so sibling adapters (such as
+    /// [`crate::CloudAttachmentClient`]) follow live CLI credential updates.
+    pub fn shared_convex(&self) -> Arc<RwLock<Arc<ConvexAsyncClient>>> {
+        Arc::clone(&self.convex)
+    }
+
+    /// Replaces the live CLI credentials used by control-plane calls, or clears them
+    /// when `creds` is `None` (sign-out, account switch, or daemon disable).
+    pub fn set_cli_credentials(&self, creds: Option<CloudCredentials>) -> PortResult<()> {
+        let mut next_cfg = self.current_convex().config().clone();
+        next_cfg.credentials = creds.unwrap_or(CloudCredentials {
+            token: String::new(),
+            user_id: None,
+            machine_id: None,
+            machine_name: None,
+        });
+        let next_client = Arc::new(ConvexAsyncClient::new(next_cfg)?);
+        *self.convex.write() = next_client;
+        Ok(())
+    }
+
     fn optional_token(&self) -> Option<String> {
         if self
             .auth_revoked

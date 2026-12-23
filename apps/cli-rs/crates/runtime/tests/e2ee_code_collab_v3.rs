@@ -1449,10 +1449,11 @@ fn publish_e2ee_v3_context_requires_encrypted_workspace_and_survives_registratio
     let h = TestHarness::new();
     let snap = h.runtime.e2ee_code_collab_v3_context_snapshot();
 
-    // Encrypted workspace: publish succeeds and survives register_local_machine.
+    // Encrypted workspace with business executor/remote control wired: publish succeeds and
+    // advertises `e2eeRemoteControl: 1`, surviving register_local_machine.
     let lease = h
         .hub
-        .publish_e2ee_code_collab_v3_context(&h.ws, &h.machine_id, &snap)
+        .publish_e2ee_code_collab_v3_context(&h.ws, &h.machine_id, &snap, true)
         .expect("publish on encrypted workspace");
     let registration = LocalMachineRegistration {
         machine_id: h.machine_id.clone(),
@@ -1474,6 +1475,7 @@ fn publish_e2ee_v3_context_requires_encrypted_workspace_and_survives_registratio
     let published_caps = published_caps.expect("protocolCapabilities present");
     assert_eq!(published_caps["codeCollabV3E2eeBrowse"], 1);
     assert_eq!(published_caps["codeCollabV3E2eeDiffList"], 1);
+    assert_eq!(published_caps["e2eeRemoteControl"], 1);
     assert!(published_caps.get("codeCollabV3E2eeSave").is_none());
 
     drop(lease);
@@ -1485,12 +1487,27 @@ fn publish_e2ee_v3_context_requires_encrypted_workspace_and_survives_registratio
     let caps = caps.unwrap();
     assert!(caps.get("codeCollabV3E2eeBrowse").is_none());
     assert!(caps.get("codeCollabV3E2eeDiffList").is_none());
+    assert!(caps.get("e2eeRemoteControl").is_none());
+
+    // Without business executor / remote control, `e2eeRemoteControl` must NOT be advertised.
+    let lease_no_rc = h
+        .hub
+        .publish_e2ee_code_collab_v3_context(&h.ws, &h.machine_id, &snap, false)
+        .expect("publish without remote control");
+    let (_, caps_no_rc) = h
+        .hub
+        .read_e2ee_code_collab_v3_context(&h.ws, &h.machine_id)
+        .unwrap();
+    let caps_no_rc = caps_no_rc.unwrap();
+    assert_eq!(caps_no_rc["codeCollabV3E2eeBrowse"], 1);
+    assert!(caps_no_rc.get("e2eeRemoteControl").is_none());
+    drop(lease_no_rc);
 
     // Ordinary (non-encrypted) workspace: publish MUST be refused.
     let plain_ws = WorkspaceId("ws-plain".to_string());
     let err = h
         .hub
-        .publish_e2ee_code_collab_v3_context(&plain_ws, &h.machine_id, &snap)
+        .publish_e2ee_code_collab_v3_context(&plain_ws, &h.machine_id, &snap, true)
         .expect_err("plain workspace must refuse E2EE v3 context publication");
     assert_eq!(err.kind, PortErrorKind::Forbidden);
 }

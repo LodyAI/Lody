@@ -2739,6 +2739,143 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
         "export function greet() {\n  return 'hello';\n}\n"
     );
 
+    // 1a. Local /machine-rpc file routes: file/preview, file/resolve-local, file/list-dir.
+    let (fp_code, fp_body) = post_rpc(
+        token,
+        "file/preview",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(fp_code, 200, "file/preview over /machine-rpc: {fp_body}");
+    let fp_json: Value = serde_json::from_str(&fp_body).unwrap();
+    assert_eq!(fp_json["ok"], true, "{fp_json}");
+    assert_eq!(fp_json["result"]["status"], "ok", "{fp_json}");
+    assert_eq!(fp_json["result"]["kind"], "text", "{fp_json}");
+    assert_eq!(fp_json["result"]["path"], "src/hello.ts", "{fp_json}");
+    assert_eq!(
+        fp_json["result"]["content"]["text"],
+        "export function greet() {\n  return 'hello';\n}\n"
+    );
+
+    let (fld_code, fld_body) = post_rpc(
+        token,
+        "file/list-dir",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src" }),
+    );
+    assert_eq!(fld_code, 200, "file/list-dir over /machine-rpc: {fld_body}");
+    let fld_json: Value = serde_json::from_str(&fld_body).unwrap();
+    assert_eq!(fld_json["ok"], true, "{fld_json}");
+    assert_eq!(fld_json["result"]["status"], "ok", "{fld_json}");
+    assert!(
+        fld_json["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "hello.ts" && e["type"] == "file"),
+        "{fld_json}"
+    );
+
+    // file/resolve-local: internal file, external file, missing file, directory, and owner mismatch.
+    let (res_in_code, res_in_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    assert_eq!(
+        res_in_code, 200,
+        "file/resolve-local internal: {res_in_body}"
+    );
+    let res_in_json: Value = serde_json::from_str(&res_in_body).unwrap();
+    assert_eq!(res_in_json["ok"], true, "{res_in_json}");
+    assert_eq!(
+        res_in_json["result"]["status"], "local-file",
+        "{res_in_json}"
+    );
+    assert_eq!(
+        res_in_json["result"]["path"], "src/hello.ts",
+        "{res_in_json}"
+    );
+    assert_eq!(res_in_json["result"]["external"], false, "{res_in_json}");
+    assert_eq!(
+        res_in_json["result"]["absolutePath"].as_str().unwrap(),
+        project_dir
+            .join("src/hello.ts")
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+    );
+
+    let ext_file = outside_dir.join("external-note.txt");
+    fs::write(&ext_file, "outside repo\n").unwrap();
+    let (res_ext_code, res_ext_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": ext_file.to_string_lossy() }),
+    );
+    assert_eq!(
+        res_ext_code, 200,
+        "file/resolve-local external: {res_ext_body}"
+    );
+    let res_ext_json: Value = serde_json::from_str(&res_ext_body).unwrap();
+    assert_eq!(
+        res_ext_json["result"]["status"], "local-file",
+        "{res_ext_json}"
+    );
+    assert_eq!(res_ext_json["result"]["external"], true, "{res_ext_json}");
+    assert_eq!(
+        res_ext_json["result"]["absolutePath"].as_str().unwrap(),
+        ext_file.canonicalize().unwrap().to_string_lossy()
+    );
+
+    let (_, res_dir_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src" }),
+    );
+    let res_dir_json: Value = serde_json::from_str(&res_dir_body).unwrap();
+    assert_eq!(res_dir_json["result"]["status"], "error", "{res_dir_json}");
+    assert_eq!(
+        res_dir_json["result"]["code"], "not_a_file",
+        "{res_dir_json}"
+    );
+
+    let (_, res_missing_body) = post_rpc(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        json!({ "v": 3, "sessionId": sid, "path": "src/does-not-exist.ts" }),
+    );
+    let res_missing_json: Value = serde_json::from_str(&res_missing_body).unwrap();
+    assert_eq!(
+        res_missing_json["result"]["status"], "error",
+        "{res_missing_json}"
+    );
+    assert_eq!(
+        res_missing_json["result"]["code"], "file_not_found",
+        "{res_missing_json}"
+    );
+
+    let (_, res_owner_body) = post_rpc_envelope(
+        token,
+        "file/resolve-local",
+        fixed_machine_id,
+        Some("wrong-owner-session"),
+        json!({ "v": 3, "sessionId": sid, "path": "src/hello.ts" }),
+    );
+    let res_owner_json: Value = serde_json::from_str(&res_owner_body).unwrap();
+    assert_eq!(
+        res_owner_json["result"]["status"], "error",
+        "{res_owner_json}"
+    );
+    assert_eq!(
+        res_owner_json["result"]["code"], "permission_denied",
+        "{res_owner_json}"
+    );
+
     // 1b. Modern write and content-addressed diff methods route through /machine-rpc.
     let hello_digest = open_json["result"]["digest"].as_str().unwrap().to_string();
     let (save_code, save_body) = post_rpc(
