@@ -107,6 +107,7 @@ impl SorbetControlHost {
             "LODY_DATA_DIR".to_string(),
             self.data_dir.to_string_lossy().into_owned(),
         )]);
+        let cached_login_shell_env = crate::login_shell_env::get_cached_login_shell_env();
         let env = env_pipeline::apply_env_pipeline(&env_pipeline::EnvPipelineInput {
             cli_type: "builtin",
             agent_type: "sorbet",
@@ -115,7 +116,7 @@ impl SorbetControlHost {
             data_dir: &self.data_dir,
             host_env: &self.env,
             user_explicit_env: &BTreeMap::new(),
-            login_shell_env: None,
+            login_shell_env: cached_login_shell_env.as_ref(),
             launch_env: &launch_env,
             gh_shim_session_bin_root: None,
             dsh_node_resolver: None,

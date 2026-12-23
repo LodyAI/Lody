@@ -710,6 +710,7 @@ pub(crate) fn resolve_builtin_auth_launch(
         (PathBuf::from(cmd), login_args.clone(), None)
     };
 
+    let cached_login_shell_env = crate::login_shell_env::get_cached_login_shell_env();
     let mut env = env_pipeline::apply_env_pipeline(&env_pipeline::EnvPipelineInput {
         cli_type: &config.cli_type,
         agent_type: &config.agent_type,
@@ -718,7 +719,7 @@ pub(crate) fn resolve_builtin_auth_launch(
         data_dir: &data_dir,
         host_env: base_env,
         user_explicit_env: &config.env,
-        login_shell_env: None,
+        login_shell_env: cached_login_shell_env.as_ref(),
         launch_env: &launch_env,
         gh_shim_session_bin_root: None,
         dsh_node_resolver: None,

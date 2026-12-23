@@ -643,6 +643,10 @@ fn compose_runtime_connected(
     cfg.storage_lease_mode = lease_mode;
     cfg.enable_mcp_stdio_mount = true;
     cfg.launch_mode = Some("daemon".to_string());
+    lody_agent::login_shell_env::warmup_login_shell_env(
+        lody_env::process_env_map(),
+        Arc::clone(&cfg.clock),
+    );
 
     let host = lody_entry::open_standard_daemon_host!(
         config: cfg,
@@ -672,6 +676,10 @@ fn compose_runtime(
     cfg.storage_lease_mode = lease_mode;
     cfg.enable_mcp_stdio_mount = true;
     cfg.launch_mode = Some("daemon".to_string());
+    lody_agent::login_shell_env::warmup_login_shell_env(
+        lody_env::process_env_map(),
+        Arc::clone(&cfg.clock),
+    );
 
     let host = lody_entry::open_standard_daemon_host!(
         config: cfg,
