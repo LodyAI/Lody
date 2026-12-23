@@ -1,3 +1,5 @@
+#[path = "git_hosts/mod.rs"]
+pub mod git_hosts;
 #[path = "mcp_feedback_runtime.rs"]
 mod mcp_feedback_runtime;
 #[path = "mcp_simulator_runtime.rs"]
@@ -777,6 +779,62 @@ impl ApplicationService for DaemonRuntime {
             params,
         )
     }
+
+    fn control_machine_git_host(
+        &self,
+        caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        let data_dir = match self.project_catalog_data_dir.clone() {
+            Some(dir) => dir,
+            None => lody_env::HostEnv::from_process()
+                .map(|env| env.data_dir)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("Lody data directory is not configured: {err}"),
+                    )
+                })?,
+        };
+        let service = git_host_service_for_dir(data_dir, Arc::clone(&self.deps.clock));
+        let local_projects = match self.query(caller, AppQuery::ListProjects {}) {
+            Ok(AppResponse::ProjectsListed { projects }) => projects
+                .into_iter()
+                .map(|p| git_hosts::types::LocalProjectDiscoveryHint {
+                    name: p.name,
+                    root_path: p.root_path.display().to_string(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.block_on_sync(
+            "tokio runtime unavailable for git-host-control",
+            async move {
+                Ok(service
+                    .execute_control_operation(params, &local_projects)
+                    .await)
+            },
+        )
+    }
+}
+
+fn git_host_service_for_dir(
+    data_dir: std::path::PathBuf,
+    clock: Arc<dyn ClockPort>,
+) -> Arc<git_hosts::GitHostService> {
+    static SERVICES: std::sync::OnceLock<
+        parking_lot::Mutex<
+            std::collections::HashMap<std::path::PathBuf, Arc<git_hosts::GitHostService>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let map = SERVICES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock();
+    Arc::clone(
+        guard
+            .entry(data_dir.clone())
+            .or_insert_with(|| Arc::new(git_hosts::GitHostService::new(data_dir, clock))),
+    )
 }
 
 impl DaemonRuntime {

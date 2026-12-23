@@ -379,6 +379,11 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/git-host-control" => {
+            context
+                .service
+                .control_machine_git_host(principal, workspace_id, params.clone())
+        }
         "machine/memory" => {
             if params
                 .get("providerId")
