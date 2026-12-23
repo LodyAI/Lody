@@ -25,6 +25,7 @@ pub(crate) struct ResolvedLoroWorkdir {
     pub persist_is_worktree: bool,
     pub persist_branch_name: Option<String>,
     pub persist_base_branch: Option<String>,
+    pub gitlab_config_entries: Vec<(String, String)>,
 }
 
 fn sanitize_safe_id_segment(raw: &str, label: &str) -> PortResult<String> {
@@ -135,6 +136,7 @@ fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedL
         persist_is_worktree,
         persist_branch_name,
         persist_base_branch,
+        gitlab_config_entries: Vec::new(),
     }
 }
 
@@ -373,6 +375,7 @@ async fn resolve_loro_session_workdir_inner(
                 persist_is_worktree: false,
                 persist_branch_name: None,
                 persist_base_branch: None,
+                gitlab_config_entries: Vec::new(),
             });
         }
         for ts_key in ts_local_repo_keys(&project_root) {
@@ -385,6 +388,7 @@ async fn resolve_loro_session_workdir_inner(
                     persist_is_worktree: !meta.is_worktree,
                     persist_branch_name: None,
                     persist_base_branch: None,
+                    gitlab_config_entries: Vec::new(),
                 });
             }
         }
@@ -426,6 +430,7 @@ async fn resolve_loro_session_workdir_inner(
                     persist_is_worktree: false,
                     persist_branch_name: None,
                     persist_base_branch: None,
+                    gitlab_config_entries: Vec::new(),
                 });
             }
             return Err(PortError::with_code(
@@ -499,12 +504,88 @@ async fn resolve_loro_session_workdir_inner(
                 persist_is_worktree: false,
                 persist_branch_name: None,
                 persist_base_branch: None,
+                gitlab_config_entries: Vec::new(),
             });
         }
         return Err(PortError::with_code(
             ErrorCode::WorkdirUnavailable,
             format!(
                 "GitHub worktree directory does not exist for '{}': {}",
+                meta.session_id,
+                wt.display()
+            ),
+        ));
+    }
+    if meta.project_kind.as_deref() == Some("gitlab") {
+        let (Some(base_url), Some(repo_path)) = (
+            meta.gitlab_base_url.as_deref(),
+            meta.gitlab_repo_path.as_deref(),
+        ) else {
+            return Err(PortError::with_code(
+                ErrorCode::WorkdirUnavailable,
+                format!(
+                    "GitLab session '{}' is missing remoteRepo baseUrl or repoPath",
+                    meta.session_id
+                ),
+            ));
+        };
+        let git_host_dir = data_dir.map(Path::to_path_buf).ok_or_else(|| {
+            PortError::with_code(
+                ErrorCode::WorkdirUnavailable,
+                "GitLab host configuration unavailable",
+            )
+        })?;
+        let service =
+            crate::app_service::git_host_service_for_dir(git_host_dir, Arc::clone(&deps.clock));
+        let transport = service
+            .resolve_gitlab_git_transport(base_url, repo_path)
+            .await
+            .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err))?;
+        let wt = deps
+            .worktree
+            .resolve_session_worktree_path(&transport.repo_id, &sid)
+            .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
+        if create_worktree_if_missing {
+            let checkout = lody_ports::execution::GitLabCheckout {
+                repo_id: transport.repo_id,
+                clone_url: transport.clone_url,
+                config_entries: transport.config_entries.clone(),
+            };
+            let wt_port = Arc::clone(&deps.worktree);
+            let base = meta
+                .project_branch
+                .as_deref()
+                .or(meta.base_branch.as_deref())
+                .filter(|b| *b != "HEAD")
+                .map(str::to_owned);
+            let restore = meta.branch_name.clone();
+            let sid_for_wt = sid.clone();
+            let lease = tokio::task::spawn_blocking(move || {
+                wt_port.checkout_gitlab(checkout, &sid_for_wt, base.as_deref(), restore.as_deref())
+            })
+            .await
+            .map_err(|_| {
+                PortError::with_code(ErrorCode::WorkdirUnavailable, "GitLab worktree task failed")
+            })?
+            .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
+            let mut out = resolved_lease(meta, lease);
+            out.gitlab_config_entries = transport.config_entries;
+            return Ok(out);
+        }
+        if wt.is_dir() {
+            return Ok(ResolvedLoroWorkdir {
+                cwd: wt,
+                worktree_lease: None,
+                persist_is_worktree: false,
+                persist_branch_name: None,
+                persist_base_branch: None,
+                gitlab_config_entries: transport.config_entries,
+            });
+        }
+        return Err(PortError::with_code(
+            ErrorCode::WorkdirUnavailable,
+            format!(
+                "GitLab worktree directory does not exist for '{}': {}",
                 meta.session_id,
                 wt.display()
             ),
@@ -547,6 +628,7 @@ async fn resolve_loro_session_workdir_inner(
             persist_is_worktree: false,
             persist_branch_name: None,
             persist_base_branch: None,
+            gitlab_config_entries: Vec::new(),
         });
     }
 
@@ -565,6 +647,7 @@ async fn resolve_loro_session_workdir_inner(
         persist_is_worktree: false,
         persist_branch_name: None,
         persist_base_branch: None,
+        gitlab_config_entries: Vec::new(),
     })
 }
 
@@ -625,6 +708,7 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
         slot,
     )
     .await
+    .map(|(cwd, _)| cwd)
     .ok()
 }
 
@@ -639,7 +723,7 @@ async fn prepare_loro_session_workdir_for_start_result(
     assistant_id: &str,
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Vec<(String, String)>), String> {
     let resolved =
         match resolve_loro_session_workdir(deps, data_plane, data_dir, workspace_id, meta, true)
             .await
@@ -704,13 +788,14 @@ async fn prepare_loro_session_workdir_for_start_result(
     if archived_during_prepare {
         return Err("Session archived while preparing working directory".to_string());
     }
-    Ok(resolved.cwd)
+    Ok((resolved.cwd, resolved.gitlab_config_entries))
 }
 
 pub(crate) struct PreparedLoroTurnStart {
     pub cfg: AgentConfigRecord,
     pub cwd: PathBuf,
     pub fingerprint: String,
+    pub gitlab_config_entries: Vec<(String, String)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -743,7 +828,7 @@ pub(crate) async fn prepare_loro_turn_start(
     )
     .await
     .ok_or_else(|| "Failed to prepare agent config or working directory".to_string())?;
-    let cwd = prepare_loro_session_workdir_for_start_result(
+    let (cwd, gitlab_config_entries) = prepare_loro_session_workdir_for_start_result(
         deps,
         data_plane,
         data_dir,
@@ -767,13 +852,15 @@ pub(crate) async fn prepare_loro_turn_start(
             || meta.local_project_path.is_some()
             || meta.use_worktree
             || meta.is_worktree
-            || meta.repo_full_name.is_some();
+            || meta.repo_full_name.is_some()
+            || meta.gitlab_base_url.is_some();
         guard.sync_warm_for_turn(&cwd, turn.user_id.as_deref());
     }
     Ok(PreparedLoroTurnStart {
         cfg,
         cwd,
         fingerprint,
+        gitlab_config_entries,
     })
 }
 

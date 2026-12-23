@@ -1042,6 +1042,13 @@ pub struct GithubCheckout {
     pub environment: std::collections::BTreeMap<String, String>,
 }
 
+/// Secret-free origin URL plus per-call `GIT_CONFIG_*` entries scoped to one GitLab instance.
+pub struct GitLabCheckout {
+    pub repo_id: String,
+    pub clone_url: String,
+    pub config_entries: Vec<(String, String)>,
+}
+
 pub trait WorktreePort: Send + Sync {
     fn supports_git_worktree(&self) -> bool;
     fn acquire_worktree(
@@ -1070,6 +1077,16 @@ pub trait WorktreePort: Send + Sync {
         _restore: Option<&str>,
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("githubPrivateCheckout"))
+    }
+    /// Managed GitLab checkout with host-scoped env config entries and a secret-free origin URL.
+    fn checkout_gitlab(
+        &self,
+        _checkout: GitLabCheckout,
+        _session: &SessionId,
+        _base: Option<&str>,
+        _restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        Err(PortError::capability_unavailable("gitlabCheckout"))
     }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.

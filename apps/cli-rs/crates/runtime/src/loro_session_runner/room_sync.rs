@@ -763,9 +763,23 @@ fn parse_deleted_meta_info(
     let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
     let branch_name = non_empty_trimmed_str(fields.get("branchName"));
     let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
-    let repo_full_name = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("repoFullName")))
-        .or_else(|| non_empty_trimmed_str(fields.get("repoFullName")));
+    let is_gitlab_project = project_kind.as_deref() == Some("gitlab");
+    let repo_full_name = if is_gitlab_project {
+        None
+    } else {
+        project_obj
+            .and_then(|p| non_empty_trimmed_str(p.get("repoFullName")))
+            .or_else(|| non_empty_trimmed_str(fields.get("repoFullName")))
+    };
+    let gitlab_remote = is_gitlab_project
+        .then(|| {
+            project_obj
+                .and_then(|p| p.get("remoteRepo"))
+                .and_then(Value::as_object)
+        })
+        .flatten();
+    let gitlab_base_url = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("baseUrl")));
+    let gitlab_repo_path = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("repoPath")));
     LoroMetaSessionInfo {
         session_id: session_id.to_string(),
         machine_id: fields
@@ -795,6 +809,8 @@ fn parse_deleted_meta_info(
         branch_name,
         parent_session_id,
         repo_full_name,
+        gitlab_base_url,
+        gitlab_repo_path,
         acp_session_id: None,
         history_backend: non_empty_trimmed_str(fields.get("historyBackend")),
         message_queue_updated_at: None,
