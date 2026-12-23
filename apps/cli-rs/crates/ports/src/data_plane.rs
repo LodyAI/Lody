@@ -969,6 +969,10 @@ pub struct LoroMetaSessionInfo {
     pub parent_session_id: Option<String>,
     #[serde(default)]
     pub repo_full_name: Option<String>,
+    #[serde(default)]
+    pub gitlab_base_url: Option<String>,
+    #[serde(default)]
+    pub gitlab_repo_path: Option<String>,
     pub acp_session_id: Option<String>,
     pub history_backend: Option<String>,
     pub message_queue_updated_at: Option<u64>,

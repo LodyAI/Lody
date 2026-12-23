@@ -2306,37 +2306,42 @@ async fn serve_local_daemon_inner(
                             })?
                             .verified_session_control(&caller, ws, method, params)
                     })),
-                    preview_control: if service.has_web_preview() {
-                        Some(Arc::new(move |ws, method, params| {
-                            let caller_user_id = if method == "machine/preview-control" {
-                                preview_owner.clone()
-                            } else {
-                                params["requestedByUserId"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .ok_or_else(|| {
-                                        PortError::new(
-                                            PortErrorKind::InvalidInput,
-                                            "missing requestedByUserId",
-                                        )
-                                    })?
-                                    .to_owned()
-                            };
-                            let caller = VerifiedPrincipal::ConnectedMember {
-                                profile_id: lody_app::ProfileId("cloud".into()),
-                                user_id: UserId(caller_user_id),
-                            };
-                            preview_service
-                                .upgrade()
+                    preview_control: Some(Arc::new(move |ws, method, params| {
+                        let caller_user_id = if method == "machine/preview-control" {
+                            preview_owner.clone()
+                        } else {
+                            params["requestedByUserId"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
                                 .ok_or_else(|| {
-                                    PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                                    PortError::new(
+                                        PortErrorKind::InvalidInput,
+                                        "missing requestedByUserId",
+                                    )
                                 })?
-                                .web_preview(&caller, ws, method, params)
-                        }))
-                    } else {
-                        None
-                    },
+                                .to_owned()
+                        };
+                        let caller = VerifiedPrincipal::ConnectedMember {
+                            profile_id: lody_app::ProfileId("cloud".into()),
+                            user_id: UserId(caller_user_id),
+                        };
+                        let svc = preview_service.upgrade().ok_or_else(|| {
+                            PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                        })?;
+                        if method == "ios-simulator/control" {
+                            return svc.ios_simulator_control(
+                                &caller,
+                                ws,
+                                params,
+                                lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                            );
+                        }
+                        if !svc.has_web_preview() {
+                            return Err(PortError::capability_unavailable("previewControl"));
+                        }
+                        svc.web_preview(&caller, ws, method, params)
+                    })),
                     data_dir: data_dir.to_path_buf(),
                     code_collab_rpc: service.code_collab_rpc(),
                     code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {
@@ -2468,6 +2473,11 @@ async fn serve_local_daemon_inner(
         );
         (None, None)
     };
+
+    let service_for_project_refresh = Arc::clone(&service);
+    drop(tokio::task::spawn_blocking(move || {
+        service_for_project_refresh.refresh_local_project_git_metadata();
+    }));
 
     let meta = DaemonRunMetadata {
         pid: my_pid,
@@ -2656,37 +2666,42 @@ async fn serve_local_daemon_inner(
                         })?
                         .verified_session_control(&caller, ws, method, params)
                 })),
-                preview_control: if svc.has_web_preview() {
-                    Some(Arc::new(move |ws, method, params| {
-                        let caller_user_id = if method == "machine/preview-control" {
-                            preview_owner.clone()
-                        } else {
-                            params["requestedByUserId"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .ok_or_else(|| {
-                                    PortError::new(
-                                        PortErrorKind::InvalidInput,
-                                        "missing requestedByUserId",
-                                    )
-                                })?
-                                .to_owned()
-                        };
-                        let caller = VerifiedPrincipal::ConnectedMember {
-                            profile_id: lody_app::ProfileId("cloud".into()),
-                            user_id: UserId(caller_user_id),
-                        };
-                        preview_service
-                            .upgrade()
+                preview_control: Some(Arc::new(move |ws, method, params| {
+                    let caller_user_id = if method == "machine/preview-control" {
+                        preview_owner.clone()
+                    } else {
+                        params["requestedByUserId"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
                             .ok_or_else(|| {
-                                PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                                PortError::new(
+                                    PortErrorKind::InvalidInput,
+                                    "missing requestedByUserId",
+                                )
                             })?
-                            .web_preview(&caller, ws, method, params)
-                    }))
-                } else {
-                    None
-                },
+                            .to_owned()
+                    };
+                    let caller = VerifiedPrincipal::ConnectedMember {
+                        profile_id: lody_app::ProfileId("cloud".into()),
+                        user_id: UserId(caller_user_id),
+                    };
+                    let svc = preview_service.upgrade().ok_or_else(|| {
+                        PortError::new(PortErrorKind::Unavailable, "daemon stopping")
+                    })?;
+                    if method == "ios-simulator/control" {
+                        return svc.ios_simulator_control(
+                            &caller,
+                            ws,
+                            params,
+                            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                        );
+                    }
+                    if !svc.has_web_preview() {
+                        return Err(PortError::capability_unavailable("previewControl"));
+                    }
+                    svc.web_preview(&caller, ws, method, params)
+                })),
                 data_dir: data_dir_bg.clone(),
                 code_collab_rpc: svc.code_collab_rpc(),
                 code_collab_streams_auth: if lody_env::code_collab_v3_streams_read_enabled() {

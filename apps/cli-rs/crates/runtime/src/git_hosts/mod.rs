@@ -1,4 +1,5 @@
 pub mod discovery;
+pub mod git_transport;
 pub mod protocol;
 pub mod store;
 pub mod transport;
