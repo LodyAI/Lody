@@ -3,7 +3,7 @@
 //! `lody` daemon and `lody-scripted-acp` only through the production UniFFI client.
 //!
 //! Covers the mobile chat contracts the native apps rely on: Roost permission
-//! answers without a host-supplied writer seed, Roost follow-ups queueing behind an
+//! answers without a host-supplied writer owner, Roost follow-ups queueing behind an
 //! active turn, honest `controlTurn(steer)`, explicit Role clearing, conversation
 //! share text, PR unlink tombstones, parent detach, and signed E2EE member turns.
 //! Every check is recorded and the journey fails once with the complete list, so a
@@ -638,7 +638,7 @@ fn chat_turns_journey() {
         must(&client, "openSession", json!({ "sessionId": sid }));
     };
 
-    // 1. Roost permission answered by a native client that never supplies a writer seed.
+    // 1. Roost permission answered by a native client that never supplies a writer owner.
     let sid_perm = "6b2f6c1e-1d4a-4e0b-9a51-0c1d2e3f4a01";
     let from = events.len();
     create(
@@ -660,7 +660,7 @@ fn chat_turns_journey() {
             json!({ "sessionId": sid_perm, "requestId": request_id, "optionId": "allow-once" }),
         );
         checks.check(
-            "roost respondPermission without writerSeedB64 is accepted",
+            "roost respondPermission without a caller-supplied owner is accepted",
             answer.as_ref().is_ok_and(|a| a["state"] == "accepted"),
             format!("{answer:?}"),
         );

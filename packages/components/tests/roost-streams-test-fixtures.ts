@@ -3,11 +3,7 @@ import { Identity, IndexedDbStorage, Store } from '@loro-dev/roost';
 import { ExplicitSync, logicalWorkScope } from '@loro-dev/roost/sync';
 import { LodyHistory } from '@loro-dev/roost/lody-history';
 import { encodeUvarU64 } from '@loro-dev/streams-client';
-import {
-  getLoroSessionHistoryStreamId,
-  type SessionId,
-  type WorkspaceId,
-} from '@lody/shared';
+import { getLoroSessionHistoryStreamId, type SessionId, type WorkspaceId } from '@lody/shared';
 
 const encoder = new TextEncoder();
 
@@ -143,8 +139,7 @@ export function createFakeLockManager() {
       maybeCallback?: (lock: { name: string; mode: 'exclusive' }) => Promise<T> | T
     ): Promise<T> {
       const options = typeof optionsOrCallback === 'function' ? undefined : optionsOrCallback;
-      const callback =
-        typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
+      const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback!;
       const signal = options?.signal;
       if (signal?.aborted) {
         return Promise.reject(new DOMException('The lock request was aborted.', 'AbortError'));
@@ -198,7 +193,11 @@ export async function createRoostFrameProducer(
   workspaceId: WorkspaceId,
   sessionId: SessionId,
   writerSeedByte: number,
-  options?: { readonly dbName?: string; readonly isolatedIdb?: boolean; readonly initialClockMs?: bigint }
+  options?: {
+    readonly dbName?: string;
+    readonly isolatedIdb?: boolean;
+    readonly initialClockMs?: bigint;
+  }
 ) {
   const prevIdb = globalThis.indexedDB;
   const prevRange = globalThis.IDBKeyRange;
@@ -220,7 +219,7 @@ export async function createRoostFrameProducer(
   const explicitSync = new ExplicitSync(storage);
   const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
   const stream = store.stream(physicalStreamId);
-  const identity = Identity.fromSeed(new Uint8Array(32).fill(writerSeedByte));
+  const identity = Identity.fromLegacySeed(new Uint8Array(32).fill(writerSeedByte));
   const history = new LodyHistory(stream, identity);
   const scope = logicalWorkScope(new Uint8Array(16).fill(writerSeedByte), physicalStreamId);
 
