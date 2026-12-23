@@ -283,17 +283,28 @@ pub(crate) fn resolve_workspace_target(
     Ok((workspace_id.to_string(), machine_id))
 }
 
-/// Checks the workspace role recorded in `workspace-catalog.json` when present.
-/// Local single-user mode (no catalog entry for `"local"`, or no catalog file) defaults to `"owner"`.
+/// Checks the workspace role recorded in `workspace-catalog.json`.
+/// Only local single-user mode (`workspace_id == "local"`) defaults to `"owner"` when absent.
 pub(crate) fn authorize_bundle_workspace_role(
     data_dir: &Path,
     workspace_id: &str,
     operation: &str,
 ) -> PortResult<()> {
+    let forbidden = || {
+        PortError::new(
+            PortErrorKind::Forbidden,
+            format!("Only workspace owners and admins can {operation} a workspace bundle"),
+        )
+    };
     let catalog_path = data_dir.join("workspace-catalog.json");
     let raw = match std::fs::read_to_string(&catalog_path) {
         Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if workspace_id == "local" {
+                return Ok(());
+            }
+            return Err(forbidden());
+        }
         Err(err) => {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -302,10 +313,7 @@ pub(crate) fn authorize_bundle_workspace_role(
         }
     };
     let Ok(catalog) = serde_json::from_str::<Value>(&raw) else {
-        return Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("Only workspace owners and admins can {operation} a workspace bundle"),
-        ));
+        return Err(forbidden());
     };
     let entry = catalog
         .get("workspaces")
@@ -317,15 +325,12 @@ pub(crate) fn authorize_bundle_workspace_role(
     let role = match entry {
         Some(row) => row.get("role").and_then(Value::as_str).unwrap_or(""),
         None if workspace_id == "local" => "owner",
-        None => return Ok(()),
+        None => return Err(forbidden()),
     };
     if matches!(role, "owner" | "admin") {
         Ok(())
     } else {
-        Err(PortError::new(
-            PortErrorKind::Forbidden,
-            format!("Only workspace owners and admins can {operation} a workspace bundle"),
-        ))
+        Err(forbidden())
     }
 }
 
@@ -455,7 +460,7 @@ fn format_import_report(outcome: &Value, json: bool) -> PortResult<String> {
     {
         let names: Vec<&str> = pending.iter().filter_map(Value::as_str).collect();
         lines.push(format!(
-            "Saved locally but not yet uploaded: {}. Run `lody sync` to retry.",
+            "Saved locally but not yet uploaded: {}. The daemon retries pending uploads automatically in the background.",
             names.join(", ")
         ));
     }
@@ -613,6 +618,37 @@ mod tests {
         let member_err =
             authorize_bundle_workspace_role(tmp.path(), "ws_member", "export").unwrap_err();
         assert_eq!(member_err.kind, PortErrorKind::Forbidden);
+
+        // Hosted workspace missing from catalog must be refused; `local` still allowed.
+        for op in ["export", "import"] {
+            let missing_err =
+                authorize_bundle_workspace_role(tmp.path(), "ws_missing", op).unwrap_err();
+            assert_eq!(missing_err.kind, PortErrorKind::Forbidden);
+        }
+        assert!(authorize_bundle_workspace_role(tmp.path(), "local", "export").is_ok());
+
+        let empty_tmp = tempfile::tempdir().unwrap();
+        for op in ["export", "import"] {
+            let no_cat_err =
+                authorize_bundle_workspace_role(empty_tmp.path(), "ws_hosted", op).unwrap_err();
+            assert_eq!(no_cat_err.kind, PortErrorKind::Forbidden);
+        }
+        assert!(authorize_bundle_workspace_role(empty_tmp.path(), "local", "import").is_ok());
+    }
+
+    #[test]
+    fn import_report_mentions_automatic_retry_not_nonexistent_sync_command() {
+        let outcome = serde_json::json!({
+            "result": { "imported": 2, "skipped": 0 },
+            "uploadPending": ["session-s1"],
+        });
+        let report = format_import_report(&outcome, false).unwrap();
+        assert!(!report.contains("lody sync"), "report: {report}");
+        assert!(report.contains("session-s1"), "report: {report}");
+        assert!(
+            report.to_lowercase().contains("automatically"),
+            "report: {report}"
+        );
     }
 
     #[test]

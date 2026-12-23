@@ -461,14 +461,21 @@ pub(crate) async fn handle_workspace_bundle(
     };
     let workspace_id = WorkspaceId(ws_str.to_string());
 
-    if matches!(operation, "export" | "import")
-        && let Err(err) = crate::workspace_bundle_cli::authorize_bundle_workspace_role(
-            &st.data_dir,
-            ws_str,
-            operation,
-        )
-    {
-        return error_map::ok_false_envelope(&err);
+    let actor_user_id = st.current_local_user_id();
+    if matches!(operation, "export" | "import") {
+        match bundle_port.verify_bundle_role(&workspace_id, &actor_user_id, operation) {
+            Ok(true) => {}
+            Ok(false) => {
+                if let Err(err) = crate::workspace_bundle_cli::authorize_bundle_workspace_role(
+                    &st.data_dir,
+                    ws_str,
+                    operation,
+                ) {
+                    return error_map::ok_false_envelope(&err);
+                }
+            }
+            Err(err) => return error_map::ok_false_envelope(&err),
+        }
     }
 
     match operation {
@@ -486,7 +493,6 @@ pub(crate) async fn handle_workspace_bundle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let out_path = PathBuf::from(out_str);
-            let actor_user_id = st.current_local_user_id();
             let res = tokio::task::spawn_blocking(move || {
                 bundle_port.export_bundle_with_options(
                     &workspace_id,
@@ -519,7 +525,6 @@ pub(crate) async fn handle_workspace_bundle(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let file_path = PathBuf::from(file_str);
-            let actor_user_id = st.current_local_user_id();
             let res = tokio::task::spawn_blocking(move || {
                 bundle_port.import_bundle_with_actor(
                     &workspace_id,

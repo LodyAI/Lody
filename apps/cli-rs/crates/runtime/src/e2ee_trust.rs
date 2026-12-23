@@ -352,6 +352,30 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
             .map(|context| context.local_device_id))
     }
 
+    fn resolve_member_role(
+        &self,
+        workspace_id: &WorkspaceId,
+        account_user_id: &str,
+    ) -> PortResult<Option<String>> {
+        let target_account = account_user_id.trim();
+        if target_account.is_empty() {
+            return Ok(None);
+        }
+        let Some(context) = self.current_context(workspace_id)? else {
+            return Ok(None);
+        };
+        let mut matched: Option<&'static str> = None;
+        for member in context.snapshot.members.values() {
+            if account_id_from_ledger_user_id(&member.user_id).as_deref() == Some(target_account) {
+                if matched.is_some() {
+                    return Ok(None);
+                }
+                matched = Some(member.role.as_str());
+            }
+        }
+        Ok(matched.map(ToOwned::to_owned))
+    }
+
     fn rpc_secret_seed_for_key(
         &self,
         workspace_id: &WorkspaceId,
