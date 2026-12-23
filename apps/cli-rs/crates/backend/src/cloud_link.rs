@@ -669,6 +669,9 @@ pub struct WorkspaceCloudLink {
     pub auth: Arc<AuthCell>,
     pub cancel: CancellationToken,
     tasks: TaskTracker,
+    // A queue marker covers one successful control-document pull on this link.
+    pub(crate) queue_bootstraps: RwLock<std::collections::BTreeMap<String, u64>>,
+    pub(crate) queue_pulls: tokio::sync::Semaphore,
 }
 
 impl WorkspaceCloudLink {
@@ -688,6 +691,8 @@ impl WorkspaceCloudLink {
             auth,
             cancel,
             tasks: TaskTracker::new(),
+            queue_bootstraps: RwLock::default(),
+            queue_pulls: tokio::sync::Semaphore::new(4),
         })
     }
 
