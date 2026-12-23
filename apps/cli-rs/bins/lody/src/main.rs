@@ -1267,6 +1267,10 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
+                    let auto_svc: Arc<dyn ApplicationService> = Arc::clone(&runtime);
+                    bridge.set_remote_automation_hook(Some(
+                        lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
+                    ));
                 }
                 #[cfg(feature = "connected")]
                 let rpc_supervisor = match e2ee_bundle.start_streams_rpc_supervisor(
@@ -1336,6 +1340,7 @@ fn main() -> ExitCode {
                     if let Some(bridge) = cloud_bridge.take() {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
+                        bridge.set_remote_automation_hook(None);
                         drop(bridge);
                     }
                     drop(e2ee_bundle);

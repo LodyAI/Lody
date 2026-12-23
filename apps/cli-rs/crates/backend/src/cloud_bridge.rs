@@ -1,5 +1,6 @@
 mod agent_rpc;
 mod auth_reload;
+mod automation_rpc;
 mod bug_report;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
@@ -24,6 +25,7 @@ use crate::loro_streams::{
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
 pub use auth_reload::InMemoryCredentialReloader;
+pub use automation_rpc::RemoteAutomationControlHook;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{

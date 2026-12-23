@@ -1422,10 +1422,37 @@ impl DaemonRuntime {
                     ));
                 }
                 if &meta.owner_user_id != principal_uid {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "AUTOMATION_PERMISSION_DENIED",
-                    ));
+                    let local_project_id = self
+                        .data_plane
+                        .as_ref()
+                        .and_then(|dp| {
+                            dp.read_session_meta_entry(workspace_id, &session_id.0)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|info| info.local_project_id)
+                        .map(|pid| pid.trim().to_string())
+                        .filter(|pid| !pid.is_empty())
+                        .map(lody_ports::LocalProjectId);
+                    let allowed = self.deps.backend.as_ref().is_some_and(|backend| {
+                        matches!(
+                            backend.control_plane().verify_machine_access(
+                                &lody_ports::MachineAccessCheck {
+                                    workspace_id: workspace_id.clone(),
+                                    requester_user_id: principal_uid.clone(),
+                                    machine_id: Some(self.deps.machine_id.clone()),
+                                    local_project_id,
+                                }
+                            ),
+                            Ok(lody_ports::MachineAccessDecision::Allowed)
+                        )
+                    });
+                    if !allowed {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "AUTOMATION_PERMISSION_DENIED",
+                        ));
+                    }
                 }
                 Ok(())
             }

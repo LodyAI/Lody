@@ -28,6 +28,7 @@ mod named_pipe;
 mod pair_cli;
 mod preview_ipc;
 mod project_ipc;
+mod remote_automation;
 pub mod runner;
 mod session_call_tool;
 pub mod session_cli;
@@ -75,6 +76,7 @@ pub use pair_cli::{
     should_use_pairing_color,
 };
 pub use project_ipc::{ProjectControlHost, execute_encrypted_project_control};
+pub use remote_automation::build_remote_automation_control_hook;
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,

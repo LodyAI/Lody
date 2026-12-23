@@ -161,6 +161,13 @@ impl CloudSyncBridge {
         guard.on_restart = on_restart;
     }
 
+    pub fn set_remote_automation_hook(
+        &self,
+        hook: Option<super::automation_rpc::RemoteAutomationControlHook>,
+    ) {
+        self.remote_lifecycle.write().automation.hook = hook;
+    }
+
     /// Attaches an [`E2eeWorkspaceAccessProvider`] so encrypted workspaces route CRDT + Roost `:sh:`
     /// streams strictly onto the `"lody-ec"` bucket, mint tokens via `e2eeContent:contentStreamsToken`,
     /// and immediately halt remote pulls when mount safety states require it.
