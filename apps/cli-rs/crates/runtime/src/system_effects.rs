@@ -38,6 +38,10 @@ impl SystemClock {
 
 impl ClockPort for SystemClock {
     fn now_epoch_ms(&self) -> EpochMs {
+        EpochMs(self.now_raw_epoch_ms())
+    }
+
+    fn now_server_epoch_ms(&self) -> EpochMs {
         EpochMs(self.calibration.adjust_epoch_ms(self.now_raw_epoch_ms()))
     }
 
@@ -103,11 +107,16 @@ mod tests {
         cal.apply_sample(10_000, 10_020, 20, 70_010)
             .expect("apply +60s offset");
         let raw = raw_clock.now_epoch_ms().as_u64();
-        let adj = calibrated.now_epoch_ms().as_u64();
+        let local_unchanged = calibrated.now_epoch_ms().as_u64();
+        assert!(
+            local_unchanged.abs_diff(raw) < 1_000,
+            "local now_epoch_ms must stay uncalibrated"
+        );
+        let adj = calibrated.now_server_epoch_ms().as_u64();
         let diff = adj.saturating_sub(raw);
         assert!(
             (59_000..=61_000).contains(&diff),
-            "expected ~60s shift, got {diff}ms"
+            "expected ~60s shift on now_server_epoch_ms, got {diff}ms"
         );
     }
 }

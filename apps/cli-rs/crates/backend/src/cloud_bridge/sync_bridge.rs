@@ -503,6 +503,9 @@ impl RemoteSyncBridge for CloudSyncBridge {
         rt.spawn(async move {
             refresh_coord.refresh_catalog_loop().await;
         });
+        let clock_sync_clock = Arc::clone(&coordinator.ctx.clock);
+        let clock_sync_cancel = root_cancel.clone();
+        self.spawn_server_clock_sync(&rt, clock_sync_clock, clock_sync_cancel);
         Ok(Arc::new(CloudSyncHandle {
             coordinator,
             root_cancel,

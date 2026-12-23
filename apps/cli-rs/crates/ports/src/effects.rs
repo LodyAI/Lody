@@ -67,6 +67,13 @@ pub trait ClockPort: Send + Sync {
     fn now_monotonic_ms(&self) -> MonotonicMs;
     fn now_iso_utc(&self) -> String;
 
+    /// Server-calibrated epoch milliseconds (`getServerNow()` equivalent in TS),
+    /// used only for presence, schedules, and token expiry. Local file/lock/deadline
+    /// comparisons continue to use [`Self::now_epoch_ms`].
+    fn now_server_epoch_ms(&self) -> EpochMs {
+        self.now_epoch_ms()
+    }
+
     /// Uncalibrated local wall-clock epoch milliseconds, used by server-clock calibration
     /// so midpoint samples measure true local drift rather than feeding back prior offsets.
     fn now_raw_epoch_ms(&self) -> u64 {

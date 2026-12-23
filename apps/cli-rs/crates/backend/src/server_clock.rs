@@ -146,4 +146,64 @@ mod tests {
             "https://app.lody.ai/api/time"
         );
     }
+
+    #[tokio::test]
+    async fn spawn_server_clock_sync_calibrates_from_fake_api_time_endpoint() {
+        use axum::{Json, Router, routing::get};
+        use lody_ports::VirtualClock;
+        use serde_json::json;
+        use tokio::net::TcpListener;
+
+        let local_now = 1_760_000_000_000_u64;
+        let server_now = local_now + 45_000;
+        let served = Arc::new(tokio::sync::Notify::new());
+        let served_route = Arc::clone(&served);
+        let app = Router::new().route(
+            "/api/time",
+            get(move || {
+                let served_route = Arc::clone(&served_route);
+                async move {
+                    served_route.notify_one();
+                    Json(json!({ "serverTime": server_now }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let cal = Arc::new(ServerClockCalibration::new());
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(local_now));
+        let cancel = CancellationToken::new();
+        let client = reqwest::Client::new();
+        let base_url = format!("http://{addr}");
+
+        let offset = sync_server_clock_once(&client, &base_url, clock.as_ref(), &cal)
+            .await
+            .expect("sync from fake /api/time");
+        served.notified().await;
+        assert_eq!(offset, 45_000);
+        assert!(cal.is_synced());
+        assert_eq!(cal.adjust_epoch_ms(local_now), server_now);
+
+        // Also verify spawn_server_clock_sync runs the initial sync and stops cleanly on cancel.
+        let cal2 = Arc::new(ServerClockCalibration::new());
+        spawn_server_clock_sync(
+            &tokio::runtime::Handle::current(),
+            client,
+            base_url,
+            clock,
+            Arc::clone(&cal2),
+            cancel.clone(),
+        );
+        served.notified().await;
+        while !cal2.is_synced() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(cal2.offset_ms(), 45_000);
+        cancel.cancel();
+        server.abort();
+    }
 }
