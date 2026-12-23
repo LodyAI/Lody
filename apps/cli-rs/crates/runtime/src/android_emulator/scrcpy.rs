@@ -1,3 +1,4 @@
+use super::{ANDROID_COMMAND_TIMEOUT, run_stdout_timeout};
 use crate::app_service::mcp_simulator_runtime::device_preview::flow::H264Packet;
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use serde_json::Value;
@@ -5,7 +6,6 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,6 +18,7 @@ pub const SCRCPY_VERSION: &str = "3.3.3";
 pub const SCRCPY_SIZE: u64 = 90_164;
 pub const SCRCPY_SHA256: &str = "7e70323ba7f259649dd4acce97ac4fefbae8102b2c6d91e2e7be613fd5354be0";
 pub const ANDROID_VIEWER_GRACE_MS: u64 = 30_000;
+const ANDROID_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 const TWO_MB: usize = 2 * 1024 * 1024;
 const DEVICE_JAR_PATH: &str = "/data/local/tmp/lody-scrcpy-3.3.3.jar";
 
@@ -386,28 +387,25 @@ impl ScrcpySession {
         verify_scrcpy_bytes(&bytes)?;
 
         // Ensure adb server is running and push the verified scrcpy-server jar to /data/local/tmp.
-        let adb_push = adb_bin.clone();
-        let jar_owned = scrcpy_jar.to_path_buf();
-        let ser_owned = serial.clone();
-        let push_ok = tokio::task::spawn_blocking(move || {
-            Command::new(&adb_push)
-                .args(["-s", &ser_owned, "push"])
-                .arg(&jar_owned)
-                .arg(DEVICE_JAR_PATH)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-        })
+        let jar_str = scrcpy_jar.to_str().ok_or_else(|| {
+            PortError::new(PortErrorKind::InvalidInput, "Invalid scrcpy server path.")
+        })?;
+        run_stdout_timeout(
+            &adb_bin,
+            &["-s", &serial, "push", jar_str, DEVICE_JAR_PATH],
+            ANDROID_COMMAND_TIMEOUT,
+        )
         .await
-        .unwrap_or(false);
-        if !push_ok {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "Failed to push scrcpy server to Android emulator.",
-            ));
-        }
+        .map_err(|e| {
+            if e.kind == PortErrorKind::Timeout {
+                e
+            } else {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Failed to push scrcpy server to Android emulator.",
+                )
+            }
+        })?;
 
         let scid_num = (uuid::Uuid::new_v4().as_u128() as u32) & 0x0fff_ffff;
         let scid_hex = format!("{scid_num:x}");
@@ -567,8 +565,9 @@ impl ScrcpySession {
                 "Android control channel closed",
             ));
         };
-        tx.write_all(bytes)
+        tokio::time::timeout(ANDROID_CONTROL_TIMEOUT, tx.write_all(bytes))
             .await
+            .map_err(|_| PortError::new(PortErrorKind::Timeout, "Android control timed out"))?
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "Android control write failed"))
     }
 }
@@ -649,21 +648,13 @@ impl AndroidCaptureBackend for ScrcpySession {
             AndroidDeviceControl::Appearance(appearance) => {
                 let mode = if appearance == "dark" { "yes" } else { "no" };
                 let expected = format!("Night mode: {mode}");
-                let adb = self.adb_bin.clone();
-                let serial = self.serial.clone();
-                let ok = tokio::task::spawn_blocking(move || {
-                    Command::new(&adb)
-                        .args(["-s", &serial, "shell", "cmd", "uimode", "night", mode])
-                        .stdin(Stdio::null())
-                        .output()
-                        .is_ok_and(|o| {
-                            o.status.success()
-                                && String::from_utf8_lossy(&o.stdout).trim() == expected
-                        })
-                })
-                .await
-                .unwrap_or(false);
-                if !ok {
+                let out = run_stdout_timeout(
+                    &self.adb_bin,
+                    &["-s", &self.serial, "shell", "cmd", "uimode", "night", mode],
+                    ANDROID_CONTROL_TIMEOUT,
+                )
+                .await?;
+                if out.trim() != expected {
                     return Err(PortError::new(
                         PortErrorKind::Unavailable,
                         "Android appearance change failed",

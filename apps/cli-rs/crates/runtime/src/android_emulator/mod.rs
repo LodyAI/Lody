@@ -16,12 +16,18 @@ use scrcpy::{
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 use tokio_util::sync::CancellationToken;
 
 const IDLE_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+pub(crate) const ANDROID_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+const ANDROID_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const ANDROID_BOOT_TIMEOUT: Duration = Duration::from_secs(180);
+const ANDROID_SHUTDOWN_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
 const ENVIRONMENT_MESSAGE: &str =
     "Check the Android SDK, configured AVDs, and ADB access on this machine.";
 
@@ -80,56 +86,142 @@ pub fn match_avd_serial(name: &str, running: &[(String, String)]) -> PortResult<
     Ok(matches.first().map(|s| (*s).to_string()))
 }
 
-fn find_android_tool(binary: &str, sdk_subdir: &str) -> Option<PathBuf> {
+pub(crate) fn find_android_tool_with_env(
+    binary: &str,
+    sdk_subdir: &str,
+    home: Option<&Path>,
+    android_home: Option<&str>,
+    android_sdk_root: Option<&str>,
+    local_app_data: Option<&str>,
+    path_env: Option<&str>,
+) -> Option<PathBuf> {
     let ext = if cfg!(target_os = "windows") {
         ".exe"
     } else {
         ""
     };
     let file_name = format!("{binary}{ext}");
-    if let Some(home) = lody_env::home_dir() {
-        for rel in ["Library/Android/sdk", "Android/Sdk"] {
-            let cand = home.join(rel).join(sdk_subdir).join(&file_name);
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(v) = android_home.filter(|s| !s.is_empty()) {
+        roots.push(PathBuf::from(v));
+    }
+    if let Some(v) = android_sdk_root.filter(|s| !s.is_empty()) {
+        roots.push(PathBuf::from(v));
+    }
+    if let Some(h) = home {
+        roots.push(h.join("Library").join("Android").join("sdk"));
+        roots.push(h.join("Android").join("Sdk"));
+    }
+    if let Some(v) = local_app_data.filter(|s| !s.is_empty()) {
+        roots.push(PathBuf::from(v).join("Android").join("Sdk"));
+    }
+
+    for root in roots {
+        let cand = root.join(sdk_subdir).join(&file_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Some(path_str) = path_env {
+        for dir in std::env::split_paths(path_str) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join(&file_name);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
-    let test_arg = if binary == "adb" {
-        "version"
-    } else {
-        "-list-avds"
-    };
-    if Command::new(&file_name)
-        .arg(test_arg)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        return Some(PathBuf::from(file_name));
-    }
     None
 }
 
-fn run_stdout(program: &Path, args: &[&str]) -> PortResult<String> {
-    let out = Command::new(program)
-        .args(args)
+fn find_android_tool(binary: &str, sdk_subdir: &str) -> Option<PathBuf> {
+    let home = lody_env::home_dir();
+    let android_home = lody_env::env_var_trimmed("ANDROID_HOME");
+    let android_sdk_root = lody_env::env_var_trimmed("ANDROID_SDK_ROOT");
+    let local_app_data = lody_env::env_var_trimmed("LOCALAPPDATA");
+    let path_env = lody_env::env_var_trimmed("PATH");
+    find_android_tool_with_env(
+        binary,
+        sdk_subdir,
+        home.as_deref(),
+        android_home.as_deref(),
+        android_sdk_root.as_deref(),
+        local_app_data.as_deref(),
+        path_env.as_deref(),
+    )
+}
+
+pub(crate) async fn run_stdout_timeout(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> PortResult<String> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
         .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("spawn failed: {e}")))?;
-    if !out.status.success() {
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let timed = tokio::time::timeout(timeout, async {
+        let mut out_buf = Vec::new();
+        let read_out = async {
+            if let Some(mut s) = stdout.take() {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match s.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let take = n.min(MAX_CMD_OUTPUT_BYTES.saturating_sub(out_buf.len()));
+                            out_buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                }
+            }
+        };
+        let drain_err = async {
+            if let Some(mut s) = stderr.take() {
+                let mut chunk = [0u8; 4096];
+                while matches!(s.read(&mut chunk).await, Ok(n) if n > 0) {}
+            }
+        };
+        tokio::join!(read_out, drain_err);
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("wait failed: {e}")))?;
+        Ok::<_, PortError>((status, out_buf))
+    })
+    .await;
+    let (status, out_buf) = match timed {
+        Ok(res) => res?,
+        Err(_) => {
+            drop(child.kill().await);
+            drop(child.wait().await);
+            return Err(PortError::new(
+                PortErrorKind::Timeout,
+                "Android SDK command timed out",
+            ));
+        }
+    };
+    if !status.success() {
         return Err(PortError::new(
             PortErrorKind::Unavailable,
             "Android SDK tool exited with error",
         ));
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(String::from_utf8_lossy(&out_buf).to_string())
 }
 
-fn list_running_avds(adb: &Path) -> PortResult<Vec<(String, String)>> {
-    let out = run_stdout(adb, &["devices"])?;
+async fn list_running_avds(adb: &Path, timeout: Duration) -> PortResult<Vec<(String, String)>> {
+    let out = run_stdout_timeout(adb, &["devices"], timeout).await?;
     let mut running = Vec::new();
     for line in out.lines().skip(1) {
         let mut parts = line.split_whitespace();
@@ -143,7 +235,8 @@ fn list_running_avds(adb: &Path) -> PortResult<Vec<(String, String)>> {
         {
             continue;
         }
-        if let Ok(avd_out) = run_stdout(adb, &["-s", serial, "emu", "avd", "name"])
+        if let Ok(avd_out) =
+            run_stdout_timeout(adb, &["-s", serial, "emu", "avd", "name"], timeout).await
             && let Some(first) = avd_out.lines().next().map(str::trim)
             && is_valid_avd_name(first)
         {
@@ -151,6 +244,26 @@ fn list_running_avds(adb: &Path) -> PortResult<Vec<(String, String)>> {
         }
     }
     Ok(running)
+}
+
+fn spawn_detached_emulator(emu: &Path, avd: &str) -> PortResult<()> {
+    let mut cmd = tokio::process::Command::new(emu);
+    cmd.args(["-avd", avd, "-no-window", "-no-audio"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(false);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0000_0200 | 0x0000_0008);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| PortError::new(PortErrorKind::Unavailable, format!("launch emulator: {e}")))?;
+    tokio::spawn(async move {
+        drop(child.wait().await);
+    });
+    Ok(())
 }
 
 pub struct AndroidOpenedCapture {
@@ -178,146 +291,123 @@ pub struct RealAndroidEmulatorHostOps;
 #[async_trait::async_trait]
 impl AndroidEmulatorHostOps for RealAndroidEmulatorHostOps {
     async fn list_devices(&self) -> PortResult<Vec<AndroidDeviceInfo>> {
-        tokio::task::spawn_blocking(|| {
-            let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
-                PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
-            })?;
-            let emu = find_android_tool("emulator", "emulator").ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    "Android SDK emulator is missing",
-                )
-            })?;
-            let raw_avds = run_stdout(&emu, &["-list-avds"])?;
-            let names = parse_avd_names(&raw_avds)?;
-            let running = list_running_avds(&adb)?;
-            Ok(names
-                .into_iter()
-                .map(|name| {
-                    let count = running.iter().filter(|(n, _)| n == &name).count();
-                    AndroidDeviceInfo {
-                        id: name.clone(),
-                        name,
-                        runtime: "Android".to_string(),
-                        device_type: "AVD".to_string(),
-                        state: if count > 0 {
-                            "Booted".to_string()
-                        } else {
-                            "Shutdown".to_string()
-                        },
-                        available: count <= 1,
-                        unavailable_reason: (count > 1)
-                            .then(|| "Multiple running instances".to_string()),
-                    }
-                })
-                .collect())
-        })
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
+        })?;
+        let emu = find_android_tool("emulator", "emulator").ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Android SDK emulator is missing",
+            )
+        })?;
+        let raw_avds = run_stdout_timeout(&emu, &["-list-avds"], ANDROID_COMMAND_TIMEOUT).await?;
+        let names = parse_avd_names(&raw_avds)?;
+        let running = list_running_avds(&adb, ANDROID_COMMAND_TIMEOUT).await?;
+        Ok(names
+            .into_iter()
+            .map(|name| {
+                let count = running.iter().filter(|(n, _)| n == &name).count();
+                AndroidDeviceInfo {
+                    id: name.clone(),
+                    name,
+                    runtime: "Android".to_string(),
+                    device_type: "AVD".to_string(),
+                    state: if count > 0 {
+                        "Booted".to_string()
+                    } else {
+                        "Shutdown".to_string()
+                    },
+                    available: count <= 1,
+                    unavailable_reason: (count > 1)
+                        .then(|| "Multiple running instances".to_string()),
+                }
+            })
+            .collect())
     }
 
     async fn boot_device(&self, name: &str) -> PortResult<()> {
-        let avd = name.to_string();
-        let (adb, emu) = tokio::task::spawn_blocking(move || -> PortResult<(PathBuf, PathBuf)> {
-            let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
-                PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
-            })?;
-            let emu = find_android_tool("emulator", "emulator").ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Unavailable,
-                    "Android SDK emulator is missing",
-                )
-            })?;
-            let names = parse_avd_names(&run_stdout(&emu, &["-list-avds"])?)?;
-            if !names.iter().any(|n| n == &avd) {
-                return Err(PortError::new(PortErrorKind::NotFound, "Unknown AVD"));
+        let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
+        })?;
+        let emu = find_android_tool("emulator", "emulator").ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Android SDK emulator is missing",
+            )
+        })?;
+        let raw_avds = run_stdout_timeout(&emu, &["-list-avds"], ANDROID_COMMAND_TIMEOUT).await?;
+        let names = parse_avd_names(&raw_avds)?;
+        if !names.iter().any(|n| n == name) {
+            return Err(PortError::new(PortErrorKind::NotFound, "Unknown AVD"));
+        }
+        let running = list_running_avds(&adb, ANDROID_COMMAND_TIMEOUT).await?;
+        if match_avd_serial(name, &running)?.is_none() {
+            spawn_detached_emulator(&emu, name)?;
+        }
+
+        // Poll until sys.boot_completed == "1" (up to 180s total, 15s per command).
+        tokio::time::timeout(ANDROID_BOOT_TIMEOUT, async {
+            loop {
+                let running = list_running_avds(&adb, ANDROID_COMMAND_TIMEOUT).await?;
+                if let Some(serial) = match_avd_serial(name, &running)? {
+                    let prop = run_stdout_timeout(
+                        &adb,
+                        &["-s", &serial, "shell", "getprop", "sys.boot_completed"],
+                        ANDROID_COMMAND_TIMEOUT,
+                    )
+                    .await?;
+                    if prop.trim() == "1" {
+                        return Ok(());
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            let running = list_running_avds(&adb)?;
-            if match_avd_serial(&avd, &running)?.is_none() {
-                Command::new(&emu)
-                    .args(["-avd", &avd, "-no-window", "-no-audio"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|e| {
-                        PortError::new(PortErrorKind::Unavailable, format!("launch emulator: {e}"))
-                    })?;
-            }
-            Ok((adb, emu))
         })
         .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-        drop(emu);
-
-        // Poll until sys.boot_completed == "1" (up to 180s).
-        for _ in 0..900 {
-            let adb_c = adb.clone();
-            let avd_c = name.to_string();
-            let ready = tokio::task::spawn_blocking(move || -> PortResult<bool> {
-                let running = list_running_avds(&adb_c)?;
-                let Some(serial) = match_avd_serial(&avd_c, &running)? else {
-                    return Ok(false);
-                };
-                let prop = run_stdout(
-                    &adb_c,
-                    &["-s", &serial, "shell", "getprop", "sys.boot_completed"],
-                )?;
-                Ok(prop.trim() == "1")
-            })
-            .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-            if ready {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-        Err(PortError::new(
-            PortErrorKind::Timeout,
-            "Timed out waiting for Android emulator boot.",
-        ))
+        .map_err(|_| {
+            PortError::new(
+                PortErrorKind::Timeout,
+                "Timed out waiting for Android emulator boot.",
+            )
+        })?
     }
 
     async fn shutdown_device(&self, name: &str) -> PortResult<()> {
-        let avd = name.to_string();
-        let adb = tokio::task::spawn_blocking(move || -> PortResult<Option<(PathBuf, String)>> {
-            let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
-                PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
-            })?;
-            let running = list_running_avds(&adb)?;
-            let Some(serial) = match_avd_serial(&avd, &running)? else {
-                return Ok(None);
-            };
-            if !serial.starts_with("emulator-") {
-                return Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "Refusing to shut down non-emulator target",
-                ));
-            }
-            run_stdout(&adb, &["-s", &serial, "emu", "kill"])?;
-            Ok(Some((adb, serial)))
-        })
-        .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
-
-        let Some((adb, _)) = adb else {
+        let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
+            PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
+        })?;
+        let running = list_running_avds(&adb, ANDROID_COMMAND_TIMEOUT).await?;
+        let Some(serial) = match_avd_serial(name, &running)? else {
             return Ok(());
         };
-        for _ in 0..33 {
-            let adb_c = adb.clone();
-            let avd_c = name.to_string();
-            let gone = tokio::task::spawn_blocking(move || {
-                list_running_avds(&adb_c)
-                    .and_then(|r| match_avd_serial(&avd_c, &r))
-                    .is_ok_and(|s| s.is_none())
-            })
-            .await
-            .unwrap_or(false);
-            if gone {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        if !serial.starts_with("emulator-") {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Refusing to shut down non-emulator target",
+            ));
         }
+        run_stdout_timeout(
+            &adb,
+            &["-s", &serial, "emu", "kill"],
+            ANDROID_COMMAND_TIMEOUT,
+        )
+        .await?;
+
+        drop(
+            tokio::time::timeout(ANDROID_SHUTDOWN_POLL_TIMEOUT, async {
+                loop {
+                    let gone = list_running_avds(&adb, ANDROID_COMMAND_TIMEOUT)
+                        .await
+                        .and_then(|r| match_avd_serial(name, &r))
+                        .is_ok_and(|s| s.is_none());
+                    if gone {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            })
+            .await,
+        );
         Ok(())
     }
 
@@ -331,27 +421,29 @@ impl AndroidEmulatorHostOps for RealAndroidEmulatorHostOps {
         name: &str,
         quality: AndroidQuality,
     ) -> PortResult<AndroidOpenedCapture> {
-        let avd = name.to_string();
-        let (adb, serial) =
-            tokio::task::spawn_blocking(move || -> PortResult<(PathBuf, String)> {
-                let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
-                    PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
-                })?;
-                let running = list_running_avds(&adb)?;
-                let serial = match_avd_serial(&avd, &running)?.ok_or_else(|| {
-                    PortError::new(PortErrorKind::Unavailable, "Selected AVD is not running")
-                })?;
-                Ok((adb, serial))
-            })
-            .await
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        tokio::time::timeout(ANDROID_OPEN_TIMEOUT, async {
+            let adb = find_android_tool("adb", "platform-tools").ok_or_else(|| {
+                PortError::new(PortErrorKind::Unavailable, "Android SDK adb is missing")
+            })?;
+            let running = list_running_avds(&adb, ANDROID_COMMAND_TIMEOUT).await?;
+            let serial = match_avd_serial(name, &running)?.ok_or_else(|| {
+                PortError::new(PortErrorKind::Unavailable, "Selected AVD is not running")
+            })?;
 
-        let session = ScrcpySession::start(adb, scrcpy_jar, serial, quality).await?;
-        let sess_flag = Arc::clone(&session);
-        Ok(AndroidOpenedCapture {
-            backend: session,
-            is_closed: Arc::new(move || sess_flag.is_closed()),
+            let session = ScrcpySession::start(adb, scrcpy_jar, serial, quality).await?;
+            let sess_flag = Arc::clone(&session);
+            Ok(AndroidOpenedCapture {
+                backend: session,
+                is_closed: Arc::new(move || sess_flag.is_closed()),
+            })
         })
+        .await
+        .map_err(|_| {
+            PortError::new(
+                PortErrorKind::Timeout,
+                "Timed out opening Android emulator stream.",
+            )
+        })?
     }
 }
 

@@ -8,15 +8,16 @@ use super::scrcpy::{
 };
 use super::{
     AndroidDeviceInfo, AndroidEmulatorHostOps, AndroidEmulatorManager, AndroidOpenedCapture,
-    match_avd_serial, parse_avd_names,
+    find_android_tool_with_env, match_avd_serial, parse_avd_names, run_stdout_timeout,
 };
 use futures_util::{SinkExt, StreamExt};
-use lody_ports::{PortResult, VirtualClock};
+use lody_ports::{PortErrorKind, PortResult, VirtualClock};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -634,4 +635,178 @@ async fn live_android_emulator_end_to_end_boot_stream_control_and_shutdown() {
         .unwrap();
     assert_eq!(stop["success"], true);
     assert_eq!(stop["preview"]["phase"], "closed");
+}
+
+#[test]
+fn find_android_tool_follows_ts_sdk_precedence_and_checks_path_without_spawning() {
+    let dir = tempfile::tempdir().unwrap();
+    let ext = if cfg!(target_os = "windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let adb_name = format!("adb{ext}");
+    let emu_name = format!("emulator{ext}");
+
+    let android_home = dir.path().join("sdk-home");
+    let android_sdk_root = dir.path().join("sdk-root");
+    let fake_home = dir.path().join("user-home");
+    let fake_local = dir.path().join("local-app-data");
+    let fake_path_dir = dir.path().join("bin-on-path");
+
+    let mk = |p: std::path::PathBuf| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"not-executable-sentinel").unwrap();
+        p
+    };
+
+    let p_home_sdk = mk(android_home.join("platform-tools").join(&adb_name));
+    let p_root_sdk = mk(android_sdk_root.join("platform-tools").join(&adb_name));
+    let p_mac = mk(fake_home
+        .join("Library/Android/sdk/platform-tools")
+        .join(&adb_name));
+    let p_linux = mk(fake_home.join("Android/Sdk/platform-tools").join(&adb_name));
+    let p_win = mk(fake_local
+        .join("Android/Sdk/platform-tools")
+        .join(&adb_name));
+    let p_path = mk(fake_path_dir.join(&adb_name));
+    let p_emu_path = mk(fake_path_dir.join(&emu_name));
+
+    let path_env = fake_path_dir.to_string_lossy().to_string();
+    let ah = android_home.to_string_lossy().to_string();
+    let asr = android_sdk_root.to_string_lossy().to_string();
+    let lad = fake_local.to_string_lossy().to_string();
+
+    // 1. ANDROID_HOME wins over everything else.
+    assert_eq!(
+        find_android_tool_with_env(
+            "adb",
+            "platform-tools",
+            Some(&fake_home),
+            Some(&ah),
+            Some(&asr),
+            Some(&lad),
+            Some(&path_env),
+        ),
+        Some(p_home_sdk)
+    );
+    // 2. ANDROID_SDK_ROOT wins when ANDROID_HOME is unset.
+    assert_eq!(
+        find_android_tool_with_env(
+            "adb",
+            "platform-tools",
+            Some(&fake_home),
+            None,
+            Some(&asr),
+            Some(&lad),
+            Some(&path_env),
+        ),
+        Some(p_root_sdk)
+    );
+    // 3. ~/Library/Android/sdk next.
+    assert_eq!(
+        find_android_tool_with_env(
+            "adb",
+            "platform-tools",
+            Some(&fake_home),
+            None,
+            None,
+            Some(&lad),
+            Some(&path_env),
+        ),
+        Some(p_mac.clone())
+    );
+    std::fs::remove_file(&p_mac).unwrap();
+    // 4. ~/Android/Sdk next.
+    assert_eq!(
+        find_android_tool_with_env(
+            "adb",
+            "platform-tools",
+            Some(&fake_home),
+            None,
+            None,
+            Some(&lad),
+            Some(&path_env),
+        ),
+        Some(p_linux.clone())
+    );
+    std::fs::remove_file(&p_linux).unwrap();
+    // 5. %LOCALAPPDATA%/Android/Sdk next.
+    assert_eq!(
+        find_android_tool_with_env(
+            "adb",
+            "platform-tools",
+            Some(&fake_home),
+            None,
+            None,
+            Some(&lad),
+            Some(&path_env),
+        ),
+        Some(p_win.clone())
+    );
+    std::fs::remove_file(&p_win).unwrap();
+    // 6. PATH file lookup without spawning (sentinel file is non-executable).
+    assert_eq!(
+        find_android_tool_with_env(
+            "adb",
+            "platform-tools",
+            Some(&fake_home),
+            None,
+            None,
+            Some(&lad),
+            Some(&path_env),
+        ),
+        Some(p_path)
+    );
+    assert_eq!(
+        find_android_tool_with_env(
+            "emulator",
+            "emulator",
+            Some(&fake_home),
+            None,
+            None,
+            None,
+            Some(&path_env),
+        ),
+        Some(p_emu_path)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_stdout_timeout_aborts_and_kills_hanging_adb_child() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("adb.pid");
+    let fake_adb = dir.path().join("adb");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 60\n",
+        pid_file.display()
+    );
+    std::fs::write(&fake_adb, script).unwrap();
+    std::fs::set_permissions(&fake_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_stdout_timeout(&fake_adb, &["devices"], Duration::from_millis(250)),
+    )
+    .await
+    .expect("timeout returned too slowly")
+    .expect_err("hanging fake adb must time out");
+    assert_eq!(err.kind, PortErrorKind::Timeout);
+
+    // Confirm the child process was killed (not left running).
+    if let Ok(pid_raw) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = pid_raw.trim().parse::<u32>()
+    {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .is_ok_and(|s| s.success());
+        assert!(
+            !alive,
+            "hanging fake adb child {pid} must be killed on timeout"
+        );
+    }
 }
