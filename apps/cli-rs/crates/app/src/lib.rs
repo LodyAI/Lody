@@ -319,6 +319,9 @@ pub enum AppCommand {
         workspace_id: WorkspaceId,
         session_id: SessionId,
     },
+    DeliverSessionInbox {
+        req: SessionInboxDeliverRequest,
+    },
     ProposeSchedule {
         workspace_id: WorkspaceId,
         invoking_session_id: SessionId,
@@ -492,7 +495,8 @@ impl AppCommand {
             | Self::TerminalInput { .. }
             | Self::TerminalResize { .. }
             | Self::TerminalClose { .. }
-            | Self::TerminalCloseSession { .. } => None,
+            | Self::TerminalCloseSession { .. }
+            | Self::DeliverSessionInbox { .. } => None,
         }
     }
 
@@ -815,6 +819,51 @@ pub struct AttachedWorkspaceView {
     pub active_session_count: usize,
 }
 
+/// Optional provenance metadata attached to an external `/session-inbox-deliver` message.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxDeliverMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_type: Option<String>,
+}
+
+/// Request payload for `POST /session-inbox-deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInboxDeliverRequest {
+    pub source: String,
+    pub session_id: SessionId,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<SessionInboxDeliverMetadata>,
+}
+
+/// Wire-compatible response for `POST /session-inbox-deliver`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SessionInboxDeliverOutcome {
+    Queued {
+        #[serde(rename = "sessionId")]
+        session_id: String,
+        #[serde(rename = "userTurnId")]
+        user_turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deduplicated: Option<bool>,
+    },
+    Retry {
+        reason: String,
+    },
+    Unsubscribe {
+        reason: String,
+    },
+}
+
 /// Projects registered on this machine in a single visible workspace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceProjects {
@@ -894,6 +943,7 @@ pub enum AppResponse {
     SessionArchived {
         session_id: SessionId,
     },
+    SessionInboxDelivered(SessionInboxDeliverOutcome),
     SessionsListed {
         sessions: Vec<SessionMetaSnapshot>,
     },

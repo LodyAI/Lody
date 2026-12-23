@@ -105,6 +105,19 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
+        if matches!(cmd, AppCommand::DeliverSessionInbox { .. }) {
+            self.enforce_command_policy_for_workspace(caller, &cmd)?;
+            let AppCommand::DeliverSessionInbox { req } = cmd else {
+                unreachable!();
+            };
+            let owner_user_id = caller
+                .effective_user_id()
+                .map(|u| u.0.clone())
+                .unwrap_or_default();
+            return Ok(AppResponse::SessionInboxDelivered(
+                self.deliver_session_inbox_blocking(&owner_user_id, req)?,
+            ));
+        }
         self.block_on_sync("tokio runtime unavailable", self.execute_async(caller, cmd))
     }
 

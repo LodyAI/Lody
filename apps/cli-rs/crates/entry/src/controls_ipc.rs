@@ -380,20 +380,20 @@ pub(crate) async fn handle_schedule_control(
 pub(crate) async fn handle_automation_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
-    Json(payload): Json<Value>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
     if let Err(err) = check_token(&headers, &st.token) {
         return err.into_response();
     }
+    let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+        return control_err(StatusCode::BAD_REQUEST, "invalid_request");
+    };
     let req_machine = payload
         .get("machineId")
         .and_then(Value::as_str)
         .unwrap_or("");
     if !req_machine.is_empty() && req_machine != st.machine_id {
-        return error_map::http_json_error(&PortError::with_code(
-            ErrorCode::MachineIdMismatch,
-            "AUTOMATION_MACHINE_MISMATCH",
-        ));
+        return control_err(StatusCode::FORBIDDEN, "AUTOMATION_MACHINE_MISMATCH");
     }
     let Some(ws_str) = payload
         .get("workspaceId")

@@ -1004,6 +1004,58 @@ async fn embedded_agent_subsystem_publishes_daemon_json_control_terminal_and_dat
         "control socket must accept valid daemon.json token, got: {ctrl_resp}"
     );
 
+    // 2b. /automation-control error shape matches TS strict schema (no extra `code` key)
+    let mut auto_ctrl = UnixStream::connect(control_sock)
+        .await
+        .expect("connect control socket for automation-control");
+    let auto_body =
+        r#"{"machineId":"wrong-machine","workspaceId":"local","command":{"type":"list"}}"#;
+    let auto_req = format!(
+        "POST /automation-control HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}: 1\r\n{}: {token}\r\n\r\n{auto_body}",
+        auto_body.len(),
+        lody_entry::ipc::LOCAL_CONTROL_HEADER,
+        lody_entry::ipc::IPC_TOKEN_HEADER
+    );
+    auto_ctrl.write_all(auto_req.as_bytes()).await.unwrap();
+    let mut auto_resp = String::new();
+    auto_ctrl.read_to_string(&mut auto_resp).await.unwrap();
+    assert!(
+        auto_resp.starts_with("HTTP/1.1 403"),
+        "/automation-control machine mismatch must return 403, got: {auto_resp}"
+    );
+    let auto_json: serde_json::Value =
+        serde_json::from_str(auto_resp.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+    assert_eq!(
+        auto_json.as_object().unwrap().keys().collect::<Vec<_>>(),
+        vec!["error", "ok"],
+        "/automation-control error must strictly contain only ok and error: {auto_json}"
+    );
+
+    // 2c. /session-inbox-deliver is mounted on lody-app-server's control socket
+    let mut inbox_ctrl = UnixStream::connect(control_sock)
+        .await
+        .expect("connect control socket for session-inbox-deliver");
+    let inbox_body = r#"{"source":"external","sessionId":"missing-sess","message":"hello"}"#;
+    let inbox_req = format!(
+        "POST /session-inbox-deliver HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}: 1\r\n{}: {token}\r\n\r\n{inbox_body}",
+        inbox_body.len(),
+        lody_entry::ipc::LOCAL_CONTROL_HEADER,
+        lody_entry::ipc::IPC_TOKEN_HEADER
+    );
+    inbox_ctrl.write_all(inbox_req.as_bytes()).await.unwrap();
+    let mut inbox_resp = String::new();
+    inbox_ctrl.read_to_string(&mut inbox_resp).await.unwrap();
+    assert!(
+        inbox_resp.starts_with("HTTP/1.1 200"),
+        "/session-inbox-deliver must return 200, got: {inbox_resp}"
+    );
+    let inbox_json: serde_json::Value =
+        serde_json::from_str(inbox_resp.split("\r\n\r\n").nth(1).unwrap_or("")).unwrap();
+    assert_eq!(
+        inbox_json,
+        serde_json::json!({"status": "unsubscribe", "reason": "session_not_found"})
+    );
+
     // 3. Loro data-plane socket and terminal socket both accept connections
     let dp_stream = UnixStream::connect(data_plane_sock)
         .await
