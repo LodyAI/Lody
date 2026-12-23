@@ -839,9 +839,7 @@ impl CloudCoordinator {
         let became_online = self
             .registration
             .record_presence_success(workspace_id, now_ms);
-        if became_online
-            && let Some(hook) = self.session.workspace_online_hook()
-        {
+        if became_online && let Some(hook) = self.session.workspace_online_hook() {
             hook(WorkspaceId(workspace_id.to_string()));
         }
     }

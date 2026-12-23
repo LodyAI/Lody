@@ -1691,7 +1691,9 @@ fn materialize_skill_group(
         };
         let raw_id = format!("{}/{id_segment}", scanned.dir);
         let name = parsed.name.unwrap_or_else(|| dir_basename.to_string());
-        let display_name = include_display_names.then_some(parsed.display_name).flatten();
+        let display_name = include_display_names
+            .then_some(parsed.display_name)
+            .flatten();
         let symlink_target = if cand.is_symlink {
             cand.real_path
                 .parent()
@@ -2180,13 +2182,9 @@ mod magpie_skills_tests {
         )
         .unwrap();
 
-        let without_dn = list_project_skills(
-            tmp.path(),
-            &[".agents/skills".to_string()],
-            None,
-            false,
-        )
-        .expect("without display names");
+        let without_dn =
+            list_project_skills(tmp.path(), &[".agents/skills".to_string()], None, false)
+                .expect("without display names");
         assert_eq!(without_dn.groups.len(), 1);
         assert_eq!(without_dn.groups[0].skills[0].name, "hello");
         assert_eq!(without_dn.groups[0].skills[0].display_name, None);

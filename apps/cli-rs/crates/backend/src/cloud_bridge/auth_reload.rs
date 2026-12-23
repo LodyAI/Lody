@@ -20,7 +20,7 @@ pub type ReadDaemonUpdateStatusHook =
 pub type RecordUpgradePhaseHook =
     Arc<dyn Fn(&str, &str, &str, Option<String>) -> Result<(), String> + Send + Sync>;
 
-pub type WorkspaceOnlineHook = Arc<dyn Fn(WorkspaceId) + Send + Sync>;
+pub type WorkspaceOnlineHook = Arc<dyn Fn(lody_ports::WorkspaceId) + Send + Sync>;
 
 pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,

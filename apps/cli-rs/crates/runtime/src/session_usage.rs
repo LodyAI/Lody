@@ -768,7 +768,12 @@ impl SessionUsageCoordinator {
                 this.drain_cloud_key(&backend_owned, &ws, &sid, &key).await;
             }
         });
-        let _ = tokio::time::timeout(budget, futures_util::future::join_all(futs)).await;
+        if tokio::time::timeout(budget, futures_util::future::join_all(futs))
+            .await
+            .is_err()
+        {
+            lody_telemetry::tracing::debug!("session_usage.shutdown_flush_timed_out");
+        }
     }
 
     async fn drain_cloud_key(

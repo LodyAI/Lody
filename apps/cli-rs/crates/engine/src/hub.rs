@@ -221,6 +221,8 @@ pub struct LoroEngineHub {
     pub(crate) preview_control_enabled: std::sync::atomic::AtomicBool,
     /// Last recorded disk-full storage write failure (`SQLITE_FULL` / `ENOSPC`).
     pub(crate) storage_write_failure: Mutex<Option<lody_ports::StorageWriteFailureSnapshot>>,
+    /// Injected clock used to timestamp storage write failures without direct `SystemTime::now()`.
+    pub(crate) clock: RwLock<Option<Arc<dyn lody_ports::ClockPort>>>,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -391,6 +393,7 @@ impl LoroEngineHub {
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
             preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
             storage_write_failure: Mutex::new(None),
+            clock: RwLock::new(None),
         }))
     }
 
@@ -425,7 +428,12 @@ impl LoroEngineHub {
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
             preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
             storage_write_failure: Mutex::new(None),
+            clock: RwLock::new(None),
         })
+    }
+
+    pub fn set_clock(&self, clock: Arc<dyn lody_ports::ClockPort>) {
+        *self.clock.write() = Some(clock);
     }
 
     pub fn set_managed_daemon_updates(&self, enabled: bool) {
@@ -617,10 +625,11 @@ impl LoroEngineHub {
 
     pub fn execute(&self, request: ClientRequest) -> PortResult<RpcResult> {
         self.engine.execute(request).map_err(|err| {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
+            let now_ms = self
+                .clock
+                .read()
+                .as_ref()
+                .map_or(0, |clock| clock.now_epoch_ms().as_u64());
             self.observe_repo_error(&err, now_ms);
             map_v2_err(err)
         })
@@ -1824,10 +1833,7 @@ mod managed_daemon_updates_tests {
             &RepoError::Storage("SQLITE_BUSY: database is locked".to_string()),
             1_000,
         );
-        hub.observe_repo_error(
-            &RepoError::Storage("permission denied".to_string()),
-            1_500,
-        );
+        hub.observe_repo_error(&RepoError::Storage("permission denied".to_string()), 1_500);
         assert_eq!(hub.storage_write_failure(), None);
 
         // SQLITE_FULL triggers storage_write_failed.
