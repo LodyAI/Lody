@@ -17,14 +17,27 @@ pub enum ProjectGroupSource {
     Local { repo_id: String, root: PathBuf },
 }
 
+/// Submodule placement within a parent member repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectGroupSubmoduleTarget {
+    /// Parent member directory path relative to the group directory.
+    pub parent_dir: String,
+    /// Submodule path relative to the parent repository.
+    pub submodule_path: String,
+    /// Expected repository URL (canonical local path or GitHub clone URL).
+    pub expected_url: String,
+}
+
 pub struct ProjectGroupCheckout {
     pub source: ProjectGroupSource,
-    /// Single directory name below the group directory.
+    /// Directory path below the group directory (single segment for roots, relative path for submodules).
     pub dir: String,
     /// `None` cuts from the repository's current or default branch.
     pub base: Option<String>,
     /// The branch this session already owns; it must exist and is never recreated.
     pub restore: Option<String>,
+    /// Present when this member is a Git submodule inside another member.
+    pub submodule: Option<ProjectGroupSubmoduleTarget>,
     pub now_ms: i64,
 }
 

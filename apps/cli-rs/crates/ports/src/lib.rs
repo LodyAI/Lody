@@ -213,7 +213,7 @@ pub use operations::{
 };
 pub use project_group::{
     LocalWorktreeBaseNotice, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
-    ProjectGroupSource, ProjectGroupWorktree,
+    ProjectGroupSource, ProjectGroupSubmoduleTarget, ProjectGroupWorktree,
 };
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,

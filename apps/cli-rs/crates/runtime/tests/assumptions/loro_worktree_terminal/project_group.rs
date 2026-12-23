@@ -406,3 +406,84 @@ async fn project_group_runs_member_setup_scripts_and_refreshes_local_base_branch
     );
     started.runtime.shutdown().await;
 }
+
+/// A project group with a Git submodule member checks out the parent first, materializes
+/// the submodule on a session branch pinned to the gitlink commit, diffs edits inside it,
+/// and resumes cleanly after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_group_materializes_and_diffs_git_submodule_member() {
+    let fx = Fixture::new();
+    let (web_root, web) = fx.repository("web");
+    let (api_root, api) = fx.repository("api");
+    let canonical_api = std::fs::canonicalize(&api_root).expect("canonical api");
+    let api_commit = run_git(&api_root, &["rev-parse", "HEAD"]);
+    run_git(
+        &web_root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            canonical_api.to_str().unwrap(),
+            "deps/api",
+        ],
+    );
+    run_git(&web_root, &["commit", "-m", "add api submodule"]);
+
+    fx.create_session(json!({
+        "web": local_member(0, "web", &web),
+        "api": {
+            "o": 1,
+            "src": { "kind": "local", "machineId": MACHINE, "localProjectId": api.0 },
+            "placement": { "kind": "submodule", "parent": "web", "path": "deps/api" },
+            "path": "web/deps/api",
+            "base": "gitlink",
+        },
+    }));
+
+    let first = fx.start();
+    assert_eq!(fx.send(&first.runtime, "turn-1").await, "handled");
+    let dir = fx.group_dir();
+    let sub_dir = dir.join("web/deps/api");
+    let branch = "lody/0a1b2c3d-4e5";
+    assert_eq!(run_git(&sub_dir, &["branch", "--show-current"]), branch);
+    let meta = fx.meta();
+    assert_eq!(meta["projectRun"]["members"]["api"]["branch"], branch);
+    assert_eq!(meta["projectRun"]["members"]["api"]["base"], api_commit);
+    assert_eq!(meta["projectRun"]["members"]["api"]["access"], "worktree");
+
+    std::fs::write(sub_dir.join("sub.txt"), "hello sub\n").expect("write sub");
+    let CodeCollabV3DiffResponse::Ok(page) = fx.diff(&first.runtime, json!({})) else {
+        panic!("expected a diff page");
+    };
+    let page = serde_json::to_value(page).expect("page");
+    let paths: Vec<_> = page["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        paths.contains(&"web/deps/api/sub.txt"),
+        "expected submodule file in diff: {paths:?}"
+    );
+    let detail = fx.diff(
+        &first.runtime,
+        json!({ "path": "web/deps/api/sub.txt", "inlineBudgetBytes": 65536 }),
+    );
+    let detail = serde_json::to_value(detail).expect("detail");
+    assert_eq!(detail["details"][0]["status"], "ok", "{detail}");
+    let patch = detail["details"][0]["inlinePatch"]["blocks"][0]["data"]
+        .as_str()
+        .expect("patch");
+    let patch = base64::engine::general_purpose::STANDARD
+        .decode(patch)
+        .expect("base64");
+    assert!(String::from_utf8_lossy(&patch).contains("+hello sub"));
+
+    first.runtime.shutdown().await;
+    let second = fx.start();
+    assert_eq!(fx.send(&second.runtime, "turn-2").await, "handled");
+    assert_eq!(run_git(&sub_dir, &["branch", "--show-current"]), branch);
+    second.runtime.shutdown().await;
+}

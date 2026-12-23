@@ -10,7 +10,7 @@ use crate::worktree_setup::{ProjectGroupSetupMember, ProjectGroupSetupPlan, Scri
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LocalProjectId, LoroMetaSessionInfo, PortError,
     PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
-    ProjectGroupSource, ProjectGroupWorktree, SessionId, WorkspaceId,
+    ProjectGroupSource, ProjectGroupSubmoduleTarget, ProjectGroupWorktree, SessionId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 
 const PARALLEL_MEMBERS: usize = 4;
 const DEFAULT_BASE: &str = "HEAD";
+const SUBMODULE_BASE: &str = "gitlink";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,6 +134,10 @@ fn is_safe_segment(raw: &str) -> bool {
         && !numbered("lpt")
 }
 
+fn is_safe_rel_path(raw: &str) -> bool {
+    !raw.is_empty() && !raw.starts_with('/') && raw.split('/').all(is_safe_segment)
+}
+
 fn is_member_id(raw: &str) -> bool {
     raw.starts_with(|c: char| c.is_ascii_alphanumeric())
         && raw
@@ -167,6 +172,20 @@ impl ProjectRun {
         let mut dirs = BTreeSet::new();
         let mut sources = BTreeSet::new();
         let mut orders = BTreeSet::new();
+        let has_cycle = |start: &str| {
+            let mut seen = BTreeSet::new();
+            let mut cur = start;
+            while let Some(member) = self.members.get(cur) {
+                if !seen.insert(cur) {
+                    return true;
+                }
+                match &member.placement {
+                    MemberPlacement::Root { .. } => return false,
+                    MemberPlacement::Submodule { parent, .. } => cur = parent.as_str(),
+                }
+            }
+            true
+        };
         let valid = self.members.len() >= 2
             && !self.id.is_empty()
             && self.root.starts_with("project-")
@@ -175,7 +194,14 @@ impl ProjectRun {
             && self.members.iter().all(|(id, member)| {
                 let placed = match &member.placement {
                     MemberPlacement::Root { dir } => is_safe_segment(dir) && member.path == *dir,
-                    MemberPlacement::Submodule { parent, .. } => self.members.contains_key(parent),
+                    MemberPlacement::Submodule { parent, path } => {
+                        is_safe_rel_path(path)
+                            && !has_cycle(id)
+                            && self
+                                .members
+                                .get(parent)
+                                .is_some_and(|p| member.path == format!("{}/{}", p.path, path))
+                    }
                 };
                 is_member_id(id)
                     && placed
@@ -195,15 +221,6 @@ impl ProjectRun {
             });
         if !valid {
             return Err(unavailable("Project group metadata is invalid"));
-        }
-        if self
-            .members
-            .values()
-            .any(|member| matches!(member.placement, MemberPlacement::Submodule { .. }))
-        {
-            return Err(unavailable(
-                "Project groups with submodule members are not supported yet",
-            ));
         }
         Ok(())
     }
@@ -390,7 +407,10 @@ fn session_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 enum MemberTarget {
     Directory(PathBuf),
-    Repository(ProjectGroupSource),
+    Repository {
+        source: ProjectGroupSource,
+        expected_url: String,
+    },
 }
 
 struct Group {
@@ -421,56 +441,108 @@ impl Group {
             });
         }
 
-        let targets = self.resolve_members(&mut run).await?;
+        let targets: HashMap<String, MemberTarget> =
+            self.resolve_members(&mut run).await?.into_iter().collect();
         // Record the chosen copies before the first branch exists, so a retry never picks
         // another copy and leaves that branch behind.
         self.publish(&run).await?;
-        let mut waiting: Vec<_> = targets.into_iter().rev().collect();
+        let mut pending: BTreeSet<String> = targets.keys().cloned().collect();
+        let mut targets = targets;
+        let mut in_flight_parents: BTreeSet<String> = BTreeSet::new();
         let mut running = JoinSet::new();
         let mut failures = Vec::new();
         let mut newly_created = BTreeSet::new();
         let mut base_refresh_notices = Vec::new();
         loop {
-            while running.len() < PARALLEL_MEMBERS
-                && let Some((id, target)) = waiting.pop()
-            {
+            let ready: Vec<String> = pending
+                .iter()
+                .filter(|id| {
+                    let member = &run.members[*id];
+                    match &member.placement {
+                        MemberPlacement::Root { .. } => true,
+                        MemberPlacement::Submodule { parent, .. } => {
+                            !pending.contains(parent) && !in_flight_parents.contains(parent)
+                        }
+                    }
+                })
+                .take(PARALLEL_MEMBERS.saturating_sub(running.len()))
+                .cloned()
+                .collect();
+            for id in ready {
                 let member = run.members[&id].clone();
+                let Some(target) = targets.remove(&id) else {
+                    continue;
+                };
+                let submodule_parent = match &member.placement {
+                    MemberPlacement::Root { .. } => None,
+                    MemberPlacement::Submodule { parent, path } => {
+                        if !in_flight_parents.insert(parent.clone()) {
+                            targets.insert(id, target);
+                            continue;
+                        }
+                        let parent_dir = run.members[parent].path.clone();
+                        Some((parent.clone(), parent_dir, path.clone()))
+                    }
+                };
                 let (port, dir, sid) = (
                     Arc::clone(&self.deps.worktree),
                     dir.clone(),
                     self.session_id.clone(),
                 );
                 let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().0).unwrap_or(i64::MAX);
+                let parent_key = submodule_parent.as_ref().map(|(p, _, _)| p.clone());
                 running.spawn_blocking(move || {
                     let created = match target {
                         MemberTarget::Directory(target) => port
                             .link_project_group_member(&dir, &member.path, &target)
                             .map(|()| None),
-                        MemberTarget::Repository(source) => port
-                            .checkout_project_group_member(
+                        MemberTarget::Repository {
+                            source,
+                            expected_url,
+                        } => {
+                            let submodule =
+                                submodule_parent.map(|(_, parent_dir, submodule_path)| {
+                                    ProjectGroupSubmoduleTarget {
+                                        parent_dir,
+                                        submodule_path,
+                                        expected_url,
+                                    }
+                                });
+                            port.checkout_project_group_member(
                                 &dir,
                                 &sid,
                                 ProjectGroupCheckout {
                                     source,
                                     dir: member.path.clone(),
-                                    base: Some(member.base).filter(|base| base != DEFAULT_BASE),
+                                    base: Some(member.base).filter(|base| {
+                                        base != DEFAULT_BASE && base != SUBMODULE_BASE
+                                    }),
                                     restore: member.branch,
+                                    submodule,
                                     now_ms,
                                 },
                             )
-                            .map(Some),
+                            .map(Some)
+                        }
                     };
-                    (id, member.path, created)
+                    (id, member.path, parent_key, created)
                 });
             }
             // Members already started run to completion even after another one failed.
             let Some(finished) = running.join_next().await else {
+                if !pending.is_empty() && failures.is_empty() {
+                    failures.push("Project group has unresolved member dependencies".to_owned());
+                }
                 break;
             };
-            let (id, path, created) =
+            let (id, path, parent_key, created) =
                 finished.map_err(|_| unavailable("Project group task failed"))?;
+            if let Some(parent) = parent_key {
+                in_flight_parents.remove(&parent);
+            }
             match created {
                 Ok(worktree) => {
+                    pending.remove(&id);
                     if let Some(wt) = &worktree {
                         if !wt.existed {
                             newly_created.insert(id.clone());
@@ -489,7 +561,10 @@ impl Group {
                         failures.push(err.message().to_owned());
                     }
                 }
-                Err(err) => failures.push(format!("{path}: {}", err.message())),
+                Err(err) => {
+                    pending.remove(&id);
+                    failures.push(format!("{path}: {}", err.message()));
+                }
             }
         }
         if failures.is_empty() {
@@ -509,7 +584,11 @@ impl Group {
     /// Whether every member is already there.
     async fn refresh_existing(&self, dir: &Path, run: &mut ProjectRun) -> PortResult<bool> {
         let created = run.members.values().all(|member| match member.access {
-            Some(MemberAccess::Worktree) => member.branch.is_some() && member.base != DEFAULT_BASE,
+            Some(MemberAccess::Worktree) => {
+                member.branch.is_some()
+                    && member.base != DEFAULT_BASE
+                    && member.base != SUBMODULE_BASE
+            }
             // The TypeScript daemon hands "additional" directories to the agent directly.
             // This one reaches them through the link.
             Some(MemberAccess::Link) => true,
@@ -678,18 +757,30 @@ impl Group {
                         });
                     }
                     if found.is_git {
-                        if let Some(name) = repository.or(found.github_repo_full_name) {
-                            member.repo_full_name = Some(name);
-                        }
+                        let expected_url =
+                            if let Some(name) = repository.or(found.github_repo_full_name) {
+                                member.repo_full_name = Some(name.clone());
+                                format!("https://github.com/{name}.git")
+                            } else {
+                                found.root.to_string_lossy().into_owned()
+                            };
                         let repo_id = crate::loro_workdir::ts_local_repo_keys(&found.root)
                             .into_iter()
                             .next()
                             .ok_or_else(|| unavailable("Project group member is unavailable"))?;
-                        MemberTarget::Repository(ProjectGroupSource::Local {
-                            repo_id,
-                            root: found.root,
-                        })
+                        MemberTarget::Repository {
+                            source: ProjectGroupSource::Local {
+                                repo_id,
+                                root: found.root,
+                            },
+                            expected_url,
+                        }
                     } else {
+                        if matches!(member.placement, MemberPlacement::Submodule { .. }) {
+                            return Err(unavailable(
+                                "Non-Git project group members cannot be submodules",
+                            ));
+                        }
                         MemberTarget::Directory(found.root)
                     }
                 }
@@ -715,14 +806,18 @@ impl Group {
                     {
                         return Err(unavailable("GitHub credential repository mismatch"));
                     }
-                    MemberTarget::Repository(ProjectGroupSource::Github {
-                        environment: credential.as_ref().map(github_checkout_environment),
-                        repository,
-                    })
+                    let expected_url = format!("https://github.com/{repository}.git");
+                    MemberTarget::Repository {
+                        source: ProjectGroupSource::Github {
+                            environment: credential.as_ref().map(github_checkout_environment),
+                            repository,
+                        },
+                        expected_url,
+                    }
                 }
                 (None, None) => return Err(unavailable("Project group member is unavailable")),
             };
-            if let (MemberTarget::Repository(_), Some(name)) = (&target, &member.repo_full_name)
+            if let (MemberTarget::Repository { .. }, Some(name)) = (&target, &member.repo_full_name)
                 && !names.insert(name.to_lowercase())
             {
                 return Err(unavailable("Project group contains duplicate repositories"));
@@ -788,8 +883,30 @@ fn build_setup_plan(
     newly_created: &BTreeSet<String>,
     base_refresh_notices: Vec<(String, String)>,
 ) -> ProjectGroupSetupPlan {
-    let members = run
-        .ordered()
+    // Parent repositories must run setup before their submodule children even if a child has a smaller `o`.
+    let ordered = run.ordered();
+    let mut setup_pending: BTreeSet<&str> = ordered.iter().map(|(id, _)| id.as_str()).collect();
+    let mut setup_order = Vec::with_capacity(ordered.len());
+    while !setup_pending.is_empty() {
+        let mut progressed = false;
+        for &(id, member) in &ordered {
+            if !setup_pending.contains(id.as_str()) {
+                continue;
+            }
+            if let MemberPlacement::Submodule { parent, .. } = &member.placement
+                && setup_pending.contains(parent.as_str())
+            {
+                continue;
+            }
+            setup_pending.remove(id.as_str());
+            setup_order.push((id, member));
+            progressed = true;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    let members = setup_order
         .into_iter()
         .filter(|(_, member)| member.is_git())
         .map(|(id, member)| {
