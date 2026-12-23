@@ -115,6 +115,7 @@ const runtimeEntries = {
   'baguette-worker': path.resolve(__dirname, 'src/ios-simulator/baguette-worker.ts'),
   'diff-worker': path.resolve(__dirname, 'src/lib/code-collab/diff-worker.ts'),
   'native-repo-host': path.resolve(__dirname, 'src/native-repo-host-entry.ts'),
+  'sorbet-control': path.resolve(__dirname, 'src/sorbet-control-entry.ts'),
   'file-index-scan-worker': path.resolve(
     __dirname,
     'src/lib/code-collab/file-index-scan-worker.ts'

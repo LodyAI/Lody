@@ -1072,14 +1072,17 @@ impl crate::DaemonRuntime {
                 "local data plane is not attached to runtime",
             )
         })?;
-        let raw = dp
-            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("agent config '{config_id}' not found on machine"),
-                )
-            })?;
+        let raw = match dp.read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)? {
+            Some(v) => v,
+            None => dp
+                .read_provider_config(workspace_id, &self.deps.machine_id.0, config_id)?
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("agent config '{config_id}' not found on machine"),
+                    )
+                })?,
+        };
         let mut cfg = crate::parse_agent_config_record(config_id, &raw);
         let binding = parse_provider_account_binding(&raw)?;
         let Some(data_dir) = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())

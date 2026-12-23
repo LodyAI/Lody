@@ -105,6 +105,7 @@ pub(crate) struct SessionSlot {
     pub state: SessionState,
     pub warm: Option<WarmLoroAgent>,
     pub idle_pump: Option<IdlePumpHandle>,
+    pub subagent_batcher: crate::subagent_batcher::SubagentEventBatcher,
     pub drain_active: bool,
     pub drain_rescan_requested: bool,
     pub doc_repair_requested: bool,
@@ -149,6 +150,7 @@ impl SessionSlot {
             state,
             warm: None,
             idle_pump: None,
+            subagent_batcher: crate::subagent_batcher::SubagentEventBatcher::default(),
             drain_active: false,
             drain_rescan_requested: false,
             doc_repair_requested: false,
@@ -803,7 +805,9 @@ pub(crate) fn translate_running_acp_event(
                 config_options: Value::Array(config_options),
             });
         }
-        AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {}
+        AcpInboundEvent::GoalUpdated { .. }
+        | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::SubagentEvent { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1288,6 +1292,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::SubagentEvent { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }

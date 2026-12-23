@@ -271,44 +271,15 @@ fn unrelated_live_pid_in_runner_state_does_not_block_start_or_get_killed_by_stop
 
 #[test]
 fn daemon_stop_clears_stale_record_and_stops_real_runner_in_backoff() {
-    use lody_entry::{ReleaseSpec, RunnerStateRecord, compute_file_sha256_hex, save_runner_state};
-    use std::os::unix::fs::PermissionsExt;
-
     let temp = tempfile::tempdir().expect("tempdir");
     let guard = DaemonGuard::new(&temp);
     let run_dir = guard.data_dir.join("run");
     std::fs::create_dir_all(&run_dir).expect("create run dir");
 
-    // Child exits 1 immediately so the real runner enters crash backoff (1s, 2s, 4s...).
-    let crash_script = temp.path().join("crash-child.sh");
-    let count_file = temp.path().join("crash-count");
-    std::fs::write(
-        &crash_script,
-        format!(
-            "#!/bin/sh\necho x >> \"{}\"\nexit 1\n",
-            count_file.display()
-        ),
-    )
-    .expect("write crash script");
-    std::fs::set_permissions(&crash_script, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod crash script");
-    let crash_sha = compute_file_sha256_hex(&crash_script).expect("crash script sha256");
-    let release = ReleaseSpec {
-        version: "0.121.0".to_string(),
-        executable_path: crash_script,
-        sha256_hex: crash_sha,
-    };
-    save_runner_state(
-        &guard.data_dir,
-        &RunnerStateRecord {
-            current_release: release.clone(),
-            last_healthy_release: Some(release),
-            pending_upgrade: None,
-            last_outcome: None,
-            supervisor_pid: None,
-        },
-    )
-    .expect("save runner state");
+    // Force the real `lody daemon run` child to exit 1 immediately (EISDIR on `app-server.lock`)
+    // so the real `lody daemon runner` enters crash backoff (1s, 2s, 4s...) without fake scripts.
+    let app_server_lock = guard.data_dir.join("app-server.lock");
+    std::fs::create_dir_all(&app_server_lock).expect("make app-server.lock a directory");
 
     // Spawn a real detached `lody daemon runner` process.
     let mut runner_cmd = Command::new("sh");
@@ -329,11 +300,16 @@ fn daemon_stop_clears_stale_record_and_stops_real_runner_in_backoff() {
         .expect("parse runner pid");
     let _cleanup = KillOnDrop(runner_pid);
 
-    wait_until(
-        "runner holds lock and child crashed once",
-        Duration::from_secs(5),
-        || lody_entry::live_runner_pid(&guard.data_dir) == Some(runner_pid) && count_file.exists(),
+    wait_until("runner holds lock", Duration::from_secs(5), || {
+        lody_entry::live_runner_pid(&guard.data_dir) == Some(runner_pid)
+    });
+    // Wait briefly so the child fails startup and the runner settles into crash backoff.
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        lody_entry::live_runner_pid(&guard.data_dir),
+        Some(runner_pid)
     );
+    assert!(lody_entry::probe_live_daemon(&guard.data_dir).is_none());
 
     // Write a stale `daemon.json` pointing to a dead PID to simulate the crashed child.
     let dead_meta = DaemonRunMetadata {
@@ -485,4 +461,236 @@ fn real_runner_respawns_on_exit_42_and_refreshes_overwritten_binary() {
         Some(expected_sha.as_str())
     );
     assert_eq!(state.supervisor_pid, None);
+}
+
+#[test]
+fn upgrade_replaces_stable_bin_on_apply_leaves_it_on_rollback_and_prunes() {
+    use lody_entry::{
+        PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
+        UpgradeOutcomeKind, compute_file_sha256_hex, execute_managed_upgrade_step,
+        load_runner_state, save_runner_state,
+    };
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let rust_bin_dir = data_dir.join("rust").join("bin");
+    let releases_dir = data_dir.join("rust").join("releases");
+    let old_dir = releases_dir.join("old-release");
+    let new_dir = releases_dir.join("new-release");
+    let bad_dir = releases_dir.join("bad-release");
+    for d in [&rust_bin_dir, &old_dir, &new_dir, &bad_dir] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let stable_bin = rust_bin_dir.join("lody");
+    let real_bin = env!("CARGO_BIN_EXE_lody");
+    std::fs::copy(real_bin, &stable_bin).expect("copy v1 to stable bin");
+    std::fs::set_permissions(&stable_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let old_bin = old_dir.join("lody");
+    std::fs::write(&old_bin, b"#!/bin/sh\nexit 1\n").expect("write old");
+    std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let new_bin = new_dir.join("lody");
+    std::fs::copy(real_bin, &new_bin).expect("copy v2 to releases");
+    std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let bad_bin = bad_dir.join("lody");
+    std::fs::write(&bad_bin, b"#!/bin/sh\nexit 1\n").expect("write bad");
+    std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let v1_sha = compute_file_sha256_hex(&stable_bin).expect("v1 sha");
+    let v2_sha = compute_file_sha256_hex(&new_bin).expect("v2 sha");
+    let bad_sha = compute_file_sha256_hex(&bad_bin).expect("bad sha");
+    let version = env!("CARGO_PKG_VERSION").to_string();
+
+    let v1_spec = ReleaseSpec {
+        version: version.clone(),
+        executable_path: stable_bin.clone(),
+        sha256_hex: v1_sha.clone(),
+    };
+    let mut state = RunnerStateRecord {
+        current_release: v1_spec.clone(),
+        last_healthy_release: Some(v1_spec),
+        pending_upgrade: None,
+        last_outcome: None,
+        supervisor_pid: None,
+    };
+    save_runner_state(&data_dir, &state).expect("seed state");
+
+    let cfg = RunnerLaunchConfig {
+        data_dir: data_dir.clone(),
+        extra_args: Vec::new(),
+        extra_env: vec![
+            ("LODY_DATA_DIR".to_string(), data_dir.display().to_string()),
+            ("HOME".to_string(), temp.path().display().to_string()),
+            ("LODY_MCP_HTTP_DISABLED".to_string(), "1".to_string()),
+            ("LODY_DAEMON_SUPERVISED".to_string(), "1".to_string()),
+            ("LODY_SUPERVISOR_CONTRACT".to_string(), "3".to_string()),
+        ],
+        drain_timeout: Duration::from_secs(5),
+        health_timeout: Duration::from_secs(10),
+        stable_bin_path: Some(stable_bin.clone()),
+        releases_dir: Some(releases_dir.clone()),
+    };
+    let clock = SystemClock::new();
+    let mut child = None;
+
+    // 1. Failing candidate rolls back, leaves stable_bin on v1, and prunes bad release dir.
+    let rollback = execute_managed_upgrade_step(
+        &cfg,
+        &mut state,
+        &mut child,
+        PendingUpgradeOp {
+            operation_id: "op-rollback".to_string(),
+            candidate: ReleaseSpec {
+                version: version.clone(),
+                executable_path: bad_bin,
+                sha256_hex: bad_sha,
+            },
+            switch_policy: SwitchPolicy::Immediate,
+        },
+        &clock,
+    )
+    .expect("rollback step");
+    assert_eq!(rollback.outcome, UpgradeOutcomeKind::RolledBack);
+    assert_eq!(
+        compute_file_sha256_hex(&stable_bin).expect("stable sha after rollback"),
+        v1_sha,
+        "rollback must leave rust/bin/lody untouched"
+    );
+    assert!(!bad_dir.exists(), "failed candidate dir should be pruned");
+
+    // Recreate old/new release dirs now (step 1's rollback pruned unreferenced dirs as expected).
+    std::fs::create_dir_all(&old_dir).expect("mkdir old");
+    std::fs::write(&old_bin, b"#!/bin/sh\nexit 1\n").expect("write old");
+    std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::fs::create_dir_all(&new_dir).expect("mkdir new");
+    std::fs::copy(real_bin, &new_bin).expect("copy v2 to releases");
+    std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    // 2. Healthy candidate applies, atomically replaces stable_bin, and prunes old_dir.
+    let applied = execute_managed_upgrade_step(
+        &cfg,
+        &mut state,
+        &mut child,
+        PendingUpgradeOp {
+            operation_id: "op-apply".to_string(),
+            candidate: ReleaseSpec {
+                version,
+                executable_path: new_bin.clone(),
+                sha256_hex: v2_sha.clone(),
+            },
+            switch_policy: SwitchPolicy::Immediate,
+        },
+        &clock,
+    )
+    .expect("apply step");
+    assert_eq!(applied.outcome, UpgradeOutcomeKind::Applied);
+    assert_eq!(
+        compute_file_sha256_hex(&stable_bin).expect("stable sha after apply"),
+        v2_sha,
+        "healthy upgrade must atomically replace rust/bin/lody"
+    );
+    assert!(new_dir.exists(), "active release dir must be kept");
+    assert!(!old_dir.exists(), "old release dir must be pruned");
+    assert_eq!(
+        load_runner_state(&data_dir)
+            .expect("load state")
+            .expect("state")
+            .current_release
+            .executable_path,
+        new_bin
+    );
+
+    if let Some(mut c) = child.take() {
+        drop(c.kill());
+        drop(c.wait());
+    }
+    let mut stop_cmd = Command::new(&stable_bin);
+    stop_cmd
+        .args(["daemon", "stop"])
+        .env("LODY_DATA_DIR", &data_dir)
+        .env("HOME", temp.path());
+    drop(stop_cmd.status());
+}
+
+#[test]
+fn runner_with_no_pending_upgrade_runs_current_exe_after_reinstall() {
+    use lody_entry::{ReleaseSpec, RunnerStateRecord, load_runner_state, save_runner_state};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let rust_bin_dir = data_dir.join("rust").join("bin");
+    let old_release_dir = data_dir.join("rust").join("releases").join("stale-sha");
+    std::fs::create_dir_all(&rust_bin_dir).expect("bin dir");
+    std::fs::create_dir_all(&old_release_dir).expect("old release dir");
+
+    let installed_bin = rust_bin_dir.join("lody");
+    std::fs::copy(env!("CARGO_BIN_EXE_lody"), &installed_bin).expect("copy lody");
+    std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod");
+
+    // Simulate a previous remote upgrade whose executable lives under rust/releases/<sha>/lody.
+    // If the runner wrongly launched it instead of current_exe, this marker would be created.
+    let marker = temp.path().join("old-release-launched");
+    let old_release_bin = old_release_dir.join("lody");
+    std::fs::write(
+        &old_release_bin,
+        format!("#!/bin/sh\necho ran > \"{}\"\nexit 1\n", marker.display()),
+    )
+    .expect("write old release sentinel");
+    std::fs::set_permissions(&old_release_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod sentinel");
+
+    let stale = ReleaseSpec {
+        version: "0.0.1-stale".to_string(),
+        executable_path: old_release_bin,
+        sha256_hex: "a".repeat(64),
+    };
+    save_runner_state(
+        &data_dir,
+        &RunnerStateRecord {
+            current_release: stale.clone(),
+            last_healthy_release: Some(stale),
+            pending_upgrade: None,
+            last_outcome: None,
+            supervisor_pid: None,
+        },
+    )
+    .expect("seed stale release state");
+
+    let run = |args: &[&str]| {
+        #[allow(clippy::disallowed_methods)]
+        let path_env = std::env::var_os("PATH").unwrap_or_default();
+        let mut cmd = Command::new(&installed_bin);
+        cmd.args(args)
+            .env_clear()
+            .env("PATH", path_env)
+            .env("HOME", temp.path())
+            .env("LODY_DATA_DIR", &data_dir)
+            .env("LODY_MCP_HTTP_DISABLED", "1");
+        cmd.output().expect("run installed lody")
+    };
+
+    let start = run(&["daemon", "start"]);
+    assert!(
+        start.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "runner must run current_exe (rust/bin/lody) when no upgrade is pending"
+    );
+    let state = load_runner_state(&data_dir)
+        .expect("load state")
+        .expect("state exists");
+    assert_eq!(state.current_release.executable_path, installed_bin);
+
+    let stop = run(&["daemon", "stop"]);
+    assert!(stop.status.success());
 }
