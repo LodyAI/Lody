@@ -301,6 +301,32 @@ impl GitHostStore {
             .collect()
     }
 
+    /// Non-secret host list for remote URL recognition; never reads `git-host-credentials.json`.
+    pub fn list_descriptors(
+        &self,
+        force_refresh_discovery: bool,
+    ) -> Vec<lody_ports::GitHostInstanceDescriptor> {
+        let mut descriptors: Vec<lody_ports::GitHostInstanceDescriptor> = self
+            .merge_configured_instances(force_refresh_discovery)
+            .into_iter()
+            .map(|(config, _)| lody_ports::GitHostInstanceDescriptor {
+                id: config.id,
+                kind: config.kind.as_str().to_owned(),
+                base_url: config.base_url,
+                ssh_hosts: config.ssh_hosts.unwrap_or_default(),
+            })
+            .collect();
+        if !descriptors.iter().any(|item| item.id == "github.com") {
+            descriptors.push(lody_ports::GitHostInstanceDescriptor {
+                id: "github.com".to_owned(),
+                kind: GitHostKind::Github.as_str().to_owned(),
+                base_url: super::types::DEFAULT_GITHUB_BASE_URL.to_owned(),
+                ssh_hosts: Vec::new(),
+            });
+        }
+        descriptors
+    }
+
     pub fn list_entries(&self, force_refresh_discovery: bool) -> Vec<StoredGitHostEntry> {
         let tokens = self.read_stored_tokens();
         self.merge_configured_instances(force_refresh_discovery)
@@ -919,4 +945,52 @@ pub fn parse_glab_config_yaml(content: &str) -> Vec<DiscoveredGlabHost> {
         });
     }
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lody_ports::VirtualClock;
+
+    #[test]
+    fn list_descriptors_includes_configured_gitlab_and_builtin_github_without_reading_credentials()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
+        let store = GitHostStore::new(tmp.path().to_path_buf(), clock).with_overrides(
+            BTreeMap::new(),
+            tmp.path().to_path_buf(),
+            true,
+        );
+        let id = derive_git_host_instance_id(GitHostKind::Gitlab, "https://git.corp.internal/gl")
+            .unwrap();
+        let hosts = serde_json::json!({
+            "version": 1,
+            "instances": [{
+                "id": id,
+                "kind": "gitlab",
+                "baseUrl": "https://git.corp.internal/gl",
+                "sshHosts": ["ssh.git.corp.internal"],
+                "authMode": "pat"
+            }]
+        });
+        fs::write(
+            tmp.path().join(CONFIG_FILE_NAME),
+            serde_json::to_string_pretty(&hosts).unwrap(),
+        )
+        .unwrap();
+        // Deliberately write corrupt credentials to prove list_descriptors never touches it.
+        fs::write(tmp.path().join(CREDENTIALS_FILE_NAME), "{not-json").unwrap();
+        let descriptors = store.list_descriptors(false);
+        assert!(
+            descriptors
+                .iter()
+                .any(|d| d.id == "github.com" && d.kind == "github")
+        );
+        assert!(descriptors.iter().any(|d| {
+            d.kind == "gitlab"
+                && d.base_url == "https://git.corp.internal/gl"
+                && d.ssh_hosts == vec!["ssh.git.corp.internal"]
+        }));
+    }
 }

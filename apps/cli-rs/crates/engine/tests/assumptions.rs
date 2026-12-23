@@ -1379,6 +1379,8 @@ fn register_project_upserts_renamed_same_path_and_skips_write_when_unchanged() {
         current_branch: Some("main".to_string()),
         default_branch: Some("main".to_string()),
         github_repo_full_name: Some("LodyAI/Lody".to_string()),
+        remote_repo: None,
+        unmatched_remote_host: None,
     };
     let project_id;
     let canonical_path;

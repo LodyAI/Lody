@@ -809,11 +809,33 @@ pub struct WorktreeLease {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GitHostInstanceDescriptor {
+    pub id: String,
+    pub kind: String,
+    pub base_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRepoRef {
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LocalProjectGitSummary {
     pub git: bool,
     pub current_branch: Option<String>,
     pub default_branch: Option<String>,
     pub github_repo_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_repo: Option<RemoteRepoRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmatched_remote_host: Option<String>,
 }
 
 impl LocalProjectGitSummary {
@@ -823,6 +845,8 @@ impl LocalProjectGitSummary {
             current_branch: None,
             default_branch: None,
             github_repo_full_name: None,
+            remote_repo: None,
+            unmatched_remote_host: None,
         }
     }
 }
@@ -1095,6 +1119,13 @@ pub trait WorktreePort: Send + Sync {
     }
     fn inspect_git_summary(&self, _root: &Path) -> LocalProjectGitSummary {
         LocalProjectGitSummary::non_git()
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        _git_hosts: &[GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        self.inspect_git_summary(root)
     }
     fn probe_local_project_member(&self, _root: &Path) -> ProjectLocalMemberProbe {
         ProjectLocalMemberProbe::non_git()
