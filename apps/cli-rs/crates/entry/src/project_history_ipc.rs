@@ -5,8 +5,17 @@ use lody_app::{
     ApplicationService, PortError, PortErrorKind, PortResult, ProjectHistoryRequest, UserId,
     VerifiedPrincipal, WorkspaceId,
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::sync::Arc;
+
+#[derive(Serialize)]
+struct Reply {
+    ok: bool,
+    #[serde(rename = "type")]
+    kind: Value,
+    result: Value,
+}
 
 fn is_history_request(payload: &Value) -> bool {
     matches!(
@@ -53,7 +62,14 @@ pub(crate) async fn run(
             PortError::new(PortErrorKind::Unavailable, "History import is unavailable.")
         })?;
         let result = history.run(&workspace, &user, &request)?;
-        Ok(json!({ "ok": true, "type": kind, "result": result }))
+        serde_json::to_value(Reply {
+            ok: true,
+            kind,
+            result,
+        })
+        .map_err(|error| {
+            PortError::from_source(PortErrorKind::Internal, "Invalid history reply", error)
+        })
     })
     .await;
     Ok(outcome

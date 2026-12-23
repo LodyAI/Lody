@@ -389,7 +389,6 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectBranchListing": 1,
         "localProjectCreateDirectory": 1,
         "localProjectRemoval": 1,
-        "localProjectHistoryProvider": 1,
         "localProjectFileSearch": 1,
         "localProjectSkillsFingerprint": 1,
         "localFileResources": 1,
@@ -414,6 +413,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
+    caps["localProjectHistoryProvider"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
