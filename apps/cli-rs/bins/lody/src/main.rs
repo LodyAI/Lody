@@ -858,7 +858,7 @@ fn main() -> ExitCode {
             backend,
             remote_sync,
         },
-        cloud_bridge,
+        mut cloud_bridge,
     ) = if matches!(
         plan,
         Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
@@ -1269,6 +1269,15 @@ fn main() -> ExitCode {
                         error = %err.message,
                         "failed to suspend engine storage during daemon shutdown"
                     );
+                }
+                #[cfg(feature = "connected")]
+                {
+                    if let Some(bridge) = cloud_bridge.take() {
+                        bridge.set_e2ee_provider(None);
+                        bridge.set_remote_lifecycle("daemon", None);
+                        drop(bridge);
+                    }
+                    drop(e2ee_bundle);
                 }
                 drop(engine_hub);
                 drop(runtime);

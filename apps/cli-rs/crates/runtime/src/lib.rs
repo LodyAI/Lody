@@ -2426,6 +2426,9 @@ impl DaemonRuntime {
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
         *self.push_sink_slot.write() = None;
+        *self.remote_sync_handle.write() = None;
+        *self.local_e2ee_control.write() = None;
+        *self.data_plane_slot.write() = None;
         self.roost_history.clear_push_sink();
         self.e2ee_gateway.stop_machine_sharing();
         if let Some(runner) = &self.loro_runner {

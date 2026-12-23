@@ -1511,6 +1511,8 @@ mod tests {
         let ctx = || DispatchContext {
             service: Arc::new(PiOnlyService),
             code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };

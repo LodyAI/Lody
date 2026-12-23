@@ -278,7 +278,8 @@ impl CloudCoordinator {
         }
 
         let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
-        let timeout_ms = input.timeout_ms.clamp(1_000, 60_000);
+        let timeout_ms = input.timeout_ms.max(1);
+        let reply_ttl_secs = (timeout_ms / 1_000).saturating_add(300).max(86_400);
         let request_id = format!("proxy-{}", self.ctx.ids.next_uuid());
         let nonce = self.ctx.ids.next_uuid().replace('-', "");
         let reply_stream_id = format!("{}:rpc:res:{nonce}", ws.0);
@@ -382,12 +383,11 @@ impl CloudCoordinator {
             });
         }
 
-        let snap = link
+        let mut snap = link
             .auth
             .current_or_proactive_refresh(self.as_ref())
             .await
             .map_err(|_| PortError::new(PortErrorKind::Unavailable, "remote_rpc_unavailable"))?;
-        let token = snap.token.expose_secret().to_string();
         let convex = self.current_convex();
         let client = convex.http_client();
         let reply_url = durable_stream_url(&snap.gateway_base_url, &reply_stream_id);
@@ -397,9 +397,9 @@ impl CloudCoordinator {
         lody_telemetry::ResultObserveExt::log_debug_if_err(
             client
                 .put(&reply_url)
-                .bearer_auth(&token)
+                .bearer_auth(snap.token.expose_secret())
                 .header("content-type", "application/json")
-                .header("stream-ttl", "300")
+                .header("Stream-TTL", reply_ttl_secs.to_string())
                 .timeout(Duration::from_secs(10))
                 .send()
                 .await,
@@ -408,30 +408,65 @@ impl CloudCoordinator {
         lody_telemetry::ResultObserveExt::log_debug_if_err(
             client
                 .put(&req_url)
-                .bearer_auth(&token)
+                .bearer_auth(snap.token.expose_secret())
                 .header("content-type", "application/json")
                 .timeout(Duration::from_secs(10))
                 .send()
                 .await,
             "session_control.proxy_ensure_req_stream",
         );
-        let post_ok = client
-            .post(&req_url)
-            .bearer_auth(&token)
-            .header("content-type", "application/json")
-            .timeout(Duration::from_secs(10))
-            .json(&envelope)
-            .send()
-            .await
-            .is_ok_and(|r| r.status().is_success());
-        if !post_ok {
-            return if input.verified_session_control {
+
+        let unaccepted_reply = || {
+            if input.verified_session_control {
                 Ok(json!({ "ok": false, "error": "session_control_unconfirmed" }))
             } else {
                 Ok(
                     json!({ "ok": false, "code": "remote_rpc_unavailable", "error": "Failed to send remote machine RPC" }),
                 )
-            };
+            }
+        };
+        let mut post_res = client
+            .post(&req_url)
+            .bearer_auth(snap.token.expose_secret())
+            .header("content-type", "application/json")
+            .timeout(Duration::from_secs(10))
+            .json(&envelope)
+            .send()
+            .await;
+        if let Ok(ref resp) = post_res
+            && resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            && let Ok(fresh) = link
+                .auth
+                .on_gateway_unauthorized(snap.generation, "proxy post 401", self.as_ref())
+                .await
+        {
+            snap = fresh;
+            let retry_req_url = durable_stream_url(&snap.gateway_base_url, &req_stream_id);
+            post_res = client
+                .post(&retry_req_url)
+                .bearer_auth(snap.token.expose_secret())
+                .header("content-type", "application/json")
+                .timeout(Duration::from_secs(10))
+                .json(&envelope)
+                .send()
+                .await;
+        }
+        match post_res {
+            Ok(resp) if resp.status().is_success() => {
+                link.auth.mark_auth_healthy(snap.generation);
+            }
+            Ok(_) => return unaccepted_reply(),
+            Err(err) if err.is_connect() => return unaccepted_reply(),
+            Err(err) => {
+                // Connection dropped or timed out after connect: the gateway may have already
+                // appended the request. Keep polling the reply stream rather than returning
+                // `remote_rpc_unavailable`, which would cause the caller to resend.
+                lody_telemetry::tracing::debug!(
+                    error = %err,
+                    request_id = %request_id,
+                    "proxy append outcome ambiguous; polling reply stream until deadline"
+                );
+            }
         }
 
         // Poll reply stream until matching id arrives or deadline expires.
@@ -442,17 +477,44 @@ impl CloudCoordinator {
             if elapsed >= timeout_ms {
                 break;
             }
+            if let Ok(fresh) = link.auth.current_or_proactive_refresh(self.as_ref()).await {
+                snap = fresh;
+            }
             let remaining =
                 Duration::from_millis(timeout_ms - elapsed).min(Duration::from_secs(10));
-            let poll_url = format!("{reply_url}?offset={offset}&live=long-poll");
+            let poll_reply_url = durable_stream_url(&snap.gateway_base_url, &reply_stream_id);
+            let poll_url = format!("{poll_reply_url}?offset={offset}&live=long-poll");
             let resp = match client
                 .get(&poll_url)
-                .bearer_auth(&token)
+                .bearer_auth(snap.token.expose_secret())
                 .timeout(remaining + Duration::from_secs(2))
                 .send()
                 .await
             {
-                Ok(r) if r.status().is_success() => r,
+                Ok(r) if r.status().is_success() => {
+                    link.auth.mark_auth_healthy(snap.generation);
+                    r
+                }
+                Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                    match link
+                        .auth
+                        .on_gateway_unauthorized(
+                            snap.generation,
+                            "proxy reply poll 401",
+                            self.as_ref(),
+                        )
+                        .await
+                    {
+                        Ok(fresh) => {
+                            snap = fresh;
+                            continue;
+                        }
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            continue;
+                        }
+                    }
+                }
                 _ => {
                     tokio::time::sleep(Duration::from_millis(150)).await;
                     continue;
@@ -478,14 +540,27 @@ impl CloudCoordinator {
                             if let Some(result) = msg.get("result") {
                                 return Ok(json!({ "ok": true, "result": result }));
                             }
-                            let err_msg = msg["error"]["message"]
+                            let err_obj = &msg["error"];
+                            let err_msg = err_obj["message"]
                                 .as_str()
                                 .unwrap_or("Remote machine RPC failed");
-                            return if input.verified_session_control {
-                                Ok(json!({ "ok": false, "error": "session_control_unconfirmed" }))
-                            } else {
-                                Ok(json!({ "ok": false, "error": err_msg }))
-                            };
+                            if input.verified_session_control {
+                                return Ok(
+                                    json!({ "ok": false, "error": "session_control_unconfirmed" }),
+                                );
+                            }
+                            let mut out = json!({ "ok": false, "error": err_msg });
+                            if let Some(code_val) = err_obj.get("code") {
+                                if let Some(code_str) = code_val.as_str() {
+                                    out["code"] = Value::String(code_str.to_string());
+                                } else if let Some(code_num) = code_val.as_i64() {
+                                    out["code"] = Value::String(code_num.to_string());
+                                }
+                            }
+                            if let Some(data) = err_obj.get("data").filter(|v| !v.is_null()) {
+                                out["data"] = data.clone();
+                            }
+                            return Ok(out);
                         }
                     }
                 }
@@ -773,5 +848,495 @@ mod proxy_tests {
 
         root_cancel.cancel();
         server.abort();
+    }
+
+    fn build_proxy_test_coord(
+        auth_origin: &str,
+        gateway_base_url: &str,
+        now_ms: u64,
+    ) -> (Arc<CloudCoordinator>, CancellationToken) {
+        let cfg = CloudSessionConfig {
+            auth_base_url: auth_origin.to_string(),
+            convex_base_url: auth_origin.to_string(),
+            api_base_url: gateway_base_url.to_string(),
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token: "tok_proxy".to_string(),
+                user_id: Some("u_owner".to_string()),
+                machine_id: Some("m_src".to_string()),
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let sync_port: Arc<dyn DataPlaneSyncPort> = Arc::new(ProxySyncPort);
+        let clock = Arc::new(VirtualClock::new(now_ms));
+        let notifier: RoomChangedNotifier = Arc::new(|_, _| {});
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
+        let streams = StreamsHttpClient::new(&cfg.network).unwrap();
+        let root_cancel = CancellationToken::new();
+        let roost = Arc::new(
+            RoostTransportCoordinator::new(
+                Arc::clone(&sync_port),
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                notifier.clone(),
+                Arc::new(NoopSink),
+                streams.clone(),
+                &cfg.network,
+                Arc::clone(&convex),
+                "m_src".to_string(),
+            )
+            .unwrap(),
+        );
+        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
+        let link = WorkspaceCloudLink::new(
+            "ws_plain",
+            TokenSnapshot {
+                token: SecretString::new("tok_gw".to_string()),
+                gateway_base_url: gateway_base_url.to_string(),
+                generation: 1,
+                exp_ms: now_ms.saturating_add(3_600_000),
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            &root_cancel,
+        );
+        let mut links = BTreeMap::new();
+        links.insert("ws_plain".to_string(), link);
+        let coord = Arc::new(CloudCoordinator {
+            ctx: RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
+                session_control: None,
+                preview_control: None,
+                provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
+                data_dir: PathBuf::from("/nonexistent-proxy-test"),
+                machine_id: "m_src".to_string(),
+                default_machine_name: "Src".to_string(),
+                cli_version: "0.1.0".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: "u_owner".to_string(),
+                    machine_name: None,
+                    workspaces: Vec::new(),
+                },
+                sync_port,
+                local_push_sink: Arc::new(NoopSink),
+                room_changed_notifier: notifier,
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            session: CloudSessionRuntime::new(
+                convex,
+                cfg,
+                None,
+                None,
+                PathBuf::from("/nonexistent-proxy-test"),
+            ),
+            streams,
+            roost,
+            monitor: CloudMachineMonitor::new(
+                "m_src".to_string(),
+                None,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
+            ),
+            presence_instance_id: "inst_src".to_string(),
+            root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
+            cloud_user_id: Mutex::new("u_owner".to_string()),
+            workspace_links: Mutex::new(links),
+            sync_machines: Mutex::new(BTreeMap::new()),
+            rooms: Mutex::new(BTreeMap::new()),
+            synced_schedules: Mutex::new(BTreeSet::new()),
+            room_sync_generations: Mutex::new(BTreeMap::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
+            session_watchers: Mutex::new(BTreeMap::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
+            bootstrap_inflight: Mutex::new(BTreeSet::new()),
+            known_cloud_workspaces: Mutex::new(BTreeMap::new()),
+            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+            active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
+            registration_wakeup_tx,
+            _registration_wakeup_rx,
+            catalog_wakeup_tx,
+            _catalog_wakeup_rx,
+            link_ready_tx,
+            _link_ready_rx,
+        });
+        (coord, root_cancel)
+    }
+
+    #[tokio::test]
+    async fn proxy_remote_machine_rpc_honours_long_deadline_ttl_and_refreshes_401_during_poll() {
+        use axum::http::HeaderMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let now_ms = 1_800_000_000_000_u64;
+        let requested_timeout_ms = 720_000_u64; // 12 minutes
+        let reply_ttl = Arc::new(Mutex::new(None::<u64>));
+        let sent_env = Arc::new(Mutex::new(None::<Value>));
+        let refresh_hits = Arc::new(AtomicUsize::new(0));
+
+        let ttl_srv = Arc::clone(&reply_ttl);
+        let env_srv = Arc::clone(&sent_env);
+        let refresh_srv = Arc::clone(&refresh_hits);
+
+        let app = Router::new()
+            .route(
+                "/api/loro-streams/token",
+                post(move || {
+                    let refresh_srv = Arc::clone(&refresh_srv);
+                    async move {
+                        refresh_srv.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({
+                            "token": "tok_gw_refreshed",
+                            "expiresIn": 3600,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/gw/ds/lody/{*path}",
+                put({
+                    let ttl_srv = Arc::clone(&ttl_srv);
+                    move |axum::extract::Path(path): axum::extract::Path<String>,
+                          headers: HeaderMap| {
+                        let ttl_srv = Arc::clone(&ttl_srv);
+                        async move {
+                            if path.contains(":rpc:res:") {
+                                let ttl = headers
+                                    .get("stream-ttl")
+                                    .and_then(|v| v.to_str().ok())
+                                    .and_then(|s| s.parse::<u64>().ok());
+                                *ttl_srv.lock() = ttl;
+                            }
+                            StatusCode::OK
+                        }
+                    }
+                })
+                .post({
+                    let env_srv = Arc::clone(&env_srv);
+                    move |Json(body): Json<Value>| {
+                        let env_srv = Arc::clone(&env_srv);
+                        async move {
+                            *env_srv.lock() = Some(body);
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                })
+                .get({
+                    let env_srv = Arc::clone(&env_srv);
+                    move |headers: HeaderMap| {
+                        let env_srv = Arc::clone(&env_srv);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if auth != "Bearer tok_gw_refreshed" {
+                                return (
+                                    StatusCode::UNAUTHORIZED,
+                                    [("stream-next-offset", "0")],
+                                    String::new(),
+                                );
+                            }
+                            let id = env_srv
+                                .lock()
+                                .as_ref()
+                                .and_then(|v| v["id"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let reply = json!([{
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "ok": true, "longCall": true }
+                            }]);
+                            (
+                                StatusCode::OK,
+                                [("stream-next-offset", "1")],
+                                reply.to_string(),
+                            )
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let (coord, root_cancel) = build_proxy_test_coord(&origin, &format!("{origin}/gw"), now_ms);
+        let out = tokio::time::timeout(
+            Duration::from_secs(5),
+            coord.proxy_remote_machine_rpc(RemoteMachineRpcProxyInput {
+                workspace_id: "ws_plain".to_string(),
+                target_machine_id: "m_target".to_string(),
+                requester_user_id: "u_owner".to_string(),
+                verified_session_control: false,
+                method: "local-project/control".to_string(),
+                params: json!({ "request": { "type": "status" } }),
+                timeout_ms: requested_timeout_ms,
+            }),
+        )
+        .await
+        .expect("proxy must refresh on 401 and finish promptly instead of spinning until timeout")
+        .unwrap();
+
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["result"]["longCall"], true);
+        assert_eq!(refresh_hits.load(Ordering::SeqCst), 1);
+        let env = sent_env.lock().clone().expect("envelope sent");
+        assert_eq!(
+            env["expiresAt"].as_u64(),
+            Some(now_ms + requested_timeout_ms),
+            "caller deadline must not be clamped to 60s"
+        );
+        let ttl = reply_ttl.lock().expect("reply stream TTL header");
+        assert!(
+            ttl >= 86_400 && ttl > requested_timeout_ms / 1_000,
+            "reply stream TTL ({ttl}s) must outlive long RPC calls"
+        );
+
+        root_cancel.cancel();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_remote_machine_rpc_preserves_remote_error_code_and_data() {
+        let sent_env = Arc::new(Mutex::new(None::<Value>));
+        let env_srv = Arc::clone(&sent_env);
+        let app = Router::new().route(
+            "/gw/ds/lody/{*path}",
+            put(|| async { StatusCode::OK })
+                .post({
+                    let env_srv = Arc::clone(&env_srv);
+                    move |Json(body): Json<Value>| {
+                        let env_srv = Arc::clone(&env_srv);
+                        async move {
+                            *env_srv.lock() = Some(body);
+                            StatusCode::NO_CONTENT
+                        }
+                    }
+                })
+                .get({
+                    let env_srv = Arc::clone(&env_srv);
+                    move || {
+                        let env_srv = Arc::clone(&env_srv);
+                        async move {
+                            let id = env_srv
+                                .lock()
+                                .as_ref()
+                                .and_then(|v| v["id"].as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let reply = json!([{
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": "permission_denied",
+                                    "message": "owner authority required",
+                                    "data": { "reason": "owner_only", "retryable": false }
+                                }
+                            }]);
+                            (
+                                StatusCode::OK,
+                                [("stream-next-offset", "1")],
+                                reply.to_string(),
+                            )
+                        }
+                    }
+                }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let (coord, root_cancel) =
+            build_proxy_test_coord(&origin, &format!("{origin}/gw"), 1_800_000_000_000);
+        let out = coord
+            .proxy_remote_machine_rpc(RemoteMachineRpcProxyInput {
+                workspace_id: "ws_plain".to_string(),
+                target_machine_id: "m_target".to_string(),
+                requester_user_id: "u_owner".to_string(),
+                verified_session_control: false,
+                method: "machine/pi-extensions".to_string(),
+                params: json!({}),
+                timeout_ms: 5_000,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["error"], "owner authority required");
+        assert_eq!(out["code"], "permission_denied");
+        assert_eq!(
+            out["data"],
+            json!({ "reason": "owner_only", "retryable": false })
+        );
+
+        root_cancel.cancel();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_remote_machine_rpc_polls_after_ambiguous_post_drop_and_only_falls_back_when_unaccepted()
+     {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Part A: POST body reaches the server, which drops the socket before sending an HTTP
+        // status line. Proxy must NOT return `remote_rpc_unavailable`; it must keep polling and
+        // receive the reply that the remote machine posted.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let captured_id = Arc::new(Mutex::new(None::<String>));
+        let cap_srv = Arc::clone(&captured_id);
+        let raw_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap_srv = Arc::clone(&cap_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("PUT ") {
+                        drop(
+                            sock.write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await,
+                        );
+                    } else if req.starts_with("POST ") {
+                        if let Some((_, body)) = req.split_once("\r\n\r\n")
+                            && let Ok(val) = serde_json::from_str::<Value>(body)
+                            && let Some(id) = val.get("id").and_then(Value::as_str)
+                        {
+                            *cap_srv.lock() = Some(id.to_string());
+                        }
+                        // Drop the connection abruptly without writing a response!
+                        drop(sock);
+                    } else if req.starts_with("GET ") {
+                        let id = cap_srv.lock().clone().unwrap_or_default();
+                        let body = json!([{
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "appliedOnce": true }
+                        }])
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nstream-next-offset: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        drop(sock.write_all(resp.as_bytes()).await);
+                    }
+                });
+            }
+        });
+
+        let (coord, root_cancel) =
+            build_proxy_test_coord(&origin, &format!("{origin}/gw"), 1_800_000_000_000);
+        let out = coord
+            .proxy_remote_machine_rpc(RemoteMachineRpcProxyInput {
+                workspace_id: "ws_plain".to_string(),
+                target_machine_id: "m_target".to_string(),
+                requester_user_id: "u_owner".to_string(),
+                verified_session_control: false,
+                method: "local-project/control".to_string(),
+                params: json!({ "request": { "type": "create" } }),
+                timeout_ms: 5_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            out["ok"], true,
+            "dropped response after POST must continue polling rather than returning remote_rpc_unavailable: {out}"
+        );
+        assert_eq!(out["result"]["appliedOnce"], true);
+        root_cancel.cancel();
+        raw_server.abort();
+
+        // Part B: Explicit non-success HTTP status (503) means certainly not accepted ->
+        // return `remote_rpc_unavailable` immediately without polling.
+        let poll_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_srv = Arc::clone(&poll_hits);
+        let app_503 = Router::new().route(
+            "/gw/ds/lody/{*path}",
+            put(|| async { StatusCode::OK })
+                .post(|| async { StatusCode::SERVICE_UNAVAILABLE })
+                .get(move || {
+                    let poll_srv = Arc::clone(&poll_srv);
+                    async move {
+                        poll_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (StatusCode::OK, [("stream-next-offset", "1")], "[]")
+                    }
+                }),
+        );
+        let listener_503 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_503 = format!("http://{}", listener_503.local_addr().unwrap());
+        let server_503 = tokio::spawn(async move {
+            drop(axum::serve(listener_503, app_503).await);
+        });
+        let (coord_503, cancel_503) =
+            build_proxy_test_coord(&origin_503, &format!("{origin_503}/gw"), 1_800_000_000_000);
+        let out_503 = coord_503
+            .proxy_remote_machine_rpc(RemoteMachineRpcProxyInput {
+                workspace_id: "ws_plain".to_string(),
+                target_machine_id: "m_target".to_string(),
+                requester_user_id: "u_owner".to_string(),
+                verified_session_control: false,
+                method: "local-project/control".to_string(),
+                params: json!({ "request": { "type": "create" } }),
+                timeout_ms: 5_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out_503["ok"], false);
+        assert_eq!(out_503["code"], "remote_rpc_unavailable");
+        assert_eq!(
+            poll_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "explicit 503 must not poll"
+        );
+        cancel_503.cancel();
+        server_503.abort();
+
+        // Part C: TCP connect refused means certainly not accepted -> `remote_rpc_unavailable`.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let closed_origin = format!("http://{closed_addr}");
+        let (coord_closed, cancel_closed) = build_proxy_test_coord(
+            &closed_origin,
+            &format!("{closed_origin}/gw"),
+            1_800_000_000_000,
+        );
+        let out_closed = coord_closed
+            .proxy_remote_machine_rpc(RemoteMachineRpcProxyInput {
+                workspace_id: "ws_plain".to_string(),
+                target_machine_id: "m_target".to_string(),
+                requester_user_id: "u_owner".to_string(),
+                verified_session_control: false,
+                method: "local-project/control".to_string(),
+                params: json!({ "request": { "type": "create" } }),
+                timeout_ms: 5_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(out_closed["ok"], false);
+        assert_eq!(out_closed["code"], "remote_rpc_unavailable");
+        cancel_closed.cancel();
     }
 }
