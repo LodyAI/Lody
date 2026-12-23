@@ -402,6 +402,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpCapabilityRefreshCache": 1,
         "acpModelOptionsRead": 1,
         "acpProtocolAuthentication": 2,
+        "acpAuthenticationInteractions": 2,
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
         "gitHostControl": 1,
@@ -2977,6 +2978,8 @@ mod tests {
     fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(caps["sessionAgentSwitch"], 1);
+        // Settings disables every key and form sign-in without this.
+        assert_eq!(caps["acpAuthenticationInteractions"], 2);
         assert_eq!(caps["sessionTitleRegeneration"], 1);
         assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
         assert_eq!(
@@ -2986,7 +2989,6 @@ mod tests {
         // Never advertise capabilities that the Rust daemon does not serve.
         assert_eq!(caps["machineIdentityRestore"], 1);
         assert_eq!(caps.get("managedDaemonUpdates"), None);
-        assert_eq!(caps.get("acpAuthenticationInteractions"), None);
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["piExtensions"], 1);
