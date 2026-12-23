@@ -45,7 +45,7 @@ const styles = stylex.create({
     display: 'flex',
     flexShrink: 0,
     alignItems: 'center',
-    gap: space[3],
+    gap: space[2],
     width: '100%',
     height: 'calc(52px + var(--safe-area-top))',
     paddingTop: 'var(--safe-area-top)',
@@ -59,19 +59,12 @@ const styles = stylex.create({
   sidebarToggle: { marginInlineStart: '-4px' },
   /* Align the leading 28px icon button's 16px glyph edge onto the page's
      gutter rail (6px inset per side) when no sidebar controls precede it. */
-  leadingActionFlush: { marginInlineStart: '-6px' },
-  navGroup: {
+  leadingAction: {
     display: 'flex',
     alignItems: 'center',
-    gap: space[1.5],
     flexShrink: 0,
   },
-  divider: {
-    width: '1px',
-    height: '14px',
-    flexShrink: 0,
-    backgroundColor: colors.separator,
-  },
+  leadingActionFlush: { marginInlineStart: '-6px' },
   glyph: { width: '16px', height: '16px' },
   glyphSmall: { width: '14px', height: '14px' },
   selectedCount: {
@@ -198,7 +191,7 @@ export function WebArchiveScreen({
             <>
               <div
                 {...stylex.props(
-                  styles.navGroup,
+                  styles.leadingAction,
                   !isLeftSidebarHidden && styles.leadingActionFlush
                 )}
               >
@@ -213,7 +206,6 @@ export function WebArchiveScreen({
                 >
                   <X {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
                 </Button>
-                <span aria-hidden="true" {...stylex.props(styles.divider)} />
               </div>
               <span {...stylex.props(styles.selectedCount)}>
                 {t('archive.multiSelect.selected', '{{count}} selected', {
@@ -252,7 +244,7 @@ export function WebArchiveScreen({
               {onBack ? (
                 <div
                   {...stylex.props(
-                    styles.navGroup,
+                    styles.leadingAction,
                     !isLeftSidebarHidden && styles.leadingActionFlush
                   )}
                 >
@@ -271,7 +263,6 @@ export function WebArchiveScreen({
                       aria-hidden="true"
                     />
                   </Button>
-                  <span aria-hidden="true" {...stylex.props(styles.divider)} />
                 </div>
               ) : null}
               <h1 {...stylex.props(styles.title)}>{t('archive.title', 'Archive')}</h1>

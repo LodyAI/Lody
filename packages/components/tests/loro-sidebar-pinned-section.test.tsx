@@ -1790,7 +1790,7 @@ describe('LoroSidebar pinned section', () => {
       expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
     });
 
-    it('mounts the active Archive icon and hover-reveal back arrow inside one stack and exits Archive on click', () => {
+    it('keeps the footer Archive icon steadily selected without a hover back arrow and exits Archive on click', () => {
       const onHomeClicked = vi.fn();
       renderSidebar({ activeNav: 'archive', onHomeClicked });
 
@@ -1798,10 +1798,8 @@ describe('LoroSidebar pinned section', () => {
         'button[aria-current="page"][aria-label="Leave Archive"]'
       );
       expect(archiveButton).not.toBeNull();
-      // Both stacked glyphs are mounted for smooth CSS opacity/transform crossfade on hover/focus.
-      const glyphs = Array.from(archiveButton?.querySelectorAll('svg') ?? []);
-      expect(glyphs).toHaveLength(2);
-      expect(glyphs.every((svg) => svg.getAttribute('aria-hidden') === 'true')).toBe(true);
+      // Only the steady Archive icon renders inside the active button (no hover swap arrow).
+      expect(archiveButton?.querySelectorAll('svg')).toHaveLength(1);
 
       flushSync(() => {
         archiveButton?.click();
