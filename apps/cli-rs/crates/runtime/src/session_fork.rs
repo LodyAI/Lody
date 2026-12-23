@@ -648,6 +648,14 @@ impl RuntimeSessionFork {
     ) -> ForkStep<lody_ports::WorktreeLease> {
         use SessionForkErrorCode as E;
         let not_capable = |msg: &str| ForkFailure::new(E::SourceProjectNotWorktreeCapable, msg);
+        if source_fields
+            .get("projectRun")
+            .is_some_and(|run| !run.is_null())
+        {
+            return Err(not_capable(
+                "Project group sessions cannot be forked into a new worktree.",
+            ));
+        }
         let Some(project) = source_fields.get("project").and_then(Value::as_object) else {
             return Err(not_capable(
                 "This session is not attached to a Git worktree-capable project.",

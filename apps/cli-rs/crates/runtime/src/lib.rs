@@ -52,6 +52,7 @@ mod plugin_worker;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;
+mod project_group;
 mod project_ops;
 pub mod pty;
 mod remote_read_sync;

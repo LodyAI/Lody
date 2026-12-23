@@ -2265,3 +2265,7 @@ async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful
         rt_2.shutdown().await;
     }
 }
+
+#[cfg(unix)]
+#[path = "loro_worktree_terminal/project_group.rs"]
+mod project_group;

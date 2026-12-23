@@ -17,6 +17,7 @@ pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod operations;
+pub mod project_group;
 pub mod project_history;
 pub mod session_fork;
 pub mod session_history;
@@ -203,6 +204,10 @@ pub use operations::{
     OperationItemError, OperationItemRecord, OperationItemStatus, OperationKind, OperationState,
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
+};
+pub use project_group::{
+    ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupSource,
+    ProjectGroupWorktree,
 };
 pub use project_history::{
     ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,

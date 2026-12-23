@@ -831,7 +831,7 @@ impl RuntimeCodeCollabRpc {
             Err(err) => return Ok(serde_json::to_value(err).unwrap_or(Value::Null)),
         };
         let scope = p.scope.unwrap_or(session.default_scope);
-        let base = match files.resolve_diff_base(&session.root, scope) {
+        let base = match session.diff_root().resolve_base(files, scope) {
             Ok(base) => base,
             Err(reason) => {
                 return Ok(json!({
@@ -841,12 +841,7 @@ impl RuntimeCodeCollabRpc {
                 }));
             }
         };
-        let old_read = match files.read_git_base_file(
-            &session.root,
-            &base,
-            &rel,
-            CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-        ) {
+        let old_read = match session.diff_root().read_base_file(files, &base, &rel) {
             Ok(r) => r,
             Err(err) => return Ok(serde_json::to_value(err).unwrap_or(Value::Null)),
         };
@@ -910,7 +905,7 @@ impl RuntimeCodeCollabRpc {
             Err(err) => return Ok(serde_json::to_value(err).unwrap_or(Value::Null)),
         };
         let scope = p.scope.unwrap_or(session.default_scope);
-        let base = match files.resolve_diff_base(&session.root, scope) {
+        let base = match session.diff_root().resolve_base(files, scope) {
             Ok(base) => base,
             Err(reason) => {
                 return Ok(json!({
@@ -919,7 +914,7 @@ impl RuntimeCodeCollabRpc {
                 }));
             }
         };
-        let mut changed = match files.list_changes(&session.root, scope) {
+        let mut changed = match session.diff_root().list_changes(files, scope) {
             Ok(set) => set.paths,
             Err(reason) => {
                 return Ok(json!({
@@ -949,12 +944,7 @@ impl RuntimeCodeCollabRpc {
                 }));
                 continue;
             }
-            let Ok(old_read) = files.read_git_base_file(
-                &session.root,
-                &base,
-                &item.path,
-                CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-            ) else {
+            let Ok(old_read) = session.diff_root().read_base_file(files, &base, &item.path) else {
                 entries.push(json!({
                     "status": "deferred",
                     "path": item.path,

@@ -8,6 +8,9 @@ use crate::code_collab::{
 use crate::effects::ClockPort;
 use crate::error::{PortError, PortErrorKind, PortResult};
 use crate::identity::{LocalProjectId, SessionId, WorkspaceId};
+use crate::project_group::{
+    ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupWorktree,
+};
 use crate::session_title_goal::{AcpGoalCapability, AcpGoalControlResult, AcpGoalUpdate};
 use crate::storage::{
     AutomationEvidenceEntry, AutomationMatchResult, AutomationReadObservation, DiffStorePort,
@@ -1174,6 +1177,44 @@ pub trait WorktreePort: Send + Sync {
         _restore: Option<&str>,
     ) -> PortResult<WorktreeLease> {
         Err(PortError::capability_unavailable("gitlabCheckout"))
+    }
+    /// The real path of a group session's directory, or `None` when it does not exist and
+    /// `create` is false. A path that resolves outside its storage root is refused.
+    fn project_group_dir(
+        &self,
+        _group_root: &str,
+        _session: &SessionId,
+        _create: bool,
+    ) -> PortResult<Option<PathBuf>> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    fn resolve_project_group_local_root(&self, _root: &Path) -> PortResult<ProjectGroupLocalRoot> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    fn inspect_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _dir: &str,
+    ) -> PortResult<ProjectGroupMemberState> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Reuses an existing checkout as it is. Never deletes a branch or a user's file.
+    fn checkout_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _session: &SessionId,
+        _checkout: ProjectGroupCheckout,
+    ) -> PortResult<ProjectGroupWorktree> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Links a member that is not a repository; a real entry of that name is kept and refused.
+    fn link_project_group_member(
+        &self,
+        _group_dir: &Path,
+        _dir: &str,
+        _target: &Path,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable("multiRepoProject"))
     }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
