@@ -1846,6 +1846,16 @@ pub trait ApplicationService: Send + Sync {
         }
     }
 
+    /// Lists local builtin DeepSeek Harness (`deepseek`) agent configs across mounted workspaces
+    /// for `machine/dsh-providers`, returning `(id, name)` sorted by name then id.
+    fn list_dsh_providers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
     /// Handles extended Code Collab and File Preview v3 RPCs (`file/list-dir`, `file/preview`,
     /// `file/download-chunk`, `code-collab/open-{current,all-changes,turn}-diff`).
     fn code_collab_extended_rpc(

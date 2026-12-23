@@ -1036,9 +1036,21 @@ async fn handle_session_control(
             }
         }
         "machine/dsh-providers" => {
+            let ws_hint = (!workspace_id.0.trim().is_empty() && workspace_id.0.trim() != "*")
+                .then_some(workspace_id);
+            let providers = tokio::task::spawn_blocking(move || {
+                service.list_dsh_providers(&caller, ws_hint.as_ref())
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, name)| lody_wire::DshProviderItemWire { id, name })
+            .collect();
             let resp = serde_json::to_value(lody_wire::MachineDshProvidersResponse {
                 kind: "machine/dsh-providers_response".to_string(),
-                providers: Vec::new(),
+                providers,
             })
             .unwrap_or(Value::Null);
             session_control_ok(&headers, &[resp])
