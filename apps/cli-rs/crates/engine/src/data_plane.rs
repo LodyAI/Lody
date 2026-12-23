@@ -403,6 +403,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
         "gitHostControl": 1,
+        "managedRuntimeUpdates": 1,
         "memoryProviders": 4,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,

@@ -243,6 +243,11 @@ impl ApplicationService for RecordingService {
             install_path: Some("/usr/local/bin/claude-acp".to_string()),
             platform_arch: Some("darwin-arm64".to_string()),
             version: Some("1.2.3".to_string()),
+            runtime_update: Some(lody_ports::AcpRuntimeUpdate {
+                target_version: "1.3.0".to_string(),
+                phase: "available".to_string(),
+                percent: None,
+            }),
             current: Some("1.2.3".to_string()),
             required: Some("1.2.3".to_string()),
             error: None,
@@ -595,7 +600,7 @@ async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_a
         .expect_err("spoofed userId must fail");
     assert_eq!(spoofed_goal.kind, PortErrorKind::Forbidden);
 
-    // 4. machine/acp-binary-status
+    // 4. machine/acp-binary-status (runtimeUpdate omitted unless requested)
     let bin_status = executor
         .execute(
             &principal,
@@ -608,6 +613,21 @@ async fn wired_executor_dispatches_a2_encrypted_methods_with_parity_and_sealed_a
     assert_eq!(bin_status["type"], "machine/acp-binary-status_response");
     assert_eq!(bin_status["success"], true);
     assert_eq!(bin_status["status"], "ready");
+    assert!(bin_status.get("runtimeUpdate").is_none());
+
+    let bin_status_with_update = executor
+        .execute(
+            &principal,
+            &workspace,
+            "machine/acp-binary-status",
+            &json!({ "agentType": "claude", "includeRuntimeUpdate": true }),
+        )
+        .await
+        .expect("machine/acp-binary-status with includeRuntimeUpdate");
+    assert_eq!(
+        bin_status_with_update["runtimeUpdate"],
+        json!({ "targetVersion": "1.3.0", "phase": "available" })
+    );
 
     // 5. machine/acp-binary-install
     let bin_install = executor

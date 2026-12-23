@@ -1,11 +1,11 @@
 use lody_ports::{
-    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, ClockPort, IdGeneratorPort,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, SequentialIdGenerator,
-    VirtualClock, encode_uri_component,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpRuntimeUpdate, ClockPort,
+    IdGeneratorPort, ManagedArtifactSource, PortError, PortErrorKind, PortResult,
+    SequentialIdGenerator, VirtualClock, encode_uri_component,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -104,7 +104,7 @@ pub(crate) fn discover_managed_pi_extensions(
             "This Pi runtime does not support extension listing. Update the managed runtime.",
         ));
     }
-    let st = query_acp_binary_status(install_root, "pi");
+    let st = query_acp_binary_status(registry, install_root, "pi");
     let target_ver = target_manifest_version_for_agent("pi");
     let pi_cmd = if st.status == "installed"
         && st.command.is_some()
@@ -322,6 +322,8 @@ struct InFlightState {
     done: bool,
     outcome: Option<AcpBinaryInstallOutcome>,
     listeners: Vec<Arc<dyn Fn(AcpBinaryProgress) + Send + Sync>>,
+    phase: String,
+    percent: Option<u8>,
 }
 
 type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
@@ -329,6 +331,7 @@ type InFlightSlot = Arc<(Mutex<InFlightState>, Condvar)>;
 #[derive(Clone)]
 pub(crate) struct InFlightRegistry {
     entries: Arc<Mutex<BTreeMap<String, InFlightSlot>>>,
+    failed_runtimes: Arc<Mutex<BTreeSet<String>>>,
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
 }
@@ -337,6 +340,7 @@ impl Default for InFlightRegistry {
     fn default() -> Self {
         Self {
             entries: Arc::new(Mutex::new(BTreeMap::new())),
+            failed_runtimes: Arc::new(Mutex::new(BTreeSet::new())),
             clock: Arc::new(VirtualClock::default()),
             ids: Arc::new(SequentialIdGenerator::default()),
         }
@@ -347,8 +351,45 @@ impl InFlightRegistry {
     pub(crate) fn with_effects(clock: Arc<dyn ClockPort>, ids: Arc<dyn IdGeneratorPort>) -> Self {
         Self {
             entries: Arc::new(Mutex::new(BTreeMap::new())),
+            failed_runtimes: Arc::new(Mutex::new(BTreeSet::new())),
             clock,
             ids,
+        }
+    }
+
+    fn runtime_update_for(&self, archive: &ResolvedArchive) -> AcpRuntimeUpdate {
+        let key = format!(
+            "{}:{}:{}",
+            archive.runtime_name, archive.version, archive.platform_arch
+        );
+        let slot = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        if let Some(slot) = slot {
+            let st = slot
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !st.done {
+                return AcpRuntimeUpdate {
+                    target_version: archive.version.clone(),
+                    phase: st.phase.clone(),
+                    percent: st.percent,
+                };
+            }
+        }
+        let failed = self
+            .failed_runtimes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(archive.runtime_name);
+        AcpRuntimeUpdate {
+            target_version: archive.version.clone(),
+            phase: if failed { "failed" } else { "available" }.to_string(),
+            percent: None,
         }
     }
 }
@@ -822,11 +863,16 @@ fn check_host_node_compat(min_node: Option<&str>) -> Option<(String, String)> {
     }
 }
 
-pub(crate) fn query_acp_binary_status(install_root: &Path, agent_type: &str) -> AcpBinaryStatus {
-    query_acp_binary_status_with_host(install_root, agent_type, current_host_target())
+pub(crate) fn query_acp_binary_status(
+    registry: &InFlightRegistry,
+    install_root: &Path,
+    agent_type: &str,
+) -> AcpBinaryStatus {
+    query_acp_binary_status_with_host(registry, install_root, agent_type, current_host_target())
 }
 
 fn query_acp_binary_status_with_host(
+    registry: &InFlightRegistry,
     install_root: &Path,
     agent_type: &str,
     host: HostTarget<'_>,
@@ -841,6 +887,7 @@ fn query_acp_binary_status_with_host(
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: None,
@@ -856,6 +903,7 @@ fn query_acp_binary_status_with_host(
                 install_path: None,
                 platform_arch: Some(platform_arch),
                 version: None,
+                runtime_update: None,
                 current: None,
                 required: None,
                 error: None,
@@ -869,6 +917,7 @@ fn query_acp_binary_status_with_host(
                 install_path: None,
                 platform_arch: None,
                 version: None,
+                runtime_update: None,
                 current: None,
                 required: None,
                 error: Some(err),
@@ -887,6 +936,7 @@ fn query_acp_binary_status_with_host(
             install_path: Some(cmd_str),
             platform_arch: Some(inst.platform_arch),
             version: Some(inst.version),
+            runtime_update: None,
             current: None,
             required: None,
             error: None,
@@ -897,6 +947,13 @@ fn query_acp_binary_status_with_host(
         && check_host_node_compat(fallback.min_node_version.as_deref()).is_none()
     {
         let cmd_str = fallback.command.to_string_lossy().into_owned();
+        let target_installable =
+            check_host_node_compat(archive.min_node_version.as_deref()).is_none();
+        let runtime_update = if target_installable && fallback.version != archive.version {
+            Some(registry.runtime_update_for(&archive))
+        } else {
+            None
+        };
         return AcpBinaryStatus {
             agent_type: agent_type.to_string(),
             status: "installed".to_string(),
@@ -904,6 +961,7 @@ fn query_acp_binary_status_with_host(
             install_path: Some(cmd_str),
             platform_arch: Some(fallback.platform_arch),
             version: Some(fallback.version),
+            runtime_update,
             current: None,
             required: None,
             error: None,
@@ -918,12 +976,14 @@ fn query_acp_binary_status_with_host(
             install_path: None,
             platform_arch: Some(archive.platform_arch),
             version: Some(archive.version),
+            runtime_update: None,
             current: Some(current),
             required: Some(required),
             error: None,
         };
     }
 
+    let runtime_update = Some(registry.runtime_update_for(&archive));
     AcpBinaryStatus {
         agent_type: agent_type.to_string(),
         status: "not-installed".to_string(),
@@ -931,6 +991,7 @@ fn query_acp_binary_status_with_host(
         install_path: None,
         platform_arch: Some(archive.platform_arch),
         version: Some(archive.version),
+        runtime_update,
         current: None,
         required: None,
         error: None,
@@ -1596,10 +1657,17 @@ fn install_acp_binary_deduped_with_host(
                     done: false,
                     outcome: None,
                     listeners: Vec::new(),
+                    phase: "downloading".to_string(),
+                    percent: None,
                 }),
                 Condvar::new(),
             ));
             map.insert(key.clone(), Arc::clone(&created));
+            registry
+                .failed_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(archive.runtime_name);
             (created, true)
         }
     };
@@ -1648,11 +1716,22 @@ fn install_acp_binary_deduped_with_host(
     }
 
     let emit = |ev: AcpBinaryProgress| {
-        on_progress(ev.clone());
+        let next_phase = match ev.status.as_str() {
+            "downloading" => Some("downloading"),
+            "verifying" => Some("verifying"),
+            "extracting" => Some("extracting"),
+            "publishing" | "installed" | "complete" => Some("publishing"),
+            _ => None,
+        };
         let listeners = {
-            let st = slot.0.lock().expect("slot lock");
+            let mut st = slot.0.lock().expect("slot lock");
+            if let Some(phase) = next_phase {
+                st.phase = phase.to_string();
+                st.percent = ev.percent;
+            }
             st.listeners.clone()
         };
+        on_progress(ev.clone());
         for l in listeners {
             l(ev.clone());
         }
@@ -1675,6 +1754,11 @@ fn install_acp_binary_deduped_with_host(
         &emit,
     ) {
         Ok(ok) => {
+            registry
+                .failed_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(archive.runtime_name);
             lody_telemetry::tracing::info!(
                 agent_type = agent_type,
                 version = %archive.version,
@@ -1683,6 +1767,11 @@ fn install_acp_binary_deduped_with_host(
             ok
         }
         Err(err) => {
+            registry
+                .failed_runtimes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(archive.runtime_name.to_string());
             lody_telemetry::tracing::warn!(
                 agent_type = agent_type,
                 version = %archive.version,

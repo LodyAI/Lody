@@ -926,6 +926,8 @@ pub async fn dispatch_machine_rpc_value(
                     "missing params.agentType",
                 ));
             }
+            let include_runtime_update =
+                params.get("includeRuntimeUpdate").and_then(Value::as_bool) == Some(true);
             let agent_owned = agent_type.clone();
             let res = tokio::task::spawn_blocking(move || {
                 service.acp_binary_status(&caller, &agent_owned)
@@ -933,7 +935,11 @@ pub async fn dispatch_machine_rpc_value(
             .await
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
             match res {
-                Ok(status) => Ok(format_acp_binary_status_response(machine_id, &status)),
+                Ok(status) => Ok(format_acp_binary_status_response(
+                    machine_id,
+                    &status,
+                    include_runtime_update,
+                )),
                 Err(err) => serialize_wire(MachineAcpBinaryStatusResponse {
                     kind: "machine/acp-binary-status_response".to_string(),
                     machine_id: machine_id.to_string(),
@@ -944,6 +950,7 @@ pub async fn dispatch_machine_rpc_value(
                     platform_arch: None,
                     install_path: None,
                     version: None,
+                    runtime_update: None,
                     current: None,
                     required: None,
                     error: Some(err.to_string()),

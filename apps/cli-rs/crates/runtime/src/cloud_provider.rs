@@ -242,6 +242,11 @@ impl DaemonRuntime {
                     if let Some(v) = status.current {
                         result["current"] = json!(v)
                     }
+                    if p.get("includeRuntimeUpdate").and_then(Value::as_bool) == Some(true)
+                        && let Some(ru) = status.runtime_update
+                    {
+                        result["runtimeUpdate"] = json!(ru);
+                    }
                     (status.error.is_none(), status.version)
                 };
                 result["success"] = json!(success);

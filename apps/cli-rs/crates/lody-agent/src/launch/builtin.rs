@@ -142,7 +142,7 @@ fn ensure_managed_binary_for_launch(
     require_current: bool,
     on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
 ) -> Result<(String, Option<String>), AcpFailure> {
-    let st = query_acp_binary_status(install_root, runtime_name);
+    let st = query_acp_binary_status(registry, install_root, runtime_name);
     let target_ver = target_manifest_version_for_agent(runtime_name);
     if st.status == "installed"
         && let Some(cmd) = st.command

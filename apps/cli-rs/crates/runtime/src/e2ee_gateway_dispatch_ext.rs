@@ -414,7 +414,6 @@ pub(super) fn handle_machine_acp_binary_status(
     struct AcpBinaryStatusParams {
         agent_type: String,
         #[serde(default)]
-        #[allow(dead_code)]
         include_runtime_update: Option<bool>,
     }
 
@@ -441,6 +440,11 @@ pub(super) fn handle_machine_acp_binary_status(
             if let Some(val) = v {
                 map.insert(k.to_string(), Value::String(val));
             }
+        }
+        if p.include_runtime_update == Some(true)
+            && let Some(ru) = st.runtime_update
+        {
+            map.insert("runtimeUpdate".to_string(), json!(ru));
         }
     }
     Ok(obj)
