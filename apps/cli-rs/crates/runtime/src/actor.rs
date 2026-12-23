@@ -397,11 +397,14 @@ impl AcpEventSink for ActorAcpSink {
         let generation = Generation(self.active_generation.load(Ordering::SeqCst));
         let now_ms = self.clock.now_epoch_ms().as_u64();
         let mapped = match event {
-            AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
-                generation,
-                text,
-                observed_at_ms: now_ms,
-            }),
+            AcpInboundEvent::MessageChunk { text }
+            | AcpInboundEvent::PhasedMessageChunk { text, .. } => {
+                Some(KernelEvent::AgentOutputChunk {
+                    generation,
+                    text,
+                    observed_at_ms: now_ms,
+                })
+            }
             AcpInboundEvent::ThoughtChunk { text } => Some(KernelEvent::AgentThoughtChunk {
                 generation,
                 text,
@@ -482,9 +485,14 @@ impl AcpEventSink for ActorAcpSink {
                     config_options: Value::Array(config_options),
                 })
             }
-            AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {
-                None
-            }
+            AcpInboundEvent::GoalUpdated { .. }
+            | AcpInboundEvent::SessionTitleUpdated { .. }
+            | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+            | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
             AcpInboundEvent::SubagentEvent { event } => {
                 self.send_ordered(ActorEvent::SubagentEvent { event });
                 return;
@@ -539,6 +547,7 @@ pub struct SessionSpawnOptions {
     pub base_branch: Option<String>,
     pub use_worktree: bool,
     pub custom_acp: Option<CustomCommandSpec>,
+    pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub settling_timeout: Duration,
     pub permission_timeout: Duration,
     pub cancel_drain_timeout: Duration,
@@ -2106,7 +2115,7 @@ impl SessionActor {
                     env,
                     mcp_mounts,
                     resume_session_id: None,
-                    session_config: None,
+                    session_config: self.opts.session_config.clone(),
                 };
                 let spec_for_launch = spec.clone();
                 let data_plane = self.data_plane.clone();
@@ -2133,8 +2142,8 @@ impl SessionActor {
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
                         let data_dir_for_launch = data_dir_opt.clone();
-                        let (launch, profile) = if custom {
-                            (spec_for_launch, None)
+                        let (launch, profile, broker) = if custom {
+                            (spec_for_launch, None, None)
                         } else {
                             resolve_local_agent(
                                 &deps,
@@ -2145,20 +2154,30 @@ impl SessionActor {
                             )?
                         };
                         let port = if let Some(ref p) = profile {
-                            let mut lease =
-                                crate::managed_profile::process_lease::register_profile_process(
-                                    &p.profile_dir,
-                                    true,
-                                    false,
-                                    "agent account",
-                                )?;
-                            match deps.acp.launch_session(&launch, sink) {
-                                Ok(port) => Box::new(
-                                    crate::managed_profile::LeasedAcpSessionPort::new(port, lease),
+                            let mut lease = if p.uses_lease() {
+                                Some(
+                                    crate::managed_profile::process_lease::register_profile_process(
+                                        p.profile_dir(),
+                                        true,
+                                        false,
+                                        p.error_subject(),
+                                    )?,
                                 )
-                                    as Box<dyn AcpSessionPort>,
+                            } else {
+                                None
+                            };
+                            match deps.acp.launch_session(&launch, sink) {
+                                Ok(port) => {
+                                    Box::new(crate::managed_profile::LeasedAcpSessionPort::new(
+                                        port, lease, broker,
+                                    ))
+                                        as Box<dyn AcpSessionPort>
+                                }
                                 Err(err) => {
-                                    lease.abandon_before_spawn();
+                                    if let Some(ref mut l) = lease {
+                                        l.abandon_before_spawn();
+                                    }
+                                    drop(broker);
                                     return Err(err);
                                 }
                             }
@@ -2613,14 +2632,15 @@ fn resolve_local_agent(
     spec: AcpSpawnSpec,
 ) -> PortResult<(
     AcpSpawnSpec,
-    Option<crate::managed_profile::ResolvedAgentProfile>,
+    Option<crate::managed_profile::ResolvedManagedProfile>,
+    Option<crate::managed_profile::codex_broker::CodexCredentialBroker>,
 )> {
     let (agent, id) = if let Some(binding) = spec.adapter_id.strip_prefix("builtin:") {
         binding.split_once(':').unwrap_or((binding, ""))
     } else if deps.artifacts.is_builtin(&spec.adapter_id) {
         (spec.adapter_id.as_str(), "")
     } else {
-        return Ok((spec, None));
+        return Ok((spec, None, None));
     };
     let (mut cfg, raw_opt) = if id.is_empty() {
         (
@@ -2656,39 +2676,57 @@ fn resolve_local_agent(
             "Built-in agent does not match the saved configuration",
         ));
     }
-    let resolved_profile = if let Some(ref raw) = raw_opt {
+    let (resolved_profile, broker) = if let Some(ref raw) = raw_opt {
         let binding = crate::managed_profile::parse_provider_account_binding(raw)?;
         if let Some(dir) = crate::managed_profile::resolve_profile_data_dir(data_dir) {
-            match crate::managed_profile::resolve_profile_for_provider(
+            let resolved = crate::managed_profile::resolve_profile_for_provider(
                 &dir,
                 &workspace.0,
                 &deps.machine_id.0,
                 &cfg,
                 &binding,
                 false,
-            )? {
-                Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) => {
-                    if p.agent_type == "claude"
-                        && let Some(host_home) = lody_env::home_dir()
-                    {
-                        crate::managed_profile::sync_claude_shared_assets(&p, &host_home);
-                    }
-                    cfg.env
-                        .insert(p.home_env_key().to_string(), p.home_string());
-                    Some(p)
+            )?;
+            let mut broker = None;
+            if let Some(ref p) = resolved {
+                if let crate::managed_profile::ResolvedManagedProfile::AgentOauth(agent) = p
+                    && agent.agent_type == "claude"
+                    && let Some(host_home) = lody_env::home_dir()
+                {
+                    crate::managed_profile::sync_claude_shared_assets(agent, &host_home);
                 }
-                None => None,
+                if let crate::managed_profile::ResolvedManagedProfile::Codex(codex) = p
+                    && let crate::managed_profile::codex_store::CodexAuthProfileSpec::ApiKey {
+                        ref base_url,
+                        ..
+                    } = codex.profile
+                {
+                    let api_key =
+                        crate::managed_profile::codex_store::CodexProfileStore::from_data_dir(&dir)
+                            .api_key(codex)?;
+                    broker = Some(
+                        crate::managed_profile::codex_broker::CodexCredentialBroker::start(
+                            base_url, &api_key,
+                        )?,
+                    );
+                }
+                p.apply_config_env(
+                    &mut cfg.env,
+                    broker.as_ref().map(|b| b.base_url.as_str()),
+                    broker.as_ref().map(|b| b.capability.as_str()),
+                );
             }
+            (resolved, broker)
         } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "Managed account profile data directory unavailable",
             ));
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
     let mut launch = deps
         .artifacts
@@ -2696,8 +2734,13 @@ fn resolve_local_agent(
     let env = (deps.agent_env_builder)(&launch.command);
     launch.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, env, launch.env);
     if let Some(ref profile) = resolved_profile {
-        launch.env = crate::managed_profile::prepare_profile_env(profile, &launch.env);
+        launch.env = crate::managed_profile::prepare_managed_profile_env(
+            profile,
+            &launch.env,
+            broker.as_ref().map(|b| b.base_url.as_str()),
+            broker.as_ref().map(|b| b.capability.as_str()),
+        );
     }
     launch.session_config = spec.session_config;
-    Ok((launch, resolved_profile))
+    Ok((launch, resolved_profile, broker))
 }

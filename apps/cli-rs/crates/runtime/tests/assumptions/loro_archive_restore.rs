@@ -829,6 +829,9 @@ async fn app_command_archive_then_loro_restore_allows_new_send_chat_on_fresh_act
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor turn 1".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1913,6 +1916,9 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor turn 1".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1993,6 +1999,9 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor restored turn 2".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2036,6 +2045,9 @@ async fn session_actor_archive_preserves_worktree_ignored_env_branch_and_prepare
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "actor prepare race".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

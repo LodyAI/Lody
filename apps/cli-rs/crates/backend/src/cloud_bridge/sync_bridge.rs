@@ -164,6 +164,18 @@ impl CloudSyncBridge {
         guard.on_restart = on_restart;
     }
 
+    pub fn set_remote_automation_hook(
+        &self,
+        hook: Option<super::automation_rpc::RemoteAutomationControlHook>,
+    ) {
+        self.remote_lifecycle.write().automation.hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn has_remote_automation_hook(&self) -> bool {
+        self.remote_lifecycle.read().automation.hook.is_some()
+    }
+
     pub fn set_remote_upgrade_hook(
         &self,
         hook: Option<PrepareManagedUpgradeHook>,
@@ -251,6 +263,31 @@ impl CloudSyncBridge {
     /// Returns the configured auth issuer URL for this sync bridge.
     pub fn auth_base_url(&self) -> &str {
         &self.auth_base_url
+    }
+
+    /// Spawns a non-blocking background server-clock calibration loop against
+    /// `{api_base_url}/api/time` updating [`lody_ports::ServerClockCalibration::global`].
+    pub fn spawn_server_clock_sync(
+        &self,
+        handle: &tokio::runtime::Handle,
+        clock: Arc<dyn lody_ports::ClockPort>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        let cfg = self.cfg.read().clone();
+        let Ok(http) = crate::convex_client::build_async_http_client(
+            &cfg.network,
+            Some(std::time::Duration::from_secs(5)),
+        ) else {
+            return;
+        };
+        crate::server_clock::spawn_server_clock_sync(
+            handle,
+            http,
+            self.api_base_url.clone(),
+            clock,
+            lody_ports::ServerClockCalibration::global(),
+            cancel,
+        );
     }
 
     /// Builds a [`crate::cloud_attachments::CloudAttachmentClient`] sharing this bridge's live
@@ -478,6 +515,9 @@ impl RemoteSyncBridge for CloudSyncBridge {
         rt.spawn(async move {
             refresh_coord.refresh_catalog_loop().await;
         });
+        let clock_sync_clock = Arc::clone(&coordinator.ctx.clock);
+        let clock_sync_cancel = root_cancel.clone();
+        self.spawn_server_clock_sync(&rt, clock_sync_clock, clock_sync_cancel);
         Ok(Arc::new(CloudSyncHandle {
             coordinator,
             root_cancel,
@@ -565,5 +605,61 @@ impl CloudCoordinator {
                 }
             }
         }
+    }
+
+    pub(super) fn push_room_blocking_on(
+        self: &Arc<Self>,
+        rt: &tokio::runtime::Handle,
+        workspace_id: &str,
+        room: lody_ports::DataPlaneRoom,
+        timeout_ms: u64,
+    ) -> PortResult<()> {
+        let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Remote workspace synchronization is pending",
+            ));
+        };
+        let done = Arc::new((
+            Mutex::new(None::<PortResult<()>>),
+            parking_lot::Condvar::new(),
+        ));
+        let done_cb = Arc::clone(&done);
+        let coord = Arc::clone(self);
+        let ws_owned = workspace_id.to_string();
+        rt.spawn(async move {
+            let res = {
+                let _guard = entry.lock.lock().await;
+                if link.cancel.is_cancelled() || link.auth.is_revoked() {
+                    Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Remote workspace link is unavailable",
+                    ))
+                } else {
+                    coord
+                        .push_room_delta_locked(&ws_owned, &room, &entry, &link)
+                        .await
+                }
+            };
+            if let Err(ref err) = res {
+                coord.maybe_schedule_room_push_retry(&ws_owned, &room, &entry, &link, err);
+            }
+            let mut g = done_cb.0.lock();
+            *g = Some(res);
+            done_cb.1.notify_all();
+        });
+        let mut guard = done.0.lock();
+        if guard.is_none()
+            && done
+                .1
+                .wait_for(&mut guard, std::time::Duration::from_millis(timeout_ms))
+                .timed_out()
+        {
+            return Err(PortError::retryable(
+                "Timed out waiting for workspace synchronization",
+                None,
+            ));
+        }
+        guard.take().unwrap_or(Ok(()))
     }
 }

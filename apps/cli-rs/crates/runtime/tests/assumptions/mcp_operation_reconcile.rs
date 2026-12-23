@@ -2033,6 +2033,9 @@ async fn remote_push_failure_preserves_retry_and_restart_without_settling_pendin
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Activate parent".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -2541,6 +2544,9 @@ async fn mcp_create_and_chat_enforce_source_turn_id_and_cross_account_reuse() {
                     custom_acp: None,
                     mcp_server_ids: Vec::new(),
                     prompt: "Start parent".to_string(),
+                    title: None,
+                    mode_id: None,
+                    model_id: None,
                 },
             )
             .await
@@ -3276,6 +3282,9 @@ async fn mcp_create_and_chat_in_lock_reload_rejects_error_and_missing_without_us
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "Activate parent".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

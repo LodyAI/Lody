@@ -18,7 +18,9 @@ pub mod e2ee_streams_rpc;
 mod github_catalog;
 pub mod identity_restore;
 pub mod loro_streams;
+mod notifications;
 pub mod roost_transport;
+pub mod server_clock;
 pub mod sync_fsm;
 
 pub use cloud_attachments::{
@@ -26,15 +28,16 @@ pub use cloud_attachments::{
     resolve_file_mime_type,
 };
 pub use cloud_auth::{
-    CloudAuthEndpoints, DaemonStartAuthPreflight, MACHINE_PAIRING_TOKEN_PREFIX,
+    CloudAuthEndpoints, DaemonStartAuthPreflight, LogoutOutcome, MACHINE_PAIRING_TOKEN_PREFIX,
     StandaloneAuthOutcome, ValidateCliTokenOutcome, ValidatedUser,
     check_daemon_start_auth_preflight, exchange_machine_pairing_token_blocking,
-    is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
-    validate_cli_token_blocking, write_credentials_v3,
+    is_machine_pairing_credential, login_with_credential_blocking, logout_credentials,
+    resolve_cloud_auth_endpoints, validate_cli_token_blocking, write_credentials_v3,
 };
 pub use cloud_bridge::{
     CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook, PreparedManagedUpgrade,
-    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, current_rust_daemon_platform,
+    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, RemoteAutomationControlHook,
+    current_rust_daemon_platform,
 };
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,

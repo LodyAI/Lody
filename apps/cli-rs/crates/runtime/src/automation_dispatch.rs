@@ -1828,22 +1828,40 @@ impl DaemonRuntime {
                 });
             }
             let now = self.deps.clock.now_epoch_ms().as_i64();
+            let trust = self.e2ee_gateway.trust_port();
+            let e2ee_intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
+                self.deps.engine.as_ref(),
+                trust.as_ref(),
+                workspace_id,
+                &self.deps.machine_id,
+                &meta.machine_id,
+                sid,
+                &turn_id.0,
+                &config,
+                None,
+                None,
+                None,
+            )?;
+            let mut mq_item = json!({
+                "task": prompt,
+                "userTurnId": turn_id.0,
+                "operationId": operation_id,
+                "userId": user_id.0,
+                "author": {"v": 1, "kind": "system"},
+                "acpSessionConfig": config,
+                "paused": false,
+                "createdAt": now
+            });
+            if let Some(intent) = e2ee_intent
+                && let Some(obj) = mq_item.as_object_mut()
+            {
+                obj.insert("e2eeIntent".to_string(), Value::String(intent));
+            }
             dp.mutate_loro_session_doc(
                 workspace_id,
                 sid,
                 is_roost,
-                &LoroSessionDocMutation::EnqueueMqMessage {
-                    item: json!({
-                        "task": prompt,
-                        "userTurnId": turn_id.0,
-                        "operationId": operation_id,
-                        "userId": user_id.0,
-                        "author": {"v": 1, "kind": "system"},
-                        "acpSessionConfig": config,
-                        "paused": false,
-                        "createdAt": now
-                    }),
-                },
+                &LoroSessionDocMutation::EnqueueMqMessage { item: mq_item },
             )?;
             dp.update_loro_session_meta_fields(
                 workspace_id,

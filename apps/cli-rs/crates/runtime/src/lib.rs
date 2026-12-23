@@ -6,6 +6,7 @@ mod acp_resume_handover;
 pub mod actor;
 mod agent_switch_handover;
 mod app_service;
+mod attachment_backfill;
 mod attachments;
 pub(crate) mod automation_dispatch;
 pub(crate) mod automation_pr_events;
@@ -15,10 +16,13 @@ mod automation_pr_events_tests;
 pub mod automation_runner;
 mod cloud_provider;
 mod code_collab_rpc;
+mod codex_image_gen;
+mod conversation_parity;
 pub(crate) mod delivery_runner;
 #[cfg(test)]
 #[path = "delivery_runner_tests.rs"]
 mod delivery_runner_tests;
+pub(crate) mod e2ee_acp_interaction;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
@@ -38,6 +42,10 @@ mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
+mod machine_input_intent;
+pub mod machine_metadata_prefs;
+#[cfg(test)]
+mod machine_metadata_prefs_tests;
 pub mod machine_monitor;
 pub mod managed_profile;
 mod managed_runtime_updates;
@@ -52,12 +60,18 @@ mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
 pub(crate) mod memory_providers;
+mod native_session_archive;
+#[cfg(test)]
+mod native_session_archive_tests;
+mod notifications;
 mod plugin_worker;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;
+mod project_group;
 mod project_ops;
 pub mod pty;
+mod rate_limits;
 mod remote_read_sync;
 pub mod remote_sync_runner;
 mod roost_history;
@@ -66,9 +80,16 @@ mod runtime_workdir;
 mod schedule_commands;
 pub mod schedule_runner;
 mod session_chat_data_plane;
+mod session_cleanup;
+#[cfg(test)]
+mod session_cleanup_tests;
 mod session_fork;
+mod session_gc;
+#[cfg(test)]
+mod session_gc_tests;
 mod session_goal;
 mod session_history_sink;
+mod session_usage;
 pub mod sorbet_bridge;
 mod sorbet_rpc;
 mod startup_supervisors;
@@ -88,9 +109,15 @@ mod ts_schedule_sync_gate;
 mod ts_schedule_targets;
 mod turn_diff_stats;
 mod turn_execution_content;
+mod wake_resume;
+#[cfg(test)]
+mod wake_resume_tests;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
+mod workspace_git_state;
+mod worktree_script;
+mod worktree_setup;
 
 pub use e2ee_gateway::{
     AuthorizedRemoteE2eeRequest, ContinuationProvenancePort, E2eeLedgerDeviceRecord,
@@ -99,6 +126,10 @@ pub use e2ee_gateway::{
     RealtimeJournal, RealtimeJournalStorePort, UnavailableE2eeWorkspaceTrust,
 };
 pub use github_poller::HttpGithubPollerClient;
+pub use machine_agent_config::detect_available_default_builtin_cli_types;
+pub use machine_input_intent::{
+    DerivationOriginRef, ScheduleRunRef, VerifiedStoredTurnIntent, verify_stored_turn_intent,
+};
 pub use pty::PortablePtyManager;
 pub use sorbet_bridge::{
     DaemonStoreMirrorSink, SORBET_MIRROR_STAMP_RENEWAL_MS, assert_json_has_no_secret_fields,
@@ -214,6 +245,7 @@ pub struct DaemonRuntime {
     machine_monitor: Arc<machine_monitor::HostMachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
+    attachment_backfill: Arc<attachment_backfill::AttachmentBackfillCoordinator>,
     project_catalog_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
@@ -241,6 +273,7 @@ pub struct DaemonRuntime {
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
     gh_token_cache: AmbientGhTokenCache,
+    pub(crate) provider_quota_updates: rate_limits::ProviderQuotaRevisions,
     pub(crate) gitlab_mr_poller: Arc<gitlab_mr_poller::GitLabMrPollerClient>,
     pub(crate) refreshed_project_git_workspaces:
         Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
@@ -250,6 +283,7 @@ pub struct DaemonRuntime {
     launch_mode: String,
     schedules_disabled_override: Arc<std::sync::atomic::AtomicBool>,
     tonbo_hold: Arc<TonboHoldManager>,
+    wake_monitor_started: Arc<std::sync::atomic::AtomicBool>,
     code_collab_v3_host_instance: String,
     code_collab_v3_diff_slots: Arc<Semaphore>,
     code_collab_v3_diff: Arc<parking_lot::Mutex<code_collab_rpc::DiffV3Registry>>,
@@ -259,6 +293,7 @@ pub struct DaemonRuntime {
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
     memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
     provider_setup_checker: Arc<RwLock<Option<ProviderSetupChecker>>>,
+    default_builtin_cli_types: Arc<RwLock<Option<Vec<String>>>>,
     provider_setup_workers:
         Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Notify>>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
@@ -345,11 +380,13 @@ impl DaemonRuntime {
             machine_monitor,
             roost_history,
             attachments,
+            attachment_backfill: Arc::new(attachment_backfill::AttachmentBackfillCoordinator::new()),
             project_catalog_data_dir: None,
             workspace_bundle,
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
+            provider_quota_updates: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             remote_sync_handle: Arc::new(RwLock::new(None)),
             remote_retry_state: Arc::new(mcp_remote_dispatch::RemoteRetryCoordinator::default()),
             store_mirror_sink,
@@ -387,6 +424,7 @@ impl DaemonRuntime {
             launch_mode: "unknown".to_string(),
             schedules_disabled_override: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tonbo_hold,
+            wake_monitor_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             code_collab_v3_host_instance: uuid::Uuid::new_v4().simple().to_string(),
             code_collab_v3_diff_slots: Arc::new(Semaphore::new(8)),
             code_collab_v3_diff: Arc::default(),
@@ -396,6 +434,7 @@ impl DaemonRuntime {
             diff_stats,
             memory_providers: Arc::new(std::sync::OnceLock::new()),
             provider_setup_checker: Arc::new(RwLock::new(None)),
+            default_builtin_cli_types: Arc::new(RwLock::new(None)),
             provider_setup_workers: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             owned_tokio,
         }
@@ -659,6 +698,12 @@ impl DaemonRuntime {
                         turn_id: turn_id.clone(),
                         prompt_text: prompt_text.clone(),
                         adapter_id: adapter_id.clone(),
+                        input_config: Some(json!({
+                            "prompt": prompt_text,
+                            "agentConfigId": adapter_id,
+                        })),
+                        derived_from: None,
+                        schedule_run: None,
                     })
                     .map_err(|_| {
                         PortError::machine_signing_unavailable("E2EE_MACHINE_SIGNING_UNAVAILABLE")
@@ -690,6 +735,8 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
+        self.maybe_start_wake_resume_monitor();
+        self.maybe_publish_machine_dotlody_path(workspace_id);
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
@@ -702,7 +749,53 @@ impl DaemonRuntime {
         self.ensure_workspace_supervisor(workspace_id);
         project_ops::schedule_workspace_project_git_refresh(self, workspace_id);
         crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
+        self.maybe_enable_attachment_backfill(workspace_id);
         Ok(view)
+    }
+
+    pub(crate) fn maybe_enable_attachment_backfill(&self, workspace_id: &WorkspaceId) {
+        if self.remote_sync_handle.read().is_none() || self.root_cancel.is_cancelled() {
+            return;
+        }
+        let Some(data_plane) = self.data_plane.as_ref().cloned() else {
+            return;
+        };
+        let Some(workspace_encrypted) = attachment_backfill::resolve_backfill_encryption_mode(
+            self.deps.engine.read_workspace_security_mode(workspace_id),
+        ) else {
+            return;
+        };
+        let roost_cb = Arc::downgrade(&self.roost_history);
+        let roost_mutated: Arc<RwLock<Option<session_history_sink::RoostMutatedCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |ws, sid| {
+                if let Some(roost) = roost_cb.upgrade() {
+                    roost.notify_external_change(ws, &SessionId(sid.to_string()));
+                }
+            }))));
+        self.attachment_backfill
+            .enable_workspace(attachment_backfill::BackfillContext {
+                deps: Arc::clone(&self.deps),
+                data_plane,
+                local_e2ee_control: Arc::clone(&self.local_e2ee_control),
+                push_sink: Arc::clone(&self.push_sink_slot),
+                roost_mutated,
+                session_files_root: self.attachments.root_dir().join("session-files"),
+                workspace_id: workspace_id.clone(),
+                workspace_encrypted,
+            });
+    }
+
+    pub(crate) fn enable_attachment_backfill_for_mounted_workspaces(&self) {
+        let workspace_ids: Vec<WorkspaceId> = self
+            .workspaces
+            .read()
+            .list_views()
+            .into_iter()
+            .map(|v| v.workspace_id)
+            .collect();
+        for ws in workspace_ids {
+            self.maybe_enable_attachment_backfill(&ws);
+        }
     }
 
     pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
@@ -747,6 +840,7 @@ impl DaemonRuntime {
     /// Signals an explicit remote-sync reconnect for `workspace_id`, clearing any active
     /// failure backoff window and waking the workspace supervisor immediately.
     pub fn request_workspace_remote_reconnect(&self, workspace_id: &WorkspaceId) {
+        self.spawn_restore_machine_document(workspace_id);
         let wake_opt = {
             let table = self.workspaces.read();
             let Some(mount) = table.get(workspace_id) else {
@@ -763,10 +857,32 @@ impl DaemonRuntime {
     }
 
     pub(crate) fn request_all_workspaces_remote_reconnect(&self) {
+        for view in self.workspaces.read().list_views() {
+            self.spawn_restore_machine_document(&view.workspace_id);
+        }
         let wakes = self.workspaces.read().request_all_remote_reconnects();
         for wake in wakes {
             wake.notify_one();
         }
+    }
+
+    fn spawn_restore_machine_document(&self, workspace_id: &WorkspaceId) {
+        if self.root_cancel.is_cancelled() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let Some(dp) = self.data_plane.as_ref().cloned() else {
+            return;
+        };
+        let push_sink = Arc::clone(&self.push_sink_slot);
+        let ws = workspace_id.clone();
+        let mid = self.deps.machine_id.0.clone();
+        drop(tokio::task::spawn_blocking(move || {
+            if let Ok(true) = dp.restore_machine_document(&ws, &mid)
+                && let Some(sink) = push_sink.read().clone()
+            {
+                sink.notify_room_updated(&ws.0, lody_ports::DataPlaneRoom::Meta);
+            }
+        }));
     }
 
     pub(crate) fn automation_dispatch_lock_for(
@@ -855,6 +971,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         erase_local_state: bool,
     ) -> PortResult<usize> {
+        self.attachment_backfill.disable_workspace(workspace_id);
         self.store_mirror_sink.unregister_workspace(workspace_id);
         self.e2ee_gateway.invalidate_machine_sharing_cache();
         let disposition = self.workspaces.write().begin_detach(workspace_id);
@@ -920,6 +1037,30 @@ impl DaemonRuntime {
         explicit_base_branch: Option<String>,
         use_worktree: bool,
         custom_acp: Option<CustomCommandSpec>,
+    ) -> PortResult<SessionHandle> {
+        self.ensure_session_actor_with_config(
+            workspace_id,
+            session_id,
+            local_project_id,
+            explicit_project_root,
+            explicit_base_branch,
+            use_worktree,
+            custom_acp,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_session_actor_with_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        local_project_id: Option<LocalProjectId>,
+        explicit_project_root: Option<PathBuf>,
+        explicit_base_branch: Option<String>,
+        use_worktree: bool,
+        custom_acp: Option<CustomCommandSpec>,
+        session_config: Option<lody_ports::AcpSessionStartupConfig>,
     ) -> PortResult<SessionHandle> {
         if let Some(existing) = self.session_handle(workspace_id, session_id)
             && !existing.is_closed()
@@ -1031,6 +1172,7 @@ impl DaemonRuntime {
                 base_branch,
                 use_worktree,
                 custom_acp,
+                session_config,
                 settling_timeout: self.settling_timeout,
                 permission_timeout: self.permission_timeout,
                 cancel_drain_timeout: self.cancel_drain_timeout,
@@ -1068,6 +1210,9 @@ impl DaemonRuntime {
         custom_acp: Option<CustomCommandSpec>,
         mcp_server_ids: Vec<String>,
         prompt: String,
+        title: Option<String>,
+        mode_id: Option<String>,
+        model_id: Option<String>,
     ) -> PortResult<AppResponse> {
         if self.is_session_archived(&workspace_id, &session_id) {
             return Err(PortError::session_archived(&session_id.0));
@@ -1099,6 +1244,20 @@ impl DaemonRuntime {
         let custom_acp_persist = custom_acp.clone();
         let local_project_id_persist = local_project_id.clone();
         let explicit_base_branch_persist = explicit_base_branch.clone();
+        let title_persist = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let session_config = if mode_id.is_some() || model_id.is_some() {
+            Some(lody_ports::AcpSessionStartupConfig {
+                model_id,
+                mode_id,
+                config_option_values: BTreeMap::new(),
+            })
+        } else {
+            None
+        };
         tokio::task::spawn_blocking(move || -> PortResult<()> {
             deps.inbox.admit_turn(&AdmittedTurnInput {
                 workspace_id: ws_persist.clone(),
@@ -1147,6 +1306,9 @@ impl DaemonRuntime {
                         if meta.base_branch.is_none() {
                             meta.base_branch = explicit_base_branch_persist;
                         }
+                        if meta.title.is_none() {
+                            meta.title = title_persist;
+                        }
                         deps.engine
                             .upsert_session_meta(&meta)
                             .log_warn_if_err("runtime.upsert_session_meta");
@@ -1174,7 +1336,7 @@ impl DaemonRuntime {
                                 deleted: false,
                                 local_project_id: local_project_id_persist,
                                 base_branch: explicit_base_branch_persist,
-                                title: None,
+                                title: title_persist,
                                 status: lody_ports::SessionRunStatus::Running,
                                 queue_paused: false,
                                 queued_count: 0,
@@ -1194,7 +1356,7 @@ impl DaemonRuntime {
         .await
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
 
-        let handle = self.ensure_session_actor(
+        let handle = self.ensure_session_actor_with_config(
             &workspace_id,
             &session_id,
             local_project_id,
@@ -1202,6 +1364,7 @@ impl DaemonRuntime {
             explicit_base_branch,
             use_worktree,
             custom_acp,
+            session_config,
         )?;
         handle.wake_inbox().await?;
         self.wake_workspace_supervisor(&workspace_id);
@@ -1331,6 +1494,9 @@ impl DaemonRuntime {
                 custom_acp,
                 mcp_server_ids,
                 prompt,
+                title,
+                mode_id,
+                model_id,
             } => {
                 self.admit_turn_and_wake(
                     caller,
@@ -1345,6 +1511,9 @@ impl DaemonRuntime {
                     custom_acp,
                     mcp_server_ids,
                     prompt,
+                    title,
+                    mode_id,
+                    model_id,
                 )
                 .await
             }
@@ -1397,6 +1566,9 @@ impl DaemonRuntime {
                         custom_acp,
                         mcp_server_ids,
                         prompt,
+                        None,
+                        mode_id,
+                        model_id,
                     )
                     .await
                 }
@@ -2111,6 +2283,7 @@ impl DaemonRuntime {
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.preview_worker.shutdown();
         self.plugin_worker.shutdown();
+        self.attachment_backfill.disable_all();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;

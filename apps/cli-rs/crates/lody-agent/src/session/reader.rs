@@ -609,6 +609,7 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                 crate::v2_subagents::translate_v2_child_session_update(
                     subagent_tracker,
                     &mut router_obs.v2_streamed_messages,
+                    &mut router_obs.v2_tool_call_content,
                     &root_sid,
                     child_sid,
                     update,
@@ -655,6 +656,7 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                     !matches!(
                         event,
                         AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::PhasedMessageChunk { .. }
                             | AcpInboundEvent::ThoughtChunk { .. }
                             | AcpInboundEvent::ToolStatus { .. }
                             | AcpInboundEvent::ToolCallDetail { .. }
@@ -1121,6 +1123,17 @@ fn run_stdout_reader_with_limit<R: BufRead>(
 
         match normalized_method {
             "session/update" => handle_session_update(rpc, &params),
+            "lody/session/usage_update" => {
+                rpc.sink
+                    .on_acp_event(AcpInboundEvent::SessionUsageUpdated { payload: params });
+            }
+            "lody/rate_limits/update" => {
+                let rate_limits = crate::rate_limits::extract_rate_limits_array(&params);
+                if !rate_limits.is_empty() {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::RateLimitsUpdated { rate_limits });
+                }
+            }
             "lody/session/activity_update" => {
                 let maybe_activity = {
                     let st = rpc.state.lock();
@@ -2529,6 +2542,402 @@ rl.on("line", (line) => {
                 "Part A + ".to_string(),
                 "Part B".to_string()
             ]
+        );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_root_tool_call_content_chunk_streams_and_final_update_does_not_duplicate() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-1",
+                        "title": "Run tests",
+                        "status": "in_progress"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "tc-1",
+                        "content": {
+                            "type": "content",
+                            "content": { "type": "text", "text": "line 1\n" }
+                        }
+                    }
+                }
+            }),
+            // Non-text block must be ignored.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "tc-1",
+                        "content": {
+                            "type": "diff",
+                            "path": "a.rs",
+                            "oldText": "",
+                            "newText": "x"
+                        }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "tc-1",
+                        "content": {
+                            "type": "content",
+                            "content": { "type": "text", "text": "line 2\n" }
+                        }
+                    }
+                }
+            }),
+            // Final tool_call_update carrying full content replaces streamed chunks without duplicating.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-1",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "content",
+                                "content": { "type": "text", "text": "line 1\nline 2\n" }
+                            }
+                        ]
+                    }
+                }
+            }),
+            // Second tool call: chunks followed by final update with no content field.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "tc-2",
+                        "content": {
+                            "type": "content",
+                            "content": { "type": "text", "text": "chunk A" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "tc-2",
+                        "content": {
+                            "type": "content",
+                            "content": { "type": "text", "text": "chunk B" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-2",
+                        "title": "Chunked",
+                        "status": "completed"
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let tc1: Vec<(String, Option<Value>)> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::ToolCallDetail {
+                    tool_call_id,
+                    status,
+                    content,
+                    ..
+                } if tool_call_id == "tc-1" => Some((status.clone(), content.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tc1.len(),
+            4,
+            "expected initial + 2 text chunks + final update"
+        );
+        assert_eq!(tc1[0], ("in_progress".to_string(), None));
+        assert_eq!(
+            tc1[1],
+            (
+                "in_progress".to_string(),
+                Some(json!([
+                    { "type": "content", "content": { "type": "text", "text": "line 1\n" } }
+                ]))
+            )
+        );
+        assert_eq!(
+            tc1[2],
+            (
+                "in_progress".to_string(),
+                Some(json!([
+                    { "type": "content", "content": { "type": "text", "text": "line 1\n" } },
+                    { "type": "content", "content": { "type": "text", "text": "line 2\n" } }
+                ]))
+            )
+        );
+        assert_eq!(
+            tc1[3],
+            (
+                "completed".to_string(),
+                Some(json!([
+                    { "type": "content", "content": { "type": "text", "text": "line 1\nline 2\n" } }
+                ]))
+            )
+        );
+
+        let tc2: Vec<(String, Option<Value>)> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::ToolCallDetail {
+                    tool_call_id,
+                    status,
+                    content,
+                    ..
+                } if tool_call_id == "tc-2" => Some((status.clone(), content.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tc2.len(), 3, "expected 2 text chunks + final update");
+        assert_eq!(
+            tc2[0].1,
+            Some(json!([
+                { "type": "content", "content": { "type": "text", "text": "chunk A" } }
+            ]))
+        );
+        assert_eq!(
+            tc2[1].1,
+            Some(json!([
+                { "type": "content", "content": { "type": "text", "text": "chunk A" } },
+                { "type": "content", "content": { "type": "text", "text": "chunk B" } }
+            ]))
+        );
+        assert_eq!(tc2[2], ("completed".to_string(), None));
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_child_tool_call_content_chunk_streams_and_final_update_does_not_duplicate() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-tc",
+                        "name": "Worker",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-tc",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "child-tc-1",
+                        "title": "Child cmd",
+                        "status": "in_progress"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-tc",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "child-tc-1",
+                        "content": {
+                            "type": "content",
+                            "content": { "type": "text", "text": "part 1 " }
+                        }
+                    }
+                }
+            }),
+            // Non-text content block must be ignored.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-tc",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "child-tc-1",
+                        "content": {
+                            "type": "content",
+                            "content": { "type": "image", "data": "abc" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-tc",
+                    "update": {
+                        "sessionUpdate": "tool_call_content_chunk",
+                        "toolCallId": "child-tc-1",
+                        "content": {
+                            "type": "content",
+                            "content": { "type": "text", "text": "part 2" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-tc",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "child-tc-1",
+                        "status": "completed",
+                        "content": [
+                            {
+                                "type": "content",
+                                "content": { "type": "text", "text": "part 1 part 2" }
+                            }
+                        ]
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let tool_updates: Vec<Value> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::SubagentEvent { event }
+                    if event.get("type").and_then(Value::as_str) == Some("output")
+                        && event.pointer("/update/toolCallId").and_then(Value::as_str)
+                            == Some("child-tc-1") =>
+                {
+                    event.get("update").cloned()
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tool_updates.len(),
+            4,
+            "expected initial + 2 text chunks + final update"
+        );
+        assert_eq!(tool_updates[0].get("content"), None);
+        assert_eq!(
+            tool_updates[1].get("content"),
+            Some(&json!([
+                { "type": "content", "content": { "type": "text", "text": "part 1 " } }
+            ]))
+        );
+        assert_eq!(
+            tool_updates[2].get("content"),
+            Some(&json!([
+                { "type": "content", "content": { "type": "text", "text": "part 1 " } },
+                { "type": "content", "content": { "type": "text", "text": "part 2" } }
+            ]))
+        );
+        assert_eq!(
+            tool_updates[3].get("content"),
+            Some(&json!([
+                { "type": "content", "content": { "type": "text", "text": "part 1 part 2" } }
+            ]))
         );
         rpc.shutdown();
     }

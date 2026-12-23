@@ -5,6 +5,7 @@
 
 pub mod control_plane;
 pub mod e2ee;
+pub mod execution_approval;
 pub mod fs_util;
 pub mod profile;
 pub mod today;

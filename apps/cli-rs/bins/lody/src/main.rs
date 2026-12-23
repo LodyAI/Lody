@@ -643,6 +643,10 @@ fn compose_runtime_connected(
     cfg.storage_lease_mode = lease_mode;
     cfg.enable_mcp_stdio_mount = true;
     cfg.launch_mode = Some("daemon".to_string());
+    lody_agent::login_shell_env::warmup_login_shell_env(
+        lody_env::process_env_map(),
+        Arc::clone(&cfg.clock),
+    );
 
     let host = lody_entry::open_standard_daemon_host!(
         config: cfg,
@@ -672,6 +676,10 @@ fn compose_runtime(
     cfg.storage_lease_mode = lease_mode;
     cfg.enable_mcp_stdio_mount = true;
     cfg.launch_mode = Some("daemon".to_string());
+    lody_agent::login_shell_env::warmup_login_shell_env(
+        lody_env::process_env_map(),
+        Arc::clone(&cfg.clock),
+    );
 
     let host = lody_entry::open_standard_daemon_host!(
         config: cfg,
@@ -1064,6 +1072,47 @@ fn main() -> ExitCode {
                 }
             }
         }
+        DispatchPlan::DaemonAutostart {
+            action,
+            service_path,
+            json,
+        } => {
+            let service = match service_path {
+                Some(p) => p,
+                None => match std::env::current_exe() {
+                    Ok(exe) => {
+                        let argv0 = std::env::args_os().next().map(PathBuf::from);
+                        lody_entry::daemon_autostart::resolve_autostart_program_path(
+                            &effective_data_dir,
+                            argv0.as_deref(),
+                            &exe,
+                        )
+                    }
+                    Err(err) => {
+                        eprintln!("resolve current_exe: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
+            match lody_entry::daemon_autostart::execute_daemon_autostart_command(
+                action,
+                service,
+                effective_data_dir.clone(),
+                json,
+            ) {
+                Ok((out, warnings)) => {
+                    println!("{out}");
+                    for w in warnings {
+                        eprintln!("Warning: {w}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         DispatchPlan::RunDaemonRunner => {
             let current_exe = match std::env::current_exe() {
                 Ok(p) => p,
@@ -1163,14 +1212,26 @@ fn main() -> ExitCode {
         DispatchPlan::Logout { json } => {
             #[cfg(feature = "connected")]
             {
-                match lody_backend::clear_server_profile(&host_env.data_dir) {
-                    Ok(removed) => {
+                match lody_backend::logout_credentials(&host_env.data_dir, &effective_data_dir) {
+                    Ok(outcome) => {
                         if json {
-                            println!("{}", serde_json::json!({ "ok": true, "removed": removed }));
-                        } else if removed {
-                            println!("Cleared configured backend profile.");
+                            println!(
+                                "{}",
+                                serde_json::json!({
+                                    "ok": true,
+                                    "removed": outcome.removed(),
+                                    "removedCredentials": outcome.removed_credentials,
+                                    "removedServerProfile": outcome.removed_server_profile,
+                                    "email": outcome.user_email,
+                                })
+                            );
+                        } else if outcome.removed() {
+                            if let Some(email) = outcome.user_email.as_deref() {
+                                println!("Logging out user: {email}");
+                            }
+                            println!("Successfully logged out.");
                         } else {
-                            println!("No backend profile configured.");
+                            println!("You are not logged in.");
                         }
                         ExitCode::SUCCESS
                     }
@@ -1267,6 +1328,10 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
+                    let auto_svc: Arc<dyn ApplicationService> = Arc::clone(&runtime);
+                    bridge.set_remote_automation_hook(Some(
+                        lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
+                    ));
                     if host_env.local_supervisor_identity().is_some()
                         && lody_backend::current_rust_daemon_platform().is_some()
                     {
@@ -1408,6 +1473,7 @@ fn main() -> ExitCode {
                     if let Some(bridge) = cloud_bridge.take() {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
+                        bridge.set_remote_automation_hook(None);
                         bridge.set_remote_upgrade_hook(None, None);
                         bridge.set_remote_upgrade_status_hooks(None, None);
                         drop(bridge);

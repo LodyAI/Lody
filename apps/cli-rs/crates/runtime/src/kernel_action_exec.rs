@@ -43,7 +43,8 @@ pub(crate) enum TaggedAcpEvent {
 impl TaggedAcpEvent {
     fn new(generation: Generation, event: AcpInboundEvent) -> Self {
         match event {
-            AcpInboundEvent::MessageChunk { text } => Self::Message(generation, text),
+            AcpInboundEvent::MessageChunk { text }
+            | AcpInboundEvent::PhasedMessageChunk { text, .. } => Self::Message(generation, text),
             AcpInboundEvent::ThoughtChunk { text } => Self::Thought(generation, text),
             other => Self::Other(generation, Box::new(other)),
         }
@@ -135,6 +136,8 @@ pub(crate) struct SessionSlot {
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
+    pub last_activity_ms: Option<u64>,
+    pub image_gen_active_calls: std::collections::BTreeSet<String>,
 }
 
 impl SessionSlot {
@@ -181,6 +184,8 @@ impl SessionSlot {
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
+            last_activity_ms: None,
+            image_gen_active_calls: std::collections::BTreeSet::new(),
         }
     }
 
@@ -612,6 +617,20 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     {
         Ok(mut prompt_blocks) => {
             prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
+            if meta.acp_session_id.is_none()
+                && meta.parent_session_id.is_none()
+                && goal_control.is_none()
+                && let Ok(Some(run)) = crate::project_group::read_project_run(
+                    &sink.data_plane,
+                    workspace_id,
+                    session_id,
+                )
+                .await
+            {
+                prompt_blocks.push(lody_ports::AcpPromptBlock::Text {
+                    text: run.prompt_context(),
+                });
+            }
             if let Err(err) = apply_turn_config_options(&port, turn).await {
                 Err(err)
             } else {
@@ -709,7 +728,8 @@ pub(crate) fn translate_running_acp_event(
     let mut flush_thought = false;
     let mut events = Vec::new();
     match ev {
-        AcpInboundEvent::MessageChunk { text } => {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => {
             flush_thought = true;
             events.push(KernelEvent::AgentOutputChunk {
                 generation,
@@ -810,7 +830,13 @@ pub(crate) fn translate_running_acp_event(
         }
         AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
-        | AcpInboundEvent::SubagentEvent { .. } => {}
+        | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -915,6 +941,10 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
     matches!(
         event,
         AcpInboundEvent::MessageChunk { .. }
+            | AcpInboundEvent::PhasedMessageChunk { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
             | AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolStatus { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
@@ -1279,7 +1309,8 @@ pub(crate) fn map_idle_acp_event_to_kernel(
                 exit_code,
             })
         }
-        AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => Some(KernelEvent::AgentOutputChunk {
             generation,
             text,
             observed_at_ms: now_ms,
@@ -1295,7 +1326,13 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
@@ -1305,7 +1342,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
 pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
@@ -1503,7 +1540,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub workspace_id: &'a WorkspaceId,
     pub session_id: &'a str,
     pub cfg: &'a AgentConfigRecord,
-    pub managed_profile: Option<&'a crate::managed_profile::ResolvedAgentProfile>,
+    pub managed_profile: Option<&'a crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],

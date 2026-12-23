@@ -104,15 +104,36 @@ pub(crate) fn persist_goal_update(
             snapshot,
         } => {
             let goal_val = build_session_goal_meta_value(thread_id, snapshot);
-            let mut fields = BTreeMap::new();
-            fields.insert("latestGoal".to_string(), goal_val);
-            if dp
-                .update_loro_session_meta_fields(workspace_id, session_id, &fields)
-                .is_ok()
-                && let Some(sink) = push_sink
-            {
-                sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
+            let current = dp
+                .read_session_meta_fields_map(workspace_id, session_id)
+                .ok()
+                .flatten()
+                .and_then(|m| m.get("latestGoal").cloned());
+            if crate::conversation_parity::goal_meta_changed(current.as_ref(), &goal_val) {
+                let mut fields = BTreeMap::new();
+                fields.insert("latestGoal".to_string(), goal_val.clone());
+                if dp
+                    .update_loro_session_meta_fields(workspace_id, session_id, &fields)
+                    .is_ok()
+                    && let Some(sink) = push_sink
+                {
+                    sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
+                }
             }
+            let fallback_id = format!("goal-{thread_id}-{now_ms}");
+            let ts = chrono::DateTime::from_timestamp_millis(now_ms as i64)
+                .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+                .unwrap_or_default();
+            crate::conversation_parity::upsert_goal_in_history(
+                dp,
+                push_sink,
+                workspace_id,
+                session_id,
+                &goal_val,
+                None,
+                &fallback_id,
+                &ts,
+            );
         }
         AcpGoalUpdate::Cleared { thread_id } => {
             let Ok(Some(meta_fields)) = dp.read_session_meta_fields_map(workspace_id, session_id)
@@ -143,6 +164,14 @@ pub(crate) fn persist_goal_update(
             {
                 sink.notify_room_updated(&workspace_id.0, DataPlaneRoom::Meta);
             }
+            crate::conversation_parity::clear_goal_in_history(
+                dp,
+                push_sink,
+                workspace_id,
+                session_id,
+                thread_id,
+                now_ms,
+            );
         }
     }
 }

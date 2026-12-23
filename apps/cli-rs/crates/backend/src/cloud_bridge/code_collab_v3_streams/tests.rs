@@ -461,6 +461,7 @@ async fn build_test_harness(
         ctx: RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: rpc,

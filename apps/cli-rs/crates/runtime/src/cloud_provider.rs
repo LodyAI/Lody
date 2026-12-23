@@ -68,17 +68,20 @@ impl DaemonRuntime {
         &self,
         request: &AcpCapabilityRefreshRequest,
         on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
-        cfg: AgentConfigRecord,
+        mut cfg: AgentConfigRecord,
         saved: Option<AgentConfigRecord>,
-        profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
+        profile: Option<&crate::managed_profile::ResolvedManagedProfile>,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let _lease = if let Some(p) = profile {
+        let broker = self.start_codex_broker_if_api_key(profile, &mut cfg)?;
+        let _lease = if let Some(p) = profile
+            && p.uses_lease()
+        {
             Some(
                 crate::managed_profile::process_lease::register_profile_process(
-                    &p.profile_dir,
+                    p.profile_dir(),
                     true,
                     false,
-                    "agent account",
+                    p.error_subject(),
                 )?,
             )
         } else {
@@ -92,6 +95,7 @@ impl DaemonRuntime {
         if let Some(mut lease) = _lease {
             lease.abandon_before_spawn();
         }
+        drop(broker);
         if outcome.success
             && !outcome.auth_required
             && let Some(profile) = profile
@@ -192,7 +196,7 @@ impl DaemonRuntime {
     ) -> PortResult<(
         AgentConfigRecord,
         AgentConfigRecord,
-        Option<crate::managed_profile::ResolvedAgentProfile>,
+        Option<crate::managed_profile::ResolvedManagedProfile>,
     )> {
         let raw = self
             .data_plane
@@ -205,7 +209,6 @@ impl DaemonRuntime {
             || raw["cliType"] != "builtin"
             || raw["machineId"] != self.deps.machine_id.0
             || raw.get("customAcp").is_some()
-            || raw.get("codexAuth").is_some()
             || raw.get("magpieGatewayUrl").is_some()
             || raw
                 .get("runtimeOverrides")
@@ -235,13 +238,10 @@ impl DaemonRuntime {
                 &binding,
                 true,
             )?;
-            if let Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) = resolved {
-                cfg.env
-                    .insert(p.home_env_key().to_string(), p.home_string());
-                Some(p)
-            } else {
-                None
+            if let Some(ref p) = resolved {
+                p.apply_config_env(&mut cfg.env, None, None);
             }
+            resolved
         } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
             return Err(PortError::new(
                 PortErrorKind::Internal,
@@ -413,23 +413,93 @@ impl DaemonRuntime {
                     request_id,
                     action,
                 };
-                let auth_lease = if let Some((_, _, Some(ref p))) = provider {
-                    Some(
-                        crate::managed_profile::process_lease::register_profile_process(
-                            &p.profile_dir,
-                            true,
-                            false,
-                            "agent account",
-                        )?,
-                    )
-                } else {
-                    None
+                let mut out = match &req.action {
+                    AcpAuthenticateAction::Cancel {
+                        authentication_request_id,
+                    } if crate::managed_profile::try_complete_codex_api_key_auth(
+                        authentication_request_id,
+                        None,
+                    ) =>
+                    {
+                        lody_ports::AcpAuthenticateOutcome {
+                            request_id: req.request_id.clone(),
+                            agent_type: "codex".to_string(),
+                            success: true,
+                            disposition: "cancelled".to_string(),
+                            capabilities_refreshed: None,
+                            auth_required: None,
+                            auth_methods: None,
+                            error: None,
+                        }
+                    }
+                    AcpAuthenticateAction::SubmitInput {
+                        authentication_request_id,
+                        authentication_input,
+                        ..
+                    } if crate::managed_profile::try_complete_codex_api_key_auth(
+                        authentication_request_id,
+                        Some(authentication_input.clone()),
+                    ) =>
+                    {
+                        lody_ports::AcpAuthenticateOutcome {
+                            request_id: req.request_id.clone(),
+                            agent_type: "codex".to_string(),
+                            success: true,
+                            disposition: "accepted".to_string(),
+                            capabilities_refreshed: None,
+                            auth_required: None,
+                            auth_methods: None,
+                            error: None,
+                        }
+                    }
+                    AcpAuthenticateAction::Start { .. }
+                        if matches!(
+                            provider.as_ref().and_then(|v| v.2.as_ref()),
+                            Some(crate::managed_profile::ResolvedManagedProfile::Codex(c))
+                                if !c.profile.is_chatgpt()
+                        ) =>
+                    {
+                        let Some((
+                            ref cfg,
+                            _,
+                            Some(crate::managed_profile::ResolvedManagedProfile::Codex(ref codex)),
+                        )) = provider
+                        else {
+                            return Err(invalid());
+                        };
+                        self.authenticate_codex_api_key_interactive(
+                            cfg,
+                            codex,
+                            &req.request_id,
+                            auth,
+                        )?
+                    }
+                    _ => {
+                        let auth_lease = if let Some((_, _, Some(ref p))) = provider
+                            && p.uses_lease()
+                        {
+                            Some(
+                                crate::managed_profile::process_lease::register_profile_process(
+                                    p.profile_dir(),
+                                    true,
+                                    false,
+                                    p.error_subject(),
+                                )?,
+                            )
+                        } else {
+                            None
+                        };
+                        let res = registry.authenticate_acp(
+                            provider.as_ref().map(|v| &v.0),
+                            &req,
+                            auth,
+                        )?;
+                        if let Some(mut lease) = auth_lease {
+                            lease.abandon_before_spawn();
+                        }
+                        res
+                    }
                 };
-                let mut out =
-                    registry.authenticate_acp(provider.as_ref().map(|v| &v.0), &req, auth)?;
-                if let Some(mut lease) = auth_lease {
-                    lease.abandon_before_spawn();
-                }
                 if out.disposition == "authenticated"
                     && let Some((cfg, saved, profile)) = provider
                 {

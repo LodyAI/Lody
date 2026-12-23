@@ -168,6 +168,9 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "connected turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -311,6 +314,9 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "switched turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -387,6 +393,9 @@ async fn resolve_session_tool_invocation_context_enforces_account_parity_across_
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "local turn".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

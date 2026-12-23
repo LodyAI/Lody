@@ -4,10 +4,10 @@ use crate::session_loro::{
     resolve_session_pull_request_links, write_session_meta_entry,
 };
 use lody_ports::{
-    DataPlaneRoom, EnginePort, EpochKeyMaterial, MachineSignTurnRequest, MachineSignedTurnIntent,
-    PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionDocAutomationTurnProbe,
-    SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId, WorkspaceId,
-    WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
+    DataPlaneRoom, EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
+    MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
+    SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId,
+    WorkspaceId, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::{JsonOp, JsonPatch, JsonPath, JsonValue, PathSeg};
 use loro_repo_engine::{
@@ -240,6 +240,15 @@ impl EnginePort for RepoEngineClient {
             &session_id.0,
             &fields,
         )))
+    }
+
+    fn read_project_group_local_projects(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        machine_id: &MachineId,
+    ) -> PortResult<Vec<LocalProjectId>> {
+        crate::project_group_scope::local_projects(&self.hub, workspace_id, session_id, machine_id)
     }
 
     fn read_effective_linked_pull_requests(

@@ -299,6 +299,16 @@ impl AcpFailure {
         }
     }
 
+    pub fn is_codex_refresh_contention(&self) -> bool {
+        matches!(
+            self,
+            Self::AgentRpc {
+                data: Some(val),
+                ..
+            } if val.get("kind").and_then(Value::as_str) == Some("codex_refresh_contention")
+        )
+    }
+
     pub fn port_kind(&self) -> PortErrorKind {
         match self {
             Self::LaunchConfig { .. } => PortErrorKind::InvalidInput,

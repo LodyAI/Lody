@@ -37,9 +37,10 @@ use lody_ports::{
     classify_provider_setup_outcome,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(test)]
@@ -360,6 +361,9 @@ pub(crate) fn settle_provider_setup_after_auth(
 }
 
 impl DaemonRuntime {
+    pub fn set_default_builtin_cli_types(&self, cli_types: Vec<String>) {
+        *self.default_builtin_cli_types.write() = Some(cli_types);
+    }
     /// Triggers encrypted private agent store migration and resumes any pending
     /// provider setup jobs once the workspace is unlocked (gated on first Machine Flock sync).
     pub fn notify_e2ee_workspace_unlocked(&self, workspace_id: &WorkspaceId) {
@@ -367,6 +371,87 @@ impl DaemonRuntime {
     }
 }
 
+/// Detects which default builtin CLI types (`kimi`, `grok`, `claude`, `codex`) have
+/// local credentials/config on this machine, matching TS `apps/cli/src/commands/start.ts`,
+/// `builtin-agent-credentials.ts`, and `packages/shared/src/node/cli-detection.ts`.
+pub fn detect_available_default_builtin_cli_types(
+    home_dir: Option<&Path>,
+    env: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut available = Vec::new();
+    let non_empty_env = |key: &str| {
+        env.get(key)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+
+    // kimi: (KIMI_CODE_HOME || home/.kimi-code)/credentials/kimi-code.json
+    if let Some(dir) =
+        non_empty_env("KIMI_CODE_HOME").or_else(|| home_dir.map(|h| h.join(".kimi-code")))
+        && dir.join("credentials").join("kimi-code.json").is_file()
+    {
+        available.push("kimi".to_string());
+    }
+    // grok: (GROK_HOME || home/.grok)/auth.json
+    if let Some(dir) = non_empty_env("GROK_HOME").or_else(|| home_dir.map(|h| h.join(".grok")))
+        && dir.join("auth.json").is_file()
+    {
+        available.push("grok".to_string());
+    }
+    // claude: home/.claude.json (file) || home/.claude (dir)
+    if let Some(home) = home_dir
+        && (home.join(".claude.json").is_file() || home.join(".claude").is_dir())
+    {
+        available.push("claude".to_string());
+    }
+    // codex: (CODEX_HOME || home/.codex)/auth.json
+    if let Some(dir) = non_empty_env("CODEX_HOME").or_else(|| home_dir.map(|h| h.join(".codex")))
+        && dir.join("auth.json").is_file()
+    {
+        available.push("codex".to_string());
+    }
+    available
+}
+
+fn ensure_default_builtin_agents(
+    runtime: &DaemonRuntime,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+) {
+    let cli_types = match runtime.default_builtin_cli_types.read().clone() {
+        Some(configured) => configured,
+        None => detect_available_default_builtin_cli_types(
+            lody_env::home_dir().as_deref(),
+            &lody_env::process_env_map(),
+        ),
+    };
+    if cli_types.is_empty() {
+        return;
+    }
+    let defaults: Vec<Value> = cli_types
+        .into_iter()
+        .map(|cli_type| {
+            json!({
+                "cliType": cli_type,
+                "id": uuid::Uuid::new_v4().to_string(),
+            })
+        })
+        .collect();
+    let now = runtime.deps.clock.now_epoch_ms().as_u64();
+    if let Ok(res) = dp.control_machine_agents_with_capabilities(
+        workspace_id,
+        json!({
+            "action": "_ensure_defaults",
+            "defaults": defaults,
+            "_now": now,
+        }),
+        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+    ) && res["created"].as_array().is_some_and(|arr| !arr.is_empty())
+    {
+        notify_agent_config_rooms_changed(runtime, workspace_id);
+    }
+}
 pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_id: &WorkspaceId) {
     if runtime.root_cancel.is_cancelled() {
         return;
@@ -382,6 +467,7 @@ pub(crate) fn resume_pending_provider_setups(runtime: &DaemonRuntime, workspace_
         );
         return;
     }
+    ensure_default_builtin_agents(runtime, dp, workspace_id);
     if runtime.provider_setup_checker.read().is_none() {
         return;
     }

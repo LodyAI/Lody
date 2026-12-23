@@ -183,7 +183,7 @@ impl LoroSessionRunner {
         }
     }
 
-    pub(super) fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
+    pub(crate) fn has_rpc_pending_turn(&self, workspace_id: &str, session_id: &str) -> bool {
         self.rpc_pending_turns
             .lock()
             .contains_key(&(workspace_id.to_string(), session_id.to_string()))

@@ -311,7 +311,7 @@ impl AuthCell {
                 None,
             )));
         }
-        let issued_at = self.clock.now_epoch_ms().as_u64();
+        let issued_at = self.clock.now_server_epoch_ms().as_u64();
         let exp_ms = issued_at.saturating_add(fresh.expires_in_secs.saturating_mul(1_000));
         let next_token = SecretString::new(trimmed_token);
         let mut guard = self.inner.write();
@@ -383,7 +383,7 @@ impl AuthCell {
         refresher: &dyn WorkspaceTokenRefresher,
     ) -> PortResult<TokenSnapshot> {
         let snap = self.current()?;
-        let now_ms = self.clock.now_epoch_ms().as_u64();
+        let now_ms = self.clock.now_server_epoch_ms().as_u64();
         if now_ms.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < snap.exp_ms {
             return Ok(snap);
         }
@@ -397,7 +397,7 @@ impl AuthCell {
 
         let _gate = self.refresh_gate.lock().await;
         let current = self.current()?;
-        let now_after = self.clock.now_epoch_ms().as_u64();
+        let now_after = self.clock.now_server_epoch_ms().as_u64();
         if (current.generation != snap.generation && now_after < current.exp_ms)
             || now_after.saturating_add(CLOUD_SYNC_TOKEN_REFRESH_LEAD_MS) < current.exp_ms
         {

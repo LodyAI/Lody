@@ -104,6 +104,33 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn cancel_active_turns_for_workspace(&self, workspace_id: &WorkspaceId) {
+        let ws = workspace_id.clone();
+        let loro_runner = self.loro_runner.clone();
+        let handles: Vec<crate::actor::SessionHandle> = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .map(|mount| mount.session_handles())
+            .unwrap_or_default();
+        let fut = async move {
+            if let Some(runner) = loro_runner {
+                runner.cancel_active_turns_in_workspace(&ws).await;
+            }
+            for handle in handles {
+                lody_telemetry::ResultObserveExt::log_debug_if_err(
+                    handle.cancel(false).await,
+                    "runtime.cancel_active_turns_for_workspace",
+                );
+            }
+        };
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            drop(rt.spawn(fut));
+        } else if let Some(rt) = &self.owned_tokio {
+            drop(rt.spawn(fut));
+        }
+    }
+
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
         self.block_on_sync("tokio runtime unavailable", self.execute_async(caller, cmd))
     }
@@ -373,6 +400,15 @@ impl ApplicationService for DaemonRuntime {
         acp_helpers::run_authenticate_acp(self, caller, request, on_progress)
     }
 
+    fn refresh_provider_rate_limits(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        config_id: &str,
+    ) -> PortResult<bool> {
+        self.refresh_provider_rate_limits_impl(caller, workspace_id, config_id)
+    }
+
     fn set_data_plane_push_sink(&self, sink: Arc<dyn lody_ports::DataPlanePushSink>) {
         self.attach_data_plane_push_sink(sink);
     }
@@ -411,6 +447,9 @@ impl ApplicationService for DaemonRuntime {
     ) {
         self.handle_data_plane_room_changed(workspace_id, room);
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
+        if matches!(room, lody_ports::DataPlaneRoom::Meta) {
+            self.maybe_publish_machine_device_note(workspace_id);
+        }
     }
 
     fn refresh_local_project_git_metadata(&self) {
@@ -1080,6 +1119,57 @@ impl ApplicationService for DaemonRuntime {
                     .await)
             },
         )
+    }
+
+    fn mcp_unread_inbox_notice(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> Option<String> {
+        let requester_uid = caller.effective_user_id().cloned()?;
+        if session_id.0.trim().is_empty() || requester_uid.0.trim().is_empty() {
+            return None;
+        }
+        let items = self
+            .deps
+            .inbox
+            .list_unread_completed_items(workspace_id, session_id, &requester_uid, 6)
+            .ok()?;
+        if items.is_empty() {
+            return None;
+        }
+        let total = items.len();
+        let listed: Vec<String> = items
+            .iter()
+            .take(5)
+            .map(|item| {
+                let status = match item.status {
+                    lody_ports::OperationItemStatus::Succeeded => "succeeded",
+                    lody_ports::OperationItemStatus::Failed => "failed",
+                    lody_ports::OperationItemStatus::Cancelled => "cancelled",
+                    lody_ports::OperationItemStatus::TimedOut => "timed_out",
+                    _ => "completed",
+                };
+                match item.completed_at.as_deref() {
+                    Some(at) if !at.is_empty() => {
+                        format!("{} ({status}, completedAt={at})", item.operation_id)
+                    }
+                    _ => format!("{} ({status})", item.operation_id),
+                }
+            })
+            .collect();
+        let hidden = total.saturating_sub(listed.len());
+        let more = if hidden > 0 {
+            format!(" (+{hidden} more)")
+        } else {
+            String::new()
+        };
+        let plural = if total == 1 { "" } else { "s" };
+        Some(format!(
+            "[Lody Inbox] {total} completed operation{plural} unread: {}{more}. Available via lody_operation (action \"get\").",
+            listed.join("; ")
+        ))
     }
 }
 

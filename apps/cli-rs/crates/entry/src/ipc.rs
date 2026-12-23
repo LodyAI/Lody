@@ -386,6 +386,25 @@ async fn handle_session_control(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
+            let title = payload
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let mode_id = acp_cfg
+                .and_then(|c| c.get("modeId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            let model_id = acp_cfg
+                .and_then(|c| c.get("modelId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
             let cmd = AppCommand::CreateSession {
                 workspace_id,
                 session_id,
@@ -397,6 +416,9 @@ async fn handle_session_control(
                 custom_acp,
                 mcp_server_ids: lody_ports::read_turn_mcp_server_ids(acp_cfg),
                 prompt,
+                title,
+                mode_id,
+                model_id,
             };
             let res = tokio::task::spawn_blocking(move || service.execute(&caller, cmd)).await;
             match res {
@@ -820,14 +842,24 @@ async fn handle_session_control(
                 .get("configId")
                 .and_then(Value::as_str)
                 .unwrap_or("")
+                .trim()
                 .to_string();
+            let cid = config_id.clone();
+            let ws = workspace_id.clone();
+            let success = tokio::task::spawn_blocking(move || {
+                service
+                    .refresh_provider_rate_limits(&caller, &ws, &cid)
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
             session_control_ok(
                 &headers,
                 &[json!({
                     "type": "machine/provider-rate-limits-refresh_response",
                     "machineId": st.machine_id,
                     "configId": config_id,
-                    "success": true,
+                    "success": success,
                 })],
             )
         }
@@ -1898,6 +1930,7 @@ async fn serve_local_daemon_inner(
                     local_user_id.clone(),
                     host,
                 );
+                let revoke_svc = controls.clone();
                 let ctx = RemoteSyncContext {
                     host_type,
                     session_control: Some(Arc::new(move |ws, user, method, params| {
@@ -1911,6 +1944,11 @@ async fn serve_local_daemon_inner(
                                 PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                             })?
                             .verified_session_control(&caller, ws, method, params)
+                    })),
+                    on_workspace_access_revoked: Some(Arc::new(move |ws| {
+                        if let Some(service) = revoke_svc.upgrade() {
+                            service.cancel_active_turns_for_workspace(ws);
+                        }
                     })),
                     preview_control: Some(Arc::new(move |ws, method, params| {
                         let caller_user_id = if method == "machine/preview-control" {
@@ -2253,6 +2291,7 @@ async fn serve_local_daemon_inner(
                 resolved_uid.clone(),
                 host,
             );
+            let revoke_svc = Arc::downgrade(&svc);
             let ctx = RemoteSyncContext {
                 host_type,
                 session_control: Some(Arc::new(move |ws, user, method, params| {
@@ -2266,6 +2305,11 @@ async fn serve_local_daemon_inner(
                             PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                         })?
                         .verified_session_control(&caller, ws, method, params)
+                })),
+                on_workspace_access_revoked: Some(Arc::new(move |ws| {
+                    if let Some(service) = revoke_svc.upgrade() {
+                        service.cancel_active_turns_for_workspace(ws);
+                    }
                 })),
                 preview_control: Some(Arc::new(move |ws, method, params| {
                     let caller_user_id = if method == "machine/preview-control" {

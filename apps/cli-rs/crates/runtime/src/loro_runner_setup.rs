@@ -11,6 +11,7 @@ impl DaemonRuntime {
         data_plane: Arc<dyn DataPlaneSyncPort>,
     ) -> loro_session_runner::LoroSessionRunner {
         let dp_for_hook = Arc::clone(&data_plane);
+        let dp_for_plugin = Arc::clone(&data_plane);
         let mut runner = loro_session_runner::LoroSessionRunner::new(
             Arc::clone(&self.deps),
             data_plane,
@@ -37,7 +38,9 @@ impl DaemonRuntime {
                     _ => Vec::new(),
                 }
             }));
+        runner.e2ee_gateway = Some(Arc::downgrade(&self.e2ee_gateway));
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
+        runner.set_provider_quota_updates(Arc::clone(&self.provider_quota_updates));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
         let workspaces_for_wake = Arc::clone(&self.workspaces);
         let wake: crate::loro_session_lifecycle::SupervisorWakeCallback = Arc::new(move |ws| {
@@ -50,6 +53,7 @@ impl DaemonRuntime {
             }
         });
         runner.set_supervisor_wake_callback(Arc::clone(&wake));
+        runner.set_host_instance(self.code_collab_v3_host_instance.clone());
         let preview_worker = Arc::downgrade(&self.preview_worker);
         let preview_ctx = crate::web_preview::LaunchContext::from_runtime(self);
         let preview_engine = Arc::clone(&self.deps.engine);
@@ -90,8 +94,26 @@ impl DaemonRuntime {
         // owns `roost_history`) creates a reference cycle that leaks `LoroEngineHub` (`files.lock`).
         let auto_title_ctx =
             crate::title_generator::AutoTitleContext::from_runtime(self, dp_for_auto_title);
+        let backfill_for_settlement = Arc::downgrade(&self.attachment_backfill);
+        let plugin_worker_weak = Arc::downgrade(&self.plugin_worker);
+        let plugin_deps = Arc::clone(&self.deps);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
+            if let Some(worker) = plugin_worker_weak.upgrade()
+                && let Some(backend) = plugin_deps.backend.as_ref()
+                && let Ok(Some(uid)) = backend.control_plane().authenticated_user_id()
+            {
+                crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
+                    &worker,
+                    &dp_for_plugin,
+                    &plugin_deps.machine_id.0,
+                    &uid.0,
+                    &settlement,
+                );
+            }
             crate::title_generator::maybe_spawn_auto_title_with_ctx(&auto_title_ctx, &settlement);
+            if let Some(bf) = backfill_for_settlement.upgrade() {
+                bf.enqueue_session_scan(&settlement.workspace_id, &settlement.session_id);
+            }
             mcp_settlement_hook(settlement);
         }));
         // Use a weak ref to break the `LoroSessionRunner -> RoostHistoryService -> LoroSessionRunner`
@@ -112,6 +134,11 @@ impl DaemonRuntime {
                     },
                 );
             }));
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            runner.start_idle_gc_loop(&h);
+        } else if let Some(rt) = &self.owned_tokio {
+            runner.start_idle_gc_loop(rt.handle());
+        }
         runner
     }
 
