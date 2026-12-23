@@ -34,6 +34,9 @@ mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
+pub mod machine_metadata_prefs;
+#[cfg(test)]
+mod machine_metadata_prefs_tests;
 pub mod machine_monitor;
 pub mod managed_profile;
 mod managed_runtime_updates;
@@ -686,10 +689,14 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
+        self.maybe_publish_machine_dotlody_path(workspace_id);
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
         };
+        if matches!(mode, WorkspaceSecurityMode::Encrypted { .. }) {
+            self.maybe_publish_machine_device_note(workspace_id);
+        }
         self.ensure_not_shutting_down()?;
         let view = self
             .workspaces
