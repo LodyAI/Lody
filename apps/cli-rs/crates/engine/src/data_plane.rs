@@ -345,6 +345,10 @@ pub const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION: u32 = 1;
 
 fn encrypted_machine_protocol_capabilities() -> Value {
     let mut caps = default_machine_protocol_capabilities();
+    if let Some(map) = caps.as_object_mut() {
+        map.remove("providerSetup");
+        map.remove("magpieImport");
+    }
     caps["e2eeSessionEditAndResend"] = json!(1);
     caps["e2eeSessionFork"] = json!(1);
     caps
@@ -426,6 +430,8 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["androidEmulatorQuality"] = json!(1);
     caps["androidEmulatorShutdown"] = json!(1);
     caps["localProjectHistoryProvider"] = json!(1);
+    caps["providerSetup"] = json!(1);
+    caps["magpieImport"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

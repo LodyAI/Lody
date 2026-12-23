@@ -2344,6 +2344,32 @@ pub type ProviderCheck = Arc<
 
 pub type PreviewControl = Arc<dyn Fn(&WorkspaceId, &str, Value) -> PortResult<Value> + Send + Sync>;
 
+/// Classifies a `machine/acp-capabilities-refresh` probe outcome into a durable
+/// provider-setup settlement status (`"verified"`, `"awaiting-auth"`, or `"failed"`)
+/// and optional `failureCode`, shared by both local and cloud setup workers.
+pub fn classify_provider_setup_outcome(outcome: Option<&Value>) -> (&'static str, Option<&str>) {
+    let failure_code = outcome.and_then(|v| v["failureCode"].as_str());
+    let status = match outcome {
+        Some(v) if v["authRequired"] == true => "awaiting-auth",
+        Some(v)
+            if v["success"] == true
+                && !v["capability"]["configOptions"]
+                    .as_array()
+                    .is_some_and(|opts| {
+                        opts.iter().any(|o| {
+                            o["category"] == "model"
+                                && o["type"] == "select"
+                                && o["options"].as_array().is_none_or(Vec::is_empty)
+                        })
+                    }) =>
+        {
+            "verified"
+        }
+        _ => "failed",
+    };
+    (status, failure_code)
+}
+
 /// Dispatch only after the cloud verified an exact, single-use session edit.
 pub type SessionControl =
     Arc<dyn Fn(&WorkspaceId, &str, &str, Value) -> PortResult<Value> + Send + Sync>;
