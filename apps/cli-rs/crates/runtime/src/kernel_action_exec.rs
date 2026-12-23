@@ -43,7 +43,8 @@ pub(crate) enum TaggedAcpEvent {
 impl TaggedAcpEvent {
     fn new(generation: Generation, event: AcpInboundEvent) -> Self {
         match event {
-            AcpInboundEvent::MessageChunk { text } => Self::Message(generation, text),
+            AcpInboundEvent::MessageChunk { text }
+            | AcpInboundEvent::PhasedMessageChunk { text, .. } => Self::Message(generation, text),
             AcpInboundEvent::ThoughtChunk { text } => Self::Thought(generation, text),
             other => Self::Other(generation, Box::new(other)),
         }
@@ -706,7 +707,8 @@ pub(crate) fn translate_running_acp_event(
     let mut flush_thought = false;
     let mut events = Vec::new();
     match ev {
-        AcpInboundEvent::MessageChunk { text } => {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => {
             flush_thought = true;
             events.push(KernelEvent::AgentOutputChunk {
                 generation,
@@ -912,6 +914,7 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
     matches!(
         event,
         AcpInboundEvent::MessageChunk { .. }
+            | AcpInboundEvent::PhasedMessageChunk { .. }
             | AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolStatus { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
@@ -1276,7 +1279,8 @@ pub(crate) fn map_idle_acp_event_to_kernel(
                 exit_code,
             })
         }
-        AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => Some(KernelEvent::AgentOutputChunk {
             generation,
             text,
             observed_at_ms: now_ms,

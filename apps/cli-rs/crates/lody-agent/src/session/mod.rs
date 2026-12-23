@@ -1027,6 +1027,75 @@ impl StdioAcpSession {
         allow_resume_fallback: bool,
         fork: Option<&AcpForkRequest>,
     ) -> Result<Self, AcpFailure> {
+        const CODEX_REFRESH_RETRY_DELAY: Duration = Duration::from_millis(750);
+        Self::spawn_with_policy_retry_delay(
+            spec,
+            sink,
+            handshake_timeout,
+            version_cache,
+            terminal_enabled_override,
+            allow_resume_fallback,
+            fork,
+            CODEX_REFRESH_RETRY_DELAY,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_policy_retry_delay(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+        terminal_enabled_override: Option<bool>,
+        allow_resume_fallback: bool,
+        fork: Option<&AcpForkRequest>,
+        retry_delay: Duration,
+    ) -> Result<Self, AcpFailure> {
+        let is_codex = spec.adapter_id == "codex"
+            || spec.adapter_id.starts_with("builtin:codex")
+            || spec.adapter_id.starts_with("registry:codex");
+        match Self::spawn_with_policy_once(
+            spec,
+            Arc::clone(&sink),
+            handshake_timeout,
+            version_cache,
+            terminal_enabled_override,
+            allow_resume_fallback,
+            fork,
+        ) {
+            Ok(session) => Ok(session),
+            Err(err) if is_codex && err.is_codex_refresh_contention() => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %spec.adapter_id,
+                    retry_delay_ms = retry_delay.as_millis() as u64,
+                    "Retrying Codex session startup once after refresh contention"
+                );
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+                Self::spawn_with_policy_once(
+                    spec,
+                    sink,
+                    handshake_timeout,
+                    version_cache,
+                    terminal_enabled_override,
+                    allow_resume_fallback,
+                    fork,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn spawn_with_policy_once(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+        terminal_enabled_override: Option<bool>,
+        allow_resume_fallback: bool,
+        fork: Option<&AcpForkRequest>,
+    ) -> Result<Self, AcpFailure> {
         let quirks = ProviderQuirks::from_adapter_id(&spec.adapter_id);
         let terminal_enabled =
             terminal_enabled_override.unwrap_or_else(|| quirks.default_terminal_enabled());
@@ -2546,5 +2615,69 @@ rl.on("line", (line) => {
                 .message()
                 .contains("does not offer a reasoning effort option")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_refresh_contention_retries_once_in_fresh_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let counter = dir.path().join("attempts.txt");
+        let script_path = dir.path().join("fake-codex-refresh.js");
+        let script = format!(
+            r#"const fs = require('fs');
+const readline = require('readline');
+const counterPath = {};
+const count = fs.existsSync(counterPath) ? parseInt(fs.readFileSync(counterPath, 'utf8'), 10) + 1 : 1;
+fs.writeFileSync(counterPath, String(count));
+const rl = readline.createInterface({{ input: process.stdin }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}} }} }});
+  }} else if (msg.method === 'session/new') {{
+    if (count === 1) {{
+      send({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32000, message: 'token refresh contention', data: {{ kind: 'codex_refresh_contention' }} }} }});
+    }} else {{
+      send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'codex-recovered' }} }});
+    }}
+  }}
+}});
+"#,
+            serde_json::to_string(&counter.to_string_lossy().to_string()).expect("json")
+        );
+        std::fs::write(&script_path, script).expect("write script");
+
+        struct NoopSink;
+        impl AcpEventSink for NoopSink {
+            fn on_acp_event(&self, _: AcpInboundEvent) {}
+        }
+        let session = StdioAcpSession::spawn_with_policy_retry_delay(
+            &AcpSpawnSpec {
+                adapter_id: "builtin:codex:cfg-1".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().to_string()],
+                cwd: dir.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::new(NoopSink),
+            Duration::from_secs(10),
+            None,
+            None,
+            true,
+            None,
+            Duration::ZERO,
+        )
+        .expect("second attempt after codex_refresh_contention must succeed");
+        assert_eq!(session.acp_session_id(), "codex-recovered");
+        assert_eq!(
+            std::fs::read_to_string(&counter).expect("read counter"),
+            "2"
+        );
+        drop(session.terminate());
     }
 }

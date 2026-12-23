@@ -9,48 +9,6 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-const CLAUDE_EXPLICIT_INTENT_TRIGGERS: [&str; 10] = [
-    "CLAUDE_CONFIG_DIR",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_BEDROCK_BASE_URL",
-    "ANTHROPIC_VERTEX_BASE_URL",
-    "ANTHROPIC_FOUNDRY_BASE_URL",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-];
-
-const CLAUDE_AUTH_ROUTING_KEYS: [&str; 26] = [
-    "CLAUDE_CONFIG_DIR",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_BEDROCK_BASE_URL",
-    "ANTHROPIC_VERTEX_BASE_URL",
-    "ANTHROPIC_FOUNDRY_BASE_URL",
-    "ANTHROPIC_FOUNDRY_RESOURCE",
-    "ANTHROPIC_FOUNDRY_API_KEY",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
-    "CLAUDE_CODE_SKIP_VERTEX_AUTH",
-    "CLAUDE_CODE_SKIP_FOUNDRY_AUTH",
-    "AWS_BEARER_TOKEN_BEDROCK",
-    "ANTHROPIC_VERTEX_PROJECT_ID",
-    "CLOUD_ML_REGION",
-    "ANTHROPIC_MODEL",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    "ANTHROPIC_SMALL_FAST_MODEL",
-    "CLAUDE_CODE_SUBAGENT_MODEL",
-    "ANTHROPIC_SMALL_FAST_MODEL_AWS_REGION",
-];
-
 /// Merges host spawn environment (`ELECTRON_RUN_AS_NODE` and test-injected host env) underneath
 /// `resolve_acp_launch_spec` output without re-introducing scrubbed inherited Claude auth/routing
 /// environment variables when the agent config specifies explicit Claude auth/endpoint overrides.
@@ -59,18 +17,11 @@ pub(crate) fn merge_agent_spawn_env(
     mut host_env: BTreeMap<String, String>,
     resolved_env: BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let is_claude = (cfg.cli_type == "builtin" && cfg.agent_type == "claude")
-        || (cfg.cli_type == "registry" && cfg.agent_type == "claude-p");
-    if is_claude
-        && CLAUDE_EXPLICIT_INTENT_TRIGGERS
-            .iter()
-            .any(|k| cfg.env.contains_key(*k))
-    {
-        for key in CLAUDE_AUTH_ROUTING_KEYS {
-            if !cfg.env.contains_key(key) {
-                host_env.remove(key);
-            }
-        }
+    if lody_agent::launch::env_pipeline::should_scrub_claude_auth_env(
+        &cfg.cli_type,
+        &cfg.agent_type,
+    ) {
+        lody_agent::launch::env_pipeline::scrub_inherited_claude_auth_env(&mut host_env, &cfg.env);
     }
     host_env.extend(resolved_env);
     if let Some(home) = lody_env::home_dir() {

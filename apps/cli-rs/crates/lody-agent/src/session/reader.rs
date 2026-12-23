@@ -655,6 +655,7 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
                     !matches!(
                         event,
                         AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::PhasedMessageChunk { .. }
                             | AcpInboundEvent::ThoughtChunk { .. }
                             | AcpInboundEvent::ToolStatus { .. }
                             | AcpInboundEvent::ToolCallDetail { .. }
