@@ -34,6 +34,7 @@ mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
 pub mod machine_monitor;
+mod managed_runtime_updates;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
