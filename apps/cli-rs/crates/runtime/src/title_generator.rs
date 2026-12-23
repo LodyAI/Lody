@@ -1050,9 +1050,10 @@ fn run_isolated_title_prompt(
         if let Some(w) = &cancel_watcher {
             w.abort();
         }
-        session
-            .terminate()
-            .log_debug_if_err("title_generator.terminate_after_config_err");
+        cleanup_ephemeral_title_session(
+            session.as_ref(),
+            "title_generator.terminate_after_config_err",
+        );
         return Err((SessionGenerateTitleErrorCode::GenerationFailed, msg));
     }
     sink.reset();
@@ -1062,9 +1063,10 @@ fn run_isolated_title_prompt(
         if let Some(w) = cancel_watcher {
             w.abort();
         }
-        session
-            .terminate()
-            .log_debug_if_err("title_generator.terminate_after_send_err");
+        cleanup_ephemeral_title_session(
+            session.as_ref(),
+            "title_generator.terminate_after_send_err",
+        );
         return Err((SessionGenerateTitleErrorCode::GenerationFailed, err.message));
     }
 
@@ -1086,10 +1088,16 @@ fn run_isolated_title_prompt(
         w.abort();
     }
 
-    session
-        .terminate()
-        .log_debug_if_err("title_generator.terminate_after_prompt");
+    cleanup_ephemeral_title_session(session.as_ref(), "title_generator.terminate_after_prompt");
     outcome
+}
+
+fn cleanup_ephemeral_title_session(session: &dyn AcpSessionPort, terminate_label: &'static str) {
+    // Best-effort: failing to delete the scratch session must never affect the title result.
+    session
+        .delete_session()
+        .log_debug_if_err("title_generator.delete_session");
+    session.terminate().log_debug_if_err(terminate_label);
 }
 
 /// Executes on-demand `session/generate-title` RPC over recent conversation history.
@@ -2496,5 +2504,118 @@ mod tests {
                 ("reasoning_effort".to_string(), json!("low")),
             ]
         );
+    }
+
+    #[test]
+    fn title_generation_deletes_ephemeral_session_before_terminate_and_ignores_delete_error() {
+        struct DeleteFailingTitleSession {
+            sink: Arc<dyn AcpEventSink>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl AcpSessionPort for DeleteFailingTitleSession {
+            fn acp_session_id(&self) -> &str {
+                "acp-delete-fail-title"
+            }
+            fn send_prompt(&self, _prompt: &str) -> PortResult<()> {
+                self.sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                    text: "Clean title".to_string(),
+                });
+                self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                    stop_reason: "end_turn".to_string(),
+                });
+                Ok(())
+            }
+            fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+                Ok(SteerVerdict::NotApplied)
+            }
+            fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+                Ok(())
+            }
+            fn cancel_turn(&self) -> PortResult<()> {
+                Ok(())
+            }
+            fn delete_session(&self) -> PortResult<bool> {
+                self.events.lock().push("delete");
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "session/delete failed",
+                ))
+            }
+            fn terminate(&self) -> PortResult<()> {
+                self.events.lock().push("terminate");
+                Ok(())
+            }
+        }
+        struct DeleteFailingLauncher {
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl AcpLauncherPort for DeleteFailingLauncher {
+            fn max_concurrent_starts(&self) -> usize {
+                1
+            }
+            fn launch_session(
+                &self,
+                _spec: &AcpSpawnSpec,
+                sink: Arc<dyn AcpEventSink>,
+            ) -> PortResult<Box<dyn AcpSessionPort>> {
+                Ok(Box::new(DeleteFailingTitleSession {
+                    sink,
+                    events: Arc::clone(&self.events),
+                }))
+            }
+        }
+
+        let dp = Arc::new(TestDataPlane::default());
+        let ws = WorkspaceId("local".to_string());
+        let sid = "sess-delete-title".to_string();
+        let mut meta = BTreeMap::new();
+        meta.insert("agentConfigId".to_string(), json!("cfg-del-title"));
+        meta.insert("cliType".to_string(), json!("custom"));
+        meta.insert("agentType".to_string(), json!("scripted"));
+        dp.meta.lock().insert((ws.0.clone(), sid.clone()), meta);
+        dp.agent_configs.lock().insert(
+            "cfg-del-title".to_string(),
+            json!({
+                "id": "cfg-del-title",
+                "machineId": "m1",
+                "name": "Scripted",
+                "cliType": "custom",
+                "agentType": "scripted",
+                "env": {}
+            }),
+        );
+        dp.history.lock().insert(
+            (ws.0.clone(), sid.clone()),
+            vec![json!({
+                "role": "user",
+                "items": [{ "type": "text", "text": "Delete ephemeral session" }]
+            })],
+        );
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let (notify_tx, _notify_rx) = mpsc::channel();
+        let push_sink = Arc::new(StubPushSink {
+            events: Mutex::new(Vec::new()),
+            notify_tx,
+        });
+        let runtime = build_runtime(
+            Arc::clone(&dp),
+            Arc::new(DeleteFailingLauncher {
+                events: Arc::clone(&events),
+            }) as Arc<dyn AcpLauncherPort>,
+            push_sink,
+        );
+
+        let outcome = generate_session_title_rpc(
+            &runtime,
+            SessionGenerateTitleRequest {
+                workspace_id: ws,
+                session_id: SessionId(sid.clone()),
+                requested_by_user_id: "u-1".to_string(),
+            },
+        )
+        .expect("delete failure must not fail title generation");
+        assert_eq!(outcome, SessionGenerateTitleOutcome::ok(sid, "Clean title"));
+        assert_eq!(*events.lock(), vec!["delete", "terminate"]);
     }
 }

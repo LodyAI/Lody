@@ -1030,6 +1030,7 @@ pub struct StdioAcpSession {
     goal_capability: Option<AcpGoalCapability>,
     steer_capability: Option<AcknowledgedSteerCapability>,
     subagents_cancel: bool,
+    session_delete: bool,
     observed_capabilities: AcpObservedSessionCapabilities,
     pub(crate) rpc: Arc<RpcChannel>,
 }
@@ -1262,6 +1263,7 @@ impl StdioAcpSession {
                     goal_capability: negotiated.goal_capability,
                     steer_capability: negotiated.steer_capability,
                     subagents_cancel: negotiated.subagents_cancel,
+                    session_delete: negotiated.session_delete,
                     observed_capabilities,
                     rpc,
                 })
@@ -1975,6 +1977,22 @@ impl AcpSessionPort for StdioAcpSession {
             return Ok(());
         }
         Err(PortError::capability_unavailable("subagentCancel"))
+    }
+
+    fn delete_session(&self) -> PortResult<bool> {
+        if !self.session_delete {
+            return Ok(false);
+        }
+        drop(
+            self.rpc
+                .call_blocking(
+                    "session/delete",
+                    json!({ "sessionId": self.acp_session_id }),
+                    Duration::from_secs(5),
+                )
+                .map_err(PortError::from)?,
+        );
+        Ok(true)
     }
 
     fn terminate(&self) -> PortResult<()> {
@@ -2905,5 +2923,92 @@ rl.on('line', (line) => {{
             "2"
         );
         drop(session.terminate());
+    }
+
+    #[test]
+    fn stdio_session_delete_sends_rpc_only_when_advertised() {
+        let temp = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, advertise_delete: bool, log_path: &std::path::Path| {
+            let script = temp.path().join(name);
+            let delete_cap = if advertise_delete {
+                r#""delete": {}"#
+            } else {
+                ""
+            };
+            std::fs::write(
+                &script,
+                format!(
+                    r#"
+import fs from "node:fs";
+import readline from "node:readline";
+const log = {log:?};
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{ sessionCapabilities: {{ {delete_cap} }} }} }} }});
+  }} else if (msg.method === "session/new") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ sessionId: "ephemeral-1" }} }});
+  }} else if (msg.method === "session/delete") {{
+    fs.appendFileSync(log, msg.params.sessionId + "\n");
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{}} }});
+  }}
+}});
+"#,
+                    log = log_path.to_string_lossy()
+                ),
+            )
+            .unwrap();
+            script
+        };
+
+        struct NoopSink;
+        impl AcpEventSink for NoopSink {
+            fn on_acp_event(&self, _event: AcpInboundEvent) {}
+        }
+
+        let log_yes = temp.path().join("yes.log");
+        let script_yes = make_script("del-yes.mjs", true, &log_yes);
+        let sess_yes = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:del-yes".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script_yes.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::new(NoopSink),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(sess_yes.delete_session().unwrap());
+        assert_eq!(std::fs::read_to_string(&log_yes).unwrap(), "ephemeral-1\n");
+        drop(sess_yes.terminate());
+
+        let log_no = temp.path().join("no.log");
+        let script_no = make_script("del-no.mjs", false, &log_no);
+        let sess_no = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "custom:del-no".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script_no.to_string_lossy().into_owned()],
+                cwd: temp.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::new(NoopSink),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(!sess_no.delete_session().unwrap());
+        assert!(!log_no.exists());
+        drop(sess_no.terminate());
     }
 }
