@@ -623,6 +623,15 @@ pub struct PermissionDecision {
     pub notes: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpInlineImage {
+    pub data: String,
+    #[serde(rename = "mimeType")]
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AcpInboundEvent {
     MessageChunk {
@@ -631,6 +640,22 @@ pub enum AcpInboundEvent {
     PhasedMessageChunk {
         text: String,
         phase: String,
+    },
+    InlineImageChunk {
+        image: AcpInlineImage,
+    },
+    ImageGenerationBegin {
+        call_id: String,
+    },
+    ImageGenerationEnd {
+        call_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revised_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<AcpInlineImage>,
     },
     ThoughtChunk {
         text: String,

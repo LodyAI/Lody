@@ -5,14 +5,19 @@ use crate::extensions::{
     read_lody_extension_meta,
 };
 use crate::quirks::ProviderQuirks;
-use lody_ports::{AcpFailure, AcpInboundEvent, AcpNativeActivity};
+use lody_ports::{AcpFailure, AcpInboundEvent, AcpInlineImage, AcpNativeActivity};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+const IMAGE_GENERATION_TOOL_NAME: &str = "image_generation";
+const IMAGE_GENERATION_REVISED_PROMPT_PREFIX: &str = "Revised prompt: ";
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ParsedToolCallUpdate {
     pub tool_call_id: String,
     pub title: Option<String>,
     pub status: String,
+    pub raw_status: Option<String>,
     pub kind: Option<String>,
     pub raw_input: Option<Value>,
     pub raw_output: Option<Value>,
@@ -64,6 +69,9 @@ pub(crate) enum ParsedSessionUpdate {
         text: String,
         message_id: Option<String>,
         phase: Option<String>,
+    },
+    InlineImageChunk {
+        image: AcpInlineImage,
     },
     ThoughtChunk {
         text: String,
@@ -136,25 +144,28 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .get("messageId")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
-            if let Some(content) = update.get("content")
-                && let Some(text) = content.get("text").and_then(Value::as_str)
-            {
-                let content_type = content
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("text");
-                if matches!(content_type, "thought" | "thinking") {
-                    return ParsedSessionUpdate::ThoughtChunk {
+            if let Some(content) = update.get("content") {
+                if let Some(text) = content.get("text").and_then(Value::as_str) {
+                    let content_type = content
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("text");
+                    if matches!(content_type, "thought" | "thinking") {
+                        return ParsedSessionUpdate::ThoughtChunk {
+                            text: text.to_string(),
+                            message_id,
+                        };
+                    }
+                    let phase = parse_lody_message_phase(update.get("_meta"));
+                    return ParsedSessionUpdate::MessageChunk {
                         text: text.to_string(),
                         message_id,
+                        phase,
                     };
                 }
-                let phase = parse_lody_message_phase(update.get("_meta"));
-                return ParsedSessionUpdate::MessageChunk {
-                    text: text.to_string(),
-                    message_id,
-                    phase,
-                };
+                if let Some(image) = parse_inline_image_block(content) {
+                    return ParsedSessionUpdate::InlineImageChunk { image };
+                }
             }
             ParsedSessionUpdate::Other {
                 kind: kind.to_string(),
@@ -256,6 +267,10 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let raw_status = update
+                .get("status")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             let parsed = ParsedToolCallUpdate {
                 tool_call_id: update
                     .get("toolCallId")
@@ -266,11 +281,8 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                     .get("title")
                     .and_then(Value::as_str)
                     .map(ToOwned::to_owned),
-                status: update
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("pending")
-                    .to_string(),
+                status: raw_status.clone().unwrap_or_else(|| "pending".to_string()),
+                raw_status,
                 kind: update
                     .get("kind")
                     .and_then(Value::as_str)
@@ -353,8 +365,117 @@ pub(crate) struct RouterObservationState {
     pub latest_usage: Option<Value>,
     pub latest_session_info: Option<Value>,
     pub last_tool_meta: Option<Value>,
+    pub image_generation_call_ids: BTreeSet<String>,
     pub v2_streamed_messages: crate::v2_subagents::V2StreamedMessageTracker,
     pub v2_tool_call_content: crate::v2_subagents::V2ToolCallContentTracker,
+}
+
+fn parse_inline_image_block(content: &Value) -> Option<AcpInlineImage> {
+    if content.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let data = content
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let mime_type = content
+        .get("mimeType")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    let uri = content
+        .get("uri")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    Some(AcpInlineImage {
+        data: data.to_string(),
+        mime_type: mime_type.to_string(),
+        uri,
+    })
+}
+
+fn is_canonical_image_generation(meta: Option<&Value>) -> bool {
+    meta.and_then(|m| m.pointer("/lody/toolName"))
+        .and_then(Value::as_str)
+        == Some(IMAGE_GENERATION_TOOL_NAME)
+        || meta.and_then(|m| m.get(TOOL_NAME)).and_then(Value::as_str)
+            == Some(IMAGE_GENERATION_TOOL_NAME)
+}
+
+#[derive(Default)]
+struct RawImageGenFields {
+    revised_prompt: Option<String>,
+    saved_path: Option<String>,
+    status: Option<String>,
+    image_data: Option<String>,
+}
+
+fn extract_image_generation_raw_output_fields(raw_output: Option<&Value>) -> RawImageGenFields {
+    let parsed_owned: Value;
+    let record = match raw_output {
+        Some(Value::Object(map)) => map,
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+            Ok(val @ Value::Object(_)) => {
+                parsed_owned = val;
+                let Some(map) = parsed_owned.as_object() else {
+                    return RawImageGenFields::default();
+                };
+                map
+            }
+            _ => return RawImageGenFields::default(),
+        },
+        _ => return RawImageGenFields::default(),
+    };
+    let get_str = |keys: &[&str]| -> Option<String> {
+        keys.iter().find_map(|k| {
+            record
+                .get(*k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+    };
+    RawImageGenFields {
+        revised_prompt: get_str(&["revisedPrompt", "revised_prompt"]),
+        saved_path: get_str(&["savedPath", "saved_path"]),
+        status: get_str(&["status"]),
+        image_data: get_str(&["result"]),
+    }
+}
+
+#[derive(Default)]
+struct ContentImageGenFields {
+    revised_prompt: Option<String>,
+    saved_path: Option<String>,
+    image: Option<AcpInlineImage>,
+}
+
+fn extract_image_generation_content_fields(content: Option<&Value>) -> ContentImageGenFields {
+    let Some(blocks) = content.and_then(Value::as_array) else {
+        return ContentImageGenFields::default();
+    };
+    let mut out = ContentImageGenFields::default();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) != Some("content") {
+            continue;
+        }
+        let Some(inner) = block.get("content") else {
+            continue;
+        };
+        if inner.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(text) = inner.get("text").and_then(Value::as_str)
+            && out.revised_prompt.is_none()
+            && let Some(rest) = text.strip_prefix(IMAGE_GENERATION_REVISED_PROMPT_PREFIX)
+        {
+            out.revised_prompt = Some(rest.to_string());
+        } else if let Some(img) = parse_inline_image_block(inner) {
+            if let Some(uri) = img.uri.as_ref() {
+                out.saved_path = Some(uri.clone());
+            }
+            out.image = Some(img);
+        }
+    }
+    out
 }
 
 pub(crate) struct RoutedUpdateResult {
@@ -394,6 +515,9 @@ pub(crate) fn route_session_update(
                 } else {
                     events.push(AcpInboundEvent::MessageChunk { text });
                 }
+            }
+            ParsedSessionUpdate::InlineImageChunk { image } => {
+                events.push(AcpInboundEvent::InlineImageChunk { image });
             }
             ParsedSessionUpdate::ThoughtChunk { text, message_id } => {
                 if is_v2 {
@@ -460,6 +584,55 @@ pub(crate) fn route_session_update(
                 events.push(AcpInboundEvent::PlanUpdated { entries });
             }
             ParsedSessionUpdate::ToolCall(tc) | ParsedSessionUpdate::ToolCallUpdate(tc) => {
+                let is_begin = update
+                    .get("sessionUpdate")
+                    .or_else(|| update.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("tool_call");
+                let is_tracked = obs.image_generation_call_ids.contains(&tc.tool_call_id);
+                let intercept_image_gen = if is_begin {
+                    is_canonical_image_generation(tc.meta.as_ref())
+                } else {
+                    is_tracked
+                };
+                if intercept_image_gen {
+                    let raw_fields =
+                        extract_image_generation_raw_output_fields(tc.raw_output.as_ref());
+                    let status = tc.raw_status.clone().or(raw_fields.status);
+                    let is_terminal = matches!(status.as_deref(), Some("completed" | "failed"));
+
+                    if is_begin && !is_tracked {
+                        obs.image_generation_call_ids
+                            .insert(tc.tool_call_id.clone());
+                        events.push(AcpInboundEvent::ImageGenerationBegin {
+                            call_id: tc.tool_call_id.clone(),
+                        });
+                    }
+                    if let Some(status) = status {
+                        let content_fields =
+                            extract_image_generation_content_fields(tc.content.as_ref());
+                        let image = content_fields.image.or_else(|| {
+                            raw_fields.image_data.map(|data| AcpInlineImage {
+                                data,
+                                mime_type: "image/png".to_string(),
+                                uri: raw_fields.saved_path.clone(),
+                            })
+                        });
+                        events.push(AcpInboundEvent::ImageGenerationEnd {
+                            call_id: tc.tool_call_id.clone(),
+                            status,
+                            revised_prompt: content_fields
+                                .revised_prompt
+                                .or(raw_fields.revised_prompt),
+                            saved_path: content_fields.saved_path.or(raw_fields.saved_path),
+                            image,
+                        });
+                    }
+                    if is_terminal {
+                        obs.image_generation_call_ids.remove(&tc.tool_call_id);
+                    }
+                    continue;
+                }
                 if is_v2 {
                     obs.v2_tool_call_content.on_tool_call_update(
                         session_id,
@@ -751,5 +924,100 @@ mod tests {
                 update: lody_ports::AcpGoalUpdate::Cleared { thread_id }
             } if thread_id == "acp-s1"
         )));
+    }
+
+    #[test]
+    fn routes_codex_image_generation_and_inline_images_suppressing_raw_tool_calls() {
+        let mut quirks = ProviderQuirks::from_adapter_id("builtin:codex");
+        let mut obs = RouterObservationState::default();
+
+        let begin = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "img-call-1",
+            "title": "Image generation",
+            "status": "in_progress",
+            "_meta": { "lody": { "toolName": "image_generation" } }
+        });
+        let r1 = route_session_update(&mut quirks, &mut obs, "acp-s1", &begin, false);
+        assert!(
+            r1.events.iter().any(|ev| matches!(
+                ev,
+                AcpInboundEvent::ImageGenerationBegin { call_id } if call_id == "img-call-1"
+            )),
+            "expected ImageGenerationBegin, got {:?}",
+            r1.events
+        );
+        assert!(
+            !r1.events
+                .iter()
+                .any(|ev| matches!(ev, AcpInboundEvent::ToolCallDetail { .. })),
+            "image_generation tool_call must be suppressed"
+        );
+
+        let end = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "img-call-1",
+            "status": "completed",
+            "content": [
+                {
+                    "type": "content",
+                    "content": { "type": "text", "text": "Revised prompt: a sunny meadow" }
+                },
+                {
+                    "type": "content",
+                    "content": {
+                        "type": "image",
+                        "data": "iVBORw0KGgo=",
+                        "mimeType": "image/png",
+                        "uri": "/tmp/generated.png"
+                    }
+                }
+            ]
+        });
+        let r2 = route_session_update(&mut quirks, &mut obs, "acp-s1", &end, false);
+        assert!(
+            r2.events.iter().any(|ev| matches!(
+                ev,
+                AcpInboundEvent::ImageGenerationEnd {
+                    call_id,
+                    status,
+                    revised_prompt,
+                    saved_path,
+                    image: Some(img),
+                } if call_id == "img-call-1"
+                    && status == "completed"
+                    && revised_prompt.as_deref() == Some("a sunny meadow")
+                    && saved_path.as_deref() == Some("/tmp/generated.png")
+                    && img.data == "iVBORw0KGgo="
+                    && img.mime_type == "image/png"
+            )),
+            "expected ImageGenerationEnd, got {:?}",
+            r2.events
+        );
+        assert!(
+            !r2.events
+                .iter()
+                .any(|ev| matches!(ev, AcpInboundEvent::ToolCallDetail { .. })),
+            "image_generation tool_call_update must be suppressed"
+        );
+
+        let inline_chunk = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {
+                "type": "image",
+                "data": "iVBORw0KGgo=",
+                "mimeType": "image/png"
+            }
+        });
+        let r3 = route_session_update(&mut quirks, &mut obs, "acp-s1", &inline_chunk, false);
+        assert!(
+            r3.events.iter().any(|ev| matches!(
+                ev,
+                AcpInboundEvent::InlineImageChunk { image }
+                    if image.data == "iVBORw0KGgo=" && image.mime_type == "image/png"
+            )),
+            "expected InlineImageChunk, got {:?}",
+            r3.events
+        );
     }
 }

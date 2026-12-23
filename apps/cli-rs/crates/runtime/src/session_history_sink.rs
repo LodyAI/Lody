@@ -225,6 +225,10 @@ impl LoroHistorySink {
         }
     }
 
+    pub(crate) fn push_presence_only(&self, status: Option<Value>) {
+        self.push_presence(status);
+    }
+
     pub(crate) fn has_unconfirmed_write_error(&self) -> bool {
         self.unconfirmed_write_error.lock().is_some()
     }
@@ -2163,34 +2167,23 @@ pub(crate) async fn publish_running_presence_for_slot(
     reason: PresencePublishReason,
     switched_cfg: Option<&AgentConfigRecord>,
 ) {
-    let acp_sid = slot
-        .lock()
-        .warm
-        .as_ref()
-        .map(|w| w.port.acp_session_id().to_string());
-    publish_running_presence_sink(sink, clock, acp_sid.as_deref(), reason, switched_cfg).await;
-}
-
-pub(crate) async fn publish_running_presence_sink(
-    sink: &LoroHistorySink,
-    clock: &Arc<dyn ClockPort>,
-    acp_sid: Option<&str>,
-    reason: PresencePublishReason,
-    switched_cfg: Option<&AgentConfigRecord>,
-) {
-    let now_ms = clock.now_epoch_ms().as_u64();
+    let (acp_sid, img_gen) = {
+        let g = slot.lock();
+        (
+            g.warm.as_ref().map(|w| w.port.acp_session_id().to_string()),
+            !g.image_gen_active_calls.is_empty(),
+        )
+    };
     let status = match reason {
         PresencePublishReason::WaitingPermission => json!({ "type": "requestPermission" }),
-        PresencePublishReason::TurnStarted
-        | PresencePublishReason::StaleAcpRecovery
-        | PresencePublishReason::LateStreamActivity
-        | PresencePublishReason::NativeWorkRunning => json!({ "type": "running" }),
+        _ if img_gen => json!({ "type": "running", "activity": "image_generation" }),
+        _ => json!({ "type": "running" }),
     };
     sink.set_meta_status_with_agent_identity(
         status.clone(),
         Some(status),
-        acp_sid,
-        Some(now_ms),
+        acp_sid.as_deref(),
+        Some(clock.now_epoch_ms().as_u64()),
         switched_cfg,
     )
     .await;

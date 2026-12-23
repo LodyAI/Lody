@@ -1166,6 +1166,12 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         text: String,
     },
+    /// Appends structured items (such as `image_group`) to an existing assistant turn.
+    /// Returns `Some("matched")` when the target assistant entry exists, `None` otherwise.
+    AppendAssistantItems {
+        assistant_id: String,
+        items: Vec<Value>,
+    },
     UpsertAssistantToolCall {
         assistant_id: String,
         tool_call_id: String,

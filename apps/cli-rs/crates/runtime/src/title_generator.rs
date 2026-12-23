@@ -568,7 +568,10 @@ impl AcpEventSink for TitleCollectorSink {
             | AcpInboundEvent::SessionTitleUpdated { .. }
             | AcpInboundEvent::SubagentEvent { .. }
             | AcpInboundEvent::ContextWindowUsageUpdated { .. }
-            | AcpInboundEvent::SessionUsageUpdated { .. } => {}
+            | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
+            | AcpInboundEvent::InlineImageChunk { .. } => {}
         }
     }
 }
@@ -657,7 +660,10 @@ impl AcpEventSink for AsyncTitleCollectorSink {
             | AcpInboundEvent::SessionTitleUpdated { .. }
             | AcpInboundEvent::SubagentEvent { .. }
             | AcpInboundEvent::ContextWindowUsageUpdated { .. }
-            | AcpInboundEvent::SessionUsageUpdated { .. } => {}
+            | AcpInboundEvent::SessionUsageUpdated { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
+            | AcpInboundEvent::InlineImageChunk { .. } => {}
         }
     }
 }

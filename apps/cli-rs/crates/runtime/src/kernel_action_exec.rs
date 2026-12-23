@@ -136,7 +136,11 @@ pub(crate) struct SessionSlot {
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
+<<<<<<< HEAD
     pub last_activity_ms: Option<u64>,
+=======
+    pub image_gen_active_calls: std::collections::BTreeSet<String>,
+>>>>>>> origin/pr-5052
 }
 
 impl SessionSlot {
@@ -183,7 +187,11 @@ impl SessionSlot {
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
+<<<<<<< HEAD
             last_activity_ms: None,
+=======
+            image_gen_active_calls: std::collections::BTreeSet::new(),
+>>>>>>> origin/pr-5052
         }
     }
 
@@ -830,7 +838,10 @@ pub(crate) fn translate_running_acp_event(
         | AcpInboundEvent::SessionTitleUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
         | AcpInboundEvent::ContextWindowUsageUpdated { .. }
-        | AcpInboundEvent::SessionUsageUpdated { .. } => {}
+        | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -936,6 +947,9 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
         event,
         AcpInboundEvent::MessageChunk { .. }
             | AcpInboundEvent::PhasedMessageChunk { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
             | AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolStatus { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
@@ -1320,6 +1334,9 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::SubagentEvent { .. }
         | AcpInboundEvent::ContextWindowUsageUpdated { .. }
         | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
