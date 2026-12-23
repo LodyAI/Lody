@@ -1415,6 +1415,19 @@ impl LoroSessionRunner {
         turn: LoroPendingUserTurn,
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
+        self.execute_turn_body(workspace_id, session_id, meta, turn, slot)
+            .await;
+        self.reconcile_post_turn_idle_pump(workspace_id, session_id, slot);
+    }
+
+    async fn execute_turn_body(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        meta: &LoroMetaSessionInfo,
+        turn: LoroPendingUserTurn,
+        slot: &Arc<Mutex<SessionSlot>>,
+    ) {
         SessionSlot::stop_idle_pump(slot).await;
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
@@ -1935,7 +1948,9 @@ impl LoroSessionRunner {
                                             adapter_id: w.fingerprint.clone(),
                                             mcp_selection_digest: w.mcp_selection_digest.clone(),
                                             owner_user_id: owner_uid,
-                                            advertises_session_activity: true,
+                                            advertises_session_activity: w
+                                                .port
+                                                .advertises_session_activity(),
                                         },
                                         Arc::clone(&w.events_rx),
                                     )

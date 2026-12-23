@@ -161,6 +161,52 @@ impl LoroSessionRunner {
         u64::try_from(self.permission_timeout.read().as_millis()).unwrap_or(u64::MAX)
     }
 
+    /// Restores the idle ACP pump after any exit path of `execute_turn` when a live warm agent
+    /// remains in `SessionPhase::Idle`, or clears stale out-of-turn activity and releases its
+    /// Tonbo hold if no pump can run (archived, ownership lost, shutdown, or exited warm agent).
+    pub(super) fn reconcile_post_turn_idle_pump(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        slot: &Arc<Mutex<SessionSlot>>,
+    ) {
+        let should_spawn = {
+            let mut guard = slot.lock();
+            if !matches!(guard.state.phase, SessionPhase::Idle { .. }) {
+                false
+            } else {
+                let can_pump = !self.shutdown_token.is_cancelled()
+                    && !guard.ownership_lost
+                    && !guard.state.is_archived()
+                    && guard
+                        .warm
+                        .as_ref()
+                        .is_some_and(|w| !w.exited.load(Ordering::SeqCst));
+                if !can_pump {
+                    if let SessionPhase::Idle {
+                        retained_turn: Some(retained),
+                        ..
+                    } = &mut guard.state.phase
+                    {
+                        retained.late_activity_until_ms = None;
+                    }
+                    guard.state.native_activity = lody_kernel::NativeSessionActivity::Unsupported;
+                    guard.sync_work_hold(session_id);
+                    false
+                } else {
+                    guard.idle_pump.is_none()
+                }
+            }
+        };
+        if should_spawn {
+            self.spawn_idle_pump_if_warm(
+                workspace_id.clone(),
+                session_id.to_string(),
+                Arc::clone(slot),
+            );
+        }
+    }
+
     pub(crate) async fn reply_permission(
         &self,
         workspace_id: &WorkspaceId,
@@ -648,6 +694,36 @@ impl LoroSessionRunner {
             );
         };
         loop {
+            let late_deadline = {
+                let guard = slot.lock();
+                match &guard.state.phase {
+                    SessionPhase::Idle {
+                        retained_turn: Some(retained),
+                        ..
+                    } => retained.late_activity_until_ms,
+                    _ => None,
+                }
+            };
+            if let Some(until) = late_deadline {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                if now_ms >= until {
+                    let actions = self.step_slot(
+                        &slot,
+                        &session_id,
+                        KernelEvent::AdvanceClock { now_ms },
+                        "idle_late_activity_expired",
+                    );
+                    for action in &actions {
+                        self.execute_background_or_config_action(&slot, &sink, action)
+                            .await;
+                    }
+                    continue;
+                }
+            }
+            let late_sleep_ms = late_deadline.map(|until| {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                until.saturating_sub(now_ms).min(250)
+            });
             tokio::select! {
                 _ = stop_wait.notified() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
@@ -661,6 +737,19 @@ impl LoroSessionRunner {
                     let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                     if let Some(ms) = unread_batcher.flush_due(now_ms) {
                         write_unread(ms);
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(late_sleep_ms.unwrap_or(250))), if late_sleep_ms.is_some() => {
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    let actions = self.step_slot(
+                        &slot,
+                        &session_id,
+                        KernelEvent::AdvanceClock { now_ms },
+                        "idle_late_activity_tick",
+                    );
+                    for action in &actions {
+                        self.execute_background_or_config_action(&slot, &sink, action)
+                            .await;
                     }
                 }
                 maybe_ev = rx.recv() => {

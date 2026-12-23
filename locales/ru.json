@@ -3950,6 +3950,7 @@
   "sessions.tabs.viewersGroup": "Средства просмотра",
   "sessions.terminal.hide": "Скрыть панель терминала",
   "sessions.terminal.close": "Закрыть терминал",
+  "sessions.terminal.title": "Терминал",
   "sessions.terminal.new": "Новый терминал",
   "sessions.terminal.limit": "Не более {{max}} терминалов на сессию",
   "sessions.terminal.hidePanel": "Скрыть панель",
@@ -9774,5 +9775,10 @@
   "commands.palette.recentSessions": "Недавние чаты",
   "commands.palette.emptyTitle": "Ничего не найдено",
   "commands.palette.emptyForQuery": "Нет команд или чатов по запросу «{{query}}».",
-  "commands.palette.clearSearch": "Очистить поиск"
+  "commands.palette.clearSearch": "Очистить поиск",
+  "settings.agentRoles.errors.agentConfigRequired": "Выберите конфигурацию агента.",
+  "settings.agentRoles.errors.nameRequired": "Укажите название роли.",
+  "settings.mcp.errors.nameRequired": "Укажите название сервера.",
+  "settings.projectGroups.wizard.details.membersRequired": "Добавьте хотя бы одну папку или репозиторий.",
+  "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта."
 }

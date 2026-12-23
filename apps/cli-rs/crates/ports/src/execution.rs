@@ -608,6 +608,7 @@ pub enum SteerVerdict {
 pub enum AcpNativeActivity {
     Idle,
     Running,
+    RequiresAction,
     Background,
 }
 

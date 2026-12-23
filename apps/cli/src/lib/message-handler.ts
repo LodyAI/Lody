@@ -4165,10 +4165,15 @@ export class MessageHandler {
       this.userId,
       (id) => this.logger.warn(`[${id}] Plugin turn event unavailable`)
     );
+    this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.sessionActivePresence = new SessionActivePresenceControllerLegacy(
       this.workspaceDocument,
       this.machineId,
-      this.logger
+      this.logger,
+      {
+        tonboHold: this.tonboHold,
+        workspaceId: this.workspaceId,
+      }
     );
     this.supportRegistryAgentTypes = config.supportRegistryAgentTypes ?? [];
     this.closeSessionTerminals = config.closeSessionTerminals;
@@ -4201,7 +4206,6 @@ export class MessageHandler {
       `[machine-lifecycle] launchMode=${this.machineLifecycleCapability.launchMode} canRestart=${this.machineLifecycleCapability.canRemoteRestart} canUpgrade=${this.machineLifecycleCapability.canRemoteUpgrade}`
     );
     this.cloudPort = config.cloudPort;
-    this.tonboHold = config.tonboHold ?? noopTonboHoldHandle;
     this.notificationService = this.cloudPort.notifications;
     this.liveActivitySyncCoordinator = new LiveActivitySyncCoordinator({
       buildSummary: (userId, previousItems) => this.buildLiveActivitySummary(userId, previousItems),
@@ -5568,7 +5572,9 @@ export class MessageHandler {
 
     this.sessionManager.on('onNativeWorkChanged', (sessionId, work) => {
       this.sessionActivePresence.native.setNativeWork(sessionId, work);
-      if (work !== 'running') this.automationSessionAuthority?.notifyNativeIdle(sessionId);
+      if (work !== 'running' && work !== 'requires_action') {
+        this.automationSessionAuthority?.notifyNativeIdle(sessionId);
+      }
     });
 
     this.sessionManager.on('onSessionTitleUpdate', (sessionId, title) => {
@@ -15734,8 +15740,10 @@ export class MessageHandler {
         this.pendingPermissionRequests.has(sessionId) ||
         this.sessionDispatchWatcher.hasPendingDispatch(sessionId),
       hasGoal: (sessionId) => this.hasActiveGoal(sessionId),
-      nativeActivity: (sessionId) =>
-        this.getNativeWork(sessionId) === 'running' ? 'running' : 'idle',
+      nativeActivity: (sessionId) => {
+        const work = this.getNativeWork(sessionId);
+        return work === 'running' || work === 'requires_action' ? 'running' : 'idle';
+      },
       author: (sessionId) =>
         this.executionService.getActiveInvocationContext(sessionId)?.requesterUserId,
       canEdit: (sessionId, userId) => this.verifyAutomationEditAccess(sessionId, userId),

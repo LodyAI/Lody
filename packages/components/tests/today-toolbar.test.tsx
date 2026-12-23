@@ -5,7 +5,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createStore, Provider } from 'jotai';
 
-import { sidebarCollapsedAtom } from '../src/atoms/sidebar-state';
+import { sidebarCollapsedAtom, todayPinnedAtom } from '../src/atoms/sidebar-state';
 import {
   WINDOW_DRAG_REGION_CLASS,
   WINDOW_DRAG_EXEMPT_CLASS,
@@ -300,5 +300,78 @@ describe('Today toolbar window chrome', () => {
     expect(windowedClasses).toContain(WINDOWS_CAPTION_PAD_CLASS);
     const replacedClasses = fullscreenClasses.filter((cls) => !windowedSet.has(cls));
     expect(replacedClasses).toHaveLength(1);
+  });
+
+  it('renders an explicit drag-exempt Back exit in Archive header without a duplicate Archive icon', async () => {
+    const store = createStore();
+    store.set(sidebarCollapsedAtom, false);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onBack = vi.fn();
+
+    await act(async () =>
+      root?.render(
+        withTestI18n(
+          <Provider store={store}>
+            <WebArchiveScreen
+              archiveScope="team"
+              isMultiSelectMode={false}
+              selectedCount={0}
+              isBulkActionBusy={false}
+              onArchiveScopeChange={() => {}}
+              onBack={onBack}
+              onExitMultiSelect={() => {}}
+              onBulkRestore={() => {}}
+              onRequestBulkDelete={() => {}}
+              dialogs={null}
+            >
+              <div />
+            </WebArchiveScreen>
+          </Provider>,
+          createTestI18n({ keyLabels: true })
+        )
+      )
+    );
+
+    const header = container.querySelector('header')!;
+    const backButton = header.querySelector<HTMLButtonElement>(
+      'button[aria-label="archive.leave"]'
+    );
+    expect(backButton).not.toBeNull();
+    expect(clickable(backButton!, header)).toBe(true);
+    // Arrow icon is self-explanatory: no Base UI tooltip trigger or native title popup.
+    expect(backButton!.getAttribute('title')).toBeNull();
+    expect(backButton!.hasAttribute('data-base-ui-tooltip-trigger')).toBe(false);
+    // Title stands cleanly on its own without a second Archive glyph beside it.
+    expect(header.querySelector('h1')?.textContent).toBe('archive.title');
+    expect(header.querySelectorAll('svg')).toHaveLength(2);
+
+    await act(async () => {
+      backButton!.click();
+    });
+    expect(onBack).toHaveBeenCalledTimes(1);
+
+    // Collapsed sidebar on macOS Electron: SidebarHistoryControls and Back stay clickable,
+    // and traffic-light paddingLeft replaces the single gutter paddingLeft class cleanly.
+    const expandedHeaderClasses = new Set(header.classList);
+    await act(async () => {
+      store.set(todayPinnedAtom, false);
+      store.set(sidebarCollapsedAtom, true);
+    });
+    const collapsedHeader = container.querySelector('header')!;
+    const collapsedButtons = [...collapsedHeader.querySelectorAll('button')];
+    expect(
+      collapsedButtons.some((b) => b.getAttribute('aria-label') === 'commands.sidebar.toggle')
+    ).toBe(true);
+    expect(collapsedButtons.some((b) => b.getAttribute('aria-label') === 'archive.leave')).toBe(
+      true
+    );
+    for (const button of collapsedButtons) expect(clickable(button, collapsedHeader)).toBe(true);
+    const addedHeaderClasses = [...collapsedHeader.classList].filter(
+      (cls) => !expandedHeaderClasses.has(cls)
+    );
+    expect(addedHeaderClasses).toHaveLength(1);
   });
 });

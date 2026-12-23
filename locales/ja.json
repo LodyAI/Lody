@@ -3948,6 +3948,7 @@
   "sessions.tabs.viewersGroup": "ビューアー",
   "sessions.terminal.hide": "ターミナルパネルを非表示",
   "sessions.terminal.close": "ターミナルを閉じる",
+  "sessions.terminal.title": "ターミナル",
   "sessions.terminal.new": "新しいターミナル",
   "sessions.terminal.limit": "1 セッションあたり最大 {{max}} 個のターミナル",
   "sessions.terminal.hidePanel": "パネルを隠す",
@@ -9628,5 +9629,10 @@
   "commands.palette.recentSessions": "最近のチャット",
   "commands.palette.emptyTitle": "一致する結果がありません",
   "commands.palette.emptyForQuery": "「{{query}}」に一致するコマンドやチャットはありません。",
-  "commands.palette.clearSearch": "検索をクリア"
+  "commands.palette.clearSearch": "検索をクリア",
+  "settings.agentRoles.errors.agentConfigRequired": "エージェント設定を選択してください。",
+  "settings.agentRoles.errors.nameRequired": "ロール名を入力してください。",
+  "settings.mcp.errors.nameRequired": "サーバー名を入力してください。",
+  "settings.projectGroups.wizard.details.membersRequired": "フォルダまたはリポジトリを少なくとも 1 つ追加してください。",
+  "settings.projectGroups.wizard.details.nameRequired": "プロジェクト名を入力してください。"
 }

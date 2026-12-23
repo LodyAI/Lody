@@ -218,21 +218,32 @@ impl SessionSlot {
                 .pending_permissions
                 .is_empty()
                 .then(|| format!("turn:{session_id}:{}", running.invocation.turn_id)),
-            SessionPhase::Idle { .. } | SessionPhase::Archived => self
-                .in_flight_turn_id
-                .as_ref()
-                .filter(|_| !self.state.is_archived() && !self.ownership_lost)
-                .map(|tid| format!("turn:{session_id}:{tid}")),
+            SessionPhase::Idle { .. } => {
+                if self.ownership_lost {
+                    None
+                } else if let Some(tid) = self.in_flight_turn_id.as_ref() {
+                    Some(format!("turn:{session_id}:{tid}"))
+                } else if self
+                    .state
+                    .has_live_out_of_turn_work(self.state.last_observed_clock_ms)
+                {
+                    Some(format!("out-of-turn:{session_id}"))
+                } else {
+                    None
+                }
+            }
+            SessionPhase::Archived => None,
         };
         if self.active_work_hold_id == desired {
             return;
         }
-        if let Some(prev) = self.active_work_hold_id.take() {
-            hold.end_work(&prev);
-        }
+        let prev = self.active_work_hold_id.take();
         if let Some(next) = desired {
             hold.begin_work(next.clone());
             self.active_work_hold_id = Some(next);
+        }
+        if let Some(prev) = prev {
+            hold.end_work(&prev);
         }
     }
 
@@ -374,7 +385,7 @@ impl SessionSlot {
                     } else {
                         owner_uid
                     },
-                    advertises_session_activity: true,
+                    advertises_session_activity: warm.port.advertises_session_activity(),
                 }),
             };
         }
@@ -1410,9 +1421,37 @@ pub(crate) fn map_idle_acp_event_to_kernel(
             text,
             observed_at_ms: now_ms,
         }),
+        AcpInboundEvent::ToolCallDetail {
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            meta,
+            locations,
+            tool_name,
+        } => Some(KernelEvent::AgentToolCallDetail {
+            generation,
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            meta,
+            locations,
+            tool_name,
+            observed_at_ms: now_ms,
+        }),
+        AcpInboundEvent::PlanUpdated { entries } => Some(KernelEvent::AgentPlanUpdated {
+            generation,
+            entries,
+            observed_at_ms: now_ms,
+        }),
         AcpInboundEvent::ToolStatus { .. }
-        | AcpInboundEvent::ToolCallDetail { .. }
-        | AcpInboundEvent::PlanUpdated { .. }
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
@@ -1704,7 +1743,7 @@ pub(crate) async fn install_warm_acp_port(
         adapter_id: req.fingerprint.to_string(),
         mcp_selection_digest: req.mcp_selection_digest.to_string(),
         owner_user_id: requester_uid,
-        advertises_session_activity: true,
+        advertises_session_activity: port.advertises_session_activity(),
     })
 }
 

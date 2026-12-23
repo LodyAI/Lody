@@ -140,10 +140,37 @@ test("a project name must not repeat another project's", async ({ page }) => {
   await story(page, 'name-taken');
   await expect(page.getByText('Another project already has this name.')).toBeVisible();
   const create = page.getByRole('button', { name: 'Create', exact: true });
-  await expect(create).toBeDisabled();
-  await page.getByRole('textbox', { name: 'Project name' }).fill('Shop 2');
+  const nameInput = page.getByRole('textbox', { name: 'Project name' });
+  await create.click();
+  await expect(page.getByText('Submitted')).toHaveCount(0);
+  await expect(nameInput).toBeFocused();
+  await nameInput.fill('Shop 2');
   await expect(page.getByText('Another project already has this name.')).toHaveCount(0);
-  await expect(create).toBeEnabled();
+  await create.click();
+  await expect(page.getByText('Submitted')).toBeVisible();
+});
+
+test('details step defers empty-name red validation until blur or submit and focuses on submit', async ({
+  page,
+}) => {
+  await story(page, 'local-details');
+  const nameInput = page.getByRole('textbox', { name: 'Project name' });
+  const create = page.getByRole('button', { name: 'Create', exact: true });
+
+  await nameInput.fill('');
+  await expect(page.locator('[aria-invalid="true"]')).toHaveCount(0);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  await create.click();
+  await expect(page.getByText('Submitted')).toHaveCount(0);
+  await expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+  await expect(nameInput).toBeFocused();
+  await expect(page.getByText('Give this project a name.')).toBeVisible();
+
+  // Navigating back and returning resets the deferred validation state.
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await page.getByRole('button', { name: 'Next', exact: true }).click();
+  await expect(page.locator('[aria-invalid="true"]')).toHaveCount(0);
 });
 
 test('browsing drafts picked folders once each, without registering them', async ({ page }) => {

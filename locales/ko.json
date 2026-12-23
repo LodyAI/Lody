@@ -3948,6 +3948,7 @@
   "sessions.tabs.viewersGroup": "뷰어",
   "sessions.terminal.hide": "터미널 패널 숨기기",
   "sessions.terminal.close": "터미널 닫기",
+  "sessions.terminal.title": "터미널",
   "sessions.terminal.new": "새 터미널",
   "sessions.terminal.limit": "세션당 최대 {{max}}개의 터미널",
   "sessions.terminal.hidePanel": "패널 숨기기",
@@ -9628,5 +9629,10 @@
   "commands.palette.recentSessions": "최근 채팅",
   "commands.palette.emptyTitle": "일치하는 결과 없음",
   "commands.palette.emptyForQuery": "“{{query}}”과(와) 일치하는 명령이나 채팅이 없습니다.",
-  "commands.palette.clearSearch": "검색 지우기"
+  "commands.palette.clearSearch": "검색 지우기",
+  "settings.agentRoles.errors.agentConfigRequired": "에이전트 구성을 선택해 주세요.",
+  "settings.agentRoles.errors.nameRequired": "역할 이름을 입력해 주세요.",
+  "settings.mcp.errors.nameRequired": "서버 이름을 입력해 주세요.",
+  "settings.projectGroups.wizard.details.membersRequired": "폴더 또는 저장소를 하나 이상 추가해 주세요.",
+  "settings.projectGroups.wizard.details.nameRequired": "프로젝트 이름을 입력해 주세요."
 }
