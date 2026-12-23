@@ -4,7 +4,7 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -134,7 +134,7 @@ pub fn parse_device_control(raw: &Value) -> Result<IosDeviceControl, &'static st
 }
 
 struct LiveGuestButtons {
-    _dir: TempDir,
+    _dir: Option<TempDir>,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
@@ -147,6 +147,16 @@ impl Drop for LiveGuestButtons {
     }
 }
 
+fn kill_pgid_now(pgid: i32) {
+    if pgid <= 0 {
+        return;
+    }
+    #[cfg(unix)]
+    if let Some(pid) = rustix::process::Pid::from_raw(pgid)
+        && rustix::process::kill_process_group(pid, rustix::process::Signal::KILL).is_err()
+    {}
+}
+
 #[derive(Default)]
 struct GuestButtonsState {
     live: Option<LiveGuestButtons>,
@@ -155,6 +165,9 @@ struct GuestButtonsState {
 
 pub struct GuestButtonsHelper {
     udid: String,
+    custom_executable: Option<std::path::PathBuf>,
+    closed: AtomicBool,
+    active_pgid: AtomicI32,
     state: Mutex<GuestButtonsState>,
 }
 
@@ -162,13 +175,33 @@ impl GuestButtonsHelper {
     pub fn new(udid: String) -> Self {
         Self {
             udid,
+            custom_executable: None,
+            closed: AtomicBool::new(false),
+            active_pgid: AtomicI32::new(0),
+            state: Mutex::new(GuestButtonsState::default()),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_executable_for_test(executable: std::path::PathBuf) -> Self {
+        Self {
+            udid: String::new(),
+            custom_executable: Some(executable),
+            closed: AtomicBool::new(false),
+            active_pgid: AtomicI32::new(0),
             state: Mutex::new(GuestButtonsState::default()),
         }
     }
 
     pub fn prepare(&self) -> PortResult<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Simulator buttons unavailable.",
+            ));
+        }
         let mut guard = self.state.lock();
-        if guard.failed {
+        if guard.failed || self.closed.load(Ordering::SeqCst) {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "Simulator buttons unavailable.",
@@ -177,7 +210,7 @@ impl GuestButtonsHelper {
         if guard.live.is_some() {
             return Ok(());
         }
-        match Self::spawn_live(&self.udid) {
+        match self.spawn_live() {
             Ok(live) => {
                 guard.live = Some(live);
                 Ok(())
@@ -192,6 +225,15 @@ impl GuestButtonsHelper {
     pub fn press(&self, button: &str) -> PortResult<()> {
         self.prepare()?;
         let mut guard = self.state.lock();
+        if self.closed.load(Ordering::SeqCst) {
+            self.active_pgid.store(0, Ordering::SeqCst);
+            guard.live = None;
+            guard.failed = true;
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Simulator buttons unavailable.",
+            ));
+        }
         let Some(live) = guard.live.as_mut() else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -206,6 +248,7 @@ impl GuestButtonsHelper {
             .write_all(cmd.as_bytes())
             .and_then(|()| live.stdin.flush());
         if write_ok.is_err() {
+            self.active_pgid.store(0, Ordering::SeqCst);
             guard.live = None;
             guard.failed = true;
             return Err(PortError::new(
@@ -217,6 +260,7 @@ impl GuestButtonsHelper {
         match live.stdout.read_line(&mut line) {
             Ok(n) if n > 0 && line.trim_end_matches(['\r', '\n']) == expected => Ok(()),
             _ => {
+                self.active_pgid.store(0, Ordering::SeqCst);
                 guard.live = None;
                 guard.failed = true;
                 Err(PortError::new(
@@ -228,60 +272,90 @@ impl GuestButtonsHelper {
     }
 
     pub fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let pgid = self.active_pgid.swap(0, Ordering::SeqCst);
+        kill_pgid_now(pgid);
         let mut guard = self.state.lock();
         guard.failed = true;
         guard.live = None;
     }
 
-    fn spawn_live(udid: &str) -> PortResult<LiveGuestButtons> {
-        let dir = tempfile::Builder::new()
-            .prefix("lody-simulator-buttons-")
-            .tempdir()
-            .map_err(|_| {
+    fn spawn_live(&self) -> PortResult<LiveGuestButtons> {
+        let (dir, mut cmd) = if let Some(ref exe) = self.custom_executable {
+            let mut cmd = Command::new(exe);
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            (None, cmd)
+        } else {
+            let dir = tempfile::Builder::new()
+                .prefix("lody-simulator-buttons-")
+                .tempdir()
+                .map_err(|_| {
+                    PortError::new(PortErrorKind::Unavailable, "Simulator buttons unavailable.")
+                })?;
+            let src = dir.path().join("buttons.m");
+            let bin = dir.path().join("buttons");
+            std::fs::write(&src, GUEST_BUTTONS_SOURCE).map_err(|_| {
                 PortError::new(PortErrorKind::Unavailable, "Simulator buttons unavailable.")
             })?;
-        let src = dir.path().join("buttons.m");
-        let bin = dir.path().join("buttons");
-        std::fs::write(&src, GUEST_BUTTONS_SOURCE).map_err(|_| {
-            PortError::new(PortErrorKind::Unavailable, "Simulator buttons unavailable.")
-        })?;
-        let compile = Command::new("/usr/bin/xcrun")
-            .args([
-                "--sdk",
-                "iphonesimulator",
-                "clang",
-                "-arch",
-                "arm64",
-                "-target",
-                "arm64-apple-ios17.0-simulator",
-                "-framework",
-                "Foundation",
-                "-fobjc-arc",
-                "-Wl,-adhoc_codesign",
-            ])
-            .arg(&src)
-            .arg("-o")
-            .arg(&bin)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|_| {
+            let mut compile_cmd = Command::new("/usr/bin/xcrun");
+            compile_cmd
+                .args([
+                    "--sdk",
+                    "iphonesimulator",
+                    "clang",
+                    "-arch",
+                    "arm64",
+                    "-target",
+                    "arm64-apple-ios17.0-simulator",
+                    "-framework",
+                    "Foundation",
+                    "-fobjc-arc",
+                    "-Wl,-adhoc_codesign",
+                ])
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                compile_cmd.process_group(0);
+            }
+            let mut compile_child = compile_cmd.spawn().map_err(|_| {
                 PortError::new(PortErrorKind::Unavailable, "Simulator buttons unavailable.")
             })?;
-        if !compile.success() {
-            return Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "Simulator buttons unavailable.",
-            ));
-        }
+            let compile_pgid = compile_child.id() as i32;
+            self.active_pgid.store(compile_pgid, Ordering::SeqCst);
+            if self.closed.load(Ordering::SeqCst) {
+                self.active_pgid.store(0, Ordering::SeqCst);
+                terminate_child_group(&mut compile_child, Duration::from_secs(1));
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Simulator buttons unavailable.",
+                ));
+            }
+            let status = compile_child.wait();
+            self.active_pgid.store(0, Ordering::SeqCst);
+            if !matches!(status, Ok(s) if s.success()) || self.closed.load(Ordering::SeqCst) {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Simulator buttons unavailable.",
+                ));
+            }
 
-        let mut cmd = Command::new("/usr/bin/xcrun");
-        cmd.args(["simctl", "spawn", udid])
-            .arg(&bin)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            let mut cmd = Command::new("/usr/bin/xcrun");
+            cmd.args(["simctl", "spawn", &self.udid])
+                .arg(&bin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            (Some(dir), cmd)
+        };
+
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -290,16 +364,31 @@ impl GuestButtonsHelper {
         let mut child = cmd.spawn().map_err(|_| {
             PortError::new(PortErrorKind::Unavailable, "Simulator buttons unavailable.")
         })?;
+        let pgid = child.id() as i32;
+        self.active_pgid.store(pgid, Ordering::SeqCst);
+        if self.closed.load(Ordering::SeqCst) {
+            self.active_pgid.store(0, Ordering::SeqCst);
+            terminate_child_group(&mut child, Duration::from_secs(1));
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Simulator buttons unavailable.",
+            ));
+        }
         let stdin = child.stdin.take().ok_or_else(|| {
+            self.active_pgid.store(0, Ordering::SeqCst);
+            terminate_child_group(&mut child, Duration::from_secs(1));
             PortError::new(PortErrorKind::Unavailable, "Simulator buttons unavailable.")
         })?;
         let stdout_raw = child.stdout.take().ok_or_else(|| {
+            self.active_pgid.store(0, Ordering::SeqCst);
+            terminate_child_group(&mut child, Duration::from_secs(1));
             PortError::new(PortErrorKind::Unavailable, "Simulator buttons unavailable.")
         })?;
         let mut stdout = BufReader::new(stdout_raw);
         let mut line = String::new();
         let ready = matches!(stdout.read_line(&mut line), Ok(n) if n > 0 && line.trim_end_matches(['\r', '\n']) == "ready");
-        if !ready {
+        if !ready || self.closed.load(Ordering::SeqCst) {
+            self.active_pgid.store(0, Ordering::SeqCst);
             terminate_child_group(&mut child, Duration::from_secs(1));
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
@@ -322,6 +411,7 @@ pub struct SimulatorControls {
     software_keyboard: bool,
     orient: AtomicUsize,
     guest_buttons: std::sync::Arc<GuestButtonsHelper>,
+    guest_button_timeout: Duration,
     client: reqwest::Client,
 }
 
@@ -334,12 +424,36 @@ impl SimulatorControls {
             .unwrap_or_default();
         Self {
             guest_buttons: std::sync::Arc::new(GuestButtonsHelper::new(udid.clone())),
+            guest_button_timeout: Duration::from_secs(10),
             udid,
             port,
             software_keyboard,
             orient: AtomicUsize::new(0),
             client,
         }
+    }
+
+    #[cfg(test)]
+    pub fn new_with_guest_buttons_for_test(
+        executable: std::path::PathBuf,
+        guest_button_timeout: Duration,
+    ) -> Self {
+        Self {
+            udid: String::new(),
+            port: 0,
+            software_keyboard: false,
+            orient: AtomicUsize::new(0),
+            guest_buttons: std::sync::Arc::new(GuestButtonsHelper::with_executable_for_test(
+                executable,
+            )),
+            guest_button_timeout,
+            client: reqwest::Client::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn prepare_guest_buttons_for_test(&self) -> PortResult<()> {
+        self.guest_buttons.prepare()
     }
 
     pub fn rotation(&self) -> u16 {
@@ -434,14 +548,15 @@ impl SimulatorControls {
                     let gb = std::sync::Arc::clone(&self.guest_buttons);
                     let btn = button.clone();
                     let fut = tokio::task::spawn_blocking(move || gb.press(&btn));
-                    return match tokio::time::timeout(Duration::from_secs(10), fut).await {
+                    return match tokio::time::timeout(self.guest_button_timeout, fut).await {
                         Ok(Ok(res)) => res,
                         Ok(Err(_)) => Err(PortError::new(
                             PortErrorKind::Unavailable,
                             "Simulator control failed.",
                         )),
                         Err(_) => {
-                            self.guest_buttons.close();
+                            let gb_close = std::sync::Arc::clone(&self.guest_buttons);
+                            drop(tokio::task::spawn_blocking(move || gb_close.close()).await);
                             Err(PortError::new(
                                 PortErrorKind::Unavailable,
                                 "Simulator control failed.",

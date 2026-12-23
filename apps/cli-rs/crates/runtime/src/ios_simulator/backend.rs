@@ -212,6 +212,7 @@ impl DevicePreviewBackend for BaguetteGatewayBackend {
     }
 
     async fn close(&self) {
-        self.controls.close();
+        let controls = Arc::clone(&self.controls);
+        drop(tokio::task::spawn_blocking(move || controls.close()).await);
     }
 }

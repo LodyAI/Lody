@@ -690,6 +690,74 @@ async fn closing_during_in_flight_remote_tunnel_open_closes_tunnel_without_leak(
     );
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_buttons_timeout_and_close_terminate_hung_helper_without_deadlock() {
+    use super::controls::{IosDeviceControl, SimulatorControls};
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("helper.pid");
+    let helper = dir.path().join("hung-buttons.sh");
+    let script = format!(
+        "#!/bin/sh\necho $$ > {}\necho ready\nexec sleep 60\n",
+        pid_file.display()
+    );
+    std::fs::write(&helper, script).unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let controls = Arc::new(SimulatorControls::new_with_guest_buttons_for_test(
+        helper,
+        std::time::Duration::from_millis(150),
+    ));
+    let prep_ctrl = Arc::clone(&controls);
+    tokio::task::spawn_blocking(move || prep_ctrl.prepare_guest_buttons_for_test())
+        .await
+        .unwrap()
+        .expect("helper printed ready");
+
+    // Press must time out promptly instead of deadlocking inside close().
+    let press_res = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        controls.execute(IosDeviceControl::Button("home".to_string())),
+    )
+    .await
+    .expect("press timed out waiting for timeout recovery (possible close deadlock)");
+    assert!(press_res.is_err(), "hung helper press must fail at timeout");
+
+    // Subsequent close() must also return promptly.
+    let close_ctrl = Arc::clone(&controls);
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || close_ctrl.close()),
+    )
+    .await
+    .expect("close() hung")
+    .unwrap();
+
+    // Child process must be gone (no leaked sleep process).
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let mut gone = false;
+    for _ in 0..40 {
+        let alive = rustix::process::Pid::from_raw(pid)
+            .and_then(|p| rustix::process::test_kill_process(p).ok())
+            .is_some();
+        if !alive {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        gone,
+        "hung guest-buttons helper pid {pid} was not terminated"
+    );
+}
+
 #[tokio::test]
 async fn gateway_streams_mjpeg_forwards_controls_and_releases_touch_on_disconnect() {
     // Fake Baguette server accepting POST /orientation, POST /input, and WS /stream.
