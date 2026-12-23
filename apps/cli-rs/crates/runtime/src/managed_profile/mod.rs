@@ -1525,6 +1525,7 @@ impl crate::DaemonRuntime {
         let key = extract_submitted_api_key(&raw_input);
         let store = CodexProfileStore::from_data_dir(&data_dir);
         let probe_res = store.with_api_key_candidate(codex, &key, |candidate| {
+            codex_broker::verify_codex_api_key_endpoint(base_url, candidate, &[])?;
             let broker = CodexCredentialBroker::start(base_url, candidate)?;
             let mut probe_cfg = cfg.clone();
             ResolvedManagedProfile::Codex(codex.clone()).apply_config_env(

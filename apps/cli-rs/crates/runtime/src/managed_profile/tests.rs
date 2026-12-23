@@ -1852,3 +1852,481 @@ async fn switching_providers_on_existing_session_slot_succeeds() {
         );
     }
 }
+
+#[tokio::test]
+async fn codex_broker_streams_first_chunk_while_upstream_holds_rest() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        drop(sock.read(&mut buf).await);
+        let chunk1 = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+            chunk1.len(),
+            chunk1
+        );
+        sock.write_all(head.as_bytes()).await.expect("write chunk1");
+        sock.flush().await.expect("flush chunk1");
+        drop(release_rx.await);
+        let chunk2 = "data: [DONE]\n\n";
+        let tail = format!("{:x}\r\n{}\r\n0\r\n\r\n", chunk2.len(), chunk2);
+        drop(sock.write_all(tail.as_bytes()).await);
+    });
+
+    let mut broker =
+        CodexCredentialBroker::start(&format!("http://127.0.0.1:{}", addr.port()), "sk-real")
+            .expect("start broker");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let mut resp = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client
+            .post(format!("{}/responses", broker.base_url))
+            .header(
+                "authorization",
+                format!("Bearer {}", broker.capability.as_str()),
+            )
+            .body("{}")
+            .send(),
+    )
+    .await
+    .expect("headers must arrive before upstream finishes")
+    .expect("send");
+    assert_eq!(resp.status().as_u16(), 200);
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(2), resp.chunk())
+        .await
+        .expect("first chunk must arrive while upstream holds the rest")
+        .expect("chunk ok")
+        .expect("non-empty chunk");
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap_or("")
+            .contains("\"delta\":\"hi\""),
+        "unexpected first chunk: {:?}",
+        first
+    );
+
+    release_tx.send(()).expect("release");
+    let mut rest = Vec::new();
+    while let Some(c) = resp.chunk().await.expect("next chunk") {
+        rest.extend_from_slice(&c);
+    }
+    assert!(std::str::from_utf8(&rest).unwrap_or("").contains("[DONE]"));
+    broker.close();
+    drop(server.await);
+}
+
+#[tokio::test]
+async fn codex_broker_serves_two_concurrent_requests() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, oneshot};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let first_arrived = Arc::new(Notify::new());
+    let first_arrived_srv = Arc::clone(&first_arrived);
+    let (release_tx, release_rx) = oneshot::channel::<()>();
+    let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let arrived = Arc::clone(&first_arrived_srv);
+            let rel = Arc::clone(&release_rx);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /responses") {
+                    arrived.notify_one();
+                    let rx = rel.lock().await.take();
+                    if let Some(rx) = rx {
+                        drop(rx.await);
+                    }
+                    let body = r#"{"id":"r1","object":"response","output":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                } else {
+                    let body = r#"{"data":[{"id":"gpt-5.4"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                }
+            });
+        }
+    });
+
+    let mut broker =
+        CodexCredentialBroker::start(&format!("http://127.0.0.1:{}", addr.port()), "sk-real")
+            .expect("start broker");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let base = broker.base_url.clone();
+    let cap = broker.capability.as_str().to_string();
+
+    let first_fut = tokio::spawn({
+        let client = client.clone();
+        let base = base.clone();
+        let cap = cap.clone();
+        async move {
+            client
+                .post(format!("{base}/responses"))
+                .header("authorization", format!("Bearer {cap}"))
+                .body("{}")
+                .send()
+                .await
+                .expect("first send")
+                .status()
+                .as_u16()
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), first_arrived.notified())
+        .await
+        .expect("first request must reach upstream");
+
+    let second_status = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client
+            .get(format!("{base}/models"))
+            .header("authorization", format!("Bearer {cap}"))
+            .send(),
+    )
+    .await
+    .expect("second request must complete while first is held open")
+    .expect("second send")
+    .status()
+    .as_u16();
+    assert_eq!(second_status, 200);
+
+    release_tx.send(()).expect("release");
+    assert_eq!(first_fut.await.expect("join first"), 200);
+    broker.close();
+    drop(server.await);
+}
+
+#[tokio::test]
+async fn codex_broker_close_cancels_inflight_upstream_promptly() {
+    use std::sync::Arc;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let arrived = Arc::new(Notify::new());
+    let cancelled = Arc::new(Notify::new());
+    let arrived_srv = Arc::clone(&arrived);
+    let cancelled_srv = Arc::clone(&cancelled);
+
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.expect("accept");
+        let mut buf = [0u8; 4096];
+        drop(sock.read(&mut buf).await);
+        arrived_srv.notify_one();
+        // Wait until broker drops the upstream connection (EOF).
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    cancelled_srv.notify_one();
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let mut broker =
+        CodexCredentialBroker::start(&format!("http://127.0.0.1:{}", addr.port()), "sk-real")
+            .expect("start broker");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client");
+    let req_task = tokio::spawn({
+        let url = format!("{}/responses", broker.base_url);
+        let auth = format!("Bearer {}", broker.capability.as_str());
+        async move {
+            drop(
+                client
+                    .post(url)
+                    .header("authorization", auth)
+                    .body("{}")
+                    .send()
+                    .await,
+            );
+        }
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), arrived.notified())
+        .await
+        .expect("upstream must receive request");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || broker.close()),
+    )
+    .await
+    .expect("broker.close() must return promptly during a held reply")
+    .expect("join close");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), cancelled.notified())
+        .await
+        .expect("upstream request must be cancelled when broker closes");
+
+    drop(req_task.await);
+    drop(server.await);
+}
+
+#[tokio::test]
+async fn codex_api_key_auth_rejects_401_and_preserves_old_key_then_saves_on_success() {
+    use crate::test_support::{
+        NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let allow_ok = Arc::new(AtomicBool::new(false));
+    let allow_ok_srv = Arc::clone(&allow_ok);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let ok_flag = Arc::clone(&allow_ok_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if !ok_flag.load(Ordering::Acquire) {
+                    let body = r#"{"error":{"message":"invalid_api_key"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                    return;
+                }
+                if req.starts_with("GET /models") {
+                    let body = r#"{"data":[{"id":"gpt-5.4"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                } else {
+                    let body = r#"{"id":"resp_ok","object":"response","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"OK"}]}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    drop(sock.write_all(resp.as_bytes()).await);
+                }
+            });
+        }
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let profile_id = "90909090-9090-4090-8090-909090909090";
+    let cfg = AgentConfigRecord {
+        id: "cfg-codex-verify".to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "codex".to_string(),
+        name: "Codex API".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    };
+    let binding = parse_provider_account_binding(&json!({
+        "codexAuth": { "mode": "api-key", "profileId": profile_id, "baseUrl": base_url }
+    }))
+    .expect("binding");
+    let ResolvedManagedProfile::Codex(codex) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+            .expect("provision")
+            .expect("codex")
+    else {
+        panic!("expected Codex");
+    };
+    let store = CodexProfileStore::from_data_dir(&data_dir);
+    store
+        .with_api_key_candidate(&codex, "sk-old-working", |_| Ok(()))
+        .expect("seed old key");
+    assert_eq!(store.api_key(&codex).expect("read old"), "sk-old-working");
+
+    struct SucceedingProbeArtifacts(lody_ports::ManagedArtifactSource);
+    impl lody_ports::ArtifactRegistryPort for SucceedingProbeArtifacts {
+        fn source(&self) -> &lody_ports::ManagedArtifactSource {
+            &self.0
+        }
+        fn ensure_installed(
+            &self,
+            name: &str,
+            version: &str,
+        ) -> PortResult<lody_ports::InstalledArtifact> {
+            NoopArtifacts(self.0.clone()).ensure_installed(name, version)
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            cfg: &AgentConfigRecord,
+            cwd: &Path,
+            mcp_mounts: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<lody_ports::AcpSpawnSpec> {
+            NoopArtifacts(self.0.clone()).resolve_acp_launch_spec(cfg, cwd, mcp_mounts)
+        }
+        fn probe_acp_capabilities(
+            &self,
+            cfg: &AgentConfigRecord,
+            _read_model_options: bool,
+            _on_progress: &(dyn Fn(lody_ports::AcpBinaryProgress) + Send + Sync),
+        ) -> PortResult<lody_ports::AcpCapabilityRefreshOutcome> {
+            Ok(lody_ports::AcpCapabilityRefreshOutcome {
+                config_id: cfg.id.clone(),
+                cli_type: cfg.cli_type.clone(),
+                agent_type: cfg.agent_type.clone(),
+                success: true,
+                modes: Vec::new(),
+                models: Vec::new(),
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                session_fork: false,
+                acknowledged_steer: false,
+                session_title: false,
+                goal_actions: Vec::new(),
+                source_version: "test".to_string(),
+                auth_required: false,
+                auth_methods: Vec::new(),
+                error: None,
+            })
+        }
+    }
+
+    let mid = lody_ports::MachineId("m1".to_string());
+    let hub =
+        lody_engine::LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
+            .expect("open hub");
+    let deps = crate::DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(hub)),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(SucceedingProbeArtifacts(
+            lody_ports::ManagedArtifactSource::Disabled,
+        )),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(crate::SystemClock::new()),
+        ids: Arc::new(crate::SystemIdGenerator::new()),
+        storage_lease: None,
+    };
+    let mut runtime = crate::DaemonRuntime::new(deps);
+    runtime.project_catalog_data_dir = Some(data_dir.clone());
+    let runtime = Arc::new(runtime);
+
+    // Attempt 1: upstream returns 401 -> must fail with clear HTTP 401 error and keep old key.
+    let rt1 = Arc::clone(&runtime);
+    let cfg1 = cfg.clone();
+    let codex1 = codex.clone();
+    let outcome_401 = tokio::task::spawn_blocking(move || {
+        rt1.authenticate_codex_api_key_interactive(&cfg1, &codex1, "auth-401", &|ev| {
+            if ev.status == "input-required" {
+                try_complete_codex_api_key_auth("auth-401", Some("sk-wrong-key".to_string()));
+            }
+        })
+    })
+    .await
+    .expect("join 401")
+    .expect("outcome 401");
+    assert_eq!(
+        outcome_401.disposition, "failed",
+        "401 upstream must fail sign-in, got: {:?}",
+        outcome_401
+    );
+    assert!(
+        outcome_401
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("HTTP 401"),
+        "expected HTTP 401 error message, got: {:?}",
+        outcome_401.error
+    );
+    assert_eq!(
+        store.api_key(&codex).expect("old key preserved"),
+        "sk-old-working",
+        "failed sign-in must leave previously working key untouched"
+    );
+
+    // Attempt 2: upstream succeeds -> saves new key.
+    allow_ok.store(true, Ordering::Release);
+    let rt2 = Arc::clone(&runtime);
+    let cfg2 = cfg.clone();
+    let codex2 = codex.clone();
+    let outcome_ok = tokio::task::spawn_blocking(move || {
+        rt2.authenticate_codex_api_key_interactive(&cfg2, &codex2, "auth-ok", &|ev| {
+            if ev.status == "input-required" {
+                try_complete_codex_api_key_auth("auth-ok", Some("sk-new-good".to_string()));
+            }
+        })
+    })
+    .await
+    .expect("join ok")
+    .expect("outcome ok");
+    assert_eq!(
+        outcome_ok.disposition, "authenticated",
+        "working upstream must succeed, got: {:?}",
+        outcome_ok
+    );
+    assert_eq!(store.api_key(&codex).expect("new key saved"), "sk-new-good");
+
+    server.abort();
+}
