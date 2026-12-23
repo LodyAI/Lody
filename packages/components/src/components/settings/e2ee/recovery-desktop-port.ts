@@ -218,7 +218,10 @@ export function desktopRecoveryPort(e2ee: IpcServices['e2ee']): RecoveryPort {
                 : {}),
               ...('step' in abandoned && abandoned.step ? { step: abandoned.step } : {}),
             }
-          : { outcome: abandoned.outcome };
+          : {
+              outcome: abandoned.outcome,
+              ...('unconfirmed' in abandoned && abandoned.unconfirmed ? { unconfirmed: true } : {}),
+            };
       },
     },
   };

@@ -1193,7 +1193,12 @@ export class E2eeIpc extends ProductWindowIpcService {
     return { ...result, items }
   }
   @IpcMethod()
-  async approveMemberJoin(workspaceId: string, requestId: string, mode: 'automatic' | 'explicit') {
+  async approveMemberJoin(
+    workspaceId: string,
+    requestId: string,
+    mode: 'automatic' | 'explicit',
+    keyPackageHex: string
+  ) {
     const id = sender()
     const scope = this.memberScope(workspaceId)
     if (mode !== 'explicit') throw new Error('e2ee_invalid-input')
@@ -1204,7 +1209,12 @@ export class E2eeIpc extends ProductWindowIpcService {
       access,
       cloud.client.memberRead({ ...access, requestId })
     )
-    if (material.workspaceId !== workspaceId || material.requestId !== requestId)
+    // The administrator approved one reviewed package; the relay may now return another.
+    if (
+      material.workspaceId !== workspaceId ||
+      material.requestId !== requestId ||
+      material.keyPackageHex !== keyPackageHex
+    )
       throw new Error('e2ee_conflict')
     await this.appendWriterPrefix(workspaceId, cloud, () =>
       scope((owner) =>

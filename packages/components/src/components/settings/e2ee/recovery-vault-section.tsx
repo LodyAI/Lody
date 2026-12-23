@@ -344,6 +344,7 @@ type Result =
       key:
         | 'e2ee.recovery.replaceBegun'
         | 'e2ee.recovery.replaceAbandoned'
+        | 'e2ee.recovery.replaceAbandonedUnconfirmed'
         | 'e2ee.recovery.replaceFinished'
         | 'e2ee.recovery.replacePending'
         | 'e2ee.recovery.setupDone'
@@ -730,6 +731,7 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
             (next.key === 'e2ee.recovery.setupDone' ||
               next.key === 'e2ee.recovery.replaceFinished' ||
               next.key === 'e2ee.recovery.replaceAbandoned' ||
+              next.key === 'e2ee.recovery.replaceAbandonedUnconfirmed' ||
               next.key === 'e2ee.recovery.replacePending'))
         ) {
           notifyWorkspaceRecoveryChanged(accountId);
@@ -2120,7 +2122,11 @@ export function RecoveryVaultSection({ accountId }: { accountId?: string | null 
                   }
                   return {
                     kind: 'notice',
-                    key: 'e2ee.recovery.replaceAbandoned',
+                    // A vault that never saved a recovery method had no access to cut off.
+                    key:
+                      abandoned.unconfirmed && !isShellReplacing
+                        ? 'e2ee.recovery.replaceAbandonedUnconfirmed'
+                        : 'e2ee.recovery.replaceAbandoned',
                   };
                 })
               }

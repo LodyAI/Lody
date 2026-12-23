@@ -582,6 +582,10 @@ pub enum AppQuery {
         local_project_id: Option<LocalProjectId>,
         root_path: Option<PathBuf>,
     },
+    ProbeLocalProjectMember {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
+    },
     ListProjectBranches {
         workspace_id: WorkspaceId,
         local_project_id: Option<LocalProjectId>,
@@ -738,6 +742,7 @@ impl AppQuery {
     pub fn target_workspace(&self) -> Option<&WorkspaceId> {
         match self {
             Self::InspectProjectGitSummary { workspace_id, .. }
+            | Self::ProbeLocalProjectMember { workspace_id, .. }
             | Self::PreflightProjectRemoval { workspace_id, .. }
             | Self::ListWorkspaceProjects { workspace_id }
             | Self::ListProjectBranches { workspace_id, .. }
@@ -855,6 +860,7 @@ pub enum AppResponse {
         projects: Vec<LocalProjectRecord>,
     },
     ProjectGitSummary(LocalProjectGitSummary),
+    ProjectLocalMemberProbe(lody_ports::ProjectLocalMemberProbe),
     ProjectBranchesListed(BranchListPage),
     ProjectBranchCheckedOut(CheckoutBranchOutcome),
     ProjectFilesSearched(FileSearchResult),
@@ -1394,6 +1400,20 @@ pub trait ApplicationService: Send + Sync {
             version: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
+    }
+    fn list_machine_pi_extensions(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _config_id: Option<&str>,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("piExtensions"))
+    }
+    fn proxy_remote_machine_rpc(
+        &self,
+        _input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("machineRpcProxy"))
     }
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
