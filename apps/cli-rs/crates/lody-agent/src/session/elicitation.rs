@@ -132,13 +132,182 @@ fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn parse_droid_elicitation(schema: &Map<String, Value>) -> Option<AskUserQuestionElicitation> {
+fn sort_entries_by_order<'a>(
+    entries: &mut Vec<(&'a String, &'a Value)>,
+    property_order: &[String],
+) {
+    if property_order.is_empty() {
+        return;
+    }
+    let pos = |key: &str| {
+        property_order
+            .iter()
+            .position(|k| k == key)
+            .unwrap_or(usize::MAX)
+    };
+    entries.sort_by_key(|(k, _)| pos(k.as_str()));
+}
+
+fn skip_json_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn parse_json_string_token(b: &[u8], i: &mut usize) -> Option<String> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    let start = *i;
+    *i += 1;
+    while *i < b.len() {
+        match b[*i] {
+            b'\\' => *i = (*i + 2).min(b.len()),
+            b'"' => {
+                *i += 1;
+                let s = std::str::from_utf8(&b[start..*i]).ok()?;
+                let decoded = serde_json::from_str::<String>(s).ok()?;
+                return Some(decoded);
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(b: &[u8], i: &mut usize) -> Option<()> {
+    skip_json_ws(b, i);
+    match *b.get(*i)? {
+        b'"' => {
+            parse_json_string_token(b, i)?;
+        }
+        b'{' | b'[' => {
+            let open = b[*i];
+            let close = if open == b'{' { b'}' } else { b']' };
+            *i += 1;
+            let mut depth = 1usize;
+            while *i < b.len() && depth > 0 {
+                skip_json_ws(b, i);
+                match *b.get(*i)? {
+                    b'"' => {
+                        parse_json_string_token(b, i)?;
+                    }
+                    ch if ch == open => {
+                        depth += 1;
+                        *i += 1;
+                    }
+                    ch if ch == close => {
+                        depth -= 1;
+                        *i += 1;
+                    }
+                    _ => *i += 1,
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+        }
+        _ => {
+            while *i < b.len()
+                && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                *i += 1;
+            }
+        }
+    }
+    Some(())
+}
+
+fn find_direct_object_key_offset(b: &[u8], obj_start: usize, target: &str) -> Option<usize> {
+    let mut i = obj_start;
+    skip_json_ws(b, &mut i);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_json_ws(b, &mut i);
+        if b.get(i) == Some(&b'}') {
+            return None;
+        }
+        let key = parse_json_string_token(b, &mut i)?;
+        skip_json_ws(b, &mut i);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_json_ws(b, &mut i);
+        if key == target {
+            return Some(i);
+        }
+        skip_json_value(b, &mut i)?;
+        skip_json_ws(b, &mut i);
+        match b.get(i)? {
+            b',' => i += 1,
+            b'}' => return None,
+            _ => return None,
+        }
+    }
+}
+
+/// Extracts the direct key order of `params.requestedSchema.properties` from a raw JSON
+/// `elicitation/create` line without enabling `serde_json/preserve_order` globally.
+pub(crate) fn extract_requested_schema_property_order(raw_json: &str) -> Vec<String> {
+    let b = raw_json.as_bytes();
+    let Some(params_pos) = find_direct_object_key_offset(b, 0, "params") else {
+        return Vec::new();
+    };
+    let Some(schema_pos) = find_direct_object_key_offset(b, params_pos, "requestedSchema") else {
+        return Vec::new();
+    };
+    let Some(props_pos) = find_direct_object_key_offset(b, schema_pos, "properties") else {
+        return Vec::new();
+    };
+    let mut i = props_pos;
+    skip_json_ws(b, &mut i);
+    if b.get(i) != Some(&b'{') {
+        return Vec::new();
+    }
+    i += 1;
+    let mut keys = Vec::new();
+    loop {
+        skip_json_ws(b, &mut i);
+        if b.get(i) == Some(&b'}') {
+            break;
+        }
+        let Some(key) = parse_json_string_token(b, &mut i) else {
+            return Vec::new();
+        };
+        keys.push(key);
+        skip_json_ws(b, &mut i);
+        if b.get(i) != Some(&b':') {
+            return Vec::new();
+        }
+        i += 1;
+        if skip_json_value(b, &mut i).is_none() {
+            return Vec::new();
+        }
+        skip_json_ws(b, &mut i);
+        match b.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => break,
+            _ => return Vec::new(),
+        }
+    }
+    keys
+}
+
+fn parse_droid_elicitation(
+    schema: &Map<String, Value>,
+    property_order: &[String],
+) -> Option<AskUserQuestionElicitation> {
     let properties = schema.get("properties")?.as_object()?;
     let required = schema.get("required")?.as_array()?;
-    let entries: Vec<_> = properties
+    let mut entries: Vec<_> = properties
         .iter()
         .filter(|(k, _)| k.strip_prefix("question_").is_some_and(is_digits))
         .collect();
+    sort_entries_by_order(&mut entries, property_order);
     if entries.is_empty() || required.len() != entries.len() {
         return None;
     }
@@ -261,18 +430,20 @@ fn parse_droid_elicitation(schema: &Map<String, Value>) -> Option<AskUserQuestio
 
 fn parse_antigravity_elicitation(
     schema: &Map<String, Value>,
+    property_order: &[String],
 ) -> Option<AskUserQuestionElicitation> {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return None;
     }
     let properties = schema.get("properties")?.as_object()?;
-    let entries: Vec<_> = properties
+    let mut entries: Vec<_> = properties
         .iter()
         .filter(|(k, _)| {
             k.strip_prefix('q')
                 .is_some_and(|rest| !rest.starts_with('0') && is_digits(rest))
         })
         .collect();
+    sort_entries_by_order(&mut entries, property_order);
     if entries.is_empty() {
         return None;
     }
@@ -361,6 +532,7 @@ fn parse_antigravity_elicitation(
 pub(crate) fn parse_ask_user_question_elicitation(
     params: &Value,
     provider: ProviderId,
+    property_order: &[String],
 ) -> Option<AskUserQuestionElicitation> {
     let req = params.as_object()?;
     if req.get("mode").and_then(Value::as_str) != Some("form") {
@@ -370,12 +542,12 @@ pub(crate) fn parse_ask_user_question_elicitation(
     let properties = schema.get("properties")?.as_object()?;
     let request_meta = get_lody_elicitation_meta(req.get("_meta"));
     if provider == ProviderId::Antigravity && request_meta.is_none() {
-        return parse_antigravity_elicitation(schema);
+        return parse_antigravity_elicitation(schema, property_order);
     }
     if req.get("message").and_then(Value::as_str) == Some("Droid needs your answers to continue.")
         && request_meta.is_none()
     {
-        return parse_droid_elicitation(schema);
+        return parse_droid_elicitation(schema, property_order);
     }
 
     let mut custom_fields: std::collections::BTreeMap<String, String> =
@@ -431,7 +603,7 @@ pub(crate) fn parse_ask_user_question_elicitation(
     }
 
     let is_lody_form = request_meta.is_some() || !associated.is_empty();
-    let question_entries: Vec<_> = properties
+    let mut question_entries: Vec<_> = properties
         .iter()
         .filter(|(key, prop)| {
             prop.is_object()
@@ -440,6 +612,7 @@ pub(crate) fn parse_ask_user_question_elicitation(
                     || (is_lody_form && is_free_text_property(Some(prop))))
         })
         .collect();
+    sort_entries_by_order(&mut question_entries, property_order);
     if question_entries.is_empty() {
         return None;
     }
@@ -902,7 +1075,7 @@ mod tests {
                 }
             }
         });
-        let elic = parse_ask_user_question_elicitation(&params, ProviderId::Claude)
+        let elic = parse_ask_user_question_elicitation(&params, ProviderId::Claude, &[])
             .expect("core form must parse");
         assert_eq!(elic.auto_resolution_ms, Some(120_000));
         let (tc_id, title, options, meta) = build_bridged_permission_fields(
@@ -961,7 +1134,8 @@ mod tests {
         assert!(
             parse_ask_user_question_elicitation(
                 &json!({ "mode": "url", "url": "https://example.com" }),
-                ProviderId::Claude
+                ProviderId::Claude,
+                &[],
             )
             .is_none()
         );
@@ -974,7 +1148,8 @@ mod tests {
                         "properties": { "name": { "type": "string" } }
                     }
                 }),
-                ProviderId::Claude
+                ProviderId::Claude,
+                &[],
             )
             .is_none()
         );

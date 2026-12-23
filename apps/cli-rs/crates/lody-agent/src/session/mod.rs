@@ -182,6 +182,7 @@ pub(crate) enum ConnEvent {
         request_id: String,
         raw_id: Value,
         params: Value,
+        property_order: Vec<String>,
         now_ms: u64,
     },
     ReplyPermission {
@@ -586,6 +587,7 @@ impl ConnState {
                 request_id,
                 raw_id,
                 params,
+                property_order,
                 now_ms,
             } => {
                 match &self.phase {
@@ -595,9 +597,11 @@ impl ConnState {
                     ConnPhase::Closed { .. } => {}
                     _ => {
                         let provider = self.quirks.provider_id();
-                        let Some(parsed) =
-                            elicitation::parse_ask_user_question_elicitation(&params, provider)
-                        else {
+                        let Some(parsed) = elicitation::parse_ask_user_question_elicitation(
+                            &params,
+                            provider,
+                            &property_order,
+                        ) else {
                             effects.push(ConnEffect::WriteJson(json!({
                                 "jsonrpc": "2.0",
                                 "id": raw_id,
@@ -1913,6 +1917,7 @@ mod tests {
                 request_id: "e1".into(),
                 raw_id: json!(90),
                 params: params.clone(),
+                property_order: Vec::new(),
                 now_ms: 1_000,
             })
             .unwrap();
@@ -1961,6 +1966,7 @@ mod tests {
                 request_id: "e2".into(),
                 raw_id: json!(91),
                 params: json!({ "mode": "url", "url": "https://example.com" }),
+                property_order: Vec::new(),
                 now_ms: 1_000,
             })
             .unwrap();
@@ -1975,6 +1981,7 @@ mod tests {
                 request_id: "e3".into(),
                 raw_id: json!(92),
                 params,
+                property_order: Vec::new(),
                 now_ms: 1_000,
             })
             .unwrap(),

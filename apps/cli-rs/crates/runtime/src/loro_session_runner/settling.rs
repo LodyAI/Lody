@@ -330,6 +330,8 @@ impl LoroSessionRunner {
             request_id: request_id.clone(),
         });
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let mut meta = meta;
+        crate::actor::materialize_elicitation_deadline(meta.as_mut(), now_ms);
         let auto_resolve_at_ms = extract_auto_resolve_at_ms(&options, meta.as_ref(), now_ms);
         let actions = {
             let mut guard = slot.lock();

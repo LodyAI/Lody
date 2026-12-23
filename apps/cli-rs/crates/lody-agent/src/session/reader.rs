@@ -798,7 +798,7 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
     }));
 }
 
-fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value) {
+fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value, raw_line: &str) {
     let rejected_v2_session = {
         let st = rpc.state.lock();
         if let Some(req_sid) = params
@@ -855,11 +855,13 @@ fn handle_elicitation_request(rpc: &RpcChannel, raw_id: Value, params: Value) {
         .as_str()
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| raw_id.to_string());
+    let property_order = super::elicitation::extract_requested_schema_property_order(raw_line);
     // Wall-clock deadline is computed in runtime using injected ClockPort.
     drop(rpc.apply_and_run(ConnEvent::ElicitationRequested {
         request_id,
         raw_id,
         params,
+        property_order,
         now_ms: 0,
     }));
 }
@@ -1247,7 +1249,7 @@ fn run_stdout_reader_with_limit<R: BufRead>(
                             write_unavailable_error(rpc, raw_id, err_msg);
                         }
                     } else {
-                        handle_elicitation_request(rpc, raw_id, params);
+                        handle_elicitation_request(rpc, raw_id, params, trimmed);
                     }
                 }
             }
@@ -2592,6 +2594,55 @@ rl.on("line", (line) => {
                 "Part B".to_string()
             ]
         );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn elicitation_create_preserves_raw_json_property_order() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        // Raw JSON text (NOT json!()) with keys intentionally out of alphabetical order.
+        let wire = concat!(
+            r#"{"jsonrpc":"2.0","id":77,"method":"elicitation/create","params":{"mode":"form","sessionId":"root-v2","toolCallId":"tc-ord","message":"Order test","_meta":{"ai.lody/elicitation":{"version":1,"autoResolveAfterSeconds":90}},"requestedSchema":{"type":"object","properties":{"question_2":{"type":"string","title":"Q2","description":"Second","oneOf":[{"const":"a","title":"a"}]},"question_10":{"type":"string","title":"Q10","description":"Tenth","oneOf":[{"const":"b","title":"b"}]},"zeta":{"type":"string","title":"Z","description":"Last alpha","oneOf":[{"const":"c","title":"c"}]},"alpha":{"type":"string","title":"A","description":"First alpha","oneOf":[{"const":"d","title":"d"}]}}}}}"#,
+            "\n"
+        );
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let events = sink.events.lock();
+        let meta = events
+            .iter()
+            .find_map(|ev| match ev {
+                AcpInboundEvent::PermissionRequest {
+                    request_id,
+                    meta: Some(m),
+                    ..
+                } if request_id == "77" => Some(m),
+                _ => None,
+            })
+            .expect("elicitation bridged to PermissionRequest");
+        let ids: Vec<&str> = meta["ai.lody/elicitation"]["questions"]
+            .as_array()
+            .expect("questions array")
+            .iter()
+            .map(|q| q["id"].as_str().expect("question id"))
+            .collect();
+        assert_eq!(ids, vec!["question_2", "question_10", "zeta", "alpha"]);
         rpc.shutdown();
     }
 }
