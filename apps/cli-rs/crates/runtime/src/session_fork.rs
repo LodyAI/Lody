@@ -10,10 +10,11 @@
 use crate::DaemonRuntime;
 use crate::loro_workdir::resolve_loro_session_workdir;
 use lody_ports::{
-    AcpForkRequest, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo, LoroSessionDocMutation,
-    PortError, PortErrorKind, PortResult, SessionForkErrorCode, SessionForkPort,
-    SessionForkResponse, SessionForkSpec, SessionForkTargetContext, SessionForkWarning,
-    SessionForkWarningCode, SessionId, VerifiedPrincipal, WorkspaceId, format_iso_millis,
+    AcpForkRequest, DataPlaneRoom, DataPlaneSyncPort, LocalProjectId, LoroMetaSessionInfo,
+    LoroSessionDocMutation, PortError, PortErrorKind, PortResult, SessionForkErrorCode,
+    SessionForkPort, SessionForkResponse, SessionForkSpec, SessionForkTargetContext,
+    SessionForkWarning, SessionForkWarningCode, SessionId, VerifiedPrincipal, WorkspaceId,
+    format_iso_millis,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -607,7 +608,17 @@ impl RuntimeSessionFork {
             }),
         );
         dp.create_loro_session_meta(workspace_id, target, &meta)
-            .map_err(write_err)
+            .map_err(write_err)?;
+        // The client joins the child's rooms as it asks for the fork, and those rooms
+        // receive only announced writes. Roost history announces itself.
+        if let Some(runner) = &self.runtime.loro_runner {
+            if !is_roost {
+                let doc_id = format!("session-{target}");
+                runner.notify_room_public(&workspace_id.0, DataPlaneRoom::Doc { doc_id });
+            }
+            runner.notify_room_public(&workspace_id.0, DataPlaneRoom::Meta);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
