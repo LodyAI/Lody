@@ -617,15 +617,35 @@ impl LoroEngineHub {
         }
     }
 
-    fn require_plaintext_bundle_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        match self.workspace_security_mode(workspace_id) {
+    pub(crate) fn require_bundle_import_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        let state = self.workspace_e2ee_lifecycle_state(workspace_id);
+        match state.mode {
             WorkspaceSecurityMode::Plaintext => Ok(()),
-            WorkspaceSecurityMode::Encrypted { .. } | WorkspaceSecurityMode::Unknown => {
-                Err(PortError::new(
-                    PortErrorKind::Forbidden,
-                    "workspace bundle import is only supported for plaintext workspaces in Rust daemon yet",
-                ))
+            WorkspaceSecurityMode::Encrypted { .. } => {
+                if state.receiving_held {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "encrypted workspace is locked or receiving is held; unlock it on this machine before importing",
+                    ));
+                }
+                if state.sealing_held {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "encrypted workspace writes are held (sealing held); unlock it with write access before importing",
+                    ));
+                }
+                if state.active_write_epoch.is_none() {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "encrypted workspace is locked (no active write epoch key); unlock it on this machine before importing",
+                    ));
+                }
+                Ok(())
             }
+            WorkspaceSecurityMode::Unknown => Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "workspace security mode is unknown; refusing bundle import",
+            )),
         }
     }
 
@@ -1099,7 +1119,7 @@ impl LoroEngineHub {
         workspace_id: &WorkspaceId,
         request: &WorkspaceBundleImportPlanRequest,
     ) -> PortResult<WorkspaceBundleImportPlanResult> {
-        self.require_plaintext_bundle_workspace(workspace_id)?;
+        self.require_bundle_import_ready(workspace_id)?;
 
         let meta_entry = request
             .rooms
@@ -1462,7 +1482,7 @@ impl LoroEngineHub {
         workspace_id: &WorkspaceId,
         request: &WorkspaceBundleApplyRoomRequest<'_>,
     ) -> PortResult<()> {
-        self.require_plaintext_bundle_workspace(workspace_id)?;
+        self.require_bundle_import_ready(workspace_id)?;
 
         let target_ws = &workspace_id.0;
         let cross_workspace = request.source_workspace_id != target_ws;
@@ -1596,7 +1616,7 @@ impl LoroEngineHub {
         actor_user_id: &str,
         imported_at: &str,
     ) -> PortResult<()> {
-        self.require_plaintext_bundle_workspace(workspace_id)?;
+        self.require_bundle_import_ready(workspace_id)?;
         let wf_id = format!("{}:wf:workspace", workspace_id.0);
         let meta_room = RoomKey::meta();
         if self
@@ -1604,8 +1624,9 @@ impl LoroEngineHub {
             .is_none()
         {
             self.flock_put(workspace_id, &meta_room, &["ef", &wf_id], &json!(true))?;
+            self.notify_push_sink(&workspace_id.0, DataPlaneRoom::Meta);
         }
-        let wf_room = RoomKey::flock(wf_id);
+        let wf_room = RoomKey::flock(wf_id.clone());
         if self
             .flock_get_optional(workspace_id, &wf_room, &["importReceipt", digest])?
             .is_none()
@@ -1621,6 +1642,12 @@ impl LoroEngineHub {
                     "importedAt": imported_at,
                 }),
             )?;
+            self.notify_push_sink(
+                &workspace_id.0,
+                DataPlaneRoom::FlockDoc {
+                    flock_doc_id: wf_id,
+                },
+            );
         }
         Ok(())
     }
@@ -2395,6 +2422,107 @@ mod tests {
                 .rooms
                 .iter()
                 .any(|r| r.id == "roost:session-att-doc")
+        );
+    }
+
+    #[test]
+    fn encrypted_bundle_import_marks_rooms_encrypted_and_outbox_unsealed() {
+        use lody_ports::EpochKeyMaterial;
+        use loro_repo_types::RemoteConfig;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = WorkspaceId("ws_enc_outbox".into());
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId("m-enc".into())).expect("hub");
+        hub.configure_workspace_e2ee(&ws, [0x12u8; 32], [0x34u8; 32], &[])
+            .expect("configure e2ee");
+        hub.install_epoch_keys(
+            &ws,
+            &[EpochKeyMaterial {
+                epoch: 1,
+                key_bytes: vec![0x56u8; 32],
+            }],
+        )
+        .expect("install epoch");
+        hub.set_workspace_receive_hold(&ws, false)
+            .expect("release recv");
+        hub.set_workspace_sealing_state(&ws, Some(1), false)
+            .expect("enable sealing");
+        hub.configure_remote(
+            &ws,
+            RemoteConfig {
+                remote_id: "r_enc".into(),
+                base_url: "https://streams.invalid".into(),
+                encrypted: true,
+                bucket: None,
+                space: None,
+                snapshot_zstd: false,
+                paused: false,
+                auth_token: None,
+                routes: Vec::new(),
+                shard_urls: None,
+                aad_domain: None,
+            },
+        )
+        .expect("configure encrypted remote");
+
+        let doc = LoroDoc::new();
+        let history = doc.get_list("history");
+        let turn = history.push_container(LoroMap::new()).expect("turn");
+        turn.insert("role", "user").expect("role");
+        turn.insert("id", "u-secret").expect("id");
+        turn.insert("text", "top secret payload").expect("text");
+        doc.commit();
+        let doc_bytes = doc.export(loro::ExportMode::Snapshot).expect("snapshot");
+
+        hub.apply_workspace_bundle_room_impl(
+            &ws,
+            &WorkspaceBundleApplyRoomRequest {
+                source_workspace_id: "ws_other",
+                source_room_id: "session-sec1",
+                target_id: "session-sec1",
+                model: WorkspaceBundleRoomModel::Loro,
+                codec: "session/v1",
+                state: Some("new"),
+                bytes: &doc_bytes,
+                source_meta_bytes: &[],
+                actor_user_id: "owner-1",
+                withheld_meta_ids: &[],
+            },
+        )
+        .expect("apply encrypted room");
+
+        let db_path = dir
+            .path()
+            .join("loro")
+            .join("namespaces")
+            .join(format!("ns_{}.sqlite3", hex::encode(ws.0.as_bytes())));
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open db ro");
+        let room_enc: i32 = conn
+            .query_row(
+                "SELECT encryption FROM v2_rooms WHERE room_id = 'session-sec1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("room encryption");
+        assert_eq!(room_enc, 1, "imported room must be marked Encrypted");
+        let seal_states: Vec<i32> = conn
+            .prepare("SELECT seal_state FROM v2_sync_outbox WHERE room_id = 'session-sec1'")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("collect");
+        assert!(
+            !seal_states.is_empty(),
+            "expected outbox rows for imported room"
+        );
+        assert!(
+            seal_states.iter().all(|&s| s == 1),
+            "all outbox rows for encrypted room must be Unsealed (1), got {seal_states:?}"
         );
     }
 }

@@ -632,11 +632,17 @@ impl WorkspaceBundlePort for LocalWorkspaceBundleService {
             ));
         }
         let dp = self.require_dp()?;
-        if dp.workspace_bundle_security_mode(workspace_id)? != WorkspaceSecurityMode::Plaintext {
-            return Err(PortError::new(
-                PortErrorKind::Forbidden,
-                "workspace bundle import is only supported for plaintext workspaces in Rust daemon yet",
-            ));
+        match dp.workspace_bundle_security_mode(workspace_id)? {
+            WorkspaceSecurityMode::Plaintext => {}
+            WorkspaceSecurityMode::Encrypted { .. } => {
+                dp.check_workspace_bundle_import_ready(workspace_id)?;
+            }
+            WorkspaceSecurityMode::Unknown => {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "workspace security mode is unknown; refusing bundle import",
+                ));
+            }
         }
 
         let mut bundle = OpenBundle::open(file_path)?;

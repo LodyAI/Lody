@@ -2379,6 +2379,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.require_bundle_export_ready(workspace_id)
     }
 
+    fn check_workspace_bundle_import_ready(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.require_bundle_import_ready(workspace_id)
+    }
+
     fn export_workspace_bundle_rooms(
         &self,
         workspace_id: &WorkspaceId,

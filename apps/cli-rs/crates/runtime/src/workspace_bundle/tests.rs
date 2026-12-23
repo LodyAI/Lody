@@ -1906,3 +1906,273 @@ fn encrypted_export_requires_unlocked_keys_and_writes_plaintext_bundle() {
         "decrypted text missing: {entries:?}"
     );
 }
+
+#[test]
+fn encrypted_import_gates_locks_reruns_idempotently_and_fences_dispatch() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use lody_ports::EpochKeyMaterial;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let src_dir = TempDir::new().expect("src");
+    let dst_dir = TempDir::new().expect("dst");
+    let ws_src = WorkspaceId("ws_src_enc_imp".into());
+    let ws_dst = WorkspaceId("ws_dst_enc_imp".into());
+    let (src_hub, src_svc) = setup_service(src_dir.path(), "m-src");
+
+    // Configure source as an encrypted workspace with a DIFFERENT genesis hash to verify target keeps its own.
+    src_hub
+        .configure_workspace_e2ee(&ws_src, [0xAAu8; 32], [0x11u8; 32], &[])
+        .expect("configure src e2ee");
+    src_hub
+        .install_epoch_keys(
+            &ws_src,
+            &[EpochKeyMaterial {
+                epoch: 1,
+                key_bytes: vec![0x33u8; 32],
+            }],
+        )
+        .expect("install src epoch");
+    src_hub
+        .set_workspace_receive_hold(&ws_src, false)
+        .expect("release src recv hold");
+
+    let doc = loro::LoroDoc::new();
+    let history = doc.get_list("history");
+    let turn = history.push_container(loro::LoroMap::new()).expect("turn");
+    turn.insert("role", "user").expect("role");
+    turn.insert("id", "u-imp-1").expect("id");
+    turn.insert("status", "pending").expect("status");
+    turn.insert("text", "secret encrypted import")
+        .expect("text");
+    let mq = doc.get_movable_list("mq");
+    let draft = mq.push_container(loro::LoroMap::new()).expect("mq");
+    draft.insert("userTurnId", "q-imp-1").expect("turn id");
+    draft.insert("userId", "owner-1").expect("userId");
+    draft.insert("task", "queued imported").expect("task");
+    draft.insert("paused", false).expect("paused");
+    doc.commit();
+    src_hub
+        .import_room_delta(
+            &ws_src,
+            &DataPlaneRoom::Doc {
+                doc_id: "session-imp1".into(),
+            },
+            DataPlaneDelta::DocUpdate {
+                data_base64: STANDARD.encode(doc.export(loro::ExportMode::Snapshot).expect("snap")),
+            },
+        )
+        .expect("seed src doc");
+    let src_wf = format!("{}:wf:workspace", ws_src.0);
+    src_hub
+        .flock_put_batch(
+            &ws_src,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: src_wf.clone(),
+            },
+            &[(
+                &["agentRole", "role-imp"],
+                &json!({ "id": "role-imp", "name": "Imported Role", "ownerUserId": "owner-1" }),
+            )],
+        )
+        .expect("seed src wf");
+    let meta_ops: [(&[&str], &Value); 6] = [
+        (&["e", "session-imp1"], &json!(true)),
+        (&["m", "session-imp1", "id"], &json!("imp1")),
+        (&["m", "session-imp1", "title"], &json!("Imported Chat")),
+        (&["m", "session-imp1", "machineId"], &json!("m-src")),
+        (&["m", "session-imp1", "latestUserMsgId"], &json!("u-imp-1")),
+        (&["ef", &src_wf], &json!(true)),
+    ];
+    src_hub
+        .flock_put_batch(&ws_src, &DataPlaneRoom::Meta, &meta_ops)
+        .expect("seed src meta");
+    let bundle_path = src_dir.path().join("src-enc.lodybundle");
+    src_svc
+        .export_bundle_with_options(&ws_src, &bundle_path, "owner-1", true)
+        .expect("export src bundle");
+
+    // Configure target encrypted workspace with its own genesis hash.
+    let (dst_hub, dst_svc) = setup_service(dst_dir.path(), "m-dst");
+    let target_genesis = [0xBBu8; 32];
+    let target_genesis_hex = hex::encode(target_genesis);
+    dst_hub
+        .configure_workspace_e2ee(&ws_dst, target_genesis, [0x22u8; 32], &[])
+        .expect("configure dst e2ee");
+
+    // 1. Locked (no epoch keys): refused with zero rooms written.
+    let err = dst_svc
+        .import_bundle_with_actor(&ws_dst, &bundle_path, false, "owner-1")
+        .expect_err("locked encrypted import must fail");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+    assert!(
+        dst_hub
+            .flock_get_value(&ws_dst, &DataPlaneRoom::Meta, &["e", "session-imp1"])
+            .expect("meta")
+            .is_none()
+    );
+
+    // 2. Read-only unlocked (epoch key installed, active_write_epoch = None): refused.
+    dst_hub
+        .install_epoch_keys(
+            &ws_dst,
+            &[EpochKeyMaterial {
+                epoch: 1,
+                key_bytes: vec![0x44u8; 32],
+            }],
+        )
+        .expect("install dst epoch");
+    dst_hub
+        .set_workspace_receive_hold(&ws_dst, false)
+        .expect("release dst recv");
+    dst_hub
+        .set_workspace_sealing_state(&ws_dst, None, false)
+        .expect("clear active write epoch");
+    let err = dst_svc
+        .import_bundle_with_actor(&ws_dst, &bundle_path, false, "owner-1")
+        .expect_err("missing active_write_epoch must fail import");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+    // 3. sealing_held = true: refused.
+    dst_hub
+        .set_workspace_sealing_state(&ws_dst, Some(1), true)
+        .expect("hold sealing");
+    let err = dst_svc
+        .import_bundle_with_actor(&ws_dst, &bundle_path, false, "owner-1")
+        .expect_err("sealing_held must fail import");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+    // 4. receiving_held = true: refused.
+    dst_hub
+        .set_workspace_sealing_state(&ws_dst, Some(1), false)
+        .expect("release sealing");
+    dst_hub
+        .set_workspace_receive_hold(&ws_dst, true)
+        .expect("hold receiving");
+    let err = dst_svc
+        .import_bundle_with_actor(&ws_dst, &bundle_path, false, "owner-1")
+        .expect_err("receiving_held must fail import");
+    assert_eq!(err.kind, PortErrorKind::Forbidden);
+
+    // 5. Unlocked & writable: fail halfway once, then rerun idempotently.
+    dst_hub
+        .set_workspace_receive_hold(&ws_dst, false)
+        .expect("release receiving");
+    struct FailOnceRoomDp {
+        inner: Arc<LoroEngineHub>,
+        fail_next_flock: AtomicBool,
+    }
+    impl DataPlaneSyncPort for FailOnceRoomDp {
+        fn export_room_delta(
+            &self,
+            ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            have: Option<&str>,
+        ) -> PortResult<lody_ports::DataPlaneSyncResult> {
+            self.inner.export_room_delta(ws, room, have)
+        }
+        fn import_room_delta(
+            &self,
+            ws: &WorkspaceId,
+            room: &DataPlaneRoom,
+            delta: DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            self.inner.import_room_delta(ws, room, delta)
+        }
+        fn workspace_bundle_security_mode(
+            &self,
+            ws: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            self.inner.workspace_bundle_security_mode(ws)
+        }
+        fn check_workspace_bundle_import_ready(&self, ws: &WorkspaceId) -> PortResult<()> {
+            self.inner.check_workspace_bundle_import_ready(ws)
+        }
+        fn plan_workspace_bundle_import(
+            &self,
+            ws: &WorkspaceId,
+            req: &lody_ports::WorkspaceBundleImportPlanRequest,
+        ) -> PortResult<lody_ports::WorkspaceBundleImportPlanResult> {
+            self.inner.plan_workspace_bundle_import(ws, req)
+        }
+        fn apply_workspace_bundle_room(
+            &self,
+            ws: &WorkspaceId,
+            req: &WorkspaceBundleApplyRoomRequest<'_>,
+        ) -> PortResult<()> {
+            if req.model == WorkspaceBundleRoomModel::Flock
+                && self.fail_next_flock.swap(false, Ordering::SeqCst)
+            {
+                return Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "injected mid-import failure",
+                ));
+            }
+            self.inner.apply_workspace_bundle_room(ws, req)
+        }
+        fn write_workspace_bundle_receipt(
+            &self,
+            ws: &WorkspaceId,
+            src: &str,
+            digest: &str,
+            actor: &str,
+            at: &str,
+        ) -> PortResult<()> {
+            self.inner
+                .write_workspace_bundle_receipt(ws, src, digest, actor, at)
+        }
+    }
+    struct RecordingPushSink(Mutex<Vec<DataPlaneRoom>>);
+    impl DataPlanePushSink for RecordingPushSink {
+        fn notify_room_updated(&self, _ws: &str, room: DataPlaneRoom) {
+            self.0.lock().expect("lock").push(room);
+        }
+        fn push_session_presence(&self, _ws: &str, _sid: &str, _status: Option<Value>) {}
+    }
+    let sink = Arc::new(RecordingPushSink(Mutex::new(Vec::new())));
+    dst_hub.set_push_sink(Arc::clone(&sink) as Arc<dyn DataPlanePushSink>);
+    let retry_svc = LocalWorkspaceBundleService::new(
+        "m-dst".into(),
+        Arc::new(VirtualClock::default()),
+        Arc::new(RwLock::new(Some(
+            Arc::clone(&sink) as Arc<dyn DataPlanePushSink>
+        ))),
+    );
+    retry_svc.attach_data_plane(Arc::new(FailOnceRoomDp {
+        inner: Arc::clone(&dst_hub),
+        fail_next_flock: AtomicBool::new(true),
+    }));
+    retry_svc.set_data_dir(dst_dir.path().to_path_buf());
+
+    let first_err = retry_svc
+        .import_bundle_with_actor(&ws_dst, &bundle_path, false, "owner-1")
+        .expect_err("first import must fail halfway");
+    assert_eq!(first_err.kind, PortErrorKind::Unavailable);
+
+    // Rerun completes cleanly and reaches the exact same final state.
+    let outcome = retry_svc
+        .import_bundle_with_actor(&ws_dst, &bundle_path, false, "owner-1")
+        .expect("retry import must succeed");
+    assert!(outcome.result.expect("result").imported >= 2);
+    let pushed = sink.0.lock().expect("lock");
+    assert!(pushed.iter().any(|r| matches!(r, DataPlaneRoom::Meta)));
+    assert!(
+        pushed
+            .iter()
+            .any(|r| matches!(r, DataPlaneRoom::Doc { doc_id } if doc_id == "session-imp1"))
+    );
+    assert_eq!(
+        dst_hub.workspace_security_mode(&ws_dst),
+        WorkspaceSecurityMode::Encrypted {
+            genesis_hash: target_genesis_hex,
+        },
+        "encrypted target must retain its own genesis hash"
+    );
+    assert!(
+        dst_hub
+            .read_pending_loro_session_turns(&ws_dst, "imp1")
+            .expect("pending")
+            .is_empty(),
+        "imported session must be fenced and never auto-dispatch"
+    );
+}
