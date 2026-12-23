@@ -24,6 +24,17 @@ import {
 } from '../src/components/ai-gui/genui/genui-capabilities';
 import { GenuiCapabilitiesContext } from '../src/components/ai-gui/genui/genui-capabilities-context';
 import { GenuiDiagnosticsContext } from '../src/components/ai-gui/genui/genui-diagnostics-context';
+import { GenuiStateContext } from '../src/components/ai-gui/genui/genui-state-context';
+import {
+  GENUI_HTML_CHANNEL,
+  buildGenuiHtmlDocument,
+  createGenuiHtmlActiveRegistry,
+} from '../src/components/ai-gui/genui/genui-html-document';
+import { GenuiHtmlSurface } from '../src/components/ai-gui/genui/genui-html-surface';
+import {
+  appendGenuiStateNote,
+  createGenuiStateTracker,
+} from '../src/components/ai-gui/genui/genui-state-feedback';
 import { GenuiSurfaceScopeContext } from '../src/components/ai-gui/genui/genui-surface-scope-context';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
 import { createTestI18n, withTestI18n } from './test-i18n';
@@ -755,5 +766,513 @@ describe('createGenuiCapabilities and event-only guard', () => {
     // User click on the button runs the host action normally.
     await act(async () => container!.querySelector('button')!.click());
     expect(called).toEqual(['copy:clicked']);
+  });
+
+  it('tracks dirty surface state once per change and leaves untouched defaults silent', async () => {
+    const tracker = createGenuiStateTracker({ maxSurfaces: 2, maxPromptChars: 300 });
+    expect(tracker.formatNote()).toBeNull();
+
+    const code = `{@state const [plan, setPlan] = useState('starter')}
+{@state const [annual, setAnnual] = useState(false)}
+<Card>
+  <SegmentedControl value={plan} onChange={setPlan} options={[{ value: 'starter', label: 'Starter' }, { value: 'pro', label: 'Pro' }]} />
+  <Checkbox checked={annual} onChange={setAnnual}>Annual billing</Checkbox>
+</Card>`;
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          GenuiStateContext.Provider,
+          { value: tracker.record },
+          withTestI18n(
+            createElement(GenuiSurface, { code, surfaceId: 'msg-1/genui@42' }),
+            testI18n
+          )
+        )
+      );
+    });
+
+    // Untouched initial defaults must never be sent.
+    expect(tracker.formatNote()).toBeNull();
+
+    // Clicking "Pro" mutates `plan` only; `annual` stays untouched and omitted.
+    const proBtn = Array.from(container!.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Pro'
+    );
+    expect(proBtn).toBeDefined();
+    await act(async () => proBtn!.click());
+
+    const note1 = tracker.formatNote();
+    expect(note1).toContain('msg-1/genui@42');
+    expect(note1).toContain('"plan":"pro"');
+    expect(note1).not.toContain('annual');
+
+    // Authored user text stays clean while execution prompt receives the note.
+    const authoredBlocks: SessionInputBlock[] = [
+      { type: 'text', text: 'Apply my current settings' },
+    ];
+    const executionPrompt = appendGenuiStateNote('Apply my current settings', note1);
+    const config = buildSessionTurnInputConfig({
+      inputBlocks: authoredBlocks,
+      prompt: executionPrompt,
+      cliType: 'builtin',
+      agentType: 'claude',
+    });
+    expect(resolveSessionAuthoredText(config)).toBe('Apply my current settings');
+    expect(config.prompt).toContain('"plan":"pro"');
+
+    // Once accepted, identical state is not repeated on the next turn.
+    tracker.markSent();
+    expect(tracker.formatNote()).toBeNull();
+
+    // Clicking the checkbox label toggles `annual`, producing a fresh state note.
+    const checkboxLabel = Array.from(container!.querySelectorAll('label')).find((l) =>
+      l.textContent?.includes('Annual billing')
+    );
+    expect(checkboxLabel).toBeDefined();
+    await act(async () => checkboxLabel!.click());
+
+    const note2 = tracker.formatNote();
+    expect(note2).toContain('"plan":"pro"');
+    expect(note2).toContain('"annual":true');
+  });
+
+  it('supports unified onChange and legacy onValueChange/onCheckedChange/items aliases side by side', async () => {
+    const code = `{@state const [v, setV] = useState(false)}
+{@state const [text, setText] = useState('')}
+<Column>
+  <Switch checked={v} onCheckedChange={setV}>Legacy switch</Switch>
+  <Input value={text} onValueChange={setText} placeholder="legacy-input" />
+  <Text data-out>{v ? 'ON' : 'OFF'}:{text}</Text>
+</Column>`;
+    await act(async () => {
+      root?.render(withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'legacy-compat' }), testI18n));
+    });
+    expect(container!.textContent).toContain('OFF:');
+    const sw = container!.querySelector('button[role="switch"]') as HTMLButtonElement | null;
+    expect(sw).toBeTruthy();
+    await act(async () => sw!.click());
+    expect(container!.textContent).toContain('ON:');
+  });
+
+  it('runs host-managed useInterval, clickable Box/SVG shapes, and interactive Chart onSelect', async () => {
+    vi.useFakeTimers();
+    try {
+      const code = `const [step, setStep] = useState(0)
+const [running, setRunning] = useState(true)
+const [picked, setPicked] = useState('none')
+useInterval(() => setStep((s) => s + 1), running ? 200 : null)
+<Column gap={8}>
+  <Text>step={step};picked={picked}</Text>
+  <Box onClick={() => setRunning(!running)}>Toggle</Box>
+  <svg viewBox="0 0 40 40" width="40" height="40">
+    <circle cx="20" cy="20" r="12" onClick={() => setPicked('svg-node')} />
+  </svg>
+  <Chart
+    type="bar"
+    xKey="name"
+    series={[{ dataKey: 'v', label: 'Score' }]}
+    data={[{ name: 'Run1', v: 10 }, { name: 'Run2', v: 25 }]}
+    onSelect={(row) => setPicked(row.name)}
+  />
+</Column>`;
+      await act(async () => {
+        root?.render(
+          withTestI18n(
+            createElement(GenuiSurface, { code, surfaceId: 'expressive-live' }),
+            testI18n
+          )
+        );
+      });
+      expect(container!.textContent).toContain('step=0;picked=none');
+
+      // Advance fake timers -> useInterval ticks twice.
+      await act(async () => {
+        vi.advanceTimersByTime(450);
+      });
+      expect(container!.textContent).toContain('step=2;picked=none');
+
+      // Clicking the interactive Box pauses the timer.
+      const toggleBox = Array.from(container!.querySelectorAll('[role="button"]')).find(
+        (el) => el.textContent === 'Toggle'
+      ) as HTMLElement | undefined;
+      expect(toggleBox).toBeDefined();
+      await act(async () => toggleBox!.click());
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(container!.textContent).toContain('step=2;picked=none');
+
+      // Clicking the SVG circle triggers its onClick handler.
+      const circle = container!.querySelector('circle') as SVGCircleElement | null;
+      expect(circle).toBeTruthy();
+      await act(async () => {
+        circle!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(container!.textContent).toContain('picked=svg-node');
+
+      // Clicking a Chart bar triggers onSelect(row).
+      const bars = container!.querySelectorAll('[data-genui-chart="bar"] rect');
+      expect(bars.length).toBeGreaterThanOrEqual(2);
+      await act(async () => {
+        bars[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(container!.textContent).toContain('picked=Run2');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles SVG viewBox pointer dragging, Input Enter onSubmit, and NumberField steppers', async () => {
+    const code = `const [pt, setPt] = useState({ x: 0, y: 0, pressed: false })
+const [draft, setDraft] = useState('add-me')
+const [submitted, setSubmitted] = useState('')
+const [qty, setQty] = useState(3)
+<Column gap={8}>
+  <Text>pt={pt.x},{pt.y},{String(pt.pressed)};sub={submitted};qty={qty}</Text>
+  <svg
+    viewBox="0 0 200 100"
+    width="200"
+    height="100"
+    onPointerDown={(p) => setPt(p)}
+    onPointerMove={(p) => setPt(p)}
+    onPointerUp={(p) => setPt(p)}
+  >
+    <rect x="0" y="0" width="200" height="100" fill="none" />
+  </svg>
+  <Input value={draft} onChange={setDraft} onSubmit={(v) => setSubmitted(String(v))} />
+  <NumberField label="Servings" value={qty} min={1} max={10} step={2} onChange={setQty} />
+</Column>`;
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiSurface, { code, surfaceId: 'pointer-submit-stepper' }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.textContent).toContain('pt=0,0,false;sub=;qty=3');
+
+    // Mock bounding box (400x200 -> 2x scale over 200x100 viewBox) and dispatch pointer sequence.
+    const svg = container!.querySelector('svg') as SVGSVGElement | null;
+    expect(svg).toBeTruthy();
+    svg!.getBoundingClientRect = () =>
+      ({
+        left: 10,
+        top: 20,
+        width: 400,
+        height: 200,
+        right: 410,
+        bottom: 220,
+        x: 10,
+        y: 20,
+        toJSON: () => {},
+      }) as DOMRect;
+
+    const makePointer = (type: string, clientX: number, clientY: number, buttons: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, clientX, clientY, buttons });
+      return ev;
+    };
+
+    await act(async () => {
+      svg!.dispatchEvent(makePointer('pointerdown', 110, 120, 1));
+    });
+    expect(container!.textContent).toContain('pt=50,50,true');
+
+    await act(async () => {
+      svg!.dispatchEvent(makePointer('pointermove', 310, 170, 1));
+    });
+    expect(container!.textContent).toContain('pt=150,75,true');
+
+    await act(async () => {
+      svg!.dispatchEvent(makePointer('pointerup', 310, 170, 0));
+    });
+    expect(container!.textContent).toContain('pt=150,75,false');
+
+    // Pressing Enter inside Input fires onSubmit with current value.
+    const textInput = container!.querySelector('input[type="text"]') as HTMLInputElement | null;
+    expect(textInput).toBeTruthy();
+    await act(async () => {
+      textInput!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(container!.textContent).toContain('sub=add-me');
+
+    // Clicking NumberField increment button advances qty by step=2 (3 -> 5).
+    const incBtn = container!.querySelector(
+      'button[aria-label="Increase Servings"]'
+    ) as HTMLButtonElement | null;
+    expect(incBtn).toBeTruthy();
+    await act(async () => {
+      incBtn!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      incBtn!.click();
+    });
+    expect(container!.textContent).toContain('qty=5');
+  });
+});
+
+describe('genui-html sandboxed escape hatch', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    document.documentElement.classList.remove('dark', 'light');
+  });
+
+  afterEach(async () => {
+    await act(async () => root?.unmount());
+    container?.remove();
+    root = undefined;
+    container = undefined;
+    document.documentElement.classList.remove('dark', 'light');
+  });
+
+  it('strips author CSP/base/refresh overrides and injects zero-network CSP, theme vars, and bridge', () => {
+    const html = buildGenuiHtmlDocument(
+      `<!doctype html><html><head>
+        <meta http-equiv="Content-Security-Policy" content="default-src *">
+        <meta http-equiv="refresh" content="0;url=https://evil.example">
+        <base href="https://evil.example/">
+        <title>Pendulum</title>
+      </head><body><canvas id="c"></canvas><script>console.log("</script>")</script></body></html>`,
+      {
+        nonce: 'abc123',
+        theme: {
+          colorScheme: 'dark',
+          vars: { '--lody-accent': 'hsl(27 100% 80%)', '--lody-text': 'hsl(0 0% 100%)' },
+        },
+      }
+    );
+    expect(html).toContain("default-src 'none'");
+    expect(html).toContain("connect-src 'none'");
+    expect(html).not.toContain('default-src *');
+    expect(html).not.toContain('evil.example');
+    expect(html).toContain('https://html-file-preview.invalid/');
+    expect(html).toContain('color-scheme: dark;');
+    expect(html).toContain('--lody-accent: hsl(27 100% 80%);');
+    expect(html).toContain('data-lody-genui-bridge="true"');
+  });
+
+  it('withholds iframe while streaming, auto-mounts credentialless sandbox on automatic engines, and gates opt-in/unsupported engines', async () => {
+    const sample = '<title>Synth</title><canvas id="c"></canvas>';
+
+    // Streaming never mounts an iframe.
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiHtmlSurface, {
+            code: sample,
+            streaming: true,
+            supportOverride: 'automatic',
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.querySelector('iframe')).toBeNull();
+    expect(container!.querySelector('[data-lody-genui-html-streaming]')).toBeTruthy();
+
+    // Unsupported engine renders fallback without mounting an iframe.
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiHtmlSurface, {
+            code: sample,
+            supportOverride: 'unsupported',
+            fallback: createElement('pre', { 'data-fallback': '1' }, sample),
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.querySelector('iframe')).toBeNull();
+    expect(container!.querySelector('[data-fallback="1"]')).toBeTruthy();
+
+    // Opt-in engine (WebKit) requires clicking Run before mounting.
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiHtmlSurface, {
+            code: sample,
+            supportOverride: 'opt-in',
+            registry: createGenuiHtmlActiveRegistry(3),
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.querySelector('iframe')).toBeNull();
+    const runBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Run')
+    );
+    expect(runBtn).toBeDefined();
+    await act(async () => runBtn!.click());
+    const iframe = container!.querySelector('iframe') as HTMLIFrameElement | null;
+    expect(iframe).toBeTruthy();
+    expect(iframe!.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(iframe!.hasAttribute('credentialless')).toBe(true);
+    expect(iframe!.referrerPolicy).toBe('no-referrer');
+    expect(iframe!.srcdoc).toContain("connect-src 'none'");
+  });
+
+  it('verifies message source + nonce for resize/capabilities, preserves iframe on expand, syncs theme live, and enforces LRU cap', async () => {
+    const registry = createGenuiHtmlActiveRegistry(2);
+    const copied: string[] = [];
+    const opened: string[] = [];
+    const caps = {
+      copy: (text: string) => void copied.push(text),
+      openFile: (path: string) => void opened.push(path),
+    };
+
+    const renderList = async (ids: string[]) => {
+      await act(async () => {
+        root?.render(
+          createElement(
+            GenuiCapabilitiesContext.Provider,
+            { value: caps },
+            withTestI18n(
+              createElement(
+                'div',
+                null,
+                ...ids.map((id) =>
+                  createElement(GenuiHtmlSurface, {
+                    key: id,
+                    surfaceId: id,
+                    code: `<title>${id}</title><canvas></canvas>`,
+                    supportOverride: 'automatic',
+                    registry,
+                  })
+                )
+              ),
+              testI18n
+            )
+          )
+        );
+      });
+    };
+
+    await renderList(['w1']);
+    const iframe = container!.querySelector('iframe') as HTMLIFrameElement;
+    expect(iframe).toBeTruthy();
+    const nonceMatch = /var NONCE = "([^"]+)"/.exec(iframe.srcdoc);
+    expect(nonceMatch).toBeTruthy();
+    const nonce = nonceMatch![1];
+
+    // Mock contentWindow identity and spy on postMessage for live theme updates.
+    const posted: unknown[] = [];
+    const fakeWin = { postMessage: (msg: unknown) => void posted.push(msg) } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true });
+
+    // Wrong nonce and wrong source are ignored.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: { channel: GENUI_HTML_CHANNEL, nonce: 'wrong', type: 'resize', height: 500 },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window,
+          data: { channel: GENUI_HTML_CHANNEL, nonce, type: 'resize', height: 500 },
+        })
+      );
+    });
+    const hostDiv = iframe.parentElement as HTMLDivElement;
+    expect(hostDiv.style.height).toBe('280px');
+
+    // Valid resize clamps to max 720px; toggling Expand increases clamp without recreating iframe.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: { channel: GENUI_HTML_CHANNEL, nonce, type: 'resize', height: 850 },
+        })
+      );
+    });
+    expect(hostDiv.style.height).toBe('720px');
+
+    const expandBtn = container!.querySelector('button[aria-label="Expand"]') as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    await act(async () => expandBtn.click());
+    expect(container!.querySelector('iframe')).toBe(iframe);
+    expect(hostDiv.style.height).toBe('850px');
+
+    // Capability bridge rejects passive calls and disallowed actions, allows user-activated copy.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: {
+            channel: GENUI_HTML_CHANNEL,
+            nonce,
+            type: 'capability',
+            action: 'copy',
+            args: ['passive'],
+            userActivated: false,
+          },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: {
+            channel: GENUI_HTML_CHANNEL,
+            nonce,
+            type: 'capability',
+            action: 'openFile',
+            args: ['/etc/passwd'],
+            userActivated: true,
+          },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: {
+            channel: GENUI_HTML_CHANNEL,
+            nonce,
+            type: 'capability',
+            action: 'copy',
+            args: ['chord-Cmaj7'],
+            userActivated: true,
+          },
+        })
+      );
+    });
+    expect(opened).toEqual([]);
+    expect(copied).toEqual(['chord-Cmaj7']);
+
+    // Switching root class to dark posts a live theme update without reloading the iframe.
+    await act(async () => {
+      document.documentElement.classList.add('dark');
+      await Promise.resolve();
+    });
+    expect(
+      posted.some(
+        (m) =>
+          typeof m === 'object' &&
+          m !== null &&
+          (m as { type?: string; colorScheme?: string }).type === 'theme' &&
+          (m as { colorScheme?: string }).colorScheme === 'dark'
+      )
+    ).toBe(true);
+    expect(container!.querySelector('iframe')).toBe(iframe);
+
+    // LRU cap (maxActive = 2): adding w2 and w3 sleeps w1, keeping only 2 live iframes.
+    await renderList(['w1', 'w2', 'w3']);
+    expect(container!.querySelectorAll('iframe')).toHaveLength(2);
+    expect(container!.querySelectorAll('[data-lody-genui-html-paused]')).toHaveLength(1);
+
+    // Clicking Resume on w1 reactivates it and sleeps w2 (still 2 live iframes).
+    const resumeBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Resume')
+    );
+    expect(resumeBtn).toBeDefined();
+    await act(async () => resumeBtn!.click());
+    expect(container!.querySelectorAll('iframe')).toHaveLength(2);
+    expect(container!.querySelectorAll('[data-lody-genui-html-paused]')).toHaveLength(1);
   });
 });

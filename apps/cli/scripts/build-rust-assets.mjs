@@ -1,5 +1,6 @@
 import { build } from 'esbuild';
 import { devinRuntimeContractPlugin } from './devin-runtime-contract.mjs';
+import { inlinePackageManifestPlugin } from './inline-package-manifest.mjs';
 import { minimaxRuntimeContractPlugin } from './minimax-runtime-contract.mjs';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -12,6 +13,7 @@ export const RUST_ASSET_ENTRIES = {
   'lody-preview-worker.mjs': 'src/preview/rust-worker.ts',
   'lody-plugin-worker.mjs': 'src/plugins/rust-worker.ts',
   'cloudflared-worker.js': 'src/preview/cloudflared-worker.ts',
+  'sorbet-control.js': 'src/sorbet-control-entry.ts',
   ...Object.fromEntries(
     ['codex', 'claude', 'grok', 'deepseek', 'devin', 'minimax'].map((name) => [
       `${name}-acp.js`,
@@ -56,6 +58,8 @@ export async function buildRustAssets({
         platform: 'node',
         bundle: true,
         format: 'esm',
+        // Only the TS daemon writes Providers through this module; it would pull in its ACP runner.
+        external: ['@/agent/sorbet-provider-connection'],
         plugins: [
           {
             name: 'adapter-manifests',
@@ -69,6 +73,12 @@ export async function buildRustAssets({
                   const transformed = plugin.transform(code, path);
                   if (transformed) return { contents: transformed.code, loader: 'js' };
                 }
+              });
+              // The embedded bundle has no dependency manifests beside it.
+              const { transform } = inlinePackageManifestPlugin();
+              bundle.onLoad({ filter: /@sorbetai[\\/]control[\\/].*\.js$/ }, async ({ path }) => {
+                const code = await readFile(path, 'utf8');
+                return { contents: transform(code, path)?.code ?? code, loader: 'js' };
               });
             },
           },

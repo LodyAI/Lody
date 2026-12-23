@@ -106,6 +106,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
             principal,
             CodeCollabAccess::Member,
             None,
+            None,
             workspace_id,
             method,
             params,
@@ -137,6 +138,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             &authorized.principal,
             access,
+            authorized.plugin_scope_grant.clone(),
             authorized.trust_port().cloned(),
             workspace_id,
             method,
@@ -147,10 +149,12 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
 }
 
 impl DaemonE2eeBusinessRpcExecutor {
+    #[allow(clippy::too_many_arguments)]
     async fn execute_inner(
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        plugin_scope_grant: Option<Value>,
         trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
         method: &str,
@@ -179,6 +183,7 @@ impl DaemonE2eeBusinessRpcExecutor {
                 },
                 &principal,
                 access,
+                plugin_scope_grant,
                 &workspace_id,
                 &method,
                 &params,
@@ -199,6 +204,7 @@ fn dispatch(
     context: DispatchContext,
     principal: &VerifiedPrincipal,
     access: CodeCollabAccess,
+    plugin_scope_grant: Option<Value>,
     workspace_id: &WorkspaceId,
     method: &str,
     params: &Value,
@@ -284,6 +290,12 @@ fn dispatch(
             session_preview(&context.service, principal, workspace_id, method, params)
         }
         "ios-simulator/control" => context.service.ios_simulator_control(
+            principal,
+            workspace_id,
+            params.clone(),
+            lody_app::DevicePreviewCallerPath::EncryptedRemote,
+        ),
+        "android-emulator/control" => context.service.android_emulator_control(
             principal,
             workspace_id,
             params.clone(),
@@ -386,6 +398,15 @@ fn dispatch(
             params,
         ),
         "machine/git-host-control" => {
+            if matches!(access, CodeCollabAccess::Member)
+                && params.get("action").and_then(Value::as_str) == Some("list-github-prs")
+            {
+                return Ok(json!({
+                    "type": "machine/git-host-control",
+                    "ok": false,
+                    "error": "Verified machine owner required",
+                }));
+            }
             context
                 .service
                 .control_machine_git_host(principal, workspace_id, params.clone())
@@ -405,7 +426,45 @@ fn dispatch(
                 .service
                 .memory_provider_rpc(principal, workspace_id, false, params)
         }
-        "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/catalog"
+        | "plugin/control"
+        | "plugin/query"
+        | "plugin/mutate"
+        | "plugin/attachment-search"
+        | "plugin/attachment-resolve" => {
+            let is_owner = matches!(
+                access,
+                CodeCollabAccess::Owner | CodeCollabAccess::Save { .. }
+            );
+            if method == "plugin/control" {
+                let has_owner_session = params.get("ownerSessionId").is_some_and(|v| !v.is_null());
+                if !is_owner || has_owner_session {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Verified machine owner required",
+                    ));
+                }
+                if params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant") {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Signed owner grant required",
+                    ));
+                }
+            } else if params.get("scope").and_then(Value::as_str) == Some("machine") && !is_owner {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Verified machine owner required",
+                ));
+            }
+            context.service.plugin_machine_rpc_encrypted(
+                principal,
+                workspace_id,
+                is_owner,
+                plugin_scope_grant,
+                method,
+                params,
+            )
+        }
         "plugin/session-create" => Err(PortError::new(
             PortErrorKind::CapabilityUnavailable,
             "plugin_session_create_unavailable",
@@ -415,12 +474,41 @@ fn dispatch(
         | "code-collab/open-current-diff"
         | "code-collab/open-all-changes-diff"
         | "code-collab/open-turn-diff" => {
+            if method == "file/preview"
+                && params.get("resolveMarkdownLink").and_then(Value::as_bool) == Some(true)
+            {
+                let path = params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Ok(crate::code_collab_rpc::encrypted_markdown_link_error(path));
+            }
             let sid = session_id(
                 params
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             )?;
+            let rewritten_params = if method == "file/download-chunk"
+                && let Some(raw_attachment) = params.get("attachment").filter(|v| !v.is_null())
+            {
+                let Some(attachment) =
+                    crate::code_collab_rpc::parse_local_attachment(raw_attachment)
+                else {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                };
+                if attachment.machine_id != context.machine_id.0 {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                }
+                let mut cloned = params.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.remove("attachment");
+                    obj.insert("path".to_string(), Value::String(attachment.path));
+                }
+                Some(cloned)
+            } else {
+                None
+            };
             let scoped_caller =
                 scoped_code_collab_principal(principal, workspace_id, &context.machine_id, &sid)?;
             context.service.code_collab_extended_rpc(
@@ -428,7 +516,7 @@ fn dispatch(
                 workspace_id,
                 None,
                 method,
-                params,
+                rewritten_params.as_ref().unwrap_or(params),
             )
         }
         method if method.starts_with("code-collab/") => {
@@ -646,6 +734,8 @@ struct SessionDispatchTurnParams {
     timestamp: String,
     input_config: Value,
     #[serde(default)]
+    input_origin: Option<String>,
+    #[serde(default)]
     #[allow(dead_code)]
     e2ee_intent: Option<Value>,
 }
@@ -709,7 +799,7 @@ fn build_pending_user_turn(
     })
 }
 
-fn session_dispatch_turn(
+pub(crate) fn session_dispatch_turn(
     service: &dyn ApplicationService,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -720,6 +810,13 @@ fn session_dispatch_turn(
     let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
     require_non_empty(params.user_id, "userId")?;
     require_non_empty(params.timestamp, "timestamp")?;
+    if let Some(origin) = params.input_origin.as_deref()
+        && !matches!(origin, "human" | "agent")
+    {
+        return Err(invalid_input(
+            "params.inputOrigin must be 'human' or 'agent'",
+        ));
+    }
     let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
     let disposition = service.dispatch_session_turn(principal, workspace_id, &session_id, turn)?;
     let accepted = matches!(
@@ -1578,6 +1675,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Member,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
@@ -1589,6 +1687,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
@@ -1652,6 +1751,7 @@ mod tests {
                 ctx(),
                 &principal,
                 CodeCollabAccess::Owner,
+                None,
                 &ws,
                 "machine/memory",
                 &json!({ "action": action, "providerId": provider_id }),
@@ -1665,6 +1765,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "machine/memory",
             &json!({ "action": "list", "providerId": "nowledge-mem" }),
@@ -1672,5 +1773,51 @@ mod tests {
         .expect("nowledge-mem must be allowed on encrypted ingress");
         assert_eq!(allowed["status"], "ready");
         assert_eq!(allowed["providerId"], "nowledge-mem");
+    }
+
+    #[test]
+    fn encrypted_plugin_control_requires_owner_and_refuses_workflow_grant() {
+        let ctx = || DispatchContext {
+            service: Arc::new(PiOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_enc".to_string());
+
+        // Non-owner member must be refused with Forbidden for plugin/control.
+        let member_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Member,
+            None,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "enable", "pluginId": "instabox" }),
+        )
+        .expect_err("non-owner member must be forbidden");
+        assert_eq!(member_err.kind, PortErrorKind::Forbidden);
+
+        // Even owner must be refused for manage-workflow-grant (not shipped).
+        let grant_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            None,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "manage-workflow-grant", "grant": {} }),
+        )
+        .expect_err("manage-workflow-grant must stay forbidden");
+        assert_eq!(grant_err.kind, PortErrorKind::Forbidden);
     }
 }

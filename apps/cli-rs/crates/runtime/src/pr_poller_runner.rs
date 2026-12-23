@@ -1130,10 +1130,18 @@ pub(crate) async fn poll_github_targets_with_association(
 /// Shared per-workspace background PR/MR poller for both GitHub and GitLab so
 /// slow or unreachable hosts never stall the supervisor loop (remote sync,
 /// turn receipts, schedules, automations, delivery).
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum PrPollSchedule {
+    #[default]
+    DueNow,
+    At(i64),
+    Idle,
+}
+
 #[derive(Default)]
 struct PrPollBgInner {
     in_flight: bool,
-    next_due_at_ms: Option<i64>,
+    schedule: PrPollSchedule,
     last_targets: std::collections::BTreeSet<String>,
 }
 
@@ -1145,7 +1153,7 @@ pub(crate) struct PrPollBgRunner {
 
 struct PrPollResetGuard {
     inner: std::sync::Arc<parking_lot::Mutex<PrPollBgInner>>,
-    next_due_at_ms: Option<i64>,
+    schedule: PrPollSchedule,
     wake_on_finish: Option<std::sync::Arc<tokio::sync::Notify>>,
 }
 
@@ -1154,7 +1162,7 @@ impl Drop for PrPollResetGuard {
         {
             let mut guard = self.inner.lock();
             guard.in_flight = false;
-            guard.next_due_at_ms = self.next_due_at_ms;
+            guard.schedule = self.schedule;
         }
         if let Some(ref notify) = self.wake_on_finish {
             notify.notify_one();
@@ -1218,14 +1226,15 @@ impl PrPollBgRunner {
                 return None;
             }
             let has_new_target = !current_targets.is_subset(&guard.last_targets);
-            if !has_new_target
-                && let Some(due) = guard.next_due_at_ms
-                && due > now_ms
-            {
-                return Some(due);
+            if !has_new_target {
+                match guard.schedule {
+                    PrPollSchedule::Idle => return None,
+                    PrPollSchedule::At(due) if due > now_ms => return Some(due),
+                    PrPollSchedule::DueNow | PrPollSchedule::At(_) => {}
+                }
             }
             guard.in_flight = true;
-            guard.next_due_at_ms = None;
+            guard.schedule = PrPollSchedule::DueNow;
             guard.last_targets = current_targets;
         }
         let inner = std::sync::Arc::clone(&self.inner);
@@ -1236,17 +1245,18 @@ impl PrPollBgRunner {
         let _handle = spawner.spawn_cooperative(move |cancel| async move {
             let mut guard = PrPollResetGuard {
                 inner,
-                next_due_at_ms: None,
+                schedule: PrPollSchedule::Idle,
                 wake_on_finish: None,
             };
             if cancel.is_cancelled() {
-                guard.next_due_at_ms =
-                    Some(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
+                guard.schedule =
+                    PrPollSchedule::At(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
                 return;
             }
             let poll_now = rt.deps.clock.now_epoch_ms().as_i64();
             let gh_fut = async {
                 let mut due: Option<i64> = None;
+                let mut had_err = false;
                 if !gh_targets.is_empty() {
                     match poll_github_targets_with_association(
                         &rt,
@@ -1257,7 +1267,10 @@ impl PrPollBgRunner {
                     .await
                     {
                         Ok(s) => due = s.next_due_at_ms,
-                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.github_status"),
+                        Err(err) => {
+                            had_err = true;
+                            Err::<(), _>(err).log_warn_if_err("pr_poller.github_status");
+                        }
                     }
                 }
                 if !cancel.is_cancelled() && !gh_disc.is_empty() {
@@ -1274,19 +1287,26 @@ impl PrPollBgRunner {
                                 due = Some(due.map_or(d, |cur| cur.min(d)));
                             }
                         }
-                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.github_discovery"),
+                        Err(err) => {
+                            had_err = true;
+                            Err::<(), _>(err).log_warn_if_err("pr_poller.github_discovery");
+                        }
                     }
                 }
-                due
+                (due, had_err)
             };
             let gl_fut = async {
                 let mut due: Option<i64> = None;
+                let mut had_err = false;
                 if !gl_targets.is_empty() {
                     match crate::gitlab_mr_poller::poll_gitlab_targets(&rt, &gl_targets, poll_now)
                         .await
                     {
                         Ok(s) => due = s.next_due_at_ms,
-                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.gitlab_status"),
+                        Err(err) => {
+                            had_err = true;
+                            Err::<(), _>(err).log_warn_if_err("pr_poller.gitlab_status");
+                        }
                     }
                 }
                 if !cancel.is_cancelled() && !gl_disc.is_empty() {
@@ -1296,20 +1316,32 @@ impl PrPollBgRunner {
                                 due = Some(due.map_or(d, |cur| cur.min(d)));
                             }
                         }
-                        Err(err) => Err::<(), _>(err).log_warn_if_err("pr_poller.gitlab_discovery"),
+                        Err(err) => {
+                            had_err = true;
+                            Err::<(), _>(err).log_warn_if_err("pr_poller.gitlab_discovery");
+                        }
                     }
                 }
-                due
+                (due, had_err)
             };
-            let (gh_due, gl_due) = tokio::join!(gh_fut, gl_fut);
+            let ((gh_due, gh_err), (gl_due, gl_err)) = tokio::join!(gh_fut, gl_fut);
             let combined = [gh_due, gl_due].into_iter().flatten().min();
-            guard.next_due_at_ms = Some(
-                combined
+            if cancel.is_cancelled() || gh_err || gl_err {
+                let next = combined
                     .unwrap_or_else(|| poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS))
-                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
-            );
-            if !cancel.is_cancelled() {
+                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
+                guard.schedule = PrPollSchedule::At(next);
+                if !cancel.is_cancelled() {
+                    guard.wake_on_finish = Some(wake);
+                }
+            } else if let Some(due) = combined {
+                guard.schedule = PrPollSchedule::At(
+                    due.max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
+                );
                 guard.wake_on_finish = Some(wake);
+            } else {
+                // Nothing due and no errors: stay quiet until a new link, branch, or message arrives.
+                guard.schedule = PrPollSchedule::Idle;
             }
         });
         None

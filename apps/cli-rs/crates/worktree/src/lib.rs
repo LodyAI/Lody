@@ -6,6 +6,7 @@ pub mod diff_stats;
 pub mod git_meta;
 mod github;
 pub use github::is_valid_gitlab_repo_id;
+mod magpie_skills;
 pub mod project_fs;
 pub mod scan;
 pub mod turn_diff;
@@ -628,8 +629,10 @@ impl WorktreePort for GitWorktreeManager {
         &self,
         home_dir: &Path,
         known_fingerprint: Option<&str>,
+        data_dir: Option<&Path>,
+        magpie_gateway_url: Option<&str>,
     ) -> PortResult<ProjectSkillsListing> {
-        list_global_skills(home_dir, known_fingerprint)
+        list_global_skills(home_dir, known_fingerprint, data_dir, magpie_gateway_url)
     }
 
     fn resolve_session_worktree_path(

@@ -17,7 +17,7 @@ sha2 = { version = "0.11", default-features = false }
 zeroize = { version = "1.8", default-features = false }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
