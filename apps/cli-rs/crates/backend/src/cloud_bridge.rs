@@ -7,6 +7,7 @@ pub mod daemon_upgrade;
 mod e2ee_routing;
 mod git_host_rpc;
 mod provider;
+mod recovery;
 mod registration;
 mod remote_dispatch;
 mod schedule_sync;
@@ -910,6 +911,7 @@ impl CloudCoordinator {
                 0x5055_5348_5254_5259,
                 &[&coord.ctx.machine_id, &ws, &label],
             ));
+            let mut wake_rx = link_owned.subscribe_push_retry_wake();
             loop {
                 if link_owned.cancel.is_cancelled() || link_owned.auth.is_revoked() {
                     return;
@@ -920,6 +922,14 @@ impl CloudCoordinator {
                     tokio::select! {
                         _ = link_owned.cancel.cancelled() => return,
                         _ = tokio::time::sleep(delay) => {}
+                        changed = wake_rx.changed() => {
+                            if changed.is_ok() {
+                                backoff = StreamBackoff::new(StreamBackoff::seed_for(
+                                    0x5055_5348_5254_5259,
+                                    &[&coord.ctx.machine_id, &ws, &label],
+                                ));
+                            }
+                        }
                     }
                 }
                 if link_owned.cancel.is_cancelled() || link_owned.auth.is_revoked() {
@@ -1254,6 +1264,7 @@ impl CloudCoordinator {
                 0x4352_4454_5353_4531,
                 &[&coord.ctx.machine_id, &ws, &room_label],
             ));
+            let mut slow_backoff = recovery::SlowRecoveryBackoff::new();
             loop {
                 if stream_cancel.is_cancelled()
                     || link.cancel.is_cancelled()
@@ -1373,6 +1384,9 @@ impl CloudCoordinator {
                                                 &WorkspaceId(ws_cb.clone()),
                                                 &room_cb,
                                             );
+                                            if matches!(room_cb, DataPlaneRoom::Meta) {
+                                                coord_cb.on_meta_sse_caught_up(&ws_cb, &link_cb);
+                                            }
                                         }
                                     }
                                 } else if ev.event_type == "data"
@@ -1470,13 +1484,20 @@ impl CloudCoordinator {
                             continue;
                         }
                         Err(err) if err.kind == PortErrorKind::Forbidden => {
+                            let delay = slow_backoff.next_delay();
                             lody_telemetry::tracing::warn!(
                                 workspace_id = %ws,
+                                delay_ms = delay.as_millis() as u64,
                                 error_code = err.code.as_str(),
                                 error = %err,
-                                "cloud crdt re-bootstrap forbidden after 410; stopping stream"
+                                "cloud crdt re-bootstrap forbidden after 410; retrying with slow backoff"
                             );
-                            return;
+                            tokio::select! {
+                                _ = stream_cancel.cancelled() => return,
+                                _ = link.cancel.cancelled() => return,
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            continue;
                         }
                         Err(err) => {
                             let retry_after = match err.disposition {
@@ -1504,15 +1525,20 @@ impl CloudCoordinator {
                 };
                 let now_mono = coord.ctx.clock.now_monotonic_ms().as_u64();
                 let reconnect_delay = match res {
-                    Ok(_) => backoff.on_connection_closed(est, now_mono, None),
+                    Ok(_) => {
+                        slow_backoff.reset();
+                        backoff.on_connection_closed(est, now_mono, None)
+                    }
                     Err(err) if err.kind == PortErrorKind::Forbidden => {
+                        let delay = slow_backoff.next_delay();
                         lody_telemetry::tracing::warn!(
                             workspace_id = %ws,
+                            delay_ms = delay.as_millis() as u64,
                             error_code = err.code.as_str(),
                             error = %err,
-                            "cloud crdt sse forbidden; stopping single stream"
+                            "cloud crdt sse forbidden; retrying with slow backoff"
                         );
-                        return;
+                        delay
                     }
                     Err(err) if err.kind == PortErrorKind::Unauthorized => {
                         match link
@@ -1588,6 +1614,7 @@ impl CloudCoordinator {
                 0x5746_4341_5441_4C4F,
                 &[&coord.ctx.machine_id, &workspace_id],
             ));
+            let mut slow_backoff = recovery::SlowRecoveryBackoff::new();
             loop {
                 if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
                     return;
@@ -1620,10 +1647,7 @@ impl CloudCoordinator {
                         );
                         return;
                     }
-                    Err(err)
-                        if err.disposition.is_auth_revoked()
-                            || err.kind == PortErrorKind::Forbidden =>
-                    {
+                    Err(err) if err.disposition.is_auth_revoked() => {
                         Err::<(), _>(err).log_warn_if_err("cloud_bridge.workspace_catalog_auth");
                         return;
                     }
@@ -1654,9 +1678,18 @@ impl CloudCoordinator {
                         }
                     }
                     Err(err) => {
-                        Err::<(), _>(err)
-                            .log_warn_if_err("cloud_bridge.workspace_catalog_bootstrap");
-                        return;
+                        let delay = slow_backoff.next_delay();
+                        lody_telemetry::tracing::warn!(
+                            workspace_id = %workspace_id,
+                            delay_ms = delay.as_millis() as u64,
+                            error_code = err.code.as_str(),
+                            error = %err,
+                            "workspace MCP catalog bootstrap rejected or failed; retrying with slow backoff"
+                        );
+                        tokio::select! {
+                            _ = link_task.cancel.cancelled() => return,
+                            _ = tokio::time::sleep(delay) => {}
+                        }
                     }
                 }
             }
@@ -2231,6 +2264,7 @@ impl CloudCoordinator {
                 0x5052_4553_5353_4531,
                 &[&sse_coord.ctx.machine_id, &sse_link.workspace_id],
             ));
+            let mut slow_backoff = recovery::SlowRecoveryBackoff::new();
             loop {
                 if sse_link.cancel.is_cancelled() || sse_link.auth.is_revoked() {
                     return;
@@ -2301,15 +2335,20 @@ impl CloudCoordinator {
                 let est = *established_at.lock();
                 let now_mono = sse_coord.ctx.clock.now_monotonic_ms().as_u64();
                 let delay = match res {
-                    Ok(()) => backoff.on_connection_closed(est, now_mono, None),
+                    Ok(()) => {
+                        slow_backoff.reset();
+                        backoff.on_connection_closed(est, now_mono, None)
+                    }
                     Err(err) if err.kind == PortErrorKind::Forbidden => {
+                        let delay = slow_backoff.next_delay();
                         lody_telemetry::tracing::warn!(
                             workspace_id = %sse_link.workspace_id,
+                            delay_ms = delay.as_millis() as u64,
                             error_code = err.code.as_str(),
                             error = %err,
-                            "cloud presence sse forbidden; stopping single stream"
+                            "cloud presence sse forbidden; retrying with slow backoff"
                         );
-                        return;
+                        delay
                     }
                     Err(err) if err.kind == PortErrorKind::Unauthorized => {
                         match sse_link

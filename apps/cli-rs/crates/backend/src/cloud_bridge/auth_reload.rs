@@ -757,6 +757,9 @@ impl CloudCoordinator {
             &[&self.ctx.machine_id],
         ));
         let mut consecutive_unauthorized = 0u32;
+        let mut outage_tracker = super::recovery::ControlPlaneOutageTracker::new(
+            self.ctx.clock.now_monotonic_ms().as_u64(),
+        );
         let mut catalog_rx = self.catalog_wakeup_tx.subscribe();
         let mut needs_initial_catchup = self.ctx.bootstrap.workspaces.is_empty();
         if needs_initial_catchup {
@@ -788,6 +791,7 @@ impl CloudCoordinator {
             {
                 CatalogRefreshStep::Ok => {
                     needs_initial_catchup = false;
+                    outage_tracker.on_catalog_ok(self.ctx.clock.now_monotonic_ms().as_u64());
                     backoff = StreamBackoff::new(StreamBackoff::seed_for(
                         0x4341_5441_4C4F_4752,
                         &[&self.ctx.machine_id],
@@ -812,6 +816,7 @@ impl CloudCoordinator {
                     }
                 },
                 CatalogRefreshStep::Retry { retry_after_ms } => {
+                    self.enforce_control_plane_outage(&mut outage_tracker);
                     let now_mono = self.ctx.clock.now_monotonic_ms().as_u64();
                     let delay = backoff.on_connection_closed(None, now_mono, retry_after_ms);
                     if !delay.is_zero() {
