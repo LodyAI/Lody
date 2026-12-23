@@ -133,6 +133,7 @@ pub(crate) struct SessionSlot {
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
+    pub last_activity_ms: Option<u64>,
 }
 
 impl SessionSlot {
@@ -178,6 +179,7 @@ impl SessionSlot {
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
+            last_activity_ms: None,
         }
     }
 

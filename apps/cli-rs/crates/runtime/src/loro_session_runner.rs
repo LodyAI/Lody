@@ -109,7 +109,7 @@ pub(crate) struct LoroSessionRunner {
     steer_locks: SteerLockMap,
     known_workspaces: Arc<Mutex<BTreeSet<String>>>,
     rpc_pending_turns: Arc<Mutex<RpcPendingTurnMap>>,
-    goal_prompt_controls: Arc<Mutex<BTreeMap<String, lody_ports::AcpGoalPromptControl>>>,
+    pub(crate) goal_prompt_controls: Arc<Mutex<BTreeMap<String, lody_ports::AcpGoalPromptControl>>>,
     terminal_turns: Arc<Mutex<TerminalTurnMap>>,
     pre_start_canceled_turns: Arc<Mutex<PreStartCanceledMap>>,
     seen_cancel_markers: SeenCancelMarkerMap,
@@ -122,7 +122,8 @@ pub(crate) struct LoroSessionRunner {
     background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     next_background_task_id: Arc<AtomicU64>,
     pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
-    shutdown_token: CancellationToken,
+    pub(crate) gc_state: Arc<crate::session_gc::SessionGcState>,
+    pub(crate) shutdown_token: CancellationToken,
 }
 
 impl LoroSessionRunner {
@@ -185,6 +186,7 @@ impl LoroSessionRunner {
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             next_background_task_id: Arc::new(AtomicU64::new(1)),
             diff_stats,
+            gc_state: Arc::new(crate::session_gc::SessionGcState::new()),
             shutdown_token,
         }
     }
@@ -223,7 +225,11 @@ impl LoroSessionRunner {
         )
     }
 
-    fn slot_for(&self, workspace_id: &WorkspaceId, session_id: &str) -> Arc<Mutex<SessionSlot>> {
+    pub(crate) fn slot_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<Mutex<SessionSlot>> {
         self.note_known_workspace(workspace_id);
         let encrypted = self.is_workspace_encrypted(workspace_id);
         let perm_ms = self.current_permission_timeout_ms();
@@ -301,6 +307,7 @@ impl LoroSessionRunner {
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         guard.state.permission_timeout_ms = self.current_permission_timeout_ms();
         guard.state.last_observed_clock_ms = now_ms;
+        guard.last_activity_ms = Some(now_ms);
         let phase_before = guard.state.phase.name();
         let turn_id_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
         let (_, actions) = step(&mut guard.state, event);
@@ -489,6 +496,7 @@ impl LoroSessionRunner {
                 let phase_before = guard.state.phase.name();
                 let turn_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
                 guard.state.last_observed_clock_ms = now_ms;
+                guard.last_activity_ms = Some(now_ms);
                 let (_, actions) = step(
                     &mut guard.state,
                     KernelEvent::CancelRequested {
@@ -1745,6 +1753,21 @@ impl LoroSessionRunner {
                         self.drop_warm_agent(slot).await;
                         if self.shutdown_token.is_cancelled() {
                             return;
+                        }
+                        if let Some(block_reason) = self
+                            .evict_for_memory_pressure_before_spawn(session_id)
+                            .await
+                        {
+                            actions.extend(self.step_slot(
+                                slot,
+                                session_id,
+                                KernelEvent::AgentPrepareFailed {
+                                    generation,
+                                    code: block_reason,
+                                },
+                                "agent_prepare_failed",
+                            ));
+                            continue;
                         }
                         let history_sync_timeout = *self.history_sync_timeout.read();
                         let push_sink = self.push_sink.read().clone();
