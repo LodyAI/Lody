@@ -1291,6 +1291,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 lody_backend::PairingEvent::Connecting => printer.on_connecting(),
                 lody_backend::PairingEvent::Prepared(c) => {
                     printer.on_prepared(&lody_entry::PairConfirmationView {
+                        account_id: Some(c.account_id),
                         workspace_id: c.workspace_id,
                         workspace_name: c.workspace_name,
                         account_email: c.account_email,
@@ -1304,6 +1305,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 }
                 lody_backend::PairingEvent::Retrying(c) => {
                     printer.on_retrying(&lody_entry::PairConfirmationView {
+                        account_id: Some(c.account_id),
                         workspace_id: c.workspace_id,
                         workspace_name: c.workspace_name,
                         account_email: c.account_email,
@@ -1321,6 +1323,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                     expires_at,
                     now_ms,
                 } => printer.on_claimed(&lody_entry::PairConfirmationView {
+                    account_id: Some(c.account_id),
                     workspace_id: c.workspace_id,
                     workspace_name: c.workspace_name,
                     account_email: c.account_email,
