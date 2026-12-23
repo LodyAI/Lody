@@ -248,8 +248,9 @@ pub use storage::{
     NonGitCurrentDiffDescriptor, PendingInboxInputSummary, PrPollerRepoCooldown,
     PrPollerScopeBucket, PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord,
     ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode,
-    StorageLeasePort, SubmissionStage, TurnDiffCompression, TurnDiffEventInput,
-    TurnDiffFileDescriptor, TurnDiffSummary, TurnFileRawBytes, TurnFileTexts,
+    StorageLeasePort, SubmissionStage, TurnDiffBaseline, TurnDiffBaselineFile, TurnDiffCompression,
+    TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffRoot, TurnDiffRootBaseline,
+    TurnDiffSummary, TurnFileEvidenceEvent, TurnFileRawBytes, TurnFileReplacement, TurnFileTexts,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
     UnreadCompletedItemSummary,
 };

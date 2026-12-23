@@ -154,6 +154,9 @@ pub(crate) struct SessionSlot {
     pub retire_lock: Arc<tokio::sync::Mutex<()>>,
     pub worktree_lease: Option<WorktreeLease>,
     pub resolved_workdir: Option<PathBuf>,
+    pub turn_diff_baseline_rx:
+        Option<tokio::sync::oneshot::Receiver<(lody_ports::TurnDiffBaseline, bool)>>,
+    pub turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector,
     pub cancel_drain_deadline_ms: Option<u64>,
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
@@ -205,6 +208,8 @@ impl SessionSlot {
             retire_lock: Arc::new(tokio::sync::Mutex::new(())),
             worktree_lease: None,
             resolved_workdir: None,
+            turn_diff_baseline_rx: None,
+            turn_file_evidence: crate::turn_file_evidence::TurnFileEvidenceCollector::default(),
             cancel_drain_deadline_ms: None,
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
@@ -909,6 +914,16 @@ pub(crate) fn translate_running_acp_event(
             locations,
             tool_name,
         } => {
+            slot.lock().turn_file_evidence.record_tool_call_detail(
+                &tool_call_id,
+                &status,
+                kind.as_deref(),
+                raw_input.as_ref(),
+                raw_output.as_ref(),
+                content.as_ref(),
+                meta.as_ref(),
+                &locations,
+            );
             flush_text = true;
             flush_thought = true;
             events.push(KernelEvent::AgentToolCallDetail {

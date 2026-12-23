@@ -11,6 +11,7 @@ pub mod project_fs;
 mod project_group;
 pub mod scan;
 pub mod turn_diff;
+mod turn_file_diff;
 
 pub use git_meta::{
     extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,

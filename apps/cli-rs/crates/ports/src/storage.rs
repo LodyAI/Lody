@@ -461,6 +461,82 @@ pub struct TurnDiffSummary {
     pub files: Vec<DiffFileEntry>,
 }
 
+/// One root directory scanned for per-turn file changes (`"main"` or `"member:<id>"`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffRoot {
+    pub root_id: String,
+    pub path: PathBuf,
+}
+
+/// On-disk state of a file that was already dirty before a turn started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnDiffBaselineFile {
+    Text(String),
+    Missing,
+    Opaque,
+}
+
+/// Pre-turn Git baseline captured for a single root directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnDiffRootBaseline {
+    pub root_id: String,
+    pub dir: PathBuf,
+    pub is_git: bool,
+    pub show_prefix: String,
+    pub head_oid: Option<String>,
+    pub pre_dirty: BTreeMap<String, TurnDiffBaselineFile>,
+}
+
+/// Pre-turn baselines across all writable roots belonging to a session turn.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TurnDiffBaseline {
+    pub roots: Vec<TurnDiffRootBaseline>,
+}
+
+/// Fragment-level replacement pair reported by an edit tool (`old_string`/`new_string`,
+/// `oldText`/`newText`, or inline content diff).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnFileReplacement {
+    pub old_text: String,
+    pub new_text: String,
+}
+
+/// File-change evidence reported by the Agent during a single turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TurnFileEvidenceEvent {
+    /// Exact payload captured from an ACP `fs/write_text_file` request.
+    WriteTextFile {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    /// Standard ACP `diff` content block emitted on a tool call update.
+    StandardDiff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+    Add {
+        path: String,
+    },
+    Update {
+        path: String,
+        unified_diff: Option<String>,
+        content_diff: Option<TurnFileReplacement>,
+        replacement: Option<TurnFileReplacement>,
+    },
+    Delete {
+        path: String,
+        unified_diff: Option<String>,
+        deleted_text: Option<String>,
+    },
+    Move {
+        path: String,
+        move_path: String,
+        unified_diff: Option<String>,
+    },
+}
+
 /// One file's stored old/new texts for a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnFileTexts {
@@ -684,6 +760,31 @@ pub trait DiffStorePort: Send + Sync {
     }
     fn erase_workspace_diffs(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
+    }
+    /// Captures a lightweight pre-turn Git baseline across `roots`.
+    fn capture_turn_baseline(&self, _roots: &[TurnDiffRoot]) -> TurnDiffBaseline {
+        TurnDiffBaseline::default()
+    }
+    /// Records and returns file changes only for paths reported in `evidence`.
+    /// When `baseline` is available and marks a root as Git, pre-turn content comes from it;
+    /// otherwise old text is reconstructed from `evidence`.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_turn_snapshot_with_evidence(
+        &self,
+        _workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn_id: &TurnId,
+        _roots: &[TurnDiffRoot],
+        _baseline: Option<&TurnDiffBaseline>,
+        _evidence: &[TurnFileEvidenceEvent],
+        _scope: &DiffCaptureScope,
+        _now_ms: i64,
+    ) -> PortResult<TurnDiffSummary> {
+        Ok(TurnDiffSummary {
+            session_id: session_id.clone(),
+            turn_id: turn_id.clone(),
+            files: Vec::new(),
+        })
     }
 }
 

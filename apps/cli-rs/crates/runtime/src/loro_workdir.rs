@@ -1013,6 +1013,15 @@ pub(crate) async fn prepare_loro_turn_start(
             &deps.machine_id.0,
         );
     }
+    crate::turn_file_diff::start_baseline_capture_for_turn_start(
+        deps,
+        data_plane,
+        data_dir,
+        workspace_id,
+        meta,
+        &cwd,
+        slot,
+    );
     Ok(PreparedLoroTurnStart {
         cfg,
         managed_profile,
