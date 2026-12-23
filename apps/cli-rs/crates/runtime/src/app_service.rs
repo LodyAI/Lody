@@ -894,7 +894,7 @@ impl ApplicationService for DaemonRuntime {
     }
 }
 
-fn git_host_service_for_dir(
+pub(crate) fn git_host_service_for_dir(
     data_dir: std::path::PathBuf,
     clock: Arc<dyn ClockPort>,
 ) -> Arc<git_hosts::GitHostService> {
