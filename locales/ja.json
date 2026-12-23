@@ -3948,6 +3948,7 @@
   "sessions.tabs.viewersGroup": "ビューアー",
   "sessions.terminal.hide": "ターミナルパネルを非表示",
   "sessions.terminal.close": "ターミナルを閉じる",
+  "sessions.terminal.title": "ターミナル",
   "sessions.terminal.new": "新しいターミナル",
   "sessions.terminal.limit": "1 セッションあたり最大 {{max}} 個のターミナル",
   "sessions.terminal.hidePanel": "パネルを隠す",

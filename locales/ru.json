@@ -3950,6 +3950,7 @@
   "sessions.tabs.viewersGroup": "Средства просмотра",
   "sessions.terminal.hide": "Скрыть панель терминала",
   "sessions.terminal.close": "Закрыть терминал",
+  "sessions.terminal.title": "Терминал",
   "sessions.terminal.new": "Новый терминал",
   "sessions.terminal.limit": "Не более {{max}} терминалов на сессию",
   "sessions.terminal.hidePanel": "Скрыть панель",
