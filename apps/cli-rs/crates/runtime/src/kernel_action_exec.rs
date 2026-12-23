@@ -1353,7 +1353,13 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
             |spec| {
                 git_identity_patch.apply_to_map(&mut spec.env);
                 if let Some(gh) = &github_cred_launch {
-                    gh.apply(&mut spec.env);
+                    gh.apply(&mut spec.env).map_err(|e| {
+                        PortError::from_source(
+                            PortErrorKind::Internal,
+                            format!("non-owner shell isolation failed: {e}"),
+                            e,
+                        )
+                    })?;
                 }
                 if !gitlab_config_entries.is_empty() {
                     let overlay =
@@ -1364,6 +1370,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
                 }
                 spec.resume_session_id = resume_owned;
                 spec.session_config = session_config;
+                Ok(())
             },
             |spec| {
                 if strict_resume {

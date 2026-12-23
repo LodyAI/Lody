@@ -1074,7 +1074,7 @@ pub struct GithubSessionEnvLaunch {
 }
 
 impl GithubSessionEnvLaunch {
-    pub fn apply(&self, env: &mut BTreeMap<String, String>) {
+    pub fn apply(&self, env: &mut BTreeMap<String, String>) -> std::io::Result<()> {
         let host_shell = GitHubShellEnv::from_process();
         if let (Some(node_exe), Some(lease)) = (&self.node_exe, &self.lease) {
             apply_github_session_env(
@@ -1092,15 +1092,16 @@ impl GithubSessionEnvLaunch {
         }
         if self.non_owner_isolation {
             let state_path = self.lease.as_ref().map(|l| l.state_file_path.as_path());
-            drop(apply_non_owner_shell_env(
+            apply_non_owner_shell_env(
                 env,
                 &self.data_dir,
                 state_path,
                 self.node_exe.as_deref(),
                 self.real_gh.as_deref(),
                 &host_shell,
-            ));
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -1517,5 +1518,26 @@ mod tests {
         let stdout = String::from_utf8_lossy(&sh_out.stdout);
         assert!(stdout.starts_with("GH=|LODY=|DATA="));
         assert!(stdout.contains(&isolated_data.to_string_lossy().into_owned()));
+    }
+
+    #[test]
+    fn non_owner_launch_apply_fails_closed_on_isolation_io_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Place a regular file where `gh-session-bin` directory must be created so isolation fails.
+        fs::write(tmp.path().join("gh-session-bin"), "not-a-directory").unwrap();
+        let launch = GithubSessionEnvLaunch {
+            data_dir: tmp.path().to_path_buf(),
+            node_exe: None,
+            real_gh: None,
+            lease: None,
+            github_repo: None,
+            non_owner_isolation: true,
+            bound_owner_user_id: Some("other_user".to_string()),
+        };
+        let mut env = BTreeMap::new();
+        assert!(
+            launch.apply(&mut env).is_err(),
+            "non-owner isolation I/O failure must fail the launch instead of being ignored"
+        );
     }
 }

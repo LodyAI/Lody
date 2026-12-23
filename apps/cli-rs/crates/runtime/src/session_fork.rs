@@ -275,7 +275,13 @@ pub(crate) async fn launch_pending_fork_port(
             |spec| {
                 git_identity_patch.apply_to_map(&mut spec.env);
                 if let Some(gh) = &github_cred_launch {
-                    gh.apply(&mut spec.env);
+                    gh.apply(&mut spec.env).map_err(|e| {
+                        lody_ports::PortError::from_source(
+                            lody_ports::PortErrorKind::Internal,
+                            format!("non-owner shell isolation failed: {e}"),
+                            e,
+                        )
+                    })?;
                 }
                 if !gitlab_config_entries.is_empty() {
                     let overlay =
@@ -286,6 +292,7 @@ pub(crate) async fn launch_pending_fork_port(
                 }
                 spec.resume_session_id = None;
                 spec.session_config = session_config;
+                Ok(())
             },
             |spec| deps.acp.launch_session_fork(spec, &fork, sink),
         )

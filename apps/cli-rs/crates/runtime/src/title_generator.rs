@@ -839,6 +839,7 @@ fn run_isolated_title_prompt(
             spec.mcp_mounts.clear();
             spec.env
                 .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
+            Ok(())
         },
         |spec| runtime.deps.acp.launch_session(spec, sink.clone()),
     )
@@ -1060,6 +1061,7 @@ async fn run_isolated_title_prompt_async(
                 spec.mcp_mounts.clear();
                 spec.env
                     .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
+                Ok(())
             },
             |spec| launch_deps.acp.launch_session(spec, launch_sink),
         )
