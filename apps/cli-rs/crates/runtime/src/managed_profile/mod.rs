@@ -92,6 +92,14 @@ impl ResolvedAgentProfile {
     pub fn home_string(&self) -> String {
         canonical_home_string(&self.home)
     }
+
+    pub fn home_env_key(&self) -> &'static str {
+        match self.agent_type.as_str() {
+            "grok" => "GROK_HOME",
+            "minimax" => "MINIMAX_DATA_DIR",
+            _ => "CLAUDE_CONFIG_DIR",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -500,9 +508,12 @@ pub fn resolve_profile_for_provider(
     Ok(None)
 }
 
-/// Produces the isolated environment for a managed Claude account profile, matching
-/// TS `buildProfileEnvironment` + `restoreVerifiedRuntimeEnv`.
-pub fn build_isolated_claude_env(
+const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD: &str =
+    "__lody_agent_account_profile_legacy_launch_guard__";
+
+/// Produces the isolated environment for a managed agent account profile (`claude`,
+/// `grok`, or `minimax`), matching TS `buildProfileEnvironment`.
+pub fn build_profile_environment(
     profile: &ResolvedAgentProfile,
     inherited: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
@@ -513,23 +524,258 @@ pub fn build_isolated_claude_env(
             || upper == "NODE_OPTIONS"
             || upper == "LD_PRELOAD"
             || upper == "LD_LIBRARY_PATH"
-            || upper.starts_with("CLAUDE_")
-            || upper.starts_with("ANTHROPIC_")
-            || upper == "AWS_BEARER_TOKEN_BEDROCK"
-            || upper == "CLOUD_ML_REGION"
         {
+            continue;
+        }
+        let strip_agent = match profile.agent_type.as_str() {
+            "claude" => {
+                upper.starts_with("CLAUDE_")
+                    || upper.starts_with("ANTHROPIC_")
+                    || upper == "AWS_BEARER_TOKEN_BEDROCK"
+                    || upper == "CLOUD_ML_REGION"
+            }
+            "grok" => upper.starts_with("GROK_") || upper.starts_with("XAI_"),
+            "minimax" => upper.starts_with("MINIMAX_") || upper.starts_with("MCODE_"),
+            _ => false,
+        };
+        if strip_agent {
             continue;
         }
         env.insert(k.clone(), v.clone());
     }
-    env.insert("CLAUDE_CONFIG_DIR".to_string(), profile.home_string());
-    if let Some(exec_path) = inherited
-        .get("CLAUDE_CODE_EXECUTABLE")
-        .filter(|s| !s.trim().is_empty())
-    {
-        env.insert("CLAUDE_CODE_EXECUTABLE".to_string(), exec_path.clone());
-    }
+    env.insert(profile.home_env_key().to_string(), profile.home_string());
     env
+}
+
+/// Restores verified daemon runtime-locator variables after isolation scrubbing,
+/// matching TS `restoreVerifiedRuntimeEnv`.
+pub fn restore_verified_runtime_env(
+    profile: &ResolvedAgentProfile,
+    env: &mut BTreeMap<String, String>,
+    inherited: &BTreeMap<String, String>,
+) {
+    match profile.agent_type.as_str() {
+        "claude" => {
+            if let Some(exec_path) = inherited
+                .get("CLAUDE_CODE_EXECUTABLE")
+                .filter(|s| !s.trim().is_empty())
+            {
+                env.insert("CLAUDE_CODE_EXECUTABLE".to_string(), exec_path.clone());
+            }
+        }
+        "grok" => {
+            for key in ["GROK_PATH", "GROK_DISABLE_AUTOUPDATER"] {
+                if let Some(val) = inherited.get(key).filter(|s| !s.trim().is_empty()) {
+                    env.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+        "minimax" => {
+            for key in [
+                "MINIMAX_CODE_PATH",
+                "MCODE_PATH",
+                "MINIMAX_CODE_NODE_PATH",
+                "MCODE_INSTALL_DIR",
+            ] {
+                if let Some(val) = inherited.get(key).filter(|s| {
+                    !s.trim().is_empty() && *s != AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD
+                }) {
+                    env.insert(key.to_string(), val.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Produces the complete isolated environment for a managed agent profile
+/// (`build_profile_environment` + `restore_verified_runtime_env`).
+pub fn prepare_profile_env(
+    profile: &ResolvedAgentProfile,
+    inherited: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    let mut env = build_profile_environment(profile, inherited);
+    restore_verified_runtime_env(profile, &mut env, inherited);
+    env
+}
+
+/// Backwards-compatible alias for Claude profile environment isolation.
+pub fn build_isolated_claude_env(
+    profile: &ResolvedAgentProfile,
+    inherited: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    prepare_profile_env(profile, inherited)
+}
+
+/// Wraps a spawned `AcpSessionPort` with a live `ProfileProcessLease` so provider
+/// deletion defers logout and home removal until the spawned process exits.
+pub(crate) struct LeasedAcpSessionPort {
+    inner: Box<dyn lody_ports::AcpSessionPort>,
+    _lease: parking_lot::Mutex<ProfileProcessLease>,
+}
+
+impl LeasedAcpSessionPort {
+    pub(crate) fn new(
+        inner: Box<dyn lody_ports::AcpSessionPort>,
+        mut lease: ProfileProcessLease,
+    ) -> Self {
+        if let Some(pid) = inner.process_id() {
+            lease.record_native_pid(pid);
+        }
+        Self {
+            inner,
+            _lease: parking_lot::Mutex::new(lease),
+        }
+    }
+}
+
+impl lody_ports::AcpSessionPort for LeasedAcpSessionPort {
+    fn acp_session_id(&self) -> &str {
+        self.inner.acp_session_id()
+    }
+    fn advertises_session_activity(&self) -> bool {
+        self.inner.advertises_session_activity()
+    }
+    fn goal_capability(&self) -> Option<lody_ports::AcpGoalCapability> {
+        self.inner.goal_capability()
+    }
+    fn control_goal(&self, action: &str) -> PortResult<lody_ports::AcpGoalControlResult> {
+        self.inner.control_goal(action)
+    }
+    fn set_config_option(&self, config_id: &str, value: &Value) -> PortResult<()> {
+        self.inner.set_config_option(config_id, value)
+    }
+    fn send_prompt(&self, prompt_text: &str) -> PortResult<()> {
+        self.inner.send_prompt(prompt_text)
+    }
+    fn send_prompt_blocks(&self, blocks: &[lody_ports::AcpPromptBlock]) -> PortResult<()> {
+        self.inner.send_prompt_blocks(blocks)
+    }
+    fn send_prompt_blocks_with_meta(
+        &self,
+        blocks: &[lody_ports::AcpPromptBlock],
+        meta: Option<&Value>,
+    ) -> PortResult<()> {
+        self.inner.send_prompt_blocks_with_meta(blocks, meta)
+    }
+    fn steer(&self, prompt_text: &str) -> PortResult<lody_ports::SteerVerdict> {
+        self.inner.steer(prompt_text)
+    }
+    fn reply_permission(&self, decision: &lody_ports::PermissionDecision) -> PortResult<()> {
+        self.inner.reply_permission(decision)
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.inner.cancel_turn()
+    }
+    fn cancel_subagent(&self, task_id: &str) -> PortResult<()> {
+        self.inner.cancel_subagent(task_id)
+    }
+    fn terminate(&self) -> PortResult<()> {
+        self.inner.terminate()
+    }
+    fn process_id(&self) -> Option<u32> {
+        self.inner.process_id()
+    }
+    fn last_adapter_turn_id(&self) -> Option<String> {
+        self.inner.last_adapter_turn_id()
+    }
+    fn observed_capabilities(&self) -> Option<lody_ports::AcpObservedSessionCapabilities> {
+        self.inner.observed_capabilities()
+    }
+}
+
+/// Single spawn helper matching TS `prepareProfileSpawn`: resolves launch spec,
+/// merges host env, and when a managed account profile is bound, registers a live
+/// process lease, syncs shared assets, builds the isolated env, and wraps the
+/// spawned `AcpSessionPort` in `LeasedAcpSessionPort`.
+pub(crate) fn launch_acp_session_with_profile<F>(
+    deps: &crate::DaemonDependencies,
+    cfg: &AgentConfigRecord,
+    cwd: &Path,
+    mcp_mounts: Vec<lody_ports::McpServerMount>,
+    profile: Option<&ResolvedAgentProfile>,
+    customize_spec: impl FnOnce(&mut lody_ports::AcpSpawnSpec),
+    launch_fn: F,
+) -> PortResult<Box<dyn lody_ports::AcpSessionPort>>
+where
+    F: FnOnce(&lody_ports::AcpSpawnSpec) -> PortResult<Box<dyn lody_ports::AcpSessionPort>>,
+{
+    let mut effective_cfg = cfg.clone();
+    if let Some(p) = profile {
+        effective_cfg
+            .env
+            .insert(p.home_env_key().to_string(), p.home_string());
+    }
+    let mut spec = deps
+        .artifacts
+        .resolve_acp_launch_spec(&effective_cfg, cwd, mcp_mounts)?;
+    let host_env = (deps.agent_env_builder)(&spec.command);
+    spec.env = crate::acp_helpers::merge_agent_spawn_env(&effective_cfg, host_env, spec.env);
+    customize_spec(&mut spec);
+
+    let Some(p) = profile else {
+        return launch_fn(&spec);
+    };
+
+    let mut lease = register_profile_process(&p.profile_dir, true, false, "agent account")?;
+    if p.agent_type == "claude"
+        && let Some(host_home) = lody_env::home_dir()
+    {
+        sync_claude_shared_assets(p, &host_home);
+    }
+    spec.env = prepare_profile_env(p, &spec.env);
+    match launch_fn(&spec) {
+        Ok(port) => Ok(Box::new(LeasedAcpSessionPort::new(port, lease))),
+        Err(err) => {
+            lease.abandon_before_spawn();
+            Err(err)
+        }
+    }
+}
+
+/// Reconciles local agent profiles for a workspace against the live provider config
+/// snapshot, matching TS `reconcileWorkspaceProfiles`. Never deletes anything if
+/// `load_live_configs` fails. Returns `Ok(true)` if any removal was deferred for retry.
+pub fn reconcile_workspace_agent_profiles<S, L>(
+    data_dir: &Path,
+    workspace_id: &str,
+    machine_id: &str,
+    load_live_configs: S,
+    mut logout_claude: L,
+) -> PortResult<bool>
+where
+    S: FnOnce() -> PortResult<BTreeMap<String, Value>>,
+    L: FnMut(&ResolvedAgentProfile, &mut ProfileProcessLease) -> PortResult<()>,
+{
+    let store = AgentProfileStore::from_data_dir(data_dir);
+    let local_profiles: Vec<ResolvedAgentProfile> = store
+        .list(workspace_id)?
+        .into_iter()
+        .filter(|p| p.machine_id == machine_id)
+        .collect();
+    if local_profiles.is_empty() {
+        return Ok(false);
+    }
+
+    let live_configs = load_live_configs()?;
+    let mut needs_retry = false;
+    for profile in local_profiles {
+        let still_referenced = live_configs
+            .get(&profile.config_id)
+            .and_then(|raw| parse_provider_account_binding(raw).ok())
+            .and_then(|b| b.account_profile)
+            .is_some_and(|spec| spec.profile_id == profile.profile.profile_id);
+        if still_referenced || profile.credentials_removed {
+            continue;
+        }
+        match store.remove_with_logout(&profile, |p, lease| logout_claude(p, lease)) {
+            Ok(true) => {}
+            Ok(false) | Err(_) => {
+                needs_retry = true;
+            }
+        }
+    }
+    Ok(needs_retry)
 }
 
 /// Syncs allowed host Claude assets (`CLAUDE.md`, `skills`, `agents`, `commands`)
@@ -668,12 +914,140 @@ impl crate::DaemonRuntime {
         let Some(ResolvedManagedProfile::AgentOauth(profile)) = resolved else {
             return Ok((cfg, None));
         };
-        if let Some(host_home) = lody_env::home_dir() {
+        if profile.agent_type == "claude"
+            && let Some(host_home) = lody_env::home_dir()
+        {
             sync_claude_shared_assets(&profile, &host_home);
         }
         cfg.env
-            .insert("CLAUDE_CONFIG_DIR".to_string(), profile.home_string());
+            .insert(profile.home_env_key().to_string(), profile.home_string());
         Ok((cfg, Some(profile)))
+    }
+
+    pub(crate) fn resolve_loro_profile_from_raw(
+        data_dir: Option<&Path>,
+        workspace_id: &str,
+        machine_id: &str,
+        cfg: &AgentConfigRecord,
+        raw: Option<&Value>,
+    ) -> PortResult<Option<ResolvedAgentProfile>> {
+        let binding = match raw {
+            Some(raw) => parse_provider_account_binding(raw)?,
+            None => ProviderAccountBinding::default(),
+        };
+        if binding.codex_auth.is_some() {
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                "Managed Codex account profiles are not yet supported in Rust mode",
+            ));
+        }
+        if let Some(dir) = resolve_profile_data_dir(data_dir) {
+            resolve_profile_for_provider(&dir, workspace_id, machine_id, cfg, &binding, false)
+                .map(|opt| opt.map(|ResolvedManagedProfile::AgentOauth(p)| p))
+        } else if binding.account_profile.is_some() {
+            Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Managed account profile data directory unavailable",
+            ))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn reconcile_workspace_agent_profiles(
+        &self,
+        workspace_id: &lody_ports::WorkspaceId,
+    ) {
+        let Some(data_dir) = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
+        else {
+            return;
+        };
+        let Some(dp) = self.data_plane.as_ref() else {
+            return;
+        };
+        let mid = &self.deps.machine_id.0;
+        let load_live = || -> PortResult<BTreeMap<String, Value>> {
+            let mut live = BTreeMap::new();
+            if let Some(private_configs) =
+                dp.read_private_machine_agent_configs(workspace_id, mid)?
+            {
+                for raw in private_configs {
+                    if let Some(id) = raw.get("id").and_then(Value::as_str).map(str::trim)
+                        && !id.is_empty()
+                    {
+                        live.insert(id.to_string(), raw);
+                    }
+                }
+                return Ok(live);
+            }
+            let machine_room = lody_ports::DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{mid}", workspace_id.0),
+            };
+            let bundle = match dp
+                .export_room_delta(workspace_id, &machine_room, None)?
+                .payload
+            {
+                Some(lody_ports::DataPlaneDelta::FlockJson { bundle }) => bundle,
+                None => serde_json::json!({ "entries": {} }),
+                _ => {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        "expected FlockJson export for workspace profile reconciliation",
+                    ));
+                }
+            };
+            let configs: BTreeMap<String, Value> =
+                crate::session_history_sink::session_config_resolution::machine_flock_agent_configs(
+                    &bundle,
+                )?;
+            for config_id in configs.into_keys() {
+                if let Some(raw) = dp.read_agent_config(workspace_id, mid, &config_id)? {
+                    live.insert(config_id, raw);
+                }
+            }
+            Ok(live)
+        };
+        let inherited = lody_env::process_env_map();
+        if let Err(err) = reconcile_workspace_agent_profiles(
+            &data_dir,
+            &workspace_id.0,
+            mid,
+            load_live,
+            |p, lease| {
+                let dummy_cfg = AgentConfigRecord {
+                    id: p.config_id.clone(),
+                    cli_type: "builtin".to_string(),
+                    agent_type: p.agent_type.clone(),
+                    name: p.agent_type.clone(),
+                    env: BTreeMap::new(),
+                    custom_acp: None,
+                    runtime_overrides: None,
+                };
+                let claude_bin = self
+                    .deps
+                    .artifacts
+                    .resolve_acp_launch_spec(&dummy_cfg, Path::new("."), Vec::new())
+                    .ok()
+                    .and_then(|spec| {
+                        spec.env
+                            .get("CLAUDE_CODE_EXECUTABLE")
+                            .map(PathBuf::from)
+                            .filter(|path| path.is_file())
+                    })
+                    .or_else(|| {
+                        lody_env::env_var_trimmed("CLAUDE_CODE_EXECUTABLE")
+                            .map(PathBuf::from)
+                            .filter(|path| path.is_file())
+                    });
+                run_claude_profile_logout(claude_bin.as_deref(), &inherited, p, lease)
+            },
+        ) {
+            lody_telemetry::tracing::warn!(
+                op = "managed_profile.reconcile",
+                error = %err.message,
+                "Skipped workspace agent profile reconciliation; config snapshot unavailable"
+            );
+        }
     }
 
     pub(crate) fn mark_agent_profile_ready(
@@ -688,69 +1062,5 @@ impl crate::DaemonRuntime {
                 )
             })?;
         AgentProfileStore::from_data_dir(&data_dir).mark_ready(profile)
-    }
-
-    pub(crate) fn cleanup_deleted_agent_profile(
-        &self,
-        workspace_id: &lody_ports::WorkspaceId,
-        config_id: &str,
-        raw_before_delete: &Value,
-    ) {
-        let Ok(binding) = parse_provider_account_binding(raw_before_delete) else {
-            return;
-        };
-        let Some(profile_spec) = binding.account_profile else {
-            return;
-        };
-        let cfg = crate::parse_agent_config_record(config_id, raw_before_delete);
-        if cfg.cli_type != "builtin" || !is_managed_account_profile_agent_type(&cfg.agent_type) {
-            return;
-        }
-        let Some(data_dir) = resolve_profile_data_dir(self.project_catalog_data_dir.as_deref())
-        else {
-            return;
-        };
-        let store = AgentProfileStore::from_data_dir(&data_dir);
-        let profile_dir = data_dir
-            .join("agent-profiles")
-            .join(&cfg.agent_type)
-            .join(&profile_spec.profile_id);
-        let resolved = ResolvedAgentProfile {
-            workspace_id: workspace_id.0.clone(),
-            machine_id: self.deps.machine_id.0.clone(),
-            config_id: config_id.to_string(),
-            agent_type: cfg.agent_type.clone(),
-            profile: profile_spec,
-            home: profile_dir.join("home"),
-            profile_dir,
-            share_host_assets: false,
-            credentials_removed: false,
-        };
-        let claude_bin = self
-            .deps
-            .artifacts
-            .resolve_acp_launch_spec(&cfg, Path::new("."), Vec::new())
-            .ok()
-            .and_then(|spec| {
-                spec.env
-                    .get("CLAUDE_CODE_EXECUTABLE")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file())
-            })
-            .or_else(|| {
-                lody_env::env_var_trimmed("CLAUDE_CODE_EXECUTABLE")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_file())
-            });
-        let inherited = lody_env::process_env_map();
-        if let Err(err) = store.remove_with_logout(&resolved, |p, lease| {
-            run_claude_profile_logout(claude_bin.as_deref(), &inherited, p, lease)
-        }) {
-            lody_telemetry::tracing::warn!(
-                op = "managed_profile.delete_cleanup",
-                error = %err.message,
-                "Claude account profile logout/cleanup deferred for retry"
-            );
-        }
     }
 }

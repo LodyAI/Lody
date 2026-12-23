@@ -1,6 +1,6 @@
 use crate::parse_agent_config_record;
 #[path = "session_config_resolution.rs"]
-mod session_config_resolution;
+pub(crate) mod session_config_resolution;
 use crate::text::non_empty_trimmed;
 use async_trait::async_trait;
 use lody_app::HistoryTurnRecord;
@@ -1850,6 +1850,7 @@ pub(crate) fn build_loro_adapter_fingerprint(cfg: &AgentConfigRecord, cwd: &Path
     .to_string()
 }
 
+#[cfg(test)]
 pub(crate) async fn resolve_loro_turn_config(
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     machine_id: &str,
@@ -1857,6 +1858,29 @@ pub(crate) async fn resolve_loro_turn_config(
     meta: &LoroMetaSessionInfo,
     turn: &LoroPendingUserTurn,
 ) -> PortResult<AgentConfigRecord> {
+    let (cfg, _profile) = resolve_loro_turn_config_with_profile(
+        data_plane,
+        None,
+        machine_id,
+        workspace_id,
+        meta,
+        turn,
+    )
+    .await?;
+    Ok(cfg)
+}
+
+pub(crate) async fn resolve_loro_turn_config_with_profile(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    data_dir: Option<&Path>,
+    machine_id: &str,
+    workspace_id: &WorkspaceId,
+    meta: &LoroMetaSessionInfo,
+    turn: &LoroPendingUserTurn,
+) -> PortResult<(
+    AgentConfigRecord,
+    Option<crate::managed_profile::ResolvedAgentProfile>,
+)> {
     let requested_cli_type = non_empty_trimmed(turn.cli_type.as_deref())
         .unwrap_or(&meta.cli_type)
         .to_string();
@@ -1867,73 +1891,85 @@ pub(crate) async fn resolve_loro_turn_config(
     let machine_id = machine_id.to_string();
     let dp = Arc::clone(data_plane);
     let ws = workspace_id.clone();
+    let data_dir_owned = data_dir.map(Path::to_path_buf);
 
     tokio::task::spawn_blocking(move || {
-        if let Some(private_configs) = dp.read_private_machine_agent_configs(&ws, &machine_id)? {
-            let configs = private_configs
+        let mut raw_by_id: BTreeMap<String, Value> = BTreeMap::new();
+        let configs = if let Some(private_configs) =
+            dp.read_private_machine_agent_configs(&ws, &machine_id)?
+        {
+            private_configs
                 .into_iter()
                 .filter_map(|raw| {
                     let config_id = raw.get("id").and_then(Value::as_str)?.trim().to_string();
-                    parse_agent_config_for_machine(&config_id, &machine_id, &raw)
+                    let cfg = parse_agent_config_for_machine(&config_id, &machine_id, &raw)?;
+                    raw_by_id.insert(config_id, raw);
+                    Some(cfg)
                 })
-                .collect::<Vec<_>>();
-            return resolve_loro_session_config(
-                explicit_config_id.as_deref(),
-                &requested_cli_type,
-                &requested_agent_type,
-                &configs,
-            );
-        }
-
-        let machine_room = DataPlaneRoom::FlockDoc {
-            flock_doc_id: format!("{}:mf:{}", ws.0, machine_id),
-        };
-        let raw_configs = if let Some(config_id) = explicit_config_id.as_deref() {
-            match dp.read_agent_config(&ws, &machine_id, config_id)? {
-                Some(raw) => BTreeMap::from([(config_id.to_string(), raw)]),
-                None => BTreeMap::new(),
-            }
+                .collect::<Vec<_>>()
         } else {
-            let machine_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &machine_room)?;
-            let legacy_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
-            let mut configs = legacy_meta_agent_configs(&legacy_bundle)?;
-            configs.extend(machine_flock_agent_configs(&machine_bundle)?);
-            for raw in dp.read_unmigrated_private_machine_agent_configs(&ws, &machine_id)? {
-                if let Some(config_id) = raw
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    configs.entry(config_id.to_string()).or_insert(raw);
+            let machine_room = DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, machine_id),
+            };
+            let raw_configs = if let Some(config_id) = explicit_config_id.as_deref() {
+                match dp.read_agent_config(&ws, &machine_id, config_id)? {
+                    Some(raw) => BTreeMap::from([(config_id.to_string(), raw)]),
+                    None => BTreeMap::new(),
                 }
-            }
-            let candidate_ids: Vec<String> = configs.keys().cloned().collect();
-            for config_id in candidate_ids {
-                match dp.read_agent_config(&ws, &machine_id, &config_id)? {
-                    Some(raw) => {
-                        configs.insert(config_id, raw);
-                    }
-                    None => {
-                        configs.remove(&config_id);
+            } else {
+                let machine_bundle = export_flock_room_bundle(dp.as_ref(), &ws, &machine_room)?;
+                let legacy_bundle =
+                    export_flock_room_bundle(dp.as_ref(), &ws, &DataPlaneRoom::Meta)?;
+                let mut configs = legacy_meta_agent_configs(&legacy_bundle)?;
+                configs.extend(machine_flock_agent_configs(&machine_bundle)?);
+                for raw in dp.read_unmigrated_private_machine_agent_configs(&ws, &machine_id)? {
+                    if let Some(config_id) = raw
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        configs.entry(config_id.to_string()).or_insert(raw);
                     }
                 }
-            }
-            configs
+                let candidate_ids: Vec<String> = configs.keys().cloned().collect();
+                for config_id in candidate_ids {
+                    match dp.read_agent_config(&ws, &machine_id, &config_id)? {
+                        Some(raw) => {
+                            configs.insert(config_id, raw);
+                        }
+                        None => {
+                            configs.remove(&config_id);
+                        }
+                    }
+                }
+                configs
+            };
+
+            raw_configs
+                .into_iter()
+                .filter_map(|(config_id, raw)| {
+                    let cfg = parse_agent_config_for_machine(&config_id, &machine_id, &raw)?;
+                    raw_by_id.insert(config_id, raw);
+                    Some(cfg)
+                })
+                .collect::<Vec<_>>()
         };
 
-        let configs = raw_configs
-            .into_iter()
-            .filter_map(|(config_id, raw)| {
-                parse_agent_config_for_machine(&config_id, &machine_id, &raw)
-            })
-            .collect::<Vec<_>>();
-        resolve_loro_session_config(
+        let cfg = resolve_loro_session_config(
             explicit_config_id.as_deref(),
             &requested_cli_type,
             &requested_agent_type,
             &configs,
-        )
+        )?;
+        let profile = crate::DaemonRuntime::resolve_loro_profile_from_raw(
+            data_dir_owned.as_deref(),
+            &ws.0,
+            &machine_id,
+            &cfg,
+            raw_by_id.get(&cfg.id),
+        )?;
+        Ok((cfg, profile))
     })
     .await
     .map_err(|error| {
@@ -1942,35 +1978,6 @@ pub(crate) async fn resolve_loro_turn_config(
             format!("agent config lookup task failed: {error}"),
         )
     })?
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn resolve_loro_turn_config_for_start(
-    data_plane: &Arc<dyn DataPlaneSyncPort>,
-    machine_id: &str,
-    workspace_id: &WorkspaceId,
-    meta: &LoroMetaSessionInfo,
-    turn: &LoroPendingUserTurn,
-    sink: &LoroHistorySink,
-    clock: &Arc<dyn ClockPort>,
-    slot: &Arc<Mutex<crate::kernel_action_exec::SessionSlot>>,
-) -> Option<AgentConfigRecord> {
-    match resolve_loro_turn_config(data_plane, machine_id, workspace_id, meta, turn).await {
-        Ok(config) => Some(config),
-        Err(error) => {
-            let assistant_id = format!("assistant-{}", turn.turn_id);
-            fail_loro_agent_config_resolution(
-                sink,
-                clock,
-                slot,
-                &turn.turn_id,
-                &assistant_id,
-                &error,
-            )
-            .await;
-            None
-        }
-    }
 }
 
 fn export_flock_room_bundle(

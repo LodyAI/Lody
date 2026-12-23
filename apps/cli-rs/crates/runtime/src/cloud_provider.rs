@@ -72,11 +72,26 @@ impl DaemonRuntime {
         saved: Option<AgentConfigRecord>,
         profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
     ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        let _lease = if let Some(p) = profile {
+            Some(
+                crate::managed_profile::process_lease::register_profile_process(
+                    &p.profile_dir,
+                    true,
+                    false,
+                    "agent account",
+                )?,
+            )
+        } else {
+            None
+        };
         let mut outcome = self.deps.artifacts.probe_acp_capabilities(
             &cfg,
             request.read_model_options,
             on_progress,
         )?;
+        if let Some(mut lease) = _lease {
+            lease.abandon_before_spawn();
+        }
         if outcome.success
             && !outcome.auth_required
             && let Some(profile) = profile
@@ -207,11 +222,6 @@ impl DaemonRuntime {
             return Err(invalid());
         }
         let saved = cfg.clone();
-        for k in ["PATH", "HOME", "USERPROFILE", "SystemRoot"] {
-            if let Some(v) = host.get(k) {
-                cfg.env.insert(k.to_owned(), v.clone());
-            }
-        }
         let binding = crate::managed_profile::parse_provider_account_binding(&raw)?;
         let profile = if let Some(data_dir) = crate::managed_profile::resolve_profile_data_dir(
             self.project_catalog_data_dir.as_deref(),
@@ -220,13 +230,13 @@ impl DaemonRuntime {
                 &data_dir,
                 &ws.0,
                 &self.deps.machine_id.0,
-                &cfg,
+                &saved,
                 &binding,
                 true,
             )?;
             if let Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) = resolved {
                 cfg.env
-                    .insert("CLAUDE_CONFIG_DIR".to_string(), p.home_string());
+                    .insert(p.home_env_key().to_string(), p.home_string());
                 Some(p)
             } else {
                 None
@@ -239,6 +249,11 @@ impl DaemonRuntime {
         } else {
             None
         };
+        for k in ["PATH", "HOME", "USERPROFILE", "SystemRoot"] {
+            if let Some(v) = host.get(k) {
+                cfg.env.insert(k.to_owned(), v.clone());
+            }
+        }
         Ok((cfg, saved, profile))
     }
 
@@ -392,8 +407,23 @@ impl DaemonRuntime {
                     request_id,
                     action,
                 };
+                let auth_lease = if let Some((_, _, Some(ref p))) = provider {
+                    Some(
+                        crate::managed_profile::process_lease::register_profile_process(
+                            &p.profile_dir,
+                            true,
+                            false,
+                            "agent account",
+                        )?,
+                    )
+                } else {
+                    None
+                };
                 let mut out =
                     registry.authenticate_acp(provider.as_ref().map(|v| &v.0), &req, auth)?;
+                if let Some(mut lease) = auth_lease {
+                    lease.abandon_before_spawn();
+                }
                 if out.disposition == "authenticated"
                     && let Some((cfg, saved, profile)) = provider
                 {

@@ -2096,8 +2096,8 @@ impl SessionActor {
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
                         let data_dir_for_launch = data_dir_opt.clone();
-                        let launch = if custom {
-                            spec_for_launch
+                        let (launch, profile) = if custom {
+                            (spec_for_launch, None)
                         } else {
                             resolve_local_agent(
                                 &deps,
@@ -2107,7 +2107,27 @@ impl SessionActor {
                                 spec_for_launch,
                             )?
                         };
-                        let port = deps.acp.launch_session(&launch, sink)?;
+                        let port = if let Some(ref p) = profile {
+                            let mut lease =
+                                crate::managed_profile::process_lease::register_profile_process(
+                                    &p.profile_dir,
+                                    true,
+                                    false,
+                                    "agent account",
+                                )?;
+                            match deps.acp.launch_session(&launch, sink) {
+                                Ok(port) => Box::new(
+                                    crate::managed_profile::LeasedAcpSessionPort::new(port, lease),
+                                )
+                                    as Box<dyn AcpSessionPort>,
+                                Err(err) => {
+                                    lease.abandon_before_spawn();
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            deps.acp.launch_session(&launch, sink)?
+                        };
                         Ok((port, launch))
                     })
                     .await
@@ -2554,13 +2574,16 @@ fn resolve_local_agent(
     data_dir: Option<&std::path::Path>,
     workspace: &WorkspaceId,
     spec: AcpSpawnSpec,
-) -> PortResult<AcpSpawnSpec> {
+) -> PortResult<(
+    AcpSpawnSpec,
+    Option<crate::managed_profile::ResolvedAgentProfile>,
+)> {
     let (agent, id) = if let Some(binding) = spec.adapter_id.strip_prefix("builtin:") {
         binding.split_once(':').unwrap_or((binding, ""))
     } else if deps.artifacts.is_builtin(&spec.adapter_id) {
         (spec.adapter_id.as_str(), "")
     } else {
-        return Ok(spec);
+        return Ok((spec, None));
     };
     let (mut cfg, raw_opt) = if id.is_empty() {
         (
@@ -2608,11 +2631,13 @@ fn resolve_local_agent(
                 false,
             )? {
                 Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) => {
-                    if let Some(host_home) = lody_env::home_dir() {
+                    if p.agent_type == "claude"
+                        && let Some(host_home) = lody_env::home_dir()
+                    {
                         crate::managed_profile::sync_claude_shared_assets(&p, &host_home);
                     }
                     cfg.env
-                        .insert("CLAUDE_CONFIG_DIR".to_string(), p.home_string());
+                        .insert(p.home_env_key().to_string(), p.home_string());
                     Some(p)
                 }
                 None => None,
@@ -2634,8 +2659,8 @@ fn resolve_local_agent(
     let env = (deps.agent_env_builder)(&launch.command);
     launch.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, env, launch.env);
     if let Some(ref profile) = resolved_profile {
-        launch.env = crate::managed_profile::build_isolated_claude_env(profile, &launch.env);
+        launch.env = crate::managed_profile::prepare_profile_env(profile, &launch.env);
     }
     launch.session_config = spec.session_config;
-    Ok(launch)
+    Ok((launch, resolved_profile))
 }

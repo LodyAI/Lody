@@ -265,6 +265,101 @@ pub fn scrub_inherited_claude_auth_env(
     }
 }
 
+const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD: &str =
+    "__lody_agent_account_profile_legacy_launch_guard__";
+
+/// Scrubs inherited auth/loader environment variables when a managed account profile
+/// home (`CLAUDE_CONFIG_DIR`, `GROK_HOME`, `MINIMAX_DATA_DIR`) is explicitly provided
+/// on a builtin provider, matching TS `buildProfileEnvironment` + `restoreVerifiedRuntimeEnv`.
+pub fn scrub_managed_profile_env(
+    cli_type: &str,
+    agent_type: &str,
+    env: &mut BTreeMap<String, String>,
+    user_explicit_env: &BTreeMap<String, String>,
+) {
+    if cli_type != "builtin" {
+        return;
+    }
+    let strip_common = |k: &str| {
+        let upper = k.to_ascii_uppercase();
+        upper.starts_with("DYLD_")
+            || upper == "NODE_OPTIONS"
+            || upper == "LD_PRELOAD"
+            || upper == "LD_LIBRARY_PATH"
+    };
+    match agent_type {
+        "claude" if user_explicit_env.contains_key("CLAUDE_CONFIG_DIR") => {
+            let saved_exec = env
+                .get("CLAUDE_CODE_EXECUTABLE")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k)
+                    && !upper.starts_with("CLAUDE_")
+                    && !upper.starts_with("ANTHROPIC_")
+                    && upper != "AWS_BEARER_TOKEN_BEDROCK"
+                    && upper != "CLOUD_ML_REGION"
+            });
+            if let Some(exec) = saved_exec {
+                env.insert("CLAUDE_CODE_EXECUTABLE".to_string(), exec);
+            }
+        }
+        "grok" if user_explicit_env.contains_key("GROK_HOME") => {
+            let saved_path = env
+                .get("GROK_PATH")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            let saved_updater = env
+                .get("GROK_DISABLE_AUTOUPDATER")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k) && !upper.starts_with("GROK_") && !upper.starts_with("XAI_")
+            });
+            if let Some(p) = saved_path {
+                env.insert("GROK_PATH".to_string(), p);
+            }
+            if let Some(u) = saved_updater {
+                env.insert("GROK_DISABLE_AUTOUPDATER".to_string(), u);
+            }
+        }
+        "minimax" if user_explicit_env.contains_key("MINIMAX_DATA_DIR") => {
+            let mut saved_locators = Vec::new();
+            for key in [
+                "MINIMAX_CODE_PATH",
+                "MCODE_PATH",
+                "MINIMAX_CODE_NODE_PATH",
+                "MCODE_INSTALL_DIR",
+            ] {
+                if let Some(v) = env.get(key).filter(|s| {
+                    !s.trim().is_empty() && *s != AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD
+                }) {
+                    saved_locators.push((key, v.clone()));
+                }
+            }
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k) && !upper.starts_with("MINIMAX_") && !upper.starts_with("MCODE_")
+            });
+            for (k, v) in saved_locators {
+                env.insert(k.to_string(), v);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn merge_login_shell_env(
     base: &BTreeMap<String, String>,
     shell_env: Option<&BTreeMap<String, String>>,
@@ -467,11 +562,19 @@ pub fn apply_env_pipeline(
         input.gh_shim_session_bin_root,
     );
 
-    // Step 4: Scrub conflicting inherited Claude auth/routing/model vars when user expressed explicit intent.
+    // Step 4: Scrub conflicting inherited Claude auth/routing/model vars and managed profile auth/loader vars.
     if should_scrub_claude_auth_env(input.cli_type, input.agent_type)
         && !input.user_explicit_env.is_empty()
     {
         scrub_inherited_claude_auth_env(&mut env, input.user_explicit_env);
+    }
+    if !input.user_explicit_env.is_empty() {
+        scrub_managed_profile_env(
+            input.cli_type,
+            input.agent_type,
+            &mut env,
+            input.user_explicit_env,
+        );
     }
 
     // Step 5: Overlay launch-resolved env (launch wins).

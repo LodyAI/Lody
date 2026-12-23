@@ -127,11 +127,34 @@ fn validate_local_agent_config(
     {
         return None;
     }
+    let cfg = parse_agent_config_record(config_id, &raw);
+    let Ok(binding) = crate::managed_profile::parse_provider_account_binding(&raw) else {
+        return None;
+    };
+    if binding.codex_auth.is_some() {
+        return None;
+    }
+    if let Some(data_dir) = crate::managed_profile::resolve_profile_data_dir(None) {
+        if crate::managed_profile::resolve_profile_for_provider(
+            &data_dir,
+            &workspace_id.0,
+            machine_id,
+            &cfg,
+            &binding,
+            false,
+        )
+        .is_err()
+        {
+            return None;
+        }
+    } else if binding.account_profile.is_some() {
+        return None;
+    }
     let agent_prompt = fields
         .get("prompt")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    Some((parse_agent_config_record(config_id, &raw), agent_prompt))
+    Some((cfg, agent_prompt))
 }
 
 pub(crate) fn plan_ts_executable_schedules(

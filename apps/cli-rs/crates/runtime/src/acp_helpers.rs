@@ -590,11 +590,26 @@ pub(crate) fn run_authenticate_acp(
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
         | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None),
     };
+    let auth_lease = if let Some(ref resolved) = profile {
+        Some(
+            crate::managed_profile::process_lease::register_profile_process(
+                &resolved.profile_dir,
+                true,
+                false,
+                "agent account",
+            )?,
+        )
+    } else {
+        None
+    };
     let mut outcome =
         runtime
             .deps
             .artifacts
             .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+    if let Some(mut lease) = auth_lease {
+        lease.abandon_before_spawn();
+    }
     if outcome.disposition == "authenticated"
         && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
     {

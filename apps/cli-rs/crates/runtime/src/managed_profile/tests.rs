@@ -546,3 +546,691 @@ fn shared_host_assets_sync_and_cleanup() {
     assert!(!profile.home.exists() || !profile.home.join("CLAUDE.md").exists());
     assert!(!profile.home.join("skills").exists());
 }
+
+#[tokio::test]
+async fn synced_turn_config_refuses_codex_auth_provider() {
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo, LoroPendingUserTurn, MachineId,
+        WorkspaceId,
+    };
+    use std::sync::Arc;
+
+    let temp = TempDir::new().expect("tempdir");
+    let ws = WorkspaceId("local".to_string());
+    let mid = MachineId("m1".to_string());
+    let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).expect("open hub");
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", "agent-cfg-codex-synced"], &json!(true)),
+            (
+                &["m", "agent-cfg-codex-synced"],
+                &json!({
+                    "id": "cfg-codex-synced",
+                    "machineId": mid.0,
+                    "name": "Codex Bound",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "codexAuth": {
+                        "mode": "chatgpt",
+                        "profileId": "66666666-6666-4666-8666-666666666666"
+                    }
+                }),
+            ),
+        ],
+    )
+    .expect("seed codex provider");
+    let dp: Arc<dyn DataPlaneSyncPort> = hub;
+    let meta = LoroMetaSessionInfo {
+        session_id: "s1".to_string(),
+        machine_id: mid.0.clone(),
+        owner_user_id: None,
+        agent_config_id: Some("cfg-codex-synced".to_string()),
+        cli_type: "builtin".to_string(),
+        agent_type: "codex".to_string(),
+        project_kind: None,
+        local_project_id: None,
+        local_project_path: None,
+        use_worktree: false,
+        is_worktree: false,
+        project_branch: None,
+        base_branch: None,
+        branch_name: None,
+        parent_session_id: None,
+        repo_full_name: None,
+        acp_session_id: None,
+        history_backend: None,
+        message_queue_updated_at: None,
+        latest_user_msg_id: None,
+        last_handled_user_msg_id: None,
+        processing_user_msg_id: None,
+        last_canceled_turn: None,
+        is_archived: false,
+        is_deleted: false,
+    };
+    let turn = LoroPendingUserTurn {
+        turn_id: "t1".to_string(),
+        user_id: None,
+        prompt: "hi".to_string(),
+        input_blocks: Vec::new(),
+        mcp_server_ids: Vec::new(),
+        agent_config_id: None,
+        cli_type: None,
+        agent_type: None,
+        mode_id: None,
+        model_id: None,
+        config_option_values: BTreeMap::new(),
+        status: "pending".to_string(),
+    };
+    let err = crate::session_history_sink::resolve_loro_turn_config(&dp, &mid.0, &ws, &meta, &turn)
+        .await
+        .expect_err("synced turn resolution must refuse codexAuth provider");
+    assert_eq!(err.code, PortErrorKind::CapabilityUnavailable.into());
+}
+
+#[test]
+fn grok_and_minimax_profile_env_isolation_and_runtime_locator_restore() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+
+    // Grok
+    let grok_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    let grok_cfg = AgentConfigRecord {
+        id: "cfg-grok".to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "grok".to_string(),
+        name: "Grok".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    };
+    let grok_binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": grok_id }
+    }))
+    .expect("grok binding");
+    let ResolvedManagedProfile::AgentOauth(grok_profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &grok_cfg, &grok_binding, true)
+            .expect("grok resolve")
+            .expect("grok profile");
+
+    let mut grok_inherited = BTreeMap::new();
+    grok_inherited.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    grok_inherited.insert("GROK_API_KEY".to_string(), "grok-secret".to_string());
+    grok_inherited.insert("XAI_API_KEY".to_string(), "xai-secret".to_string());
+    grok_inherited.insert("DYLD_INSERT_LIBRARIES".to_string(), "/tmp/x".to_string());
+    grok_inherited.insert("GROK_PATH".to_string(), "/opt/grok/bin/grok".to_string());
+    grok_inherited.insert("GROK_DISABLE_AUTOUPDATER".to_string(), "1".to_string());
+
+    let grok_env = prepare_profile_env(&grok_profile, &grok_inherited);
+    assert_eq!(
+        grok_env.get("GROK_HOME").map(String::as_str),
+        Some(grok_profile.home_string().as_str())
+    );
+    assert!(!grok_env.contains_key("CLAUDE_CONFIG_DIR"));
+    assert!(!grok_env.contains_key("GROK_API_KEY"));
+    assert!(!grok_env.contains_key("XAI_API_KEY"));
+    assert!(!grok_env.contains_key("DYLD_INSERT_LIBRARIES"));
+    assert_eq!(
+        grok_env.get("GROK_PATH").map(String::as_str),
+        Some("/opt/grok/bin/grok")
+    );
+    assert_eq!(
+        grok_env.get("GROK_DISABLE_AUTOUPDATER").map(String::as_str),
+        Some("1")
+    );
+
+    // MiniMax
+    let mm_id = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    let mm_cfg = AgentConfigRecord {
+        id: "cfg-minimax".to_string(),
+        cli_type: "builtin".to_string(),
+        agent_type: "minimax".to_string(),
+        name: "MiniMax".to_string(),
+        env: BTreeMap::new(),
+        custom_acp: None,
+        runtime_overrides: None,
+    };
+    let mm_binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": mm_id }
+    }))
+    .expect("minimax binding");
+    let ResolvedManagedProfile::AgentOauth(mm_profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &mm_cfg, &mm_binding, true)
+            .expect("minimax resolve")
+            .expect("minimax profile");
+
+    let mut mm_inherited = BTreeMap::new();
+    mm_inherited.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+    mm_inherited.insert("MINIMAX_API_KEY".to_string(), "mm-secret".to_string());
+    mm_inherited.insert(
+        "MCODE_PROVIDER_API_KEY".to_string(),
+        "mcode-secret".to_string(),
+    );
+    mm_inherited.insert("NODE_OPTIONS".to_string(), "--require=x".to_string());
+    mm_inherited.insert("MINIMAX_CODE_PATH".to_string(), "/opt/mm/mcode".to_string());
+    mm_inherited.insert(
+        "MCODE_PATH".to_string(),
+        AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD.to_string(),
+    );
+    mm_inherited.insert("MCODE_INSTALL_DIR".to_string(), "/opt/mm".to_string());
+
+    let mm_env = prepare_profile_env(&mm_profile, &mm_inherited);
+    assert_eq!(
+        mm_env.get("MINIMAX_DATA_DIR").map(String::as_str),
+        Some(mm_profile.home_string().as_str())
+    );
+    assert!(!mm_env.contains_key("CLAUDE_CONFIG_DIR"));
+    assert!(!mm_env.contains_key("MINIMAX_API_KEY"));
+    assert!(!mm_env.contains_key("MCODE_PROVIDER_API_KEY"));
+    assert!(!mm_env.contains_key("NODE_OPTIONS"));
+    assert_eq!(
+        mm_env.get("MINIMAX_CODE_PATH").map(String::as_str),
+        Some("/opt/mm/mcode")
+    );
+    assert!(
+        !mm_env.contains_key("MCODE_PATH"),
+        "legacy launch guard sentinel must not be restored"
+    );
+    assert_eq!(
+        mm_env.get("MCODE_INSTALL_DIR").map(String::as_str),
+        Some("/opt/mm")
+    );
+}
+
+#[tokio::test]
+async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit() {
+    use crate::test_support::{
+        NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
+    };
+    use lody_ports::{
+        AcpEventSink, AcpForkRequest, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec,
+        ManagedArtifactSource, PermissionDecision, SteerVerdict,
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    struct RecordingPort {
+        pid: Option<u32>,
+    }
+    impl AcpSessionPort for RecordingPort {
+        fn acp_session_id(&self) -> &str {
+            "acp-s1"
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::Applied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn process_id(&self) -> Option<u32> {
+            self.pid
+        }
+    }
+
+    struct RecordingAcp {
+        captured_envs: Mutex<Vec<(&'static str, BTreeMap<String, String>)>>,
+        spawn_pid: Mutex<Option<u32>>,
+    }
+    impl AcpLauncherPort for RecordingAcp {
+        fn max_concurrent_starts(&self) -> usize {
+            2
+        }
+        fn launch_session(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.captured_envs.lock().push(("start", spec.env.clone()));
+            Ok(Box::new(RecordingPort {
+                pid: *self.spawn_pid.lock(),
+            }))
+        }
+        fn launch_session_strict_resume(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.captured_envs.lock().push(("resume", spec.env.clone()));
+            Ok(Box::new(RecordingPort {
+                pid: *self.spawn_pid.lock(),
+            }))
+        }
+        fn launch_session_fork(
+            &self,
+            spec: &AcpSpawnSpec,
+            _: &AcpForkRequest,
+            _: Arc<dyn AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            self.captured_envs.lock().push(("fork", spec.env.clone()));
+            Ok(Box::new(RecordingPort {
+                pid: *self.spawn_pid.lock(),
+            }))
+        }
+    }
+
+    struct NoopSink;
+    impl AcpEventSink for NoopSink {
+        fn on_acp_event(&self, _: lody_ports::AcpInboundEvent) {}
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let profile_id = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+    let cfg = claude_cfg("cfg-synced-claude");
+    let binding = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": profile_id }
+    }))
+    .expect("binding");
+    let ResolvedManagedProfile::AgentOauth(profile) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg, &binding, true)
+            .expect("provision")
+            .expect("profile");
+    let store = AgentProfileStore::from_data_dir(&data_dir);
+    store.mark_ready(&profile).expect("mark ready");
+
+    let acp = Arc::new(RecordingAcp {
+        captured_envs: Mutex::new(Vec::new()),
+        spawn_pid: Mutex::new(None),
+    });
+    let mid = lody_ports::MachineId("m1".to_string());
+    let hub =
+        lody_engine::LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
+            .expect("open hub");
+    let deps = crate::DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| {
+            BTreeMap::from([
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                (
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "sk-ant-host-leak".to_string(),
+                ),
+                (
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                    "tok-host-leak".to_string(),
+                ),
+            ])
+        }),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(hub)),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::clone(&acp) as Arc<dyn AcpLauncherPort>,
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(crate::SystemClock::new()),
+        ids: Arc::new(crate::SystemIdGenerator::new()),
+        storage_lease: None,
+    };
+
+    // 1. Spawn a real short-lived child (`sleep`) to simulate a live agent holding a lease.
+    #[cfg(unix)]
+    let mut live_child = Command::new("sh")
+        .args(["-c", "sleep 30"])
+        .spawn()
+        .expect("spawn live child");
+    #[cfg(unix)]
+    {
+        *acp.spawn_pid.lock() = Some(live_child.id());
+    }
+
+    let deps = Arc::new(deps);
+    let sink: Arc<dyn AcpEventSink> = Arc::new(NoopSink);
+
+    // Start
+    let start_port = crate::kernel_action_exec::launch_loro_acp_session_port_with_policy(
+        Arc::clone(&deps),
+        cfg.clone(),
+        Some(profile.clone()),
+        tmp.path().to_path_buf(),
+        Vec::new(),
+        None,
+        None,
+        Arc::clone(&sink),
+        false,
+    )
+    .await
+    .expect("start launches");
+
+    // While live_child is alive, deleting the provider via reconciliation defers removal and keeps home/.
+    #[cfg(unix)]
+    {
+        let needs_retry = reconcile_workspace_agent_profiles(
+            &data_dir,
+            "local",
+            "m1",
+            || Ok(BTreeMap::new()),
+            |_, _| Ok(()),
+        )
+        .expect("reconcile while live");
+        assert!(
+            needs_retry,
+            "deletion during live session must defer removal"
+        );
+        assert!(
+            profile.home.exists(),
+            "home must stay intact while agent is live"
+        );
+
+        // Kill the live child, wait for exit, drop port -> next reconcile removes home/.
+        live_child.kill().expect("kill live child");
+        live_child.wait().expect("wait killed child");
+        drop(start_port);
+
+        let needs_retry_after = reconcile_workspace_agent_profiles(
+            &data_dir,
+            "local",
+            "m1",
+            || Ok(BTreeMap::new()),
+            |_, _| Ok(()),
+        )
+        .expect("reconcile after exit");
+        assert!(
+            !needs_retry_after,
+            "reconcile after exit must complete removal"
+        );
+        assert!(
+            !profile.home.exists(),
+            "home must be removed after agent exits"
+        );
+    }
+
+    // Re-provision a fresh profile for resume + fork checks.
+    let profile_id_2 = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+    let cfg_2 = claude_cfg("cfg-synced-claude-2");
+    let binding_2 = parse_provider_account_binding(&json!({
+        "accountProfile": { "mode": "oauth", "profileId": profile_id_2 }
+    }))
+    .expect("binding 2");
+    let ResolvedManagedProfile::AgentOauth(profile_2) =
+        resolve_profile_for_provider(&data_dir, "local", "m1", &cfg_2, &binding_2, true)
+            .expect("provision 2")
+            .expect("profile 2");
+    store.mark_ready(&profile_2).expect("mark ready 2");
+    *acp.spawn_pid.lock() = None;
+
+    // Resume
+    let resume_port = crate::kernel_action_exec::launch_loro_acp_session_port_with_policy(
+        Arc::clone(&deps),
+        cfg_2.clone(),
+        Some(profile_2.clone()),
+        tmp.path().to_path_buf(),
+        Vec::new(),
+        Some("acp-prev".to_string()),
+        None,
+        Arc::clone(&sink),
+        true,
+    )
+    .await
+    .expect("resume launches");
+    drop(resume_port);
+
+    // Fork
+    let fork_port = crate::session_fork::launch_pending_fork_port(
+        Arc::clone(&deps),
+        cfg_2.clone(),
+        Some(profile_2.clone()),
+        tmp.path().to_path_buf(),
+        Vec::new(),
+        AcpForkRequest {
+            source_session_id: "acp-parent".to_string(),
+            fork_at_turn_id: None,
+        },
+        None,
+        Arc::clone(&sink),
+    )
+    .await
+    .expect("fork launches");
+    drop(fork_port);
+
+    let captured = acp.captured_envs.lock();
+    assert_eq!(captured.len(), 3);
+    for (kind, env) in captured.iter() {
+        let expected_home = if *kind == "start" {
+            profile.home_string()
+        } else {
+            profile_2.home_string()
+        };
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some(expected_home.as_str()),
+            "{kind} must launch with isolated CLAUDE_CONFIG_DIR"
+        );
+        assert!(
+            !env.contains_key("ANTHROPIC_API_KEY"),
+            "{kind} must strip host ANTHROPIC_API_KEY"
+        );
+        assert!(
+            !env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"),
+            "{kind} must strip host CLAUDE_CODE_OAUTH_TOKEN"
+        );
+    }
+}
+
+#[test]
+fn rpc_authenticate_works_for_bound_provider_with_host_env() {
+    use crate::test_support::{NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree};
+    use lody_engine::LoroEngineHub;
+    use lody_ports::{
+        AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
+        AcpBinaryProgress, AcpCapabilityRefreshOutcome, AcpLauncherPort, AcpSessionPort,
+        AcpSpawnSpec, ArtifactRegistryPort, DataPlaneSyncPort, InstalledArtifact, MachineId,
+        ManagedArtifactSource, WorkspaceId,
+    };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    struct FakeAuthArtifacts {
+        seen_claude_config_dir: Mutex<Option<String>>,
+    }
+    impl ArtifactRegistryPort for FakeAuthArtifacts {
+        fn source(&self) -> &ManagedArtifactSource {
+            &ManagedArtifactSource::Disabled
+        }
+        fn is_builtin(&self, agent: &str) -> bool {
+            agent == "claude"
+        }
+        fn resolve_acp_launch_spec(
+            &self,
+            _: &AgentConfigRecord,
+            cwd: &Path,
+            _: Vec<lody_ports::McpServerMount>,
+        ) -> PortResult<AcpSpawnSpec> {
+            Ok(AcpSpawnSpec {
+                adapter_id: "claude".to_string(),
+                command: PathBuf::from("true"),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+                cwd: cwd.to_path_buf(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: None,
+            })
+        }
+        fn ensure_installed(&self, _: &str, _: &str) -> PortResult<InstalledArtifact> {
+            Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+        }
+        fn authenticate_acp(
+            &self,
+            config: Option<&AgentConfigRecord>,
+            request: &AcpAuthenticateRequest,
+            _: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
+        ) -> PortResult<AcpAuthenticateOutcome> {
+            *self.seen_claude_config_dir.lock() =
+                config.and_then(|c| c.env.get("CLAUDE_CONFIG_DIR")).cloned();
+            Ok(AcpAuthenticateOutcome {
+                request_id: request.request_id.clone(),
+                agent_type: "claude".to_string(),
+                success: true,
+                disposition: "authenticated".to_string(),
+                auth_methods: None,
+                auth_required: Some(false),
+                capabilities_refreshed: None,
+                error: None,
+            })
+        }
+        fn probe_acp_capabilities(
+            &self,
+            cfg: &AgentConfigRecord,
+            _: bool,
+            _: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+        ) -> PortResult<AcpCapabilityRefreshOutcome> {
+            Ok(AcpCapabilityRefreshOutcome {
+                config_id: cfg.id.clone(),
+                cli_type: "builtin".to_string(),
+                agent_type: "claude".to_string(),
+                success: true,
+                auth_required: false,
+                auth_methods: Vec::new(),
+                modes: Vec::new(),
+                models: Vec::new(),
+                config_options: Vec::new(),
+                observed_model_config_options: BTreeMap::new(),
+                available_commands: Vec::new(),
+                session_fork: false,
+                acknowledged_steer: false,
+                session_title: false,
+                goal_actions: Vec::new(),
+                source_version: "1".to_string(),
+                error: None,
+            })
+        }
+    }
+
+    struct DummyAcp;
+    impl AcpLauncherPort for DummyAcp {
+        fn max_concurrent_starts(&self) -> usize {
+            1
+        }
+        fn launch_session(
+            &self,
+            _: &AcpSpawnSpec,
+            _: Arc<dyn lody_ports::AcpEventSink>,
+        ) -> PortResult<Box<dyn AcpSessionPort>> {
+            Err(PortError::new(PortErrorKind::Unavailable, "noop"))
+        }
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let data_dir = tmp.path().join("data");
+    let ws = WorkspaceId("ws-ordinary".to_string());
+    let mid = MachineId("m1".to_string());
+    let profile_id = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+
+    let hub = LoroEngineHub::open_dir(tmp.path().join("engine").as_path(), mid.clone())
+        .expect("open hub");
+    let saved_res = hub
+        .control_machine_agents_with_capabilities(
+            &ws,
+            json!({
+                "action": "save",
+                "expectedRevision": null,
+                "operationId": "00000000-0000-4000-8000-000000000001",
+                "config": {
+                    "id": "cfg-rpc-auth",
+                    "machineId": mid.0,
+                    "name": "Claude Bound RPC",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {},
+                    "accountProfile": { "mode": "oauth", "profileId": profile_id }
+                },
+                "_now": 1700000000000u64
+            }),
+            &["machineAgentConfig"],
+        )
+        .expect("save provider");
+    assert_eq!(saved_res["ok"], true, "save provider failed: {saved_res}");
+
+    let artifacts = Arc::new(FakeAuthArtifacts {
+        seen_claude_config_dir: Mutex::new(None),
+    });
+    let deps = crate::DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+        automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+        automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::clone(&artifacts) as Arc<dyn ArtifactRegistryPort>,
+        acp: Arc::new(DummyAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: None,
+        clock: Arc::new(crate::SystemClock::new()),
+        ids: Arc::new(crate::SystemIdGenerator::new()),
+        storage_lease: None,
+    };
+    let mut rt = crate::DaemonRuntime::new(deps).with_data_plane(hub as Arc<dyn DataPlaneSyncPort>);
+    rt.project_catalog_data_dir = Some(data_dir.clone());
+
+    let host_env = BTreeMap::from([
+        ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+        (
+            "HOME".to_string(),
+            tmp.path().to_string_lossy().into_owned(),
+        ),
+    ]);
+    let resp = rt
+        .provider_rpc(
+            &ws,
+            "machine/acp-authenticate",
+            &json!({
+                "requestId": "req-1",
+                "action": "start",
+                "configId": "cfg-rpc-auth"
+            }),
+            &host_env,
+            &|_| {},
+            &|_| {},
+        )
+        .expect("rpc authenticate must succeed for bound provider with host env");
+    assert_eq!(resp["disposition"], "authenticated");
+    assert_eq!(resp["capabilitiesRefreshed"], true);
+    let seen_dir = artifacts
+        .seen_claude_config_dir
+        .lock()
+        .clone()
+        .expect("authenticate_acp must receive CLAUDE_CONFIG_DIR");
+    assert!(
+        seen_dir.contains(profile_id),
+        "CLAUDE_CONFIG_DIR must point to bound profile: {seen_dir}"
+    );
+}

@@ -616,6 +616,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             crate::session_fork::launch_pending_fork_port(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 fork,
@@ -628,6 +629,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             launch_loro_acp_session_port_with_policy(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 resume_owned.clone(),
@@ -699,6 +701,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             let fresh_port = launch_loro_acp_session_port_with_policy(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts,
                 None,
@@ -758,6 +761,7 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub workspace_id: WorkspaceId,
     pub session_id: String,
     pub cfg: lody_ports::AgentConfigRecord,
+    pub managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     pub meta: LoroMetaSessionInfo,
     pub turn_id: String,
     pub switching_agent: bool,
@@ -796,6 +800,7 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 workspace_id: &args.workspace_id,
                 session_id: &args.session_id,
                 cfg: &args.cfg,
+                managed_profile: args.managed_profile.as_ref(),
                 cwd: &args.cwd,
                 fingerprint: &args.fingerprint,
                 external_mcp_mounts: &args.external_mcp_mounts,

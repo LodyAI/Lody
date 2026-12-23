@@ -132,6 +132,7 @@ pub(crate) struct SessionSlot {
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
+    pub frozen_account_profile_id: Option<String>,
 }
 
 impl SessionSlot {
@@ -176,6 +177,7 @@ impl SessionSlot {
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
+            frozen_account_profile_id: None,
         }
     }
 
@@ -1297,6 +1299,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
 pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
+    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
@@ -1305,18 +1308,24 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     strict_resume: bool,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
-        let mut spec = deps
-            .artifacts
-            .resolve_acp_launch_spec(&cfg_owned, &cwd_owned, mcp_mounts)?;
-        let host_env = (deps.agent_env_builder)(&spec.command);
-        spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg_owned, host_env, spec.env);
-        spec.resume_session_id = resume_owned;
-        spec.session_config = session_config;
-        if strict_resume {
-            deps.acp.launch_session_strict_resume(&spec, sink_for_spawn)
-        } else {
-            deps.acp.launch_session(&spec, sink_for_spawn)
-        }
+        crate::managed_profile::launch_acp_session_with_profile(
+            &deps,
+            &cfg_owned,
+            &cwd_owned,
+            mcp_mounts,
+            managed_profile.as_ref(),
+            |spec| {
+                spec.resume_session_id = resume_owned;
+                spec.session_config = session_config;
+            },
+            |spec| {
+                if strict_resume {
+                    deps.acp.launch_session_strict_resume(spec, sink_for_spawn)
+                } else {
+                    deps.acp.launch_session(spec, sink_for_spawn)
+                }
+            },
+        )
     })
     .await
     .map_err(|e| PortError::new(PortErrorKind::Internal, format!("{e}")))??;
@@ -1480,6 +1489,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub workspace_id: &'a WorkspaceId,
     pub session_id: &'a str,
     pub cfg: &'a AgentConfigRecord,
+    pub managed_profile: Option<&'a crate::managed_profile::ResolvedAgentProfile>,
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],

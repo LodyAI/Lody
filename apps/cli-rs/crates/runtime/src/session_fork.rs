@@ -250,9 +250,11 @@ pub(crate) fn pending_fork_replays_on_failure(
 
 /// Launches the target's agent with native `session/fork`, mirroring
 /// `launch_loro_acp_session_port_with_policy` for the fresh/resume paths.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn launch_pending_fork_port(
     deps: Arc<crate::DaemonDependencies>,
     cfg: lody_ports::AgentConfigRecord,
+    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     cwd: std::path::PathBuf,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
     fork: AcpForkRequest,
@@ -260,14 +262,18 @@ pub(crate) async fn launch_pending_fork_port(
     sink: Arc<dyn lody_ports::AcpEventSink>,
 ) -> PortResult<Arc<dyn lody_ports::AcpSessionPort>> {
     let launched = tokio::task::spawn_blocking(move || {
-        let mut spec = deps
-            .artifacts
-            .resolve_acp_launch_spec(&cfg, &cwd, mcp_mounts)?;
-        let host_env = (deps.agent_env_builder)(&spec.command);
-        spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, host_env, spec.env);
-        spec.resume_session_id = None;
-        spec.session_config = session_config;
-        deps.acp.launch_session_fork(&spec, &fork, sink)
+        crate::managed_profile::launch_acp_session_with_profile(
+            &deps,
+            &cfg,
+            &cwd,
+            mcp_mounts,
+            managed_profile.as_ref(),
+            |spec| {
+                spec.resume_session_id = None;
+                spec.session_config = session_config;
+            },
+            |spec| deps.acp.launch_session_fork(spec, &fork, sink),
+        )
     })
     .await
     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
