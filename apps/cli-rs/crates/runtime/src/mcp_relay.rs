@@ -1042,9 +1042,9 @@ mod tests {
             "rotating refresh token must be exchanged exactly once across concurrent callers"
         );
 
-        // Save failure on refresh must be reported (not swallowed).
+        // Save failure on refresh must be reported (not swallowed). Root ignores directory modes.
         #[cfg(unix)]
-        {
+        if !rustix::process::geteuid().is_root() {
             use std::os::unix::fs::PermissionsExt;
             let vault_dir = dir
                 .path()

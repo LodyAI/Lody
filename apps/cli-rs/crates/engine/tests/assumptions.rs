@@ -1973,6 +1973,15 @@ fn machine_owned_agent_survives_reopen_without_publishing_launch_secrets() {
     });
     let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
     let hub = open();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     let claim = json!({"action":"_claim_provider_request","id":"auth","expiresAt":123,"_now":1});
     assert_eq!(
         hub.control_machine_agents(&ws, claim.clone()).unwrap(),
@@ -2034,6 +2043,15 @@ fn machine_owned_agent_setup_survives_restart_and_rejects_stale_publication() {
     let mid = MachineId("agent-host".into());
     let open = || LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
     let hub = open();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     let save = json!({"action":"save","setup":true,"expectedRevision":null,
         "config":{"id":"a","machineId":"agent-host","name":"Test","agentType":"deepseek","cliType":"builtin",
         "env":{"DEEPSEEK_BASE_URL":"https://example.org/v1","PRIVATE_BASE_URL":"https://example.org/?private=1","API_KEY":"synthetic"}}});
