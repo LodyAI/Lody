@@ -283,28 +283,53 @@ fn restore_missing_files(path: &Path) -> PortResult<()> {
 }
 
 pub(super) fn link_member(group_dir: &Path, dir: &str, target: &Path) -> PortResult<()> {
+    reconcile_member_link(group_dir, dir, target, false).map(|_| ())
+}
+
+/// Reconciles a non-Git project-group member link, matching TS `reconcileProjectMemberLink`.
+/// When `additional` is `true`, no new symlink is created, but an already-correct symlink
+/// (for a sibling tab whose Provider lacks `additionalDirectories`) is retained.
+pub(super) fn reconcile_member_link(
+    group_dir: &Path,
+    dir: &str,
+    target: &Path,
+    additional: bool,
+) -> PortResult<bool> {
     if !is_segment(dir) {
         return Err(invalid("Invalid project group member directory"));
     }
     let target =
         fs::canonicalize(target).map_err(io("Project group member directory is unavailable"))?;
+    if !target.is_dir() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Project group member is not a directory",
+        ));
+    }
     let link = group_dir.join(dir);
     match fs::symlink_metadata(&link) {
         Ok(meta) if !meta.is_symlink() => {
+            if additional {
+                return Ok(false);
+            }
             return Err(conflict(
                 "Project group member directory conflicts with a real entry",
             ));
         }
-        Ok(_) if fs::canonicalize(&link).is_ok_and(|current| current == target) => return Ok(()),
+        Ok(_) if fs::canonicalize(&link).is_ok_and(|current| current == target) => return Ok(true),
         Ok(_) => fs::remove_file(&link).map_err(io("Project group link could not be replaced"))?,
         Err(err) if err.kind() == ErrorKind::NotFound => {}
         Err(err) => return Err(io("Project group link is unavailable")(err)),
+    }
+    if additional {
+        return Ok(false);
     }
     #[cfg(unix)]
     let linked = std::os::unix::fs::symlink(&target, &link);
     #[cfg(windows)]
     let linked = std::os::windows::fs::symlink_dir(&target, &link);
-    linked.map_err(io("Project group link could not be created"))
+    linked.map_err(io("Project group link could not be created"))?;
+    Ok(true)
 }
 
 /// Resolves a chosen base to the ref to record and the commit to start from.

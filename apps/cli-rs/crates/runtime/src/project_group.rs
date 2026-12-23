@@ -8,9 +8,10 @@ use crate::DaemonDependencies;
 use crate::loro_workdir::{authorize_github_checkout, github_checkout_environment};
 use crate::worktree_setup::{ProjectGroupSetupMember, ProjectGroupSetupPlan, ScriptProject};
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LocalProjectId, LoroMetaSessionInfo, PortError,
-    PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
-    ProjectGroupSource, ProjectGroupSubmoduleTarget, ProjectGroupWorktree, SessionId, WorkspaceId,
+    AcpAdditionalDirectoriesResolver, DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LocalProjectId,
+    LoroMetaSessionInfo, PortError, PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot,
+    ProjectGroupMemberState, ProjectGroupSource, ProjectGroupSubmoduleTarget, ProjectGroupWorktree,
+    SessionId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde::{Deserialize, Serialize};
@@ -421,6 +422,116 @@ struct Group {
     session_id: SessionId,
 }
 
+enum MaterializedMember {
+    Directory { linked: bool },
+    Worktree(ProjectGroupWorktree),
+}
+
+/// Builds an ACP startup callback that reconciles non-Git project-group directory members
+/// once `sessionCapabilities.additionalDirectories` is negotiated, returning the extra
+/// directory paths to pass to the Agent when supported.
+pub(crate) fn additional_directories_resolver(
+    deps: &Arc<DaemonDependencies>,
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    group_dir: &Path,
+) -> Option<AcpAdditionalDirectoriesResolver> {
+    let fields = data_plane
+        .read_session_meta_fields_map(workspace_id, session_id)
+        .ok()??;
+    let owner_sid = fields
+        .get("parentSessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_id)
+        .to_owned();
+    let owner_fields = if owner_sid == session_id {
+        fields
+    } else {
+        data_plane
+            .read_session_meta_fields_map(workspace_id, &owner_sid)
+            .ok()??
+    };
+    let run = ProjectRun::from_fields(&owner_fields).ok()??;
+    if !run.members.values().any(|m| !m.is_git()) {
+        return None;
+    }
+
+    let deps = Arc::clone(deps);
+    let dp = Arc::clone(data_plane);
+    let ws = workspace_id.clone();
+    let group_dir = group_dir.to_path_buf();
+    Some(AcpAdditionalDirectoriesResolver::new(move |supported| {
+        let Some(fresh_fields) = dp.read_session_meta_fields_map(&ws, &owner_sid)? else {
+            return Ok(Vec::new());
+        };
+        let Some(mut run) = ProjectRun::from_fields(&fresh_fields)? else {
+            return Ok(Vec::new());
+        };
+        let mut dirs = Vec::new();
+        let mut changed = false;
+        for member in run.members.values_mut() {
+            if member.is_git() {
+                continue;
+            }
+            let MemberSource::Local {
+                machine_id,
+                local_project_id,
+                ..
+            } = &member.src
+            else {
+                continue;
+            };
+            if machine_id != &deps.machine_id.0 {
+                continue;
+            }
+            let root = dp
+                .read_local_project_root(&ws, &deps.machine_id.0, local_project_id)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    crate::project_ops::get_session_project(
+                        &deps,
+                        &ws,
+                        &LocalProjectId(local_project_id.clone()),
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|p| p.root_path)
+                });
+            let Some(root) = root else {
+                continue;
+            };
+            let canonical = std::fs::canonicalize(&root)
+                .map_err(|_| unavailable("Project group directory member is unavailable"))?;
+            let linked = deps.worktree.reconcile_project_group_member_link(
+                &group_dir,
+                &member.path,
+                &canonical,
+                supported,
+            )?;
+            let next_access = if linked {
+                MemberAccess::Link
+            } else {
+                MemberAccess::Additional
+            };
+            if member.access != Some(next_access) {
+                member.access = Some(next_access);
+                changed = true;
+            }
+            if supported {
+                dirs.push(canonical.to_string_lossy().into_owned());
+            }
+        }
+        if changed {
+            dp.update_loro_session_meta_fields(&ws, &owner_sid, &run.meta_patch()?)?;
+        }
+        Ok(if supported { dirs } else { Vec::new() })
+    }))
+}
+
 impl Group {
     async fn materialize(&self) -> PortResult<ResolvedProjectGroupWorkdir> {
         // Read again: the previous holder of the lock may have finished the work.
@@ -494,8 +605,8 @@ impl Group {
                 running.spawn_blocking(move || {
                     let created = match target {
                         MemberTarget::Directory(target) => port
-                            .link_project_group_member(&dir, &member.path, &target)
-                            .map(|()| None),
+                            .reconcile_project_group_member_link(&dir, &member.path, &target, true)
+                            .map(|linked| MaterializedMember::Directory { linked }),
                         MemberTarget::Repository {
                             source,
                             expected_url,
@@ -522,7 +633,7 @@ impl Group {
                                     now_ms,
                                 },
                             )
-                            .map(Some)
+                            .map(MaterializedMember::Worktree)
                         }
                     };
                     (id, member.path, parent_key, created)
@@ -543,7 +654,7 @@ impl Group {
             match created {
                 Ok(worktree) => {
                     pending.remove(&id);
-                    if let Some(wt) = &worktree {
+                    if let MaterializedMember::Worktree(wt) = &worktree {
                         if !wt.existed {
                             newly_created.insert(id.clone());
                         }
@@ -589,9 +700,7 @@ impl Group {
                     && member.base != DEFAULT_BASE
                     && member.base != SUBMODULE_BASE
             }
-            // The TypeScript daemon hands "additional" directories to the agent directly.
-            // This one reaches them through the link.
-            Some(MemberAccess::Link) => true,
+            Some(MemberAccess::Link | MemberAccess::Additional) => true,
             _ => false,
         });
         if !created {
@@ -611,11 +720,13 @@ impl Group {
                 },
             ) = (member.is_git(), &member.src)
             {
-                let link = async {
-                    let target = self.local_root(local_project_id).await?;
-                    blocking(move || port.link_project_group_member(&dir, &path, &target)).await
-                };
-                link.await.log_warn_if_err("project_group.repair_link");
+                if member.access == Some(MemberAccess::Link) {
+                    let link = async {
+                        let target = self.local_root(local_project_id).await?;
+                        blocking(move || port.link_project_group_member(&dir, &path, &target)).await
+                    };
+                    link.await.log_warn_if_err("project_group.repair_link");
+                }
                 continue;
             }
             let state = blocking(move || port.inspect_project_group_member(&dir, &path)).await?;
@@ -952,21 +1063,28 @@ fn build_setup_plan(
     }
 }
 
-fn record_member(member: &mut ProjectRunMember, worktree: Option<ProjectGroupWorktree>) {
-    let Some(worktree) = worktree else {
-        member.access = Some(MemberAccess::Link);
-        member.branch = None;
-        member.repo_full_name = None;
-        for observation in ["dirty", "unpushed", "diff"] {
-            member.extra.remove(observation);
+fn record_member(member: &mut ProjectRunMember, materialized: MaterializedMember) {
+    match materialized {
+        MaterializedMember::Directory { linked } => {
+            member.access = Some(if linked {
+                MemberAccess::Link
+            } else {
+                MemberAccess::Additional
+            });
+            member.branch = None;
+            member.repo_full_name = None;
+            for observation in ["dirty", "unpushed", "diff"] {
+                member.extra.remove(observation);
+            }
         }
-        return;
-    };
-    member.access = Some(MemberAccess::Worktree);
-    if worktree.branch.is_some() {
-        member.branch = worktree.branch;
-    }
-    if let Some(base) = worktree.base {
-        member.base = base;
+        MaterializedMember::Worktree(worktree) => {
+            member.access = Some(MemberAccess::Worktree);
+            if worktree.branch.is_some() {
+                member.branch = worktree.branch;
+            }
+            if let Some(base) = worktree.base {
+                member.base = base;
+            }
+        }
     }
 }

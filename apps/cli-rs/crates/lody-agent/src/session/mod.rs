@@ -2424,6 +2424,7 @@ rl.on("line", (line) => {{
                     model_id: Some("kimi-a".to_string()),
                     mode_id: Some("auto".to_string()),
                     config_option_values: startup_extra,
+                    resolve_additional_directories: None,
                 }),
             },
             Arc::new(ChanSink(tx)),
@@ -2679,5 +2680,119 @@ rl.on('line', (line) => {{
             "2"
         );
         drop(session.terminate());
+    }
+
+    #[test]
+    fn handshake_passes_additional_directories_only_when_agent_advertises_capability() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_file = dir.path().join("session-new.json");
+        let script_path = dir.path().join("fake-add-dir-acp.mjs");
+        let script = format!(
+            r#"
+import fs from 'node:fs';
+import readline from 'node:readline';
+const logFile = {log};
+const advertise = process.env.ADVERTISE_ADD_DIRS === '1';
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on('line', (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    const sessionCapabilities = advertise ? {{ additionalDirectories: {{}} }} : {{}};
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{ protocolVersion: 1, agentCapabilities: {{ sessionCapabilities }} }}
+    }}) + '\n');
+  }} else if (msg.method === 'session/new') {{
+    fs.writeFileSync(logFile, JSON.stringify(msg.params));
+    process.stdout.write(JSON.stringify({{
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {{ sessionId: 'sess-add-dir' }}
+    }}) + '\n');
+  }}
+}});
+"#,
+            log = serde_json::to_string(&log_file.to_string_lossy().to_string()).expect("json")
+        );
+        std::fs::write(&script_path, script).expect("write script");
+
+        struct NoopSink;
+        impl AcpEventSink for NoopSink {
+            fn on_acp_event(&self, _: AcpInboundEvent) {}
+        }
+
+        // Case 1: Agent advertises `sessionCapabilities.additionalDirectories`.
+        let saw_supported = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_clone = Arc::clone(&saw_supported);
+        let session = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "fake".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().to_string()],
+                cwd: dir.path().to_path_buf(),
+                env: std::collections::BTreeMap::from([(
+                    "ADVERTISE_ADD_DIRS".to_string(),
+                    "1".to_string(),
+                )]),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: Some(lody_ports::AcpSessionStartupConfig {
+                    resolve_additional_directories: Some(
+                        lody_ports::AcpAdditionalDirectoriesResolver::new(move |supported| {
+                            saw_clone.store(supported, std::sync::atomic::Ordering::SeqCst);
+                            Ok(if supported {
+                                vec!["/tmp/extra-notes".to_string()]
+                            } else {
+                                Vec::new()
+                            })
+                        }),
+                    ),
+                    ..Default::default()
+                }),
+            },
+            Arc::new(NoopSink),
+            Duration::from_secs(10),
+        )
+        .expect("spawn with additionalDirectories");
+        drop(session.terminate());
+        assert!(saw_supported.load(std::sync::atomic::Ordering::SeqCst));
+        let params: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&log_file).expect("read log"))
+                .expect("parse params");
+        assert_eq!(params["additionalDirectories"], json!(["/tmp/extra-notes"]));
+
+        // Case 2: Agent does NOT advertise `additionalDirectories`.
+        let saw_unsupported = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let saw_clone = Arc::clone(&saw_unsupported);
+        let session2 = StdioAcpSession::spawn(
+            &AcpSpawnSpec {
+                adapter_id: "fake".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().to_string()],
+                cwd: dir.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: Some(lody_ports::AcpSessionStartupConfig {
+                    resolve_additional_directories: Some(
+                        lody_ports::AcpAdditionalDirectoriesResolver::new(move |supported| {
+                            saw_clone.store(supported, std::sync::atomic::Ordering::SeqCst);
+                            Ok(Vec::new())
+                        }),
+                    ),
+                    ..Default::default()
+                }),
+            },
+            Arc::new(NoopSink),
+            Duration::from_secs(10),
+        )
+        .expect("spawn without additionalDirectories");
+        drop(session2.terminate());
+        assert!(!saw_unsupported.load(std::sync::atomic::Ordering::SeqCst));
+        let params2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&log_file).expect("read log"))
+                .expect("parse params");
+        assert!(params2.get("additionalDirectories").is_none());
     }
 }

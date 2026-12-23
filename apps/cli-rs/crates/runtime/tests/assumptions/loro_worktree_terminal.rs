@@ -54,6 +54,8 @@ struct ScriptedWorkdirAcpState {
     prompt_seq_tx: watch::Sender<u64>,
     cancel_count: std::sync::atomic::AtomicUsize,
     hold_queue: Mutex<std::collections::VecDeque<tokio::sync::oneshot::Receiver<()>>>,
+    supports_additional_directories: std::sync::atomic::AtomicBool,
+    additional_directories: Mutex<Vec<Vec<String>>>,
 }
 
 impl Default for ScriptedWorkdirAcpState {
@@ -65,6 +67,8 @@ impl Default for ScriptedWorkdirAcpState {
             prompt_seq_tx: watch::channel(0).0,
             cancel_count: std::sync::atomic::AtomicUsize::new(0),
             hold_queue: Mutex::new(std::collections::VecDeque::new()),
+            supports_additional_directories: std::sync::atomic::AtomicBool::new(false),
+            additional_directories: Mutex::new(Vec::new()),
         }
     }
 }
@@ -192,6 +196,22 @@ impl AcpLauncherPort for ScriptedWorkdirAcpLauncher {
     ) -> PortResult<Box<dyn AcpSessionPort>> {
         if let Some(title_session) = maybe_launch_test_title_session(spec, &sink) {
             return Ok(title_session);
+        }
+        if let Some(resolver) = spec
+            .session_config
+            .as_ref()
+            .and_then(|c| c.resolve_additional_directories.as_ref())
+        {
+            let supported = self
+                .state
+                .supports_additional_directories
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let dirs = resolver.resolve(supported)?;
+            self.state
+                .additional_directories
+                .lock()
+                .expect("additional_directories")
+                .push(dirs);
         }
         self.state
             .spawn_cwds

@@ -487,3 +487,57 @@ async fn project_group_materializes_and_diffs_git_submodule_member() {
     assert_eq!(run_git(&sub_dir, &["branch", "--show-current"]), branch);
     second.runtime.shutdown().await;
 }
+
+/// Plain folder members are passed to the Agent via `additionalDirectories` without creating
+/// a symlink when the Agent advertises `sessionCapabilities.additionalDirectories`, and fall
+/// back to a symlink (`access: "link"`) when it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_group_passes_plain_folder_as_additional_directory_when_agent_supports_it() {
+    let fx = Fixture::new();
+    let (_web_root, web) = fx.repository("web");
+    let notes_root = fx.temp.path().join("notes");
+    std::fs::create_dir_all(&notes_root).expect("notes");
+    std::fs::write(notes_root.join("todo.md"), "todo\n").expect("note");
+    let canonical_notes = std::fs::canonicalize(&notes_root).expect("canonical notes");
+    let notes = fx.register("notes", &notes_root);
+    fx.create_session(json!({
+        "web": local_member(0, "web", &web),
+        "notes": local_member(1, "notes", &notes),
+    }));
+
+    let started = fx.start();
+    started
+        .acp
+        .supports_additional_directories
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(fx.send(&started.runtime, "turn-1").await, "handled");
+
+    let dir = fx.group_dir();
+    assert!(
+        !dir.join("notes").exists() && std::fs::symlink_metadata(dir.join("notes")).is_err(),
+        "plain folder must not be symlinked when agent supports additionalDirectories"
+    );
+    let meta = fx.meta();
+    assert_eq!(
+        meta["projectRun"]["members"]["notes"]["access"],
+        "additional"
+    );
+    let passed = started
+        .acp
+        .additional_directories
+        .lock()
+        .expect("additional_directories")
+        .clone();
+    assert_eq!(
+        passed,
+        vec![vec![canonical_notes.to_string_lossy().into_owned()]]
+    );
+    let prompt = started.acp.prompts.lock().expect("prompts")[0].clone();
+    assert!(
+        prompt.contains(
+            "access additional; additional directory member:notes supplied to the Provider"
+        ),
+        "{prompt}"
+    );
+    started.runtime.shutdown().await;
+}

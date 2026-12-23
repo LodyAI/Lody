@@ -2220,6 +2220,7 @@ pub(crate) fn session_startup_config_from_turn(
         model_id,
         mode_id,
         config_option_values,
+        resolve_additional_directories: None,
     })
 }
 

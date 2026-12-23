@@ -611,6 +611,27 @@ pub(crate) async fn spawn_or_resume_acp_agent(
         None
     };
 
+    let session_config = {
+        let resolver = crate::project_group::additional_directories_resolver(
+            req.deps,
+            &sink.data_plane,
+            req.workspace_id,
+            req.session_id,
+            req.cwd,
+        );
+        match (req.session_config.clone(), resolver) {
+            (Some(mut cfg), Some(resolver)) => {
+                cfg.resolve_additional_directories = Some(resolver);
+                Some(cfg)
+            }
+            (None, Some(resolver)) => Some(lody_ports::AcpSessionStartupConfig {
+                resolve_additional_directories: Some(resolver),
+                ..Default::default()
+            }),
+            (cfg, None) => cfg,
+        }
+    };
+
     let first_attempt = match pending_fork {
         Some(fork) => {
             crate::session_fork::launch_pending_fork_port(
@@ -620,7 +641,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 fork,
-                req.session_config.clone(),
+                session_config.clone(),
                 acp_sink,
                 req.gitlab_config_entries.to_vec(),
             )
@@ -634,7 +655,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 resume_owned.clone(),
-                req.session_config.clone(),
+                session_config.clone(),
                 acp_sink,
                 !switching_agent && resume_owned.is_some(),
                 req.gitlab_config_entries.to_vec(),
@@ -707,7 +728,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
                 req.cwd.to_path_buf(),
                 mcp_mounts,
                 None,
-                req.session_config.clone(),
+                session_config,
                 fresh_sink,
                 false,
                 req.gitlab_config_entries.to_vec(),

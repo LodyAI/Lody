@@ -512,6 +512,38 @@ pub struct CustomCommandSpec {
     pub args: Vec<String>,
 }
 
+/// Callback invoked after ACP `initialize` once `sessionCapabilities.additionalDirectories`
+/// is known, reconciling project-group directory members and returning extra directory paths
+/// to pass on `session/new`, `session/resume`, and `session/load`.
+#[derive(Clone)]
+pub struct AcpAdditionalDirectoriesResolver(
+    Arc<dyn Fn(bool) -> PortResult<Vec<String>> + Send + Sync>,
+);
+
+impl AcpAdditionalDirectoriesResolver {
+    pub fn new(resolver: impl Fn(bool) -> PortResult<Vec<String>> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(resolver))
+    }
+
+    pub fn resolve(&self, supported: bool) -> PortResult<Vec<String>> {
+        (self.0)(supported)
+    }
+}
+
+impl std::fmt::Debug for AcpAdditionalDirectoriesResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AcpAdditionalDirectoriesResolver(..)")
+    }
+}
+
+impl PartialEq for AcpAdditionalDirectoriesResolver {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for AcpAdditionalDirectoriesResolver {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpSessionStartupConfig {
@@ -521,6 +553,8 @@ pub struct AcpSessionStartupConfig {
     pub mode_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config_option_values: BTreeMap<String, Value>,
+    #[serde(skip)]
+    pub resolve_additional_directories: Option<AcpAdditionalDirectoriesResolver>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1266,6 +1300,23 @@ pub trait WorktreePort: Send + Sync {
         _target: &Path,
     ) -> PortResult<()> {
         Err(PortError::capability_unavailable("multiRepoProject"))
+    }
+    /// Reconciles a non-Git project-group member directory link. Returns `true` when the
+    /// member is reachable through a symlink in `group_dir`, or `false` when it should be
+    /// passed as an additional directory instead.
+    fn reconcile_project_group_member_link(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+        additional: bool,
+    ) -> PortResult<bool> {
+        if additional {
+            Ok(false)
+        } else {
+            self.link_project_group_member(group_dir, dir, target)?;
+            Ok(true)
+        }
     }
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()>;
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
