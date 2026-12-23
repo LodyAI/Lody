@@ -194,5 +194,5 @@ async fn a_provider_with_its_own_account_never_lists_the_default_accounts_conver
     let error = request(&fx, "sync-history", json!({ "provider": provider }))
         .await
         .expect_err("refused");
-    assert!(error.message().contains("its own account"), "{error:?}");
+    assert!(error.message().contains("accountProfile"), "{error:?}");
 }
