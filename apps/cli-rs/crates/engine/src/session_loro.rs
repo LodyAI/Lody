@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
+mod backfill;
+
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
 pub(crate) fn json_to_loro_value(val: &Value) -> LoroValue {
@@ -1125,6 +1127,92 @@ fn mutate_roost_session_entries_locked(
             )?;
             Ok(updated.then(|| "matched".to_string()))
         }
+        LoroSessionDocMutation::FlipLocalFileToR2 {
+            file_id,
+            relay_file_id,
+            machine_id,
+            encryption,
+        } => {
+            let entries = roost_read_stored_entries(hub, workspace_id, session_id)?;
+            let mut flipped = false;
+            for stored in &entries {
+                let Some(entry_id) = stored.entry.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut probe = stored.entry.clone();
+                if backfill::flip_local_file_in_entry(
+                    &mut probe,
+                    file_id,
+                    relay_file_id,
+                    machine_id,
+                    encryption.as_ref(),
+                ) && roost_update_entry_by_id_locked(
+                    hub,
+                    workspace_id,
+                    session_id,
+                    entry_id,
+                    |found| {
+                        backfill::flip_local_file_in_entry(
+                            found,
+                            file_id,
+                            relay_file_id,
+                            machine_id,
+                            encryption.as_ref(),
+                        )
+                    },
+                    doc_guard,
+                )? {
+                    flipped = true;
+                }
+            }
+            Ok(flipped.then(|| "flipped".to_string()))
+        }
+        LoroSessionDocMutation::PromoteLocalImageToR2 {
+            local_image_id,
+            machine_id,
+            image_id,
+            size_bytes,
+            width,
+            height,
+        } => {
+            let entries = roost_read_stored_entries(hub, workspace_id, session_id)?;
+            let mut promoted = false;
+            for stored in &entries {
+                let Some(entry_id) = stored.entry.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mut probe = stored.entry.clone();
+                if backfill::promote_local_image_in_entry(
+                    &mut probe,
+                    local_image_id,
+                    machine_id,
+                    image_id,
+                    *size_bytes,
+                    *width,
+                    *height,
+                ) && roost_update_entry_by_id_locked(
+                    hub,
+                    workspace_id,
+                    session_id,
+                    entry_id,
+                    |found| {
+                        backfill::promote_local_image_in_entry(
+                            found,
+                            local_image_id,
+                            machine_id,
+                            image_id,
+                            *size_bytes,
+                            *width,
+                            *height,
+                        )
+                    },
+                    doc_guard,
+                )? {
+                    promoted = true;
+                }
+            }
+            Ok(promoted.then(|| "promoted".to_string()))
+        }
         LoroSessionDocMutation::UpsertAssistantToolCall {
             assistant_id,
             tool_call_id,
@@ -1762,6 +1850,43 @@ pub(crate) fn mutate_loro_session_doc(
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                 }
                 returned_id = Some("matched".to_string());
+            }
+        }
+        LoroSessionDocMutation::FlipLocalFileToR2 {
+            file_id,
+            relay_file_id,
+            machine_id,
+            encryption,
+        } => {
+            if backfill::flip_local_file_in_loro_history(
+                &history,
+                file_id,
+                relay_file_id,
+                machine_id,
+                encryption.as_ref(),
+            )? {
+                returned_id = Some("flipped".to_string());
+            }
+        }
+        LoroSessionDocMutation::PromoteLocalImageToR2 {
+            local_image_id,
+            machine_id,
+            image_id,
+            size_bytes,
+            width,
+            height,
+        } => {
+            if backfill::promote_local_image_in_loro_doc(
+                &doc,
+                &history,
+                local_image_id,
+                machine_id,
+                image_id,
+                *size_bytes,
+                *width,
+                *height,
+            )? {
+                returned_id = Some("promoted".to_string());
             }
         }
         LoroSessionDocMutation::UpsertAssistantToolCall {

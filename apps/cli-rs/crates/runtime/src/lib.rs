@@ -6,6 +6,7 @@ mod acp_resume_handover;
 pub mod actor;
 mod agent_switch_handover;
 mod app_service;
+mod attachment_backfill;
 mod attachments;
 pub(crate) mod automation_dispatch;
 pub mod automation_runner;
@@ -231,6 +232,7 @@ pub struct DaemonRuntime {
     machine_monitor: Arc<machine_monitor::HostMachineMonitorSampler>,
     roost_history: Arc<roost_history::RoostHistoryService>,
     attachments: Arc<attachments::LocalSessionAttachmentStore>,
+    attachment_backfill: Arc<attachment_backfill::AttachmentBackfillCoordinator>,
     project_catalog_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
@@ -364,6 +366,7 @@ impl DaemonRuntime {
             machine_monitor,
             roost_history,
             attachments,
+            attachment_backfill: Arc::new(attachment_backfill::AttachmentBackfillCoordinator::new()),
             project_catalog_data_dir: None,
             workspace_bundle,
             data_plane: None,
@@ -729,7 +732,53 @@ impl DaemonRuntime {
         self.ensure_workspace_supervisor(workspace_id);
         project_ops::schedule_workspace_project_git_refresh(self, workspace_id);
         crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
+        self.maybe_enable_attachment_backfill(workspace_id);
         Ok(view)
+    }
+
+    pub(crate) fn maybe_enable_attachment_backfill(&self, workspace_id: &WorkspaceId) {
+        if self.remote_sync_handle.read().is_none() || self.root_cancel.is_cancelled() {
+            return;
+        }
+        let Some(data_plane) = self.data_plane.as_ref().cloned() else {
+            return;
+        };
+        let Some(workspace_encrypted) = attachment_backfill::resolve_backfill_encryption_mode(
+            self.deps.engine.read_workspace_security_mode(workspace_id),
+        ) else {
+            return;
+        };
+        let roost_cb = Arc::downgrade(&self.roost_history);
+        let roost_mutated: Arc<RwLock<Option<session_history_sink::RoostMutatedCallback>>> =
+            Arc::new(RwLock::new(Some(Arc::new(move |ws, sid| {
+                if let Some(roost) = roost_cb.upgrade() {
+                    roost.notify_external_change(ws, &SessionId(sid.to_string()));
+                }
+            }))));
+        self.attachment_backfill
+            .enable_workspace(attachment_backfill::BackfillContext {
+                deps: Arc::clone(&self.deps),
+                data_plane,
+                local_e2ee_control: Arc::clone(&self.local_e2ee_control),
+                push_sink: Arc::clone(&self.push_sink_slot),
+                roost_mutated,
+                session_files_root: self.attachments.root_dir().join("session-files"),
+                workspace_id: workspace_id.clone(),
+                workspace_encrypted,
+            });
+    }
+
+    pub(crate) fn enable_attachment_backfill_for_mounted_workspaces(&self) {
+        let workspace_ids: Vec<WorkspaceId> = self
+            .workspaces
+            .read()
+            .list_views()
+            .into_iter()
+            .map(|v| v.workspace_id)
+            .collect();
+        for ws in workspace_ids {
+            self.maybe_enable_attachment_backfill(&ws);
+        }
     }
 
     pub(crate) fn ensure_workspace_supervisor(&self, workspace_id: &WorkspaceId) {
@@ -882,6 +931,7 @@ impl DaemonRuntime {
         workspace_id: &WorkspaceId,
         erase_local_state: bool,
     ) -> PortResult<usize> {
+        self.attachment_backfill.disable_workspace(workspace_id);
         self.store_mirror_sink.unregister_workspace(workspace_id);
         self.e2ee_gateway.invalidate_machine_sharing_cache();
         let disposition = self.workspaces.write().begin_detach(workspace_id);
@@ -2193,6 +2243,7 @@ impl DaemonRuntime {
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.preview_worker.shutdown();
         self.plugin_worker.shutdown();
+        self.attachment_backfill.disable_all();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;

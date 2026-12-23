@@ -1178,6 +1178,29 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         items: Vec<Value>,
     },
+    /// Flips a local-transport `file` block to `r2`, adopting `relay_file_id`,
+    /// removing `machineId`, and attaching optional `encryption` metadata.
+    /// Returns `Some("flipped")` when at least one matching block was updated.
+    FlipLocalFileToR2 {
+        file_id: String,
+        relay_file_id: String,
+        machine_id: String,
+        #[serde(default)]
+        encryption: Option<Value>,
+    },
+    /// Promotes a local-transport `image` block to `r2` across history entries
+    /// and the message queue, updating `imageId`, `transport`, `sizeBytes`, and
+    /// optional `width`/`height`. Returns `Some("promoted")` when updated.
+    PromoteLocalImageToR2 {
+        local_image_id: String,
+        machine_id: String,
+        image_id: String,
+        size_bytes: u64,
+        #[serde(default)]
+        width: Option<u32>,
+        #[serde(default)]
+        height: Option<u32>,
+    },
     UpsertAssistantToolCall {
         assistant_id: String,
         tool_call_id: String,
