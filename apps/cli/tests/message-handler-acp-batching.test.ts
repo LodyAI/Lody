@@ -22,6 +22,15 @@ import type { CloudUsagePort } from '@lody/platform';
 import { LODY_EXTENSION_METHODS, type SessionUsageUpdate } from 'acp-extension-core';
 import type { TurnOutcomeFact } from '@lody/shared/notifications';
 import { MessageHandler } from '../src/lib/message-handler';
+import { captureCli } from '../src/lib/analytics/posthog';
+
+vi.mock('../src/lib/analytics/posthog', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/analytics/posthog')>();
+  return {
+    ...actual,
+    captureCli: vi.fn(actual.captureCli),
+  };
+});
 import { UsageTrackingService } from '../src/lib/usage/usage-tracking-service';
 import { SessionDocument } from '../src/lib/loro/doc';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
@@ -1927,6 +1936,64 @@ describe('MessageHandler ACP batching', () => {
         { type: 'text', text: 'beforeafterlater' },
       ]);
       expect(host.store.get(sessionId).acpUpdateBuffer).toEqual([]);
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('does not emit PostHog telemetry for out-of-turn, finalized-turn, or dropped invalid ACP updates', async () => {
+    const sessionId = 'acp-no-diagnostic-telemetry' as SessionId;
+    const { repo, docs, handler } = await createHandlerHarness([sessionId]);
+    const doc = docs.get(sessionId);
+    if (!doc) throw new Error('Missing synthetic doc');
+    const host = handler as unknown as {
+      store: SessionTransientStore;
+      enqueueACPUpdate(id: SessionId, update: AcpSessionNotification): void;
+      flushACPUpdatesNow(id: SessionId): Promise<void>;
+    };
+    const captureCliMock = vi.mocked(captureCli);
+    captureCliMock.mockClear();
+
+    const text = (value: string): AcpSessionNotification => ({
+      sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: value } },
+    });
+
+    try {
+      // Out-of-turn update with no active or finalized target: dropped silently without PostHog.
+      host.enqueueACPUpdate(sessionId, text('orphan'));
+      expect(host.store.get(sessionId).acpUpdateBuffer).toEqual([]);
+      expect(captureCliMock).not.toHaveBeenCalled();
+
+      // Active turn receives content, flushes, and becomes a finalized_turn target.
+      host.store.beginTurn(sessionId, { turnId: 'turn-1' });
+      host.enqueueACPUpdate(sessionId, text('initial '));
+      await host.flushACPUpdatesNow(sessionId);
+      host.store.markPromptReturned(sessionId, 'turn-1');
+      const target = host.store.getCurrentACPUpdateTarget(sessionId);
+      if (!target) throw new Error('Missing synthetic target');
+      host.store.rememberFinalizedTurnForLateACPUpdates(sessionId, target);
+      host.store.clearTurnState(sessionId);
+
+      // Late update routed to finalized_turn + invalid notification dropped during history filtering.
+      host.enqueueACPUpdate(sessionId, text('late'));
+      host.enqueueACPUpdate(sessionId, {
+        sessionId,
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: 'bad-tool',
+          title: 'Synthetic',
+          kind: 'execute',
+          status: 'in_progress',
+          content: [{ type: 'content', content: { type: 'text', text: 42 } }],
+        },
+      } as unknown as AcpSessionNotification);
+      await host.flushACPUpdatesNow(sessionId);
+
+      expect(readItems((await doc.sessionData.history.readAll())[0])).toEqual([
+        { type: 'text', text: 'initial late' },
+      ]);
+      expect(captureCliMock).not.toHaveBeenCalled();
     } finally {
       await destroyRepoOnRealTimers(repo);
     }
