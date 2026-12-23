@@ -647,3 +647,198 @@ async fn mount_refreshes_workspace_local_project_git_metadata_once_in_background
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(projects.sync_calls.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn dead_gitlab_host_stops_remaining_repo_groups_after_first_network_error() {
+    let tmp = TempDir::new().unwrap();
+    let projects = Arc::new(SyncTrackingProjects::new());
+    let (runtime, hub, _auto, poller_store) = make_runtime(&tmp, projects);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_c = Arc::clone(&hits);
+    let (dead_url, _srv) = spawn_fake_server(move |_m, _p, _a| {
+        hits_c.fetch_add(1, Ordering::SeqCst);
+        (500, vec![], r#"{"message":"boom"}"#.to_owned())
+    })
+    .await;
+    upsert_gitlab_host(&tmp.path().join("data"), &dead_url, Some("tok-dead"));
+
+    let ws = WorkspaceId("ws_dead".to_owned());
+    let sid = SessionId("sess_dead".to_owned());
+    hub.create_loro_session_meta(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([
+            ("machineId".to_owned(), json!("mach_gl")),
+            ("userId".to_owned(), json!("usr_1")),
+            ("isArchived".to_owned(), json!(false)),
+            ("isDeleted".to_owned(), json!(false)),
+            (
+                "pullRequests".to_owned(),
+                json!([
+                    { "url": format!("{dead_url}/org/repo-a/-/merge_requests/1"), "status": "open" },
+                    { "url": format!("{dead_url}/org/repo-b/-/merge_requests/2"), "status": "open" }
+                ]),
+            ),
+        ]),
+    )
+    .unwrap();
+
+    let targets = collect_workspace_gitlab_mr_poll_targets(&runtime, &ws).await;
+    assert_eq!(targets.len(), 2);
+    let now_ms = 1_700_000_000_000;
+    let summary = poll_gitlab_targets(&runtime, &targets, now_ms)
+        .await
+        .expect("poll ok");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "must stop after first network error on a dead host"
+    );
+    assert_eq!(summary.failed, 2);
+    assert!(
+        summary
+            .next_due_at_ms
+            .is_some_and(|due| due >= now_ms + 10_000),
+        "next_due_at_ms must prevent spinning: {summary:?}"
+    );
+    // The second repo group was not cooled down so it remains due on recovery.
+    let lane_b = format!("{}:org/repo-b", targets[1].scope_key);
+    assert!(poller_store.read_repo_cooldown(&lane_b).unwrap().is_none());
+}
+
+struct CountingClock {
+    inner: VirtualClock,
+    ticks: AtomicUsize,
+    tx: tokio::sync::watch::Sender<usize>,
+}
+
+impl ClockPort for CountingClock {
+    fn now_epoch_ms(&self) -> lody_ports::EpochMs {
+        let next = self.ticks.fetch_add(1, Ordering::SeqCst) + 1;
+        self.tx.send_replace(next);
+        self.inner.now_epoch_ms()
+    }
+    fn now_monotonic_ms(&self) -> lody_ports::MonotonicMs {
+        self.inner.now_monotonic_ms()
+    }
+    fn now_iso_utc(&self) -> String {
+        self.inner.now_iso_utc()
+    }
+}
+
+#[tokio::test]
+async fn supervisor_loop_does_not_block_on_hanging_gitlab_host() {
+    let tmp = TempDir::new().unwrap();
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let mid = MachineId("mach_gl".to_owned());
+    let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).unwrap();
+    let (tick_tx, mut tick_rx) = tokio::sync::watch::channel(0usize);
+    let clock: Arc<dyn ClockPort> = Arc::new(CountingClock {
+        inner: VirtualClock::new(1_700_000_000_000),
+        ticks: AtomicUsize::new(0),
+        tx: tick_tx,
+    });
+    let auto_store = Arc::new(SqliteAutomationStore::new(SqliteDataLayout::new(
+        tmp.path().join("auto"),
+    )));
+    let poller_store =
+        Arc::new(SqlitePrPollerStore::open(tmp.path().join("pr-poller.sqlite")).unwrap());
+    let deps = DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid)),
+        default_cwd: tmp.path().to_path_buf(),
+        shell_command: ("/bin/sh".to_owned(), vec![]),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+        inbox: Arc::new(NoopInbox),
+        history: Arc::new(NoopHistory),
+        projects: Arc::new(SyncTrackingProjects::new()),
+        worktree: Arc::new(GitWorktreeManager::new(tmp.path().join("wt"))),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(UnavailablePtyPort),
+        backend: None,
+        clock,
+        ids: Arc::new(SequentialIdGenerator::new(1)),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: auto_store as Arc<dyn AutomationStorePort>,
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: poller_store as Arc<dyn PrPollerStorePort>,
+        github_poller: Arc::new(UnavailableGithubPollerClient),
+        storage_lease: None,
+    };
+    let mut runtime =
+        DaemonRuntime::new(deps).with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime.project_catalog_data_dir = Some(data_dir.clone());
+
+    let (arrived_tx, mut arrived_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let hang_url = format!("http://{}", listener.local_addr().expect("addr"));
+    let srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let _read = stream.read(&mut buf).await;
+            arrived_tx.send_replace(true);
+            let mut rx = release_rx;
+            if rx.wait_for(|v| *v).await.is_ok() {}
+        }
+    });
+    upsert_gitlab_host(&data_dir, &hang_url, Some("tok-hang"));
+
+    let ws = WorkspaceId("ws_hang".to_owned());
+    let sid = SessionId("sess_hang".to_owned());
+    hub.create_loro_session_meta(
+        &ws,
+        &sid.0,
+        &BTreeMap::from([
+            ("machineId".to_owned(), json!("mach_gl")),
+            ("userId".to_owned(), json!("usr_1")),
+            ("isArchived".to_owned(), json!(false)),
+            ("isDeleted".to_owned(), json!(false)),
+            (
+                "pullRequests".to_owned(),
+                json!([
+                    { "url": format!("{hang_url}/org/hang/-/merge_requests/1"), "status": "open" }
+                ]),
+            ),
+        ]),
+    )
+    .unwrap();
+
+    runtime
+        .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
+        .expect("attach workspace");
+
+    // Wait explicitly until the hanging GitLab request is in flight.
+    tokio::time::timeout(Duration::from_secs(3), arrived_rx.wait_for(|v| *v))
+        .await
+        .expect("hanging GitLab request started")
+        .expect("arrived channel open");
+
+    let ticks_before = *tick_rx.borrow();
+    runtime.wake_workspace_supervisor(&ws);
+    // Supervisor must advance immediately even though GitLab has never replied.
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        tick_rx.wait_for(|t| *t >= ticks_before + 2),
+    )
+    .await
+    .expect("supervisor loop must not stall on hanging GitLab host")
+    .expect("tick channel open");
+
+    // Request is still held open (not answered yet); cancel scope cleanly.
+    assert!(!*release_tx.borrow());
+    runtime
+        .detach_workspace(&ws, false)
+        .await
+        .expect("detach workspace");
+    release_tx.send_replace(true);
+    srv.abort();
+}

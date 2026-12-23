@@ -1610,9 +1610,17 @@ pub async fn poll_gitlab_targets(
                 let Some(instance) = instance else {
                     return PrPollPassSummary::default();
                 };
-                poll_gitlab_host(&rt, &store, &instance, host_targets, now_ms)
-                    .await
-                    .unwrap_or_default()
+                match poll_gitlab_host(&rt, &store, &instance, host_targets, now_ms).await {
+                    Ok(summary) => summary,
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            instance_id = %instance.id,
+                            error = %err.message,
+                            "gitlab host mr poll failed"
+                        );
+                        PrPollPassSummary::default()
+                    }
+                }
             }
         })
         .buffer_unordered(MAX_HOST_CONCURRENCY)
@@ -1724,7 +1732,8 @@ async fn poll_gitlab_host(
     }
 
     let bucket_cfg = TokenBucketConfig::default();
-    for ((scope_key, repo_path), items) in groups {
+    let mut group_iter = groups.into_iter();
+    while let Some(((scope_key, repo_path), items)) = group_iter.next() {
         let deps_sc = Arc::clone(&runtime.deps);
         let sc = scope_key.clone();
         let throttled_retry = tokio::task::spawn_blocking(move || -> PortResult<Option<i64>> {
@@ -1813,6 +1822,14 @@ async fn poll_gitlab_host(
                 .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
                 summary.failed += items.len();
                 record_next(retry_at);
+                if matches!(err_outcome, GitLabBatchOutcome::NetworkError(_)) {
+                    // One dead or unreachable host should cost at most one timeout per pass.
+                    // Keep remaining groups due without writing cooldowns or spinning immediately.
+                    for (_, remaining) in group_iter {
+                        summary.failed += remaining.len();
+                    }
+                    break;
+                }
                 continue;
             }
         };
@@ -1986,6 +2003,99 @@ async fn poll_gitlab_host(
         }
     }
     Ok(summary)
+}
+
+/// Per-workspace background runner state so slow or unreachable GitLab hosts
+/// never stall the workspace supervisor loop (remote sync, receipts, GitHub polling).
+#[derive(Default)]
+struct GitLabBgInner {
+    in_flight: bool,
+    next_due_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct GitLabBgPoller {
+    inner: Arc<Mutex<GitLabBgInner>>,
+}
+
+struct InFlightResetGuard {
+    inner: Arc<Mutex<GitLabBgInner>>,
+    next_due_at_ms: Option<i64>,
+    wake_on_finish: Option<Arc<tokio::sync::Notify>>,
+}
+
+impl Drop for InFlightResetGuard {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.inner.lock();
+            guard.in_flight = false;
+            guard.next_due_at_ms = self.next_due_at_ms;
+        }
+        if let Some(ref notify) = self.wake_on_finish {
+            notify.notify_one();
+        }
+    }
+}
+
+impl GitLabBgPoller {
+    /// Starts at most one background GitLab pass inside `spawner` when due and
+    /// returns the next scheduled wake time for the supervisor loop.
+    pub(crate) fn maybe_start(
+        &self,
+        runtime: &DaemonRuntime,
+        workspace_id: &WorkspaceId,
+        spawner: &crate::TaskSpawner,
+        wake_notify: &Arc<tokio::sync::Notify>,
+        now_ms: i64,
+    ) -> Option<i64> {
+        {
+            let mut guard = self.inner.lock();
+            if guard.in_flight {
+                return None;
+            }
+            if let Some(due) = guard.next_due_at_ms
+                && due > now_ms
+            {
+                return Some(due);
+            }
+            guard.in_flight = true;
+            guard.next_due_at_ms = None;
+        }
+        let inner = Arc::clone(&self.inner);
+        let rt = runtime.clone();
+        let ws = workspace_id.clone();
+        let wake = Arc::clone(wake_notify);
+        let _handle = spawner.spawn_cooperative(move |cancel| async move {
+            let mut guard = InFlightResetGuard {
+                inner,
+                next_due_at_ms: None,
+                wake_on_finish: None,
+            };
+            let mr_targets = collect_workspace_gitlab_mr_poll_targets(&rt, &ws).await;
+            if cancel.is_cancelled() || mr_targets.is_empty() {
+                // Recheck on the attempt floor without waking immediately to avoid spinning.
+                guard.next_due_at_ms =
+                    Some(now_ms.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS));
+                return;
+            }
+            let poll_now = rt.deps.clock.now_epoch_ms().as_i64();
+            let next_due = match poll_gitlab_targets(&rt, &mr_targets, poll_now).await {
+                Ok(summary) => summary
+                    .next_due_at_ms
+                    .unwrap_or_else(|| poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS))
+                    .max(poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)),
+                Err(err) => {
+                    Err::<(), _>(err).log_warn_if_err("gitlab_mr_poller.background_pass");
+                    poll_now.saturating_add(DEFAULT_PR_POLL_ATTEMPT_FLOOR_MS)
+                }
+            };
+            guard.next_due_at_ms = Some(next_due);
+            if !cancel.is_cancelled() {
+                guard.wake_on_finish = Some(wake);
+            }
+        });
+        None
+    }
 }
 
 #[cfg(test)]
