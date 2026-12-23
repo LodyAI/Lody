@@ -8,6 +8,7 @@ import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { AlertDialog } from '@/ui/dialog';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { useOrganization } from '@/hooks/useOrganization';
+import { useIsEncryptedWorkspace } from '@/hooks/use-workspace-feature';
 import { CompactRow, CompactSection } from './compact-layout';
 import { SettingsPageLead } from './settings-page-header';
 import { settingsSurface } from './surface';
@@ -145,11 +146,13 @@ export function WorkspaceDataSettingContent({
   workspaceId,
   workspaceName,
   canManage,
+  encrypted = false,
   api,
 }: {
   workspaceId: string;
   workspaceName: string;
   canManage: boolean;
+  encrypted?: boolean;
   api: WorkspaceBundleApi;
 }) {
   const { t } = useTranslation();
@@ -207,8 +210,9 @@ export function WorkspaceDataSettingContent({
     }
   };
 
-  const onExport = () =>
-    run('export', async () => {
+  const onExport = () => {
+    if (encrypted) return;
+    void run('export', async () => {
       const result = await api.exportWorkspace({ workspaceId, workspaceName });
       if (result.status === 'error') setError(describeError(result.message));
       if (result.status !== 'done') return;
@@ -218,9 +222,11 @@ export function WorkspaceDataSettingContent({
         gaps: result.summary.gaps.length,
       });
     });
+  };
 
-  const onChoose = () =>
-    run('choose', async () => {
+  const onChoose = () => {
+    if (encrypted) return;
+    void run('choose', async () => {
       setImported(null);
       const chosen = await api.chooseImportFile();
       if (chosen.status === 'error') setError(describeError(chosen.message));
@@ -236,9 +242,10 @@ export function WorkspaceDataSettingContent({
         summary: summarizeImportPlan(preview.plan),
       });
     });
+  };
 
   const onConfirm = () => {
-    if (!review) return;
+    if (encrypted || !review) return;
     void run('import', async () => {
       const result = await api.importWorkspace({ workspaceId, token: review.token });
       setReview(null);
@@ -258,7 +265,14 @@ export function WorkspaceDataSettingContent({
   return (
     <div {...stylex.props(settingsSurface.container)}>
       <SettingsPageLead>{t('settings.workspaceData.lead')}</SettingsPageLead>
-      {!canManage ? (
+      {encrypted ? (
+        <p data-testid="workspace-bundle-e2ee-note" {...stylex.props(styles.result)}>
+          {t(
+            'settings.workspaceData.e2eeUnavailable',
+            'Workspace bundle export and import are not yet available for end-to-end encrypted workspaces.'
+          )}
+        </p>
+      ) : !canManage ? (
         <p data-testid="workspace-bundle-members-note" {...stylex.props(styles.result)}>
           {t('settings.workspaceData.ownersOnly')}
         </p>
@@ -402,6 +416,7 @@ export function WorkspaceDataSettingContent({
 /** Desktop entry: the main-process bundle service and the active workspace. */
 export function WorkspaceDataSetting() {
   const { activeOrganization, role } = useOrganization();
+  const encrypted = useIsEncryptedWorkspace();
   const api = getIpcServices()?.workspaceBundle;
   if (!api || !activeOrganization) return null;
   return (
@@ -409,6 +424,7 @@ export function WorkspaceDataSetting() {
       workspaceId={activeOrganization.id}
       workspaceName={activeOrganization.name}
       canManage={role === 'owner' || role === 'admin'}
+      encrypted={encrypted}
       api={api}
     />
   );

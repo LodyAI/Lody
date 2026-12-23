@@ -1,7 +1,11 @@
-import type { SessionFileDiffContentsLoader } from '@/lib/session-file-provider';
+import type {
+  SessionFileDiffContentsLoader,
+  SessionFileDiffPatchContinuation,
+} from '@/lib/session-file-provider';
 import type { CommentReferencePayload } from '@lody/shared';
 import type { FileDiffMetadata } from '@pierre/diffs';
 import type { DiffTextChunkSource } from '@/lib/diff-text-chunk-source';
+import type { SessionFileMessageCode } from '@/lib/session-file-messages';
 
 export type Snapshot =
   | { kind: 'text'; text: string }
@@ -16,6 +20,7 @@ export type FileDiffData =
       status: 'ready-parsed';
       contentKey?: string;
       loadDiffFiles?: SessionFileDiffContentsLoader;
+      patchContinuation?: SessionFileDiffPatchContinuation;
       fileDiff: FileDiffMetadata;
       oldTextLength: number;
       newTextLength: number;
@@ -24,7 +29,7 @@ export type FileDiffData =
       status: 'ready-text-source';
       source: DiffTextChunkSource;
     }
-  | { status: 'error'; message: string };
+  | { status: 'error'; messageCode?: SessionFileMessageCode; message: string };
 
 const getErrorCode = (error: unknown): string | undefined => {
   if (!error || typeof error !== 'object') {

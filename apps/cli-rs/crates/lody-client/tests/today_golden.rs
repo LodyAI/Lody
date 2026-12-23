@@ -3,8 +3,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use lody_client::today::{
     TodayCommand, TodayFragment, TodayManager, TodayMention, TodayMentionTarget, TodayMoveTarget,
     TodayNodeView, TodayOutline, TodayPageUndo, TodayPasteKind, TodayPastePosition, TodaySelection,
-    TodaySetTodoState, TodayTitleResolverPort, TodayTodoState, parse_today_paste_text,
-    read_today_text, serialize_fragments_to_markdown,
+    TodaySetTodoState, TodayTitleResolverPort, TodayTodoState, parse_today_paste,
+    parse_today_paste_text, read_today_text, serialize_fragments_to_markdown,
 };
 use lody_ports::VirtualClock;
 use loro::{ExportMode, LoroDoc};
@@ -801,4 +801,20 @@ fn today_manager_24_command_dispatch_covers_every_variant() {
         .expect("moveAcross");
     assert!(moved.changed);
     assert!(moved.other_page.is_some());
+}
+
+/// Contract §5: code (math as `$$`) and table nodes export as the block alone at the
+/// node's indent, so the shared parser rebuilds the same outline.
+#[test]
+fn block_nodes_export_without_bullets_and_round_trip_through_the_parser() {
+    let source = "# Notes\n- step\n  ```ts\n  const a = 1;\n  ```\n$$\nE = mc^2\n$$\n| a | b |\n| --- | --: |\n| 1 | x\\|y |\n- [ ] after";
+    let fragments = parse_today_paste(source);
+    let md = serialize_fragments_to_markdown(&fragments, "ws", &|_| None, &|_| None, 0);
+    assert!(md.contains("\n  $$\n  E = mc^2\n  $$\n"), "{md}");
+    assert!(md.contains("\n    ```ts\n"), "{md}");
+    assert!(
+        !md.contains("- ```") && !md.contains("- $$") && !md.contains("- | a"),
+        "{md}"
+    );
+    assert_eq!(parse_today_paste(&md), fragments, "{md}");
 }

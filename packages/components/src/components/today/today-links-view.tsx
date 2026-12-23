@@ -1,3 +1,5 @@
+import { parseAnyTodayLink } from '@/lib/session-app-url';
+import { openTodayDeepLink } from '@/lib/session-deep-link';
 import * as stylex from '@stylexjs/stylex';
 import { Fragment, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -37,12 +39,16 @@ export const TODAY_LINK_SELECTOR = '[data-today-link]';
 
 /** The address a pointer event landed on, for a static row that opens it instead of editing. */
 export function todayLinkTarget(target: EventTarget | null): string | null {
-  const element = target instanceof Element ? target.closest<HTMLElement>(TODAY_LINK_SELECTOR) : null;
+  const element =
+    target instanceof Element ? target.closest<HTMLElement>(TODAY_LINK_SELECTOR) : null;
   return element?.dataset.todayLink ?? null;
 }
 
 export function openTodayLink(href: string) {
-  void openExternalUrl(href);
+  // A Today node's own https address opens in the app, not the browser.
+  const today = parseAnyTodayLink(href);
+  if (today) openTodayDeepLink(today);
+  else void openExternalUrl(href);
 }
 
 /**

@@ -199,6 +199,7 @@ export async function manifestEntryToDiff(
       status: 'unavailable',
       path: entry.path,
       reason: entry.error?.code === 'permission_denied' ? 'permission-denied' : 'transient-io',
+      ...(entry.error?.message === undefined ? { messageCode: 'diff-unavailable' as const } : {}),
       message: entry.error?.message ?? 'Diff is unavailable for this file.',
     };
   if (entry.status === 'not_changed' || entry.status === 'missing')
@@ -206,6 +207,7 @@ export async function manifestEntryToDiff(
       status: 'unavailable',
       path: entry.path,
       reason: 'metadata-only',
+      messageCode: 'no-changed-content',
       message: 'No changed content is available.',
     };
   if (entry.status === 'binary' || entry.status === 'too_large') {

@@ -1,0 +1,9 @@
+[
+  {
+    "text": "| a | b | c |\n| --- | --- | --- |\n| 1 | 2 |  |\n| 3 | 4 | 5 |\n| x<br>y | bold | gone |",
+    "block": {
+      "kind": "table"
+    },
+    "children": []
+  }
+]

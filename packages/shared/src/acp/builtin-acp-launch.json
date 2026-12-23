@@ -8,12 +8,20 @@
       "runtimeName": "antigravity",
       "overrideKey": "antigravityPath",
       "exeEnvKey": null,
-      "defaultArgs": ["acp", "--process-per-session", "--disable-telemetry"],
+      "defaultArgs": [
+        "acp",
+        "--process-per-session",
+        "--disable-telemetry"
+      ],
       "staticEnv": {
         "AGY_CLI_DISABLE_AUTO_UPDATE": "true"
       },
       "authArgs": {
-        "login": ["acp", "--login", "--disable-telemetry"],
+        "login": [
+          "acp",
+          "--login",
+          "--disable-telemetry"
+        ],
         "status": null
       }
     },
@@ -24,12 +32,17 @@
       "runtimeName": "kimi-code",
       "overrideKey": "kimiPath",
       "exeEnvKey": null,
-      "defaultArgs": ["acp"],
+      "defaultArgs": [
+        "acp"
+      ],
       "staticEnv": {
         "KIMI_CODE_NO_AUTO_UPDATE": "1"
       },
       "authArgs": {
-        "login": ["acp", "--login"],
+        "login": [
+          "acp",
+          "--login"
+        ],
         "status": null
       }
     },
@@ -59,8 +72,14 @@
       ],
       "staticEnv": {},
       "authArgs": {
-        "login": ["login", "--device-auth"],
-        "status": ["login", "status"]
+        "login": [
+          "login",
+          "--device-auth"
+        ],
+        "status": [
+          "login",
+          "status"
+        ]
       }
     },
     {
@@ -73,8 +92,16 @@
       "defaultArgs": [],
       "staticEnv": {},
       "authArgs": {
-        "login": ["auth", "login", "--claudeai"],
-        "status": ["auth", "status", "--json"]
+        "login": [
+          "auth",
+          "login",
+          "--claudeai"
+        ],
+        "status": [
+          "auth",
+          "status",
+          "--json"
+        ]
       }
     },
     {
@@ -89,7 +116,10 @@
         "GROK_DISABLE_AUTOUPDATER": "1"
       },
       "authArgs": {
-        "login": ["login", "--device-auth"],
+        "login": [
+          "login",
+          "--device-auth"
+        ],
         "status": null
       }
     },
@@ -134,7 +164,7 @@
       "overrideKey": null,
       "exeEnvKey": null,
       "packageName": "@sorbetai/acp",
-      "packageVersion": "0.1.0-alpha.44",
+      "packageVersion": "0.1.0-alpha.50",
       "defaultArgs": [],
       "staticEnv": {
         "SORBET_OBSERVABILITY_RECORDING": "false",
@@ -150,7 +180,9 @@
       "runtimeName": null,
       "overrideKey": null,
       "exeEnvKey": null,
-      "defaultArgs": ["acp"],
+      "defaultArgs": [
+        "acp"
+      ],
       "staticEnv": {},
       "authArgs": null
     },
@@ -162,7 +194,9 @@
       "runtimeName": null,
       "overrideKey": null,
       "exeEnvKey": null,
-      "defaultArgs": ["acp"],
+      "defaultArgs": [
+        "acp"
+      ],
       "staticEnv": {
         "DIMCODE_DISABLE_AUTOUPDATE": "1",
         "DIMCODE_AUTOUPDATE": "0"

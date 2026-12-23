@@ -4,12 +4,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{MachinePresence, MachinePresenceState};
-use crate::roost_history::{RawRoostTurn, merge_loro_and_roost_entries, reconstruct_roost_entries};
+use crate::roost_history::{
+    RawRoostTurn, RoostProjectionOptions, merge_loro_and_roost_entries,
+    reconstruct_roost_entries_with_options,
+};
 use crate::s1::S1_SUPPORTED_METHODS;
 use crate::session_items::{
     SessionComposerProjection, SessionProjectionTracker, SessionUsage, SteerReceipt,
-    execution_projection, preview_summary, project_session_usage, resolve_session_composer_state,
-    summarize_entry, summarize_item, summarize_queued_item, trimmed_non_empty,
+    execution_projection, preview_summary, project_session_usage,
+    resolve_session_composer_state_with_fallback, summarize_entry, summarize_item,
+    summarize_queued_item, trimmed_non_empty,
 };
 use crate::{RuntimeEventEnvelope, RuntimeEventTopic};
 
@@ -398,6 +402,7 @@ pub fn session_subscriptions_envelope(
 pub struct SessionProjectionInput<'a> {
     pub doc: Option<&'a Value>,
     pub roost_turns: &'a [RawRoostTurn],
+    pub roost_options: RoostProjectionOptions,
     pub session_meta: Option<&'a BTreeMap<String, Value>>,
     pub presence_live_status: Option<&'a Value>,
     pub status: &'a str,
@@ -405,6 +410,13 @@ pub struct SessionProjectionInput<'a> {
     pub synced: bool,
     pub history_loading: bool,
     pub roost_has_more: Option<bool>,
+    /// Optional authoritative total billable user-turn count across the full Roost stream.
+    /// When `None` and `roost_has_more == Some(true)`, `billable_turn_count` is emitted as `None`
+    /// so callers never mistake a truncated window count for the full session billable total.
+    pub roost_total_billable_user_turns: Option<usize>,
+    /// Fallback `mcpServerIds` from the latest off-window Roost user turn when the loaded
+    /// window consists solely of non-user turns (`REQ-CONS-08`).
+    pub last_known_user_mcp_server_ids: Option<&'a [String]>,
     pub history_sync: Option<RoostHistorySyncState>,
     pub history_start: Option<u64>,
     pub history_anchor_id: Option<&'a str>,
@@ -479,7 +491,8 @@ pub fn project_session_snapshot(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let roost_entries = reconstruct_roost_entries(input.roost_turns);
+    let roost_entries =
+        reconstruct_roost_entries_with_options(input.roost_turns, &input.roost_options);
     let has_roost = !input.roost_turns.is_empty() || input.roost_has_more.is_some();
 
     let links = doc
@@ -650,8 +663,12 @@ pub fn project_session_snapshot(
         .unwrap_or_default();
 
     let acp_runtime_config = doc.get("acpRuntimeConfig");
-    let (composer, composer_turn_key) =
-        resolve_session_composer_state(&merged_raw, &raw_mq, acp_runtime_config);
+    let (composer, composer_turn_key) = resolve_session_composer_state_with_fallback(
+        &merged_raw,
+        &raw_mq,
+        acp_runtime_config,
+        input.last_known_user_mcp_server_ids,
+    );
 
     let active_queued: Vec<&Value> = raw_mq
         .iter()
@@ -820,14 +837,20 @@ pub fn project_session_snapshot(
         input.model_label,
     );
 
-    let billable_turns = merged_raw
-        .iter()
-        .filter(|e| {
-            e.get("role").and_then(Value::as_str) == Some("user")
-                && e.get("status").and_then(Value::as_str) != Some("abandoned")
-        })
-        .count()
-        + raw_mq.len();
+    let billable_turn_count = if let Some(roost_total) = input.roost_total_billable_user_turns {
+        Some(roost_total.saturating_add(raw_mq.len()))
+    } else if input.roost_has_more == Some(true) {
+        None
+    } else {
+        let merged_user_count = merged_raw
+            .iter()
+            .filter(|e| {
+                e.get("role").and_then(Value::as_str) == Some("user")
+                    && e.get("status").and_then(Value::as_str) != Some("abandoned")
+            })
+            .count();
+        Some(merged_user_count.saturating_add(raw_mq.len()))
+    };
 
     let session_map = doc.get("session").and_then(Value::as_object);
     let awaiting_user_since = session_map
@@ -840,19 +863,9 @@ pub fn project_session_snapshot(
                 .and_then(Value::as_i64)
         });
 
-    let live_status = parse_live_session_status(input.presence_live_status)
-        .or_else(|| {
-            parse_live_session_status(
-                session_map.and_then(|s| s.get("status").or_else(|| s.get("liveStatus"))),
-            )
-        })
-        .or_else(|| {
-            parse_live_session_status(
-                input
-                    .session_meta
-                    .and_then(|r| r.get("status").or_else(|| r.get("liveStatus"))),
-            )
-        });
+    // Durable status can outlive both the execution and its machine. It
+    // must not bring the banner back after the last heartbeat expires.
+    let live_status = parse_live_session_status(input.presence_live_status);
 
     let working = session_is_working(&merged_raw, &raw_mq);
     let background_work = compute_background_work(&merged_raw, input.status, input.synced, working);
@@ -865,16 +878,28 @@ pub fn project_session_snapshot(
     let resume_history_start = (!use_roost_window).then_some(start as u64);
 
     let revision = tracker.next_revision();
-    let is_live = input.status == "live" || input.synced;
+    let is_roost_backend = has_roost
+        || input
+            .session_meta
+            .and_then(|m| m.get("historyBackend"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim() == "roost");
+    let is_offline_or_error = matches!(input.status, "offline" | "error");
+    let roost_send_blocked = input.history_sync.as_ref().is_some_and(|s| {
+        s.phase == "refused"
+            || s.write_blocked == Some(true)
+            || (is_roost_backend && s.phase == "retrying")
+    });
+    let is_live = !is_offline_or_error && (input.status == "live" || input.synced);
     let envelope = SessionProjectionEnvelope {
         v: 1,
         status: input.status.to_string(),
         reason: input.reason.map(ToOwned::to_owned),
         live_status,
         revision,
-        send_ready: Some(is_live),
-        control_ready: Some(is_live || !merged_raw.is_empty()),
-        billable_turn_count: Some(billable_turns),
+        send_ready: Some(is_live && !roost_send_blocked),
+        control_ready: Some(!is_offline_or_error && (is_live || !merged_raw.is_empty())),
+        billable_turn_count,
         usage,
         history_has_more: computed_has_more,
         history_loading: input.history_loading.then_some(true),
@@ -1059,6 +1084,24 @@ pub fn build_item_detail(
     tracker: &SessionProjectionTracker,
     params: &ItemDetailParams,
 ) -> Option<ItemDetailResult> {
+    build_item_detail_with_options(
+        doc,
+        roost_turns,
+        &RoostProjectionOptions::default(),
+        tracker,
+        params,
+    )
+}
+
+/// Locates a single transcript item by `(entry_id, item_id)` with explicit Roost projection
+/// options (plaintext vs encrypted).
+pub fn build_item_detail_with_options(
+    doc: Option<&Value>,
+    roost_turns: &[RawRoostTurn],
+    roost_options: &RoostProjectionOptions,
+    tracker: &SessionProjectionTracker,
+    params: &ItemDetailParams,
+) -> Option<ItemDetailResult> {
     let empty_doc = Value::Object(Map::new());
     let doc = doc.unwrap_or(&empty_doc);
     let loro_history = doc
@@ -1066,7 +1109,7 @@ pub fn build_item_detail(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let roost_entries = reconstruct_roost_entries(roost_turns);
+    let roost_entries = reconstruct_roost_entries_with_options(roost_turns, roost_options);
     let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
 
     let raw_item = locate_raw_item(&merged, &params.entry_id, &params.item_id)?;
@@ -1097,7 +1140,10 @@ pub fn build_item_detail(
     }
     let truncated = next < content.len();
 
-    let perm = raw_item.get("permissionRequest");
+    let perm = raw_item.get("permissionRequest").or_else(|| {
+        (raw_item.get("type").and_then(Value::as_str) == Some("permission_request"))
+            .then_some(raw_item)
+    });
     let options = perm
         .and_then(|p| p.get("options"))
         .and_then(Value::as_array)
@@ -1429,6 +1475,15 @@ pub fn resolve_session_presence_banner<'a>(
     session_id: &str,
     now_ms: u64,
 ) -> Option<SessionLiveStatusBanner> {
+    session_presence_with_expiry(entries, session_id, now_ms).map(|(status, _)| status)
+}
+
+/// Returns the banner and the epoch millisecond at which its heartbeat expires.
+pub fn session_presence_with_expiry<'a>(
+    entries: impl IntoIterator<Item = (&'a str, Option<&'a Value>)>,
+    session_id: &str,
+    now_ms: u64,
+) -> Option<(SessionLiveStatusBanner, u64)> {
     let mut best: Option<(i64, SessionLiveStatusBanner)> = None;
     for (_key, raw_value) in entries {
         let Some(entry) = raw_value.and_then(Value::as_object) else {
@@ -1447,7 +1502,7 @@ pub fn resolve_session_presence_banner<'a>(
             continue;
         }
         let updated_i64 = updated_at as i64;
-        if (now_ms as i64) - updated_i64 > SESSION_PRESENCE_TTL_MS {
+        if (now_ms as i64).abs_diff(updated_i64) >= SESSION_PRESENCE_TTL_MS as u64 {
             continue;
         }
         let Some(banner) = parse_live_session_status(entry.get("status")) else {
@@ -1466,7 +1521,7 @@ pub fn resolve_session_presence_banner<'a>(
             best = Some((updated_i64, banner));
         }
     }
-    best.map(|(_, banner)| banner)
+    best.map(|(ts, banner)| (banner, ts.saturating_add(SESSION_PRESENCE_TTL_MS) as u64))
 }
 
 /// Parses fresh `session` presence status (`running` / `initializing` / `waiting`) from raw
@@ -1674,6 +1729,7 @@ mod tests {
             SessionProjectionInput {
                 doc: Some(&doc),
                 roost_turns: &[],
+                roost_options: RoostProjectionOptions::default(),
                 session_meta: None,
                 presence_live_status: None,
                 status: "live",
@@ -1681,6 +1737,8 @@ mod tests {
                 synced: true,
                 history_loading: false,
                 roost_has_more: None,
+                roost_total_billable_user_turns: None,
+                last_known_user_mcp_server_ids: None,
                 history_sync: None,
                 history_start: None,
                 history_anchor_id: None,
@@ -1781,5 +1839,110 @@ mod tests {
             detail_by_run_sid.blocks[0]["text"],
             json!("subagent inner summary detail")
         );
+    }
+
+    #[test]
+    fn roost_billable_count_and_composer_mcp_fallback_preserve_deep_history_invariants() {
+        let mut meta = BTreeMap::new();
+        meta.insert("historyBackend".to_string(), json!("roost"));
+        let doc = json!({ "history": [], "mq": [] });
+        let assistant_only_tail: Vec<RawRoostTurn> = (0..5)
+            .map(|i| RawRoostTurn {
+                turn_id: format!("{:032x}", i + 1),
+                owner_hex: "a".repeat(64),
+                parents: Vec::new(),
+                next_seq: 1,
+                sealed: true,
+                sealed_hash: None,
+                body_verified: true,
+                hash_verified: true,
+                content: json!({
+                    "lodyHistory": {
+                        "version": "1",
+                        "kind": "message",
+                        "businessId": format!("a-{i}"),
+                        "segmentId": "primary"
+                    },
+                    "content": {
+                        "id": format!("a-{i}"),
+                        "role": "assistant",
+                        "status": "handled",
+                        "finished": true,
+                        "items": [{ "type": "text", "text": format!("reply {i}") }]
+                    }
+                }),
+            })
+            .collect();
+        let fallback_mcp = vec!["mcp-deep-1".to_string(), "mcp-deep-2".to_string()];
+        let mut tracker = SessionProjectionTracker::default();
+        let empty_receipts = HashMap::new();
+        let empty_delivered = HashSet::new();
+
+        // 1. When roost_has_more == Some(true) and roost_total_billable_user_turns == None,
+        // billable_turn_count MUST be None (never truncated window count 0), while composer
+        // preserves last_known_user_mcp_server_ids!
+        let snap_unknown_total = project_session_snapshot(
+            &mut tracker,
+            SessionProjectionInput {
+                doc: Some(&doc),
+                roost_turns: &assistant_only_tail,
+                roost_options: RoostProjectionOptions::default(),
+                session_meta: Some(&meta),
+                presence_live_status: None,
+                status: "live",
+                reason: None,
+                synced: true,
+                history_loading: false,
+                roost_has_more: Some(true),
+                roost_total_billable_user_turns: None,
+                last_known_user_mcp_server_ids: Some(&fallback_mcp),
+                history_sync: None,
+                history_start: None,
+                history_anchor_id: None,
+                steer_receipts: &empty_receipts,
+                rpc_delivered_turns: &empty_delivered,
+                context_window: None,
+                model_id: None,
+                model_label: None,
+            },
+        );
+        assert_eq!(snap_unknown_total.envelope.billable_turn_count, None);
+        assert_eq!(
+            snap_unknown_total
+                .envelope
+                .composer
+                .as_ref()
+                .expect("composer")
+                .mcp_server_ids,
+            Some(fallback_mcp.clone())
+        );
+
+        // 2. When roost_total_billable_user_turns is known (e.g. 31), emits exact Some(31).
+        let snap_known_total = project_session_snapshot(
+            &mut tracker,
+            SessionProjectionInput {
+                doc: Some(&doc),
+                roost_turns: &assistant_only_tail,
+                roost_options: RoostProjectionOptions::default(),
+                session_meta: Some(&meta),
+                presence_live_status: None,
+                status: "live",
+                reason: None,
+                synced: true,
+                history_loading: false,
+                roost_has_more: Some(true),
+                roost_total_billable_user_turns: Some(31),
+                last_known_user_mcp_server_ids: Some(&fallback_mcp),
+                history_sync: None,
+                history_start: None,
+                history_anchor_id: None,
+                steer_receipts: &empty_receipts,
+                rpc_delivered_turns: &empty_delivered,
+                context_window: None,
+                model_id: None,
+                model_label: None,
+            },
+        );
+        assert_eq!(snap_known_total.envelope.billable_turn_count, Some(31));
     }
 }

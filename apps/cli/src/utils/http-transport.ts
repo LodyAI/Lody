@@ -1,3 +1,4 @@
+import { cliStreamsRuntime } from './streams-attribution';
 import { version } from '@/pkg';
 import { channel } from 'node:diagnostics_channel';
 import {
@@ -69,7 +70,7 @@ function withCliUserAgent(fetchImpl: CliFetch): CliFetch {
     const headers = new Headers(
       init?.headers ?? (input instanceof Request ? input.headers : undefined)
     );
-    const mode = process.argv[2] === 'start' ? 'daemon' : 'oneshot';
+    const mode = cliStreamsRuntime();
     headers.set('user-agent', `lody-cli/${version} (${mode})`);
     return fetchImpl(input, { ...init, headers });
   };

@@ -1743,6 +1743,21 @@ describe('approval coverage across workspaces', () => {
     }
   });
 
+  it('preserves preview.unavailable on the review returned by verifyAutomaticPairingCode', async () => {
+    const harness = setup({ approverHas: ['w1'] });
+    const pair = automatic(harness);
+    try {
+      const shown = (await pair.phone.startAutomaticPairing('w1')).pairingString!;
+      const [announced] = await pair.desktop.pendingAutomaticPairing();
+      const verified = await pair.desktop.verifyAutomaticPairingCode!(announced!.id, shown);
+      expect(verified.workspaces?.map((w) => w.workspaceId)).toEqual(['w1']);
+      expect(verified.unavailable?.map((w) => w.workspaceId)).toEqual(['w2']);
+    } finally {
+      pair.phone.disposeAutomaticPairing();
+      pair.desktop.disposeAutomaticPairing();
+    }
+  });
+
   it('settles partial approvals once approved workspaces join so an omitted workspace pairs immediately without pairing-elsewhere', async () => {
     const harness = setup({ approverHas: ['w1', 'w2'] });
     const pair = automatic(harness);

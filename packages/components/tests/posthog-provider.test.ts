@@ -218,6 +218,15 @@ it('toggles off and back on immediately across reopen even when cloud queries or
   const { initI18n } = await import('../src/i18n');
   await initI18n('en');
   vi.stubGlobal('__LODY_ELECTRON__', true);
+  const { rendererStreamsHost } = await import('../src/lib/streams-host');
+  const { createStreamsAttribution } = await import('@lody/shared/streams-attribution');
+  const target = 'https://streams.example.test/ds/lody/synthetic';
+  const { fetch: send } = createStreamsAttribution(rendererStreamsHost(), {
+    target,
+    action: 'machine_rpc',
+    fetch: async (_, init) => new Response(null, { headers: init?.headers }),
+  });
+  const context = async () => (await send(target)).headers.get('X-Loro-Context');
   const nativeCalls: boolean[] = [];
   vi.stubGlobal('ipc', {
     invoke: async (channel: string, enabled: boolean) => {
@@ -260,6 +269,7 @@ it('toggles off and back on immediately across reopen even when cloud queries or
   const toggle = () => host.querySelector<HTMLButtonElement>('[role="switch"]')!;
   try {
     await renderOpen(true);
+    expect(await context()).toBeNull();
     expect(toggle().disabled).toBe(false);
     expect(toggle().getAttribute('aria-checked')).toBe('true');
 
@@ -269,6 +279,7 @@ it('toggles off and back on immediately across reopen even when cloud queries or
     expect(host.querySelectorAll('button')).toHaveLength(1);
     expect(nativeCalls).toEqual([false]);
     expect(usageSharingAllowed()).toBe(false);
+    expect(await context()).toBeNull();
 
     // Close and reopen Settings while cloud query is still loading and save previously failed:
     await renderOpen(false);
@@ -282,6 +293,12 @@ it('toggles off and back on immediately across reopen even when cloud queries or
     expect(toggle().getAttribute('aria-checked')).toBe('true');
     expect(nativeCalls).toEqual([false, true]);
     expect(usageSharingAllowed()).toBe(true);
+    const initial = await context();
+    expect(initial).toContain('entry=ui;action=machine_rpc');
+    await act(async () => toggle().click());
+    expect(await context()).toBeNull();
+    await act(async () => toggle().click());
+    expect(await context()).not.toContain(initial!.match(/instance=[a-f0-9]+/u)![0]);
     expect(host.querySelectorAll('button')).toHaveLength(1);
 
     shouldRejectSave = false;

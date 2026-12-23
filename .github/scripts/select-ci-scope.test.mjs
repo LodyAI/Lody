@@ -513,3 +513,67 @@ void test('plugin SDK and its dependents schedule repository script tests', () =
   assert.equal(select(['README.md']).runScriptTests, false);
   assert.equal(select(['pnpm-lock.yaml']).runScriptTests, true);
 });
+
+void test('bundled MCP skills markdown counts as CLI source on PRs and full on merge_group', () => {
+  const prScope = select(['apps/cli/src/mcp/skills/genui/SKILL.md']);
+  assert.equal(prScope.mode, 'affected');
+  assert.deepEqual(prScope.testPackages, ['lody']);
+  assert.equal(prScope.runTests, true);
+
+  const refScope = select(['apps/cli/src/mcp/skills/lody/references/guide.md']);
+  assert.equal(refScope.mode, 'affected');
+  assert.deepEqual(refScope.testPackages, ['lody']);
+});
+
+void test('merge_group skips tests only for strict docs-only diffs and fails open to full otherwise', () => {
+  const selectMerge = (files, extra = {}) =>
+    selectCiScope({
+      eventName: 'merge_group',
+      labels: [],
+      files,
+      workspace,
+      ...extra,
+    });
+
+  const docs = selectMerge([
+    'README.md',
+    'specs/foo.md',
+    '.agents/notes/implemented/x.md',
+    'apps/cli/AGENTS.md',
+    '.github/workflow-security.md',
+    'scripts/docs/agents-budgets.json',
+  ]);
+  assert.equal(docs.mode, 'skip-tests');
+  assert.equal(docs.runTests, false);
+  assert.equal(docs.runTypecheck, false);
+  assert.equal(docs.runCheckQuick, false);
+
+  // Any code, test, runtime markdown, non-markdown spec/agent script, config,
+  // tested package doc, site-docs content, or unknown file fails open to full.
+  for (const files of [
+    ['apps/cli/src/index.ts'],
+    ['packages/ignore/test/gitignore.test.ts'],
+    ['site-docs/content/docs/en/index.mdx'],
+    ['packages/code-review-helper/prompts/review.md'],
+    ['apps/cli/src/mcp/skills/genui/SKILL.md'],
+    ['specs/models/session-files.model.ts'],
+    ['.agents/verification/state-machines/check.py'],
+    ['.github/labeler.yml'],
+    ['.github/workflows/README.md'],
+    ['packages/e2ee-core/docs/surface.md'],
+    ['README.md', 'unknown-top-level.txt'],
+    [],
+  ]) {
+    const scope = selectMerge(files);
+    assert.equal(scope.mode, 'full', JSON.stringify(files));
+    assert.equal(scope.runTests, true, JSON.stringify(files));
+    assert.equal(scope.runTypecheck, true, JSON.stringify(files));
+    assert.equal(scope.runCheckQuick, true, JSON.stringify(files));
+  }
+
+  assert.equal(selectMerge(['README.md'], { gitError: new Error('diff failed') }).mode, 'full');
+  assert.equal(
+    selectMerge(['README.md'], { workspaceError: new Error('parse failed') }).mode,
+    'full'
+  );
+});

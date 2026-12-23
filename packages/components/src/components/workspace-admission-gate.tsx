@@ -36,6 +36,7 @@ import {
   repairUnreadableE2eeCaches,
   recoverE2eeWorkspaceIdentity,
 } from '@/lib/e2ee-workspace-storage';
+import { isWebBrowserStorageRuntime, safeStorage } from '@/lib/e2ee-actionable-failure';
 
 function admissionFailureHelp(errorType: string): string {
   switch (errorType) {
@@ -219,6 +220,21 @@ export function WorkspaceAdmissionGate({
         onRetry={backToWorkspaces}
       />
     );
+  if (
+    failure?.workspaceSlug === workspaceName &&
+    (failure.errorType === 'SecurityError' ||
+      (isWebBrowserStorageRuntime() && safeStorage() === null))
+  )
+    return (
+      <RouteMessage
+        gate={null}
+        testId="workspace-storage-blocked"
+        title={t('e2ee.mode.storageBlockedTitle')}
+        description={t('e2ee.mode.storageBlockedHelp')}
+        actionLabel={t('e2ee.lostAccess.back')}
+        onRetry={backToWorkspaces}
+      />
+    );
   if (failure?.workspaceSlug === workspaceName && failure.awaitingLogin)
     return (
       <RouteMessage
@@ -294,15 +310,20 @@ export function WorkspaceAdmissionGate({
             void (async () => {
               try {
                 if (identityFailure && accountId) {
+                  const storage = safeStorage();
+                  if (!storage) {
+                    if (isCurrent()) setRecheckScope(recoveryScope);
+                    return;
+                  }
                   if (workspaceId)
                     await recoverE2eeWorkspaceIdentity({
-                      storage: localStorage,
+                      storage,
                       accountId,
                       workspaceId,
                       runtime: native,
                       isCurrent,
                     });
-                  else repairUnreadableE2eeCaches(localStorage, accountId);
+                  else repairUnreadableE2eeCaches(storage, accountId);
                 }
                 if (isCurrent()) retryAdmission((value) => value + 1);
               } catch {

@@ -5,6 +5,33 @@ mod tests {
     use lody_ports::VirtualClock;
     use std::sync::Mutex as StdMutex;
 
+    #[test]
+    fn native_file_continuation_distinguishes_refresh_from_conflict_and_denial() {
+        use lody_ports::{PortError, PortErrorKind};
+        let stale = || PortError::new(PortErrorKind::Conflict, "stale");
+        for method in [
+            "workspaceChanges",
+            "listDir",
+            "fileDiff",
+            "turnDiff",
+            "readFileChunk",
+        ] {
+            assert_eq!(
+                map_runtime_call_error(method, stale()),
+                MobileClientError::new("stale", "stale")
+            );
+            let denied = PortError::new(PortErrorKind::Forbidden, "permission_denied");
+            assert_eq!(
+                map_runtime_call_error(method, denied),
+                MobileClientError::new("forbidden", "permission_denied")
+            );
+        }
+        assert_eq!(
+            map_runtime_call_error("sendTurn", stale()),
+            MobileClientError::conflict("stale")
+        );
+    }
+
     struct MockAuthBridge {
         token: Option<String>,
     }
@@ -432,7 +459,8 @@ mod tests {
             .expect_err("locked encrypted workspace must block today open");
         assert!(matches!(
             enc_doc_err,
-            MobileClientError::Failed { ref code, .. } if code == "upstream_unavailable"
+            MobileClientError::Failed { ref code, ref message }
+                if code == "forbidden" && message == "e2ee_workspace_locked"
         ));
 
         let downgrade_err = client
@@ -796,6 +824,7 @@ mod tests {
                         _ => RpcResult::Ack {
                             tx_id: TxId(tx),
                             room_tx_id: TxId(1),
+                            receiving_held: false,
                         },
                     };
                     let msg = ServerMessage::Ok {
@@ -1054,6 +1083,364 @@ mod tests {
         );
 
         client.stop().expect("stop");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn e2ee_attachment_token_enforces_receive_halted_and_evicts_cached_token() {
+        use lody_client::e2ee::{ClientE2eeEngine, E2eeStateV2};
+        use lody_ports::PortResult;
+        use loro_repo_client::loro_repo_types::ClientRequest;
+
+        struct UnlockedE2eeStub {
+            ws: WorkspaceId,
+            genesis: String,
+        }
+
+        #[async_trait::async_trait]
+        impl ClientE2eeEngine for UnlockedE2eeStub {
+            fn pinned_mode(&self, workspace_id: &WorkspaceId) -> Option<WorkspaceSecurityMode> {
+                (workspace_id == &self.ws).then(|| WorkspaceSecurityMode::Encrypted {
+                    genesis_hash: self.genesis.clone(),
+                })
+            }
+
+            async fn state_v2(
+                &self,
+                workspace_id: &WorkspaceId,
+            ) -> PortResult<Option<E2eeStateV2>> {
+                if workspace_id == &self.ws {
+                    Ok(Some(E2eeStateV2::Unlocked {
+                        workspace_id: self.ws.clone(),
+                        genesis_hash: self.genesis.clone(),
+                        epoch: Some(1),
+                        can_seal_writes: true,
+                        installed_epochs: vec![1],
+                        write_grace_deadline_ms: None,
+                    }))
+                } else {
+                    Ok(None)
+                }
+            }
+
+            fn verify_and_pin_mode(
+                &self,
+                _workspace_id: &WorkspaceId,
+                _next_mode: &WorkspaceSecurityMode,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+
+            async fn open_inbound_bytes(
+                &self,
+                _workspace_id: &WorkspaceId,
+                bytes: &[u8],
+            ) -> PortResult<Vec<u8>> {
+                Ok(bytes.to_vec())
+            }
+
+            async fn seal_outbound_bytes(
+                &self,
+                _workspace_id: &WorkspaceId,
+                bytes: &[u8],
+            ) -> PortResult<Vec<u8>> {
+                Ok(bytes.to_vec())
+            }
+        }
+
+        let dir = unique_temp_dir("att-token-receive-halted");
+        let ws = WorkspaceId("ws-att-halted".to_string());
+        let genesis = "44".repeat(32);
+        let client = open_mobile_lody_client_production(production_test_config(&dir, None))
+            .expect("open production client");
+        client
+            .start(
+                Box::new(MockAuthBridge {
+                    token: Some("tok".to_string()),
+                }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .expect("start production client");
+
+        let plan = client.production_plan.as_ref().expect("production plan");
+        let engine = client
+            .repo_engine
+            .read()
+            .expect("engine lock")
+            .as_ref()
+            .expect("repo engine")
+            .clone();
+        let backend = client
+            .mobile_backend
+            .read()
+            .expect("backend lock")
+            .as_ref()
+            .expect("mobile backend")
+            .clone();
+        backend.seed_cached_attachment_token_for_test(&ws, "cached-secret-tok".to_string());
+
+        let (primary_client, peer_client) = {
+            let _enter = client.tokio_runtime.enter();
+            (
+                engine.connect_in_process(ClientOptions::default()),
+                engine.connect_in_process(ClientOptions::default()),
+            )
+        };
+        let stub_e2ee: Arc<dyn ClientE2eeEngine> = Arc::new(UnlockedE2eeStub {
+            ws: ws.clone(),
+            genesis: genesis.clone(),
+        });
+        let custom_rt = Arc::new(LodyClientRuntime::new(
+            Arc::clone(&primary_client),
+            Arc::clone(&backend) as Arc<dyn lody_core::LodyControlBackend>,
+            Arc::new(crate::MobileHostBridgeAdapter::new(
+                Arc::new(MockAuthBridge {
+                    token: Some("tok".to_string()),
+                }),
+                None,
+                None,
+            )),
+            stub_e2ee,
+            Arc::new(VirtualClock::new(1_760_000_000_000)),
+        ));
+        client.tokio_runtime.block_on(async {
+            custom_rt
+                .start(lody_client::ClientStartConfig {
+                    server_profile: plan.profile.clone(),
+                    base_data_dir: dir.clone(),
+                    initial_workspace_id: Some(ws.clone()),
+                    read_only_offline: false,
+                })
+                .await
+                .expect("start custom runtime");
+            custom_rt
+                .set_active(Some(ws.clone()))
+                .await
+                .expect("attach encrypted workspace");
+        });
+        *client.client_runtime.write().expect("rt lock") = Some(Arc::clone(&custom_rt));
+        *client.client_port.write().expect("port lock") =
+            Some(Arc::clone(&custom_rt) as Arc<dyn LodyClientPort>);
+
+        // 1. Before ReceiveHalted, cached token is returned cleanly.
+        assert_eq!(
+            client
+                .e2ee_attachment_token(ws.0.clone())
+                .expect("cached token readable while healthy"),
+            "cached-secret-tok"
+        );
+
+        // 2. Peer holds receiving -> primary `KeyringReleaseReceiving` fans out ReceiveHalted
+        //    onto `custom_rt`'s live `AttachedWorkspace.ns`.
+        client.tokio_runtime.block_on(async {
+            peer_client
+                .raw_call(ClientRequest::KeyringHoldReceiving {
+                    namespace: ws.0.clone(),
+                    writer: None,
+                })
+                .await
+                .expect("peer hold");
+            primary_client
+                .raw_call(ClientRequest::KeyringReleaseReceiving {
+                    namespace: ws.0.clone(),
+                    writer: None,
+                })
+                .await
+                .expect("primary release while peer holds");
+        });
+
+        // 3. `e2ee_attachment_token` MUST fail closed with `e2ee_upgrade_required` AND evict the
+        //    cached attachment token from `mobile_backend`!
+        let err = client
+            .e2ee_attachment_token(ws.0.clone())
+            .expect_err("ReceiveHalted must block e2ee_attachment_token");
+        assert!(
+            matches!(
+                err,
+                MobileClientError::Failed { ref code, ref message }
+                    if code == "forbidden" && message == "e2ee_upgrade_required"
+            ),
+            "expected forbidden(e2ee_upgrade_required), got {err:?}"
+        );
+        assert!(
+            backend
+                .cached_attachment_token(&ws)
+                .expect("read cache")
+                .is_none(),
+            "ReceiveHalted failure must evict cached attachment token"
+        );
+
+        client.tokio_runtime.block_on(async {
+            drop(
+                peer_client
+                    .raw_call(ClientRequest::KeyringReleaseReceiving {
+                        namespace: ws.0.clone(),
+                        writer: None,
+                    })
+                    .await,
+            );
+            drop(custom_rt.stop().await);
+            drop(peer_client.close().await);
+            drop(primary_client.close().await);
+        });
+        client.stop().expect("stop");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn start_does_not_hold_lifecycle_lock_across_auth_callback_and_preempts() {
+        let dir = unique_temp_dir("start-unlocked-auth-callback");
+        let ws = "ws-start-preempt";
+        let mut cfg = production_test_config(&dir, Some(ws));
+        cfg.read_only_offline = false;
+        cfg.streams_sync_url = Some("https://127.0.0.1:9".to_string());
+        let client = open_mobile_lody_client_production(cfg).expect("open production client");
+
+        // Pre-pin `ws` as Plaintext so `LodyClientRuntime::start` runs `attach_workspace` ->
+        // `configure_workspace_remote` -> `MobileAuthBridge::current_auth_token`.
+        let profile = client
+            .production_plan
+            .as_ref()
+            .expect("production plan")
+            .profile
+            .clone();
+        let scoped_dir = profile.scoped_data_dir(&dir);
+        std::fs::create_dir_all(&scoped_dir).expect("create scoped dir");
+        std::fs::write(
+            scoped_dir.join("workspace_mode_pins.json"),
+            serde_json::to_vec_pretty(&json!({
+                "v": 1,
+                "server_id": profile.server_id.as_str(),
+                "pins": { ws: serde_json::to_value(WorkspaceSecurityMode::Plaintext).expect("ser") }
+            }))
+            .expect("ser pins"),
+        )
+        .expect("write pins");
+
+        // Part A: Re-entrant `client.stop()` called synchronously INSIDE `current_auth_token`
+        // must NOT deadlock on `lifecycle_op_lock`, must transition to Stopped, and must cause
+        // `start()` to fail closed with Conflict while allowing a clean subsequent `start()`.
+        struct ReentrantStopAuthBridge {
+            client: std::sync::Weak<MobileLodyClient>,
+            stopped: AtomicBool,
+        }
+        impl MobileAuthBridge for ReentrantStopAuthBridge {
+            fn current_auth_token(
+                &self,
+                _server_id: String,
+            ) -> Result<Option<String>, MobileClientError> {
+                if !self.stopped.swap(true, Ordering::AcqRel)
+                    && let Some(c) = self.client.upgrade()
+                {
+                    c.stop()?;
+                }
+                Ok(None)
+            }
+        }
+        let reentrant_err = client
+            .start(
+                Box::new(ReentrantStopAuthBridge {
+                    client: Arc::downgrade(&client),
+                    stopped: AtomicBool::new(false),
+                }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+            .expect_err("re-entrant stop() during start must abort start with conflict");
+        assert!(
+            matches!(
+                reentrant_err,
+                MobileClientError::Failed { ref code, .. } if code == "conflict"
+            ),
+            "expected conflict on stopped-during-start, got {reentrant_err:?}"
+        );
+        assert_eq!(client.status(), MobileClientStatus::Stopped);
+
+        // Part B: Concurrent `suspend()` from another thread while `current_auth_token` is
+        // blocked on an explicit channel must complete immediately (not wait on `start()`),
+        // preserve `Suspended` when `start()` finishes, and recover cleanly on `resume()`.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        struct BlockingAuthBridge {
+            entered: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+        impl MobileAuthBridge for BlockingAuthBridge {
+            fn current_auth_token(
+                &self,
+                _server_id: String,
+            ) -> Result<Option<String>, MobileClientError> {
+                if let Some(tx) = self.entered.lock().expect("entered lock").take() {
+                    tx.send(()).expect("signal entered auth callback");
+                }
+                if let Some(rx) = self.release.lock().expect("release lock").take() {
+                    rx.recv().expect("wait release auth callback");
+                }
+                Ok(None)
+            }
+        }
+        let client_for_start = Arc::clone(&client);
+        let start_thread = std::thread::spawn(move || {
+            client_for_start.start(
+                Box::new(BlockingAuthBridge {
+                    entered: StdMutex::new(Some(entered_tx)),
+                    release: StdMutex::new(Some(release_rx)),
+                }),
+                None,
+                None,
+                Box::new(MockEventListener::default()),
+            )
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("start must reach current_auth_token");
+
+        // `suspend()` must acquire `lifecycle_op_lock` and complete immediately while `start()` is
+        // still blocked inside `current_auth_token`!
+        client
+            .suspend(200)
+            .expect("suspend during in-flight start must succeed without blocking");
+        assert_eq!(client.status(), MobileClientStatus::Suspended);
+
+        release_tx.send(()).expect("release auth callback");
+        let start_outcome = start_thread.join().expect("join start thread");
+        // Depending on whether `configure_workspace_remote` hits suspended storage or skips
+        // cleanly (since `current_auth_token` returned `None`), either:
+        // - `start()` succeeded while preserving `Suspended` -> `resume()` reaches `Ready`, OR
+        // - `start()` observed `RepoError::Suspended` and rolled back cleanly to `Stopped` ->
+        //   next `start()` reaches `Ready`.
+        match start_outcome {
+            Ok(()) => {
+                assert_eq!(
+                    client.status(),
+                    MobileClientStatus::Suspended,
+                    "start() finishing while suspended must preserve Suspended status"
+                );
+                client.resume().expect("resume after start-while-suspended");
+                assert_eq!(
+                    client.status(),
+                    MobileClientStatus::Ready {
+                        active_workspace: Some(ws.to_string()),
+                    }
+                );
+            }
+            Err(_) => {
+                assert_eq!(client.status(), MobileClientStatus::Stopped);
+                client
+                    .start(
+                        Box::new(MockAuthBridge { token: None }),
+                        None,
+                        None,
+                        Box::new(MockEventListener::default()),
+                    )
+                    .expect("clean restart after suspended-start rollback");
+            }
+        }
+
+        client.stop().expect("final stop");
         drop(std::fs::remove_dir_all(&dir));
     }
 }

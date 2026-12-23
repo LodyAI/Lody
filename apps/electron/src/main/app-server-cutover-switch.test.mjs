@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readFile } from 'node:fs/promises'
@@ -27,10 +27,19 @@ async function loadCutoverModule(options = {}) {
       desktopInstallationProfile: {
         releaseChannel
       }
+    },
+    // `null` models a package built without lody-app-server.
+    './services/app-server-binary': {
+      resolveBundledAppServerBinary: () =>
+        options.appServerBinary === undefined
+          ? '/packaged/lody-app-server'
+          : options.appServerBinary
     }
   }
   const fakeProcess = {
     pid: process.pid,
+    // Never the host's platform: these tests describe Nightly on Linux unless they say otherwise.
+    platform: options.processPlatform ?? 'linux',
     env: { ...(options.env ?? {}) }
   }
   runInNewContext(
@@ -162,6 +171,171 @@ void test('channel isolation keeps Stable locked off while Nightly/Canary persis
     const cutoverFile = JSON.parse(readFileSync(join(sharedDir, 'app-server-cutover.json'), 'utf8'))
     assert.equal(cutoverFile.setting, true)
     assert.equal(cutoverFile.killSwitch, undefined)
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true })
+  }
+})
+
+void test('the Rust Engine setting is only offered where the app-server ships: Nightly/Canary on macOS and Linux', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-platforms-'))
+  try {
+    for (const processPlatform of ['darwin', 'linux']) {
+      for (const releaseChannel of ['nightly', 'canary']) {
+        const mod = await loadCutoverModule({ dataDir: sharedDir, releaseChannel, processPlatform })
+        assert.equal(
+          mod.appServerCutoverSwitchView().settingAvailable,
+          true,
+          `${releaseChannel} on ${processPlatform}`
+        )
+      }
+    }
+
+    const windows = await loadCutoverModule({
+      dataDir: sharedDir,
+      releaseChannel: 'nightly',
+      processPlatform: 'win32'
+    })
+    assert.equal(windows.appServerCutoverSwitchView().settingAvailable, false)
+    // A write the UI cannot make is refused, not stored for a later launch.
+    assert.equal(windows.setAppServerCutoverSetting(true).nextEnabled, false)
+    assert.equal(existsSync(join(sharedDir, 'app-server-cutover.json')), false)
+    // An explicit environment override still decides on any platform.
+    assert.equal(
+      windows.resolveAppServerCutoverSwitch(
+        { LODY_DESKTOP_APP_SERVER: '1' },
+        {},
+        { channel: 'nightly', platform: 'win32' }
+      ).enabled,
+      true
+    )
+    assert.equal(
+      windows.resolveAppServerCutoverSwitch(
+        {},
+        { setting: true },
+        { channel: 'nightly', platform: 'win32' }
+      ).enabled,
+      false
+    )
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true })
+  }
+})
+
+const ALL_MODULES = {
+  workspaceMeta: true,
+  roostSessions: true,
+  todayBridge: true,
+  e2eeRuntime: true
+}
+const CUTOVER_ENV_KEYS = [
+  'LODY_DESKTOP_APP_SERVER',
+  'LODY_DESKTOP_APP_SERVER_MODULES',
+  'LODY_DESKTOP_APP_SERVER_SOURCE'
+]
+const cutoverKeysIn = (env) => CUTOVER_ENV_KEYS.filter((key) => Object.hasOwn(env, key))
+
+void test('turning the Rust Engine off and restarting really returns to the legacy engine, and the switch stays writable', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-cycle-'))
+  // What a relaunched app inherits is whatever the running app holds in its own environment.
+  const launch = (inherited) =>
+    loadCutoverModule({ dataDir: sharedDir, releaseChannel: 'nightly', env: inherited })
+  try {
+    const first = await launch({})
+    assert.equal(first.appServerCutoverSwitchView().enabled, false)
+    const enabled = first.setAppServerCutoverSetting(true, ALL_MODULES)
+    assert.equal(enabled.nextEnabled, true)
+    assert.equal(enabled.restartRequired, true)
+
+    // Restart now: the engine starts through the setting, and only the embedded daemon is handed
+    // the resolved flags.
+    const second = await launch(first.fakeProcess.env)
+    const on = second.appServerCutoverSwitchView()
+    assert.equal(on.enabled, true)
+    assert.equal(on.source, 'setting')
+    assert.deepEqual(plain(second.appServerCutoverChildEnv()), {
+      LODY_DESKTOP_APP_SERVER: '1',
+      LODY_DESKTOP_APP_SERVER_MODULES: 'workspaceMeta,roostSessions,todayBridge,e2eeRuntime',
+      LODY_DESKTOP_APP_SERVER_SOURCE: 'setting'
+    })
+    assert.deepEqual(
+      cutoverKeysIn(second.fakeProcess.env),
+      [],
+      'the running app must not leak derived flags into the environment its relaunch inherits'
+    )
+
+    // Turn it off in the same session and restart again.
+    const off = second.setAppServerCutoverSetting(false)
+    assert.equal(off.nextEnabled, false)
+    assert.equal(off.nextSource, 'setting')
+    assert.equal(off.restartRequired, true)
+
+    const third = await launch(second.fakeProcess.env)
+    const back = third.appServerCutoverSwitchView()
+    assert.equal(back.enabled, false, 'legacy engine after the restart')
+    assert.equal(back.source, 'setting')
+    assert.equal(back.nextSource, 'setting', 'not locked by a leaked environment variable')
+    assert.equal(back.settingAvailable, true)
+    assert.deepEqual(plain(third.appServerCutoverChildEnv()), {})
+    // ...and it can be turned on again.
+    assert.equal(third.setAppServerCutoverSetting(true, ALL_MODULES).nextEnabled, true)
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true })
+  }
+})
+
+void test('an environment override decides the engine and is passed on untouched', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-env-'))
+  try {
+    const mod = await loadCutoverModule({
+      dataDir: sharedDir,
+      releaseChannel: 'nightly',
+      env: { LODY_DESKTOP_APP_SERVER: '1', LODY_DESKTOP_APP_SERVER_MODULES: 'step1' }
+    })
+    const view = mod.appServerCutoverSwitchView()
+    assert.equal(view.enabled, true)
+    assert.equal(view.source, 'environment')
+    assert.equal(view.nextSource, 'environment')
+
+    assert.deepEqual(plain(mod.fakeProcess.env), {
+      LODY_DESKTOP_APP_SERVER: '1',
+      LODY_DESKTOP_APP_SERVER_MODULES: 'step1'
+    })
+    assert.equal(mod.appServerCutoverChildEnv().LODY_DESKTOP_APP_SERVER_SOURCE, 'environment')
+  } finally {
+    rmSync(sharedDir, { recursive: true, force: true })
+  }
+})
+
+void test('a package built without lody-app-server never offers the switch or starts the engine from a stored setting', async () => {
+  const sharedDir = mkdtempSync(join(tmpdir(), 'lody-cutover-no-binary-'))
+  try {
+    // The setting was stored while a build that shipped the binary was installed.
+    const withBinary = await loadCutoverModule({ dataDir: sharedDir, releaseChannel: 'nightly' })
+    assert.equal(withBinary.appServerCutoverSwitchView().settingAvailable, true)
+    withBinary.setAppServerCutoverSetting(true, ALL_MODULES)
+
+    // A later Nightly for which the app-server build failed has no binary to start.
+    const without = await loadCutoverModule({
+      dataDir: sharedDir,
+      releaseChannel: 'nightly',
+      appServerBinary: null
+    })
+    const view = without.appServerCutoverSwitchView()
+    assert.equal(view.settingAvailable, false)
+    assert.equal(view.enabled, false, 'falls back to the legacy engine instead of a broken start')
+    assert.equal(view.source, 'default')
+    const before = readFileSync(join(sharedDir, 'app-server-cutover.json'), 'utf8')
+    assert.equal(without.setAppServerCutoverSetting(false).setting, true)
+    assert.equal(readFileSync(join(sharedDir, 'app-server-cutover.json'), 'utf8'), before)
+
+    // An explicit environment override is the user's own decision and still applies.
+    const forced = await loadCutoverModule({
+      dataDir: sharedDir,
+      releaseChannel: 'nightly',
+      appServerBinary: null,
+      env: { LODY_DESKTOP_APP_SERVER: '1' }
+    })
+    assert.equal(forced.appServerCutoverSwitchView().enabled, true)
   } finally {
     rmSync(sharedDir, { recursive: true, force: true })
   }

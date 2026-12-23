@@ -6,7 +6,7 @@ import { Button } from '@lody/ui/button';
 import { Input } from '@lody/ui/input';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, radius, space, text } from '@lody/ui/tokens/scales.stylex';
-import { buildSnoozePresets, type SnoozePresetId } from '@lody/shared';
+import { buildLocalizedSnoozePresets } from '@/lib/sidebar-status-group';
 import { useKeyboardAwareSheet } from '@/hooks/use-keyboard-aware-scroll-into-view';
 import { Drawer, DrawerContent, DrawerDescription, DrawerTitle } from '@/ui/drawer';
 import { toIntlLocale } from '@/lib/intl-locale';
@@ -117,20 +117,12 @@ export function MobileLaterSheet({
     setWasOpen(open);
     if (open) setCustom(defaultCustomValue(nowMs));
   }
-  const presets = useMemo(() => buildSnoozePresets(nowMs), [nowMs]);
+  const presets = useMemo(() => buildLocalizedSnoozePresets(nowMs, t), [nowMs, t]);
   const intlLocale = toIntlLocale(i18n.resolvedLanguage ?? i18n.language);
   const formatPresetTime = useMemo(
     () => presetTimeFormatter(intlLocale, nowMs),
     [intlLocale, nowMs]
   );
-  const presetLabel = (id: SnoozePresetId) =>
-    id === 'oneHour'
-      ? t('sessions.contextMenu.snoozeOneHour', 'In 1 hour')
-      : id === 'laterToday'
-        ? t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours')
-        : id === 'tomorrowMorning'
-          ? t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning')
-          : t('sessions.contextMenu.snoozeNextWeek', 'Next week');
   const customMs = resolveCustomLaterTime(custom, nowMs);
   const pick = (ms: number) => {
     onOpenChange(false);
@@ -155,7 +147,7 @@ export function MobileLaterSheet({
           >
             <span {...stylex.props(styles.presetRow)}>
               <Clock size={16} aria-hidden="true" {...stylex.props(styles.muted)} />
-              <span {...stylex.props(styles.presetLabel)}>{presetLabel(preset.id)}</span>
+              <span {...stylex.props(styles.presetLabel)}>{preset.label}</span>
               <span {...stylex.props(styles.presetTime)}>{formatPresetTime(preset.timestamp)}</span>
             </span>
           </Button>

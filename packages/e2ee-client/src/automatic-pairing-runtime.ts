@@ -136,6 +136,7 @@ type VerifiedRequest = {
   readonly deviceName: string;
   readonly requestedAt: number;
   readonly workspaces: readonly ApprovableWorkspace[];
+  readonly unavailable: readonly { readonly workspaceId: string; readonly name: string }[];
 };
 
 type ApproverState =
@@ -489,6 +490,7 @@ export function makeAutomaticPairingRuntime(options: {
             requestId: verified.nativeRequestId,
             requestedAt: verified.requestedAt,
             workspaces: verified.workspaces.map((item) => ({ ...item })),
+            unavailable: verified.unavailable.map((item) => ({ ...item })),
           }
         : {}),
     };
@@ -1152,6 +1154,10 @@ export function makeAutomaticPairingRuntime(options: {
             name,
             ...(deviceId ? { deviceId } : {}),
             ...(admitted ? { admitted } : {}),
+          })),
+          unavailable: preview.unavailable.map(({ workspaceId, name }) => ({
+            workspaceId,
+            name,
           })),
         };
         advanceApprover(value, value.state._tag, { _tag: 'Verified', ...verified });

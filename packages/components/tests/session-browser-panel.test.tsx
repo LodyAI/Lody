@@ -346,8 +346,10 @@ describe('SessionBrowserPanel controller', () => {
     rt: WorkspaceRuntime,
     o?: {
       reqId?: number;
+      urlReq?: { id: number; url: string; fromPage?: boolean } | null;
       s?: S.SessionMeta;
       onHandled?: (id: number) => void;
+      onUrlHandled?: (id: number) => void;
       caps?: Record<string, number>;
       user?: ReturnType<typeof mkUser>;
     }
@@ -361,21 +363,28 @@ describe('SessionBrowserPanel controller', () => {
             session={s}
             candidateNavigationRequestId={o?.reqId}
             onCandidateNavigationRequestHandled={o?.onHandled}
+            urlNavigationRequest={o?.urlReq}
+            onUrlNavigationRequestHandled={o?.onUrlHandled}
           />
         </Provider>
       )
     );
     return box!;
   };
-  const enterAddr = async (el: HTMLElement, v: string) => {
-    const input = q<HTMLInputElement>(el, 'input[aria-label="Address"]')!;
+  const typeInput = async (input: HTMLInputElement, v: string) => {
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, v);
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
-    await actFlush(() =>
+  };
+  const submitInputForm = (input: HTMLInputElement) =>
+    actFlush(() =>
       input.closest('form')?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     );
+  const enterAddr = async (el: HTMLElement, v: string) => {
+    const input = q<HTMLInputElement>(el, 'input[aria-label="Address"]')!;
+    await typeInput(input, v);
+    await submitInputForm(input);
   };
   const clickBtn = (el: ParentNode, label: string) =>
     actFlush(() => q<HTMLButtonElement>(el, `button[aria-label="${label}"]`)!.click());
@@ -977,6 +986,7 @@ describe('SessionBrowserPanel controller', () => {
     };
     const t = mkRt({
       plane: 'local',
+      preview: { candidate: reported.candidate },
       createPreview: async () =>
         ({
           type: 'session/preview-create_response',
@@ -986,11 +996,13 @@ describe('SessionBrowserPanel controller', () => {
           connection: failedConn,
         }) as S.SessionPreviewCreateResponse,
     });
-    const el = await mountPanel(t.runtime);
-    await enterAddr(el, DASH);
+    const el = await mountPanel(t.runtime, { reqId: 1 });
+    const localFrame = mgd(el);
     expect(viewer(el)).toBe(localEp.viewerUrl);
+    expect(t.create).not.toHaveBeenCalled();
 
     await clickBtn(el, 'Share preview');
+    expect(mgd(el)).toBe(localFrame);
     expect(viewer(el)).toBe(localEp.viewerUrl);
 
     const bannerText = q(el, '[role="alert"] [data-text-selectable]');
@@ -1323,5 +1335,467 @@ describe('SessionBrowserPanel controller', () => {
         delete (HTMLElement.prototype as { checkVisibility?: unknown }).checkVisibility;
       }
     }
+  });
+
+  it('keeps long-domain PublicBrowserSessionMenu actions inspectable via title and clears site data cleanly', async () => {
+    const [{ PublicBrowserSessionMenu }, ipc] = await Promise.all([
+      import('../src/components/sessions/public-browser-session-menu'),
+      import('../src/lib/electron-ipc-client'),
+    ]);
+
+    const prevElectron = window.__LODY_ELECTRON__;
+    const longHost = '8092d635-local-ai.88137956.workers.dev';
+    const longUrl = `https://${longHost}/dashboard/preview`;
+    const browserId = 'public-browser-long-host-test';
+    const clearedCalls: Array<{ browserId: string; url: string }> = [];
+    const profile: S.ElectronPublicBrowserExternalProfile = {
+      source: 'chrome',
+      profileId: 'Profile 1',
+      browserName: 'Google Chrome Enterprise',
+      profileName: 'very.long.account.name@8092d635-local-ai.88137956.workers.dev',
+    };
+
+    const host = document.body.appendChild(document.createElement('div'));
+    const menuRoot = createRoot(host);
+    const flushAsync = async () => {
+      for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    };
+
+    window.__LODY_ELECTRON__ = true;
+    ipc.setElectronIpcBridgeOverride({
+      invoke: async (channel, payload) => {
+        if (channel === 'publicBrowser.listExternalProfiles') {
+          return { ok: true, profiles: [profile] };
+        }
+        if (channel === 'publicBrowser.clearSiteData') {
+          clearedCalls.push(payload as { browserId: string; url: string });
+          return { ok: true, domain: longHost };
+        }
+        return { ok: true };
+      },
+      on: () => () => {},
+    });
+
+    try {
+      await act(async () => {
+        menuRoot.render(<PublicBrowserSessionMenu browserId={browserId} url={longUrl} />);
+        await flushAsync();
+      });
+
+      const trigger = q<HTMLButtonElement>(host, '[data-testid="public-browser-session-button"]');
+      expect(trigger).not.toBeNull();
+      await act(async () => {
+        trigger!.click();
+        await flushAsync();
+      });
+
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"][data-open]');
+      expect(dialog).not.toBeNull();
+      expect(dialog!.textContent).toContain(longHost);
+
+      const expectedProfileTitle = `${profile.browserName} (${profile.profileName})`;
+      const profileButton = dialog!.querySelector<HTMLButtonElement>(
+        `button[title="${expectedProfileTitle}"]`
+      );
+      expect(profileButton).not.toBeNull();
+
+      const expectedClearLabel = `Clear cookies & data for ${longHost}`;
+      const clearButton = dialog!.querySelector<HTMLButtonElement>(
+        `button[title="${expectedClearLabel}"]`
+      );
+      expect(clearButton).not.toBeNull();
+      const clearLabelSpan = clearButton!.querySelector('span');
+      expect(clearLabelSpan?.textContent).toBe(expectedClearLabel);
+      expect(clearButton!.querySelector('svg')).not.toBeNull();
+
+      await act(async () => {
+        clearButton!.click();
+        await flushAsync();
+      });
+
+      expect(clearedCalls).toEqual([{ browserId, url: longUrl }]);
+      expect(document.querySelector('[role="dialog"][data-open]')).toBeNull();
+    } finally {
+      await act(async () => {
+        menuRoot.unmount();
+      });
+      host.remove();
+      ipc.setElectronIpcBridgeOverride(null);
+      window.__LODY_ELECTRON__ = prevElectron;
+    }
+  });
+
+  it('keeps preview toolbar tooltips on top without flipping under WebContentsView and hides PublicBrowserSurface for toolbar popovers and menus', async () => {
+    const [{ PublicBrowserSurface: RealPublicBrowserSurface }, { SessionBrowserToolbar }, ipc] =
+      await Promise.all([
+        vi.importActual<typeof import('../src/components/sessions/public-browser-surface')>(
+          '../src/components/sessions/public-browser-surface'
+        ),
+        import('../src/components/sessions/session-browser-toolbar'),
+        import('../src/lib/electron-ipc-client'),
+      ]);
+
+    const prevElectron = window.__LODY_ELECTRON__;
+    const prevCheckVisibility = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      'checkVisibility'
+    );
+    const prevGetBoundingClientRect = HTMLElement.prototype.getBoundingClientRect;
+    const prevRaf = window.requestAnimationFrame;
+    let viewVisible = false;
+    const browserId = 'public-browser-toolbar-overlays-test';
+
+    Object.defineProperty(HTMLElement.prototype, 'checkVisibility', {
+      configurable: true,
+      value(this: HTMLElement, options?: { checkOpacity?: boolean; checkVisibilityCSS?: boolean }) {
+        for (let node: HTMLElement | null = this; node; node = node.parentElement) {
+          if (node.hidden || node.style.display === 'none') return false;
+          if (options?.checkVisibilityCSS && node.style.visibility === 'hidden') return false;
+          if (
+            options?.checkOpacity &&
+            (node.style.opacity === '0' || node.hasAttribute('data-starting-style'))
+          ) {
+            return false;
+          }
+        }
+        return true;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function getBoundingClientRect() {
+      if (this.hasAttribute('data-public-browser-surface')) {
+        return {
+          x: 0,
+          y: 80,
+          left: 0,
+          top: 80,
+          right: 600,
+          bottom: 580,
+          width: 600,
+          height: 500,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      // Simulate the docked toolbar sitting near the top edge (y=46px) and a tall 2-line tooltip
+      // (48px), which would trigger Floating UI's default top->bottom flip if flip were enabled.
+      if (
+        this.getAttribute('data-testid') === 'preview-focus-indicator' ||
+        this.getAttribute('data-testid') === 'preview-status-trigger'
+      ) {
+        return {
+          x: 320,
+          y: 46,
+          left: 320,
+          top: 46,
+          right: 420,
+          bottom: 70,
+          width: 100,
+          height: 24,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      if (this.hasAttribute('data-side') && !this.hasAttribute('role')) {
+        return {
+          x: 0,
+          y: 0,
+          left: 0,
+          top: 0,
+          right: 260,
+          bottom: 48,
+          width: 260,
+          height: 48,
+          toJSON: () => ({}),
+        } as DOMRect;
+      }
+      return prevGetBoundingClientRect.call(this);
+    };
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      queueMicrotask(() => cb(performance.now()));
+      return 1;
+    }) as typeof window.requestAnimationFrame;
+
+    const host = document.body.appendChild(document.createElement('div'));
+    const toolbarRoot = createRoot(host);
+    const store = createStore();
+    const flushAsync = async () => {
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
+    };
+
+    window.__LODY_ELECTRON__ = true;
+    ipc.setElectronIpcBridgeOverride({
+      invoke: async (channel, payload) => {
+        const state: S.ElectronPublicBrowserState = {
+          browserId,
+          phase: 'ready',
+          url: 'https://example.com/',
+          canGoBack: false,
+          canGoForward: false,
+        };
+        if (channel === 'publicBrowser.create') {
+          viewVisible = true;
+          return { ok: true, state };
+        }
+        if (channel === 'publicBrowser.captureSnapshot') {
+          return { ok: true, dataUrl: 'data:image/jpeg;base64,/9j/4AAQSkZJRg==' };
+        }
+        if (channel === 'publicBrowser.setVisible') {
+          viewVisible = Boolean((payload as { visible?: boolean }).visible);
+          return { ok: true, state };
+        }
+        return { ok: true, state };
+      },
+      on: () => () => {},
+    });
+
+    try {
+      await act(async () => {
+        toolbarRoot.render(
+          <Provider store={store}>
+            <div>
+              <SessionBrowserToolbar
+                address="https://example.com/"
+                previewStatus={{ local: true, onStopSharing: () => {} }}
+                canGoBack={false}
+                canGoForward={false}
+                loading={false}
+                annotationEnabled={false}
+                annotationAvailable={false}
+                sharing={false}
+                shareAvailable={false}
+                hasShareUrl={false}
+                hasLocalPreview
+                publicBrowserSession={{ browserId, url: 'https://example.com/' }}
+                busy={false}
+                previewFocused
+                onExitPreviewFocus={() => {}}
+                onAddressChange={() => {}}
+                onRestoreAddress={() => {}}
+                onNavigate={() => {}}
+                onBack={() => {}}
+                onForward={() => {}}
+                onReload={() => {}}
+                onStop={() => {}}
+                onToggleAnnotation={() => {}}
+                onShare={() => {}}
+                onStopSharing={() => {}}
+                onStopPreviewAndProcess={() => {}}
+              />
+              <RealPublicBrowserSurface
+                browserId={browserId}
+                navigationRequest={null}
+                active
+                onStateChange={() => {}}
+                onNavigationRequestConsumed={() => {}}
+              />
+            </div>
+          </Provider>
+        );
+        await flushAsync();
+      });
+      expect(viewVisible).toBe(true);
+
+      // Focus indicator tooltip stays on side="top" (never flips under WebContentsView) and leaves
+      // the native view visible so preview focus is not dismissed on hover/focus.
+      const focusPill = q<HTMLButtonElement>(host, '[data-testid="preview-focus-indicator"]');
+      expect(focusPill).not.toBeNull();
+      await act(async () => {
+        focusPill!.focus();
+        await flushAsync();
+      });
+      const focusTooltip = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-open][data-side]')
+      ).find((el) => el.textContent?.includes('Shortcuts are active in preview'));
+      expect(focusTooltip).not.toBeUndefined();
+      expect(focusTooltip!.getAttribute('data-side')).toBe('top');
+      expect(viewVisible).toBe(true);
+      await act(async () => {
+        focusPill!.blur();
+        await flushAsync();
+      });
+
+      // Preview connection status tooltip also stays on side="top", and clicking its trigger opens
+      // the status popover which hides WebContentsView until closed.
+      const statusTrigger = q<HTMLButtonElement>(host, '[data-testid="preview-status-trigger"]');
+      expect(statusTrigger).not.toBeNull();
+      await act(async () => {
+        statusTrigger!.focus();
+        await flushAsync();
+      });
+      const statusTooltip = Array.from(
+        document.querySelectorAll<HTMLElement>('[data-open][data-side]')
+      ).find((el) => el.textContent?.includes('Local direct'));
+      expect(statusTooltip).not.toBeUndefined();
+      expect(statusTooltip!.getAttribute('data-side')).toBe('top');
+
+      await act(async () => {
+        statusTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="dialog"][data-open]')).not.toBeNull();
+      expect(viewVisible).toBe(false);
+      await act(async () => {
+        statusTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="dialog"][data-open]')).toBeNull();
+      expect(viewVisible).toBe(true);
+
+      // Disconnect split-button menu hides WebContentsView while open and restores it on close.
+      const disconnectMenuTrigger = q<HTMLButtonElement>(
+        host,
+        '[data-testid="browser-disconnect-button-menu"]'
+      );
+      expect(disconnectMenuTrigger).not.toBeNull();
+      await act(async () => {
+        disconnectMenuTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="menu"][data-open]')).not.toBeNull();
+      expect(viewVisible).toBe(false);
+      await act(async () => {
+        disconnectMenuTrigger!.click();
+        await flushAsync();
+      });
+      expect(document.querySelector('[role="menu"][data-open]')).toBeNull();
+      expect(viewVisible).toBe(true);
+    } finally {
+      await act(async () => {
+        toolbarRoot.unmount();
+      });
+      host.remove();
+      ipc.setElectronIpcBridgeOverride(null);
+      window.__LODY_ELECTRON__ = prevElectron;
+      window.requestAnimationFrame = prevRaf;
+      HTMLElement.prototype.getBoundingClientRect = prevGetBoundingClientRect;
+      if (prevCheckVisibility) {
+        Object.defineProperty(HTMLElement.prototype, 'checkVisibility', prevCheckVisibility);
+      } else {
+        delete (HTMLElement.prototype as { checkVisibility?: unknown }).checkVisibility;
+      }
+    }
+  });
+
+  it('handles urlNavigationRequest for public web links and consumes the request once', async () => {
+    window.__LODY_ELECTRON__ = true;
+    const rt = mkRt({ plane: 'local' });
+    const onUrlHandled = vi.fn();
+    await mountPanel(rt.runtime, {
+      urlReq: { id: 1, url: 'https://example.com/docs', fromPage: true },
+      onUrlHandled,
+    });
+
+    expect(onUrlHandled).toHaveBeenCalledWith(1);
+    expect(pub(box!)?.getAttribute('data-url')).toBe('https://example.com/docs');
+    expect(addr(box!)).toBe('https://example.com/docs');
+  });
+
+  it('refuses private-LAN and requires explicit approval for remote loopback urlNavigationRequest', async () => {
+    window.__LODY_ELECTRON__ = true;
+    const rt = mkRt({ plane: 'cloud' });
+    const onUrlHandled = vi.fn();
+    await mountPanel(rt.runtime, {
+      urlReq: { id: 1, url: 'http://192.168.1.10/admin', fromPage: true },
+      onUrlHandled,
+    });
+
+    expect(onUrlHandled).toHaveBeenCalledWith(1);
+    expect(pub(box!)).toBeNull();
+    expect(box?.textContent).toContain('private network address');
+
+    await reset();
+    const rtRemote = mkRt({
+      plane: 'cloud',
+      preview: {
+        connection: {
+          ...remConn,
+          target: { protocol: 'http', host: '127.0.0.1', port: 3000, path: '/' },
+        },
+      },
+    });
+    const onRemoteHandled = vi.fn();
+    await mountPanel(rtRemote.runtime, {
+      urlReq: { id: 2, url: 'http://127.0.0.1:5173/admin', fromPage: true },
+      onUrlHandled: onRemoteHandled,
+    });
+
+    expect(onRemoteHandled).toHaveBeenCalledWith(2);
+    expect(rtRemote.create).not.toHaveBeenCalled();
+    expect(addr(box!)).toBe('http://127.0.0.1:5173/admin');
+    expect(box?.textContent).toContain('Press Enter to authorize');
+  });
+
+  it('syncs the empty-state URL input with the toolbar address bar and opens on submit or Open click', async () => {
+    const t = mkRt();
+    const el = await mountPanel(t.runtime);
+    const emptyState = q(el, '[data-testid="browser-preview-empty-state"]');
+    expect(emptyState).not.toBeNull();
+
+    const toolbarInput = q<HTMLInputElement>(el, 'input[aria-label="Address"]')!;
+    const emptyInput = q<HTMLInputElement>(emptyState!, 'input[aria-label="Preview URL"]')!;
+    const openButton = q<HTMLButtonElement>(emptyState!, 'button[type="submit"]')!;
+
+    expect(openButton.textContent).toContain('Open');
+    expect(openButton.disabled).toBe(true);
+
+    await submitInputForm(emptyInput);
+    expect([pub(el), q(el, '[role="alert"]')]).toEqual([null, null]);
+
+    await typeInput(emptyInput, 'example.com/preview');
+    expect([toolbarInput.value, emptyInput.value, openButton.disabled]).toEqual([
+      'example.com/preview',
+      'example.com/preview',
+      false,
+    ]);
+
+    await typeInput(toolbarInput, 'example.com/docs');
+    expect(emptyInput.value).toBe('example.com/docs');
+
+    await act(async () => {
+      emptyInput.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: 'Escape',
+          isComposing: true,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+    });
+    expect([toolbarInput.value, emptyInput.value]).toEqual([
+      'example.com/docs',
+      'example.com/docs',
+    ]);
+
+    await act(async () => {
+      emptyInput.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      );
+    });
+    expect([toolbarInput.value, emptyInput.value, openButton.disabled]).toEqual(['', '', true]);
+
+    await typeInput(emptyInput, 'example.com/preview');
+    await submitInputForm(emptyInput);
+    expect(pub(el)?.getAttribute('data-url')).toBe('https://example.com/preview');
+    expect(q(el, '[data-testid="browser-preview-empty-state"]')).toBeNull();
+  });
+
+  it('pre-fills the empty-state URL input when a candidate is available and opens via Open button', async () => {
+    const t = mkRt({ plane: 'cloud', preview: { candidate: reported.candidate } });
+    const el = await mountPanel(t.runtime);
+    const emptyState = q(el, '[data-testid="browser-preview-empty-state"]');
+    expect(emptyState).not.toBeNull();
+
+    const emptyInput = q<HTMLInputElement>(emptyState!, 'input[aria-label="Preview URL"]')!;
+    const openButton = q<HTMLButtonElement>(emptyState!, 'button[type="submit"]')!;
+    expect([emptyInput.value, openButton.disabled]).toEqual([DASH, false]);
+
+    await actFlush(() => openButton.click());
+    expect(t.create).toHaveBeenCalledWith(
+      mid,
+      sid,
+      'user-1',
+      tgt,
+      expect.objectContaining({ source: 'browser_address', target: tgt }),
+      { restart: undefined }
+    );
+    expect(mgd(el)).not.toBeNull();
   });
 });

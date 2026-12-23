@@ -3,6 +3,7 @@ export {
   SIDE_SESSION_PANEL_PREFIX,
   PERSISTABLE_PANEL_INSTANCE_KINDS,
   createSidePanelInstance,
+  filterPersistableSidePanelTabId,
   getSideSessionPanelTabId,
   isDetachableSidePanelKind,
   isMultiInstanceSidePanelKind,
@@ -12,15 +13,19 @@ export {
   isSplittableSidePanelKind,
   isSplittableSidePanelTabId,
   isViewerTabId,
+  isWorkspacePersistentDetachedKind,
   normalizeSidePanelInstance,
   parseSidePanelKindFromId,
   parseSidePanelTabId,
   parseSideSessionPanelTabId,
+  type DetachedPanelPersistence,
   type DetachedPanelWindowBoundsDefaults,
   type MultiInstanceSidePanelKind,
   type MultiPanelTabId,
   type ParsedSidePanelTabId,
   type PersistablePanelInstanceKind,
+  type PersistableSelectionSidePanelKind,
+  type SessionScopedDetachedKind,
   type SidePanelCardinality,
   type SidePanelDefinition,
   type SidePanelInstance,
@@ -32,10 +37,12 @@ export {
   type SplittableSidePanelTabId,
   type ViewerTabId,
   type ViewerTabKind,
+  type WorkspacePersistentDetachedKind,
 } from './registry';
 export {
   alignSplitPairInTabOrder,
   formatDetachedPanelWindowTitle,
+  formatPrTabDisplayTitle,
   getEffectiveSidePanelTabSplit,
   getSidePanelTabCloseFallback,
   getSidePanelTabSelection,
@@ -52,13 +59,23 @@ export {
   type SidePanelTabSlotSpan,
   type SidePanelTabSplit,
   type SidePanelVisualSlot,
+  type ViewerTab,
 } from './model';
 export {
   DetachedPanelWindowPortal,
   type DetachedPanelWindowPortalProps,
 } from './detached-panel-window';
+export type { DetachPanelWindowCoords } from './detached-popup-transport';
 export {
-  useDetachedPanelWindows,
-  type DetachedPanelWindowEntry,
-  type DetachPanelWindowCoords,
-} from './use-detached-panel-windows';
+  useSessionDetachedPanels,
+  workspaceDetachedPanelsStore,
+  type ActiveSessionDetachedBridge,
+  type DetachedCloseReason,
+  type DetachedPanelScopeKey,
+  type OffSessionDirtyCloseNotice,
+  type PendingSessionRedockRequest,
+  type SessionDetachedPanelWindowEntry,
+  type WorkspaceDetachedPanelPayload,
+  type WorkspaceDetachedPanelRecord,
+} from './detached-panels';
+export { WorkspaceDetachedPanelHost } from './workspace-detached-panel-host';

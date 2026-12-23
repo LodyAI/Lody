@@ -1,0 +1,513 @@
+/* Only mounted during the landing page Easter egg. Keep app captures in the user's theme. */
+.site-frame.landing-home[data-memphis] {
+  --landing-bg: 48 100% 96%;
+  --landing-ink: 245 20% 11%;
+  --landing-ink-muted: 245 14% 22%;
+  --landing-primary: 249 70% 38%;
+  --landing-border: var(--landing-ink);
+  --landing-surface-1: 48 100% 98%;
+  --landing-surface-2: 47 100% 83%;
+  --ink: hsl(var(--landing-ink));
+  --paper: hsl(var(--landing-bg));
+  --mint: #61d6cc;
+  --pink: #ff9fc0;
+  --yellow: #ffe569;
+  --blue: #90cbf4;
+  --rule: 2.5px solid var(--ink);
+  --dots: radial-gradient(var(--ink) 1.6px, transparent 1.9px) 0 0 / 10px 10px;
+  --pop: url('/landing/memphis-pop.svg');
+  --jelly: url('/landing/memphis-mark.svg');
+  color-scheme: light;
+}
+html .site-frame.landing-home[data-memphis] .site-nav {
+  background: var(--paper);
+  border: var(--rule);
+  border-radius: 14px;
+  box-shadow: 4px 5px var(--ink);
+  backdrop-filter: none;
+}
+[data-memphis] .site-nav__brand img,
+[data-memphis] .landing-icon > img:first-child {
+  content: var(--jelly);
+  filter: none;
+}
+[data-memphis] .landing-hero {
+  background: var(--paper);
+}
+[data-memphis] .landing-hero__intro,
+[data-memphis] .landing-close {
+  isolation: isolate;
+}
+/* Keep the art at the edges so the centre stays legible in every locale. */
+[data-memphis] :is(.landing-hero__intro, .landing-close)::before,
+[data-memphis] :is(.landing-hero__intro, .landing-close)::after {
+  content: '';
+  position: absolute;
+  inset: 50% auto auto 0;
+  width: min(21vw, 350px);
+  height: auto;
+  aspect-ratio: 1;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    var(--jelly) center / 83% no-repeat,
+    radial-gradient(circle at 52% 52%, var(--ink) 1.6px, transparent 2px) 0 0 / 12px 12px;
+  border-radius: 50%;
+  transform: translate(-8%, -42%) rotate(-15deg);
+  opacity: 1;
+  mask-image: none;
+}
+[data-memphis] :is(.landing-hero__intro, .landing-close)::after {
+  inset-inline: auto 0;
+  background: var(--pop) center / contain no-repeat;
+  transform: translate(3%, -50%);
+}
+[data-memphis] .landing-hero__backdrop {
+  background: var(--mint);
+  clip-path: polygon(0 0, 100% 0, 100% 43%, 0 54%);
+}
+[data-memphis] .landing-hero__backdrop::before,
+[data-memphis] .landing-hero__backdrop::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: var(--yellow);
+  clip-path: polygon(0 19%, 20% 60%, 0 60%);
+}
+[data-memphis] .landing-hero__backdrop::after {
+  background: var(--pink);
+  clip-path: polygon(100% 17%, 100% 52%, 73% 52%);
+}
+[data-memphis] .landing-hero__title,
+[data-memphis] .landing-close h2 {
+  font-weight: 850;
+  text-shadow: 0.045em 0.05em var(--paper);
+  letter-spacing: -0.045em;
+}
+[data-memphis] .landing-hero__lead {
+  font-weight: 530;
+  color: var(--ink);
+}
+[data-memphis] .landing-button {
+  border: var(--rule);
+  background: var(--yellow);
+  color: var(--ink);
+  box-shadow: 4px 5px var(--ink);
+  font-weight: 750;
+  border-radius: 10px;
+  transition:
+    transform 0.15s,
+    box-shadow 0.15s;
+}
+[data-memphis] .landing-source {
+  background: var(--paper);
+}
+[data-memphis] .landing-button:hover {
+  transform: translate(-2px, -2px);
+  box-shadow: 6px 7px var(--ink);
+}
+[data-memphis] .landing-button:active {
+  transform: translate(3px, 3px);
+  box-shadow: 1px 2px var(--ink);
+}
+[data-memphis] .landing-window,
+[data-memphis] .landing-mobile-screen,
+[data-memphis] .landing-terminal,
+[data-memphis] .tool-shot {
+  border: var(--rule);
+  box-shadow: 6px 7px var(--ink);
+}
+html .landing-home[data-memphis] .landing-window {
+  background: var(--blue);
+}
+[data-memphis] .landing-story {
+  --feature-glass: var(--paper);
+}
+[data-memphis] .landing-story h2 {
+  font-weight: 820;
+  text-decoration: underline;
+  text-decoration-color: var(--accent, var(--yellow));
+  text-decoration-thickness: 0.22em;
+  text-underline-offset: -0.1em;
+  text-decoration-skip-ink: none;
+}
+[data-memphis] .landing-feature {
+  position: relative;
+  border-top: var(--rule);
+  --accent: var(--pink);
+}
+[data-memphis] #dispatch {
+  --accent: var(--mint);
+}
+[data-memphis] #mobile {
+  --accent: var(--blue);
+}
+[data-memphis] .landing-feature::before {
+  content: '';
+  position: absolute;
+  top: -15px;
+  left: 4%;
+  width: 92px;
+  height: 30px;
+  border: var(--rule);
+  transform: rotate(-7deg);
+  background: repeating-linear-gradient(115deg, var(--ink) 0 3px, var(--accent) 3px 10px);
+}
+[data-memphis] #dispatch .landing-feature__visual::before,
+[data-memphis] .mem-phone::before {
+  content: '';
+  position: absolute;
+  inset: -7% 0;
+  border-radius: 50%;
+  background: var(--dots), var(--accent);
+  transform: rotate(-12deg);
+  z-index: -1;
+}
+[data-memphis] .landing-panel canvas {
+  display: none;
+}
+[data-memphis] .landing-dispatch .dispatch-parent,
+[data-memphis] .landing-dispatch .dispatch-child {
+  background: var(--paper);
+  border: var(--rule);
+  box-shadow: 4px 5px var(--ink);
+}
+[data-memphis] .landing-dispatch {
+  --dispatch-success: #11644c;
+  --dispatch-alert: #9b3912;
+}
+[data-memphis] .landing-dispatch .dispatch-child {
+  background: white;
+  border-width: 1px;
+  box-shadow: 1px 2px var(--ink);
+}
+[data-memphis] .mem-phone::before {
+  inset: 9% -22%;
+}
+[data-memphis] .landing-terminal {
+  background: var(--yellow);
+}
+[data-memphis] #workflow-list :is(input:checked + label, [aria-expanded='true']) {
+  background: var(--mint);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 2px var(--ink);
+  border-radius: 9px;
+  font-weight: 700;
+  padding-inline: 14px;
+}
+[data-memphis] .landing-close {
+  border-block: var(--rule);
+  background:
+    linear-gradient(39deg, var(--mint) 19%, transparent 19.1%),
+    linear-gradient(-42deg, var(--blue) 21%, transparent 21.1%),
+    linear-gradient(155deg, var(--yellow) 17%, transparent 17.1%), var(--pink);
+}
+[data-memphis] .landing-close::before {
+  background: var(--pop) center/contain no-repeat;
+}
+[data-memphis] .landing-close::after {
+  transform: translate(8%, -50%) rotate(145deg);
+}
+[data-memphis] .landing-icon {
+  background: var(--mint);
+  border: var(--rule);
+  border-radius: 23%;
+  box-shadow: 4px 4px var(--ink);
+  filter: none;
+}
+[data-memphis] .landing-icon[data-phase='idle'] .landing-icon-sheen {
+  mask-image: var(--jelly);
+}
+[data-memphis] .underwater-footer {
+  background: var(--yellow);
+  --landing-ink-muted: var(--landing-ink);
+}
+@media (max-width: 1000px) {
+  [data-memphis] .landing-hero__intro::before,
+  [data-memphis] .landing-hero__intro::after {
+    top: auto;
+    bottom: 0;
+    transform: translateX(-25%);
+    width: 16vw;
+  }
+  [data-memphis] .landing-hero__intro::after {
+    transform: translateX(25%);
+  }
+}
+@media (max-width: 768px) {
+  [data-memphis] .landing-hero__backdrop::before,
+  [data-memphis] .landing-hero__backdrop::after {
+    display: none;
+  }
+  [data-memphis] .landing-hero__intro::before,
+  [data-memphis] .landing-hero__intro::after {
+    width: 70px;
+    bottom: -18px;
+  }
+  [data-memphis] .landing-close::before {
+    top: 13%;
+    width: 35vw;
+  }
+  [data-memphis] .landing-close::after {
+    top: 86%;
+    width: 35vw;
+  }
+}
+[data-memphis] :is(.tool-dialog, .tool-shot) {
+  background: var(--paper);
+}
+.mem-scene {
+  display: block;
+  width: 100%;
+  max-height: 100%;
+  overflow: hidden;
+  filter: contrast(1.14) brightness(1.06);
+  mix-blend-mode: multiply;
+}
+[data-memphis] .tool-shot .mem-scene,
+[data-memphis] .tool-detail .mem-scene {
+  width: min(100%, 540px);
+  margin: auto;
+  aspect-ratio: 1.45;
+}
+.mem-workspace {
+  width: min(90%, 1080px);
+  margin: auto;
+  container-type: inline-size;
+}
+.mem-shell {
+  font-size: clamp(13px, 1.55cqw, 17px);
+  font-weight: 550;
+  text-align: left;
+  display: grid;
+  grid-template-columns: 23% minmax(0, 1fr);
+  background: var(--paper);
+  border: 3px solid var(--ink);
+  border-radius: 22px;
+  box-shadow: 7px 8px var(--ink);
+  overflow: hidden;
+}
+.mem-shell svg {
+  width: 1.2em;
+  height: 1.2em;
+  flex: none;
+  stroke-width: 2.5;
+}
+.mem-bar,
+.mem-thread strong,
+.mem-compose,
+.mem-side :is(strong, b) {
+  display: flex;
+  align-items: center;
+  gap: 0.6em;
+}
+.mem-bar {
+  grid-column: 1/-1;
+  background: var(--yellow);
+  border-bottom: var(--rule);
+  justify-content: space-between;
+  padding: 0.9em 1.35em;
+}
+.mem-bar span {
+  letter-spacing: 0.08em;
+  font-size: 0.85em;
+}
+.mem-side {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45em;
+  padding: 1.5em 1.1em;
+  border-right: var(--rule);
+  background: var(--blue);
+}
+.mem-side strong {
+  margin-top: 1.2em;
+}
+.mem-side span {
+  padding: 0.28em 0.65em 0.28em 1.8em;
+  font-size: 0.94em;
+}
+.mem-side span:first-of-type,
+.mem-side b {
+  background: var(--paper);
+  border: 2px solid;
+  border-radius: 8px;
+}
+.mem-side b {
+  background: var(--pink);
+  padding: 0.55em 0.7em;
+  box-shadow: 2px 3px;
+}
+.mem-side img {
+  width: 64%;
+  margin: auto auto 1em;
+  transform: rotate(-12deg);
+}
+.mem-thread {
+  min-width: 0;
+  padding: 4% 7%;
+  display: grid;
+  gap: 0.8em;
+  grid-template-columns: minmax(0, 1fr);
+}
+.mem-prompt {
+  justify-self: end;
+  background: var(--pink);
+  border: 2px solid;
+  border-radius: 1.15em 1.15em 0.15em 1.15em;
+  padding: 0.6em 1.1em;
+  max-width: 90%;
+}
+.mem-compose {
+  background: white;
+  padding: 0.7em 1em;
+  border: 2px solid;
+  border-radius: 1.6em;
+  margin-top: 0.65em;
+  color: var(--ink);
+}
+.mem-compose svg:last-child {
+  margin-left: auto;
+  background: var(--mint);
+  border: 1.5px solid;
+  border-radius: 50%;
+  padding: 3px;
+  width: 1.8em;
+  height: 1.8em;
+}
+[data-memphis] .mem-thread .landing-water {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  height: auto;
+  background: white;
+  color: var(--ink);
+  border: 2px solid;
+  border-radius: 14px;
+  --muted: var(--ink);
+  --node: white;
+  --range: #afafc5;
+  --pop: #5242bc;
+}
+.mem-thread .landing-water__controls {
+  font-size: 0.88em;
+  height: 3.3em;
+  gap: 0.7em;
+  padding: 0 0.9em;
+}
+.mem-thread .landing-water input[type='range'] {
+  min-width: 0;
+  flex: 1;
+}
+.mem-thread .landing-water__scene {
+  flex: none;
+  aspect-ratio: 3;
+}
+.mem-waves {
+  position: absolute;
+  inset: -6%;
+  background: url('/landing/memphis-ocean.webp') center/cover;
+  animation: mem-tide 4s ease-in-out alternate infinite;
+}
+@keyframes mem-tide {
+  from {
+    transform: translate(-3%, 1.6%);
+  }
+  to {
+    transform: translate(3%, -1.6%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mem-waves {
+    animation: none;
+  }
+}
+.mem-phone {
+  position: relative;
+  width: min(80%, 312px);
+  margin: auto;
+}
+.mem-phone .mem-shell {
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 14px;
+  border: 7px solid var(--ink);
+  border-radius: 38px;
+  box-shadow:
+    6px 6px var(--mint),
+    8px 8px var(--ink);
+}
+.mem-phone .mem-bar {
+  padding-top: 2em;
+}
+.mem-phone .mem-thread {
+  padding: 1.6em 1em;
+  gap: 1.15em;
+}
+.mem-phone .mem-thread img {
+  width: 100%;
+  aspect-ratio: 1.45;
+  object-fit: cover;
+  object-position: 65% center;
+  border: 2px solid;
+  border-radius: 12px;
+}
+@container (max-width:650px) {
+  .mem-workspace .mem-shell {
+    grid-template-columns: minmax(0, 1fr);
+    box-shadow: 4px 5px;
+  }
+  .mem-side {
+    display: none;
+  }
+  .mem-workspace .mem-thread {
+    padding: 5% 4%;
+  }
+  .mem-thread .landing-water__controls {
+    font-size: clamp(10px, 3.25cqw, 14px);
+    padding: 0 0.55em;
+    gap: 0.45em;
+  }
+  .mem-thread .landing-water__scene {
+    aspect-ratio: 2;
+  }
+}
+.mem-swimmer {
+  position: absolute;
+  z-index: -1;
+  width: clamp(138px, 22vw, 344px);
+  left: 0;
+  top: 0;
+  transform: translate(5vw, 12%) rotate(44deg);
+  cursor: pointer;
+  touch-action: manipulation;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+.mem-swimmer svg {
+  width: 100%;
+  display: block;
+  overflow: visible;
+}
+[data-memphis] .landing-close {
+  overflow: clip;
+}
+[data-memphis] .landing-close::before {
+  top: 78%;
+  width: min(19vw, 245px);
+}
+[data-memphis] .landing-close::after {
+  top: 78%;
+  width: min(19vw, 245px);
+}
+@media (max-width: 768px) {
+  .mem-swimmer {
+    transform: translate(10vw, 20%) rotate(44deg);
+    width: clamp(114px, 32vw, 160px);
+  }
+  [data-memphis] .landing-close::before,
+  [data-memphis] .landing-close::after {
+    width: 27vw;
+    top: 86%;
+  }
+}

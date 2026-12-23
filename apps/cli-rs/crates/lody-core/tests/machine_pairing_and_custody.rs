@@ -1,8 +1,6 @@
-use async_trait::async_trait;
 use lody_core::e2ee::machine_custody::{
-    CustodyProtection, MACHINE_CUSTODY_PROVIDER_ID, MACHINE_KEYRING_SERVICE, MachineCustody,
-    MachineCustodyConfig, MachineKekCustody, MachineKekCustodyError, OsKeyringDriver,
-    SubprocessOsKeyringDriver, WrappedKekBlob,
+    CustodyProtection, MACHINE_CUSTODY_PROVIDER_ID, MachineCustody, MachineCustodyConfig,
+    MachineKekCustody, MachineKekCustodyError, WrappedKekBlob,
 };
 use lody_core::e2ee::machine_pairing::{
     CHECKPOINT_INTERVAL, KeyBundle, LOCAL_E2EE_PAIRING_PATH, LOCAL_E2EE_RESET_PATH,
@@ -26,16 +24,11 @@ use loro_e2ee_core::pq_sig::{P384_PK_LEN, SignatureSeed};
 use loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
-use zeroize::Zeroizing;
 
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -776,337 +769,114 @@ fn retained_binding_covers_all_four_states_permissions_traversal_and_symlinks() 
     }
 }
 
-#[derive(Default)]
-struct MockKeyringState {
-    entries: Mutex<BTreeMap<(String, String), Zeroizing<String>>>,
-    fail_get: Mutex<bool>,
-    fail_set: Mutex<bool>,
-    get_calls: AtomicUsize,
-    set_calls: AtomicUsize,
-    delete_calls: AtomicUsize,
-}
-
-struct MockOsKeyringDriver {
-    state: Arc<MockKeyringState>,
-}
-
-impl MockOsKeyringDriver {
-    fn new() -> (Self, Arc<MockKeyringState>) {
-        let state = Arc::new(MockKeyringState::default());
-        (
-            Self {
-                state: Arc::clone(&state),
-            },
-            state,
-        )
-    }
-
-    fn from_state(state: Arc<MockKeyringState>) -> Self {
-        Self { state }
-    }
-}
-
-#[async_trait]
-impl OsKeyringDriver for MockOsKeyringDriver {
-    async fn get_password(
-        &self,
-        service: &str,
-        account: &str,
-    ) -> Result<Option<Zeroizing<String>>, MachineKekCustodyError> {
-        self.state.get_calls.fetch_add(1, Ordering::SeqCst);
-        if *self.state.fail_get.lock().expect("lock") {
-            return Err(MachineKekCustodyError::Unavailable(
-                "mock OS keychain locked".to_string(),
-            ));
-        }
-        let entries = self.state.entries.lock().expect("lock");
-        Ok(entries
-            .get(&(service.to_string(), account.to_string()))
-            .cloned())
-    }
-
-    async fn set_password(
-        &self,
-        service: &str,
-        account: &str,
-        secret: &str,
-    ) -> Result<(), MachineKekCustodyError> {
-        self.state.set_calls.fetch_add(1, Ordering::SeqCst);
-        if *self.state.fail_set.lock().expect("lock") {
-            return Err(MachineKekCustodyError::Unavailable(
-                "mock OS keychain write denied".to_string(),
-            ));
-        }
-        let mut entries = self.state.entries.lock().expect("lock");
-        entries.insert(
-            (service.to_string(), account.to_string()),
-            Zeroizing::new(secret.to_string()),
-        );
-        Ok(())
-    }
-
-    async fn delete_password(
-        &self,
-        service: &str,
-        account: &str,
-    ) -> Result<(), MachineKekCustodyError> {
-        self.state.delete_calls.fetch_add(1, Ordering::SeqCst);
-        let mut entries = self.state.entries.lock().expect("lock");
-        entries.remove(&(service.to_string(), account.to_string()));
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
 #[test]
-fn e2ee_macos_keychain_reopens_and_fails_closed_after_entry_loss() {
-    use std::process::{Command, Stdio};
-
-    struct Keychain(PathBuf);
-
-    impl Drop for Keychain {
-        fn drop(&mut self) {
-            let deleted = Command::new("/usr/bin/security")
-                .arg("delete-keychain")
-                .arg(&self.0)
-                .stdin(Stdio::null())
-                .output();
-            if !deleted.is_ok_and(|out| out.status.success()) && !std::thread::panicking() {
-                panic!("could not delete temporary keychain");
-            }
-        }
-    }
-
-    let temp = TestTempDir::new("keychain");
-    let path = temp.path().join("isolated machine.keychain");
-    let driver = Arc::new(SubprocessOsKeyringDriver::with_keychain(&path).unwrap());
-    let created = Command::new("/usr/bin/security")
-        .args(["create-keychain", "-p", "synthetic-test-only"])
-        .arg(&path)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run security create-keychain");
-    assert!(
-        created.status.success(),
-        "create isolated keychain: {}",
-        String::from_utf8_lossy(&created.stderr)
-    );
-    let _keychain = Keychain(path);
-
-    let directory = temp.path().join("custody");
-    let open = || {
-        MachineCustody::new(MachineCustodyConfig {
-            directory: directory.clone(),
-            require_os_protection: false,
-            remember_keyring: false,
-            driver: driver.clone(),
-        })
-    };
-    let aad = b"server|group|device";
-    let key = [0x5a; 32];
-    let wrapped = temp.path().join("wrapped");
-    {
-        let custody = open();
-        let blob = block_on_ready(custody.wrap_kek("key", aad, &key)).expect("wrap");
-        assert_eq!(
-            custody.cached_protection(),
-            Some(CustodyProtection::OsKeystore)
-        );
-        fs::write(&wrapped, blob.ciphertext).expect("persist wrapped bytes");
-    }
-    let blob = WrappedKekBlob {
-        provider_id: MACHINE_CUSTODY_PROVIDER_ID.into(),
-        ciphertext: fs::read(wrapped).unwrap(),
-    };
-    let account = hex::encode(Sha256::digest(directory.as_os_str().as_encoded_bytes()));
-    // A duplicate add must leave the original wrapping key usable.
-    assert!(
-        block_on_ready(driver.set_password(MACHINE_KEYRING_SERVICE, &account, &"00".repeat(32)))
-            .is_err()
-    );
-    {
-        let reopened = open();
-        let restored = block_on_ready(reopened.unwrap_kek("key", aad, &blob)).expect("cold unwrap");
-        assert_eq!(*restored, key);
-        assert_eq!(
-            reopened.cached_protection(),
-            Some(CustodyProtection::OsKeystore)
-        );
-    }
-
-    let master = fs::read(directory.join("kek.safe-storage")).unwrap();
-    block_on_ready(driver.delete_password(MACHINE_KEYRING_SERVICE, &account)).unwrap();
-    assert!(matches!(
-        block_on_ready(open().unwrap_kek("key", aad, &blob)),
-        Err(MachineKekCustodyError::IdentityLost(_))
-    ));
-    assert!(
-        block_on_ready(driver.get_password(MACHINE_KEYRING_SERVICE, &account))
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(
-        fs::read(directory.join("protection")).unwrap(),
-        b"os-keystore"
-    );
-    assert_eq!(
-        fs::read(directory.join("kek.safe-storage")).unwrap(),
-        master
-    );
-}
-
-#[test]
-fn machine_custody_lazy_init_permanent_os_protection_no_silent_downgrade_and_wrap_unwrap() {
-    let temp = TestTempDir::new("custody-os");
+fn machine_custody_lazy_init_file_protection_wrap_unwrap_and_delete() {
+    let temp = TestTempDir::new("custody-file-lifecycle");
     let custody_dir = temp.path().join("custody");
-    let (driver, state) = MockOsKeyringDriver::new();
 
-    // 1. Lazy construction: 0 keyring calls, 0 disk files created
-    let custody = MachineCustody::new(MachineCustodyConfig {
-        directory: custody_dir.clone(),
-        require_os_protection: false,
-        remember_keyring: false,
-        driver: Arc::new(driver),
-    });
+    // 1. Lazy construction performs zero disk I/O.
+    let custody = MachineCustody::new(MachineCustodyConfig::new(custody_dir.clone()));
     assert_eq!(custody.cached_protection(), None);
-    assert_eq!(state.get_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(state.set_calls.load(Ordering::SeqCst), 0);
     assert!(!custody_dir.exists());
 
-    // 2. First use fixes OsKeystore permanently
+    // 2. First use selects File protection permanently.
     let dek = [0x5a; 32];
     let aad = b"srv|grp|dev";
-    let blob =
-        block_on_ready(custody.wrap_kek("key-v1", aad, &dek)).expect("wrap under os-keystore");
+    let blob = block_on_ready(custody.wrap_kek("key-v1", aad, &dek)).expect("wrap under file");
     assert_eq!(blob.provider_id, MACHINE_CUSTODY_PROVIDER_ID);
-    assert_eq!(
-        custody.cached_protection(),
-        Some(CustodyProtection::OsKeystore)
-    );
+    assert_eq!(custody.cached_protection(), Some(CustodyProtection::File));
     assert_eq!(
         fs::read_to_string(custody_dir.join("protection")).expect("read protection"),
-        "os-keystore"
-    );
-    assert_eq!(state.set_calls.load(Ordering::SeqCst), 1);
-
-    // Reopen when OS keyring fails temporarily -> MUST error and NEVER downgrade to File!
-    *state.fail_get.lock().expect("lock") = true;
-    let custody_reopen_fail = MachineCustody::new(MachineCustodyConfig {
-        directory: custody_dir.clone(),
-        require_os_protection: false,
-        remember_keyring: false,
-        driver: Arc::new(MockOsKeyringDriver::from_state(Arc::clone(&state))),
-    });
-    assert!(matches!(
-        block_on_ready(custody_reopen_fail.unwrap_kek("key-v1", aad, &blob)),
-        Err(MachineKekCustodyError::Unavailable(_))
-    ));
-    assert_eq!(
-        fs::read_to_string(custody_dir.join("protection")).expect("protection untouched"),
-        "os-keystore"
+        "file"
     );
 
-    // Recover OS keyring -> reopen succeeds and unwraps original DEK
-    *state.fail_get.lock().expect("lock") = false;
-    let custody_reopen_ok = MachineCustody::new(MachineCustodyConfig {
-        directory: custody_dir.clone(),
-        require_os_protection: false,
-        remember_keyring: false,
-        driver: Arc::new(MockOsKeyringDriver::from_state(Arc::clone(&state))),
-    });
-    let unwrapped = block_on_ready(custody_reopen_ok.unwrap_kek("key-v1", aad, &blob))
-        .expect("unwrap after recovery");
+    // 3. Reopen unwraps the original DEK and rejects wrong AAD.
+    let reopened = MachineCustody::new(MachineCustodyConfig::new(custody_dir.clone()));
+    let unwrapped =
+        block_on_ready(reopened.unwrap_kek("key-v1", aad, &blob)).expect("unwrap after reopen");
     assert_eq!(*unwrapped, dek);
-
-    // Wrong AAD fails authentication
     assert!(matches!(
-        block_on_ready(custody_reopen_ok.unwrap_kek("key-v1", b"wrong-aad", &blob)),
+        block_on_ready(reopened.unwrap_kek("key-v1", b"wrong-aad", &blob)),
         Err(MachineKekCustodyError::UnwrapFailed(_))
     ));
 
-    // Wrap a second key_id, delete first key_id -> second remains usable, first is NotFound
+    // 4. Wrap a second key_id, delete first key_id -> second remains usable, first is NotFound.
     let dek2 = [0x99; 32];
-    let blob2 = block_on_ready(custody_reopen_ok.wrap_kek("key-v2", aad, &dek2)).expect("wrap v2");
-    block_on_ready(custody_reopen_ok.delete_kek("key-v1")).expect("delete v1");
+    let blob2 = block_on_ready(reopened.wrap_kek("key-v2", aad, &dek2)).expect("wrap v2");
+    block_on_ready(reopened.delete_kek("key-v1")).expect("delete v1");
     assert!(matches!(
-        block_on_ready(custody_reopen_ok.unwrap_kek("key-v1", aad, &blob)),
+        block_on_ready(reopened.unwrap_kek("key-v1", aad, &blob)),
         Err(MachineKekCustodyError::NotFound)
     ));
     assert_eq!(
-        *block_on_ready(custody_reopen_ok.unwrap_kek("key-v2", aad, &blob2)).expect("v2 intact"),
+        *block_on_ready(reopened.unwrap_kek("key-v2", aad, &blob2)).expect("v2 intact"),
         dek2
     );
 
-    // Verify no silent replacement if OS keyring entry disappears while kek.safe-storage exists
-    let account_hash = hex::encode(Sha256::digest(custody_dir.as_os_str().as_encoded_bytes()));
-    state
-        .entries
-        .lock()
-        .expect("lock")
-        .remove(&(MACHINE_KEYRING_SERVICE.to_string(), account_hash));
-    let custody_lost = MachineCustody::new(MachineCustodyConfig {
-        directory: custody_dir,
-        require_os_protection: false,
-        remember_keyring: false,
-        driver: Arc::new(MockOsKeyringDriver::from_state(Arc::clone(&state))),
-    });
+    // 5. Removing kek.safe-storage with existing originals fails closed with IdentityLost.
+    fs::remove_file(custody_dir.join("kek.safe-storage")).expect("remove kek");
+    let lost = MachineCustody::new(MachineCustodyConfig::new(custody_dir));
     assert!(matches!(
-        block_on_ready(custody_lost.protection()),
+        block_on_ready(lost.protection()),
         Err(MachineKekCustodyError::IdentityLost(_))
     ));
 }
 
 #[test]
-fn machine_custody_file_fallback_enforces_0600_and_rejects_symlinks() {
+fn machine_custody_fails_closed_on_legacy_os_keystore_without_modifying_originals() {
+    let temp = TestTempDir::new("custody-legacy-os");
+    let custody_dir = temp.path().join("custody");
+    fs::create_dir_all(&custody_dir).expect("mkdir");
+    #[cfg(unix)]
+    fs::set_permissions(&custody_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+
+    let legacy_kek = vec![0xab; 60];
+    let legacy_device = b"synthetic-legacy-device".to_vec();
+    fs::write(custody_dir.join("protection"), b"os-keystore").expect("write protection");
+    fs::write(custody_dir.join("kek.safe-storage"), &legacy_kek).expect("write kek");
+    fs::write(custody_dir.join("legacy.machine.device"), &legacy_device).expect("write device");
+    #[cfg(unix)]
+    for rel in ["protection", "kek.safe-storage", "legacy.machine.device"] {
+        fs::set_permissions(custody_dir.join(rel), fs::Permissions::from_mode(0o600))
+            .expect("chmod file");
+    }
+
+    let custody = MachineCustody::new(MachineCustodyConfig::new(custody_dir.clone()));
+    assert!(matches!(
+        block_on_ready(custody.protection()),
+        Err(MachineKekCustodyError::IdentityLost(_))
+    ));
+    assert_eq!(
+        fs::read(custody_dir.join("protection")).expect("protection intact"),
+        b"os-keystore"
+    );
+    assert_eq!(
+        fs::read(custody_dir.join("kek.safe-storage")).expect("kek intact"),
+        legacy_kek
+    );
+    assert_eq!(
+        fs::read(custody_dir.join("legacy.machine.device")).expect("device intact"),
+        legacy_device
+    );
+}
+
+#[test]
+fn machine_custody_file_enforces_0600_and_rejects_symlinks() {
     let temp = TestTempDir::new("custody-file");
     let custody_dir = temp.path().join("custody");
-    let (driver, state) = MockOsKeyringDriver::new();
-    *state.fail_get.lock().expect("lock") = true;
 
-    // require_os_protection=true refuses file fallback
-    let strict_custody = MachineCustody::new(MachineCustodyConfig {
-        directory: custody_dir.clone(),
-        require_os_protection: true,
-        remember_keyring: false,
-        driver: Arc::new(driver),
-    });
-    assert!(matches!(
-        block_on_ready(strict_custody.protection()),
-        Err(MachineKekCustodyError::Unavailable(_))
-    ));
-    assert!(!custody_dir.join("protection").exists());
-
-    // require_os_protection=false permanently selects File fallback
-    let file_custody = MachineCustody::new(MachineCustodyConfig {
-        directory: custody_dir.clone(),
-        require_os_protection: false,
-        remember_keyring: false,
-        driver: Arc::new(MockOsKeyringDriver::from_state(Arc::clone(&state))),
-    });
+    let file_custody = MachineCustody::new(MachineCustodyConfig::new(custody_dir.clone()));
     assert_eq!(
-        block_on_ready(file_custody.protection()).expect("file fallback"),
+        block_on_ready(file_custody.protection()).expect("file protection"),
         CustodyProtection::File
     );
     let dek = [0x33; 32];
     let blob = block_on_ready(file_custody.wrap_kek("k1", b"aad", &dek)).expect("wrap file");
 
-    // Subsequent reopen with healthy keyring MUST NOT re-probe or switch to OsKeystore
-    *state.fail_get.lock().expect("lock") = false;
-    let gets_before = state.get_calls.load(Ordering::SeqCst);
-    let reopen_file = MachineCustody::new(MachineCustodyConfig {
-        directory: custody_dir.clone(),
-        require_os_protection: false,
-        remember_keyring: false,
-        driver: Arc::new(MockOsKeyringDriver::from_state(Arc::clone(&state))),
-    });
+    let reopen_file = MachineCustody::new(MachineCustodyConfig::new(custody_dir.clone()));
     assert_eq!(
         block_on_ready(reopen_file.protection()).expect("stays file"),
         CustodyProtection::File
-    );
-    assert_eq!(
-        state.get_calls.load(Ordering::SeqCst),
-        gets_before,
-        "reopen of file custody must never probe OS keyring"
     );
     assert_eq!(
         *block_on_ready(reopen_file.unwrap_kek("k1", b"aad", &blob)).expect("unwrap"),
@@ -1130,18 +900,13 @@ fn machine_custody_file_fallback_enforces_0600_and_rejects_symlinks() {
             & 0o777;
         assert_eq!(dir_mode, 0o700);
 
-        // Relaxing protection file to 0644 must be rejected with Permissions
+        // Relaxing protection file to 0644 must be rejected with Permissions.
         fs::set_permissions(
             custody_dir.join("protection"),
             fs::Permissions::from_mode(0o644),
         )
         .expect("chmod 0644");
-        let bad_perms = MachineCustody::new(MachineCustodyConfig {
-            directory: custody_dir.clone(),
-            require_os_protection: false,
-            remember_keyring: false,
-            driver: Arc::new(MockOsKeyringDriver::new().0),
-        });
+        let bad_perms = MachineCustody::new(MachineCustodyConfig::new(custody_dir.clone()));
         assert!(matches!(
             block_on_ready(bad_perms.protection()),
             Err(MachineKekCustodyError::Permissions(_))
@@ -1152,7 +917,7 @@ fn machine_custody_file_fallback_enforces_0600_and_rejects_symlinks() {
         )
         .expect("restore 0600");
 
-        // Replacing kek.safe-storage with a symlink must be rejected
+        // Replacing kek.safe-storage with a symlink must be rejected.
         let decoy = temp.path().join("decoy-kek");
         let mut f = OpenOptions::new()
             .write(true)
@@ -1165,30 +930,12 @@ fn machine_custody_file_fallback_enforces_0600_and_rejects_symlinks() {
         fs::remove_file(custody_dir.join("kek.safe-storage")).expect("remove real kek");
         symlink(&decoy, custody_dir.join("kek.safe-storage")).expect("symlink kek");
 
-        let sym_custody = MachineCustody::new(MachineCustodyConfig {
-            directory: custody_dir,
-            require_os_protection: false,
-            remember_keyring: false,
-            driver: Arc::new(MockOsKeyringDriver::new().0),
-        });
+        let sym_custody = MachineCustody::new(MachineCustodyConfig::new(custody_dir));
         assert!(matches!(
             block_on_ready(sym_custody.protection()),
             Err(MachineKekCustodyError::Corrupt(_))
         ));
     }
-}
-
-#[test]
-fn subprocess_keyring_driver_rejects_control_chars_and_quotes() {
-    let driver = SubprocessOsKeyringDriver::with_timeout(Duration::from_secs(10));
-    assert!(matches!(
-        block_on_ready(driver.set_password("svc\ninjection", "acct", "deadbeef")),
-        Err(MachineKekCustodyError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        block_on_ready(driver.get_password("svc", "acct\"quote")),
-        Err(MachineKekCustodyError::InvalidInput(_))
-    ));
 }
 
 #[test]

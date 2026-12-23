@@ -36,16 +36,12 @@ Invariants in `AGENTS.md`.)
   snippet-id set; file headers are sticky below the toolbar and use a TWO-LAYER structure
   (`.crh-block-header` outer = opaque page background · `.crh-block-header-inner` =
   rounded-top + elevated surface), so the rounded corners reveal the page bg instead of
-  leaking the scrolling code behind them. A scroll listener tracks which
-  files are in the main viewport (`activeFiles`; several can be active at once,
-  top-most = primary); the right panel dims inactive files' notes/comments/errors and,
-  when the primary file changes, scrolls the panel to align that file's thread with its
-  diff block. Agent notes + local comments live in
+  leaking the scrolling code behind them.
+  Agent notes + local comments live in
   the right panel grouped by file (NOT inline in the diff); each commented/noted line
   shows a compact severity marker, and clicking a marker ↔ a panel item cross-focuses
   the other side (markers are highlighted imperatively via `data-anno`/`.crh-anno-focused`
-  so memoized blocks don't re-render on focus). P0/P1 notes are summarized in a
-  "Needs attention" block at the panel top. P0 (red) / P1 (amber) carry color, P2 a
+  so memoized blocks don't re-render on focus). P0 (red) / P1 (amber) carry color, P2 a
   faint amber; QUESTION/INFO stay neutral. Draft/comment state is owned by `ReviewRenderer`;
   a diff line-click, the hover `+`, or the per-file header button open the composer in
   the panel. Diffs are lazily mounted near-viewport (placeholders otherwise) and blocks
@@ -79,8 +75,7 @@ Invariants in `AGENTS.md`.)
   (An earlier gutter-dot marker was removed: @pierre has no gutter API and the gutter is
   its own hover-comment "+" zone, so an injected dot fought that affordance.) The right
   panel is STATIC — no scroll-follow, no dimming, and no separate "Needs attention"
-  list (findings are the single attention surface; the old `AttentionList`/`activeFiles`
-  logic was removed). `validateParsedReviewDocument` warns (`finding_ref_unresolved`) when
+  list (findings are the single attention surface). `validateParsedReviewDocument` warns (`finding_ref_unresolved`) when
   a finding references a path not shown in any group.
 - `src/file-icons/` holds per-extension file-type icons (`files/*.svg` + `mappings.ts`
   - `FileIcon`), copied from `@lody/components` (MIT vscode-symbols) so the package

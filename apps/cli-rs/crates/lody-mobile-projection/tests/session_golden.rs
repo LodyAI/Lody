@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lody_mobile_projection::roost_history::RawRoostTurn;
+use lody_mobile_projection::roost_history::{RawRoostTurn, RoostProjectionOptions};
 use lody_mobile_projection::{
     CloseSessionParams, DetailValue, EnsureSessionParams, ItemDetailParams, LoadOlderSessionParams,
     MachinePresence, MachinePresenceState, OpenSessionParams, ReleaseReserveParams,
@@ -8,9 +8,10 @@ use lody_mobile_projection::{
     SessionBackgroundWorkState, SessionCacheEventPayload, SessionEventPayload, SessionLiveDetail,
     SessionLiveReason, SessionLiveSource, SessionLiveState, SessionLiveStatusParams,
     SessionProjectionInput, SessionProjectionTracker, SessionSubscriptionsEventPayload,
-    build_item_detail, inspect_session_live_status, next_older_window_start,
-    project_session_snapshot, resolve_session_presence_detail, session_cache_event_envelope,
-    session_event_envelope, session_subscriptions_envelope,
+    build_item_detail, build_item_detail_with_options, inspect_session_live_status,
+    next_older_window_start, present_message_text, project_session_snapshot,
+    resolve_session_presence_detail, session_cache_event_envelope, session_event_envelope,
+    session_subscriptions_envelope, split_message_quotes,
 };
 use serde_json::json;
 
@@ -119,6 +120,7 @@ fn projects_user_attachments_quotes_assistant_streaming_tools_permissions_and_er
         SessionProjectionInput {
             doc: Some(&doc),
             roost_turns: &[],
+            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",
@@ -126,9 +128,11 @@ fn projects_user_attachments_quotes_assistant_streaming_tools_permissions_and_er
             synced: true,
             history_loading: false,
             roost_has_more: None,
+            roost_total_billable_user_turns: None,
+            last_known_user_mcp_server_ids: None,
             history_sync: Some(RoostHistorySyncState {
                 source: "streams".to_string(),
-                phase: "live".to_string(),
+                phase: "ready".to_string(),
                 http_status: None,
                 write_blocked: None,
             }),
@@ -151,13 +155,8 @@ fn projects_user_attachments_quotes_assistant_streaming_tools_permissions_and_er
     assert_eq!(out.envelope.control_ready, Some(true));
     assert_eq!(out.envelope.billable_turn_count, Some(2));
     assert_eq!(out.envelope.awaiting_user_since, Some(1_765_800_000_000));
-    assert_eq!(
-        out.envelope
-            .live_status
-            .as_ref()
-            .map(|l| l.status_type.as_str()),
-        Some("running")
-    );
+    // Queue/background work and a durable "running" row do not imply a live prompt.
+    assert!(out.envelope.live_status.is_none());
     assert_eq!(out.envelope.entries.len(), 3);
 
     // User entry preserves quoted span, reference, and image item
@@ -240,6 +239,7 @@ fn roost_turn_with_owner(
         sealed,
         sealed_hash: None,
         body_verified: true,
+        hash_verified: true,
         content,
     }
 }
@@ -302,8 +302,7 @@ fn reconstructs_roost_history_turn_records_patches_and_permission_responses() {
                                 "title": "Run ls -la?",
                                 "options": [
                                     { "optionId": "allow", "name": "Allow", "kind": "allow_once" }
-                                ],
-                                "outcome": null
+                                ]
                             }
                         }
                     ]
@@ -368,6 +367,7 @@ fn reconstructs_roost_history_turn_records_patches_and_permission_responses() {
         SessionProjectionInput {
             doc: None,
             roost_turns: &turns,
+            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",
@@ -375,6 +375,8 @@ fn reconstructs_roost_history_turn_records_patches_and_permission_responses() {
             synced: true,
             history_loading: false,
             roost_has_more: Some(true),
+            roost_total_billable_user_turns: None,
+            last_known_user_mcp_server_ids: None,
             history_sync: None,
             history_start: None,
             history_anchor_id: None,
@@ -442,6 +444,7 @@ fn paginates_loro_history_six_user_turns_per_page_and_loads_older() {
         SessionProjectionInput {
             doc: Some(&doc),
             roost_turns: &[],
+            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",
@@ -449,6 +452,8 @@ fn paginates_loro_history_six_user_turns_per_page_and_loads_older() {
             synced: true,
             history_loading: false,
             roost_has_more: None,
+            roost_total_billable_user_turns: None,
+            last_known_user_mcp_server_ids: None,
             history_sync: None,
             history_start: None,
             history_anchor_id: None,
@@ -477,6 +482,7 @@ fn paginates_loro_history_six_user_turns_per_page_and_loads_older() {
         SessionProjectionInput {
             doc: Some(&doc),
             roost_turns: &[],
+            roost_options: RoostProjectionOptions::default(),
             session_meta: None,
             presence_live_status: None,
             status: "live",
@@ -484,6 +490,8 @@ fn paginates_loro_history_six_user_turns_per_page_and_loads_older() {
             synced: true,
             history_loading: false,
             roost_has_more: None,
+            roost_total_billable_user_turns: None,
+            last_known_user_mcp_server_ids: None,
             history_sync: None,
             history_start: Some(older_start as u64),
             history_anchor_id: None,
@@ -515,6 +523,16 @@ fn inspects_live_status_and_emits_swift_matching_runtime_envelopes() {
         now_ms as u64,
     );
     assert_eq!(detail, Some(SessionLiveDetail::Running));
+    for offset in [85_000, -95_000] {
+        assert_eq!(
+            resolve_session_presence_detail(
+                [("session:s-busy", Some(&presence_raw))],
+                "s-busy",
+                (now_ms + offset) as u64,
+            ),
+            None
+        );
+    }
 
     let online_presence = MachinePresence {
         state: MachinePresenceState::Live,
@@ -640,4 +658,111 @@ fn inspects_live_status_and_emits_swift_matching_runtime_envelopes() {
         "sessionId": "s1"
     }))
     .unwrap();
+}
+
+#[test]
+fn overlapping_58b_message_quote_never_panics_and_standalone_permission_projects_without_fabricating_title()
+ {
+    // C1-2 / C4-12: 58-byte overlapping header/footer quote must not panic in session_items.
+    let overlapping = "<message-quote>\nQuoted message (context):\n</message-quote>";
+    assert_eq!(overlapping.len(), 58);
+    let spans = json!([{
+        "start": 0,
+        "end": overlapping.len(),
+        "kind": "message_quote",
+        "label": "Quote",
+        "quoteVersion": 1,
+    }]);
+    let (body, quotes) = split_message_quotes(overlapping, Some(&spans));
+    assert!(quotes.is_empty());
+    assert_eq!(body, overlapping);
+    let (presented, refs, _) = present_message_text(overlapping, Some(&spans));
+    assert_eq!(presented, overlapping);
+    assert!(refs.is_empty());
+
+    // Standalone `permission_request` item AND sparse `tool_call` (no title/kind) projection:
+    // - `session_items.rs` emits `"kind": "other"`, `"title": ""` (matching TS `project.ts:728-729`,
+    //   NEVER fabricating English `"Permission"` so Swift localization works!)
+    // - Standalone `permission_request` projects display `tool_call` with `permission`, triggers
+    //   `entry_has_segment_blocker`, and resolves options/outcome in `build_item_detail_with_options`.
+    let doc = json!({
+        "history": [
+            {
+                "id": "asst-perm",
+                "role": "assistant",
+                "finished": false,
+                "items": [
+                    {
+                        "type": "permission_request",
+                        "requestId": "req-standalone",
+                        "toolCallId": "tc-standalone",
+                        "options": [
+                            { "optionId": "allow_once", "name": "Allow once", "kind": "allow_once" }
+                        ],
+                        "rawInput": { "cmd": "ls" }
+                    }
+                ]
+            }
+        ]
+    });
+    let mut tracker = SessionProjectionTracker::default();
+    let steer = HashMap::new();
+    let rpc = HashSet::new();
+    let out = project_session_snapshot(
+        &mut tracker,
+        SessionProjectionInput {
+            doc: Some(&doc),
+            roost_turns: &[],
+            roost_options: RoostProjectionOptions::default(),
+            session_meta: None,
+            presence_live_status: None,
+            status: "live",
+            reason: None,
+            synced: true,
+            history_loading: false,
+            roost_has_more: None,
+            roost_total_billable_user_turns: None,
+            last_known_user_mcp_server_ids: None,
+            history_sync: None,
+            history_start: None,
+            history_anchor_id: None,
+            steer_receipts: &steer,
+            rpc_delivered_turns: &rpc,
+            context_window: None,
+            model_id: None,
+            model_label: None,
+        },
+    );
+    assert_eq!(out.envelope.entries.len(), 1);
+    let item = &out.envelope.entries[0]["items"][0];
+    assert_eq!(item["itemId"], json!("tc-standalone"));
+    assert_eq!(item["type"], json!("tool_call"));
+    assert_eq!(item["kind"], json!("other"));
+    assert_eq!(
+        item["title"],
+        json!(""),
+        "must emit empty title (never hardcoded English 'Permission')"
+    );
+    assert_eq!(item["permission"]["requestId"], json!("req-standalone"));
+    assert_eq!(item["permission"]["pending"], json!(true));
+    assert_eq!(
+        item["permission"]["options"].as_array().map(Vec::len),
+        Some(1)
+    );
+
+    let detail = build_item_detail_with_options(
+        Some(&doc),
+        &[],
+        &RoostProjectionOptions::default(),
+        &tracker,
+        &ItemDetailParams {
+            session_id: "s1".to_string(),
+            entry_id: "asst-perm".to_string(),
+            item_id: "tc-standalone".to_string(),
+            cursor: None,
+        },
+    )
+    .expect("standalone permission_request detail");
+    assert_eq!(detail.options.as_ref().map(Vec::len), Some(1));
+    assert!(detail.outcome.is_none());
 }

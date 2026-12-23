@@ -1,0 +1,24 @@
+[
+  {
+    "text": "Steps",
+    "children": [
+      {
+        "text": "Install",
+        "children": [
+          {
+            "text": "pnpm install",
+            "block": {
+              "kind": "code",
+              "lang": "bash"
+            },
+            "children": []
+          }
+        ]
+      },
+      {
+        "text": "Run\nnested continuation",
+        "children": []
+      }
+    ]
+  }
+]

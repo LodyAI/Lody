@@ -451,7 +451,7 @@ async fn sample_runtime_and_project(
 
     let initialized = !local_data_incompatible
         && (snap.persisted_revision.is_some()
-            || (!snap.locked && snap.scope.is_some())
+            || (!snap.locked && (ledger_snap.is_some() || !snap.installed_epochs.is_empty()))
             || persisted_ckpt.is_some());
     let effective_revoked = snap.wiped_reason.or(entry_revoked_reason);
     let upgrade_detail = snap.upgrade_required.as_ref().map(|halt| {
@@ -715,6 +715,32 @@ async fn sample_runtime_and_project(
         None
     };
 
+    let own_device = device_id
+        .as_deref()
+        .and_then(|hex_id| decode_hex_32(hex_id, "deviceId").ok())
+        .and_then(|did| ledger_snap.as_ref().and_then(|s| s.devices.get(&did)));
+    let signing_public_key = own_device
+        .map(|d| hex::encode(d.key_bundle.transport_public_key()))
+        .filter(|s| s.len() == 64);
+    let own_membership_id = own_device
+        .map(|d| hex::encode(d.membership_id))
+        .or_else(|| member_id.clone());
+    let own_member_role = own_device.and_then(|d| {
+        ledger_snap
+            .as_ref()
+            .and_then(|s| s.members.get(&d.membership_id))
+            .map(|m| match m.role {
+                Role::Owner => "owner",
+                Role::Admin => "admin",
+                Role::Member => "member",
+                Role::Guest => "guest",
+            })
+    });
+    let own_device_kind = own_device.map(|d| d.kind.as_str());
+    let has_current_key = ledger_epoch.is_some_and(|e| snap.installed_epochs.contains(&e));
+    let rotation_required = ledger_snap.as_ref().is_some_and(|s| s.rotation_required);
+    let upgrade_required_at = snap.upgrade_required.as_ref().map(|h| h.position);
+
     let mut json_state = json!({
         "workspaceId": workspace_id.0,
         "e2eeMode": "loro_e2ee",
@@ -724,6 +750,7 @@ async fn sample_runtime_and_project(
         "locked": phase == "locked" || phase == LEGACY_PHASE || snap.locked,
         "upgradeRequired": snap.upgrade_required.is_some(),
         "upgradeDetail": upgrade_detail,
+        "upgradeRequiredAt": upgrade_required_at,
         "pendingWipe": snap.pending_wipe.is_some(),
         "wipeReason": snap.pending_wipe.or(effective_revoked).map(WipeReason::as_str),
         "revoked": snap.pending_wipe.is_some() || effective_revoked.is_some(),
@@ -738,13 +765,24 @@ async fn sample_runtime_and_project(
         "persistedRevision": snap.persisted_revision,
         "genesisHash": genesis_hash,
         "deviceId": device_id,
+        "signingPublicKey": signing_public_key,
         "memberId": member_id,
+        "membershipId": own_membership_id,
+        "memberRole": own_member_role,
+        "deviceKind": own_device_kind,
         "keyId": key_id,
         "epoch": snap.active_epoch,
         "activeEpoch": snap.active_epoch,
         "ledgerEpoch": ledger_epoch,
         "sealEpoch": seal_epoch,
+        "writeEpoch": seal_epoch,
+        "hasCurrentKey": has_current_key,
+        "rotationRequired": rotation_required,
+        "continuityPending": false,
         "installedEpochs": snap.installed_epochs,
+        "length": persisted_ckpt.as_ref().map(|c| c.length),
+        "headHash": persisted_ckpt.as_ref().map(|c| hex::encode(c.head)),
+        "stateDigest": persisted_ckpt.as_ref().map(|c| hex::encode(c.state_digest)),
         "ledgerLength": persisted_ckpt.as_ref().map(|c| c.length),
         "ledgerHead": persisted_ckpt.as_ref().map(|c| hex::encode(c.head)),
         "pendingRotations": pending_rotations,

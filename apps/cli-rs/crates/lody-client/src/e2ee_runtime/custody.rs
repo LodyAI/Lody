@@ -6,7 +6,9 @@
 
 use super::lifecycle::{WorkspaceE2eeSlot, map_runtime_err};
 use super::{DEFAULT_KEK_ID, LoroE2eeRuntimeEngine};
-use crate::e2ee::ClientE2eeEngine;
+use crate::e2ee::{
+    ClientE2eeEngine, E2EE_REASON_PENDING_WIPE, E2EE_REASON_REVOKED, E2EE_REASON_UPGRADE_REQUIRED,
+};
 use crate::util::{is_lowercase_hex_64, random_bytes};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -34,15 +36,21 @@ use zeroize::Zeroizing;
 
 const LINK_SECRETS_FILE: &str = "e2ee_link_secrets.json";
 const PENDING_JOINS_FILE: &str = "e2ee_pending_joins.json";
+const PENDING_ROLE_CHANGES_FILE: &str = "e2ee_pending_role_changes.json";
 const VAULT_STATE_FILE: &str = "e2ee_vault_state.json";
+const MEMBER_KEY_DELIVERIES_FILE: &str = "e2ee_member_key_deliveries.json";
 
 const LINK_SECRETS_NS: &str = "__lody_account_link_secrets__";
 const PENDING_JOINS_NS: &str = "__lody_account_pending_joins__";
+const PENDING_ROLE_CHANGES_NS: &str = "__lody_account_pending_role_changes__";
 const VAULT_STATE_NS: &str = "__lody_account_recovery_vault__";
+const MEMBER_KEY_DELIVERIES_NS: &str = "__lody_account_member_key_deliveries__";
 
 const LINK_SECRETS_AAD: &[u8] = b"lody-e2ee/custody-state/link-secrets/v1";
 const PENDING_JOINS_AAD: &[u8] = b"lody-e2ee/custody-state/pending-joins/v1";
+const PENDING_ROLE_CHANGES_AAD: &[u8] = b"lody-e2ee/custody-state/pending-role-changes/v1";
 const VAULT_STATE_AAD: &[u8] = b"lody-e2ee/custody-state/recovery-vault/v1";
+const MEMBER_KEY_DELIVERIES_AAD: &[u8] = b"lody-e2ee/custody-state/member-key-deliveries/v1";
 
 static STATE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -148,7 +156,7 @@ pub(super) async fn unseal_custody_blob(
     if container.wiped {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
-            "e2ee workspace custody container wiped",
+            format!("{E2EE_REASON_REVOKED}workspace custody container wiped"),
         ));
     }
     let aad = custody_kek_aad(scope, &container.device_id).map_err(|e| map_runtime_err(&e))?;
@@ -259,7 +267,7 @@ impl LoroE2eeRuntimeEngine {
         if let Some(reason) = revoked_reason {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                format!("e2ee workspace revoked ({})", reason.as_str()),
+                format!("{E2EE_REASON_REVOKED}{}", reason.as_str()),
             ));
         }
 
@@ -287,13 +295,13 @@ impl LoroE2eeRuntimeEngine {
         if let Some(wipe) = loaded.safety_flags.effective_wipe_reason() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                format!("e2ee workspace wiped ({})", wipe.as_str()),
+                format!("{E2EE_REASON_PENDING_WIPE}{}", wipe.as_str()),
             ));
         }
         if loaded.upgrade_required || !loaded.safety_flags.upgrade_halts.is_empty() {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
-                "e2ee workspace upgrade required",
+                format!("{E2EE_REASON_UPGRADE_REQUIRED}workspace upgrade required"),
             ));
         }
         if loaded.custody_blob.is_empty() {
@@ -468,7 +476,22 @@ pub(super) struct PersistedVaultState {
     pub(super) entries: BTreeMap<String, PersistedVaultEntry>,
 }
 
-fn write_atomic_0600(target: &Path, encoded: &[u8]) -> PortResult<()> {
+/// Durable intent for a post-admission `SetRole` record so a transient failure
+/// after `AdmitMember` never silently leaves an intended Guest as Member.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PersistedPendingRoleChange {
+    pub(super) workspace_id: String,
+    pub(super) membership_id_hex: String,
+    /// Admitted user bound to this intent; a resume must present the same user.
+    pub(super) user_id_hex: String,
+    /// Original admission request bound to this intent; a resume must present the same request.
+    pub(super) request_id_hex: String,
+    pub(super) role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) admit_record_hash_hex: Option<String>,
+}
+
+pub(super) fn write_atomic_0600(target: &Path, encoded: &[u8]) -> PortResult<()> {
     let parent = target.parent().ok_or_else(|| {
         PortError::new(
             PortErrorKind::InvalidInput,
@@ -704,6 +727,72 @@ pub(super) async fn save_pending_joins(
         PENDING_JOINS_FILE,
         PENDING_JOINS_NS,
         PENDING_JOINS_AAD,
+        map,
+    )
+    .await
+}
+
+/// An admission this device approved and still owes (or has sent) the current epoch key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PersistedKeyDelivery {
+    pub(super) account_id: String,
+    pub(super) workspace_id: String,
+    pub(super) request_id: String,
+    pub(super) delivered: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) code: Option<String>,
+}
+
+pub(super) async fn load_key_deliveries(
+    engine: &LoroE2eeRuntimeEngine,
+) -> PortResult<BTreeMap<String, PersistedKeyDelivery>> {
+    Ok(load_sealed(
+        engine,
+        MEMBER_KEY_DELIVERIES_FILE,
+        MEMBER_KEY_DELIVERIES_NS,
+        MEMBER_KEY_DELIVERIES_AAD,
+    )
+    .await?
+    .unwrap_or_default())
+}
+
+pub(super) async fn save_key_deliveries(
+    engine: &LoroE2eeRuntimeEngine,
+    map: &BTreeMap<String, PersistedKeyDelivery>,
+) -> PortResult<()> {
+    save_sealed(
+        engine,
+        MEMBER_KEY_DELIVERIES_FILE,
+        MEMBER_KEY_DELIVERIES_NS,
+        MEMBER_KEY_DELIVERIES_AAD,
+        map,
+    )
+    .await
+}
+
+pub(super) async fn load_pending_role_changes(
+    engine: &LoroE2eeRuntimeEngine,
+) -> PortResult<BTreeMap<String, PersistedPendingRoleChange>> {
+    Ok(load_sealed(
+        engine,
+        PENDING_ROLE_CHANGES_FILE,
+        PENDING_ROLE_CHANGES_NS,
+        PENDING_ROLE_CHANGES_AAD,
+    )
+    .await?
+    .unwrap_or_default())
+}
+
+pub(super) async fn save_pending_role_changes(
+    engine: &LoroE2eeRuntimeEngine,
+    map: &BTreeMap<String, PersistedPendingRoleChange>,
+) -> PortResult<()> {
+    save_sealed(
+        engine,
+        PENDING_ROLE_CHANGES_FILE,
+        PENDING_ROLE_CHANGES_NS,
+        PENDING_ROLE_CHANGES_AAD,
         map,
     )
     .await

@@ -14,7 +14,6 @@ use lody_client::{RemoteMachineRpcPort, streams_remote_rpc::RpcStreamsHttp};
 use lody_core::ServerId;
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use loro_e2ee::{KekCustody, KekError, WrappedKekBlob};
-use serde_json::Value;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use zeroize::Zeroizing;
@@ -176,6 +175,7 @@ impl PasskeyAssertionPort for PasskeyBridgeAdapter {
         let prf_output = decode_optional_prf(out.prf_enabled, out.prf_output)?;
         Ok(PasskeyAssertionOutcome {
             credential_id: out.credential_id,
+            user_handle: None,
             user_verified: out.user_verified,
             prf_enabled: out.prf_enabled,
             prf_output,
@@ -384,7 +384,7 @@ impl ClientHostBridge for MobileHostBridgeAdapter {
 }
 
 /// Rustls transport for JSON Streams. Never follow redirects carrying RPC bodies.
-pub struct MobileRpcHttp(reqwest::Client);
+pub struct MobileRpcHttp(pub(crate) reqwest::Client);
 
 fn http_failure(_: reqwest::Error) -> PortError {
     PortError::new(PortErrorKind::Unavailable, "rpc_stream_transport_failed")
@@ -489,11 +489,19 @@ impl RpcStreamsHttp for MobileRpcHttp {
         }
         Self::offset(&response)
     }
-    async fn append(&self, url: &str, token: &str, body: &Value) -> PortResult<()> {
-        Self::perform(self.0.post(url).bearer_auth(token).json(body), false).await?;
+    async fn append(&self, url: &str, token: &str, body: Vec<u8>) -> PortResult<()> {
+        Self::perform(
+            self.0
+                .post(url)
+                .bearer_auth(token)
+                .header("content-type", "application/json")
+                .body(body),
+            false,
+        )
+        .await?;
         Ok(())
     }
-    async fn read(&self, url: &str, token: &str, offset: &str) -> PortResult<(String, Vec<Value>)> {
+    async fn read(&self, url: &str, token: &str, offset: &str) -> PortResult<(String, Vec<u8>)> {
         let mut response = Self::perform(
             self.0
                 .get(format!(
@@ -515,11 +523,6 @@ impl RpcStreamsHttp for MobileRpcHttp {
             }
             bytes.extend_from_slice(&chunk);
         }
-        if bytes.is_empty() {
-            return Ok((next, Vec::new()));
-        }
-        let batch = serde_json::from_slice(&bytes)
-            .map_err(|_| PortError::new(PortErrorKind::Unavailable, "rpc_invalid_batch"))?;
-        Ok((next, batch))
+        Ok((next, bytes))
     }
 }

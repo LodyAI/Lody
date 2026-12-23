@@ -332,7 +332,7 @@ export type MessageQueueRowProps = {
   /** The held row's "Editing" label returns to the composer. */
   onFocusEdit?: (item: MessageQueueItem) => void;
   onRemove: (cid: string) => void | Promise<void>;
-  onSteer: (item: MessageQueueItem) => void | Promise<void>;
+  onSteer: (item: MessageQueueItem, forceInterrupt?: boolean) => void | Promise<void>;
   onMoveToTop?: () => void | Promise<void>;
   footer?: ReactNode;
   footerPosition?: 'below' | 'start' | 'end' | 'inline';
@@ -789,21 +789,24 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
     sendWhileIdle: props.sendWhileIdle === true,
     nativeSteerAvailable,
   });
+  const offerInterrupt = steer && primaryAction === 'steer' && (isFirst || item.paused === true);
+  const interruptText = t('sessions.messageQueue.interruptAndSendAction', 'Interrupt & send');
+  const interruptLabel = t(
+    'sessions.messageQueue.interruptAndSend',
+    'Interrupt the active response and send this message'
+  );
   const primaryActionText =
     primaryAction === 'send'
       ? t('sessions.messageQueue.sendAction', 'Send')
       : primaryAction === 'steer'
         ? t('sessions.messageQueue.guideAction', 'Steer')
-        : t('sessions.messageQueue.interruptAndSendAction', 'Interrupt & send');
+        : interruptText;
   const primaryActionAriaLabel =
     primaryAction === 'send'
       ? primaryActionText
       : primaryAction === 'steer'
         ? t('sessions.messageQueue.guide', 'Steer the active response with this message')
-        : t(
-            'sessions.messageQueue.interruptAndSend',
-            'Interrupt the active response and send this message'
-          );
+        : interruptLabel;
 
   // Phones, native Capacitor shells, coarse-pointer devices, and any sheet too
   // narrow for inline actions fold every action into More.
@@ -822,6 +825,11 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
             {steer ? (
               <Menu.Item icon={Send} onClick={() => void onSteer(item)}>
                 {primaryActionText}
+              </Menu.Item>
+            ) : null}
+            {offerInterrupt ? (
+              <Menu.Item icon={Send} onClick={() => void onSteer(item, true)}>
+                {interruptText}
               </Menu.Item>
             ) : null}
             {props.onMoveToTop ? (
@@ -874,6 +882,16 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
           }}
         >
           {primaryActionText}
+        </button>
+      ) : null}
+      {offerInterrupt ? (
+        <button
+          type="button"
+          aria-label={interruptLabel}
+          {...stylex.props(queueSurface.steer)}
+          onClick={() => void onSteer(item, true)}
+        >
+          {interruptText}
         </button>
       ) : null}
       <IconAction roomy={props.roomy} icon={Info} label={detailsLabel} onClick={onOpenDetails} />

@@ -81,10 +81,6 @@ const wrapper: KekWrapper = {
   },
 };
 
-const noKeyring = async () => {
-  throw new Error('synthetic missing keyring');
-};
-
 const execute = <A, E>(work: Effect.Effect<A, E, import('effect').Scope.Scope>) =>
   Effect.runPromise(Effect.scoped(work));
 
@@ -114,7 +110,6 @@ const setup = (
     const owner = yield* custody.retainDevice(signed.genesis, prepared);
     const machineCustody = yield* makeCliE2eeCustody({
       directory: machineDirectory,
-      keyring: noKeyring,
     });
     const machine = yield* machineCustody.createDevice(signed.genesis);
     const genesisView = Result.getOrThrow(
@@ -189,7 +184,6 @@ const setup = (
       if (includeGuestMachine) {
         const guestCustody = yield* makeCliE2eeCustody({
           directory: join(directory, 'guest-machine'),
-          keyring: noKeyring,
         });
         const guestDevice = yield* guestCustody.createDevice(signed.genesis);
         const command = yield* prepareDeviceAdmission({
@@ -405,7 +399,6 @@ const executionFixture = Effect.fnUntraced(function* (
   );
   const custody = yield* makeCliE2eeCustody({
     directory: join(directory, 'machine'),
-    keyring: noKeyring,
   });
   const device = yield* custody.openDevice(fixture.genesis);
   const runtime = yield* makeCliE2eeRuntime({
@@ -1209,7 +1202,6 @@ export {
   hex,
   iroh,
   memberAccount,
-  noKeyring,
   ownerAccount,
   page,
   queuedConfig,

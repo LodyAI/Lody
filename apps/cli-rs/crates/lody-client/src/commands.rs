@@ -436,6 +436,80 @@ const ADMITTED_E2EE_ACTIONS: &[&str] = &[
     "unlock",
     "complete_pending_wipe",
     "security_code",
+    "desktop_prepare_creation",
+    "desktop_record_created",
+    "desktop_open",
+    "desktop_close",
+    "desktop_status",
+    "desktop_refresh",
+    "desktop_read_identity",
+    "desktop_upgrade_halt",
+    "desktop_ingest_ledger_records",
+    "desktop_ledger_view",
+    "desktop_reset_identity",
+    "desktop_content_streams_token",
+    "desktop_seal",
+    "desktop_open_content",
+    "desktop_prepare_dispatch",
+    "desktop_accept_dispatch_response",
+    "desktop_prepare_feature_rpc",
+    "desktop_accept_feature_rpc_response",
+    "desktop_sign_permission_response",
+    "desktop_sign_schedule_declaration",
+    "desktop_sign_fork_claim_resolution",
+    "desktop_prepare_local_agent",
+    "desktop_admit_local_agent",
+    "desktop_reset_local_agent",
+    "desktop_request_account_pairing",
+    "desktop_account_pairing_request",
+    "desktop_cancel_account_pairing",
+    "desktop_account_pairing_code",
+    "desktop_inspect_account_pairing",
+    "desktop_approve_account_pairing",
+    "desktop_decline_account_pairing",
+    "desktop_management_state",
+    "desktop_update_keys",
+    "desktop_revoke_device",
+    "desktop_revoke_device_and_rotate",
+    "desktop_create_member_invitation",
+    "desktop_revoke_member_invitation",
+    "desktop_prepare_member_join",
+    "desktop_claim_member_join",
+    "desktop_pending_member_join",
+    "desktop_cancel_pending_member_join",
+    "desktop_member_join_requests",
+    "desktop_approve_member_join",
+    "desktop_reject_member_join",
+    "desktop_member_key_deliveries",
+    "desktop_retry_member_key_delivery",
+    "desktop_remove_member",
+    "desktop_set_member_role",
+    "desktop_transfer_ownership",
+    "desktop_recovery_replacement_plan",
+    "desktop_recent_account_security_events",
+    "desktop_recovery_passkey_available",
+    "desktop_recovery_passkey_default_label",
+    "desktop_create_recovery_vault",
+    "desktop_save_recovery_vault_file",
+    "desktop_set_recovery_password",
+    "desktop_remove_recovery_password",
+    "desktop_setup_workspace_recovery",
+    "desktop_setup_recovery_for_workspaces",
+    "desktop_list_recovery_passkeys",
+    "desktop_add_recovery_passkey",
+    "desktop_remove_recovery_passkey",
+    "desktop_begin_recovery_replacement",
+    "desktop_replace_recovery_vault",
+    "desktop_continue_recovery_replacement",
+    "desktop_abandon_recovery_replacement",
+    "desktop_inspect_recovery_file",
+    "desktop_restore_from_recovery_file",
+    "desktop_read_machine_sharing",
+    "desktop_update_machine_sharing",
+    "desktop_begin_remote_machine_pairing",
+    "desktop_inspect_remote_machine_pairing",
+    "desktop_approve_remote_machine_pairing",
+    "desktop_cancel_remote_machine_pairing",
 ];
 
 fn authorize_zero_key_action(surface: &str, action: &str, allowlist: &[&str]) -> PortResult<()> {
@@ -609,6 +683,8 @@ async fn execute_workspace(
             json_reply(json!({
                 "workspaceId": ws_id.0,
                 "securityMode": mode,
+                "attached": runtime.is_workspace_attached(&ws_id),
+                "attachedWorkspaces": runtime.attached_workspaces(),
                 "activeWorkspace": runtime.active_workspace(),
                 "readOnlyOffline": runtime.read_only_offline(),
                 "stale": stale,
@@ -754,6 +830,51 @@ async fn delete_workspace_flock_item(
     }))
 }
 
+async fn reject_legacy_session_write_if_roost(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    ns: &Namespace,
+    sid: &SessionId,
+) -> PortResult<()> {
+    if !runtime.read_only_offline() && runtime.namespace_has_remote(ws) {
+        crate::rpc::roost_ops::pull_room_strict_bounded(
+            runtime,
+            ns,
+            ws,
+            sid,
+            RoomKey::meta(),
+            false,
+            crate::rpc::roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+            "meta_sync_timeout",
+        )
+        .await?;
+    }
+    let doc_id = session_doc_id(sid);
+    let meta_snap = ns
+        .meta()
+        .read(ReadMode::LocalOnly)
+        .await
+        .map_err(crate::error::map_client_err)?;
+    if let Some(rec) = meta_snap.docs.get(&doc_id)
+        && !rec.deleted
+        && rec
+            .meta
+            .get("historyBackend")
+            .and_then(|v| {
+                serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(v.clone())).ok()
+            })
+            .and_then(|v| v.as_str().map(|s| s.trim().to_string()))
+            .as_deref()
+            == Some("roost")
+    {
+        return Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "use unified runtime_call",
+        ));
+    }
+    Ok(())
+}
+
 async fn execute_session(
     runtime: &LodyClientRuntime,
     action: &str,
@@ -762,6 +883,17 @@ async fn execute_session(
     turn_id: Option<TurnId>,
     payload: Value,
 ) -> PortResult<ClientReply> {
+    if matches!(action, "publish_share" | "revoke_share")
+        && !matches!(
+            runtime.e2ee_engine().workspace_security_mode(&workspace_id),
+            WorkspaceSecurityMode::Plaintext
+        )
+    {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_sharing_disabled",
+        ));
+    }
     let ns = runtime.open_namespace(&workspace_id).await?;
     match action {
         "list" => {
@@ -775,6 +907,16 @@ async fn execute_session(
         }
         "create" => {
             let sid = require_session_id(session_id, &payload)?;
+            if payload
+                .get("historyBackend")
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.trim() == "roost")
+            {
+                return Err(PortError::new(
+                    PortErrorKind::CapabilityUnavailable,
+                    "use unified runtime_call",
+                ));
+            }
             session_queue::create_session(runtime, &workspace_id, &ns, &sid, &payload).await
         }
         "get" | "read_meta" => {
@@ -827,6 +969,7 @@ async fn execute_session(
         }
         "send_message" | "enqueue_message" | "queue" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             session_queue::send_session_message(
                 runtime,
                 &workspace_id,
@@ -839,6 +982,7 @@ async fn execute_session(
         }
         "promote_queued_message" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let doc = session_doc(&ns, &sid);
             let Some((head, doc_tx_id)) = promote_session_mq_head(&doc).await? else {
                 return json_reply(json!({
@@ -856,6 +1000,7 @@ async fn execute_session(
         }
         "set_queue_paused" | "pause_queue" | "resume_queue" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let paused = match action {
                 "pause_queue" => true,
                 "resume_queue" => false,
@@ -889,6 +1034,7 @@ async fn execute_session(
         }
         "steer" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let text =
                 require_str(&payload, "prompt").or_else(|_| require_str(&payload, "text"))?;
             let steer_turn_id = optional_str(&payload, "userTurnId")
@@ -934,6 +1080,7 @@ async fn execute_session(
         }
         "cancel" | "stop" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let request_id = optional_str(&payload, "requestId").unwrap_or("cancel-req");
             let pause_inbox = payload
                 .get("pauseInbox")
@@ -944,27 +1091,32 @@ async fn execute_session(
                 .as_ref()
                 .map(|t| t.0.clone())
                 .or_else(|| optional_str(&payload, "turnId").map(str::to_owned));
-            if resolved_turn_id.is_none()
-                && let Ok(meta_snap) = ns.meta().read(ReadMode::PullOnce).await
-                && let Some(rec) = meta_snap.docs.get(&doc_id)
-                && !rec.deleted
-            {
-                resolved_turn_id = rec
-                    .meta
-                    .get("processingUserMsgId")
-                    .or_else(|| rec.meta.get("latestUserMsgId"))
-                    .and_then(|v| {
-                        serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(
-                            v.clone(),
-                        ))
-                        .ok()
-                    })
-                    .and_then(|v| {
-                        v.as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    });
+            if resolved_turn_id.is_none() {
+                let meta_snap = ns
+                    .meta()
+                    .read(ReadMode::LocalOnly)
+                    .await
+                    .map_err(crate::error::map_client_err)?;
+                if let Some(rec) = meta_snap.docs.get(&doc_id)
+                    && !rec.deleted
+                {
+                    resolved_turn_id = rec
+                        .meta
+                        .get("processingUserMsgId")
+                        .or_else(|| rec.meta.get("latestUserMsgId"))
+                        .and_then(|v| {
+                            serde_json::to_value(loro_repo_client::loro_repo_types::WireValue(
+                                v.clone(),
+                            ))
+                            .ok()
+                        })
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        });
+                }
             }
             let mut ops = vec![
                 json!({ "op": "set", "path": ["cancelRequest", "id"], "value": request_id }),
@@ -1007,6 +1159,7 @@ async fn execute_session(
         }
         "resolve_permission" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let request_id = require_str(&payload, "requestId")?;
             let cancelled = payload
                 .get("cancelled")
@@ -1030,78 +1183,14 @@ async fn execute_session(
             let target_assistant_id = optional_str(&payload, "assistantId")
                 .or_else(|| turn_id.as_ref().map(|t| t.0.as_str()));
             let doc = session_doc(&ns, &sid);
-            let tx_id = match resolve_permission_in_session_doc_cas(
+            let tx_id = resolve_permission_in_session_doc_cas(
                 &doc,
                 &sid,
                 request_id,
                 target_assistant_id,
                 &outcome_val,
             )
-            .await
-            {
-                Ok(tx) => tx,
-                Err(err)
-                    if err.kind == PortErrorKind::NotFound
-                        && optional_str(&payload, "writerSeedB64").is_some()
-                        && optional_str(&payload, "ownerHex").is_some()
-                        && target_assistant_id.is_some() =>
-                {
-                    let writer_seed_b64 = require_str(&payload, "writerSeedB64")?.to_string();
-                    let owner_hex = require_str(&payload, "ownerHex")?;
-                    let assistant_id = target_assistant_id.unwrap_or_default();
-                    let envelope = json!({
-                        "lodyHistory": {
-                            "version": "1",
-                            "kind": "permission_response",
-                            "businessId": request_id,
-                            "segmentId": format!("response:{owner_hex}"),
-                        },
-                        "content": {
-                            "assistantBusinessId": assistant_id,
-                            "outcome": outcome_val,
-                        },
-                    });
-                    let roost = ns.roost(session_roost_id(&workspace_id, &sid));
-                    let create_res = roost
-                        .write_batch(
-                            vec![RoostBatchWrite::Create {
-                                parents: Vec::new(),
-                                content_json: serde_json::to_string(&envelope).map_err(|e| {
-                                    PortError::new(PortErrorKind::InvalidInput, e.to_string())
-                                })?,
-                            }],
-                            RoostWriteBatchOpts {
-                                writer_seed_b64: writer_seed_b64.clone(),
-                                ..RoostWriteBatchOpts::default()
-                            },
-                        )
-                        .await
-                        .map_err(crate::error::map_client_err)?;
-                    // The machine reads only sealed responses, and `seq` names the
-                    // create's own update, so the seal is the next one.
-                    let created = create_res.updates.first().ok_or_else(|| {
-                        PortError::new(
-                            PortErrorKind::Internal,
-                            "roost permission write returned no turn",
-                        )
-                    })?;
-                    roost
-                        .write_batch(
-                            vec![RoostBatchWrite::Seal {
-                                turn_id_hex: created.turn_id_hex.clone(),
-                                expected_next_seq: created.seq.saturating_add(1),
-                            }],
-                            RoostWriteBatchOpts {
-                                writer_seed_b64,
-                                ..RoostWriteBatchOpts::default()
-                            },
-                        )
-                        .await
-                        .map_err(crate::error::map_client_err)?;
-                    create_res.tx_id
-                }
-                Err(err) => return Err(err),
-            };
+            .await?;
             json_reply(json!({
                 "workspaceId": workspace_id.0,
                 "sessionId": sid.0,
@@ -1113,6 +1202,7 @@ async fn execute_session(
         }
         "rename" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let title = require_str(&payload, "title")?;
             let doc_id = session_doc_id(&sid);
             let ack = ns
@@ -1141,6 +1231,7 @@ async fn execute_session(
         }
         "archive" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let archived = payload
                 .get("archived")
                 .and_then(Value::as_bool)
@@ -1177,6 +1268,7 @@ async fn execute_session(
         }
         "delete" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let doc_id = session_doc_id(&sid);
             let ack = ns
                 .meta()
@@ -1210,6 +1302,7 @@ async fn execute_session(
         }
         "set_presence" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let key = require_str(&payload, "key")?;
             let value = match payload.get("value") {
                 Some(Value::Null) | None => None,
@@ -1237,6 +1330,7 @@ async fn execute_session(
         }
         "publish_share" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let port = runtime
                 .control_backend()
                 .session_sharing()
@@ -1265,6 +1359,7 @@ async fn execute_session(
         }
         "associate_pr" => {
             let sid = require_session_id(session_id, &payload)?;
+            reject_legacy_session_write_if_roost(runtime, &workspace_id, &ns, &sid).await?;
             let port = runtime
                 .control_backend()
                 .scm()
@@ -2174,7 +2269,7 @@ async fn execute_extended(
 ) -> PortResult<ClientReply> {
     match namespace {
         "catalog" => {
-            let ws_id = optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string()));
+            let ws_id = crate::runtime::payload_workspace_id(&payload);
             let mapped = match action {
                 "snapshot" | "sessions" => "list_catalog",
                 other => other,
@@ -2182,10 +2277,8 @@ async fn execute_extended(
             execute_workspace(runtime, mapped, ws_id, payload).await
         }
         "message" => {
-            let ws_id = require_workspace_id(
-                runtime,
-                optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string())),
-            )?;
+            let ws_id =
+                require_workspace_id(runtime, crate::runtime::payload_workspace_id(&payload))?;
             let sid = optional_str(&payload, "sessionId").map(|s| SessionId(s.to_string()));
             let tid = optional_str(&payload, "turnId").map(|s| TurnId(s.to_string()));
             let mapped = match action {
@@ -2211,10 +2304,7 @@ async fn execute_search(
     action: &str,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    let ws_id = require_workspace_id(
-        runtime,
-        optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string())),
-    )?;
+    let ws_id = require_workspace_id(runtime, crate::runtime::payload_workspace_id(&payload))?;
     let ns = runtime.open_namespace(&ws_id).await?;
     let index_name = optional_str(&payload, "index").unwrap_or("workspace");
     let handle = ns.text_index(index_name);
@@ -2291,10 +2381,7 @@ async fn execute_preview(
     action: &str,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    let ws_id = require_workspace_id(
-        runtime,
-        optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string())),
-    )?;
+    let ws_id = require_workspace_id(runtime, crate::runtime::payload_workspace_id(&payload))?;
     match action {
         "issue_ice_servers" => {
             drop(runtime.enforce_workspace_gate(&ws_id).await?);
@@ -2382,10 +2469,7 @@ async fn execute_settings(
     action: &str,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    let ws_id = require_workspace_id(
-        runtime,
-        optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string())),
-    )?;
+    let ws_id = require_workspace_id(runtime, crate::runtime::payload_workspace_id(&payload))?;
     match action {
         "get" => {
             let ns = runtime.open_namespace(&ws_id).await?;
@@ -2471,6 +2555,7 @@ async fn execute_client_meta(
             "readOnlyOffline": runtime.read_only_offline(),
             "active": runtime.is_foreground_active(),
             "activeWorkspace": runtime.active_workspace(),
+            "attachedWorkspaces": runtime.attached_workspaces(),
             "ready": runtime.is_started(),
             "e2eeMode": runtime.e2ee_engine().engine_mode_name(),
         })),
@@ -2492,10 +2577,8 @@ async fn execute_client_meta(
             json_reply(json!({ "active": active }))
         }
         "diagnostics" => {
-            let ws_id = require_workspace_id(
-                runtime,
-                optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string())),
-            )?;
+            let ws_id =
+                require_workspace_id(runtime, crate::runtime::payload_workspace_id(&payload))?;
             let ns = runtime.open_namespace(&ws_id).await?;
             let diag = ns
                 .diagnostics()
@@ -2507,10 +2590,8 @@ async fn execute_client_meta(
             )
         }
         "remote_status" => {
-            let ws_id = require_workspace_id(
-                runtime,
-                optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string())),
-            )?;
+            let ws_id =
+                require_workspace_id(runtime, crate::runtime::payload_workspace_id(&payload))?;
             let ns = runtime.open_namespace(&ws_id).await?;
             let statuses = ns
                 .remote_status(optional_str(&payload, "remoteId"))
@@ -2533,7 +2614,7 @@ async fn execute_runtime(
     action: &str,
     payload: Value,
 ) -> PortResult<ClientReply> {
-    let ws_id = optional_str(&payload, "workspaceId").map(|s| WorkspaceId(s.to_string()));
+    let ws_id = crate::runtime::payload_workspace_id(&payload);
     let data = runtime
         .runtime_call(ws_id.as_ref(), action, payload)
         .await?;

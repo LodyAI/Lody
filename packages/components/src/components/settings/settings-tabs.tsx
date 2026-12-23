@@ -9,6 +9,7 @@ import {
 import { useAppCapabilityCheck } from '../../lib/app-platform';
 import { getIpcServices } from '../../lib/electron-ipc-client';
 import { useIsEncryptedWorkspace, useWorkspaceFeature } from '../../hooks/use-workspace-feature';
+import type { SettingsTabId } from './settings-tab-ids';
 import {
   Brain,
   Bot,
@@ -20,6 +21,7 @@ import {
   GitBranch,
   Info,
   Keyboard,
+  MessageSquareText,
   Monitor,
   Plug,
   FileText,
@@ -30,6 +32,8 @@ import {
   UserRoundCog,
   Users,
 } from 'lucide-react';
+
+export { SETTINGS_DEFAULT_TAB, type SettingsTabId } from './settings-tab-ids';
 
 export type SettingsSectionId =
   | 'account'
@@ -60,29 +64,6 @@ export const SETTINGS_NAV_SECTIONS: Array<{
   { id: 'other', headingKey: null, defaultHeading: null },
 ];
 
-export type SettingsTabId =
-  | 'account'
-  | 'preferences'
-  | 'keyboard-shortcuts'
-  | 'workspace'
-  | 'shares'
-  | 'people'
-  | 'encryption'
-  | 'machines'
-  | 'agents'
-  | 'lody-agent'
-  | 'memory'
-  | 'agent-roles'
-  | 'prompt-shortcuts'
-  | 'mcp'
-  | 'projects'
-  | 'github'
-  | 'ai-usage'
-  | 'billing'
-  | 'data'
-  | 'plugins'
-  | 'about';
-
 export type SettingsPath =
   | '/$workspaceName/settings/account'
   | '/$workspaceName/settings/preferences'
@@ -104,6 +85,7 @@ export type SettingsPath =
   | '/$workspaceName/settings/billing'
   | '/$workspaceName/settings/data'
   | '/$workspaceName/settings/plugins'
+  | '/$workspaceName/settings/feedback'
   | '/$workspaceName/settings/about';
 
 export type SettingsTabConfig = {
@@ -129,8 +111,6 @@ export type SettingsTabConfig = {
   parent?: SettingsTabId;
   path: SettingsPath;
 };
-
-export const SETTINGS_DEFAULT_TAB: SettingsTabId = 'preferences';
 
 export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
   {
@@ -310,6 +290,15 @@ export const SETTINGS_TAB_CONFIGS: SettingsTabConfig[] = [
     path: '/$workspaceName/settings/plugins',
   },
   {
+    id: 'feedback',
+    section: 'other',
+    labelKey: 'settings.tabs.feedback',
+    descriptionKey: 'settings.categories.feedback.description',
+    icon: MessageSquareText,
+    capability: 'bugReport',
+    path: '/$workspaceName/settings/feedback',
+  },
+  {
     id: 'about',
     section: 'other',
     labelKey: 'settings.tabs.about',
@@ -333,6 +322,7 @@ export function useVisibleSettingsTabs(): SettingsTabConfig[] {
       (!tab.lodyAgent || lodyAgentEnabled) &&
       (!tab.workspaceBundleHost || Boolean(getIpcServices()?.workspaceBundle)) &&
       (!tab.encryptedWorkspace || encrypted) &&
+      (tab.id !== 'data' || !encrypted) &&
       (tab.id !== 'prompt-shortcuts' || shortcutsAllowed) &&
       (tab.id !== 'shares' || sharingAllowed)
   );
@@ -371,6 +361,7 @@ export function getActiveSettingsTabId(pathname: string): SettingsTabId | null {
     ['/settings/stats', 'ai-usage'],
     ['/settings/billing', 'billing'],
     ['/settings/plugins', 'plugins'],
+    ['/settings/feedback', 'feedback'],
     ['/settings/about', 'about'],
   ];
   if (/\/settings\/plugins\/[^/]+\/?$/.test(pathname)) return 'plugins';

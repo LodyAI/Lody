@@ -4,7 +4,7 @@ import type { OpenSourceAttributionBundle } from './open-source-attributions';
 // Do not edit manually.
 export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-14T08:19:21.271Z",
+  "generatedAt": "2026-12-23T03:22:01.538Z",
   "entries": [
     {
       "id": "bundled-theme-ayu",
@@ -437,7 +437,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Anthropic",
       "description": "SDK for building AI agents with Claude Code's capabilities. Programmatically interact with Claude to build autonomous agents that can understand codebases, edit files, and execute workflows.",
       "versions": [
-        "0.3.341"
+        "0.3.354"
       ]
     },
     {
@@ -449,7 +449,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@anthropic-ai/claude-agent-sdk-darwin-arm64",
       "description": "Native CLI binary for @anthropic-ai/claude-agent-sdk on darwin-arm64",
       "versions": [
-        "0.3.341"
+        "0.3.354"
       ]
     },
     {
@@ -811,6 +811,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-azure-core-process-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@azure/core-process",
+      "license": "MIT",
+      "homepage": "https://github.com/Azure/azure-sdk-for-js/tree/main/sdk/core/core-process",
+      "author": "Microsoft Corporation",
+      "description": "Secure, cross-platform process launching for Node.js",
+      "versions": [
+        "1.0.0"
+      ]
+    },
+    {
       "id": "pkg-babel-code-frame-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -948,7 +961,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "7.27.1",
         "7.29.7",
-        "7.29.14"
+        "7.29.14",
+        "7.29.20"
       ]
     },
     {
@@ -962,7 +976,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Validate identifier/keywords name",
       "versions": [
         "7.28.5",
-        "7.29.7"
+        "7.29.7",
+        "7.29.20"
       ]
     },
     {
@@ -1003,9 +1018,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "The Babel Team",
       "description": "A JavaScript parser",
       "versions": [
-        "7.29.0",
         "7.29.9",
-        "7.29.14"
+        "7.29.20"
       ]
     },
     {
@@ -1088,7 +1102,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "7.29.0",
         "7.29.8",
-        "7.29.14"
+        "7.29.14",
+        "7.29.20"
       ]
     },
     {
@@ -2830,6 +2845,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
+      "id": "pkg-koromix-koffi-darwin-arm64-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@koromix/koffi-darwin-arm64",
+      "license": "MIT",
+      "homepage": "https://koffi.dev/",
+      "author": "Niels Martignène",
+      "description": "Fast and easy-to-use dynamic C FFI (foreign function interface) for Node.js (@koromix/koffi-darwin-arm64)",
+      "versions": [
+        "3.3.7"
+      ]
+    },
+    {
       "id": "pkg-lexical-clipboard-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3582,30 +3610,6 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       ]
     },
     {
-      "id": "pkg-napi-rs-keyring-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@napi-rs/keyring",
-      "license": "MIT",
-      "homepage": "https://github.com/Brooooooklyn/keyring-node#readme",
-      "description": "https://github.com/hwchen/keyring-rs Node.js binding via https://napi.rs",
-      "versions": [
-        "2.1.0"
-      ]
-    },
-    {
-      "id": "pkg-napi-rs-keyring-darwin-arm64-mit",
-      "kind": "package",
-      "scope": "production-dependency",
-      "name": "@napi-rs/keyring-darwin-arm64",
-      "license": "MIT",
-      "homepage": "https://github.com/Brooooooklyn/keyring-node#readme",
-      "description": "https://github.com/hwchen/keyring-rs Node.js binding via https://napi.rs",
-      "versions": [
-        "2.1.0"
-      ]
-    },
-    {
       "id": "pkg-noble-ciphers-mit",
       "kind": "package",
       "scope": "production-dependency",
@@ -3782,8 +3786,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/openai/codex#readme",
       "description": "Codex CLI is a coding agent from OpenAI that runs locally on your computer.",
       "versions": [
-        "0.177.3",
-        "0.177.3-darwin-arm64"
+        "0.179.0",
+        "0.179.0-darwin-arm64"
       ]
     },
     {
@@ -5041,7 +5045,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@sorbetai/acp",
       "description": "ACP protocol runtime for Sorbet",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5053,7 +5057,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://www.npmjs.com/package/@sorbetai/acp-darwin-arm64",
       "description": "Prebuilt sorbet-acp-connector binary for macOS arm64",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5065,7 +5069,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Immutable artifact storage contracts for Sorbet",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5077,7 +5081,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Provider-neutral Context assembly for Sorbet",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5089,7 +5093,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Headless control plane for one local Sorbet installation",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5101,7 +5105,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Effect-owned Plugin composition and request borrowing for Sorbet",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5113,7 +5117,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Sorbet provider runtime, authentication and model discovery",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5125,7 +5129,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Core package for Sorbet",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5137,7 +5141,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://github.com/LodyAI/sorbet-distribution#readme",
       "description": "Strict JSON Schema boundaries for Sorbet",
       "versions": [
-        "0.1.0-alpha.44"
+        "0.1.0-alpha.50"
       ]
     },
     {
@@ -5250,6 +5254,32 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "Type-safe, framework-agnostic keyboard hotkey management for the browser",
       "versions": [
         "0.8.0"
+      ]
+    },
+    {
+      "id": "pkg-tanstack-query-core-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@tanstack/query-core",
+      "license": "MIT",
+      "homepage": "https://tanstack.com/query",
+      "author": "tannerlinsley",
+      "description": "The framework agnostic core that powers TanStack Query",
+      "versions": [
+        "5.108.7"
+      ]
+    },
+    {
+      "id": "pkg-tanstack-react-query-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "@tanstack/react-query",
+      "license": "MIT",
+      "homepage": "https://tanstack.com/query",
+      "author": "tannerlinsley",
+      "description": "Hooks for managing, caching and syncing asynchronous and remote data in React",
+      "versions": [
+        "5.108.7"
       ]
     },
     {
@@ -8690,7 +8720,7 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "homepage": "https://es-toolkit.dev",
       "description": "A state-of-the-art, high-performance JavaScript utility library with a small bundle size and strong type annotations.",
       "versions": [
-        "1.53.2"
+        "1.54.0"
       ]
     },
     {
@@ -8909,7 +8939,8 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "author": "Arnout Kazemier",
       "description": "EventEmitter3 focuses on performance while maintaining a Node.js AND browser compatible interface.",
       "versions": [
-        "4.0.7"
+        "4.0.7",
+        "5.0.4"
       ]
     },
     {
@@ -10899,6 +10930,19 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "versions": [
         "0.16.47",
         "0.18.1"
+      ]
+    },
+    {
+      "id": "pkg-koffi-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "koffi",
+      "license": "MIT",
+      "homepage": "https://koffi.dev/",
+      "author": "Niels Martignène",
+      "description": "Fast and easy-to-use dynamic C FFI (foreign function interface) for Node.js",
+      "versions": [
+        "3.3.7"
       ]
     },
     {
@@ -15547,6 +15591,18 @@ export const OPEN_SOURCE_ATTRIBUTION_BUNDLE: OpenSourceAttributionBundle = {
       "description": "JavaScript 3D library",
       "versions": [
         "0.185.1"
+      ]
+    },
+    {
+      "id": "pkg-thumbhash-mit",
+      "kind": "package",
+      "scope": "production-dependency",
+      "name": "thumbhash",
+      "license": "MIT",
+      "homepage": "https://github.com/evanw/thumbhash#readme",
+      "description": "A very compact representation of an image placeholder",
+      "versions": [
+        "0.1.1"
       ]
     },
     {

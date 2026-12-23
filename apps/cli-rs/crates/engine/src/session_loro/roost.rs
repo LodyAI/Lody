@@ -22,6 +22,8 @@ mod roost_cas;
 mod roost_index;
 #[path = "roost_repair.rs"]
 mod roost_repair;
+#[path = "roost_tail.rs"]
+mod roost_tail;
 
 #[cfg(test)]
 pub(in crate::session_loro) use roost_cas::roost_test_update_entry_with_after_read_hook;
@@ -36,6 +38,7 @@ pub(in crate::session_loro) use roost_repair::{
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
     roost_test_repair_with_conditional_write_override, roost_test_seed_legacy_raw_turn,
 };
+pub(in crate::session_loro) use roost_tail::roost_replace_tail_locked;
 
 pub(crate) struct RoostStoredEntry {
     pub(crate) roost_turn_id: String,
@@ -268,15 +271,70 @@ fn build_lody_message_envelope(business_id: &str, segment_id: &str, content: &Va
     })
 }
 
+const MAX_PATCH_PATH_DEPTH: usize = 128;
+const MAX_PATCHES_PER_DELTA: usize = 4096;
+
+/// Iteratively detects `"__proto__"` keys on payloads (matching TS `hasUnsafePrototypeOrProtoKey`).
+/// Legitimate `"constructor"` / `"prototype"` keys are allowed on both payloads and `PatchSegment::Key`.
 fn has_unsafe_proto_keys(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map.iter().any(|(k, v)| {
-            matches!(k.as_str(), "__proto__" | "constructor" | "prototype")
-                || has_unsafe_proto_keys(v)
-        }),
-        Value::Array(arr) => arr.iter().any(has_unsafe_proto_keys),
-        _ => false,
+    let mut stack = vec![value];
+    while let Some(curr) = stack.pop() {
+        match curr {
+            Value::Object(map) => {
+                if map.contains_key("__proto__") {
+                    return true;
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(arr) => stack.extend(arr.iter()),
+            _ => {}
+        }
     }
+    false
+}
+
+/// Computes JSON container nesting depth iteratively (0 for primitives, 1 for flat `{}`/`[]`).
+fn value_nesting_depth(value: &Value) -> usize {
+    let mut max_depth = 0usize;
+    let mut stack = vec![(value, 0usize)];
+    while let Some((curr, depth)) = stack.pop() {
+        let next = depth.saturating_add(1);
+        match curr {
+            Value::Object(map) => {
+                max_depth = max_depth.max(next);
+                stack.extend(
+                    map.values()
+                        .filter(|v| v.is_object() || v.is_array())
+                        .map(|v| (v, next)),
+                );
+            }
+            Value::Array(arr) => {
+                max_depth = max_depth.max(next);
+                stack.extend(
+                    arr.iter()
+                        .filter(|v| v.is_object() || v.is_array())
+                        .map(|v| (v, next)),
+                );
+            }
+            _ => {}
+        }
+    }
+    max_depth
+}
+
+fn parse_depth_checked_json(
+    raw: &str,
+    path_depth: usize,
+    invalid_msg: &str,
+) -> Result<Value, String> {
+    let val: Value = serde_json::from_str(raw).map_err(|_| invalid_msg.to_string())?;
+    if path_depth
+        .checked_add(value_nesting_depth(&val))
+        .is_none_or(|d| d > MAX_PATCH_PATH_DEPTH)
+    {
+        return Err("Roost state patch exceeds maximum nesting depth".to_string());
+    }
+    Ok(val)
 }
 
 #[derive(Clone, Debug)]
@@ -515,6 +573,9 @@ fn parse_patch_path(val: &Value) -> Result<Vec<PatchSegment>, String> {
     let Some(arr) = val.as_array() else {
         return Err("Roost state patch path must be an array".to_string());
     };
+    if arr.len() > MAX_PATCH_PATH_DEPTH {
+        return Err("Roost state patch path exceeds maximum nesting depth".to_string());
+    }
     let mut out = Vec::with_capacity(arr.len());
     for seg in arr {
         let Some(obj) = seg.as_object() else {
@@ -612,122 +673,166 @@ fn parse_state_patch(val: &Value) -> Result<StatePatch, String> {
     }
 }
 
-fn apply_state_patch_visit(
+fn apply_state_patch_at_leaf(
     node: &mut Value,
+    path_depth: usize,
+    patch: &StatePatch,
+) -> Result<(), String> {
+    match patch {
+        StatePatch::Set { content_json, .. } => {
+            *node = parse_depth_checked_json(
+                content_json,
+                path_depth,
+                "Roost state content operation is invalid",
+            )?;
+            Ok(())
+        }
+        StatePatch::Remove { .. } => Err("Roost state patch cannot remove root".to_string()),
+        StatePatch::SpliceArray {
+            index,
+            delete,
+            values_json,
+            ..
+        } => {
+            let arr = node
+                .as_array_mut()
+                .ok_or("Roost spliceArray target is not an array")?;
+            let replacement = parse_depth_checked_json(
+                values_json,
+                path_depth,
+                "Roost spliceArray valuesJson is invalid",
+            )?;
+            let rep_arr = replacement
+                .as_array()
+                .ok_or("Roost spliceArray valuesJson must be an array")?;
+            let end = index
+                .checked_add(*delete)
+                .ok_or("Roost spliceArray bounds out of range")?;
+            if *index > arr.len() || end > arr.len() {
+                return Err("Roost spliceArray bounds out of range".to_string());
+            }
+            arr.splice(*index..end, rep_arr.iter().cloned());
+            Ok(())
+        }
+        StatePatch::AppendText { text, .. } => {
+            let s = node
+                .as_str()
+                .ok_or("Roost appendText target is not a string")?;
+            let cap = s
+                .len()
+                .checked_add(text.len())
+                .ok_or("Roost appendText size overflow")?;
+            let mut updated = String::with_capacity(cap);
+            updated.push_str(s);
+            updated.push_str(text);
+            *node = Value::String(updated);
+            Ok(())
+        }
+        StatePatch::SpliceText {
+            index,
+            delete,
+            text,
+            ..
+        } => {
+            let s = node
+                .as_str()
+                .ok_or("Roost spliceText target is not a string")?;
+            let scalar_len = s.chars().count();
+            let end_scalar = index
+                .checked_add(*delete)
+                .ok_or("Roost spliceText bounds out of range")?;
+            if *index > scalar_len || end_scalar > scalar_len {
+                return Err("Roost spliceText bounds out of range".to_string());
+            }
+            let start_byte = s
+                .char_indices()
+                .nth(*index)
+                .map(|(b, _)| b)
+                .unwrap_or(s.len());
+            let end_byte = s
+                .char_indices()
+                .nth(end_scalar)
+                .map(|(b, _)| b)
+                .unwrap_or(s.len());
+            let prefix = s
+                .get(..start_byte)
+                .ok_or("Roost spliceText bounds out of range")?;
+            let suffix = s
+                .get(end_byte..)
+                .ok_or("Roost spliceText bounds out of range")?;
+            let mut updated = String::with_capacity(
+                prefix
+                    .len()
+                    .saturating_add(text.len())
+                    .saturating_add(suffix.len()),
+            );
+            updated.push_str(prefix);
+            updated.push_str(text);
+            updated.push_str(suffix);
+            *node = Value::String(updated);
+            Ok(())
+        }
+    }
+}
+
+fn apply_state_patch_iterative(
+    root: &mut Value,
     path: &[PatchSegment],
     patch: &StatePatch,
 ) -> Result<(), String> {
-    if path.is_empty() {
-        match patch {
-            StatePatch::Set { content_json, .. } => {
-                *node = serde_json::from_str(content_json)
-                    .map_err(|_| "Roost state content operation is invalid".to_string())?;
-                return Ok(());
-            }
-            StatePatch::Remove { .. } => {
-                return Err("Roost state patch cannot remove root".to_string());
-            }
-            StatePatch::SpliceArray {
-                index,
-                delete,
-                values_json,
-                ..
-            } => {
-                let Some(arr) = node.as_array_mut() else {
-                    return Err("Roost spliceArray target is not an array".to_string());
-                };
-                let replacement: Value = serde_json::from_str(values_json)
-                    .map_err(|_| "Roost spliceArray valuesJson is invalid".to_string())?;
-                let Some(rep_arr) = replacement.as_array() else {
-                    return Err("Roost spliceArray valuesJson must be an array".to_string());
-                };
-                if *index > arr.len() || *delete > arr.len().saturating_sub(*index) {
-                    return Err("Roost spliceArray bounds out of range".to_string());
+    let Some((last, parents)) = path.split_last() else {
+        return apply_state_patch_at_leaf(root, 0, patch);
+    };
+    let mut curr = root;
+    for seg in parents {
+        curr = match (curr, seg) {
+            (Value::Object(map), PatchSegment::Key(key)) => {
+                if key == "__proto__" {
+                    return Err("Roost state patch targets unsafe object key".to_string());
                 }
-                arr.splice(*index..(*index + *delete), rep_arr.iter().cloned());
-                return Ok(());
+                map.get_mut(key)
+                    .ok_or_else(|| format!("Roost patch target key '{key}' does not exist"))?
             }
-            StatePatch::AppendText { text, .. } => {
-                let Some(s) = node.as_str() else {
-                    return Err("Roost appendText target is not a string".to_string());
-                };
-                let mut updated = String::with_capacity(s.len() + text.len());
-                updated.push_str(s);
-                updated.push_str(text);
-                *node = Value::String(updated);
-                return Ok(());
-            }
-            StatePatch::SpliceText {
-                index,
-                delete,
-                text,
-                ..
-            } => {
-                let Some(s) = node.as_str() else {
-                    return Err("Roost spliceText target is not a string".to_string());
-                };
-                // Offsets in lody-message-state count Unicode scalar values.
-                let scalar_len = s.chars().count();
-                if *index > scalar_len || *delete > scalar_len.saturating_sub(*index) {
-                    return Err("Roost spliceText bounds out of range".to_string());
-                }
-                let start_byte = s
-                    .char_indices()
-                    .nth(*index)
-                    .map(|(b, _)| b)
-                    .unwrap_or(s.len());
-                let end_byte = s
-                    .char_indices()
-                    .nth(*index + *delete)
-                    .map(|(b, _)| b)
-                    .unwrap_or(s.len());
-                let mut updated =
-                    String::with_capacity(s.len() - (end_byte - start_byte) + text.len());
-                updated.push_str(&s[..start_byte]);
-                updated.push_str(text);
-                updated.push_str(&s[end_byte..]);
-                *node = Value::String(updated);
-                return Ok(());
-            }
-        }
+            (Value::Array(arr), PatchSegment::Index(idx)) => arr
+                .get_mut(*idx)
+                .ok_or_else(|| format!("Roost patch array index {idx} out of bounds"))?,
+            _ => return Err("Roost state patch path container mismatch".to_string()),
+        };
     }
-
-    let (head, tail) = (&path[0], &path[1..]);
-    match (node, head) {
+    match (curr, last) {
         (Value::Object(map), PatchSegment::Key(key)) => {
-            if matches!(key.as_str(), "__proto__" | "constructor" | "prototype") {
+            if key == "__proto__" {
                 return Err("Roost state patch targets unsafe object key".to_string());
             }
-            if tail.is_empty() && matches!(patch, StatePatch::Remove { .. }) {
-                if !map.contains_key(key) {
-                    return Err(format!("Roost remove target key '{key}' does not exist"));
-                }
-                map.remove(key);
-                return Ok(());
+            if matches!(patch, StatePatch::Remove { .. }) {
+                return map
+                    .remove(key)
+                    .map(|_| ())
+                    .ok_or_else(|| format!("Roost remove target key '{key}' does not exist"));
             }
             if !map.contains_key(key) {
-                if tail.is_empty() && matches!(patch, StatePatch::Set { .. }) {
-                    let StatePatch::Set { content_json, .. } = patch else {
-                        unreachable!();
-                    };
-                    let val: Value = serde_json::from_str(content_json)
-                        .map_err(|_| "Roost state content operation is invalid".to_string())?;
+                if let StatePatch::Set { content_json, .. } = patch {
+                    let val = parse_depth_checked_json(
+                        content_json,
+                        path.len(),
+                        "Roost state content operation is invalid",
+                    )?;
                     map.insert(key.clone(), val);
                     return Ok(());
                 }
                 return Err(format!("Roost patch target key '{key}' does not exist"));
             }
             let child = map.get_mut(key).ok_or("missing key")?;
-            apply_state_patch_visit(child, tail, patch)
+            apply_state_patch_at_leaf(child, path.len(), patch)
         }
         (Value::Array(arr), PatchSegment::Index(idx)) => {
-            if tail.is_empty() && matches!(patch, StatePatch::Remove { .. }) {
+            if matches!(patch, StatePatch::Remove { .. }) {
                 return Err("Roost state patch cannot remove array element".to_string());
             }
             let child = arr
                 .get_mut(*idx)
                 .ok_or_else(|| format!("Roost patch array index {idx} out of bounds"))?;
-            apply_state_patch_visit(child, tail, patch)
+            apply_state_patch_at_leaf(child, path.len(), patch)
         }
         _ => Err("Roost state patch path container mismatch".to_string()),
     }
@@ -756,6 +861,9 @@ fn apply_roost_message_state(
     let Some(raw_patches) = obj.get("patches").and_then(Value::as_array) else {
         return Err("Roost state patches must be an array".to_string());
     };
+    if raw_patches.len() > MAX_PATCHES_PER_DELTA {
+        return Err("Roost state patch count exceeds limit".to_string());
+    }
     let mut current = primary.clone();
     for raw_patch in raw_patches {
         let patch = parse_state_patch(raw_patch)?;
@@ -766,7 +874,7 @@ fn apply_roost_message_state(
             | StatePatch::SpliceText { path, .. }
             | StatePatch::SpliceArray { path, .. } => path.as_slice(),
         };
-        apply_state_patch_visit(&mut current, path, &patch)?;
+        apply_state_patch_iterative(&mut current, path, &patch)?;
     }
     Ok(current)
 }

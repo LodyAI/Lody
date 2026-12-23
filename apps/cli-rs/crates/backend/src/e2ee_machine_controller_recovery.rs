@@ -634,17 +634,79 @@ impl E2eeMachineLifecycleController {
         out.sort();
         out
     }
+}
 
-    pub(super) fn scrub_workspace_rpc_seeds(&self, workspace_id: &str) {
-        let mut guard = self.rpc_secret_seeds.lock();
-        let keys: Vec<(String, String)> = guard
-            .keys()
-            .filter(|(ws, _)| ws == workspace_id)
-            .cloned()
-            .collect();
-        for k in keys {
-            guard.remove(&k);
+/// Maximum number of ephemeral `rpc-secret` v2 recipient seeds retained in memory across
+/// mounted workspaces before oldest entries are evicted.
+const MAX_RPC_SECRET_SEEDS: usize = 256;
+
+#[derive(Default)]
+pub(super) struct RpcSecretSeedCache {
+    seeds: BTreeMap<(String, String), Zeroizing<[u8; 32]>>,
+    order: std::collections::VecDeque<(String, String)>,
+}
+
+impl RpcSecretSeedCache {
+    pub(super) fn insert(&mut self, key: (String, String), seed: Zeroizing<[u8; 32]>) {
+        if self.seeds.contains_key(&key) {
+            self.order.retain(|existing| existing != &key);
         }
+        self.seeds.insert(key.clone(), seed);
+        self.order.push_back(key);
+        while self.seeds.len() > MAX_RPC_SECRET_SEEDS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seeds.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn get(&self, key: &(String, String)) -> Option<&Zeroizing<[u8; 32]>> {
+        self.seeds.get(key)
+    }
+
+    pub(super) fn remove_workspace(&mut self, workspace_id: &str) {
+        self.seeds.retain(|(ws, _), _| ws != workspace_id);
+        self.order.retain(|(ws, _)| ws != workspace_id);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.seeds.len()
+    }
+}
+
+fn effective_persisted_mount_state(
+    mount_state: &E2eeWorkspaceMountState,
+    genesis_hash: [u8; 32],
+    upgrade_required: bool,
+    has_wipe_reason: bool,
+) -> Option<E2eeWorkspaceMountState> {
+    if has_wipe_reason {
+        return Some(E2eeWorkspaceMountState::RevokedWiping {
+            genesis_hash,
+            pending_wipe_persisted: true,
+        });
+    }
+    if upgrade_required {
+        let required_version = match mount_state {
+            E2eeWorkspaceMountState::UpgradeRequired {
+                required_version, ..
+            } => *required_version,
+            _ => 2,
+        };
+        return Some(E2eeWorkspaceMountState::UpgradeRequired {
+            genesis_hash,
+            required_version,
+        });
+    }
+    None
+}
+
+impl E2eeMachineLifecycleController {
+    pub(super) fn scrub_workspace_rpc_seeds(&self, workspace_id: &str) {
+        self.rpc_secret_seeds.lock().remove_workspace(workspace_id);
     }
 
     /// Lists workspace IDs currently mounted in the lifecycle controller.
@@ -868,10 +930,15 @@ impl E2eeMachineLifecycleController {
             return Ok(None);
         };
         let ledger = disk_view.inspect_state();
-        if persisted.upgrade_required || persisted.safety_flags.effective_wipe_reason().is_some() {
+        if let Some(effective_mount_state) = effective_persisted_mount_state(
+            &mount_state,
+            genesis_hash,
+            persisted.upgrade_required,
+            persisted.safety_flags.effective_wipe_reason().is_some(),
+        ) {
             return Ok(Some(VerifiedWorkspaceLedgerSnapshot {
                 workspace_id: workspace_id.to_string(),
-                mount_state,
+                mount_state: effective_mount_state,
                 ledger,
                 ledger_view: Some(disk_view),
                 device_id: Some(device_id),
@@ -986,6 +1053,36 @@ impl E2eeMachineLifecycleController {
             )
         })?;
         Ok((base_url, attachment_token))
+    }
+
+    /// Uploads one encrypted Today asset chunk to the main API origin with the workspace
+    /// attachment grant.
+    pub async fn put_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+        ciphertext: &[u8],
+    ) -> PortResult<()> {
+        let (_attachment_service, attachment_token) =
+            self.resolve_attachment_endpoint(workspace_id).await?;
+        self.machine_backend
+            .put_today_asset_chunk(&attachment_token, workspace_id, asset_id, index, ciphertext)
+            .await
+    }
+
+    /// Downloads one encrypted Today asset chunk with the workspace attachment grant.
+    pub async fn get_today_asset_chunk(
+        &self,
+        workspace_id: &str,
+        asset_id: &str,
+        index: u32,
+    ) -> PortResult<Vec<u8>> {
+        let (_attachment_service, attachment_token) =
+            self.resolve_attachment_endpoint(workspace_id).await?;
+        self.machine_backend
+            .get_today_asset_chunk(&attachment_token, workspace_id, asset_id, index)
+            .await
     }
 
     /// Streams, encrypts (4 MiB AES-256-GCM chunks), and uploads `file_path` to the cloud relay.
@@ -1272,6 +1369,87 @@ impl E2eeMachineLifecycleController {
         atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)
     }
 
+    /// Registers a runtime hook for stopping or erasing encrypted workspace plugin runtimes
+    /// when a workspace identity is locked, revoked, reset, or removed.
+    pub fn set_plugin_custody_hook(&self, hook: Arc<dyn E2eePluginCustodyHook>) {
+        *self.plugin_custody_hook.write() = Some(hook);
+    }
+
+    /// Returns `<identity.repositoryDirectory>/plugins` for an unlocked encrypted workspace,
+    /// or `Ok(None)` when locked, unpaired, revoked, reset, or missing a verified signing key.
+    pub fn active_encrypted_plugin_root(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<Option<std::path::PathBuf>> {
+        let Some(slot) = self.workspaces.read().get(workspace_id).cloned() else {
+            return Ok(None);
+        };
+        let (account_id, genesis_hash, signing_pk_hex) = {
+            let guard = slot.lock();
+            let E2eeWorkspaceMountState::Unlocked { genesis_hash, .. } = guard.mount_state else {
+                return Ok(None);
+            };
+            let Some(signing_pk_hex) = guard.signing_public_key_hex.clone() else {
+                return Ok(None);
+            };
+            (guard.account_id.clone(), genesis_hash, signing_pk_hex)
+        };
+        let id_dir =
+            lody_core::e2ee::identity_directory(&self.cfg.data_dir, &account_id, workspace_id)?;
+        Ok(Some(
+            id_dir
+                .join("content")
+                .join(hex::encode(genesis_hash))
+                .join(signing_pk_hex)
+                .join("plugins"),
+        ))
+    }
+
+    pub(super) async fn notify_plugin_workspace_stopped(&self, workspace_id: &str) {
+        let hook = self.plugin_custody_hook.read().clone();
+        if let Some(hook) = hook {
+            let ws_id = workspace_id.to_string();
+            drop(tokio::task::spawn_blocking(move || hook.on_workspace_stopped(&ws_id)).await);
+        }
+    }
+
+    pub(super) async fn erase_identity_plugins_in_dir(
+        &self,
+        workspace_id: &str,
+        id_dir: &std::path::Path,
+    ) {
+        self.notify_plugin_workspace_stopped(workspace_id).await;
+        let content_dir = id_dir.join("content");
+        let Ok(genesis_entries) = fs::read_dir(&content_dir) else {
+            return;
+        };
+        let hook = self.plugin_custody_hook.read().clone();
+        for genesis_entry in genesis_entries.flatten() {
+            let Ok(pk_entries) = fs::read_dir(genesis_entry.path()) else {
+                continue;
+            };
+            for pk_entry in pk_entries.flatten() {
+                let plugins_dir = pk_entry.path().join("plugins");
+                if !plugins_dir.exists() {
+                    continue;
+                }
+                if let Some(ref h) = hook {
+                    let h = Arc::clone(h);
+                    let ws_id = workspace_id.to_string();
+                    let root = plugins_dir.clone();
+                    drop(
+                        tokio::task::spawn_blocking(move || h.on_workspace_erased(&ws_id, &root))
+                            .await,
+                    );
+                }
+                if plugins_dir.exists() {
+                    fs::remove_dir_all(&plugins_dir)
+                        .log_debug_if_err("e2ee_machine_controller.erase_identity_plugins");
+                }
+            }
+        }
+    }
+
     pub(super) fn remove_workspace_index_entry(&self, workspace_id: &str) -> PortResult<()> {
         let mut idx = self.read_controller_index();
         if idx.workspaces.remove(workspace_id).is_some() {
@@ -1286,5 +1464,81 @@ impl E2eeMachineLifecycleController {
             atomic_write_private_file(&dir.join(CONTROLLER_INDEX_FILE), &bytes)?;
         }
         Ok(())
+    }
+}
+
+/// Lifecycle callback invoked by [`E2eeMachineLifecycleController`] to stop or erase
+/// encrypted workspace plugin runtimes and their identity-bound plugin custody.
+pub trait E2eePluginCustodyHook: Send + Sync {
+    fn on_workspace_stopped(&self, workspace_id: &str);
+    fn on_workspace_erased(&self, workspace_id: &str, plugin_root: &std::path::Path);
+}
+
+#[cfg(test)]
+mod recovery_safety_tests {
+    use super::*;
+
+    #[test]
+    fn persisted_wipe_and_upgrade_flags_override_stale_unlocked_mount_state() {
+        let genesis = [0x33u8; 32];
+        let unlocked = E2eeWorkspaceMountState::Unlocked {
+            genesis_hash: genesis,
+            active_epoch: 1,
+            sealing_held: false,
+        };
+
+        assert_eq!(
+            effective_persisted_mount_state(&unlocked, genesis, false, false),
+            None
+        );
+
+        let upgrade = effective_persisted_mount_state(&unlocked, genesis, true, false)
+            .expect("persisted upgrade_required must override Unlocked");
+        assert!(matches!(
+            upgrade,
+            E2eeWorkspaceMountState::UpgradeRequired {
+                genesis_hash,
+                required_version: 2,
+            } if genesis_hash == genesis
+        ));
+        assert!(upgrade.is_fail_closed());
+
+        let wiping = effective_persisted_mount_state(&unlocked, genesis, true, true)
+            .expect("persisted wipe reason must override Unlocked and UpgradeRequired");
+        assert!(matches!(
+            wiping,
+            E2eeWorkspaceMountState::RevokedWiping {
+                genesis_hash,
+                pending_wipe_persisted: true,
+            } if genesis_hash == genesis
+        ));
+        assert!(wiping.is_fail_closed());
+    }
+
+    #[test]
+    fn rpc_secret_seed_cache_enforces_bounded_capacity_and_fifo_eviction() {
+        let mut cache = RpcSecretSeedCache::default();
+        for i in 0..(MAX_RPC_SECRET_SEEDS + 16) {
+            cache.insert(
+                ("ws_1".to_string(), format!("key-{i}")),
+                Zeroizing::new([u8::try_from(i % 256).unwrap(); 32]),
+            );
+        }
+        assert_eq!(cache.len(), MAX_RPC_SECRET_SEEDS);
+        assert!(
+            cache
+                .get(&("ws_1".to_string(), "key-0".to_string()))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&(
+                    "ws_1".to_string(),
+                    format!("key-{}", MAX_RPC_SECRET_SEEDS + 15)
+                ))
+                .is_some()
+        );
+        cache.remove_workspace("ws_1");
+        assert_eq!(cache.len(), 0);
     }
 }

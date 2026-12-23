@@ -1,8 +1,5 @@
 import * as loro from 'loro-crdt';
-import {
-  LORO_WASM_MAX_HEAP_BYTES,
-  LORO_WASM_TARGET_WATERMARK_BYTES,
-} from '@lody/shared/loro-wasm-budget';
+import { getActiveLoroWasmBudget } from '@lody/shared/loro-wasm-budget';
 import type { Logger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
 import {
@@ -37,7 +34,7 @@ export interface LoroMemoryRestartRequest {
 export type LoroMemoryRecoveryOutcome = 'recovered' | 'restart' | 'unavailable';
 
 /** Unloads idle Session docs now; resolves to how many it unloaded. */
-export type LoroMemoryEvictor = () => Promise<number>;
+export type LoroMemoryEvictor = (trigger: LoroMemoryRecoveryTrigger) => Promise<number>;
 
 export interface LoroWasmReclaimer {
   readStats: () => LoroWasmMemoryStats | null;
@@ -142,7 +139,7 @@ export class LoroWasmMemoryRecovery {
     trigger: LoroMemoryRecoveryTrigger
   ): Promise<LoroMemoryRecoveryOutcome> {
     let evicted = 0;
-    const evictions = Promise.allSettled([...this.evictors].map((evict) => evict()));
+    const evictions = Promise.allSettled([...this.evictors].map((evict) => evict(trigger)));
     let timer: ReturnType<typeof setTimeout> | undefined;
     // A hung cleanup must not hold the pass, and with it the restart decision, forever.
     const settled = await Promise.race([
@@ -166,12 +163,13 @@ export class LoroWasmMemoryRecovery {
     }
 
     let heapOverBudget = false;
+    const budget = getActiveLoroWasmBudget();
     try {
-      this.reclaimer.reclaim(LORO_WASM_TARGET_WATERMARK_BYTES);
+      this.reclaimer.reclaim(budget.targetWatermarkBytes);
       const reclaimed = this.reclaimer.readStats();
       if (
         trigger === 'memory_limit' ||
-        (reclaimed !== null && reclaimed.liveHeapBytes > LORO_WASM_MAX_HEAP_BYTES)
+        (reclaimed !== null && reclaimed.liveHeapBytes > budget.maxHeapBytes)
       ) {
         this.reclaimer.reclaimToBudget();
       }

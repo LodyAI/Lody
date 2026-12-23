@@ -55,7 +55,9 @@ export const composerSurface = stylex.create({
     alignItems: 'center',
     gap: space[1.5],
     minWidth: 0,
+    maxWidth: '100%',
     height: control.small,
+    overflow: 'hidden',
     margin: 0,
     paddingInline: space[2],
     borderWidth: 0,
@@ -84,14 +86,6 @@ export const composerSurface = stylex.create({
   triggerSmall: { height: '24px', paddingInline: space[1.5], borderRadius: '6px' },
   /** The popup it opened is up: the pointer's fill stays. */
   triggerOpen: { backgroundColor: colors.hoverFill, color: colors.label },
-  /**
-   * A trigger that explains why it cannot be used rather than being disabled:
-   * it stays focusable for its tooltip, and drops the pointer's fill.
-   */
-  triggerInert: {
-    backgroundColor: 'transparent',
-    color: colors.secondaryLabel,
-  },
   /**
    * The narrow face: a square at the control height, so the plus, the model and
    * the mode buttons share one hit box. Every property restates its default,
@@ -195,6 +189,7 @@ export const composerSurface = stylex.create({
     alignItems: 'center',
     gap: space[1],
     minWidth: 0,
+    overflow: 'hidden',
     pointerEvents: 'none',
     userSelect: 'none',
     color: colors.tertiaryLabel,

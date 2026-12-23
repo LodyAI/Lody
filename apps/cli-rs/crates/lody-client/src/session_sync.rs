@@ -1,52 +1,64 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use lody_mobile_projection::roost_history::{
-    RawRoostTurn, merge_loro_and_roost_entries, reconstruct_roost_entries,
+    RawRoostTurn, RoostProjectionOptions, merge_loro_and_roost_entries,
+    reconstruct_roost_entries_with_options,
 };
-use lody_mobile_projection::session::resolve_session_presence_banner;
+use lody_mobile_projection::session::session_presence_with_expiry;
 use lody_mobile_projection::{
     DEFAULT_ROOST_WINDOW, ItemDetailParams, ItemDetailResult, LoadOlderSessionParams,
     MachinePresence, OpenSessionParams, RestoreSessionSubscriptionsParams, RoostHistorySyncState,
-    SessionCacheEventPayload, SessionEventPayload, SessionLiveStatusBanner,
-    SessionLiveStatusParams, SessionLiveStatusResult, SessionProjectionInput,
-    SessionProjectionOutput, SessionProjectionTracker, SessionSubscriptionsEventPayload,
-    SteerReceipt, build_item_detail, inspect_session_live_status, next_older_window_start,
+    SessionCacheEventPayload, SessionEventPayload, SessionLiveStatusParams,
+    SessionLiveStatusResult, SessionProjectionInput, SessionProjectionOutput,
+    SessionProjectionTracker, SessionSubscriptionsEventPayload, SteerReceipt,
+    build_item_detail_with_options, inspect_session_live_status, next_older_window_start,
     project_session_snapshot, resolve_session_presence_detail, session_cache_event_envelope,
     session_event_envelope, session_subscriptions_envelope,
 };
-use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
-use loro_repo_client::loro_repo_types::{RoomKey, RoomKind, RoostQuery, TxId, WireValue};
-use loro_repo_client::{Namespace, Observed, ReadMode};
+use lody_ports::{
+    ClockPort, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+};
+use loro_repo_client::loro_repo_types::{RemoteStatus, RepoError, RoostQuery, TxId, WireValue};
+use loro_repo_client::{ClientError, Namespace, Observed, ReadMode};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Map, Value};
-use tokio::sync::Mutex as AsyncMutex;
-use tokio::task::JoinHandle;
+use tokio::sync::Semaphore;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use crate::catalog_sync::WorkspaceCatalogCoordinator;
+use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
-use crate::port::ClientEventKind;
+use crate::port::{ClientEventKind, WorkspaceRolePolicy};
 use crate::rooms::{
-    DEFAULT_REMOTE_ID, json_from_wire_value, session_doc, session_doc_id, session_presence_room,
-    session_roost_id, wire_path_from_segments,
+    json_from_wire_value, session_doc, session_presence_room, session_roost_id,
+    wire_path_from_segments,
+};
+use crate::roost_index_client::read_roost_event_cursor;
+use crate::rpc::roost_access::{CustodyVerdict, is_roost_session, resolve_e2ee_custody_state};
+pub(crate) use crate::session_sync_recovery::SessionSyncHub;
+use crate::session_sync_recovery::{
+    EmissionEdgeSignature, HaltGateSnapshot, HaltSource, MAX_BACKGROUND_RECOVERY_PERMITS,
+    RecoveryWaiterGuard, RefreshPriority, RoostWindowMergeOutcome, SessionRefreshGate,
+    SessionRoomPullOutcome, WorkspaceE2eeHalt, doc_has_meaningful_data,
+    doc_or_roost_is_working_quick, evaluate_session_recovery_trigger, extract_context_window_usage,
+    merge_latest_roost_turns_into, parse_roost_obs_cursor_value, prepend_older_roost_turns_into,
+    pull_session_rooms_with_catchup, reconcile_post_pull_roost_recovery,
+    refused_sync_state_for_auth_error, resolve_fallback_user_mcp_ids, run_remote_status_observer,
+    session_recovery_backoff,
+};
+use crate::session_sync_roost::{
+    RoostReadError, collect_roost_paging_seeds, e2ee_sealing_is_held, healthy_roost_sync_state,
+    read_visible_roost_page,
 };
 
 pub(crate) const MAX_BACKGROUND_SESSION_SYNCS: usize = 3;
 pub(crate) const STREAM_COALESCE_MS: u64 = 120;
 const BACKGROUND_COALESCE_MS: u64 = 500;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct EmissionEdgeSignature {
-    status: String,
-    send_ready: Option<bool>,
-    control_ready: Option<bool>,
-    awaiting_user_since: Option<i64>,
-    live_status: Option<SessionLiveStatusBanner>,
-    is_working: bool,
-}
 
 struct TrackedSession {
     tracker: SessionProjectionTracker,
@@ -54,20 +66,34 @@ struct TrackedSession {
     roost_turns: Vec<RawRoostTurn>,
     roost_has_more: Option<bool>,
     roost_oldest_cursor: Option<String>,
+    roost_window_gen: u64,
+    halt_gen: u64,
+    e2ee_halted: bool,
+    halt_source: Option<HaltSource>,
+    write_blocked_by_e2ee: bool,
     roost_loading: bool,
+    roost_sync_state: RoostHistorySyncState,
+    suppressed_turn_ids: HashSet<String>,
+    authoritative_primary_by_business_id: HashMap<String, String>,
+    roost_total_billable_user_turns: Option<usize>,
+    last_known_user_mcp_server_ids: Option<Vec<String>>,
+    last_applied_roost_watermark: Option<u64>,
+    last_attempted_epoch: u64,
+    recovery_backoff_step: u32,
     history_start: Option<u64>,
     history_anchor_id: Option<String>,
     synced: bool,
     status: String,
     reason: Option<String>,
     presence_entries: Vec<(String, Value)>,
+    presence_expiry: tokio::sync::watch::Sender<Option<u64>>,
     last_edge_sig: Option<EmissionEdgeSignature>,
     has_published: bool,
     dirty: bool,
     pending_since_ms: Option<u64>,
     last_publish_ms: Option<u64>,
     is_working: bool,
-    billable_turn_count: usize,
+    billable_turn_count: Option<usize>,
     steer_receipts: HashMap<String, SteerReceipt>,
     rpc_delivered_turns: HashSet<String>,
     uncertain_inputs: HashSet<String>,
@@ -77,27 +103,46 @@ struct TrackedSession {
 }
 
 impl TrackedSession {
-    fn new(order_seq: u64, history_start: Option<u64>, history_anchor_id: Option<String>) -> Self {
+    fn new(
+        order_seq: u64,
+        history_start: Option<u64>,
+        history_anchor_id: Option<String>,
+        read_only_role: bool,
+    ) -> Self {
         Self {
             tracker: SessionProjectionTracker::new(),
             doc_value: None,
             roost_turns: Vec::new(),
             roost_has_more: None,
             roost_oldest_cursor: None,
+            roost_window_gen: 0,
+            halt_gen: 0,
+            e2ee_halted: false,
+            halt_source: None,
+            write_blocked_by_e2ee: false,
             roost_loading: false,
+            roost_sync_state: healthy_roost_sync_state(false, read_only_role),
+            suppressed_turn_ids: HashSet::new(),
+            authoritative_primary_by_business_id: HashMap::new(),
+            roost_total_billable_user_turns: None,
+            last_known_user_mcp_server_ids: None,
+            last_applied_roost_watermark: None,
+            last_attempted_epoch: 0,
+            recovery_backoff_step: 0,
             history_start,
             history_anchor_id,
             synced: false,
             status: "syncing".to_string(),
             reason: None,
             presence_entries: Vec::new(),
+            presence_expiry: tokio::sync::watch::channel(None).0,
             last_edge_sig: None,
             has_published: false,
             dirty: false,
             pending_since_ms: None,
             last_publish_ms: None,
             is_working: false,
-            billable_turn_count: 0,
+            billable_turn_count: None,
             steer_receipts: HashMap::new(),
             rpc_delivered_turns: HashSet::new(),
             uncertain_inputs: HashSet::new(),
@@ -107,12 +152,17 @@ impl TrackedSession {
         }
     }
 
-    fn abort_tasks(&mut self) {
-        for task in self.tasks.drain(..) {
-            task.abort();
-        }
+    fn take_tasks(&mut self) -> Vec<JoinHandle<()>> {
+        let mut drained = std::mem::take(&mut self.tasks);
         if let Some(flush) = self.flush_task.take() {
-            flush.abort();
+            drained.push(flush);
+        }
+        drained
+    }
+
+    fn abort_tasks(&mut self) {
+        for task in self.take_tasks() {
+            task.abort();
         }
     }
 }
@@ -124,6 +174,7 @@ struct WorkspaceSessionStore {
     sessions: BTreeMap<SessionId, TrackedSession>,
     next_order_seq: u64,
     last_subscriptions_sig: Option<(Vec<String>, Vec<String>)>,
+    workspace_e2ee_halt: Option<WorkspaceE2eeHalt>,
 }
 
 impl WorkspaceSessionStore {
@@ -201,64 +252,484 @@ pub(crate) struct WorkspaceSessionCoordinator {
     ns: RwLock<Namespace>,
     clock: Arc<dyn ClockPort>,
     event_bus: Arc<ClientEventBus>,
+    e2ee_engine: Arc<dyn ClientE2eeEngine>,
+    role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+    default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
     runtime_gen: Arc<Mutex<u64>>,
     catalog_coord: RwLock<Option<Arc<WorkspaceCatalogCoordinator>>>,
     remote_configured: AtomicBool,
+    workspace_halt_gen: AtomicU64,
+    remote_recovery_epoch: AtomicU64,
+    local_owner_hex: RwLock<Option<String>>,
+    workspace_cancel: CancellationToken,
+    namespace_cancel: Mutex<CancellationToken>,
+    remote_status_task: Mutex<Option<JoinHandle<()>>>,
+    recovery_tasks: Mutex<JoinSet<()>>,
     store: Mutex<WorkspaceSessionStore>,
-    refresh_gate: AsyncMutex<()>,
+    session_refresh_locks: Mutex<HashMap<SessionId, Arc<SessionRefreshGate>>>,
+    background_recovery_permits: Arc<Semaphore>,
+    in_flight_roost_uploads: Mutex<HashMap<SessionId, HashMap<String, usize>>>,
 }
 
 impl WorkspaceSessionCoordinator {
-    fn new(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
         workspace_id: WorkspaceId,
         ns: Namespace,
         clock: Arc<dyn ClockPort>,
         event_bus: Arc<ClientEventBus>,
+        e2ee_engine: Arc<dyn ClientE2eeEngine>,
+        role_policies: Arc<RwLock<BTreeMap<WorkspaceId, WorkspaceRolePolicy>>>,
+        default_role_policy: Arc<RwLock<WorkspaceRolePolicy>>,
         runtime_gen: Arc<Mutex<u64>>,
         catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
         remote_configured: bool,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let workspace_cancel = CancellationToken::new();
+        let initial_ns_cancel = workspace_cancel.child_token();
+        let coord = Arc::new(Self {
             workspace_id,
             ns: RwLock::new(ns),
             clock,
             event_bus,
+            e2ee_engine,
+            role_policies,
+            default_role_policy,
             runtime_gen,
             catalog_coord: RwLock::new(catalog_coord),
             remote_configured: AtomicBool::new(remote_configured),
+            workspace_halt_gen: AtomicU64::new(0),
+            remote_recovery_epoch: AtomicU64::new(0),
+            local_owner_hex: RwLock::new(None),
+            workspace_cancel,
+            namespace_cancel: Mutex::new(initial_ns_cancel),
+            remote_status_task: Mutex::new(None),
+            recovery_tasks: Mutex::new(JoinSet::new()),
             store: Mutex::new(WorkspaceSessionStore::default()),
-            refresh_gate: AsyncMutex::new(()),
-        })
+            session_refresh_locks: Mutex::new(HashMap::new()),
+            background_recovery_permits: Arc::new(Semaphore::new(MAX_BACKGROUND_RECOVERY_PERMITS)),
+            in_flight_roost_uploads: Mutex::new(HashMap::new()),
+        });
+        coord.spawn_remote_status_observer();
+        coord
+    }
+
+    pub(crate) fn workspace_id(&self) -> &WorkspaceId {
+        &self.workspace_id
+    }
+
+    pub(crate) fn current_remote_recovery_epoch(&self) -> u64 {
+        self.remote_recovery_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_remote_recovery_epoch(&self) -> u64 {
+        self.remote_recovery_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1)
+    }
+
+    fn current_namespace_cancel(&self) -> CancellationToken {
+        self.namespace_cancel.lock().clone()
+    }
+
+    fn rotate_namespace_cancel(&self) -> CancellationToken {
+        let mut guard = self.namespace_cancel.lock();
+        guard.cancel();
+        let next = self.workspace_cancel.child_token();
+        *guard = next.clone();
+        next
+    }
+
+    fn session_refresh_gate(&self, session_id: &SessionId) -> Arc<SessionRefreshGate> {
+        let mut gates = self.session_refresh_locks.lock();
+        Arc::clone(
+            gates
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(SessionRefreshGate::new())),
+        )
+    }
+
+    fn prune_session_refresh_gates(&self, evicted: &[SessionId]) {
+        if evicted.is_empty() {
+            return;
+        }
+        let mut gates = self.session_refresh_locks.lock();
+        for sid in evicted {
+            gates.remove(sid);
+        }
+    }
+
+    pub(crate) fn mark_roost_upload_in_flight(
+        &self,
+        session_id: &SessionId,
+        physical_turn_id: &str,
+    ) {
+        let mut map = self.in_flight_roost_uploads.lock();
+        let entry = map
+            .entry(session_id.clone())
+            .or_default()
+            .entry(physical_turn_id.to_ascii_lowercase())
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+
+    pub(crate) fn unmark_roost_upload_in_flight(
+        &self,
+        session_id: &SessionId,
+        physical_turn_id: &str,
+    ) {
+        let mut map = self.in_flight_roost_uploads.lock();
+        if let Some(counts) = map.get_mut(session_id) {
+            let key = physical_turn_id.to_ascii_lowercase();
+            if let Some(count) = counts.get_mut(&key) {
+                if *count <= 1 {
+                    counts.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if counts.is_empty() {
+                map.remove(session_id);
+            }
+        }
+    }
+
+    pub(crate) fn in_flight_uploads_for(&self, session_id: &SessionId) -> HashSet<String> {
+        self.in_flight_roost_uploads
+            .lock()
+            .get(session_id)
+            .map(|counts| counts.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_workspace_receive_halted(&self) -> bool {
+        self.ns.read().is_receive_halted()
+    }
+
+    pub(crate) fn is_remote_configured(&self) -> bool {
+        self.remote_configured.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_encrypted_workspace(&self) -> bool {
+        matches!(
+            self.e2ee_engine.workspace_security_mode(&self.workspace_id),
+            WorkspaceSecurityMode::Encrypted { .. }
+        )
+    }
+
+    pub(crate) fn roost_projection_options(&self) -> RoostProjectionOptions {
+        RoostProjectionOptions {
+            encrypted: self.is_encrypted_workspace(),
+            local_owner_hex: self.local_owner_hex.read().clone(),
+            ..Default::default()
+        }
+    }
+
+    fn roost_projection_options_for_state(&self, st: &TrackedSession) -> RoostProjectionOptions {
+        RoostProjectionOptions {
+            encrypted: self.is_encrypted_workspace(),
+            local_owner_hex: self.local_owner_hex.read().clone(),
+            suppressed_turn_ids: st.suppressed_turn_ids.clone(),
+            authoritative_primary_by_business_id: (!st
+                .authoritative_primary_by_business_id
+                .is_empty())
+            .then(|| st.authoritative_primary_by_business_id.clone()),
+        }
+    }
+
+    pub(crate) fn roost_projection_options_for(
+        &self,
+        session_id: &SessionId,
+    ) -> RoostProjectionOptions {
+        let store = self.store.lock();
+        if let Some(st) = store.sessions.get(session_id) {
+            self.roost_projection_options_for_state(st)
+        } else {
+            self.roost_projection_options()
+        }
+    }
+
+    pub(crate) async fn ensure_local_owner_hex(&self) {
+        if !self.is_encrypted_workspace() || self.local_owner_hex.read().is_some() {
+            return;
+        }
+        let halt_gen = self.workspace_halt_gen.load(Ordering::Acquire);
+        if let Ok(reply) = self
+            .e2ee_engine
+            .execute_s5_rpc(
+                crate::e2ee_runtime::ROOST_WRITER_SEED,
+                serde_json::json!({}),
+            )
+            .await
+            && let Some(seed_b64) = reply
+                .get("seedB64")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Ok(owner_hex) = crate::rpc::derive_owner_hex_from_seed(seed_b64)
+        {
+            // Fence against concurrent `halt_for_logout` / `halt_for_e2ee` so an in-flight
+            // foreground refresh cannot write a stale/deleted owner key back after logout.
+            let mut slot = self.local_owner_hex.write();
+            if self.workspace_halt_gen.load(Ordering::Acquire) == halt_gen {
+                *slot = Some(owner_hex);
+            }
+        }
+    }
+
+    pub(crate) fn collect_sessions_to_recover_on_remote_status(
+        &self,
+        statuses: &[RemoteStatus],
+        armed_sessions: &mut HashSet<SessionId>,
+        current_epoch: u64,
+    ) -> Vec<(SessionId, Duration)> {
+        let mut store = self.store.lock();
+        if store.workspace_e2ee_halt.is_some() {
+            armed_sessions.clear();
+            return Vec::new();
+        }
+        let tracked_keys: HashSet<SessionId> = store.sessions.keys().cloned().collect();
+        armed_sessions.retain(|sid| tracked_keys.contains(sid));
+        let mut ready = Vec::new();
+        for (sid, st) in &mut store.sessions {
+            if let Some(delay) = evaluate_session_recovery_trigger(
+                &self.workspace_id,
+                sid,
+                statuses,
+                armed_sessions,
+                st.e2ee_halted,
+                &st.roost_sync_state.phase,
+                &mut st.last_attempted_epoch,
+                &mut st.recovery_backoff_step,
+                current_epoch,
+            ) {
+                ready.push((sid.clone(), delay));
+            }
+        }
+        ready
+    }
+
+    fn clear_session_refresh_waiters(&self) {
+        let gates = self.session_refresh_locks.lock();
+        for gate in gates.values() {
+            gate.clear_waiter();
+        }
+    }
+
+    pub(crate) fn schedule_pending_dispatch_retry(self: &Arc<Self>, sid: &SessionId) {
+        if !self.remote_configured.load(Ordering::Acquire) {
+            return;
+        }
+        let delay = {
+            let mut store = self.store.lock();
+            if store.workspace_e2ee_halt.is_some() {
+                return;
+            }
+            let Some(st) = store.sessions.get_mut(sid) else {
+                return;
+            };
+            if st.e2ee_halted {
+                return;
+            }
+            let step = st.recovery_backoff_step.max(1);
+            st.recovery_backoff_step = step.saturating_add(1).min(5);
+            session_recovery_backoff(step)
+        };
+        self.spawn_recovery_task(sid.clone(), delay, self.current_namespace_cancel());
+    }
+
+    pub(crate) fn spawn_recovery_task(
+        self: &Arc<Self>,
+        sid: SessionId,
+        delay: Duration,
+        cancel: CancellationToken,
+    ) {
+        if cancel.is_cancelled() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let gate = self.session_refresh_gate(&sid);
+        if delay.is_zero() {
+            gate.mark_dirty(true);
+        }
+        let Some(waiter_token) = gate.try_claim_waiter() else {
+            return;
+        };
+        let coord = Arc::clone(self);
+        let mut set = self.recovery_tasks.lock();
+        while set.try_join_next().is_some() {}
+        set.spawn(async move {
+            let mut waiter_guard = RecoveryWaiterGuard::new(Arc::clone(&gate), waiter_token);
+            if !delay.is_zero() {
+                tokio::select! {
+                    () = cancel.cancelled() => return,
+                    () = tokio::time::sleep(delay) => {}
+                }
+                if cancel.is_cancelled() {
+                    return;
+                }
+                gate.mark_dirty(true);
+            }
+            if cancel.is_cancelled() {
+                return;
+            }
+            let _bg_permit = tokio::select! {
+                () = cancel.cancelled() => return,
+                res = Arc::clone(&coord.background_recovery_permits).acquire_owned() => {
+                    match res {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    }
+                }
+            };
+            let _session_guard = tokio::select! {
+                () = cancel.cancelled() => return,
+                guard = gate.lock.lock() => guard,
+            };
+            waiter_guard.release_now();
+            while let Some(next_pull) = gate.take_pending_for(true) {
+                let stop = cancel.is_cancelled() || coord.workspace_cancel.is_cancelled() || {
+                    let store = coord.store.lock();
+                    store.workspace_e2ee_halt.is_some() || !store.sessions.contains_key(&sid)
+                };
+                if stop {
+                    break;
+                }
+                drop(coord.refresh_session_once(&sid, next_pull, true).await);
+            }
+        });
+    }
+
+    fn spawn_remote_status_observer(self: &Arc<Self>) {
+        let prev = self.remote_status_task.lock().take();
+        if let Some(task) = prev {
+            task.abort();
+        }
+        let is_halted = self.store.lock().workspace_e2ee_halt.is_some();
+        if is_halted
+            || !self.remote_configured.load(Ordering::Acquire)
+            || tokio::runtime::Handle::try_current().is_err()
+        {
+            return;
+        }
+        let coord = Arc::clone(self);
+        let ns = self.namespace();
+        let cancel = self.current_namespace_cancel();
+        let handle = tokio::spawn(run_remote_status_observer(coord, ns, cancel));
+        *self.remote_status_task.lock() = Some(handle);
+    }
+
+    fn is_read_only_role(&self) -> bool {
+        let policy = self
+            .role_policies
+            .read()
+            .get(&self.workspace_id)
+            .copied()
+            .unwrap_or_else(|| *self.default_role_policy.read());
+        policy == WorkspaceRolePolicy::ReadOnlyRole
+    }
+
+    pub(crate) fn local_namespace_for_cleanup(&self) -> Option<Namespace> {
+        let ns = self.namespace();
+        (!ns.is_receive_halted() && self.store.lock().workspace_e2ee_halt.is_none()).then_some(ns)
     }
 
     fn namespace(&self) -> Namespace {
         self.ns.read().clone()
     }
 
+    /// All-direction namespace rebind (`false->true`, `true->false`, `true->true`, `false->false`)
+    /// (`REQ-SYNC-04`): atomically cancels old namespace tasks, preserves `workspace_e2ee_halt` and
+    /// `st.e2ee_halted`, drops old `Namespace`/handles outside locks, and rebinds observers only
+    /// for non-halted sessions.
     pub(crate) fn replace_namespace(
         self: &Arc<Self>,
         ns: Namespace,
         catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
         remote_configured: bool,
     ) {
+        let next_cancel = self.rotate_namespace_cancel();
+        let old_remote_task = self.remote_status_task.lock().take();
+        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
+
+        let (drained_handles, non_halted_ids, recovery_ids, emit_offline_ids) = {
+            let mut store = self.store.lock();
+            let ws_halted = store.workspace_e2ee_halt.is_some();
+            let read_only = self.is_read_only_role();
+            let mut handles = Vec::new();
+            let mut rebind = Vec::new();
+            let mut recover = Vec::new();
+            let mut offline_emit = Vec::new();
+            for (sid, st) in &mut store.sessions {
+                handles.extend(st.take_tasks());
+                st.last_applied_roost_watermark = None;
+                if !ws_halted && !st.e2ee_halted {
+                    rebind.push(sid.clone());
+                    if remote_configured {
+                        if st.roost_sync_state.phase == "retrying" || !st.synced {
+                            recover.push(sid.clone());
+                        }
+                    } else {
+                        st.roost_sync_state = healthy_roost_sync_state(
+                            st.synced,
+                            read_only || st.write_blocked_by_e2ee,
+                        );
+                        offline_emit.push(sid.clone());
+                    }
+                } else if !ws_halted && st.e2ee_halted && remote_configured {
+                    recover.push(sid.clone());
+                }
+            }
+            (handles, rebind, recover, offline_emit)
+        };
+
+        // Abort all old handles and drop old Namespace strictly outside every mutex.
+        if let Some(task) = old_remote_task {
+            task.abort();
+        }
+        old_recovery.abort_all();
+        drop(old_recovery);
+        self.clear_session_refresh_waiters();
+        for h in drained_handles {
+            h.abort();
+        }
+
         let prev_remote = self
             .remote_configured
             .swap(remote_configured, Ordering::AcqRel);
-        *self.ns.write() = ns;
+        let old_ns = {
+            let mut ns_guard = self.ns.write();
+            if ns_guard.is_receive_halted() && !ns.is_receive_halted() {
+                ns.set_receive_halted(true);
+            }
+            std::mem::replace(&mut *ns_guard, ns)
+        };
+        drop(old_ns);
         if catalog_coord.is_some() {
             *self.catalog_coord.write() = catalog_coord;
         }
-        if !prev_remote && remote_configured {
-            let session_ids: Vec<SessionId> = {
-                let mut store = self.store.lock();
-                let ids: Vec<SessionId> = store.sessions.keys().cloned().collect();
-                for st in store.sessions.values_mut() {
-                    st.abort_tasks();
-                }
-                ids
+
+        self.spawn_remote_status_observer();
+        for sid in &non_halted_ids {
+            self.spawn_session_observers(sid);
+        }
+
+        if remote_configured {
+            let mut targets = if !prev_remote {
+                non_halted_ids
+            } else {
+                Vec::new()
             };
-            for sid in session_ids {
-                self.spawn_session_observers(&sid);
+            for sid in recovery_ids {
+                if !targets.contains(&sid) {
+                    targets.push(sid);
+                }
+            }
+            for sid in targets {
+                self.spawn_recovery_task(sid, Duration::ZERO, next_cancel.clone());
+            }
+        } else if prev_remote {
+            for sid in emit_offline_ids {
+                self.schedule_session_emit(&sid, true);
             }
         }
     }
@@ -324,6 +795,7 @@ impl WorkspaceSessionCoordinator {
         let mut store = self.store.lock();
         let is_current = store.current.as_ref() == Some(session_id);
         let st = store.sessions.get_mut(session_id)?;
+        let roost_options = self.roost_projection_options_for_state(st);
         let steer_receipts = st.steer_receipts.clone();
         let rpc_delivered = st.rpc_delivered_turns.clone();
 
@@ -334,9 +806,16 @@ impl WorkspaceSessionCoordinator {
             .chain(catalog_presence.iter())
             .map(|(k, v)| (k.as_str(), Some(v)))
             .collect();
-        let presence_live_json =
-            resolve_session_presence_banner(combined_presence, &session_id.0, now_ms)
-                .and_then(|banner| serde_json::to_value(banner).ok());
+        let live = session_presence_with_expiry(combined_presence, &session_id.0, now_ms);
+        let expiry = live.as_ref().map(|(_, expires)| *expires);
+        st.presence_expiry.send_if_modified(|current| {
+            if *current == expiry {
+                return false;
+            }
+            *current = expiry;
+            true
+        });
+        let presence_live_json = live.and_then(|(banner, _)| serde_json::to_value(banner).ok());
 
         let context_window = extract_context_window_usage(
             st.doc_value
@@ -351,16 +830,7 @@ impl WorkspaceSessionCoordinator {
             )
         });
 
-        let history_sync = Some(RoostHistorySyncState {
-            source: "streams".to_string(),
-            phase: if st.synced {
-                "live".to_string()
-            } else {
-                "syncing".to_string()
-            },
-            http_status: None,
-            write_blocked: None,
-        });
+        let history_sync = Some(st.roost_sync_state.clone());
 
         let model_id = session_meta
             .as_ref()
@@ -380,6 +850,7 @@ impl WorkspaceSessionCoordinator {
             SessionProjectionInput {
                 doc: st.doc_value.as_ref(),
                 roost_turns: &st.roost_turns,
+                roost_options,
                 session_meta: session_meta.as_ref(),
                 presence_live_status: presence_live_json.as_ref(),
                 status: &st.status,
@@ -387,6 +858,8 @@ impl WorkspaceSessionCoordinator {
                 synced: st.synced,
                 history_loading: st.roost_loading,
                 roost_has_more: st.roost_has_more,
+                roost_total_billable_user_turns: st.roost_total_billable_user_turns,
+                last_known_user_mcp_server_ids: st.last_known_user_mcp_server_ids.as_deref(),
                 history_sync,
                 history_start: st.history_start,
                 history_anchor_id: st.history_anchor_id.as_deref(),
@@ -399,7 +872,7 @@ impl WorkspaceSessionCoordinator {
         );
 
         st.is_working = output.is_working;
-        st.billable_turn_count = output.envelope.billable_turn_count.unwrap_or(0);
+        st.billable_turn_count = output.envelope.billable_turn_count;
         if st.history_anchor_id.is_none() {
             st.history_anchor_id = output.history_anchor_id.clone();
         }
@@ -414,6 +887,16 @@ impl WorkspaceSessionCoordinator {
             awaiting_user_since: output.envelope.awaiting_user_since,
             live_status: output.envelope.live_status.clone(),
             is_working: output.is_working,
+            history_sync_phase: output
+                .envelope
+                .history_sync
+                .as_ref()
+                .map(|s| s.phase.clone()),
+            history_sync_write_blocked: output
+                .envelope
+                .history_sync
+                .as_ref()
+                .and_then(|s| s.write_blocked),
         };
         let edge_changed = st.last_edge_sig.as_ref() != Some(&new_edge);
         st.last_edge_sig = Some(new_edge.clone());
@@ -565,18 +1048,21 @@ impl WorkspaceSessionCoordinator {
         &self,
         session_id: &SessionId,
         read_mode: ReadMode,
-    ) -> PortResult<Option<Value>> {
+    ) -> Result<Option<Value>, RoostReadError> {
         let root_path = wire_path_from_segments(&[])?.0;
         let ns = self.namespace();
         let handle = session_doc(&ns, session_id);
         match handle.read(root_path, read_mode).await {
             Ok(snap) => Ok(Some(json_from_wire_value(WireValue(snap.value))?)),
+            Err(ClientError::Rpc(RepoError::ReceiveHalted { .. })) => {
+                Err(RoostReadError::ReceiveHalted)
+            }
             Err(err) => {
                 let mapped = map_client_err(err);
                 if mapped.kind == PortErrorKind::NotFound {
                     Ok(None)
                 } else {
-                    Err(mapped)
+                    Err(RoostReadError::Port(mapped))
                 }
             }
         }
@@ -588,82 +1074,254 @@ impl WorkspaceSessionCoordinator {
         before: Option<String>,
         limit: usize,
         read_mode: ReadMode,
-    ) -> PortResult<(Vec<RawRoostTurn>, bool, Option<String>, bool)> {
+        seed_superseded: &HashSet<String>,
+        seed_business_ids: &HashSet<String>,
+    ) -> Result<crate::session_sync_roost::RoostVisiblePage, RoostReadError> {
         let ns = self.namespace();
-        let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
-        let headers_wire = match roost
-            .read(
-                RoostQuery::Headers {
-                    before,
-                    after: None,
-                    limit,
-                },
-                read_mode,
-            )
-            .await
-        {
-            Ok(val) => val,
-            Err(err) => {
-                let mapped = map_client_err(err);
-                if mapped.kind == PortErrorKind::NotFound {
-                    return Ok((Vec::new(), false, None, false));
+        let local_owner_hex = self.local_owner_hex.read().clone();
+        read_visible_roost_page(
+            &ns,
+            &self.workspace_id,
+            session_id,
+            before,
+            limit,
+            read_mode,
+            self.is_encrypted_workspace(),
+            local_owner_hex,
+            seed_superseded,
+            seed_business_ids,
+        )
+        .await
+    }
+
+    fn apply_terminal_halt_to_session(
+        st: &mut TrackedSession,
+        reason: &str,
+        sync_state: RoostHistorySyncState,
+        purge_decrypted_cache: bool,
+        source: HaltSource,
+    ) -> Vec<JoinHandle<()>> {
+        let handles = st.take_tasks();
+        st.halt_gen = st.halt_gen.wrapping_add(1);
+        st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
+        st.e2ee_halted = true;
+        st.halt_source = Some(source);
+        st.write_blocked_by_e2ee = true;
+        st.synced = false;
+        st.status = "offline".to_string();
+        st.reason = Some(reason.to_string());
+        st.roost_sync_state = sync_state;
+        st.roost_loading = false;
+        if purge_decrypted_cache {
+            st.doc_value = None;
+            st.roost_turns.clear();
+            st.roost_oldest_cursor = None;
+            st.roost_has_more = None;
+            st.suppressed_turn_ids.clear();
+            st.authoritative_primary_by_business_id.clear();
+            st.roost_total_billable_user_turns = None;
+            st.billable_turn_count = None;
+            st.last_known_user_mcp_server_ids = None;
+            st.last_applied_roost_watermark = None;
+            st.presence_entries.clear();
+            st.steer_receipts.clear();
+            st.rpc_delivered_turns.clear();
+            st.uncertain_inputs.clear();
+        }
+        handles
+    }
+
+    pub(crate) fn halt_for_e2ee(
+        self: &Arc<Self>,
+        reason: &str,
+        sync_state: RoostHistorySyncState,
+        purge_decrypted_cache: bool,
+    ) {
+        self.halt_for_e2ee_with_source(
+            reason,
+            sync_state,
+            purge_decrypted_cache,
+            HaltSource::Custody,
+        );
+    }
+
+    pub(crate) fn halt_for_e2ee_with_source(
+        self: &Arc<Self>,
+        reason: &str,
+        sync_state: RoostHistorySyncState,
+        purge_decrypted_cache: bool,
+        source: HaltSource,
+    ) {
+        self.workspace_halt_gen.fetch_add(1, Ordering::AcqRel);
+        drop(self.rotate_namespace_cancel());
+        let old_remote_task = self.remote_status_task.lock().take();
+        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
+        if purge_decrypted_cache {
+            *self.local_owner_hex.write() = None;
+        }
+        let (sids, handles): (Vec<SessionId>, Vec<JoinHandle<()>>) = {
+            let mut store = self.store.lock();
+            store.workspace_e2ee_halt = Some(WorkspaceE2eeHalt {
+                reason: reason.to_string(),
+                sync_state: sync_state.clone(),
+                purge_decrypted_cache,
+                source,
+            });
+            let mut ids = Vec::with_capacity(store.sessions.len());
+            let mut drained = Vec::new();
+            for (sid, st) in &mut store.sessions {
+                drained.extend(Self::apply_terminal_halt_to_session(
+                    st,
+                    reason,
+                    sync_state.clone(),
+                    purge_decrypted_cache,
+                    source,
+                ));
+                ids.push(sid.clone());
+            }
+            (ids, drained)
+        };
+        if let Some(task) = old_remote_task {
+            task.abort();
+        }
+        old_recovery.abort_all();
+        drop(old_recovery);
+        self.clear_session_refresh_waiters();
+        for h in handles {
+            h.abort();
+        }
+        for sid in sids {
+            self.flush_session_now(&sid);
+        }
+    }
+
+    /// Synchronously aborts all observers, purges decrypted caches, and clears
+    /// `local_owner_hex` for every tracked session during logout (before `emit_state`).
+    pub(crate) fn halt_for_logout(&self) {
+        self.workspace_halt_gen.fetch_add(1, Ordering::AcqRel);
+        drop(self.rotate_namespace_cancel());
+        let old_remote = self.remote_status_task.lock().take();
+        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
+        *self.local_owner_hex.write() = None;
+        let sync_state = RoostHistorySyncState {
+            source: "streams".to_string(),
+            phase: "refused".to_string(),
+            http_status: None,
+            write_blocked: Some(true),
+        };
+        let handles: Vec<JoinHandle<()>> = {
+            let mut store = self.store.lock();
+            store.workspace_e2ee_halt = Some(WorkspaceE2eeHalt {
+                reason: "e2ee_workspace_locked".to_string(),
+                sync_state: sync_state.clone(),
+                purge_decrypted_cache: true,
+                source: HaltSource::Custody,
+            });
+            let mut drained = Vec::new();
+            for st in store.sessions.values_mut() {
+                drained.extend(Self::apply_terminal_halt_to_session(
+                    st,
+                    "e2ee_workspace_locked",
+                    sync_state.clone(),
+                    true,
+                    HaltSource::Custody,
+                ));
+            }
+            drained
+        };
+        if let Some(task) = old_remote {
+            task.abort();
+        }
+        old_recovery.abort_all();
+        drop(old_recovery);
+        self.clear_session_refresh_waiters();
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    pub(crate) fn set_read_only(self: &Arc<Self>, read_only: bool) {
+        let sids: Vec<SessionId> = {
+            let mut store = self.store.lock();
+            let mut ids = Vec::new();
+            for (sid, st) in &mut store.sessions {
+                // `write_blocked_by_e2ee` (`SealingHeld` / `!can_seal_writes` / `e2ee_halted`)
+                // is strictly immune to `set_read_only(false)` (`REQ-SYNC-05`).
+                let next_wb = (read_only
+                    || st.write_blocked_by_e2ee
+                    || st.e2ee_halted
+                    || st.roost_sync_state.phase == "refused")
+                    .then_some(true);
+                if st.roost_sync_state.write_blocked != next_wb {
+                    st.roost_sync_state.write_blocked = next_wb;
+                    ids.push(sid.clone());
                 }
-                return Err(mapped);
+            }
+            ids
+        };
+        for sid in sids {
+            self.schedule_session_emit(&sid, true);
+        }
+    }
+
+    fn record_refresh_failure_with_sync(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        err: &PortError,
+        sync_state: Option<RoostHistorySyncState>,
+        force_offline: bool,
+        purge_cache: bool,
+        immediate: bool,
+    ) {
+        let (should_emit, handles) = {
+            let mut store = self.store.lock();
+            let Some(st) = store.sessions.get_mut(session_id) else {
+                return;
+            };
+            let has_local = st.synced
+                || st.doc_value.as_ref().is_some_and(doc_has_meaningful_data)
+                || !st.roost_turns.is_empty();
+            if force_offline {
+                let sync = sync_state.unwrap_or_else(|| RoostHistorySyncState {
+                    source: "streams".to_string(),
+                    phase: "refused".to_string(),
+                    http_status: None,
+                    write_blocked: Some(true),
+                });
+                let drained = Self::apply_terminal_halt_to_session(
+                    st,
+                    &err.message,
+                    sync,
+                    purge_cache,
+                    HaltSource::Custody,
+                );
+                (true, drained)
+            } else if st.e2ee_halted {
+                (false, Vec::new())
+            } else {
+                st.reason = Some(err.message.clone());
+                let sync_changed = if let Some(sync) = sync_state {
+                    let changed = st.roost_sync_state != sync;
+                    st.roost_sync_state = sync;
+                    changed
+                } else {
+                    false
+                };
+                if !has_local {
+                    st.synced = false;
+                    st.status = "error".to_string();
+                    (true, Vec::new())
+                } else {
+                    (sync_changed, Vec::new())
+                }
             }
         };
-        let headers_json = json_from_wire_value(WireValue(headers_wire))?;
-        let root = headers_json.get("data").unwrap_or(&headers_json);
-        let headers = root
-            .get("headers")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if headers.is_empty() {
-            return Ok((Vec::new(), false, None, false));
+        for h in handles {
+            h.abort();
         }
-
-        let mut turn_ids = Vec::with_capacity(headers.len());
-        let mut oldest_id: Option<String> = None;
-        for h in &headers {
-            if let Some(tid) = h
-                .pointer("/header/turn_id")
-                .or_else(|| h.get("turn_id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                let owned = tid.to_string();
-                oldest_id = Some(owned.clone());
-                turn_ids.push(owned);
-            }
+        if should_emit {
+            self.schedule_session_emit(session_id, immediate);
         }
-
-        let has_more = root
-            .get("has_more")
-            .and_then(Value::as_bool)
-            .unwrap_or(headers.len() >= limit);
-
-        if turn_ids.is_empty() {
-            return Ok((Vec::new(), has_more, oldest_id, true));
-        }
-
-        let turns_wire = roost
-            .read(RoostQuery::Turns { turn_ids }, read_mode)
-            .await
-            .map_err(map_client_err)?;
-        let turns_json = json_from_wire_value(WireValue(turns_wire))?;
-        let turns_root = turns_json.get("data").unwrap_or(&turns_json);
-        let raw_items = turns_root
-            .get("turns")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let mut page_turns: Vec<RawRoostTurn> = raw_items
-            .iter()
-            .filter_map(RawRoostTurn::from_roost_turns_item)
-            .collect();
-        // `Headers` yields newest-first; `reconstruct_roost_entries` requires oldest-to-newest.
-        page_turns.reverse();
-        Ok((page_turns, has_more, oldest_id, true))
     }
 
     fn record_refresh_failure(
@@ -672,27 +1330,37 @@ impl WorkspaceSessionCoordinator {
         err: &PortError,
         immediate: bool,
     ) {
-        let has_local = {
-            let mut store = self.store.lock();
-            let Some(st) = store.sessions.get_mut(session_id) else {
-                return;
+        let sync_state = refused_sync_state_for_auth_error(err);
+        self.record_refresh_failure_with_sync(session_id, err, sync_state, false, false, immediate);
+    }
+
+    async fn handle_receive_halted(
+        self: &Arc<Self>,
+        _session_id: &SessionId,
+        _immediate: bool,
+    ) -> PortError {
+        self.namespace().set_receive_halted(true);
+        let (reason, sync, purge) =
+            match resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await {
+                CustodyVerdict::Terminal {
+                    reason,
+                    sync_state,
+                    purge_cache,
+                } => (reason, sync_state, purge_cache),
+                _ => (
+                    "e2ee_upgrade_required".to_string(),
+                    RoostHistorySyncState {
+                        source: "streams".to_string(),
+                        phase: "refused".to_string(),
+                        http_status: None,
+                        write_blocked: Some(true),
+                    },
+                    false,
+                ),
             };
-            let has_local = st.synced
-                || st
-                    .doc_value
-                    .as_ref()
-                    .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
-                || !st.roost_turns.is_empty();
-            st.reason = Some(err.message.clone());
-            if !has_local {
-                st.synced = false;
-                st.status = "error".to_string();
-            }
-            has_local
-        };
-        if !has_local {
-            self.schedule_session_emit(session_id, immediate);
-        }
+        let err = PortError::new(PortErrorKind::Forbidden, reason.clone());
+        self.halt_for_e2ee_with_source(&reason, sync, purge, HaltSource::ReceiveHalted);
+        err
     }
 
     pub(crate) async fn refresh_session(
@@ -701,138 +1369,368 @@ impl WorkspaceSessionCoordinator {
         pull_once: bool,
         immediate: bool,
     ) -> PortResult<()> {
-        let _gate = self.refresh_gate.lock().await;
+        Box::pin(self.refresh_session_with_priority(
+            session_id,
+            pull_once,
+            immediate,
+            RefreshPriority::Foreground,
+        ))
+        .await
+    }
+
+    pub(crate) async fn refresh_session_with_priority(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        pull_once: bool,
+        immediate: bool,
+        priority: RefreshPriority,
+    ) -> PortResult<()> {
+        let cancel = self.current_namespace_cancel();
+        let _bg_permit = if priority == RefreshPriority::Background {
+            let permit = tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                res = Arc::clone(&self.background_recovery_permits).acquire_owned() => {
+                    match res {
+                        Ok(p) => p,
+                        Err(_) => return Ok(()),
+                    }
+                }
+            };
+            Some(permit)
+        } else {
+            None
+        };
+
+        let gate = self.session_refresh_gate(session_id);
+        let _session_guard = gate.lock.lock().await;
+        // Clear ONLY pending dirty flags subsumed by this pass (`pull_once == false` or offline
+        // `remote_configured == false` must NEVER steal `dirty_pull` owned by `spawn_recovery_task`, `INV-4`).
+        let effective_pull = pull_once && self.remote_configured.load(Ordering::Acquire);
+        let _cleared_pending = gate.take_pending_for(effective_pull);
+
+        let result = self
+            .refresh_session_once(session_id, pull_once, immediate)
+            .await;
+
+        // Run at most ONE coalesced follow-up pass scoped to `effective_pull`.
+        let followup_pull = pull_once && self.remote_configured.load(Ordering::Acquire);
+        if let Some(next_pull) = gate.take_pending_for(followup_pull)
+            && !cancel.is_cancelled()
+            && self.store.lock().workspace_e2ee_halt.is_none()
+        {
+            drop(
+                self.refresh_session_once(session_id, next_pull, false)
+                    .await,
+            );
+        }
+        result
+    }
+
+    async fn refresh_session_once(
+        self: &Arc<Self>,
+        session_id: &SessionId,
+        pull_once: bool,
+        immediate: bool,
+    ) -> PortResult<()> {
+        let start_ws_halt_gen = self.workspace_halt_gen.load(Ordering::Acquire);
         let ns = self.namespace();
+        let halt_gate = {
+            let store = self.store.lock();
+            let st = store.sessions.get(session_id);
+            let ws_halt = store.workspace_e2ee_halt.clone().or_else(|| {
+                ns.is_receive_halted()
+                    .then(WorkspaceE2eeHalt::receive_halted_placeholder)
+            });
+            HaltGateSnapshot {
+                ws_halt,
+                session_halt_gen: st.map(|s| s.halt_gen),
+                session_halted: st.is_some_and(|s| s.e2ee_halted),
+                session_halt_source: st.and_then(|s| s.halt_source),
+                session_reason: st.and_then(|s| s.reason.clone()),
+            }
+        };
         let remote = self.remote_configured.load(Ordering::Acquire);
-        let mut remote_sync_err: Option<PortError> = None;
-        if pull_once && remote {
-            match ns
-                .sync_rooms(
-                    vec![
-                        RoomKey::doc(session_doc_id(session_id)),
-                        RoomKey::new(
-                            RoomKind::RoostStream,
-                            session_roost_id(&self.workspace_id, session_id),
-                        ),
-                    ],
-                    Some(DEFAULT_REMOTE_ID),
-                    true,
-                )
-                .await
-            {
-                Ok(report) if report.blocked_rooms > 0 => {
-                    let err = PortError::new(
-                        PortErrorKind::Forbidden,
-                        format!(
-                            "session room sync blocked ({} blocked rooms)",
-                            report.blocked_rooms
-                        ),
+        let encrypted = self.is_encrypted_workspace();
+        let read_only_role = self.is_read_only_role();
+
+        let e2ee_state: Option<E2eeStateV2> =
+            match resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await {
+                CustodyVerdict::Plaintext => None,
+                CustodyVerdict::Active(state) => Some(state),
+                CustodyVerdict::Terminal {
+                    reason,
+                    sync_state,
+                    purge_cache,
+                } => {
+                    let err = PortError::new(PortErrorKind::Forbidden, reason.clone());
+                    self.halt_for_e2ee_with_source(
+                        &reason,
+                        sync_state,
+                        purge_cache,
+                        HaltSource::Custody,
                     );
-                    self.record_refresh_failure(session_id, &err, immediate);
                     return Err(err);
                 }
-                Ok(_) => {}
-                Err(raw_err) => {
-                    let err = map_client_err(raw_err);
-                    if matches!(
-                        err.kind,
-                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
-                    ) {
-                        self.record_refresh_failure(session_id, &err, immediate);
-                        return Err(err);
-                    }
-                    // Non-security transport failure: record reason and fall back to local reads.
-                    remote_sync_err = Some(err);
+            };
+
+        // Strict unhalt gate (`REQ-E2EE-27`): offline / `LocalOnly` refreshes NEVER clear a
+        // latched `workspace_e2ee_halt` OR a halted sibling session's `st.e2ee_halted`.
+        if let Some(reason) = halt_gate.entry_block_reason(pull_once, remote, e2ee_state.as_ref()) {
+            self.flush_session_now(session_id);
+            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+        }
+
+        if encrypted {
+            self.ensure_local_owner_hex().await;
+        }
+
+        let mut sealing_held = e2ee_sealing_is_held(e2ee_state.as_ref());
+        let mut write_blocked = read_only_role || sealing_held;
+        let mut remote_sync_err: Option<PortError> = None;
+        let mut next_sync_state = healthy_roost_sync_state(true, write_blocked);
+        let mut sync_had_zero_blocked_rooms = false;
+        let failed_sync_start_epoch = self.current_remote_recovery_epoch();
+
+        if pull_once && remote {
+            match pull_session_rooms_with_catchup(
+                &ns,
+                self.e2ee_engine.as_ref(),
+                &self.workspace_id,
+                session_id,
+                encrypted,
+                read_only_role,
+                e2ee_state,
+            )
+            .await
+            {
+                SessionRoomPullOutcome::Continue {
+                    sealing_held: sh,
+                    write_blocked: wb,
+                    next_sync_state: nss,
+                    remote_sync_err: rse,
+                    sync_had_zero_blocked_rooms: zero_blocked,
+                } => {
+                    sealing_held = sh;
+                    write_blocked = wb;
+                    next_sync_state = nss;
+                    remote_sync_err = rse;
+                    sync_had_zero_blocked_rooms = zero_blocked;
+                }
+                SessionRoomPullOutcome::ReceiveHalted => {
+                    let err = self.handle_receive_halted(session_id, immediate).await;
+                    return Err(err);
+                }
+                SessionRoomPullOutcome::TerminalE2ee {
+                    reason,
+                    sync_state,
+                    purge_cache,
+                } => {
+                    let err = PortError::new(PortErrorKind::Forbidden, reason.clone());
+                    self.halt_for_e2ee_with_source(
+                        &reason,
+                        sync_state,
+                        purge_cache,
+                        HaltSource::Custody,
+                    );
+                    return Err(err);
+                }
+                SessionRoomPullOutcome::TerminalHttp { err, sync_state } => {
+                    self.record_refresh_failure_with_sync(
+                        session_id,
+                        &err,
+                        Some(sync_state),
+                        false,
+                        false,
+                        immediate,
+                    );
+                    return Err(err);
                 }
             }
         }
 
-        let initial_read_mode = if pull_once && remote && remote_sync_err.is_none() {
-            ReadMode::PullOnce
-        } else {
-            ReadMode::LocalOnly
-        };
+        // `HaltSource::ReceiveHalted` may ONLY clear when an online sync succeeded cleanly
+        // with `blocked_rooms == 0` (applies to both workspace halt and halted sibling sessions).
+        if let Some(reason) =
+            halt_gate.post_pull_block_reason(remote_sync_err.is_some(), sync_had_zero_blocked_rooms)
+        {
+            self.flush_session_now(session_id);
+            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+        }
 
-        let doc_opt = match self.read_doc_snapshot(session_id, initial_read_mode).await {
+        // Online pulls already ran strictly via `pull_session_rooms_with_catchup` above (which
+        // ensures both rooms exist in local SQLite before `sync_rooms(..., pull_only: true)`).
+        // Always read `LocalOnly` here so `ReadMode::PullOnce` never swallows HTTP 403/503 (`INV-2`).
+        let doc_opt = match self
+            .read_doc_snapshot(session_id, ReadMode::LocalOnly)
+            .await
+        {
             Ok(doc) => doc,
-            Err(err)
-                if initial_read_mode == ReadMode::PullOnce
-                    && !matches!(
-                        err.kind,
-                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
-                    ) =>
-            {
-                remote_sync_err.get_or_insert(err);
-                match self
-                    .read_doc_snapshot(session_id, ReadMode::LocalOnly)
-                    .await
-                {
-                    Ok(doc) => doc,
-                    Err(local_err) => {
-                        self.record_refresh_failure(session_id, &local_err, immediate);
-                        return Err(local_err);
-                    }
-                }
+            Err(RoostReadError::ReceiveHalted) => {
+                let err = self.handle_receive_halted(session_id, immediate).await;
+                return Err(err);
             }
-            Err(err) => {
+            Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
                 return Err(err);
             }
         };
 
-        let roost_read_mode = if remote_sync_err.is_some() {
-            ReadMode::LocalOnly
-        } else {
-            initial_read_mode
-        };
-        let (latest_roost, latest_has_more, oldest_in_head, roost_non_empty) = match self
-            .read_roost_page(session_id, None, DEFAULT_ROOST_WINDOW, roost_read_mode)
+        let empty_set = HashSet::new();
+        let mut roost_page = match self
+            .read_roost_page(
+                session_id,
+                None,
+                DEFAULT_ROOST_WINDOW,
+                ReadMode::LocalOnly,
+                &empty_set,
+                &empty_set,
+            )
             .await
         {
             Ok(page) => page,
-            Err(err)
-                if roost_read_mode == ReadMode::PullOnce
-                    && !matches!(
-                        err.kind,
-                        PortErrorKind::Forbidden | PortErrorKind::Unauthorized
-                    ) =>
-            {
-                remote_sync_err.get_or_insert(err);
-                match self
-                    .read_roost_page(session_id, None, DEFAULT_ROOST_WINDOW, ReadMode::LocalOnly)
-                    .await
-                {
-                    Ok(page) => page,
-                    Err(local_err) => {
-                        self.record_refresh_failure(session_id, &local_err, immediate);
-                        return Err(local_err);
-                    }
-                }
+            Err(RoostReadError::ReceiveHalted) => {
+                let err = self.handle_receive_halted(session_id, immediate).await;
+                return Err(err);
             }
-            Err(err) => {
+            Err(RoostReadError::Port(err)) => {
                 self.record_refresh_failure(session_id, &err, immediate);
                 return Err(err);
             }
         };
+
+        let pre_sync_suppressed = roost_page.suppressed_turn_ids.clone();
+        let cat = self.catalog_coord.read().clone();
+        let owner_hex = self.local_owner_hex.read().clone();
+        let drain = reconcile_post_pull_roost_recovery(
+            &ns,
+            &self.workspace_id,
+            session_id,
+            cat.as_ref(),
+            &pre_sync_suppressed,
+            self.clock.now_epoch_ms().as_u64(),
+            encrypted,
+            owner_hex.as_deref(),
+            pull_once,
+            remote,
+            read_only_role,
+            sealing_held,
+            remote_sync_err.is_some(),
+            sync_had_zero_blocked_rooms,
+            &next_sync_state.phase,
+            || self.in_flight_uploads_for(session_id),
+        )
+        .await;
+        if drain.remote_recovered_to_ready {
+            remote_sync_err = None;
+            next_sync_state = healthy_roost_sync_state(true, write_blocked);
+        }
+        let retry_pending_dispatches = drain.has_remaining_dispatches;
+        let drained_meta = drain.published_meta;
+        for tid in &drain.cleared_turn_ids {
+            self.clear_uncertain_input(session_id, tid);
+        }
+        if drain.cleared_suppressed
+            && let Ok(refreshed) = self
+                .read_roost_page(
+                    session_id,
+                    None,
+                    DEFAULT_ROOST_WINDOW,
+                    ReadMode::LocalOnly,
+                    &empty_set,
+                    &empty_set,
+                )
+                .await
+        {
+            roost_page = refreshed;
+        }
+
+        let latest_roost = roost_page.turns;
+        let latest_has_more = roost_page.has_more;
+        let oldest_in_head = roost_page.oldest_cursor;
+        let roost_non_empty = roost_page.non_empty;
+        let latest_suppressed = roost_page.suppressed_turn_ids;
+        let latest_authoritative = roost_page.authoritative_primary_by_business_id;
+        let roost_cursor_watermark = if roost_non_empty {
+            let roost = ns.roost(session_roost_id(&self.workspace_id, session_id));
+            read_roost_event_cursor(&roost).await.ok()
+        } else {
+            None
+        };
+
+        let fallback_user_mcp_ids = if roost_non_empty {
+            match resolve_fallback_user_mcp_ids(
+                &ns,
+                &self.workspace_id,
+                session_id,
+                &latest_roost,
+                latest_has_more,
+                encrypted,
+                owner_hex,
+                latest_suppressed.clone(),
+                &latest_authoritative,
+            )
+            .await
+            {
+                Ok(val) => val,
+                Err(RoostReadError::ReceiveHalted) => {
+                    return Err(self.handle_receive_halted(session_id, immediate).await);
+                }
+                Err(RoostReadError::Port(_)) => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(reason) = halt_gate.commit_block_reason(
+            remote_sync_err.is_some(),
+            sync_had_zero_blocked_rooms,
+            None,
+        ) {
+            self.flush_session_now(session_id);
+            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+        }
 
         let has_local_data = {
             let store = self.store.lock();
             let in_mem = store.sessions.get(session_id).is_some_and(|st| {
                 st.synced
-                    || st
-                        .doc_value
-                        .as_ref()
-                        .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                    || st.doc_value.as_ref().is_some_and(doc_has_meaningful_data)
                     || !st.roost_turns.is_empty()
             });
             in_mem
-                || doc_opt
-                    .as_ref()
-                    .is_some_and(|v| v.as_object().is_some_and(|m| !m.is_empty()))
+                || doc_opt.as_ref().is_some_and(doc_has_meaningful_data)
                 || (roost_non_empty && !latest_roost.is_empty())
         };
         if !has_local_data && let Some(err) = remote_sync_err {
-            self.record_refresh_failure(session_id, &err, immediate);
+            let should_retry_epoch = {
+                let mut store = self.store.lock();
+                let cur_epoch = self.current_remote_recovery_epoch();
+                if next_sync_state.phase == "retrying"
+                    && cur_epoch > failed_sync_start_epoch
+                    && let Some(st) = store.sessions.get_mut(session_id)
+                    && st.last_attempted_epoch < cur_epoch
+                {
+                    st.last_attempted_epoch = cur_epoch;
+                    true
+                } else {
+                    false
+                }
+            };
+            self.record_refresh_failure_with_sync(
+                session_id,
+                &err,
+                Some(next_sync_state),
+                false,
+                false,
+                immediate,
+            );
+            if should_retry_epoch {
+                self.spawn_recovery_task(
+                    session_id.clone(),
+                    Duration::ZERO,
+                    self.current_namespace_cancel(),
+                );
+            }
             return Err(err);
         }
 
@@ -843,51 +1741,205 @@ impl WorkspaceSessionCoordinator {
             .map(|e| crate::rooms::PresenceRows::from_wire_entries(&e))
             .unwrap_or_default();
 
-        {
+        let latest_e2ee_state =
+            match resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await {
+                CustodyVerdict::Plaintext => {
+                    sealing_held = false;
+                    None
+                }
+                CustodyVerdict::Active(latest_state) => {
+                    sealing_held = e2ee_sealing_is_held(Some(&latest_state));
+                    Some(latest_state)
+                }
+                CustodyVerdict::Terminal {
+                    reason: term_reason,
+                    sync_state: term_sync,
+                    purge_cache: purge,
+                } => {
+                    let err = PortError::new(PortErrorKind::Forbidden, term_reason.clone());
+                    self.halt_for_e2ee_with_source(
+                        &term_reason,
+                        term_sync,
+                        purge,
+                        HaltSource::Custody,
+                    );
+                    return Err(err);
+                }
+            };
+        if sealing_held {
+            next_sync_state.write_blocked = Some(true);
+        }
+
+        // Final sticky-halt unhalt gate (`REQ-E2EE-27`, `REQ-SYNC-06`): re-verify right before
+        // committing live state so `LocalOnly` fallback errors, `blocked_rooms > 0`, active
+        // `ReceiveHalted`, or `AwaitingKeys` NEVER clear `workspace_e2ee_halt` / sibling
+        // `st.e2ee_halted` or respawn observers.
+        if ns.is_receive_halted() {
+            let err = self.handle_receive_halted(session_id, immediate).await;
+            return Err(err);
+        }
+        if let Some(reason) = halt_gate.commit_block_reason(
+            remote_sync_err.is_some(),
+            sync_had_zero_blocked_rooms,
+            latest_e2ee_state.as_ref(),
+        ) {
+            self.flush_session_now(session_id);
+            return Err(PortError::new(PortErrorKind::Forbidden, reason));
+        }
+
+        let (was_halted, schedule_epoch_catchup, sibling_halted_ids) = {
             let mut store = self.store.lock();
+            let ws_was_halted = store.workspace_e2ee_halt.is_some();
             let Some(st) = store.sessions.get_mut(session_id) else {
                 return Ok(());
             };
+            if self.workspace_halt_gen.load(Ordering::Acquire) != start_ws_halt_gen
+                || halt_gate.session_halt_gen.is_some_and(|g| st.halt_gen != g)
+            {
+                let reason = st
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "e2ee_workspace_locked".to_string());
+                return Err(PortError::new(PortErrorKind::Forbidden, reason));
+            }
             if let Some(doc_val) = doc_opt {
                 st.doc_value = Some(doc_val);
             } else if st.doc_value.is_none() {
                 st.doc_value = Some(Value::Object(Map::new()));
             }
             if roost_non_empty {
-                let reset = merge_latest_roost_turns_into(&mut st.roost_turns, latest_roost);
-                if reset || st.roost_oldest_cursor.is_none() {
-                    st.roost_has_more = Some(latest_has_more);
-                    st.roost_oldest_cursor = oldest_in_head;
+                match merge_latest_roost_turns_into(&mut st.roost_turns, latest_roost) {
+                    RoostWindowMergeOutcome::DiscontinuousReset => {
+                        st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
+                        st.roost_has_more = Some(latest_has_more);
+                        st.roost_oldest_cursor = oldest_in_head;
+                        st.authoritative_primary_by_business_id = latest_authoritative;
+                    }
+                    RoostWindowMergeOutcome::Subsumed => {
+                        if st.roost_oldest_cursor != oldest_in_head {
+                            st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
+                        }
+                        st.roost_has_more = Some(latest_has_more);
+                        st.roost_oldest_cursor = oldest_in_head;
+                        st.authoritative_primary_by_business_id = latest_authoritative;
+                    }
+                    RoostWindowMergeOutcome::Extended => {
+                        if st.roost_oldest_cursor.is_none() {
+                            st.roost_has_more = Some(latest_has_more);
+                            st.roost_oldest_cursor = oldest_in_head;
+                        }
+                        st.authoritative_primary_by_business_id
+                            .extend(latest_authoritative);
+                    }
+                }
+                st.suppressed_turn_ids = latest_suppressed;
+                if let Some(cur) = roost_cursor_watermark {
+                    st.last_applied_roost_watermark = Some(
+                        st.last_applied_roost_watermark
+                            .map_or(cur, |prev| prev.max(cur)),
+                    );
+                }
+                if let Some(mcp_override) = fallback_user_mcp_ids {
+                    st.last_known_user_mcp_server_ids = mcp_override;
                 }
             }
+            let prev_halted = st.e2ee_halted || ws_was_halted;
+            st.e2ee_halted = false;
+            st.halt_source = None;
+            st.write_blocked_by_e2ee = sealing_held;
+            let preserve_remote_health =
+                !pull_once && remote && (!st.synced || st.roost_sync_state.phase != "ready");
+            if preserve_remote_health {
+                st.roost_sync_state.write_blocked =
+                    (write_blocked || st.roost_sync_state.phase == "refused").then_some(true);
+            } else {
+                if next_sync_state.phase == "ready" && !retry_pending_dispatches {
+                    st.recovery_backoff_step = 0;
+                }
+                st.roost_sync_state = next_sync_state;
+                st.reason = remote_sync_err.map(|e| e.message);
+                st.synced = true;
+                st.status = "live".to_string();
+            }
+            let cur_epoch = self.current_remote_recovery_epoch();
+            let epoch_catchup = !preserve_remote_health
+                && st.roost_sync_state.phase == "retrying"
+                && cur_epoch > failed_sync_start_epoch
+                && st.last_attempted_epoch < cur_epoch;
+            if epoch_catchup {
+                st.last_attempted_epoch = cur_epoch;
+            }
             st.presence_entries = ephem;
-            st.synced = true;
-            st.status = "live".to_string();
-            st.reason = remote_sync_err.map(|e| e.message);
-        }
+            let sibling_halted =
+                if halt_gate.ws_halt.is_some() && store.workspace_e2ee_halt.take().is_some() {
+                    store
+                        .sessions
+                        .iter()
+                        .filter(|(sid, s)| *sid != session_id && s.e2ee_halted)
+                        .map(|(sid, _)| sid.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            (prev_halted, epoch_catchup, sibling_halted)
+        };
 
+        if was_halted {
+            self.spawn_remote_status_observer();
+            self.spawn_session_observers(session_id);
+        }
+        if !sibling_halted_ids.is_empty() {
+            let cancel = self.current_namespace_cancel();
+            for sibling_sid in sibling_halted_ids {
+                self.spawn_recovery_task(sibling_sid, Duration::ZERO, cancel.clone());
+            }
+        }
+        if drained_meta && let Some(cat) = cat {
+            drop(cat.flush_after_mutation().await);
+        }
+        if schedule_epoch_catchup {
+            self.spawn_recovery_task(
+                session_id.clone(),
+                Duration::ZERO,
+                self.current_namespace_cancel(),
+            );
+        } else if retry_pending_dispatches {
+            self.schedule_pending_dispatch_retry(session_id);
+        }
         self.schedule_session_emit(session_id, immediate);
         Ok(())
     }
 
     fn spawn_session_observers(self: &Arc<Self>, session_id: &SessionId) {
         let mut store = self.store.lock();
+        if store.workspace_e2ee_halt.is_some() {
+            return;
+        }
         let Some(st) = store.sessions.get_mut(session_id) else {
             return;
         };
-        if !st.tasks.is_empty() {
+        if st.e2ee_halted || !st.tasks.is_empty() {
             return;
         }
         let mut spawned = Vec::new();
         let ns = self.namespace();
+        let cancel = self.current_namespace_cancel();
 
         // 1. Session Doc observer (`session-{sid}`)
         let doc_coord = Arc::clone(self);
         let doc_sid = session_id.clone();
+        let doc_cancel = cancel.clone();
         let mut doc_obs = session_doc(&ns, session_id).observe_paths();
         spawned.push(tokio::spawn(async move {
             let mut last_tx = TxId::ZERO;
-            while let Some(ev) = doc_obs.next().await {
+            loop {
+                let next_ev = tokio::select! {
+                    () = doc_cancel.cancelled() => break,
+                    ev = doc_obs.next() => ev,
+                };
+                let Some(ev) = next_ev else {
+                    break;
+                };
                 let mut should_refresh = false;
                 match ev {
                     Observed::Snapshot(tx_id) => {
@@ -906,66 +1958,199 @@ impl WorkspaceSessionCoordinator {
                         should_refresh = true;
                     }
                 }
-                if should_refresh
-                    && let Ok(Some(doc_val)) = doc_coord
-                        .read_doc_snapshot(&doc_sid, ReadMode::LocalOnly)
-                        .await
-                {
-                    let edge_flip = {
-                        let mut s = doc_coord.store.lock();
-                        if let Some(st) = s.sessions.get_mut(&doc_sid) {
-                            let prev_working = st.is_working;
-                            st.doc_value = Some(doc_val);
-                            let next_working = doc_is_working_quick(st);
-                            prev_working && !next_working
+                if should_refresh {
+                    let obs_gen = {
+                        let s = doc_coord.store.lock();
+                        if s.workspace_e2ee_halt.is_some() {
+                            None
                         } else {
-                            false
+                            s.sessions
+                                .get(&doc_sid)
+                                .filter(|st| !st.e2ee_halted)
+                                .map(|st| {
+                                    (
+                                        doc_coord.workspace_halt_gen.load(Ordering::Acquire),
+                                        st.halt_gen,
+                                    )
+                                })
                         }
                     };
-                    doc_coord.schedule_session_emit(&doc_sid, edge_flip);
+                    let Some((obs_ws_gen, obs_st_gen)) = obs_gen else {
+                        continue;
+                    };
+                    match doc_coord
+                        .read_doc_snapshot(&doc_sid, ReadMode::LocalOnly)
+                        .await
+                    {
+                        Ok(Some(doc_val)) => {
+                            let applied = {
+                                let mut s = doc_coord.store.lock();
+                                if s.workspace_e2ee_halt.is_none()
+                                    && let Some(st) = s.sessions.get_mut(&doc_sid)
+                                    && !st.e2ee_halted
+                                    && doc_coord.workspace_halt_gen.load(Ordering::Acquire)
+                                        == obs_ws_gen
+                                    && st.halt_gen == obs_st_gen
+                                {
+                                    let roost_opts =
+                                        doc_coord.roost_projection_options_for_state(st);
+                                    let prev_working = st.is_working;
+                                    st.doc_value = Some(doc_val);
+                                    let next_working = doc_or_roost_is_working_quick(
+                                        st.doc_value.as_ref(),
+                                        &st.roost_turns,
+                                        &roost_opts,
+                                    );
+                                    Some(prev_working && !next_working)
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(edge_flip) = applied {
+                                doc_coord.schedule_session_emit(&doc_sid, edge_flip);
+                            }
+                        }
+                        Err(RoostReadError::ReceiveHalted) => {
+                            drop(doc_coord.handle_receive_halted(&doc_sid, true).await);
+                            break;
+                        }
+                        Ok(None) | Err(RoostReadError::Port(_)) => {}
+                    }
                 }
             }
         }));
 
-        // 2. Roost History observer (`{ws}:sh:{sid}`)
+        // 2. Roost History observer (`{ws}:sh:{sid}`): watermark-based (NEVER drops initial
+        // `Observed::Snapshot`, `REQ-SYNC-03`).
         let roost_coord = Arc::clone(self);
         let roost_sid = session_id.clone();
+        let roost_cancel = cancel.clone();
         let mut roost_obs = ns
             .roost(session_roost_id(&self.workspace_id, session_id))
             .observe(RoostQuery::Changes, true);
         spawned.push(tokio::spawn(async move {
-            let mut saw_initial = false;
-            while let Some(ev) = roost_obs.next().await {
-                match ev {
-                    Observed::Snapshot(_) => {
-                        if !saw_initial {
-                            saw_initial = true;
-                            continue;
+            loop {
+                let next_ev = tokio::select! {
+                    () = roost_cancel.cancelled() => break,
+                    ev = roost_obs.next() => ev,
+                };
+                let Some(ev) = next_ev else {
+                    break;
+                };
+                let observed_cursor = match &ev {
+                    Observed::Snapshot(v) | Observed::Delta(v) => {
+                        json_from_wire_value(WireValue(v.clone()))
+                            .ok()
+                            .as_ref()
+                            .and_then(parse_roost_obs_cursor_value)
+                    }
+                    Observed::Invalidated => None,
+                };
+                let obs_gen = {
+                    let s = roost_coord.store.lock();
+                    if s.workspace_e2ee_halt.is_some() {
+                        None
+                    } else {
+                        s.sessions.get(&roost_sid).and_then(|st| {
+                            if st.e2ee_halted {
+                                return None;
+                            }
+                            let should_apply =
+                                match (observed_cursor, st.last_applied_roost_watermark) {
+                                    (None, _) => true,
+                                    (Some(cur), Some(prev)) => cur > prev || !st.synced,
+                                    (Some(cur), None) => cur > 0 || !st.synced,
+                                };
+                            should_apply.then(|| {
+                                (
+                                    roost_coord.workspace_halt_gen.load(Ordering::Acquire),
+                                    st.halt_gen,
+                                )
+                            })
+                        })
+                    }
+                };
+                let Some((obs_ws_gen, obs_st_gen)) = obs_gen else {
+                    continue;
+                };
+                let empty_set = HashSet::new();
+                match roost_coord
+                    .read_roost_page(
+                        &roost_sid,
+                        None,
+                        DEFAULT_ROOST_WINDOW,
+                        ReadMode::LocalOnly,
+                        &empty_set,
+                        &empty_set,
+                    )
+                    .await
+                {
+                    Ok(page) if page.non_empty => {
+                        let applied = {
+                            let mut s = roost_coord.store.lock();
+                            if s.workspace_e2ee_halt.is_none()
+                                && let Some(st) = s.sessions.get_mut(&roost_sid)
+                                && !st.e2ee_halted
+                                && roost_coord.workspace_halt_gen.load(Ordering::Acquire)
+                                    == obs_ws_gen
+                                && st.halt_gen == obs_st_gen
+                            {
+                                let prev_working = st.is_working;
+                                match merge_latest_roost_turns_into(&mut st.roost_turns, page.turns)
+                                {
+                                    RoostWindowMergeOutcome::DiscontinuousReset => {
+                                        st.roost_window_gen = st.roost_window_gen.wrapping_add(1);
+                                        st.roost_has_more = Some(page.has_more);
+                                        st.roost_oldest_cursor = page.oldest_cursor;
+                                        st.authoritative_primary_by_business_id =
+                                            page.authoritative_primary_by_business_id;
+                                    }
+                                    RoostWindowMergeOutcome::Subsumed => {
+                                        if st.roost_oldest_cursor != page.oldest_cursor {
+                                            st.roost_window_gen =
+                                                st.roost_window_gen.wrapping_add(1);
+                                        }
+                                        st.roost_has_more = Some(page.has_more);
+                                        st.roost_oldest_cursor = page.oldest_cursor;
+                                        st.authoritative_primary_by_business_id =
+                                            page.authoritative_primary_by_business_id;
+                                    }
+                                    RoostWindowMergeOutcome::Extended => {
+                                        if st.roost_oldest_cursor.is_none() {
+                                            st.roost_has_more = Some(page.has_more);
+                                            st.roost_oldest_cursor = page.oldest_cursor;
+                                        }
+                                        st.authoritative_primary_by_business_id
+                                            .extend(page.authoritative_primary_by_business_id);
+                                    }
+                                }
+                                st.suppressed_turn_ids = page.suppressed_turn_ids;
+                                if let Some(cur) = observed_cursor {
+                                    st.last_applied_roost_watermark = Some(
+                                        st.last_applied_roost_watermark
+                                            .map_or(cur, |prev| prev.max(cur)),
+                                    );
+                                }
+                                let roost_opts = roost_coord.roost_projection_options_for_state(st);
+                                let next_working = doc_or_roost_is_working_quick(
+                                    st.doc_value.as_ref(),
+                                    &st.roost_turns,
+                                    &roost_opts,
+                                );
+                                Some(prev_working && !next_working)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(edge_flip) = applied {
+                            roost_coord.schedule_session_emit(&roost_sid, edge_flip);
                         }
                     }
-                    Observed::Delta(_) | Observed::Invalidated => {}
-                }
-                if let Ok((page, has_more, oldest, non_empty)) = roost_coord
-                    .read_roost_page(&roost_sid, None, DEFAULT_ROOST_WINDOW, ReadMode::LocalOnly)
-                    .await
-                    && non_empty
-                {
-                    let edge_flip = {
-                        let mut s = roost_coord.store.lock();
-                        if let Some(st) = s.sessions.get_mut(&roost_sid) {
-                            let prev_working = st.is_working;
-                            let reset = merge_latest_roost_turns_into(&mut st.roost_turns, page);
-                            if reset || st.roost_oldest_cursor.is_none() {
-                                st.roost_has_more = Some(has_more);
-                                st.roost_oldest_cursor = oldest;
-                            }
-                            let next_working = doc_or_roost_is_working_quick(st);
-                            prev_working && !next_working
-                        } else {
-                            false
-                        }
-                    };
-                    roost_coord.schedule_session_emit(&roost_sid, edge_flip);
+                    Err(RoostReadError::ReceiveHalted) => {
+                        drop(roost_coord.handle_receive_halted(&roost_sid, true).await);
+                        break;
+                    }
+                    Ok(_) | Err(RoostReadError::Port(_)) => {}
                 }
             }
         }));
@@ -973,20 +2158,71 @@ impl WorkspaceSessionCoordinator {
         // 3. Session ephemeral presence observer (`session-{sid}` "presence")
         let ephem_coord = Arc::clone(self);
         let ephem_sid = session_id.clone();
+        let ephem_cancel = cancel.clone();
         let mut ephem_obs = ns
             .ephemeral(session_presence_room(session_id), "presence")
             .observe();
         spawned.push(tokio::spawn(async move {
             let mut presence = crate::rooms::PresenceRows::default();
-            while let Some(ev) = ephem_obs.next().await {
+            loop {
+                let next_ev = tokio::select! {
+                    () = ephem_cancel.cancelled() => break,
+                    ev = ephem_obs.next() => ev,
+                };
+                let Some(ev) = next_ev else {
+                    break;
+                };
                 if let Some(converted) = presence.apply(ev) {
-                    {
+                    let applied = {
                         let mut s = ephem_coord.store.lock();
-                        if let Some(st) = s.sessions.get_mut(&ephem_sid) {
+                        if s.workspace_e2ee_halt.is_none()
+                            && let Some(st) = s.sessions.get_mut(&ephem_sid)
+                            && !st.e2ee_halted
+                        {
                             st.presence_entries = converted;
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if applied {
+                        ephem_coord.schedule_session_emit(&ephem_sid, true);
                     }
-                    ephem_coord.schedule_session_emit(&ephem_sid, true);
+                }
+            }
+        }));
+
+        // An agent that exits without clearing presence sends no further
+        // events. Wake only at the current heartbeat deadline, then re-read
+        // both rooms so a renewal racing the timer never clears a live turn.
+        let mut expiry = st.presence_expiry.subscribe();
+        let expiry_coord = Arc::clone(self);
+        let expiry_sid = session_id.clone();
+        let expiry_cancel = cancel.clone();
+        spawned.push(tokio::spawn(async move {
+            loop {
+                let deadline = *expiry.borrow_and_update();
+                let wait = async {
+                    let Some(deadline) = deadline else {
+                        return std::future::pending::<()>().await;
+                    };
+                    let now = expiry_coord.clock.now_epoch_ms().as_u64();
+                    tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now))).await;
+                };
+                tokio::select! {
+                    () = expiry_cancel.cancelled() => break,
+                    res = expiry.changed() => if res.is_err() { break; },
+                    () = wait => {
+                        let active = {
+                            let store = expiry_coord.store.lock();
+                            store.workspace_e2ee_halt.is_none()
+                                && store.sessions.get(&expiry_sid).is_some_and(|s| !s.e2ee_halted)
+                        };
+                        if !active {
+                            break;
+                        }
+                        expiry_coord.schedule_session_emit(&expiry_sid, true);
+                    }
                 }
             }
         }));
@@ -996,18 +2232,52 @@ impl WorkspaceSessionCoordinator {
             let mut rx = cat.subscribe_changes();
             let cat_coord = Arc::clone(self);
             let cat_sid = session_id.clone();
+            let cat_cancel = cancel;
             spawned.push(tokio::spawn(async move {
-                while rx.changed().await.is_ok() {
-                    let tracked = cat_coord.store.lock().sessions.contains_key(&cat_sid);
+                loop {
+                    let changed = tokio::select! {
+                        () = cat_cancel.cancelled() => break,
+                        res = rx.changed() => res.is_ok(),
+                    };
+                    if !changed {
+                        break;
+                    }
+                    let (tracked, active) = {
+                        let s = cat_coord.store.lock();
+                        if s.workspace_e2ee_halt.is_some() {
+                            (s.sessions.contains_key(&cat_sid), false)
+                        } else {
+                            match s.sessions.get(&cat_sid) {
+                                Some(st) => (true, !st.e2ee_halted),
+                                None => (false, false),
+                            }
+                        }
+                    };
                     if !tracked {
                         break;
                     }
-                    cat_coord.schedule_session_emit(&cat_sid, false);
+                    if active {
+                        cat_coord.schedule_session_emit(&cat_sid, false);
+                    }
                 }
             }));
         }
 
         st.tasks = spawned;
+    }
+
+    async fn verify_custody_before_session_access(self: &Arc<Self>) -> PortResult<()> {
+        if let CustodyVerdict::Terminal {
+            reason,
+            sync_state,
+            purge_cache,
+        } = resolve_e2ee_custody_state(self.e2ee_engine.as_ref(), &self.workspace_id).await
+        {
+            let err = PortError::new(PortErrorKind::Forbidden, reason.clone());
+            self.halt_for_e2ee_with_source(&reason, sync_state, purge_cache, HaltSource::Custody);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(crate) async fn open_session(
@@ -1016,12 +2286,13 @@ impl WorkspaceSessionCoordinator {
         make_current: bool,
     ) -> PortResult<()> {
         let sid = SessionId(params.session_id.clone());
-        {
+        let evicted = {
             let mut store = self.store.lock();
             let order_seq = store.bump_order();
             if make_current {
                 store.current = Some(sid.clone());
             }
+            let active_halt = store.workspace_e2ee_halt.clone();
             if let Some(existing) = store.sessions.get_mut(&sid) {
                 existing.order_seq = order_seq;
                 if params.history_start.is_some() {
@@ -1031,14 +2302,28 @@ impl WorkspaceSessionCoordinator {
                     existing.history_anchor_id = params.history_anchor_id.clone();
                 }
             } else {
-                store.sessions.insert(
-                    sid.clone(),
-                    TrackedSession::new(order_seq, params.history_start, params.history_anchor_id),
+                let mut created = TrackedSession::new(
+                    order_seq,
+                    params.history_start,
+                    params.history_anchor_id,
+                    self.is_read_only_role(),
                 );
+                if let Some(ref halt) = active_halt {
+                    drop(Self::apply_terminal_halt_to_session(
+                        &mut created,
+                        &halt.reason,
+                        halt.sync_state.clone(),
+                        halt.purge_decrypted_cache,
+                        halt.source,
+                    ));
+                }
+                store.sessions.insert(sid.clone(), created);
             }
-            store.trim_background_retained();
-        }
+            store.trim_background_retained()
+        };
+        self.prune_session_refresh_gates(&evicted);
 
+        self.verify_custody_before_session_access().await?;
         self.spawn_session_observers(&sid);
         self.emit_subscriptions_if_changed(false);
         self.refresh_session(&sid, true, true).await?;
@@ -1047,9 +2332,10 @@ impl WorkspaceSessionCoordinator {
     }
 
     pub(crate) fn close_session(self: &Arc<Self>, session_id: Option<&str>) {
-        let mut changed = false;
-        {
+        let (changed, evicted) = {
             let mut store = self.store.lock();
+            let mut changed = false;
+            let mut evicted = Vec::new();
             if let Some(cur) = store.current.clone()
                 && session_id.is_none_or(|s| s == cur.0)
             {
@@ -1059,13 +2345,18 @@ impl WorkspaceSessionCoordinator {
                 store.current = None;
                 if should_evict && let Some(mut removed) = store.sessions.remove(&cur) {
                     removed.abort_tasks();
+                    evicted.push(cur);
                 }
                 changed = true;
             }
-            if !store.trim_background_retained().is_empty() {
+            let trimmed = store.trim_background_retained();
+            if !trimmed.is_empty() {
+                evicted.extend(trimmed);
                 changed = true;
             }
-        }
+            (changed, evicted)
+        };
+        self.prune_session_refresh_gates(&evicted);
         if changed {
             self.emit_subscriptions_if_changed(false);
         }
@@ -1073,16 +2364,35 @@ impl WorkspaceSessionCoordinator {
 
     pub(crate) async fn ensure_session(self: &Arc<Self>, session_id: String) -> PortResult<()> {
         let sid = SessionId(session_id.clone());
-        let already_synced = {
+        {
             let mut store = self.store.lock();
             store.reserved.insert(sid.clone());
             let order_seq = store.bump_order();
-            let entry = store
-                .sessions
-                .entry(sid.clone())
-                .or_insert_with(|| TrackedSession::new(order_seq, None, None));
+            let read_only = self.is_read_only_role();
+            let active_halt = store.workspace_e2ee_halt.clone();
+            let entry = store.sessions.entry(sid.clone()).or_insert_with(|| {
+                let mut created = TrackedSession::new(order_seq, None, None, read_only);
+                if let Some(ref halt) = active_halt {
+                    drop(Self::apply_terminal_halt_to_session(
+                        &mut created,
+                        &halt.reason,
+                        halt.sync_state.clone(),
+                        halt.purge_decrypted_cache,
+                        halt.source,
+                    ));
+                }
+                created
+            });
             entry.order_seq = order_seq;
-            entry.synced
+        }
+        self.verify_custody_before_session_access().await?;
+        let already_synced = {
+            let store = self.store.lock();
+            store.workspace_e2ee_halt.is_none()
+                && store
+                    .sessions
+                    .get(&sid)
+                    .is_some_and(|st| st.synced && !st.e2ee_halted)
         };
         self.spawn_session_observers(&sid);
         self.emit_subscriptions_if_changed(false);
@@ -1094,8 +2404,9 @@ impl WorkspaceSessionCoordinator {
 
     pub(crate) fn release_reserve(self: &Arc<Self>, session_id: &str) {
         let sid = SessionId(session_id.to_string());
-        let removed_reserve = {
+        let (removed_reserve, evicted) = {
             let mut store = self.store.lock();
+            let mut evicted = Vec::new();
             let was_reserved = store.reserved.remove(&sid);
             if was_reserved {
                 let is_current = store.current.as_ref() == Some(&sid);
@@ -1106,11 +2417,13 @@ impl WorkspaceSessionCoordinator {
                         .is_some_and(|st| st.synced && !st.is_working);
                 if should_evict && let Some(mut removed) = store.sessions.remove(&sid) {
                     removed.abort_tasks();
+                    evicted.push(sid.clone());
                 }
-                store.trim_background_retained();
+                evicted.extend(store.trim_background_retained());
             }
-            was_reserved
+            (was_reserved, evicted)
         };
+        self.prune_session_refresh_gates(&evicted);
         if removed_reserve {
             self.emit_subscriptions_if_changed(false);
         }
@@ -1121,13 +2434,23 @@ impl WorkspaceSessionCoordinator {
         params: LoadOlderSessionParams,
     ) -> PortResult<()> {
         let sid = SessionId(params.session_id.clone());
+        let encrypted = self.is_encrypted_workspace();
+        self.verify_custody_before_session_access().await?;
         enum Mode {
             NotReady,
+            NoOp,
             ExplicitPosition {
                 start: Option<u64>,
                 anchor: Option<String>,
             },
-            RoostCursor(Option<String>),
+            RoostCursor {
+                cursor: Option<String>,
+                expected_gen: u64,
+                expected_halt_gen: u64,
+                expected_ws_halt_gen: u64,
+                seeded_superseded: HashSet<String>,
+                seeded_business_ids: HashSet<String>,
+            },
             LoroStep {
                 merged: Vec<Value>,
                 current_start: Option<u64>,
@@ -1135,14 +2458,39 @@ impl WorkspaceSessionCoordinator {
             },
         }
 
+        let is_roost_meta = self
+            .catalog_coord
+            .read()
+            .as_ref()
+            .and_then(|c| c.session_meta_fields(&sid.0))
+            .is_some_and(|m| is_roost_session(&m));
+
         let mode = {
             let mut store = self.store.lock();
+            if let Some(ref halt) = store.workspace_e2ee_halt {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    halt.reason.clone(),
+                ));
+            }
             let Some(st) = store.sessions.get_mut(&sid) else {
                 return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
             };
+            if st.e2ee_halted {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    st.reason
+                        .clone()
+                        .unwrap_or_else(|| "e2ee_workspace_locked".to_string()),
+                ));
+            }
+            let is_roost = is_roost_meta || st.roost_has_more.is_some();
+            let roost_options = self.roost_projection_options_for_state(st);
             if !st.synced {
                 Mode::NotReady
-            } else if params.history_start.is_some() || params.history_anchor_id.is_some() {
+            } else if params.history_start.is_some()
+                || (!is_roost && params.history_anchor_id.is_some())
+            {
                 Mode::ExplicitPosition {
                     start: params.history_start,
                     anchor: params.history_anchor_id.clone(),
@@ -1155,7 +2503,19 @@ impl WorkspaceSessionCoordinator {
                     return Ok(());
                 }
                 st.roost_loading = true;
-                Mode::RoostCursor(st.roost_oldest_cursor.clone())
+                let (seeded_superseded, seeded_business_ids) =
+                    collect_roost_paging_seeds(&st.roost_turns, encrypted);
+                Mode::RoostCursor {
+                    cursor: st.roost_oldest_cursor.clone(),
+                    expected_gen: st.roost_window_gen,
+                    expected_halt_gen: st.halt_gen,
+                    expected_ws_halt_gen: self.workspace_halt_gen.load(Ordering::Acquire),
+                    seeded_superseded,
+                    seeded_business_ids,
+                }
+            } else if is_roost {
+                // Empty/cold Roost session MUST NEVER slip into Loro paging (`REQ-CONS-09`).
+                Mode::NoOp
             } else {
                 let empty_doc = Value::Object(Map::new());
                 let doc = st.doc_value.as_ref().unwrap_or(&empty_doc);
@@ -1164,7 +2524,8 @@ impl WorkspaceSessionCoordinator {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let roost_entries = reconstruct_roost_entries(&st.roost_turns);
+                let roost_entries =
+                    reconstruct_roost_entries_with_options(&st.roost_turns, &roost_options);
                 let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
                 Mode::LoroStep {
                     merged,
@@ -1175,6 +2536,7 @@ impl WorkspaceSessionCoordinator {
         };
 
         match mode {
+            Mode::NoOp => Ok(()),
             Mode::NotReady => Err(PortError::new(PortErrorKind::Conflict, "session_not_ready")),
             Mode::ExplicitPosition { start, anchor } => {
                 {
@@ -1220,44 +2582,115 @@ impl WorkspaceSessionCoordinator {
                 self.flush_session_now(&sid);
                 Ok(())
             }
-            Mode::RoostCursor(cursor) => {
-                let read_mode = if self.remote_configured.load(Ordering::Acquire) {
-                    ReadMode::PullOnce
-                } else {
-                    ReadMode::LocalOnly
+            Mode::RoostCursor {
+                cursor,
+                expected_gen,
+                expected_halt_gen,
+                expected_ws_halt_gen,
+                seeded_superseded,
+                seeded_business_ids,
+            } => {
+                // Guarantees `roost_loading` is cleared even if this future is cancelled mid-await.
+                struct RoostLoadingResetGuard {
+                    coord: Arc<WorkspaceSessionCoordinator>,
+                    sid: SessionId,
+                    armed: bool,
+                }
+                impl Drop for RoostLoadingResetGuard {
+                    fn drop(&mut self) {
+                        if self.armed {
+                            let mut store = self.coord.store.lock();
+                            if let Some(st) = store.sessions.get_mut(&self.sid) {
+                                st.roost_loading = false;
+                            }
+                        }
+                    }
+                }
+                let mut loading_guard = RoostLoadingResetGuard {
+                    coord: Arc::clone(self),
+                    sid: sid.clone(),
+                    armed: true,
                 };
-                let res = self
-                    .read_roost_page(&sid, cursor, DEFAULT_ROOST_WINDOW, read_mode)
-                    .await;
-                let out = {
+                let res = match self
+                    .read_roost_page(
+                        &sid,
+                        cursor.clone(),
+                        DEFAULT_ROOST_WINDOW,
+                        ReadMode::LocalOnly,
+                        &seeded_superseded,
+                        &seeded_business_ids,
+                    )
+                    .await
+                {
+                    Ok(page) => Ok(page),
+                    Err(RoostReadError::ReceiveHalted) => {
+                        loading_guard.armed = false;
+                        let err = self.handle_receive_halted(&sid, true).await;
+                        return Err(err);
+                    }
+                    Err(RoostReadError::Port(err)) => Err(err),
+                };
+                let (should_flush, out) = {
                     let mut store = self.store.lock();
+                    loading_guard.armed = false;
                     match res {
-                        Ok((older_turns, has_more, next_cursor, non_empty)) => {
+                        Ok(page) => {
                             if let Some(st) = store.sessions.get_mut(&sid) {
                                 st.roost_loading = false;
-                                if non_empty && !older_turns.is_empty() {
-                                    prepend_older_roost_turns_into(
-                                        &mut st.roost_turns,
-                                        older_turns,
-                                    );
-                                    st.roost_oldest_cursor = next_cursor;
-                                    st.roost_has_more = Some(has_more);
-                                    st.history_anchor_id = None;
+                                if self.workspace_halt_gen.load(Ordering::Acquire)
+                                    != expected_ws_halt_gen
+                                    || st.e2ee_halted
+                                    || st.halt_gen != expected_halt_gen
+                                {
+                                    let reason = st
+                                        .reason
+                                        .clone()
+                                        .unwrap_or_else(|| "e2ee_workspace_locked".to_string());
+                                    (false, Err(PortError::new(PortErrorKind::Forbidden, reason)))
                                 } else {
-                                    st.roost_has_more = Some(false);
+                                    // Only apply if a concurrent tail reset did not advance the window.
+                                    if st.roost_window_gen == expected_gen
+                                        && st.roost_oldest_cursor == cursor
+                                    {
+                                        if page.non_empty {
+                                            if !page.turns.is_empty() {
+                                                prepend_older_roost_turns_into(
+                                                    &mut st.roost_turns,
+                                                    page.turns,
+                                                );
+                                                st.history_anchor_id = None;
+                                            }
+                                            if page.oldest_cursor.is_some() {
+                                                st.roost_oldest_cursor = page.oldest_cursor;
+                                            }
+                                            st.roost_has_more = Some(page.has_more);
+                                            st.suppressed_turn_ids = page.suppressed_turn_ids;
+                                            st.authoritative_primary_by_business_id
+                                                .extend(page.authoritative_primary_by_business_id);
+                                        } else {
+                                            st.roost_has_more = Some(false);
+                                        }
+                                    }
+                                    (true, Ok(()))
                                 }
+                            } else {
+                                (false, Ok(()))
                             }
-                            Ok(())
                         }
                         Err(err) => {
-                            if let Some(st) = store.sessions.get_mut(&sid) {
+                            let halted = if let Some(st) = store.sessions.get_mut(&sid) {
                                 st.roost_loading = false;
-                            }
-                            Err(err)
+                                st.e2ee_halted
+                            } else {
+                                false
+                            };
+                            (!halted, Err(err))
                         }
                     }
                 };
-                self.flush_session_now(&sid);
+                if should_flush {
+                    self.flush_session_now(&sid);
+                }
                 out
             }
         }
@@ -1343,8 +2776,15 @@ impl WorkspaceSessionCoordinator {
         if !st.synced {
             return Err(PortError::new(PortErrorKind::Conflict, "session_not_ready"));
         }
-        build_item_detail(st.doc_value.as_ref(), &st.roost_turns, &st.tracker, params)
-            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "item_not_found"))
+        let roost_options = self.roost_projection_options_for_state(st);
+        build_item_detail_with_options(
+            st.doc_value.as_ref(),
+            &st.roost_turns,
+            &roost_options,
+            &st.tracker,
+            params,
+        )
+        .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "item_not_found"))
     }
 
     pub(crate) fn inspect_live_status(
@@ -1418,11 +2858,33 @@ impl WorkspaceSessionCoordinator {
         }
     }
 
+    pub(crate) fn clear_steer_receipt(&self, session_id: &SessionId, turn_id: &str) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.steer_receipts.remove(turn_id);
+        }
+    }
+
     pub(crate) fn mark_rpc_delivered(&self, session_id: &SessionId, turn_id: String) {
         let mut store = self.store.lock();
         if let Some(st) = store.sessions.get_mut(session_id) {
             st.rpc_delivered_turns.insert(turn_id.clone());
             st.uncertain_inputs.remove(&turn_id);
+        }
+    }
+
+    pub(crate) fn is_uncertain_input(&self, session_id: &SessionId, input_id: &str) -> bool {
+        self.store
+            .lock()
+            .sessions
+            .get(session_id)
+            .is_some_and(|st| st.uncertain_inputs.contains(input_id))
+    }
+
+    pub(crate) fn mark_uncertain_input(&self, session_id: &SessionId, input_id: String) {
+        let mut store = self.store.lock();
+        if let Some(st) = store.sessions.get_mut(session_id) {
+            st.uncertain_inputs.insert(input_id);
         }
     }
 
@@ -1434,14 +2896,20 @@ impl WorkspaceSessionCoordinator {
     }
 
     pub(crate) fn billable_turn_count(&self, session_id: &SessionId) -> Option<usize> {
+        let remote = self.remote_configured.load(Ordering::Acquire);
         self.store
             .lock()
             .sessions
             .get(session_id)
-            .filter(|st| st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
-            .map(|st| st.billable_turn_count)
+            .filter(|st| {
+                !st.e2ee_halted
+                    && (!remote || st.roost_sync_state.phase == "ready")
+                    && (st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
+            })
+            .and_then(|st| st.billable_turn_count)
     }
 
+    #[cfg(test)]
     pub(crate) fn session_doc_and_roost_snapshot(
         &self,
         session_id: &SessionId,
@@ -1451,6 +2919,24 @@ impl WorkspaceSessionCoordinator {
             .sessions
             .get(session_id)
             .map(|st| (st.synced, st.doc_value.clone(), st.roost_turns.clone()))
+    }
+
+    /// Returns `(remote_synced, doc_value, roost_turns)` for authoritative RPC consumers (`INV-2`).
+    ///
+    /// Unlike `st.synced` (which tracks local UI hydration), `remote_synced` is `false` whenever
+    /// an online workspace session is still in `"retrying"`, `"refused"`, or `"loading"` (or
+    /// `e2ee_halted`), ensuring `sendTurn`, `controlTurn`, and `inspectProposal` run a strict
+    /// remote pull instead of trusting stale local cache.
+    pub(crate) fn session_remote_synced_snapshot(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(bool, Option<Value>, Vec<RawRoostTurn>)> {
+        let remote = self.remote_configured.load(Ordering::Acquire);
+        self.store.lock().sessions.get(session_id).map(|st| {
+            let remote_synced =
+                st.synced && !st.e2ee_halted && (!remote || st.roost_sync_state.phase == "ready");
+            (remote_synced, st.doc_value.clone(), st.roost_turns.clone())
+        })
     }
 
     pub(crate) fn set_doc_value_and_flush(
@@ -1474,656 +2960,38 @@ impl WorkspaceSessionCoordinator {
     }
 
     pub(crate) fn abort_all(&self) {
-        let mut store = self.store.lock();
-        store.current = None;
-        store.reserved.clear();
-        for (_sid, mut st) in std::mem::take(&mut store.sessions) {
-            st.abort_tasks();
+        self.workspace_cancel.cancel();
+        let old_remote = self.remote_status_task.lock().take();
+        let mut old_recovery = std::mem::take(&mut *self.recovery_tasks.lock());
+        *self.local_owner_hex.write() = None;
+        let handles: Vec<JoinHandle<()>> = {
+            let mut store = self.store.lock();
+            store.current = None;
+            store.reserved.clear();
+            let mut drained = Vec::new();
+            for (_sid, mut st) in std::mem::take(&mut store.sessions) {
+                drained.extend(st.take_tasks());
+                st.roost_turns.clear();
+            }
+            drained
+        };
+        self.session_refresh_locks.lock().clear();
+        self.in_flight_roost_uploads.lock().clear();
+        if let Some(task) = old_remote {
+            task.abort();
+        }
+        old_recovery.abort_all();
+        drop(old_recovery);
+        for h in handles {
+            h.abort();
         }
     }
-}
-
-/// Shared coordinator registry for S2 session sync, projection, and live streaming.
-pub(crate) struct SessionSyncHub {
-    clock: Arc<dyn ClockPort>,
-    event_bus: Arc<ClientEventBus>,
-    runtime_gen: Arc<Mutex<u64>>,
-    workspaces: Mutex<BTreeMap<WorkspaceId, Arc<WorkspaceSessionCoordinator>>>,
-}
-
-impl SessionSyncHub {
-    pub(crate) fn new(clock: Arc<dyn ClockPort>, event_bus: Arc<ClientEventBus>) -> Self {
-        Self {
-            clock,
-            event_bus,
-            runtime_gen: Arc::new(Mutex::new(1)),
-            workspaces: Mutex::new(BTreeMap::new()),
-        }
-    }
-
-    pub(crate) fn set_generation(&self, generation: u64) {
-        *self.runtime_gen.lock() = generation.max(1);
-    }
-
-    pub(crate) fn ensure_workspace(
-        &self,
-        workspace_id: &WorkspaceId,
-        ns: Namespace,
-        catalog_coord: Option<Arc<WorkspaceCatalogCoordinator>>,
-        remote_configured: bool,
-    ) -> Arc<WorkspaceSessionCoordinator> {
-        let mut guard = self.workspaces.lock();
-        if let Some(existing) = guard.get(workspace_id).cloned() {
-            drop(guard);
-            existing.replace_namespace(ns, catalog_coord, remote_configured);
-            return existing;
-        }
-        let coord = WorkspaceSessionCoordinator::new(
-            workspace_id.clone(),
-            ns,
-            Arc::clone(&self.clock),
-            Arc::clone(&self.event_bus),
-            Arc::clone(&self.runtime_gen),
-            catalog_coord,
-            remote_configured,
-        );
-        guard.insert(workspace_id.clone(), Arc::clone(&coord));
-        coord
-    }
-
-    pub(crate) fn get_workspace(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> Option<Arc<WorkspaceSessionCoordinator>> {
-        self.workspaces.lock().get(workspace_id).cloned()
-    }
-
-    pub(crate) fn detach_workspace(&self, workspace_id: &WorkspaceId) {
-        if let Some(coord) = self.workspaces.lock().remove(workspace_id) {
-            coord.abort_all();
-        }
-    }
-
-    pub(crate) fn stop_all(&self) {
-        let removed = std::mem::take(&mut *self.workspaces.lock());
-        for (_ws, coord) in removed {
-            coord.abort_all();
-        }
-    }
-}
-
-fn doc_is_working_quick(st: &TrackedSession) -> bool {
-    doc_or_roost_is_working_quick(st)
-}
-
-fn doc_or_roost_is_working_quick(st: &TrackedSession) -> bool {
-    let empty_doc = Value::Object(Map::new());
-    let doc = st.doc_value.as_ref().unwrap_or(&empty_doc);
-    let mq = doc
-        .get("mq")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let loro_history = doc
-        .get("history")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if st.roost_turns.is_empty() {
-        return lody_mobile_projection::session_is_working(&loro_history, mq);
-    }
-    let roost_entries = reconstruct_roost_entries(&st.roost_turns);
-    let merged = merge_loro_and_roost_entries(&loro_history, &roost_entries);
-    lody_mobile_projection::session_is_working(&merged, mq)
-}
-
-fn extract_context_window_usage(raw: Option<&Value>) -> Option<(u64, u64)> {
-    let map = raw?.as_object()?;
-    let to_u64 = |v: &Value| {
-        v.as_u64().or_else(|| {
-            v.as_f64()
-                .filter(|f| f.is_finite() && *f >= 0.0)
-                .map(|f| f as u64)
-        })
-    };
-    let used = to_u64(map.get("used")?)?;
-    let size = to_u64(map.get("size")?)?;
-    (size > 0).then_some((used, size))
-}
-
-fn merge_latest_roost_turns_into(
-    existing: &mut Vec<RawRoostTurn>,
-    latest_page: Vec<RawRoostTurn>,
-) -> bool {
-    if existing.is_empty() {
-        *existing = latest_page;
-        return true;
-    }
-    if latest_page.is_empty() {
-        return false;
-    }
-    let existing_ids: HashSet<&str> = existing.iter().map(|t| t.turn_id.as_str()).collect();
-    let latest_ids: HashSet<String> = latest_page.iter().map(|t| t.turn_id.clone()).collect();
-    let has_overlap = existing
-        .iter()
-        .any(|t| latest_ids.contains(t.turn_id.as_str()));
-    let directly_chains = latest_page.first().is_some_and(|first| {
-        first
-            .parents
-            .iter()
-            .any(|(pid, _)| existing_ids.contains(pid.as_str()))
-    });
-    if !has_overlap && !directly_chains {
-        // Discontinuous gap (>40 turns): reset to contiguous tail window rather than
-        // concatenating disjoint history segments.
-        *existing = latest_page;
-        return true;
-    }
-    existing.retain(|t| !latest_ids.contains(&t.turn_id));
-    existing.extend(latest_page);
-    false
-}
-
-fn prepend_older_roost_turns_into(existing: &mut Vec<RawRoostTurn>, older_page: Vec<RawRoostTurn>) {
-    if older_page.is_empty() {
-        return;
-    }
-    let existing_ids: HashSet<String> = existing.iter().map(|t| t.turn_id.clone()).collect();
-    let mut combined = Vec::with_capacity(older_page.len() + existing.len());
-    for turn in older_page {
-        if !existing_ids.contains(&turn.turn_id) {
-            combined.push(turn);
-        }
-    }
-    combined.append(existing);
-    *existing = combined;
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "session_sync_tests.rs"]
+mod tests;
 
-    #[test]
-    fn store_bounds_retained_working_sessions_and_respects_reserved_set() {
-        let mut store = WorkspaceSessionStore {
-            current: Some(SessionId("cur".to_string())),
-            reserved: BTreeSet::from([SessionId("res".to_string())]),
-            ..Default::default()
-        };
-
-        for (idx, name, working) in [
-            (1, "w1", true),
-            (2, "w2", true),
-            (3, "idle-old", false),
-            (4, "w3", true),
-            (5, "w4", true),
-            (6, "res", false),
-            (7, "cur", false),
-        ] {
-            let sid = SessionId(name.to_string());
-            let mut st = TrackedSession::new(idx, None, None);
-            st.synced = true;
-            st.is_working = working;
-            store.sessions.insert(sid, st);
-        }
-
-        let evicted = store.trim_background_retained();
-        // `idle-old` (synced + idle, not reserved, not current) AND oldest working `w1` evicted
-        assert!(evicted.contains(&SessionId("idle-old".to_string())));
-        assert!(evicted.contains(&SessionId("w1".to_string())));
-        assert!(!store.sessions.contains_key(&SessionId("w1".to_string())));
-        assert!(store.sessions.contains_key(&SessionId("w2".to_string())));
-        assert!(store.sessions.contains_key(&SessionId("w3".to_string())));
-        assert!(store.sessions.contains_key(&SessionId("w4".to_string())));
-        assert!(store.sessions.contains_key(&SessionId("res".to_string())));
-        assert!(store.sessions.contains_key(&SessionId("cur".to_string())));
-
-        let (ids, reserved) = store.subscription_lists();
-        assert_eq!(ids.first().map(String::as_str), Some("cur"));
-        assert_eq!(reserved, vec!["res".to_string()]);
-    }
-
-    #[tokio::test]
-    async fn refresh_session_fails_closed_on_blocked_sync_without_clobbering_cache() {
-        use lody_ports::VirtualClock;
-        use loro_repo_client::loro_repo_types::{
-            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, decode_json_body,
-            encode_length_prefixed,
-        };
-        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-
-        let (client_io, server_io) = duplex(256 * 1024);
-        let (outbound_tx, mut outbound_rx) =
-            tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
-        let srv_task = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let writer_task = tokio::spawn(async move {
-                while let Some(msg) = outbound_rx.recv().await {
-                    if let Ok(frame) = encode_length_prefixed(&msg)
-                        && (writer.write_all(&frame).await.is_err()
-                            || writer.flush().await.is_err())
-                    {
-                        break;
-                    }
-                }
-            });
-
-            let mut tx_seq = 1u64;
-            let mut len_buf = [0u8; 4];
-            while reader.read_exact(&mut len_buf).await.is_ok() {
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut body = vec![0u8; len];
-                if reader.read_exact(&mut body).await.is_err() {
-                    break;
-                }
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                    continue;
-                };
-                let req_id = env.req_id;
-                let reply = match env.request {
-                    ClientRequest::SyncRooms { .. } => {
-                        tx_seq += 1;
-                        ServerMessage::Ok {
-                            req_id,
-                            data: RpcResult::SyncReport {
-                                tx_id: TxId(tx_seq),
-                                pushed_frames: 0,
-                                pulled_frames: 0,
-                                blocked_rooms: 1,
-                            },
-                        }
-                    }
-                    ClientRequest::DocRead { .. } => ServerMessage::Err {
-                        req_id,
-                        error: RepoError::RoomNotFound(RoomKey::doc("session-s-fail")),
-                    },
-                    ClientRequest::RoostRead { .. } => ServerMessage::Err {
-                        req_id,
-                        error: RepoError::RoomNotFound(RoomKey::new(
-                            RoomKind::RoostStream,
-                            "ws-r23:sh:s-fail",
-                        )),
-                    },
-                    _ => {
-                        tx_seq += 1;
-                        ServerMessage::Ok {
-                            req_id,
-                            data: RpcResult::Ack {
-                                tx_id: TxId(tx_seq),
-                                room_tx_id: TxId(tx_seq),
-                            },
-                        }
-                    }
-                };
-                if outbound_tx.send(reply).is_err() {
-                    break;
-                }
-            }
-            writer_task.abort();
-        });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
-        let bus = Arc::new(ClientEventBus::new(
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-            32,
-        ));
-        let mut rx = bus.subscribe();
-        let ns = repo_client.namespace("ws-r23", NamespaceConfig::default());
-        let coord = WorkspaceSessionCoordinator::new(
-            WorkspaceId("ws-r23".to_string()),
-            ns,
-            clock,
-            bus,
-            Arc::new(Mutex::new(1)),
-            None,
-            true,
-        );
-
-        // 1. Local empty + blocked remote sync -> must error and never mark synced/live/sendReady=true.
-        let err = coord
-            .open_session(
-                OpenSessionParams {
-                    session_id: "s-fail".to_string(),
-                    history_start: None,
-                    history_anchor_id: None,
-                },
-                true,
-            )
-            .await
-            .expect_err("blocked sync on empty session must fail");
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-
-        let (synced, doc_val, _) = coord
-            .session_doc_and_roost_snapshot(&SessionId("s-fail".to_string()))
-            .expect("tracked session exists");
-        assert!(!synced, "failed sync must not mark synced=true");
-        assert!(doc_val.is_none(), "failed sync must not populate empty doc");
-
-        let mut saw_error_not_send_ready = false;
-        while let Ok(ev) = rx.try_recv() {
-            if let ClientEventKind::Runtime { event_json } = ev.kind
-                && let Ok(val) = serde_json::from_str::<Value>(&event_json)
-                && val["method"] == "session"
-            {
-                let sess: Value =
-                    serde_json::from_str(val["payload"]["session"].as_str().expect("session json"))
-                        .expect("parse inner session");
-                assert_ne!(sess["status"], "live");
-                assert_ne!(sess["sendReady"], Value::Bool(true));
-                if sess["status"] == "error" && sess["sendReady"] == Value::Bool(false) {
-                    saw_error_not_send_ready = true;
-                }
-            }
-        }
-        assert!(
-            saw_error_not_send_ready,
-            "expected error session event with sendReady=false"
-        );
-
-        // 2. When local cache already exists, subsequent blocked sync must fail WITHOUT overwriting cache.
-        let cached_doc = serde_json::json!({
-            "history": [{ "id": "u-cached", "role": "user", "status": "complete", "finished": true, "items": [] }]
-        });
-        coord.set_doc_value_and_flush(&SessionId("s-fail".to_string()), cached_doc.clone());
-        let err2 = coord
-            .refresh_session(&SessionId("s-fail".to_string()), true, true)
-            .await
-            .expect_err("blocked sync with existing cache still returns error");
-        assert_eq!(err2.kind, PortErrorKind::Forbidden);
-        let (_, doc_after, _) = coord
-            .session_doc_and_roost_snapshot(&SessionId("s-fail".to_string()))
-            .expect("tracked session exists");
-        assert_eq!(
-            doc_after,
-            Some(cached_doc),
-            "cached doc must not be overwritten on sync error"
-        );
-
-        coord.abort_all();
-        srv_task.abort();
-    }
-
-    #[tokio::test]
-    async fn refresh_session_reads_local_history_on_transport_error_and_restore_continues() {
-        use lody_ports::VirtualClock;
-        use loro_repo_client::loro_repo_types::{
-            ClientEnvelope, ClientRequest, RepoError, RpcResult, ServerMessage, decode_json_body,
-            encode_length_prefixed,
-        };
-        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-
-        let (client_io, server_io) = duplex(256 * 1024);
-        let (outbound_tx, mut outbound_rx) =
-            tokio::sync::mpsc::unbounded_channel::<ServerMessage>();
-        let srv_task = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let writer_task = tokio::spawn(async move {
-                while let Some(msg) = outbound_rx.recv().await {
-                    if let Ok(frame) = encode_length_prefixed(&msg)
-                        && (writer.write_all(&frame).await.is_err()
-                            || writer.flush().await.is_err())
-                    {
-                        break;
-                    }
-                }
-            });
-
-            let mut tx_seq = 1u64;
-            let mut len_buf = [0u8; 4];
-            while reader.read_exact(&mut len_buf).await.is_ok() {
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut body = vec![0u8; len];
-                if reader.read_exact(&mut body).await.is_err() {
-                    break;
-                }
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
-                    continue;
-                };
-                let req_id = env.req_id;
-                let reply = match env.request {
-                    ClientRequest::SyncRooms { .. } => ServerMessage::Err {
-                        req_id,
-                        error: RepoError::Storage("remote_transport_offline".into()),
-                    },
-                    ClientRequest::DocRead { room, .. } => {
-                        if room.id == "session-s-local-ok" {
-                            tx_seq += 1;
-                            let doc = serde_json::json!({
-                                "history": [{
-                                    "id": "u-local-1",
-                                    "role": "user",
-                                    "status": "complete",
-                                    "finished": true,
-                                    "items": [{ "type": "text", "text": "Offline cached prompt" }]
-                                }]
-                            });
-                            ServerMessage::Ok {
-                                req_id,
-                                data: RpcResult::DocSnapshot {
-                                    tx_id: TxId(tx_seq),
-                                    room_tx_id: TxId(tx_seq),
-                                    value: serde_json::from_value(doc).expect("wire val"),
-                                },
-                            }
-                        } else {
-                            ServerMessage::Err {
-                                req_id,
-                                error: RepoError::RoomNotFound(room),
-                            }
-                        }
-                    }
-                    ClientRequest::RoostRead { room, .. } => ServerMessage::Err {
-                        req_id,
-                        error: RepoError::RoomNotFound(room),
-                    },
-                    _ => {
-                        tx_seq += 1;
-                        ServerMessage::Ok {
-                            req_id,
-                            data: RpcResult::Ack {
-                                tx_id: TxId(tx_seq),
-                                room_tx_id: TxId(tx_seq),
-                            },
-                        }
-                    }
-                };
-                if outbound_tx.send(reply).is_err() {
-                    break;
-                }
-            }
-            writer_task.abort();
-        });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
-        let bus = Arc::new(ClientEventBus::new(
-            Arc::clone(&clock) as Arc<dyn ClockPort>,
-            64,
-        ));
-        let mut rx = bus.subscribe();
-        let ns = repo_client.namespace("ws-r23-offline", NamespaceConfig::default());
-        let coord = WorkspaceSessionCoordinator::new(
-            WorkspaceId("ws-r23-offline".to_string()),
-            ns,
-            clock,
-            bus,
-            Arc::new(Mutex::new(1)),
-            None,
-            true,
-        );
-
-        // `s-empty-fail` has no local data + transport error -> fails closed (`error`, `sendReady=false`).
-        // `s-local-ok` has local history -> `restore_sessions` must continue past `s-empty-fail`
-        // and serve `s-local-ok` as `live` + `sendReady=true` with recorded transport `reason`.
-        coord
-            .restore_sessions(RestoreSessionSubscriptionsParams {
-                ids: vec!["s-empty-fail".to_string(), "s-local-ok".to_string()],
-                reserved: Vec::new(),
-                current: Some("s-local-ok".to_string()),
-                history_start: None,
-                history_anchor_id: None,
-            })
-            .await
-            .expect("restore_sessions must not abort on single session failure");
-
-        let (empty_synced, _, _) = coord
-            .session_doc_and_roost_snapshot(&SessionId("s-empty-fail".to_string()))
-            .expect("empty failing session tracked");
-        assert!(!empty_synced);
-
-        let (ok_synced, ok_doc, _) = coord
-            .session_doc_and_roost_snapshot(&SessionId("s-local-ok".to_string()))
-            .expect("local session tracked");
-        assert!(ok_synced, "local history session must become synced");
-        assert!(
-            ok_doc
-                .as_ref()
-                .and_then(|d| d["history"].as_array())
-                .is_some_and(|a| !a.is_empty()),
-            "local doc history must be loaded via ReadMode::LocalOnly"
-        );
-
-        let mut saw_local_live = false;
-        while let Ok(ev) = rx.try_recv() {
-            if let ClientEventKind::Runtime { event_json } = ev.kind
-                && let Ok(val) = serde_json::from_str::<Value>(&event_json)
-                && val["method"] == "session"
-                && val["payload"]["sessionId"] == "s-local-ok"
-            {
-                let sess: Value =
-                    serde_json::from_str(val["payload"]["session"].as_str().expect("session json"))
-                        .expect("parse inner session");
-                if sess["status"] == "live" && sess["sendReady"] == Value::Bool(true) {
-                    assert!(
-                        sess["reason"]
-                            .as_str()
-                            .is_some_and(|r| r.contains("remote_transport_offline")),
-                        "expected transport error reason preserved, got {sess:?}"
-                    );
-                    saw_local_live = true;
-                }
-            }
-        }
-        assert!(
-            saw_local_live,
-            "expected s-local-ok to emit live + sendReady=true from local read"
-        );
-
-        coord.abort_all();
-        srv_task.abort();
-    }
-
-    #[tokio::test]
-    async fn ensure_workspace_rebinds_session_coordinator_to_promoted_namespace() {
-        use loro_repo_client::loro_repo_types::{
-            ClientEnvelope, ClientRequest, RpcResult, ServerMessage, TxId, decode_json_body,
-            encode_length_prefixed,
-        };
-        use loro_repo_client::{ClientOptions, FramedStreamTransport, NamespaceConfig, RepoClient};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
-
-        let (client_io, server_io) = duplex(256 * 1024);
-        let saw_remote_sync = Arc::new(AtomicBool::new(false));
-        let saw_remote_sync_srv = Arc::clone(&saw_remote_sync);
-        let srv_task = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server_io);
-            let mut len_buf = [0u8; 4];
-            while reader.read_exact(&mut len_buf).await.is_ok() {
-                let len = u32::from_be_bytes(len_buf) as usize;
-                let mut payload = vec![0u8; len];
-                if reader.read_exact(&mut payload).await.is_err() {
-                    break;
-                }
-                let Ok(env) = decode_json_body::<ClientEnvelope>(&payload) else {
-                    continue;
-                };
-                let data = match env.request {
-                    ClientRequest::SyncRooms { remote_id, .. } => {
-                        if remote_id.as_deref() == Some(DEFAULT_REMOTE_ID) {
-                            saw_remote_sync_srv.store(true, Ordering::SeqCst);
-                        }
-                        RpcResult::SyncReport {
-                            tx_id: TxId(0),
-                            pushed_frames: 0,
-                            pulled_frames: 0,
-                            blocked_rooms: 0,
-                        }
-                    }
-                    ClientRequest::DocRead { .. } | ClientRequest::RoostRead { .. } => {
-                        RpcResult::DocSnapshot {
-                            tx_id: TxId(0),
-                            room_tx_id: TxId(0),
-                            value: serde_json::from_value(serde_json::json!({ "history": [] }))
-                                .expect("wv"),
-                        }
-                    }
-                    _ => RpcResult::Ack {
-                        tx_id: TxId(0),
-                        room_tx_id: TxId(0),
-                    },
-                };
-                let msg = ServerMessage::Ok {
-                    req_id: env.req_id,
-                    data,
-                };
-                if let Ok(frame) = encode_length_prefixed(&msg) {
-                    drop(writer.write_all(&frame).await);
-                }
-            }
-        });
-
-        let repo_client = RepoClient::new(
-            Box::new(FramedStreamTransport::new(client_io)),
-            ClientOptions::default(),
-        );
-        let clock: Arc<dyn ClockPort> = Arc::new(lody_ports::VirtualClock::new(1_000));
-        let bus = Arc::new(ClientEventBus::new(Arc::clone(&clock), 16));
-        let hub = SessionSyncHub::new(clock, bus);
-        let ws = WorkspaceId("ws-promote-sess".to_string());
-        let sid = SessionId("s-promote".to_string());
-
-        let offline_ns = repo_client.namespace(
-            &ws.0,
-            NamespaceConfig {
-                remote_id: None,
-                ..NamespaceConfig::default()
-            },
-        );
-        let coord = hub.ensure_workspace(&ws, offline_ns, None, false);
-        coord
-            .refresh_session(&sid, true, true)
-            .await
-            .expect("offline refresh");
-        assert!(!saw_remote_sync.load(Ordering::SeqCst));
-
-        let promoted_ns = repo_client.namespace(
-            &ws.0,
-            NamespaceConfig {
-                remote_id: Some(DEFAULT_REMOTE_ID.to_string()),
-                ..NamespaceConfig::default()
-            },
-        );
-        let promoted_coord = hub.ensure_workspace(&ws, promoted_ns, None, true);
-        assert!(Arc::ptr_eq(&coord, &promoted_coord));
-        promoted_coord
-            .refresh_session(&sid, true, true)
-            .await
-            .expect("promoted refresh");
-        assert!(
-            saw_remote_sync.load(Ordering::SeqCst),
-            "promoted session coordinator must switch to promoted_ns and sync remote"
-        );
-
-        hub.stop_all();
-        srv_task.abort();
-    }
-}
+#[cfg(test)]
+#[path = "session_sync_r1_tests.rs"]
+mod r1_tests;

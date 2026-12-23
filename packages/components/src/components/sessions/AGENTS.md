@@ -49,7 +49,7 @@ Read parent rules and linked context.
 ## [Browser and Managed Preview](../../../../../.agents/docs/sessions-browser.md)
 
 - Managed Preview accepts only agent LOOPBACK; everything else uses public-browser capability without iframe/system-browser/CLI/gateway fallback.
-- Approval never authorizes LAN previews; `fromPageContent` refuses private LAN (address bar only).
+- Approval never authorizes LAN previews; `fromPage` refuses private LAN (address bar only).
 - Preload one bounded frame after live confirmation; require atomic moves, no polling, and safe cleanup after takeover.
 - Static HTML uses `srcdoc` (`useManagedPreviewFrame`) or consented `local-html-preview.tsx`; never render partial text, and destroy static frames with their tab.
 - `PublicBrowserSurface` uses `observeBlockingOverlay(..., { includeMenus: true })` so native `WebContentsView` never covers popovers or menus; external links use `openExternalUrl`.
@@ -66,13 +66,14 @@ Read parent rules and linked context.
 - Every user management action uses `useSessionActions`; its shared guard checks current Repo metadata for every affected target before side effects, including contained/opened sessions.
 - `RenameSessionDialog` and `ParentConversationPickerHost` mount zero hooks or active-list
   subscriptions when closed (`target == null`). `RenameSessionDialog` keeps AI title
-  regeneration draft-only until explicit Save, treats unknown presence as non-offline,
-  and fences/cancels in-flight generation on edit, dismiss, or target switch.
+  regeneration draft-only until explicit Save, shares availability via `resolveSessionAiTitleAction`
+  (treating unknown presence as non-offline), and fences/cancels in-flight generation on edit, dismiss, or target switch.
   `ParentConversationPickerDialog` computes cycles over `allActiveSessionsAtom`, filters
   displayed candidates through `useVisibleSessionMetas` (never leaking private or read-only
   sessions), captures `useModalContainer()` for mobile Vaul drawers, and closes on runtime
   switch or unmount. `CurrentSessionRelationsChip` hides `Parent…` when `readOnly` is true.
 - Read-only sessions require authoritative root grants matching the current Meta machine. Mount only the independent reader, preserving preferences, Markdown and references. Never expose machine controls or management. [Boundary](../../../../../specs/session-access.md).
+- Read-only views preview pending `ask_question` prompts via `pending-permission-queue.tsx`, never `FloatingPermissionRequest`, `PermissionPrompt`, or `usePermissionResponse`.
 - Window-top history headers reuse the shared drag-region helper and exempt interactive controls, so workspace drag strips cannot cover their buttons.
 - Keep question drafts on navigation and IME Enter; show failures.
 - Markdown copy uses `buildConversationMarkdown`, not `buildReplayPromptFromHistory`:
@@ -80,9 +81,10 @@ Read parent rules and linked context.
   include the selected message regardless of ACP fork support.
 - Read ACP capabilities via `useResolvedMachineMeta()` and selectors via
   `useSessionAcpSelectorContext()`; never recompute options in the composer.
-- Rendering changes mostly belong in `../ai-gui/view.tsx`; conversation `VList`
-  is vertical-only; wide content owns its scroller.
-- Optimistic forks live in `optimisticForkRegistryAtom` (`use-optimistic-session-fork.ts`): wait on both `docReady` and `metaReady`, abort Send Gate on unmount, and mint fresh IDs on worktree-saga retries.
+- Rendering changes mostly belong in `../ai-gui/view.tsx`; the conversation
+  list is vertical-only; wide content owns its scroller.
+- Optimistic forks (`use-optimistic-session-fork.ts`) await `docReady` and `metaReady`, abort Send Gate on unmount, mint fresh IDs on worktree-saga retries, and retry sync errors without resending `session/fork`.
+- All quota surfaces (`SessionUsagePopover`, `AgentQuotaHoverCard`, Harness/Slash Hub rows) report unified `% used` copy, bar/ring fill, and strict `>` `QuotaTone` thresholds (`>75%` warning, `>90%` critical) via `lib/session-usage.ts` (`buildAgentQuotaDisplayWindows` never fabricates missing windows), never mixed remaining/left phrasing. Desktop strips show 5h/Weekly only with ample room or `<15%` remaining (`>85%` used); otherwise Context only.
 
 ## [Run config and Agent Roles](../../../../../.agents/docs/sessions-run-config.md)
 
@@ -110,10 +112,10 @@ Read parent rules and linked context.
 - Presence owns Working/Waiting UI, not `SessionMeta.status`, `lastRunningSeen`,
   or CLI dispatch pointers.
 - Only derived activity: dispatched-but-not-started; use durable turn time, stop at 30s.
-- No presence: queue behind unfinished turns; never relight Working.
+- Without presence, queue behind unfinished turns. Keep index-based Stop available. Never relight Working.
 - Busy composer without authoritative steer uses Queue.
-- Interrupt-and-send cancels with `{ interrupt: true }`, never the Stop identity:
-  Stop retains paused drafts; only explicit queue actions reissue them.
+- Offer Interrupt & Send (`interrupt: true`) for queue head or paused drafts regardless of Steer.
+  Preserve head ID. Reissue paused drafts only explicitly.
 - Uploads: [contract](../../../../../specs/composer-send-during-upload.md).
 
 ## [Composer info bar](../../../../../.agents/docs/sessions-info-bar.md)
@@ -141,11 +143,13 @@ preview admission, repository-action priority and workspace diff presentation.
 
 ## [File surfaces](../../../../../.agents/docs/sessions-file-surfaces.md)
 
-- Visible Changes lists fetch the complete Branch manifest on opening; hidden lists cancel paging, and file bodies load on demand.
+- Changes pages local v3 Branch lists and collects legacy manifests. Hidden
+  views cancel paging. Live totals require every root. Load bodies on demand.
+  Historical Turns skip watches and use on-demand reads when available.
 - File actions use `hooks/use-session-file-actions.ts` + `lib/session-file-actions.ts`;
   never duplicate capability checks or expose unavailable local-host actions.
-- A failed conversation file-link index must release its optional cache lease and
-  pause until the conversation is shown again, leaving Files/Changes free to recover.
+- After file-link indexing fails, release its cache lease until the conversation
+  reappears. Files and Changes retry independently.
 - Mobile Changes starts at the shared file list; exact file/comment links open diffs.
   Retain diffs on Back; preserve drafts/expansion/focus. Viewport-gate bodies,
   pause hidden reads and use shared parse Workers for multi-file cache misses.

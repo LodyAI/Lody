@@ -163,6 +163,8 @@ Control, probe and Loro data-plane requests require the private daemon token bef
 
 ## Native Repo (`native-repo*.ts`, `native-workspace-meta.ts`)
 
+- Only the room's engine owns the [Meta peer lease](../../../../.agents/docs/meta-peer-lease.md).
+  IPC clients never assign or reclaim that peer, including during host handoff.
 - The engine runs only in the separate host process. Daemon and desktop main each
   hold one `connectNativeRepo` connection for every observation and command; they
   never stop the host, and a missing host is relaunched by whichever side reconnects.
@@ -196,3 +198,4 @@ Control, probe and Loro data-plane requests require the private daemon token bef
   with `nativeLocalImportOptions` so they upload. Both keep Meta and fixed Flock
   rooms live; other first reads pull boundedly through `syncNativeColdRooms`.
 - Gate CLI native Today document ownership on `importsToday` (`native-workspace-meta.ts`) symmetrically with the renderer so CLI reads and writes never split `today-*` state across native and legacy engines.
+- `createNativeWorkspaceMeta` attributes Meta `changes` events (`by: 'local' | 'sync'`) through `LocalCommitTracker`, scoping `trackCommit` strictly to `flockBatchConditional` (never writer-wait or visibility delays). Reset `lastObservedTxId = -1` on both `invalidated` and `snapshot` events, and never store room-scoped `roomTxId` into `lastObservedTxId`.

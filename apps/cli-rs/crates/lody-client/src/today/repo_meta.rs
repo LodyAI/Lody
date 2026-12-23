@@ -36,7 +36,7 @@ where
 
 /// Persistent `:meta` Flock store for registered non-empty Today dates (`["e", docId]`, `["m", docId]`).
 pub struct RepoTodayMetaStore {
-    repo_client: Arc<RepoClient>,
+    repo_client: RwLock<Arc<RepoClient>>,
     runtime_handle: Handle,
     e2ee_engine: RwLock<Option<Arc<dyn ClientE2eeEngine>>>,
     remote_id: RwLock<Option<String>>,
@@ -46,12 +46,20 @@ pub struct RepoTodayMetaStore {
 impl RepoTodayMetaStore {
     pub fn new(repo_client: Arc<RepoClient>, runtime_handle: Handle) -> Self {
         Self {
-            repo_client,
+            repo_client: RwLock::new(repo_client),
             runtime_handle,
             e2ee_engine: RwLock::new(None),
             remote_id: RwLock::new(None),
             runtime: RwLock::new(None),
         }
+    }
+
+    pub fn attach_repo_client(&self, repo_client: Arc<RepoClient>) {
+        *self.repo_client.write() = repo_client;
+    }
+
+    fn current_repo_client(&self) -> Arc<RepoClient> {
+        Arc::clone(&self.repo_client.read())
     }
 
     pub fn attach_e2ee_engine(&self, engine: Option<Arc<dyn ClientE2eeEngine>>) {
@@ -88,15 +96,16 @@ impl RepoTodayMetaStore {
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
         let remote_id = self.effective_remote_id(&ws);
+        let repo_client = self.current_repo_client();
         let ns = crate::util::open_guarded_namespace_for_engine(
-            &self.repo_client,
+            &repo_client,
             e2ee.as_ref(),
             &ws,
             remote_id,
             false,
         )?;
         drop(ns.meta().read(ReadMode::LocalOnly).await);
-        let scan = scan_flock_room_all(&self.repo_client, &ws, RoomKey::meta()).await?;
+        let scan = scan_flock_room_all(&repo_client, &ws, RoomKey::meta()).await?;
         let prefix = get_today_doc_id_prefix(user_id);
         let mut deleted = BTreeSet::new();
         let mut dates = BTreeSet::new();
@@ -148,15 +157,16 @@ impl RepoTodayMetaStore {
         let ws = WorkspaceId(workspace_id.to_string());
         let e2ee = self.e2ee_engine.read().clone();
         let remote_id = self.effective_remote_id(&ws);
+        let repo_client = self.current_repo_client();
         let ns = crate::util::open_guarded_namespace_for_engine(
-            &self.repo_client,
+            &repo_client,
             e2ee.as_ref(),
             &ws,
             remote_id,
             false,
         )?;
         drop(ns.meta().read(ReadMode::LocalOnly).await);
-        let scan = scan_flock_room_all(&self.repo_client, &ws, RoomKey::meta()).await?;
+        let scan = scan_flock_room_all(&repo_client, &ws, RoomKey::meta()).await?;
         let mut has_m_user = false;
         let mut has_m_date = false;
         let mut has_e_true = false;
@@ -206,8 +216,9 @@ impl RepoTodayMetaStore {
         let e2ee = self.e2ee_engine.read().clone();
         let remote_id = self.effective_remote_id(&ws);
         let remote_for_sync = remote_id.clone();
+        let repo_client = self.current_repo_client();
         let ns = crate::util::open_guarded_namespace_for_engine(
-            &self.repo_client,
+            &repo_client,
             e2ee.as_ref(),
             &ws,
             remote_id,
@@ -327,7 +338,7 @@ impl TodayMetaPort for RepoTodayMetaStore {
 
 /// Session and member title resolver reading synced `{ws}:meta` Flock and runtime projection state.
 pub struct MetaSessionTitleResolver {
-    repo_client: Arc<RepoClient>,
+    repo_client: RwLock<Arc<RepoClient>>,
     runtime_handle: Handle,
     runtime: RwLock<Option<Weak<LodyClientRuntime>>>,
 }
@@ -335,10 +346,18 @@ pub struct MetaSessionTitleResolver {
 impl MetaSessionTitleResolver {
     pub fn new(repo_client: Arc<RepoClient>, runtime_handle: Handle) -> Self {
         Self {
-            repo_client,
+            repo_client: RwLock::new(repo_client),
             runtime_handle,
             runtime: RwLock::new(None),
         }
+    }
+
+    pub fn attach_repo_client(&self, repo_client: Arc<RepoClient>) {
+        *self.repo_client.write() = repo_client;
+    }
+
+    fn current_repo_client(&self) -> Arc<RepoClient> {
+        Arc::clone(&self.repo_client.read())
     }
 
     pub fn attach_runtime(&self, runtime: &Arc<LodyClientRuntime>) {
@@ -351,6 +370,7 @@ impl MetaSessionTitleResolver {
         session_id: &str,
     ) -> Option<String> {
         let ws = WorkspaceId(workspace_id.to_string());
+        let repo_client = self.current_repo_client();
         let e2ee = self
             .runtime
             .read()
@@ -358,7 +378,7 @@ impl MetaSessionTitleResolver {
             .and_then(Weak::upgrade)
             .map(|rt| Arc::clone(rt.e2ee_engine()));
         let cfg = match crate::util::open_guarded_namespace_for_engine(
-            &self.repo_client,
+            &repo_client,
             e2ee.as_ref(),
             &ws,
             None,
@@ -372,7 +392,7 @@ impl MetaSessionTitleResolver {
         };
         let ns = cfg;
         drop(ns.meta().read(ReadMode::LocalOnly).await);
-        let scan = match scan_flock_room_all(&self.repo_client, &ws, RoomKey::meta()).await {
+        let scan = match scan_flock_room_all(&repo_client, &ws, RoomKey::meta()).await {
             Ok(s) => s,
             Err(err) => {
                 drop(err);
@@ -416,6 +436,7 @@ impl MetaSessionTitleResolver {
         user_id: &str,
     ) -> Option<String> {
         let ws = WorkspaceId(workspace_id.to_string());
+        let repo_client = self.current_repo_client();
         let e2ee = self
             .runtime
             .read()
@@ -423,7 +444,7 @@ impl MetaSessionTitleResolver {
             .and_then(Weak::upgrade)
             .map(|rt| Arc::clone(rt.e2ee_engine()));
         let _ns = match crate::util::open_guarded_namespace_for_engine(
-            &self.repo_client,
+            &repo_client,
             e2ee.as_ref(),
             &ws,
             None,
@@ -435,19 +456,16 @@ impl MetaSessionTitleResolver {
                 return None;
             }
         };
-        let scan = match scan_flock_room_all(
-            &self.repo_client,
-            &ws,
-            RoomKey::flock(workspace_flock_id(&ws)),
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(err) => {
-                drop(err);
-                return None;
-            }
-        };
+        let scan =
+            match scan_flock_room_all(&repo_client, &ws, RoomKey::flock(workspace_flock_id(&ws)))
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    drop(err);
+                    return None;
+                }
+            };
         for (key, val) in scan.rows.values() {
             if (key.first().and_then(Value::as_str) == Some("member")
                 || key.first().and_then(Value::as_str) == Some("user"))

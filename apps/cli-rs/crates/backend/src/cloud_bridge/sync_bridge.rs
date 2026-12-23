@@ -1,3 +1,7 @@
+use super::auth_reload::{
+    InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
+    RecordUpgradePhaseHook, RemoteLifecycleState, RemoteRestartHook,
+};
 use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use serde_json::Value;
 
@@ -49,6 +53,9 @@ pub struct CloudSyncBridge {
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
+    in_memory_credentials: bool,
+    in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
 }
 
 impl CloudSyncBridge {
@@ -82,6 +89,55 @@ impl CloudSyncBridge {
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            in_memory_credentials: false,
+            in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
+        }))
+    }
+
+    /// Builds a [`CloudSyncBridge`] backed by in-memory credentials (for example supplied by
+    /// `DesktopHost`'s `host/auth-token` reverse RPC) so `credentials.json` is never written to
+    /// or read from disk.
+    pub fn from_in_memory_session(
+        env: CloudEnvConfig,
+        cfg: CloudSessionConfig,
+        fixed_profile: Option<lody_core::ServerProfile>,
+        data_dir: &Path,
+    ) -> PortResult<Arc<Self>> {
+        Self::from_in_memory_session_with_reloader(env, cfg, fixed_profile, data_dir, None)
+    }
+
+    /// Like [`Self::from_in_memory_session`], with an optional DesktopHost credential reloader
+    /// used by background auth reload instead of reading standalone CLI `credentials.json`.
+    pub fn from_in_memory_session_with_reloader(
+        env: CloudEnvConfig,
+        cfg: CloudSessionConfig,
+        fixed_profile: Option<lody_core::ServerProfile>,
+        data_dir: &Path,
+        reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    ) -> PortResult<Arc<Self>> {
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
+        let api_base_url = cfg.api_base_url.clone();
+        let convex_base_url = cfg.convex_base_url.clone();
+        let auth_base_url = cfg.auth_base_url.clone();
+        Ok(Arc::new(Self {
+            env,
+            cfg: Arc::new(RwLock::new(cfg)),
+            reload_lock: Arc::new(Mutex::new(())),
+            api_base_url,
+            convex_base_url,
+            auth_base_url,
+            fixed_profile,
+            data_dir: data_dir.to_path_buf(),
+            convex: Arc::new(RwLock::new(convex)),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(RwLock::new(None)),
+            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
+            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            in_memory_credentials: true,
+            in_memory_reloader: reloader,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }))
     }
 
@@ -115,7 +171,40 @@ impl CloudSyncBridge {
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            in_memory_credentials: false,
+            in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         })))
+    }
+
+    pub fn set_remote_lifecycle(
+        &self,
+        launch_mode: impl Into<String>,
+        on_restart: Option<RemoteRestartHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.launch_mode = launch_mode.into();
+        guard.on_restart = on_restart;
+    }
+
+    pub fn set_remote_upgrade_hook(
+        &self,
+        hook: Option<PrepareManagedUpgradeHook>,
+        cli_version: Option<String>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.prepare_upgrade = hook;
+        guard.cli_version = cli_version;
+    }
+
+    pub fn set_remote_upgrade_status_hooks(
+        &self,
+        read_status: Option<ReadDaemonUpdateStatusHook>,
+        record_phase: Option<RecordUpgradePhaseHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.read_upgrade_status = read_status;
+        guard.record_upgrade_phase = record_phase;
     }
 
     /// Attaches an [`E2eeWorkspaceAccessProvider`] so encrypted workspaces route CRDT + Roost `:sh:`
@@ -154,6 +243,9 @@ impl CloudSyncBridge {
     }
 
     fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
+        if self.in_memory_credentials {
+            return Ok(Some(self.cfg.read().clone()));
+        }
         let _guard = self.reload_lock.lock();
         let active_cfg = self.cfg.read().clone();
         let expectation = active_cfg.binding_expectation(
@@ -243,6 +335,17 @@ impl CloudSyncBridge {
 }
 
 impl RemoteSyncBridge for CloudSyncBridge {
+    fn code_collab_streams_auth(
+        &self,
+        writes_enabled: bool,
+    ) -> Option<Arc<dyn lody_ports::CodeCollabV3StreamsAuthPort>> {
+        super::code_collab_v3_streams::cloud_verifier(
+            Arc::clone(&self.convex),
+            Arc::clone(&self.auth_revoked),
+            writes_enabled,
+        )
+    }
+
     fn bootstrap_catalog(
         &self,
         data_dir: &Path,
@@ -354,6 +457,9 @@ impl RemoteSyncBridge for CloudSyncBridge {
             Some(self.env.clone()),
             self.fixed_profile.clone(),
             self.data_dir.clone(),
+            self.in_memory_credentials,
+            self.in_memory_reloader.clone(),
+            Arc::clone(&self.remote_lifecycle),
         );
         let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
         let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
@@ -448,10 +554,24 @@ impl CloudCoordinator {
             }
         };
 
+        let mut mounted_e2ee_devices: std::collections::BTreeMap<String, Option<[u8; 32]>> =
+            std::collections::BTreeMap::new();
         loop {
             let provider = self.e2ee_provider.read().clone();
             if let Some(provider) = provider {
                 let unlocked = provider.list_unlocked_e2ee_workspace_ids();
+                let next_devices: std::collections::BTreeMap<String, Option<[u8; 32]>> = unlocked
+                    .iter()
+                    .map(|ws_id| (ws_id.clone(), provider.workspace_device_id(ws_id)))
+                    .collect();
+                for (ws_id, prev_device_id) in &mounted_e2ee_devices {
+                    let current_device_id = next_devices.get(ws_id);
+                    if current_device_id.is_none() || current_device_id != Some(prev_device_id) {
+                        self.remove_workspace(ws_id);
+                    }
+                }
+                mounted_e2ee_devices = next_devices;
+
                 for ws_id in unlocked {
                     let existing = self.workspace_link_for(&ws_id);
                     if existing

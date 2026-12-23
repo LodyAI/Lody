@@ -1,3 +1,4 @@
+import type { ComponentType } from 'react';
 import type { TFunction } from 'i18next';
 import {
   describeMcpServer,
@@ -6,95 +7,147 @@ import {
   type LodyMachinePresenceResources,
   type McpServerId,
 } from '@lody/shared';
-import type { MentionCandidate, MentionCategorySources } from '@/components/mentions/mention-registry';
 import {
-  compareSlashMatchRanks,
-  normalizeSlashSearchTerm,
-  rankSlashMatch,
-  type SlashMatchRank,
-} from '@/lib/command-slash-search';
-import type { SlashHubScope } from '@/lib/slash-hub-trigger';
+  Bot,
+  Box,
+  Brain,
+  CircleSlash2,
+  Clock,
+  Cloud,
+  Ellipsis,
+  Folder,
+  Folders,
+  Gauge,
+  GitBranch,
+  Github,
+  Lightbulb,
+  Monitor,
+  Moon,
+  Paperclip,
+  Play,
+  Plug,
+  Power,
+  RefreshCw,
+  ScrollText,
+  Shield,
+  SlidersHorizontal,
+  Terminal,
+  User,
+  Zap,
+} from 'lucide-react';
+import type {
+  MentionCandidate,
+  MentionCategorySources,
+} from '@/components/mentions/mention-registry';
+import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
+import { summarizeMachineResources } from '@/components/shared/machine-resource-summary';
 import {
-  SLASH_HUB_WHATS_NEW_ENTRIES,
-  type SlashHubWhatsNewEntry,
-} from '@/lib/slash-hub-whats-new';
-import type { AgentQuotaSummary, QuotaTone } from '@/lib/session-usage';
-import {
+  canSleepCloudMachineDisplayState,
+  canWakeCloudMachineDisplayState,
+  formatCloudMachineDisplayStateLabel,
   formatCloudMachineDisplayStateShortLabel,
   formatCloudMachineShapeCompactLabel,
 } from '@/lib/cloud-machines';
-import { formatUsageSummaryLine } from '@/components/sessions/agent-quota-indicator';
+import {
+  cleanSlashSearchTerm,
+  compareSlashMatchRanks,
+  normalizeSlashSearchTerm,
+  rankSlashMatch,
+  scoreSlashFuzzy,
+  type SlashMatchRank,
+} from '@/lib/command-slash-search';
+import { GitLabIcon } from '@/lib/git-host-presentation';
+import {
+  buildAgentQuotaDisplayWindows,
+  formatUsageSummaryLine,
+  type AgentQuotaSummary,
+  type QuotaTone,
+} from '@/lib/session-usage';
+import type { SlashHubScope, StaticSlashHubScope } from '@/lib/slash-hub-trigger';
+import { getSlashHubUsageKey, type SlashHubUsageScores } from '@/lib/slash-hub-usage';
+import { buildSessionActionCatalog, type SessionActionCatalog } from './slash-hub-session-actions';
 import type {
   SlashHubAgentOption,
+  SlashHubCloudMachinePower,
   SlashHubController,
   SlashHubMachineOption,
+  SlashHubProjectOption,
   SlashHubRoleItem,
 } from './slash-hub-types';
 
-export type SlashHubItemIcon =
-  | 'sparkle'
-  | 'role'
-  | 'agent'
-  | 'model'
-  | 'reasoning'
-  | 'usage'
-  | 'machine'
-  | 'cloud'
-  | 'project'
-  | 'branch'
-  | 'permission'
-  | 'mcp'
-  | 'attach'
-  | 'plan'
-  | 'fast'
-  | 'schedule'
-  | 'prompt'
-  | 'command'
-  | 'refresh'
-  | 'config';
+export type SlashHubIconComponent = ComponentType<{
+  size?: number | string;
+  strokeWidth?: number | string;
+  'aria-hidden'?: boolean | 'true' | 'false';
+}>;
 
-export type SlashHubItemKind =
-  | 'scope'
-  | 'action'
-  | 'toggle'
-  | 'option'
-  | 'agent'
-  | 'machine'
-  | 'role'
-  | 'mcp-server'
-  | 'mcp-preset'
-  | 'prompt'
-  | 'command'
-  | 'whats-new-entry';
-
-export type SlashHubMenuItem = {
+type SlashHubMenuItemBase = {
   id: string;
-  kind: SlashHubItemKind;
   label: string;
   searchToken: string;
-  keywords?: string;
+  keywords?: string | readonly string[];
   description?: string;
+  searchDescription?: string;
   descriptionTone?: 'normal' | 'warning' | 'critical';
-  icon: SlashHubItemIcon;
-  iconEmoji?: string;
-  targetScope?: SlashHubScope;
   selected?: boolean;
   disabled?: boolean;
-  unreadDot?: boolean;
   trailingText?: string;
-  weeklyQuota?: { remainingPercent: number; tone: QuotaTone };
-  hasChevron?: boolean;
+  weeklyQuota?: { usedPercent: number; tone: QuotaTone };
   reserveCheckSlot?: boolean;
-  onExecute?: () => void;
-  isConfigMutation?: boolean;
-  keepOpenOnEnter?: boolean;
-  agentOption?: SlashHubAgentOption;
-  machineOption?: SlashHubMachineOption;
-  roleItem?: SlashHubRoleItem;
-  promptCandidate?: MentionCandidate;
-  commandSummary?: AcpCommandSummary;
-  whatsNewEntry?: SlashHubWhatsNewEntry;
 };
+
+type ExecutableBehavior =
+  | { disabled: true; onExecute?: undefined }
+  | { disabled?: false; onExecute: () => void };
+
+export type SlashHubMenuItem =
+  | (SlashHubMenuItemBase & {
+      kind: 'scope';
+      icon: SlashHubIconComponent;
+      targetScope: SlashHubScope;
+    })
+  | (SlashHubMenuItemBase &
+      ExecutableBehavior & {
+        kind: 'action';
+        icon: SlashHubIconComponent;
+        keepOpenOnEnter?: boolean;
+        isConfigMutation?: boolean;
+      })
+  | (SlashHubMenuItemBase & {
+      kind: 'info';
+      icon: SlashHubIconComponent;
+      disabled: true;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'role';
+      icon: SlashHubIconComponent;
+      iconEmoji?: string;
+      isConfigMutation: true;
+      roleItem: SlashHubRoleItem;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'agent';
+      isConfigMutation: true;
+      agentOption: SlashHubAgentOption;
+      onExecute: () => void;
+    })
+  | (SlashHubMenuItemBase &
+      ExecutableBehavior & {
+        kind: 'machine';
+        icon: SlashHubIconComponent;
+        isConfigMutation: true;
+        machineOption: SlashHubMachineOption;
+      })
+  | (SlashHubMenuItemBase & {
+      kind: 'prompt';
+      icon: SlashHubIconComponent;
+      promptCandidate: MentionCandidate;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'command';
+      icon: SlashHubIconComponent;
+      commandSummary: AcpCommandSummary;
+    });
 
 export type SlashHubViewResult = {
   scope: SlashHubScope | null;
@@ -104,6 +157,21 @@ export type SlashHubViewResult = {
   topMatchTier: number | null;
 };
 
+function resolveProjectOptionIcon(kind: SlashHubProjectOption['kind']): SlashHubIconComponent {
+  switch (kind) {
+    case 'github':
+      return Github;
+    case 'gitlab':
+      return GitLabIcon;
+    case 'group':
+      return Folders;
+    case 'none':
+      return CircleSlash2;
+    case 'local':
+      return Folder;
+  }
+}
+
 function formatCompactMachineHeaderResources(
   machineName: string | null | undefined,
   resources: LodyMachinePresenceResources | null | undefined,
@@ -112,19 +180,15 @@ function formatCompactMachineHeaderResources(
   const parts: string[] = [];
   if (machineName) parts.push(machineName);
   if (resources) {
-    const cpuCores = Math.max(1, Math.round(resources.cc));
-    const cpuPct = Math.round(
-      Math.min(100, Math.max(0, (Math.max(0, resources.cp) / (cpuCores * 100)) * 100))
-    );
-    parts.push(`CPU ${cpuPct}%`);
+    const summary = summarizeMachineResources(resources);
+    parts.push(`CPU ${summary.cpuPct}%`);
     if (resources.mt > 0) {
-      const usedG = (Math.max(0, resources.mu) / 10).toFixed(1).replace(/\.0$/, '');
-      const totalG = (Math.max(0, resources.mt) / 10).toFixed(1).replace(/\.0$/, '');
-      parts.push(`RAM ${usedG}/${totalG}G`);
+      parts.push(`RAM ${summary.memText}`);
     }
-    if (typeof resources.df === 'number' && typeof resources.dt === 'number' && resources.dt > 0) {
-      const freeG = Math.round(Math.max(0, resources.df) / 10);
-      parts.push(`Disk ${freeG}G ${t('chat.machineSelector.diskFreeSuffix', 'free')}`);
+    if (summary.disk) {
+      parts.push(
+        `Disk ${summary.disk.freeText} ${t('chat.machineSelector.diskFreeSuffix', 'free')}`
+      );
     }
   }
   return parts.length > 0 ? parts.join(' · ') : null;
@@ -140,12 +204,9 @@ function formatMachineRowDesc(
       tone: 'normal',
     };
   }
-  const resources = machine.resources;
-  if (resources) {
-    const cpuCores = Math.max(1, Math.round(resources.cc));
-    const cpuRatio = Math.max(0, resources.cp) / (cpuCores * 100);
-    const memRatio = resources.mt > 0 ? resources.mu / resources.mt : 0;
-    if (cpuRatio >= 0.85 || memRatio >= 0.85) {
+  if (machine.resources) {
+    const summary = summarizeMachineResources(machine.resources);
+    if (summary.cpuTone !== 'normal' || summary.memTone !== 'normal') {
       return {
         text: t('slashHub.machine.highLoad', 'High load'),
         tone: 'warning',
@@ -173,13 +234,13 @@ function formatAgentRowDesc(
   if (weekly) {
     if (weekly.tone === 'critical') {
       return {
-        text: t('slashHub.agent.lowWeeklyQuota', 'Low weekly quota'),
+        text: t('slashHub.agent.lowWeeklyQuota', 'Near weekly limit'),
         tone: 'critical',
       };
     }
     if (weekly.tone === 'warning') {
       return {
-        text: t('slashHub.agent.runningLow', 'Running low'),
+        text: t('slashHub.agent.runningLow', 'High weekly usage'),
         tone: 'warning',
       };
     }
@@ -188,10 +249,7 @@ function formatAgentRowDesc(
   return { text: plan ?? undefined, tone: 'normal' };
 }
 
-function formatMcpSummaryDesc(
-  mcp: NonNullable<SlashHubController['mcp']>,
-  t: TFunction
-): string {
+function formatMcpSummaryDesc(mcp: NonNullable<SlashHubController['mcp']>, t: TFunction): string {
   if (mcp.followDefault?.active) {
     return mcp.followDefault.detail
       ? `${t('slashHub.mcp.followDefault', 'Follow default')} · ${mcp.followDefault.detail}`
@@ -201,11 +259,15 @@ function formatMcpSummaryDesc(
     return t('slashHub.mcp.disabledAll', 'All disabled');
   }
   const count = mcp.selectedIds.filter((id) => mcp.servers.some((s) => s.id === id)).length;
-  if (count === 0) return t('session.mcp.loadNone', 'No servers enabled');
-  return t('slashHub.mcp.enabledCount', '{{count}} servers enabled', { count });
+  if (count === 0) return t('session.mcp.selectedNone', 'No MCP servers selected');
+  return t('session.mcp.selectedCount', '{{count}} selected', { count });
 }
 
-function buildRoleMenuItem(item: SlashHubRoleItem, controller: SlashHubController, t: TFunction): SlashHubMenuItem {
+function buildRoleMenuItem(
+  item: SlashHubRoleItem,
+  controller: SlashHubController,
+  t: TFunction
+): SlashHubMenuItem {
   const descParts: string[] = [];
   if (item.selectable) {
     if (item.modelLabel) descParts.push(item.modelLabel);
@@ -228,19 +290,18 @@ function buildRoleMenuItem(item: SlashHubRoleItem, controller: SlashHubControlle
     kind: 'role',
     label: item.role.name,
     searchToken: item.role.name,
-    keywords: [item.agentConfig?.name, item.modelLabel, item.machineName].filter(Boolean).join(' '),
+    keywords: [item.agentConfig?.name, item.modelLabel, item.machineName].filter(
+      (entry): entry is string => Boolean(entry)
+    ),
     description: descParts.join(' · '),
-    icon: 'role',
+    icon: User,
     iconEmoji: getAgentRoleEmoji(item.role),
     selected: activeRoleId === item.role.id && item.machineId === controller.currentMachineId,
     disabled: !item.selectable,
-    weeklyQuota: weekly
-      ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
-      : undefined,
+    weeklyQuota: weekly ? { usedPercent: weekly.usedPercent, tone: weekly.tone } : undefined,
     trailingText: !item.selectable ? '—' : undefined,
     isConfigMutation: true,
     roleItem: item,
-    onExecute: item.selectable ? () => void controller.roles?.onSelectRole(item) : undefined,
   };
 }
 
@@ -251,7 +312,7 @@ function buildPromptMenuItem(candidate: MentionCandidate): SlashHubMenuItem {
     label: candidate.title,
     searchToken: candidate.label,
     description: candidate.hint,
-    icon: 'prompt',
+    icon: ScrollText,
     disabled: candidate.disabled,
     promptCandidate: candidate,
   };
@@ -265,7 +326,7 @@ function buildCommandMenuItem(cmd: AcpCommandSummary): SlashHubMenuItem {
     label: `/${token}`,
     searchToken: token,
     description: cmd.description ?? undefined,
-    icon: 'command',
+    icon: Terminal,
     commandSummary: cmd,
   };
 }
@@ -278,72 +339,829 @@ function getPromptCandidates(
   return source.getCandidates(term, 50);
 }
 
-export function buildSlashHubRootItems({
+function rankKeywordCandidate(
+  rawCandidate: string,
+  rawQuery: string,
+  normalizedTerm: string
+): SlashMatchRank | null {
+  const candidate = rawCandidate.trim();
+  if (!candidate) return null;
+  const lower = candidate.toLowerCase();
+  const extraLength = lower.length - normalizedTerm.length;
+  if (lower === normalizedTerm) {
+    const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+    return {
+      tier: 1,
+      field: 1,
+      position: 0,
+      gaps: 0,
+      extraLength: 0,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
+  }
+  if (lower.startsWith(normalizedTerm)) {
+    const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+    return {
+      tier: 2,
+      field: 1,
+      position: 0,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
+  }
+  const idx = lower.indexOf(normalizedTerm);
+  if (idx !== -1) {
+    const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+    return {
+      tier: 3,
+      field: 1,
+      position: idx,
+      gaps: 0,
+      extraLength,
+      fuzzyScore: fuzzy?.fuzzyScore ?? 0,
+    };
+  }
+  const fuzzy = scoreSlashFuzzy(candidate, rawQuery, normalizedTerm);
+  return fuzzy ? { tier: 4, field: 1, ...fuzzy, extraLength } : null;
+}
+
+function rankKeywordAliases(
+  keywords: string | readonly string[],
+  rawTerm: string
+): SlashMatchRank | null {
+  const rawQuery = cleanSlashSearchTerm(rawTerm);
+  const term = rawQuery.toLowerCase();
+  if (!term) return null;
+  let best: SlashMatchRank | null = null;
+  const consider = (candidate: string) => {
+    const rank = rankKeywordCandidate(candidate, rawQuery, term);
+    if (rank && (!best || compareSlashMatchRanks(rank, best) < 0)) {
+      best = rank;
+    }
+  };
+  if (typeof keywords === 'string') {
+    for (const token of keywords.split(/\s+/)) {
+      consider(token);
+    }
+  } else {
+    for (const phrase of keywords) {
+      const trimmed = phrase.trim();
+      if (!trimmed) continue;
+      consider(trimmed);
+      if (/\s/.test(trimmed)) {
+        for (const token of trimmed.split(/\s+/)) {
+          consider(token);
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function rankMenuItem(item: SlashHubMenuItem, rawQuery: string): SlashMatchRank | null {
+  const base = rankSlashMatch(
+    {
+      token: item.searchToken,
+      name: item.label,
+      description: item.description,
+    },
+    rawQuery
+  );
+  const keywordRank = item.keywords ? rankKeywordAliases(item.keywords, rawQuery) : null;
+  if (!base) return keywordRank;
+  if (!keywordRank) return base;
+  return compareSlashMatchRanks(base, keywordRank) <= 0 ? base : keywordRank;
+}
+
+/**
+ * Pick frequency reorders rows only within one match tier, so the strict tier
+ * order of `rankSlashMatch` (exact, prefix, word prefix, substring, fuzzy,
+ * description) still holds. Among exact matches an ACP command leads however
+ * often a same-named local item is picked: a typed `/status` stays the agent's.
+ */
+function compareRanksWithUsage(
+  a: { item: SlashHubMenuItem; rank: SlashMatchRank },
+  b: { item: SlashHubMenuItem; rank: SlashMatchRank },
+  usageScores: SlashHubUsageScores | undefined
+): number {
+  if (a.rank.tier !== b.rank.tier) return a.rank.tier - b.rank.tier;
+  if (a.rank.tier === 0) {
+    const commandOrder = Number(b.item.kind === 'command') - Number(a.item.kind === 'command');
+    if (commandOrder !== 0) return commandOrder;
+  }
+  if (usageScores) {
+    const usageOrder =
+      (usageScores.get(getSlashHubUsageKey(b.item.id)) ?? 0) -
+      (usageScores.get(getSlashHubUsageKey(a.item.id)) ?? 0);
+    if (usageOrder !== 0) return usageOrder;
+  }
+  return compareSlashMatchRanks(a.rank, b.rank);
+}
+
+function filterAndRankItems(
+  items: readonly SlashHubMenuItem[],
+  rawQuery: string,
+  options?: { disabledLast?: 'always' | 'on-search'; usageScores?: SlashHubUsageScores }
+): SlashHubMenuItem[] {
+  const disabledLast = options?.disabledLast;
+  const term = normalizeSlashSearchTerm(rawQuery);
+  if (!term) {
+    return disabledLast === 'always'
+      ? [...items].sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)))
+      : [...items];
+  }
+  return items
+    .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, rawQuery) }))
+    .filter(
+      (entry): entry is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } =>
+        entry.rank !== null
+    )
+    .sort((a, b) => {
+      if (disabledLast) {
+        const disabledOrder = Number(Boolean(a.item.disabled)) - Number(Boolean(b.item.disabled));
+        if (disabledOrder !== 0) return disabledOrder;
+      }
+      return compareRanksWithUsage(a, b, options?.usageScores) || a.idx - b.idx;
+    })
+    .map((entry) => entry.item);
+}
+
+function buildScopeView(
+  scope: SlashHubScope,
+  title: string,
+  rawItems: readonly SlashHubMenuItem[],
+  rawQuery: string,
+  options?: {
+    headerRight?: string | null;
+    disabledLast?: 'always' | 'on-search';
+    skipFilter?: boolean;
+    usageScores?: SlashHubUsageScores;
+  }
+): SlashHubViewResult {
+  const items = options?.skipFilter
+    ? [...rawItems]
+    : filterAndRankItems(rawItems, rawQuery, {
+        disabledLast: options?.disabledLast,
+        usageScores: options?.usageScores,
+      });
+  return {
+    scope,
+    title,
+    ...(options?.headerRight !== undefined ? { headerRight: options.headerRight } : {}),
+    items,
+    topMatchTier: items.some((item) => !item.disabled) ? 0 : null,
+  };
+}
+
+function buildAcpSelectOptionItems({
+  idPrefix,
+  icon,
+  options,
+  currentValue,
+  locked = false,
+  includeDescriptionAsKeywords = false,
+  onSelect,
+}: {
+  idPrefix: string;
+  icon: SlashHubIconComponent;
+  options: readonly AcpSessionSelectOption[];
+  currentValue: string | null;
+  locked?: boolean;
+  includeDescriptionAsKeywords?: boolean;
+  onSelect: (value: string) => void;
+}): SlashHubMenuItem[] {
+  return options.map((opt) => {
+    const common = {
+      id: `${idPrefix}:${opt.value}`,
+      kind: 'action' as const,
+      label: opt.label,
+      searchToken: opt.value,
+      keywords: includeDescriptionAsKeywords ? opt.description : undefined,
+      description: opt.description,
+      icon,
+      selected: opt.value === currentValue,
+      reserveCheckSlot: true,
+      isConfigMutation: true,
+    };
+    if (locked || opt.disabled) {
+      return { ...common, disabled: true };
+    }
+    return { ...common, onExecute: () => onSelect(opt.value) };
+  });
+}
+
+export function buildCloudMachinePowerItems(
+  cloudMachine: SlashHubCloudMachinePower,
+  t: TFunction
+): SlashHubMenuItem[] {
+  const { displayState, lifecycleState, machineName, onWake } = cloudMachine;
+  const stateLabel = formatCloudMachineDisplayStateLabel(displayState, t);
+
+  const canWakeNow = canWakeCloudMachineDisplayState(displayState, lifecycleState);
+  const wakeDisabledReason = canWakeNow
+    ? undefined
+    : displayState === 'awake'
+      ? t('slashHub.cloudMachine.alreadyRunning', 'Already running')
+      : stateLabel;
+
+  const isActivePower = canSleepCloudMachineDisplayState(displayState, lifecycleState);
+  const sleepDisabledReason = !isActivePower
+    ? displayState === 'asleep'
+      ? t('slashHub.cloudMachine.alreadySleeping', 'Already sleeping')
+      : stateLabel
+    : !cloudMachine.canSleep
+      ? t(
+          'cloudMachines.errors.notAuthorized',
+          'Only workspace admins can perform this cloud machine action.'
+        )
+      : undefined;
+
+  const wakeCommon = {
+    id: 'cloud:wake',
+    kind: 'action' as const,
+    label: t('slashHub.cloudMachine.wake', 'Wake cloud machine'),
+    searchToken: 'wake',
+    keywords: [
+      ...'start boot resume power cloud machine wake 唤醒 启动 开机 huanxing qidong kaiji'.split(
+        ' '
+      ),
+      machineName,
+    ],
+    description:
+      wakeDisabledReason ??
+      t('slashHub.cloudMachine.wakeDesc', 'Start {{machine}} now', { machine: machineName }),
+    icon: Play,
+  };
+
+  const sleepCommon = {
+    id: 'cloud:sleep',
+    kind: 'action' as const,
+    label: t('slashHub.cloudMachine.sleep', 'Sleep cloud machine'),
+    searchToken: 'sleep',
+    keywords: [
+      ...'pause suspend sleep power cloud machine 休眠 暂停 挂起 xiumian zanting'.split(' '),
+      machineName,
+    ],
+    description:
+      sleepDisabledReason ??
+      t('slashHub.cloudMachine.sleepDesc', 'Pause {{machine}} (disk preserved, auto-wakes)', {
+        machine: machineName,
+      }),
+    icon: Moon,
+  };
+
+  const stopCommon = {
+    id: 'cloud:stop',
+    kind: 'action' as const,
+    label: t('slashHub.cloudMachine.stop', 'Shut down cloud machine'),
+    searchToken: 'shutdown',
+    keywords: [
+      ...'stop shutdown power off halt cloud machine 关机 停止 关闭 guanji tingzhi'.split(' '),
+      machineName,
+    ],
+    description:
+      sleepDisabledReason ??
+      t('slashHub.cloudMachine.stopDesc', 'Stop {{machine}} compute instance (disk preserved)', {
+        machine: machineName,
+      }),
+    icon: Power,
+  };
+
+  const canExecuteSleep = !sleepDisabledReason && cloudMachine.canSleep;
+  return [
+    canWakeNow
+      ? { ...wakeCommon, onExecute: () => void onWake() }
+      : { ...wakeCommon, disabled: true },
+    canExecuteSleep
+      ? { ...sleepCommon, onExecute: () => void cloudMachine.onSleep() }
+      : { ...sleepCommon, disabled: true },
+    canExecuteSleep
+      ? { ...stopCommon, onExecute: () => void cloudMachine.onSleep() }
+      : { ...stopCommon, disabled: true },
+  ];
+}
+
+type ScopeResolverContext = {
+  controller: SlashHubController;
+  availableCommands?: readonly AcpCommandSummary[];
+  promptShortcutSource?: MentionCategorySources['promptShortcut'];
+  hasBodyText: boolean;
+  term: string;
+  rawQuery: string;
+  sessionCatalog: SessionActionCatalog | null;
+  t: TFunction;
+};
+
+type ScopeResolver = {
+  title: (ctx: ScopeResolverContext) => string;
+  headerRight?: (ctx: ScopeResolverContext) => string | null | undefined;
+  disabledLast?: 'always' | 'on-search';
+  skipFilter?: boolean;
+  onEnter?: (controller: SlashHubController) => void;
+  rootValueSearch?: {
+    label: (ctx: ScopeResolverContext) => string;
+    enabled?: (ctx: ScopeResolverContext) => boolean;
+  };
+  getItems: (ctx: ScopeResolverContext) => SlashHubMenuItem[];
+};
+
+const SCOPE_RESOLVERS: Record<StaticSlashHubScope, ScopeResolver> = {
+  role: {
+    title: ({ t }) => t('slashHub.root.role', 'Role'),
+    headerRight: ({ t }) => t('slashHub.role.headerHint', 'Enter to switch · ⌥Enter to @mention'),
+    disabledLast: 'always',
+    getItems: ({ controller, t }) =>
+      (controller.roles?.items ?? []).map((roleItem) => buildRoleMenuItem(roleItem, controller, t)),
+  },
+  agent: {
+    title: ({ t }) => t('slashHub.root.agent', 'Agent'),
+    headerRight: ({ controller, t }) =>
+      formatCompactMachineHeaderResources(
+        controller.currentMachineName,
+        controller.currentMachineResources,
+        t
+      ),
+    rootValueSearch: {
+      label: ({ t }) => t('slashHub.root.agent', 'Agent'),
+      enabled: ({ controller }) => Boolean(controller.agent && !controller.agent.locked),
+    },
+    getItems: ({ controller, t }) => {
+      const opts = controller.agent?.options ?? [];
+      const reserveCheckSlot =
+        opts.some((opt) => opt.quotaSummary?.weekly != null) || opts.some((opt) => opt.selected);
+      return opts.map((opt) => {
+        const desc = formatAgentRowDesc(opt, t);
+        const weekly = opt.quotaSummary?.weekly;
+        return {
+          id: `agent:${opt.config.id}:${opt.config.machineId}`,
+          kind: 'agent',
+          label: opt.config.name,
+          searchToken: opt.config.name,
+          keywords: `${opt.config.agentType} ${opt.config.cliType}`,
+          description: desc.text,
+          descriptionTone: desc.tone,
+          selected: opt.selected,
+          reserveCheckSlot,
+          weeklyQuota: weekly ? { usedPercent: weekly.usedPercent, tone: weekly.tone } : undefined,
+          isConfigMutation: true,
+          agentOption: opt,
+          onExecute: () =>
+            controller.agent?.onSelect({
+              agentId: opt.config.id,
+              machineId: opt.config.machineId,
+            }),
+        };
+      });
+    },
+  },
+  machine: {
+    title: ({ t }) => t('slashHub.root.machine', 'Machine'),
+    disabledLast: 'always',
+    headerRight: ({ controller, t }) => {
+      const opts = controller.surface === 'new-chat' ? (controller.machines?.options ?? []) : [];
+      const onlineCount = opts.filter((m) => m.online).length;
+      const offlineCount = opts.length - onlineCount;
+      return offlineCount > 0
+        ? t('slashHub.machine.onlineOfflineCount', '{{online}} online · {{offline}} offline', {
+            online: onlineCount,
+            offline: offlineCount,
+          })
+        : t('slashHub.machine.onlineCount', '{{online}} online', { online: onlineCount });
+    },
+    rootValueSearch: {
+      label: ({ t }) => t('slashHub.root.machine', 'Machine'),
+      enabled: ({ controller }) =>
+        controller.surface === 'new-chat' && Boolean(controller.machines),
+    },
+    getItems: ({ controller, t }) => {
+      const opts = controller.surface === 'new-chat' ? (controller.machines?.options ?? []) : [];
+      return opts.map((m) => {
+        const desc = formatMachineRowDesc(m, t);
+        const common = {
+          id: `machine:${m.id}`,
+          kind: 'machine' as const,
+          label: m.name,
+          searchToken: m.name,
+          keywords: m.isLocal ? 'local' : m.cloud ? 'cloud' : '',
+          description: desc.text,
+          descriptionTone: desc.tone,
+          icon: m.cloud ? Cloud : Monitor,
+          selected: m.selected,
+          reserveCheckSlot: true,
+          isConfigMutation: true as const,
+          machineOption: m,
+        };
+        if (!m.online || controller.surface !== 'new-chat') {
+          return { ...common, disabled: true };
+        }
+        return { ...common, onExecute: () => controller.machines?.onSelect(m.id) };
+      });
+    },
+  },
+  model: {
+    title: ({ t }) => t('slashHub.root.model', 'Model'),
+    rootValueSearch: {
+      label: ({ t }) => t('slashHub.root.model', 'Model'),
+      enabled: ({ controller }) => Boolean(controller.model),
+    },
+    getItems: ({ controller }) =>
+      buildAcpSelectOptionItems({
+        idPrefix: 'model',
+        icon: Box,
+        options: controller.model?.options ?? [],
+        currentValue: controller.model?.currentId ?? null,
+        includeDescriptionAsKeywords: true,
+        onSelect: (value) => controller.model?.onSelect(value),
+      }),
+  },
+  reasoning: {
+    title: ({ controller, t }) =>
+      controller.reasoning?.label ?? t('slashHub.root.reasoning', 'Reasoning'),
+    rootValueSearch: {
+      label: ({ controller, t }) =>
+        controller.reasoning?.label ?? t('slashHub.root.reasoning', 'Reasoning'),
+      enabled: ({ controller }) => Boolean(controller.reasoning),
+    },
+    getItems: ({ controller }) =>
+      buildAcpSelectOptionItems({
+        idPrefix: 'reasoning',
+        icon: Brain,
+        options: controller.reasoning?.options ?? [],
+        currentValue: controller.reasoning?.currentValue ?? null,
+        onSelect: (value) => controller.reasoning?.onSelect(value),
+      }),
+  },
+  project: {
+    title: ({ t }) => t('slashHub.root.project', 'Project'),
+    rootValueSearch: {
+      label: ({ t }) => t('slashHub.root.project', 'Project'),
+      enabled: ({ controller }) => controller.surface === 'new-chat' && Boolean(controller.project),
+    },
+    getItems: ({ controller }) => {
+      if (controller.surface !== 'new-chat' || !controller.project) return [];
+      const onSelect = controller.project.onSelect;
+      return controller.project.options.map((opt) => ({
+        id: `project:${opt.id}`,
+        kind: 'action',
+        label: opt.label,
+        searchToken: opt.label,
+        keywords: [
+          opt.detail,
+          opt.kind === 'github' ? 'github' : opt.kind === 'gitlab' ? 'gitlab' : undefined,
+        ].filter((entry): entry is string => Boolean(entry)),
+        description: opt.detail,
+        icon: resolveProjectOptionIcon(opt.kind),
+        selected: opt.selected,
+        reserveCheckSlot: true,
+        isConfigMutation: true,
+        onExecute: () => onSelect(opt.id),
+      }));
+    },
+  },
+  branch: {
+    title: ({ t }) => t('slashHub.root.branch', 'Branch'),
+    rootValueSearch: {
+      label: ({ t }) => t('slashHub.root.branch', 'Branch'),
+      enabled: ({ controller }) => controller.surface === 'new-chat' && Boolean(controller.branch),
+    },
+    getItems: ({ controller }) => {
+      if (controller.surface !== 'new-chat' || !controller.branch) return [];
+      const onSelect = controller.branch.onSelect;
+      return controller.branch.options.map((opt) => ({
+        id: `branch:${opt.name}`,
+        kind: 'action',
+        label: opt.name,
+        searchToken: opt.name,
+        description: opt.detail,
+        icon: GitBranch,
+        selected: opt.selected,
+        reserveCheckSlot: true,
+        isConfigMutation: true,
+        onExecute: () => onSelect(opt.name),
+      }));
+    },
+  },
+  permission: {
+    title: ({ t }) => t('slashHub.root.permission', 'Permission'),
+    rootValueSearch: {
+      label: ({ t }) => t('slashHub.root.permission', 'Permission'),
+      enabled: ({ controller }) =>
+        Boolean(controller.permission && !controller.permission.lockedByRole),
+    },
+    getItems: ({ controller }) =>
+      buildAcpSelectOptionItems({
+        idPrefix: 'permission',
+        icon: Shield,
+        options: controller.permission?.options ?? [],
+        currentValue: controller.permission?.currentValue ?? null,
+        locked: Boolean(controller.permission?.lockedByRole),
+        onSelect: (value) => controller.permission?.onSelect(value),
+      }),
+  },
+  usage: {
+    title: ({ t }) => t('slashHub.root.usage', 'Usage'),
+    headerRight: ({ controller }) => {
+      const summary = controller.usage?.summary ?? null;
+      return summary?.planName ?? (summary?.isGemini ? 'Gemini' : null);
+    },
+    skipFilter: true,
+    onEnter: (controller) => {
+      void controller.usage?.onRefresh?.();
+    },
+    getItems: ({ controller, t }) => {
+      const summary: AgentQuotaSummary | null = controller.usage?.summary ?? null;
+      const items: SlashHubMenuItem[] = [];
+      if (controller.usage?.onRefresh) {
+        const onRefresh = controller.usage.onRefresh;
+        items.push({
+          id: 'usage:refresh',
+          kind: 'action',
+          label: t('slashHub.usage.refresh', 'Refresh quota'),
+          searchToken: 'refresh',
+          description: t('slashHub.usage.refreshDesc', 'Fetch latest usage from provider'),
+          icon: RefreshCw,
+          keepOpenOnEnter: true,
+          onExecute: () => void onRefresh(),
+        });
+      }
+      if (controller.usage?.contextUsedPercent != null) {
+        items.push({
+          id: 'usage:context',
+          kind: 'info',
+          label: t('sessions.usage.context', 'Context'),
+          searchToken: 'context',
+          description: t('sessions.usage.usedPercent', '{{percent}}% used', {
+            percent: Math.round(controller.usage.contextUsedPercent),
+          }),
+          icon: Gauge,
+          disabled: true,
+        });
+      }
+      if (summary) {
+        for (const row of buildAgentQuotaDisplayWindows(summary, t)) {
+          items.push({
+            id: `usage:${row.key}`,
+            kind: 'info',
+            label: row.label,
+            searchToken: row.searchToken,
+            description: t('sessions.usage.usedPercent', '{{percent}}% used', {
+              percent: Math.round(row.window.usedPercent),
+            }),
+            descriptionTone: row.window.tone,
+            icon: Gauge,
+            weeklyQuota: {
+              usedPercent: row.window.usedPercent,
+              tone: row.window.tone,
+            },
+            disabled: true,
+          });
+        }
+      }
+      return items;
+    },
+  },
+  'session-actions': {
+    title: ({ t }) => t('slashHub.root.sessionActions', 'Conversation actions'),
+    disabledLast: 'on-search',
+    getItems: ({ sessionCatalog, term }) =>
+      sessionCatalog ? (term ? sessionCatalog.searchableItems : sessionCatalog.menuItems) : [],
+  },
+  fork: {
+    title: ({ t }) => t('sessions.forkSession', 'Fork session'),
+    onEnter: (controller) => {
+      if (
+        controller.surface === 'session' &&
+        controller.sessionActions &&
+        !controller.sessionActions.isArchived
+      ) {
+        controller.sessionActions.fork?.onPrepare?.();
+      }
+    },
+    getItems: ({ sessionCatalog }) => sessionCatalog?.byScope.fork ?? [],
+  },
+  automation: {
+    title: ({ t }) => t('sessions.continuation.tweaks.title', '自动化设置'),
+    getItems: ({ sessionCatalog }) => sessionCatalog?.byScope.automation ?? [],
+  },
+  share: {
+    title: ({ t }) => t('sharing.manager.title', 'Share'),
+    getItems: ({ sessionCatalog }) => sessionCatalog?.byScope.share ?? [],
+  },
+  copy: {
+    title: ({ t }) => t('sessions.copy', 'Copy'),
+    getItems: ({ sessionCatalog }) => sessionCatalog?.byScope.copy ?? [],
+  },
+  open: {
+    title: ({ t }) => t('slashHub.session.openIn', 'Open in…'),
+    getItems: ({ sessionCatalog }) => sessionCatalog?.byScope.open ?? [],
+  },
+  snooze: {
+    title: ({ t }) => t('slashHub.session.snooze', 'Snooze'),
+    getItems: ({ sessionCatalog }) => sessionCatalog?.byScope.snooze ?? [],
+  },
+  status: {
+    title: ({ t }) => t('sessions.status.change', 'Change status'),
+    getItems: ({ sessionCatalog }) => sessionCatalog?.byScope.status ?? [],
+  },
+  'cloud-machine': {
+    title: ({ controller, t }) =>
+      controller.cloudMachine?.machineName ?? t('slashHub.root.cloudMachine', 'Cloud machine'),
+    headerRight: ({ controller, t }) =>
+      controller.cloudMachine
+        ? formatCloudMachineDisplayStateShortLabel(controller.cloudMachine.displayState, t)
+        : null,
+    disabledLast: 'on-search',
+    getItems: ({ controller, t }) =>
+      controller.cloudMachine ? buildCloudMachinePowerItems(controller.cloudMachine, t) : [],
+  },
+  mcp: {
+    title: ({ t }) => t('slashHub.root.mcp', 'MCP'),
+    headerRight: ({ controller, t }) => {
+      const mcp = controller.mcp;
+      const enabledCount = mcp
+        ? mcp.selectedIds.filter((id) => mcp.servers.some((s) => s.id === id)).length
+        : 0;
+      return t('slashHub.mcp.headerHint', '{{count}} enabled · ⌘Enter done', {
+        count: enabledCount,
+      });
+    },
+    getItems: ({ controller, t }) => {
+      const mcp = controller.mcp;
+      if (!mcp) return [];
+      const rawItems: SlashHubMenuItem[] = [];
+      const selectedSet = new Set<McpServerId>(mcp.selectedIds);
+      if (mcp.followDefault) {
+        const followDefault = mcp.followDefault;
+        rawItems.push({
+          id: 'mcp:preset:follow-default',
+          kind: 'action',
+          label: t('slashHub.mcp.followDefault', 'Follow default'),
+          searchToken: 'default',
+          description: followDefault.detail,
+          icon: Plug,
+          selected: followDefault.active,
+          trailingText: followDefault.active ? t('slashHub.toggle.on', 'On') : undefined,
+          keepOpenOnEnter: true,
+          isConfigMutation: true,
+          onExecute: followDefault.onSelect,
+        });
+      }
+      if (mcp.disableAll) {
+        const disableAll = mcp.disableAll;
+        rawItems.push({
+          id: 'mcp:preset:disable-all',
+          kind: 'action',
+          label: disableAll.label ?? t('slashHub.mcp.disableAll', 'Disable all'),
+          searchToken: 'disable-all',
+          description: disableAll.hint,
+          icon: Plug,
+          selected: disableAll.active,
+          trailingText: disableAll.active ? t('slashHub.toggle.on', 'On') : undefined,
+          keepOpenOnEnter: true,
+          isConfigMutation: true,
+          onExecute: disableAll.onSelect,
+        });
+      }
+      for (const server of mcp.servers) {
+        const isSelected = selectedSet.has(server.id);
+        const detail = describeMcpServer(server);
+        rawItems.push({
+          id: `mcp:server:${server.id}`,
+          kind: 'action',
+          label: server.name,
+          searchToken: server.name,
+          keywords: detail ? [detail] : undefined,
+          description: detail || undefined,
+          icon: Plug,
+          selected: isSelected,
+          trailingText: isSelected
+            ? t('slashHub.toggle.on', 'On')
+            : t('slashHub.toggle.off', 'Off'),
+          keepOpenOnEnter: true,
+          isConfigMutation: true,
+          onExecute: () => {
+            const next = isSelected
+              ? mcp.selectedIds.filter((id) => id !== server.id)
+              : [...mcp.selectedIds, server.id];
+            mcp.onSelectedIdsChange(next);
+          },
+        });
+      }
+      return rawItems;
+    },
+  },
+  prompts: {
+    title: ({ t }) => t('slashHub.root.prompts', 'Prompts'),
+    skipFilter: true,
+    getItems: ({ promptShortcutSource, rawQuery }) =>
+      getPromptCandidates(promptShortcutSource, rawQuery).map(buildPromptMenuItem),
+  },
+  commands: {
+    title: ({ t }) => t('slashHub.root.commands', 'Commands'),
+    getItems: ({ availableCommands, hasBodyText }) =>
+      (hasBodyText ? [] : (availableCommands ?? [])).map(buildCommandMenuItem),
+  },
+};
+
+const ROOT_VALUE_SEARCH_SCOPES: ReadonlyArray<StaticSlashHubScope> = [
+  'agent',
+  'model',
+  'reasoning',
+  'machine',
+  'project',
+  'branch',
+  'permission',
+];
+
+export function invokeSlashHubScopeEnter(
+  scope: SlashHubScope,
+  controller: SlashHubController
+): void {
+  if (scope.startsWith('config:')) return;
+  SCOPE_RESOLVERS[scope as StaticSlashHubScope].onEnter?.(controller);
+}
+
+function buildRootItems({
   controller,
   availableCommands,
   promptShortcutSource,
   hasBodyText,
-  whatsNewUnread,
+  sessionCatalog,
   t,
 }: {
   controller: SlashHubController;
   availableCommands?: readonly AcpCommandSummary[];
   promptShortcutSource?: MentionCategorySources['promptShortcut'];
   hasBodyText: boolean;
-  whatsNewUnread: boolean;
+  sessionCatalog: SessionActionCatalog | null;
   t: TFunction;
 }): SlashHubMenuItem[] {
   const items: SlashHubMenuItem[] = [];
 
-  items.push({
-    id: 'cat:whats-new',
-    kind: 'scope',
-    label: t('slashHub.root.whatsNew', "What's New"),
-    searchToken: 'whats-new',
-    keywords: 'new changelog updates features',
-    description: t('slashHub.root.whatsNewDesc', 'Slash config hub, live quota & machine metrics'),
-    icon: 'sparkle',
-    targetScope: 'whats-new',
-    unreadDot: whatsNewUnread,
-    hasChevron: true,
-  });
+  const pushRoleItem = () => {
+    if (controller.roles && controller.roles.items.length > 0) {
+      items.push({
+        id: 'cat:role',
+        kind: 'scope',
+        label: t('slashHub.root.role', 'Role'),
+        searchToken: 'role',
+        keywords: 'roles agent role preset 角色 智能体角色 juese',
+        description:
+          controller.roles.activeRoleName ?? t('slashHub.root.roleDesc', 'Switch to an Agent Role'),
+        icon: User,
+        targetScope: 'role',
+      });
+    }
+  };
 
-  if (controller.roles && controller.roles.items.length > 0) {
-    items.push({
-      id: 'cat:role',
-      kind: 'scope',
-      label: t('slashHub.root.role', 'Role'),
-      searchToken: 'role',
-      keywords: 'roles agent role preset',
-      description:
-        controller.roles.activeRoleName ??
-        t('slashHub.root.roleDesc', 'Switch to an Agent Role'),
-      icon: 'role',
-      targetScope: 'role',
-      hasChevron: true,
-    });
-  }
+  const pushAgentItem = () => {
+    if (
+      controller.agent &&
+      (controller.agent.options.length > 0 || controller.agent.currentConfig)
+    ) {
+      const selectedAgentOpt = controller.agent.options.find((opt) => opt.selected);
+      const weekly = selectedAgentOpt?.quotaSummary?.weekly ?? controller.usage?.summary?.weekly;
+      items.push({
+        id: 'cat:agent',
+        kind: 'scope',
+        label: t('slashHub.root.agent', 'Agent'),
+        searchToken: 'agent',
+        keywords: 'harness provider cli 智能体 代理 zhinengti daili',
+        description:
+          controller.agent.currentConfig?.name ?? t('slashHub.root.agentDesc', 'Choose an agent'),
+        icon: Bot,
+        targetScope: 'agent',
+        disabled: controller.agent.locked,
+        weeklyQuota: weekly ? { usedPercent: weekly.usedPercent, tone: weekly.tone } : undefined,
+      });
+    }
+  };
 
-  if (controller.agent && (controller.agent.options.length > 0 || controller.agent.currentConfig)) {
-    const selectedAgentOpt = controller.agent.options.find((opt) => opt.selected);
-    const weekly = selectedAgentOpt?.quotaSummary?.weekly ?? controller.usage?.summary?.weekly;
-    items.push({
-      id: 'cat:agent',
-      kind: 'scope',
-      label: t('slashHub.root.agent', 'Agent'),
-      searchToken: 'agent',
-      keywords: 'harness provider cli',
-      description:
-        controller.agent.currentConfig?.name ??
-        t('slashHub.root.agentDesc', 'Choose an agent'),
-      icon: 'agent',
-      targetScope: controller.agent.locked ? undefined : 'agent',
-      disabled: controller.agent.locked,
-      weeklyQuota: weekly
-        ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
-        : undefined,
-      hasChevron: !controller.agent.locked,
-    });
+  const pushCloudMachineItem = () => {
+    if (controller.cloudMachine) {
+      const cm = controller.cloudMachine;
+      items.push({
+        id: 'cat:cloud-machine',
+        kind: 'scope',
+        label: t('slashHub.root.cloudMachine', 'Cloud machine'),
+        searchToken: 'cloud',
+        keywords: [
+          ...'cloud machine power wake start sleep pause stop shutdown 云端机器 云机器 唤醒 休眠 关机 yunduan yunduanjiqi huanxing xiumian guanji'.split(
+            ' '
+          ),
+          cm.machineName,
+        ],
+        description: `${cm.machineName} · ${formatCloudMachineDisplayStateShortLabel(cm.displayState, t)}`,
+        icon: Cloud,
+        targetScope: 'cloud-machine',
+      });
+    }
+  };
+
+  if (controller.surface === 'new-chat') {
+    pushRoleItem();
+    pushAgentItem();
   }
 
   if (controller.model && controller.model.options.length > 0) {
@@ -352,12 +1170,10 @@ export function buildSlashHubRootItems({
       kind: 'scope',
       label: t('slashHub.root.model', 'Model'),
       searchToken: 'model',
-      keywords: 'llm',
-      description:
-        controller.model.currentLabel ?? t('slashHub.root.modelDesc', 'Choose a model'),
-      icon: 'model',
+      keywords: 'llm 模型 moxing',
+      description: controller.model.currentLabel ?? t('slashHub.root.modelDesc', 'Choose a model'),
+      icon: Box,
       targetScope: 'model',
-      hasChevron: true,
     });
   }
 
@@ -367,78 +1183,90 @@ export function buildSlashHubRootItems({
       kind: 'scope',
       label: t('slashHub.root.reasoning', 'Reasoning'),
       searchToken: 'reasoning',
-      keywords: 'effort thinking',
+      keywords: 'effort thinking 推理 思考 tuili sikao',
       description: controller.reasoning.currentLabel ?? undefined,
-      icon: 'reasoning',
+      icon: Brain,
       targetScope: 'reasoning',
-      hasChevron: true,
     });
   }
 
-  if (controller.usage && (controller.usage.summary || controller.usage.onRefresh || controller.usage.contextUsedPercent != null)) {
+  if (controller.surface === 'session') {
+    pushAgentItem();
+  }
+
+  if (
+    controller.usage &&
+    (controller.usage.summary ||
+      controller.usage.onRefresh ||
+      controller.usage.contextUsedPercent != null)
+  ) {
     const summaryLine = formatUsageSummaryLine(controller.usage.summary, t);
     items.push({
       id: 'cat:usage',
       kind: 'scope',
       label: t('slashHub.root.usage', 'Usage'),
       searchToken: 'usage',
-      keywords: 'quota limits rate',
+      keywords: 'quota limits rate 用量 额度 配额 yongliang edu peie',
       description: summaryLine ?? t('slashHub.root.usageDesc', 'View & refresh quota'),
-      icon: 'usage',
+      icon: Gauge,
       targetScope: 'usage',
-      hasChevron: true,
     });
   }
 
-  if (controller.surface === 'new-chat' && controller.machines && controller.machines.options.length > 0) {
-    const desc = formatCompactMachineHeaderResources(
-      controller.currentMachineName,
-      controller.currentMachineResources,
-      t
-    );
-    items.push({
-      id: 'cat:machine',
-      kind: 'scope',
-      label: t('slashHub.root.machine', 'Machine'),
-      searchToken: 'machine',
-      keywords: 'host computer cloud',
-      description: desc ?? t('slashHub.root.machineDesc', 'Choose a machine'),
-      icon: 'machine',
-      targetScope: 'machine',
-      hasChevron: true,
-    });
-  }
+  if (controller.surface === 'new-chat') {
+    if (controller.machines && controller.machines.options.length > 0) {
+      const desc = formatCompactMachineHeaderResources(
+        controller.currentMachineName,
+        controller.currentMachineResources,
+        t
+      );
+      items.push({
+        id: 'cat:machine',
+        kind: 'scope',
+        label: t('slashHub.root.machine', 'Machine'),
+        searchToken: 'machine',
+        keywords: 'host computer cloud 机器 设备 主机 jiqi shebei',
+        description: desc ?? t('slashHub.root.machineDesc', 'Choose a machine'),
+        icon: Monitor,
+        targetScope: 'machine',
+      });
+    }
 
-  if (controller.surface === 'new-chat' && controller.project && controller.project.options.length > 0) {
-    const projectDescParts = [
-      controller.project.currentLabel ?? t('slashHub.project.none', 'No project'),
-      controller.project.currentBranchLabel,
-    ].filter(Boolean);
-    items.push({
-      id: 'cat:project',
-      kind: 'scope',
-      label: t('slashHub.root.project', 'Project'),
-      searchToken: 'project',
-      keywords: 'folder repo repository directory workdir',
-      description: projectDescParts.join(' · '),
-      icon: 'project',
-      targetScope: 'project',
-      hasChevron: true,
-    });
-  }
+    pushCloudMachineItem();
 
-  if (controller.surface === 'new-chat' && controller.branch && controller.branch.options.length > 0) {
-    items.push({
-      id: 'cat:branch',
-      kind: 'scope',
-      label: t('slashHub.root.branch', 'Branch'),
-      searchToken: 'branch',
-      keywords: 'git worktree',
-      description: controller.branch.currentLabel ?? undefined,
-      icon: 'branch',
-      targetScope: 'branch',
-      hasChevron: true,
-    });
+    if (controller.project && controller.project.options.length > 0) {
+      const selectedProject = controller.project.options.find((p) => p.selected);
+      const projectDescParts = [
+        controller.project.currentLabel ?? t('slashHub.project.none', 'No project'),
+        controller.project.currentBranchLabel,
+      ].filter(Boolean);
+      items.push({
+        id: 'cat:project',
+        kind: 'scope',
+        label: t('slashHub.root.project', 'Project'),
+        searchToken: 'project',
+        keywords: 'folder repo repository directory workdir 项目 仓库 目录 xiangmu cangku',
+        description: projectDescParts.join(' · '),
+        icon:
+          selectedProject && selectedProject.kind !== 'none'
+            ? resolveProjectOptionIcon(selectedProject.kind)
+            : Folder,
+        targetScope: 'project',
+      });
+    }
+
+    if (controller.branch && controller.branch.options.length > 0) {
+      items.push({
+        id: 'cat:branch',
+        kind: 'scope',
+        label: t('slashHub.root.branch', 'Branch'),
+        searchToken: 'branch',
+        keywords: 'git worktree 分支 fenzhi',
+        description: controller.branch.currentLabel ?? undefined,
+        icon: GitBranch,
+        targetScope: 'branch',
+      });
+    }
   }
 
   if (controller.permission && controller.permission.options.length > 0) {
@@ -447,14 +1275,13 @@ export function buildSlashHubRootItems({
       kind: 'scope',
       label: t('slashHub.root.permission', 'Permission'),
       searchToken: 'permission',
-      keywords: 'mode approval sandbox',
+      keywords: 'mode approval sandbox 权限 审批 quanxian shenpi',
       description: controller.permission.lockedByRole
         ? `${controller.permission.currentLabel ?? ''} · ${t('slashHub.permission.lockedByRole', 'Pinned by Role')}`
         : (controller.permission.currentLabel ?? undefined),
-      icon: 'permission',
-      targetScope: controller.permission.lockedByRole ? undefined : 'permission',
+      icon: Shield,
+      targetScope: 'permission',
       disabled: controller.permission.lockedByRole,
-      hasChevron: !controller.permission.lockedByRole,
     });
   }
 
@@ -471,9 +1298,8 @@ export function buildSlashHubRootItems({
       searchToken: 'mcp',
       keywords: 'servers tools',
       description: formatMcpSummaryDesc(controller.mcp, t),
-      icon: 'mcp',
+      icon: Plug,
       targetScope: 'mcp',
-      hasChevron: true,
     });
   }
 
@@ -483,44 +1309,62 @@ export function buildSlashHubRootItems({
       kind: 'action',
       label: t('slashHub.root.attach', 'Attach'),
       searchToken: 'attach',
-      keywords: 'file image upload photo',
+      keywords: 'file image upload photo 附件 上传 文件 图片 fujian shangchuan',
       description: t('slashHub.root.attachDesc', 'Add files or images'),
-      icon: 'attach',
+      icon: Paperclip,
       onExecute: controller.onAttach,
     });
   }
 
-  if (controller.plan) {
-    const stateLabel = controller.plan.enabled
+  const pushConfigToggle = (
+    toggle: NonNullable<SlashHubController['plan']>,
+    fields: {
+      id: string;
+      label: string;
+      searchToken: string;
+      keywords: string;
+      detail?: string;
+      icon: SlashHubIconComponent;
+    }
+  ) => {
+    const stateLabel = toggle.enabled
       ? t('slashHub.toggle.on', 'On')
       : t('slashHub.toggle.off', 'Off');
     items.push({
+      id: fields.id,
+      kind: 'action',
+      label: fields.label,
+      searchToken: fields.searchToken,
+      keywords: fields.keywords,
+      description: fields.detail ? `${stateLabel} · ${fields.detail}` : stateLabel,
+      searchDescription: toggle.enabled
+        ? t('slashHub.toggle.onToOff', 'On → Off')
+        : t('slashHub.toggle.offToOn', 'Off → On'),
+      icon: fields.icon,
+      isConfigMutation: true,
+      onExecute: () => void toggle.onToggle(),
+    });
+  };
+
+  if (controller.plan) {
+    pushConfigToggle(controller.plan, {
       id: 'toggle:plan',
-      kind: 'toggle',
       label: t('slashHub.root.plan', 'Plan'),
       searchToken: 'plan',
-      keywords: 'plan mode',
-      description: `${stateLabel} · ${t('slashHub.root.planDesc', 'Toggle plan mode')}`,
-      icon: 'plan',
-      isConfigMutation: true,
-      onExecute: controller.plan.onToggle,
+      keywords: 'plan mode 计划 规划 jihua guihua',
+      detail: t('slashHub.root.planDesc', 'Toggle plan mode'),
+      icon: Lightbulb,
     });
   }
 
   if (controller.fast) {
-    const stateLabel = controller.fast.enabled
-      ? t('slashHub.toggle.on', 'On')
-      : t('slashHub.toggle.off', 'Off');
-    items.push({
+    pushConfigToggle(controller.fast, {
       id: 'toggle:fast',
-      kind: 'toggle',
       label: t('slashHub.root.fast', 'Fast'),
       searchToken: 'fast',
       keywords: 'speed mode',
-      description: `${stateLabel} · ${t('slashHub.root.fastDesc', 'Toggle fast mode')}`,
-      icon: 'fast',
-      isConfigMutation: true,
-      onExecute: controller.fast.onToggle,
+      detail: t('slashHub.root.fastDesc', 'Toggle fast mode'),
+      icon: Zap,
     });
   }
 
@@ -533,44 +1377,62 @@ export function buildSlashHubRootItems({
       searchToken: dynSelect.configId,
       keywords: dynSelect.label,
       description: dynSelect.currentLabel ?? undefined,
-      icon: dynSelect.configId.toLowerCase().includes('speed') ? 'fast' : 'config',
-      targetScope: dynSelect.locked ? undefined : `config:${dynSelect.configId}`,
+      icon: dynSelect.configId.toLowerCase().includes('speed') ? Zap : SlidersHorizontal,
+      targetScope: `config:${dynSelect.configId}`,
       disabled: dynSelect.locked,
-      hasChevron: !dynSelect.locked,
     });
   }
 
   for (const dynToggle of controller.dynamicToggles ?? []) {
-    const stateLabel = dynToggle.enabled
-      ? t('slashHub.toggle.on', 'On')
-      : t('slashHub.toggle.off', 'Off');
-    items.push({
+    pushConfigToggle(dynToggle, {
       id: `toggle:config:${dynToggle.configId}`,
-      kind: 'toggle',
       label: dynToggle.label,
       searchToken: dynToggle.configId,
       keywords: dynToggle.label,
-      description: stateLabel,
-      icon: 'config',
-      isConfigMutation: true,
-      onExecute: dynToggle.onToggle,
+      icon: SlidersHorizontal,
     });
   }
 
-  if (controller.onSchedule) {
-    items.push({
+  if (controller.schedule) {
+    const schedule = controller.schedule;
+    const common = {
       id: 'action:schedule',
-      kind: 'action',
+      kind: 'action' as const,
       label: t('slashHub.root.schedule', 'Schedule'),
       searchToken: 'schedule',
-      keywords: 'timer later cron delay',
-      description:
-        controller.scheduleDisabledReason ??
-        t('slashHub.root.scheduleDesc', 'Schedule this message'),
-      icon: 'schedule',
-      disabled: Boolean(controller.scheduleDisabledReason),
-      onExecute: controller.scheduleDisabledReason ? undefined : controller.onSchedule,
-    });
+      keywords: 'timer later cron delay 定时 定时任务 dingshi',
+      icon: Clock,
+    };
+    items.push(
+      schedule.status === 'unavailable'
+        ? { ...common, description: schedule.reason, disabled: true }
+        : {
+            ...common,
+            description: t('slashHub.root.scheduleDesc', 'Schedule this message'),
+            onExecute: () => void schedule.onRun(),
+          }
+    );
+  }
+
+  if (controller.surface === 'session') {
+    if (sessionCatalog && sessionCatalog.menuItems.length > 0) {
+      items.push({
+        id: 'cat:session-actions',
+        kind: 'scope',
+        label: t('slashHub.root.sessionActions', 'Conversation actions'),
+        searchToken: 'session-actions',
+        keywords:
+          'session conversation actions more menu 会话操作 对话操作 更多 操作 huihuacaozuo duihuacaozuo gengduo caozuo',
+        description: t(
+          'slashHub.root.sessionActionsDesc',
+          'Status, rename, fork, share, copy & more'
+        ),
+        icon: Ellipsis,
+        targetScope: 'session-actions',
+      });
+    }
+    pushCloudMachineItem();
+    pushRoleItem();
   }
 
   const allPrompts = getPromptCandidates(promptShortcutSource, '');
@@ -584,9 +1446,8 @@ export function buildSlashHubRootItems({
       description: t('slashHub.root.promptsCount', '{{count}} saved', {
         count: allPrompts.length,
       }),
-      icon: 'prompt',
+      icon: ScrollText,
       targetScope: 'prompts',
-      hasChevron: true,
     });
   }
 
@@ -601,24 +1462,12 @@ export function buildSlashHubRootItems({
       description: t('slashHub.root.commandsCount', '{{count}} available', {
         count: cmds.length,
       }),
-      icon: 'command',
+      icon: Terminal,
       targetScope: 'commands',
-      hasChevron: true,
     });
   }
 
   return items;
-}
-
-function rankMenuItem(item: SlashHubMenuItem, term: string): SlashMatchRank | null {
-  return rankSlashMatch(
-    {
-      token: item.searchToken,
-      name: item.label,
-      description: [item.keywords, item.description].filter(Boolean).join(' '),
-    },
-    term
-  );
 }
 
 export function resolveSlashHubView({
@@ -628,9 +1477,7 @@ export function resolveSlashHubView({
   availableCommands,
   promptShortcutSource,
   hasBodyText,
-  whatsNewUnread,
-  onNavigateScope,
-  onRefreshUsage,
+  usageScores,
   t,
 }: {
   scope: SlashHubScope | null;
@@ -639,557 +1486,58 @@ export function resolveSlashHubView({
   availableCommands?: readonly AcpCommandSummary[];
   promptShortcutSource?: MentionCategorySources['promptShortcut'];
   hasBodyText: boolean;
-  whatsNewUnread: boolean;
-  onNavigateScope?: (scope: SlashHubScope) => void;
-  onRefreshUsage?: () => void;
+  /** Decayed pick counts from `lib/slash-hub-usage.ts`; typed queries rank by them within a match tier. */
+  usageScores?: SlashHubUsageScores;
   t: TFunction;
 }): SlashHubViewResult {
   const term = normalizeSlashSearchTerm(query);
+  const sessionCatalog =
+    controller.surface === 'session' && controller.sessionActions
+      ? buildSessionActionCatalog(controller.sessionActions, t)
+      : null;
 
-  if (scope === 'whats-new') {
-    const items: SlashHubMenuItem[] = SLASH_HUB_WHATS_NEW_ENTRIES.map((entry: SlashHubWhatsNewEntry) => ({
-      id: `whats-new:${entry.id}`,
-      kind: 'whats-new-entry',
-      label: t(entry.titleKey, entry.defaultTitle),
-      searchToken: entry.id,
-      description: t(entry.descriptionKey, entry.defaultDescription),
-      icon: 'sparkle',
-      trailingText:
-        entry.ctaScope && entry.ctaLabelKey
-          ? t(entry.ctaLabelKey, entry.defaultCtaLabel ?? '')
-          : undefined,
-      hasChevron: Boolean(entry.ctaScope),
-      whatsNewEntry: entry,
-      onExecute: entry.ctaScope ? () => onNavigateScope?.(entry.ctaScope!) : undefined,
-    }));
-    const filtered = term
-      ? items
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : items;
-    return {
-      scope,
-      title: t('slashHub.root.whatsNew', "What's New"),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'role') {
-    const rawItems = (controller.roles?.items ?? []).map((roleItem) =>
-      buildRoleMenuItem(roleItem, controller, t)
-    );
-    const ordered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort(
-            (a, b) =>
-              Number(Boolean(a.item.disabled)) - Number(Boolean(b.item.disabled)) ||
-              compareSlashMatchRanks(a.rank, b.rank) ||
-              a.idx - b.idx
-          )
-          .map((r) => r.item)
-      : [...rawItems].sort(
-          (a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled))
-        );
-    return {
-      scope,
-      title: t('slashHub.root.role', 'Role'),
-      headerRight: t('slashHub.role.headerHint', 'Enter to switch · ⌥Enter to @mention'),
-      items: ordered,
-      topMatchTier: ordered.some((i) => !i.disabled) ? 0 : null,
-    };
-  }
-
-  if (scope === 'agent') {
-    const opts = controller.agent?.options ?? [];
-    const hasAnyWeekly = opts.some((opt) => opt.quotaSummary?.weekly != null);
-    const rawItems: SlashHubMenuItem[] = opts.map((opt) => {
-      const desc = formatAgentRowDesc(opt, t);
-      const weekly = opt.quotaSummary?.weekly;
-      return {
-        id: `agent:${opt.config.id}:${opt.config.machineId}`,
-        kind: 'agent',
-        label: opt.config.name,
-        searchToken: opt.config.name,
-        keywords: `${opt.config.agentType} ${opt.config.cliType}`,
-        description: desc.text,
-        descriptionTone: desc.tone,
-        icon: 'agent',
-        selected: opt.selected,
-        reserveCheckSlot: hasAnyWeekly || opts.some((o) => o.selected),
-        weeklyQuota: weekly
-          ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
-          : undefined,
-        isConfigMutation: true,
-        agentOption: opt,
-        onExecute: () =>
-          controller.agent?.onSelect({
-            agentId: opt.config.id,
-            machineId: opt.config.machineId,
-          }),
-      };
-    });
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: t('slashHub.root.agent', 'Agent'),
-      headerRight: formatCompactMachineHeaderResources(
-        controller.currentMachineName,
-        controller.currentMachineResources,
-        t
-      ),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'machine') {
-    const opts = controller.machines?.options ?? [];
-    const onlineCount = opts.filter((m) => m.online).length;
-    const offlineCount = opts.length - onlineCount;
-    const headerRight =
-      offlineCount > 0
-        ? t('slashHub.machine.onlineOfflineCount', '{{online}} online · {{offline}} offline', {
-            online: onlineCount,
-            offline: offlineCount,
-          })
-        : t('slashHub.machine.onlineCount', '{{online}} online', { online: onlineCount });
-    const rawItems: SlashHubMenuItem[] = opts.map((m) => {
-      const desc = formatMachineRowDesc(m, t);
-      return {
-        id: `machine:${m.id}`,
-        kind: 'machine',
-        label: m.name,
-        searchToken: m.name,
-        keywords: m.isLocal ? 'local' : m.cloud ? 'cloud' : '',
-        description: desc.text,
-        descriptionTone: desc.tone,
-        icon: m.cloud ? 'cloud' : 'machine',
-        selected: m.selected,
-        disabled: !m.online,
-        reserveCheckSlot: true,
-        isConfigMutation: true,
-        machineOption: m,
-        onExecute: m.online ? () => controller.machines?.onSelect(m.id) : undefined,
-      };
-    });
-    const ordered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort(
-            (a, b) =>
-              Number(Boolean(a.item.disabled)) - Number(Boolean(b.item.disabled)) ||
-              compareSlashMatchRanks(a.rank, b.rank) ||
-              a.idx - b.idx
-          )
-          .map((r) => r.item)
-      : [...rawItems].sort((a, b) => Number(Boolean(a.disabled)) - Number(Boolean(b.disabled)));
-    return {
-      scope,
-      title: t('slashHub.root.machine', 'Machine'),
-      headerRight,
-      items: ordered,
-      topMatchTier: ordered.some((i) => !i.disabled) ? 0 : null,
-    };
-  }
-
-  if (scope === 'model') {
-    const opts = controller.model?.options ?? [];
-    const currentId = controller.model?.currentId ?? null;
-    const rawItems: SlashHubMenuItem[] = opts.map((opt) => ({
-      id: `model:${opt.value}`,
-      kind: 'option',
-      label: opt.label,
-      searchToken: opt.value,
-      keywords: opt.description,
-      description: opt.description,
-      icon: 'model',
-      selected: opt.value === currentId,
-      disabled: opt.disabled,
-      reserveCheckSlot: true,
-      isConfigMutation: true,
-      onExecute: opt.disabled ? undefined : () => controller.model?.onSelect(opt.value),
-    }));
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: t('slashHub.root.model', 'Model'),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'reasoning') {
-    const opts = controller.reasoning?.options ?? [];
-    const currentVal = controller.reasoning?.currentValue ?? null;
-    const rawItems: SlashHubMenuItem[] = opts.map((opt) => ({
-      id: `reasoning:${opt.value}`,
-      kind: 'option',
-      label: opt.label,
-      searchToken: opt.value,
-      description: opt.description,
-      icon: 'reasoning',
-      selected: opt.value === currentVal,
-      disabled: opt.disabled,
-      reserveCheckSlot: true,
-      isConfigMutation: true,
-      onExecute: opt.disabled ? undefined : () => controller.reasoning?.onSelect(opt.value),
-    }));
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: controller.reasoning?.label ?? t('slashHub.root.reasoning', 'Reasoning'),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'project') {
-    const opts = controller.project?.options ?? [];
-    const rawItems: SlashHubMenuItem[] = opts.map((opt) => ({
-      id: `project:${opt.id}`,
-      kind: 'option',
-      label: opt.label,
-      searchToken: opt.label,
-      keywords: opt.detail,
-      description: opt.detail,
-      icon: 'project',
-      selected: opt.selected,
-      reserveCheckSlot: true,
-      isConfigMutation: true,
-      onExecute: () => controller.project?.onSelect(opt.id),
-    }));
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: t('slashHub.root.project', 'Project'),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'branch') {
-    const opts = controller.branch?.options ?? [];
-    const rawItems: SlashHubMenuItem[] = opts.map((opt) => ({
-      id: `branch:${opt.name}`,
-      kind: 'option',
-      label: opt.name,
-      searchToken: opt.name,
-      description: opt.detail,
-      icon: 'branch',
-      selected: opt.selected,
-      reserveCheckSlot: true,
-      isConfigMutation: true,
-      onExecute: () => controller.branch?.onSelect(opt.name),
-    }));
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: t('slashHub.root.branch', 'Branch'),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'permission') {
-    const opts = controller.permission?.options ?? [];
-    const currentVal = controller.permission?.currentValue ?? null;
-    const locked = Boolean(controller.permission?.lockedByRole);
-    const rawItems: SlashHubMenuItem[] = opts.map((opt) => ({
-      id: `permission:${opt.value}`,
-      kind: 'option',
-      label: opt.label,
-      searchToken: opt.value,
-      description: opt.description,
-      icon: 'permission',
-      selected: opt.value === currentVal,
-      disabled: locked || opt.disabled,
-      reserveCheckSlot: true,
-      isConfigMutation: true,
-      onExecute: locked || opt.disabled ? undefined : () => controller.permission?.onSelect(opt.value),
-    }));
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: t('slashHub.root.permission', 'Permission'),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'usage') {
-    const summary: AgentQuotaSummary | null = controller.usage?.summary ?? null;
-    const items: SlashHubMenuItem[] = [];
-    if (controller.usage?.onRefresh) {
-      items.push({
-        id: 'usage:refresh',
-        kind: 'action',
-        label: t('slashHub.usage.refresh', 'Refresh quota'),
-        searchToken: 'refresh',
-        description: t('slashHub.usage.refreshDesc', 'Fetch latest usage from provider'),
-        icon: 'refresh',
-        keepOpenOnEnter: true,
-        onExecute: onRefreshUsage,
-      });
-    }
-    if (controller.usage?.contextUsedPercent != null) {
-      const ctxPct = Math.round(controller.usage.contextUsedPercent);
-      items.push({
-        id: 'usage:context',
-        kind: 'option',
-        label: t('sessions.usage.context', 'Context'),
-        searchToken: 'context',
-        description: t('sessions.usage.usedPercent', '{{percent}}% used', { percent: ctxPct }),
-        icon: 'usage',
-        disabled: true,
-      });
-    }
-    if (summary?.fiveHour) {
-      const pct = Math.round(summary.fiveHour.remainingPercent);
-      items.push({
-        id: 'usage:five-hour',
-        kind: 'option',
-        label: summary.isGemini
-          ? t('sessions.usage.fiveHourGemini', '5-hour Gemini')
-          : t('sessions.usage.fiveHourLimit', '5-hour limit'),
-        searchToken: '5h',
-        description: t('sessions.usage.remainingPercent', '{{percent}}% left', { percent: pct }),
-        descriptionTone: summary.fiveHour.tone,
-        icon: 'usage',
-        weeklyQuota: {
-          remainingPercent: summary.fiveHour.remainingPercent,
-          tone: summary.fiveHour.tone,
-        },
-        disabled: true,
-      });
-    }
-    if (summary?.weekly) {
-      const pct = Math.round(summary.weekly.remainingPercent);
-      items.push({
-        id: 'usage:weekly',
-        kind: 'option',
-        label: summary.isGemini
-          ? t('sessions.usage.weeklyGemini', 'Weekly Gemini')
-          : t('sessions.usage.weeklyLimit', 'Weekly limit'),
-        searchToken: 'weekly',
-        description: t('sessions.usage.remainingPercent', '{{percent}}% left', { percent: pct }),
-        descriptionTone: summary.weekly.tone,
-        icon: 'usage',
-        weeklyQuota: {
-          remainingPercent: summary.weekly.remainingPercent,
-          tone: summary.weekly.tone,
-        },
-        disabled: true,
-      });
-    }
-    return {
-      scope,
-      title: t('slashHub.root.usage', 'Usage'),
-      headerRight: summary?.planName ?? (summary?.isGemini ? 'Gemini' : null),
-      items,
-      topMatchTier: items.some((i) => !i.disabled) ? 0 : null,
-    };
-  }
-
-  if (scope === 'mcp') {
-    const mcp = controller.mcp;
-    const rawItems: SlashHubMenuItem[] = [];
-    if (mcp) {
-      const selectedSet = new Set<McpServerId>(mcp.selectedIds);
-      if (mcp.followDefault) {
-        const followDefault = mcp.followDefault;
-        rawItems.push({
-          id: 'mcp:preset:follow-default',
-          kind: 'mcp-preset',
-          label: t('slashHub.mcp.followDefault', 'Follow default'),
-          searchToken: 'default',
-          description: followDefault.detail,
-          icon: 'mcp',
-          selected: followDefault.active,
-          trailingText: followDefault.active ? t('slashHub.toggle.on', 'On') : undefined,
-          keepOpenOnEnter: true,
-          isConfigMutation: true,
-          onExecute: followDefault.onSelect,
-        });
-      }
-      if (mcp.disableAll) {
-        const disableAll = mcp.disableAll;
-        rawItems.push({
-          id: 'mcp:preset:disable-all',
-          kind: 'mcp-preset',
-          label: disableAll.label ?? t('slashHub.mcp.disableAll', 'Disable all'),
-          searchToken: 'disable-all',
-          description: disableAll.hint,
-          icon: 'mcp',
-          selected: disableAll.active,
-          trailingText: disableAll.active ? t('slashHub.toggle.on', 'On') : undefined,
-          keepOpenOnEnter: true,
-          isConfigMutation: true,
-          onExecute: disableAll.onSelect,
-        });
-      }
-      for (const server of mcp.servers) {
-        const isSelected = selectedSet.has(server.id);
-        const detail = describeMcpServer(server);
-        rawItems.push({
-          id: `mcp:server:${server.id}`,
-          kind: 'mcp-server',
-          label: server.name,
-          searchToken: server.name,
-          keywords: detail,
-          description: detail || undefined,
-          icon: 'mcp',
-          selected: isSelected,
-          trailingText: isSelected ? t('slashHub.toggle.on', 'On') : t('slashHub.toggle.off', 'Off'),
-          keepOpenOnEnter: true,
-          isConfigMutation: true,
-          onExecute: () => {
-            const next = isSelected
-              ? mcp.selectedIds.filter((id) => id !== server.id)
-              : [...mcp.selectedIds, server.id];
-            mcp.onSelectedIdsChange(next);
-          },
-        });
-      }
-    }
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    const enabledCount = mcp
-      ? mcp.selectedIds.filter((id) => mcp.servers.some((s) => s.id === id)).length
-      : 0;
-    return {
-      scope,
-      title: t('slashHub.root.mcp', 'MCP'),
-      headerRight: t('slashHub.mcp.headerHint', '{{count}} enabled · ⌘Enter done', {
-        count: enabledCount,
-      }),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'prompts') {
-    const candidates = getPromptCandidates(promptShortcutSource, term);
-    const items = candidates.map(buildPromptMenuItem);
-    return {
-      scope,
-      title: t('slashHub.root.prompts', 'Prompts'),
-      items,
-      topMatchTier: items.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope === 'commands') {
-    const cmds = hasBodyText ? [] : (availableCommands ?? []);
-    const rawItems = cmds.map(buildCommandMenuItem);
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: t('slashHub.root.commands', 'Commands'),
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  if (scope && scope.startsWith('config:')) {
-    const configId = scope.slice('config:'.length);
-    const dyn = controller.dynamicSelects?.find((s) => s.configId === configId);
-    const opts = dyn?.options ?? [];
-    const rawItems: SlashHubMenuItem[] = opts.map((opt) => ({
-      id: `config:${configId}:${opt.value}`,
-      kind: 'option',
-      label: opt.label,
-      searchToken: opt.value,
-      description: opt.description,
-      icon: 'config',
-      selected: opt.value === dyn?.currentValue,
-      disabled: dyn?.locked || opt.disabled,
-      reserveCheckSlot: true,
-      isConfigMutation: true,
-      onExecute: dyn?.locked || opt.disabled ? undefined : () => dyn?.onSelect(opt.value),
-    }));
-    const filtered = term
-      ? rawItems
-          .map((item, idx) => ({ item, idx, rank: rankMenuItem(item, term) }))
-          .filter((r): r is { item: SlashHubMenuItem; idx: number; rank: SlashMatchRank } => r.rank !== null)
-          .sort((a, b) => compareSlashMatchRanks(a.rank, b.rank) || a.idx - b.idx)
-          .map((r) => r.item)
-      : rawItems;
-    return {
-      scope,
-      title: dyn?.label ?? configId,
-      items: filtered,
-      topMatchTier: filtered.length > 0 ? 0 : null,
-    };
-  }
-
-  const rootItems = buildSlashHubRootItems({
+  const ctx: ScopeResolverContext = {
     controller,
     availableCommands,
     promptShortcutSource,
     hasBodyText,
-    whatsNewUnread,
+    term,
+    rawQuery: query,
+    sessionCatalog,
     t,
-  });
+  };
 
+  if (scope !== null) {
+    if (scope.startsWith('config:')) {
+      const configId = scope.slice('config:'.length);
+      const dyn = controller.dynamicSelects?.find((s) => s.configId === configId);
+      const rawItems = buildAcpSelectOptionItems({
+        idPrefix: `config:${configId}`,
+        icon: SlidersHorizontal,
+        options: dyn?.options ?? [],
+        currentValue: dyn?.currentValue ?? null,
+        locked: Boolean(dyn?.locked),
+        onSelect: (value) => dyn?.onSelect(value),
+      });
+      return buildScopeView(scope, dyn?.label ?? configId, rawItems, query, { usageScores });
+    }
+
+    const resolver = SCOPE_RESOLVERS[scope as StaticSlashHubScope];
+    return buildScopeView(scope, resolver.title(ctx), resolver.getItems(ctx), query, {
+      headerRight: resolver.headerRight?.(ctx),
+      disabledLast: resolver.disabledLast,
+      skipFilter: resolver.skipFilter,
+      usageScores,
+    });
+  }
+
+  const rootItems = buildRootItems(ctx);
   if (!term) {
     return {
       scope: null,
       title: null,
       items: rootItems,
-      topMatchTier: rootItems.length > 0 ? 0 : null,
+      topMatchTier: rootItems.some((i) => !i.disabled) ? 0 : null,
     };
   }
 
@@ -1201,179 +1549,61 @@ export function resolveSlashHubView({
     scored.push({ item, rank, order: order++ });
   };
 
+  if (!hasBodyText) {
+    for (const cmd of availableCommands ?? []) {
+      const item = buildCommandMenuItem(cmd);
+      pushScored(item, rankMenuItem(item, query));
+    }
+  }
+
   for (const item of rootItems) {
     if (item.id === 'cat:prompts' || item.id === 'cat:commands') continue;
-    let adjusted = item;
-    if (item.kind === 'toggle') {
-      const isPlan = item.id === 'toggle:plan';
-      const isFast = item.id === 'toggle:fast';
-      const enabled = isPlan
-        ? Boolean(controller.plan?.enabled)
-        : isFast
-          ? Boolean(controller.fast?.enabled)
-          : Boolean(
-              controller.dynamicToggles?.find((d) => `toggle:config:${d.configId}` === item.id)
-                ?.enabled
-            );
-      adjusted = {
-        ...item,
-        description: enabled
-          ? t('slashHub.toggle.onToOff', 'On → Off')
-          : t('slashHub.toggle.offToOn', 'Off → On'),
-      };
-    }
-    pushScored(adjusted, rankMenuItem(adjusted, term));
+    const adjusted: SlashHubMenuItem = item.searchDescription
+      ? { ...item, description: item.searchDescription }
+      : item;
+    pushScored(adjusted, rankMenuItem(adjusted, query));
   }
 
   for (const roleItem of controller.roles?.items ?? []) {
     const item = buildRoleMenuItem(roleItem, controller, t);
-    pushScored(item, rankMenuItem(item, term));
+    pushScored(item, rankMenuItem(item, query));
   }
 
-  for (const candidate of getPromptCandidates(promptShortcutSource, term)) {
+  for (const candidate of getPromptCandidates(promptShortcutSource, query)) {
     const item = buildPromptMenuItem(candidate);
-    const rank = candidate.slashRank ?? rankMenuItem(item, term);
-    pushScored(item, rank);
+    pushScored(item, candidate.slashRank ?? rankMenuItem(item, query));
   }
 
-  if (!hasBodyText) {
-    for (const cmd of availableCommands ?? []) {
-      const item = buildCommandMenuItem(cmd);
-      pushScored(item, rankMenuItem(item, term));
+  if (sessionCatalog) {
+    for (const actionItem of sessionCatalog.searchableItems) {
+      pushScored(actionItem, rankMenuItem(actionItem, query));
+    }
+  }
+
+  if (controller.cloudMachine) {
+    for (const powerItem of buildCloudMachinePowerItems(controller.cloudMachine, t)) {
+      pushScored(powerItem, rankMenuItem(powerItem, query));
     }
   }
 
   if (term.length >= 2) {
-    const pushValueIfPrefix = (item: SlashHubMenuItem) => {
-      const rank = rankMenuItem(item, term);
-      if (rank && rank.tier <= 2) {
-        pushScored(item, rank);
-      }
-    };
-
-    if (controller.agent && !controller.agent.locked) {
-      for (const opt of controller.agent.options) {
-        const weekly = opt.quotaSummary?.weekly;
-        pushValueIfPrefix({
-          id: `val:agent:${opt.config.id}:${opt.config.machineId}`,
-          kind: 'agent',
-          label: opt.config.name,
-          searchToken: opt.config.name,
-          description: t('slashHub.root.agent', 'Agent'),
-          icon: 'agent',
-          selected: opt.selected,
-          weeklyQuota: weekly
-            ? { remainingPercent: weekly.remainingPercent, tone: weekly.tone }
-            : undefined,
-          isConfigMutation: true,
-          agentOption: opt,
-          onExecute: () =>
-            controller.agent?.onSelect({
-              agentId: opt.config.id,
-              machineId: opt.config.machineId,
-            }),
-        });
-      }
-    }
-
-    if (controller.model) {
-      for (const opt of controller.model.options) {
-        if (opt.disabled) continue;
-        pushValueIfPrefix({
-          id: `val:model:${opt.value}`,
-          kind: 'option',
-          label: opt.label,
-          searchToken: opt.value,
-          description: t('slashHub.root.model', 'Model'),
-          icon: 'model',
-          selected: opt.value === controller.model.currentId,
-          isConfigMutation: true,
-          onExecute: () => controller.model?.onSelect(opt.value),
-        });
-      }
-    }
-
-    if (controller.reasoning) {
-      for (const opt of controller.reasoning.options) {
-        if (opt.disabled) continue;
-        pushValueIfPrefix({
-          id: `val:reasoning:${opt.value}`,
-          kind: 'option',
-          label: opt.label,
-          searchToken: opt.value,
-          description: controller.reasoning.label,
-          icon: 'reasoning',
-          selected: opt.value === controller.reasoning.currentValue,
-          isConfigMutation: true,
-          onExecute: () => controller.reasoning?.onSelect(opt.value),
-        });
-      }
-    }
-
-    if (controller.surface === 'new-chat' && controller.machines) {
-      for (const m of controller.machines.options) {
-        if (!m.online) continue;
-        pushValueIfPrefix({
-          id: `val:machine:${m.id}`,
-          kind: 'machine',
-          label: m.name,
-          searchToken: m.name,
-          description: t('slashHub.root.machine', 'Machine'),
-          icon: m.cloud ? 'cloud' : 'machine',
-          selected: m.selected,
-          isConfigMutation: true,
-          machineOption: m,
-          onExecute: () => controller.machines?.onSelect(m.id),
-        });
-      }
-    }
-
-    if (controller.surface === 'new-chat' && controller.project) {
-      for (const p of controller.project.options) {
-        pushValueIfPrefix({
-          id: `val:project:${p.id}`,
-          kind: 'option',
-          label: p.label,
-          searchToken: p.label,
-          description: t('slashHub.root.project', 'Project'),
-          icon: 'project',
-          selected: p.selected,
-          isConfigMutation: true,
-          onExecute: () => controller.project?.onSelect(p.id),
-        });
-      }
-    }
-
-    if (controller.surface === 'new-chat' && controller.branch) {
-      for (const b of controller.branch.options) {
-        pushValueIfPrefix({
-          id: `val:branch:${b.name}`,
-          kind: 'option',
-          label: b.name,
-          searchToken: b.name,
-          description: t('slashHub.root.branch', 'Branch'),
-          icon: 'branch',
-          selected: b.selected,
-          isConfigMutation: true,
-          onExecute: () => controller.branch?.onSelect(b.name),
-        });
-      }
-    }
-
-    if (controller.permission && !controller.permission.lockedByRole) {
-      for (const opt of controller.permission.options) {
-        if (opt.disabled) continue;
-        pushValueIfPrefix({
-          id: `val:permission:${opt.value}`,
-          kind: 'option',
-          label: opt.label,
-          searchToken: opt.value,
-          description: t('slashHub.root.permission', 'Permission'),
-          icon: 'permission',
-          selected: opt.value === controller.permission.currentValue,
-          isConfigMutation: true,
-          onExecute: () => controller.permission?.onSelect(opt.value),
-        });
+    for (const valueScope of ROOT_VALUE_SEARCH_SCOPES) {
+      const resolver = SCOPE_RESOLVERS[valueScope];
+      const valueSearch = resolver.rootValueSearch;
+      if (!valueSearch || (valueSearch.enabled && !valueSearch.enabled(ctx))) continue;
+      const scopeLabel = valueSearch.label(ctx);
+      for (const raw of resolver.getItems(ctx)) {
+        if (raw.disabled) continue;
+        const candidate: SlashHubMenuItem = {
+          ...raw,
+          id: `val:${raw.id}`,
+          description: scopeLabel,
+          reserveCheckSlot: undefined,
+        };
+        const rank = rankMenuItem(candidate, query);
+        if (rank && rank.tier <= 4) {
+          pushScored(candidate, rank);
+        }
       }
     }
   }
@@ -1381,7 +1611,7 @@ export function resolveSlashHubView({
   scored.sort(
     (a, b) =>
       Number(Boolean(a.item.disabled)) - Number(Boolean(b.item.disabled)) ||
-      compareSlashMatchRanks(a.rank, b.rank) ||
+      compareRanksWithUsage(a, b, usageScores) ||
       a.order - b.order
   );
 

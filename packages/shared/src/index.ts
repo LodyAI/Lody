@@ -25,6 +25,7 @@ export type {
 } from './ids';
 export * from './message';
 export * from './ai';
+export { displayItemHints, displayRevision } from './session-data/display-item';
 export * from './git-ref';
 export * from './acp-model-capabilities';
 export * from './acp-model-config-options';
@@ -125,8 +126,15 @@ export * from './task-types';
 export * from './today-types';
 export * from './today-outline';
 export * from './today-outline-ops';
+export * from './today-rich-node';
+export * from './today-markdown';
+export * from './today-asset-client';
+export * from './today-table';
+export * from './today-redirects';
+export * from './today-asset-client';
 export * from './task-index';
 export * from './pr-prompts';
+export * from './pr-overview';
 export * from './preview-comment-mutation';
 export * from './account-data';
 export * from './visual-annotation-types';
@@ -143,6 +151,7 @@ export * from './workspace-route';
 export * from './layout';
 export * from './code-collab';
 export * from './code-collab-diff';
+export * from './code-collab-v3';
 export * from './file-preview';
 export * from './file-download';
 export * from './machine-flock';
@@ -245,6 +254,8 @@ export * from './magpie-machine-import';
 export type * from './prompt-suggestions';
 
 export * from './encrypted-attachment';
+
+export * from './forked-conversation';
 
 export * from './device-preview';
 

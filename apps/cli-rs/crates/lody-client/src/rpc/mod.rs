@@ -2,9 +2,20 @@
 
 mod catalog;
 mod collab;
+mod guide_steer;
+pub(crate) mod roost_access;
+mod roost_mq;
+pub(crate) mod roost_ops;
+mod roost_steer;
+pub(crate) mod roost_upload_confirm;
+pub(crate) mod roost_write;
+mod send_replay;
 mod session;
+mod session_preview;
 mod settings;
+mod steer;
 mod turns;
+mod turns_helpers;
 
 pub(crate) use crate::util::{decode_params, encode_result};
 
@@ -112,8 +123,22 @@ pub(crate) async fn handle_runtime_call(
         "setCollaborationStopped" => {
             session::handle_set_collaboration_stopped(runtime, effective_workspace, params).await
         }
-        "forkSession" => session::handle_fork_session(runtime, effective_workspace, params).await,
-        "editSession" => session::handle_edit_session(runtime, effective_workspace, params).await,
+        "forkSession" => {
+            Box::pin(session::handle_fork_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "editSession" => {
+            Box::pin(session::handle_edit_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "generateSessionTitle" => {
             session::handle_generate_session_title(runtime, effective_workspace, params).await
         }
@@ -130,21 +155,64 @@ pub(crate) async fn handle_runtime_call(
         "checkTurnQuota" => {
             turns::handle_check_turn_quota(runtime, effective_workspace, params).await
         }
-        "sendTurn" => turns::handle_send_turn(runtime, effective_workspace, params).await,
+        "sendTurn" => {
+            Box::pin(turns::handle_send_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "manageMessageQueue" => {
-            turns::handle_manage_message_queue(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_manage_message_queue(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "retryPendingInput" => {
-            turns::handle_retry_pending_input(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_retry_pending_input(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "forgetPendingInput" => {
             turns::handle_forget_pending_input(runtime, effective_workspace, params).await
         }
-        "createSession" => turns::handle_create_session(runtime, effective_workspace, params).await,
-        "createTab" => turns::handle_create_tab(runtime, effective_workspace, params).await,
-        "controlTurn" => turns::handle_control_turn(runtime, effective_workspace, params).await,
+        "createSession" => {
+            Box::pin(turns::handle_create_session(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "createTab" => {
+            Box::pin(turns::handle_create_tab(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
+        "controlTurn" => {
+            Box::pin(turns::handle_control_turn(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
+        }
         "respondPermission" => {
-            turns::handle_respond_permission(runtime, effective_workspace, params).await
+            Box::pin(turns::handle_respond_permission(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         // Collab, Discovery & Remote Code Collab Files (S5)
         "parentConversationCandidates" => {
@@ -170,7 +238,7 @@ pub(crate) async fn handle_runtime_call(
             collab::handle_session_automation(runtime, effective_workspace, params).await
         }
         "sessionPreview" => {
-            collab::handle_session_preview(runtime, effective_workspace, params).await
+            session_preview::handle_session_preview(runtime, effective_workspace, params).await
         }
         "sessionWorkspacePath" => {
             collab::handle_session_workspace_path(runtime, effective_workspace, params).await
@@ -197,10 +265,20 @@ pub(crate) async fn handle_runtime_call(
             settings::handle_schedule_command(runtime, effective_workspace, params).await
         }
         "inspectProposal" => {
-            session::handle_inspect_proposal(runtime, effective_workspace, params).await
+            Box::pin(session::handle_inspect_proposal(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "decideProposal" => {
-            session::handle_decide_proposal(runtime, effective_workspace, params).await
+            Box::pin(session::handle_decide_proposal(
+                runtime,
+                effective_workspace,
+                params,
+            ))
+            .await
         }
         "machineSettings" => {
             settings::handle_machine_settings(runtime, effective_workspace, params).await
@@ -231,8 +309,8 @@ pub(crate) async fn handle_runtime_call(
 
 pub(super) const S3_S4_CAS_RETRIES: usize = 8;
 
-pub(super) fn require_writable(runtime: &LodyClientRuntime) -> PortResult<()> {
-    if runtime.role_policy() == WorkspaceRolePolicy::ReadOnlyRole
+pub(super) fn require_writable(runtime: &LodyClientRuntime, ws: &WorkspaceId) -> PortResult<()> {
+    if runtime.role_policy_for(ws) == WorkspaceRolePolicy::ReadOnlyRole
         || matches!(
             runtime.connectivity_mode(),
             ConnectivityMode::OfflineLocalOnly
@@ -363,6 +441,47 @@ pub(crate) async fn load_session_meta_fields_cas(
     Ok((scan.room_tx_id, fields))
 }
 
+/// Loads session `:meta` fields for `sid`, performing a strict bounded remote pull of
+/// `RoomKey::meta()` on `NotFound` when online with a configured remote (`INV-2`, `REQ-CONS-02`).
+///
+/// Prevents cold or warm-behind `:meta` rooms from silently coercing Roost sessions into
+/// `is_roost = false` and propagates `Forbidden` / `Unavailable` / `ReceiveHalted` failures.
+pub(crate) async fn load_session_meta_fields_strict(
+    runtime: &LodyClientRuntime,
+    ws: &WorkspaceId,
+    sid: &SessionId,
+) -> PortResult<(TxId, BTreeMap<String, Value>)> {
+    match load_session_meta_fields_cas(runtime, ws, sid).await {
+        Ok(loaded) => Ok(loaded),
+        Err(err) if err.kind == PortErrorKind::NotFound => {
+            if runtime.read_only_offline() {
+                return Err(err);
+            }
+            let ns = runtime.open_namespace(ws).await?;
+            if !runtime.namespace_has_remote(ws) {
+                return Err(err);
+            }
+            let encrypted = matches!(
+                runtime.e2ee_engine().workspace_security_mode(ws),
+                lody_ports::WorkspaceSecurityMode::Encrypted { .. }
+            );
+            roost_ops::pull_room_strict_bounded(
+                runtime,
+                &ns,
+                ws,
+                sid,
+                RoomKey::meta(),
+                encrypted,
+                roost_ops::ROOST_RECOVERY_PULL_TIMEOUT_MS,
+                "meta_sync_timeout",
+            )
+            .await?;
+            load_session_meta_fields_cas(runtime, ws, sid).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub(crate) async fn batch_session_meta_cas(
     ns: &Namespace,
     room_tx_id: TxId,
@@ -463,7 +582,7 @@ pub(crate) async fn read_machine_acp_capability(
     cached_rows.and_then(|rows| find_in_rows(rows))
 }
 
-pub(super) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
+pub(crate) fn derive_owner_hex_from_seed(seed_b64: &str) -> PortResult<String> {
     let bytes = STANDARD.decode(seed_b64.trim()).map_err(|err| {
         PortError::new(PortErrorKind::InvalidInput, format!("invalid_seed: {err}"))
     })?;

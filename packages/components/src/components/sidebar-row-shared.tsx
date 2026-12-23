@@ -5,9 +5,9 @@ import {
 } from './sidebar-section-markers.stylex';
 import { sidebar } from './sidebar.tokens.stylex';
 import {
-  createContext,
-  useContext,
   useId,
+  useLayoutEffect,
+  useMemo,
   useState,
   type CSSProperties,
   type ReactElement,
@@ -37,7 +37,7 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react';
-import { useAtomValue } from 'jotai';
+import { atom, useAtomValue, useSetAtom } from 'jotai';
 import { useWorkingHandOver, WorkingStatusMark } from '@/ui/working-status-mark';
 import {
   sessionSendStatusAtomFamily,
@@ -57,6 +57,7 @@ import { Badge } from '@lody/ui/badge';
 import { mergeableBadgeTheme } from './sidebar-mergeable-badge.stylex';
 import { Skeleton } from '@lody/ui/skeleton';
 import {
+  GitLabIcon,
   getGitHostPresentation,
   resolveGitHostPresentationFromUrl,
   type GitHostIconComponent,
@@ -82,7 +83,12 @@ const GROUP_HOVER = ':is(:where(.group):hover *)';
 const GROUP_OPEN = ':is(:where(.group)[data-menu-open] *)';
 
 const rowParts = stylex.create({
-  sectionEnd: { display: 'flex', flexShrink: 0, alignItems: 'center', marginRight: themeSpace[2] },
+  // The trailing edge lines up with the rows' trailing columns: rows center
+  // their end icons in a 20px column whose center sits 19px in from the header's
+  // right edge (9px padding+border + half a column). An action control (the
+  // filter trigger) is a 24px box, so it needs 7px of margin to center its
+  // glyph on that axis — 8px would push it 1px right of the rows' icons.
+  sectionEnd: { display: 'flex', flexShrink: 0, alignItems: 'center', marginRight: '7px' },
   sectionEndAction: { gap: themeSpace[1] },
   sectionEndMark: { marginRight: '9px' },
   sectionMenu: {
@@ -523,7 +529,7 @@ const rowParts = stylex.create({
  * ALWAYS draw the opened-by tree: a running or unread child keeps its ├/└ and an
  * active opener keeps its disclosure.
  */
-export type SidebarRowKind = 'github' | 'local' | 'chat';
+export type SidebarRowKind = 'github' | 'gitlab' | 'local' | 'chat';
 
 type PrCiVerdict = 'success' | 'failure' | 'pending' | 'expected';
 
@@ -1337,13 +1343,43 @@ export function SidebarRowActionButton({
   );
 }
 
+const EMPTY_IDLE_SET: ReadonlySet<string> = new Set();
+
 /**
  * Conversations that draw the display-only idle mark (Focus or pinned, quiet for
- * seven days, not working and not waiting). `loro-app-sidebar.tsx` provides it,
- * stable by content, from the shared Status view rule; rows read it in the end
- * slot so every organize mode marks the same conversations.
+ * seven days, not working and not waiting). `loro-app-sidebar.tsx` syncs it via
+ * {@link SidebarIdleSessionsSync} from the shared Status view rule; rows read it
+ * per row so idle flips do not re-render unrelated rows.
  */
-export const SidebarIdleSessionsContext = createContext<ReadonlySet<string>>(new Set());
+export const sidebarIdleSessionIdsAtom = atom<ReadonlySet<string>>(EMPTY_IDLE_SET);
+
+/** Leaf sync node so idle-set updates only wake rows whose idle status flipped. */
+export function SidebarIdleSessionsSync({
+  idleSessionIds,
+}: {
+  idleSessionIds: ReadonlySet<string>;
+}) {
+  const setIdleSessionIds = useSetAtom(sidebarIdleSessionIdsAtom);
+  useLayoutEffect(() => {
+    setIdleSessionIds(idleSessionIds);
+  }, [idleSessionIds, setIdleSessionIds]);
+  useLayoutEffect(
+    () => () => {
+      setIdleSessionIds(EMPTY_IDLE_SET);
+    },
+    [setIdleSessionIds]
+  );
+  return null;
+}
+
+function useSidebarRowIdle(sessionId?: string): boolean {
+  return useAtomValue(
+    useMemo(
+      () => atom((get) => Boolean(sessionId && get(sidebarIdleSessionIdsAtom).has(sessionId))),
+      [sessionId]
+    )
+  );
+}
 
 /** The low-emphasis idle mark: a faint moon left of the row's resting content. */
 export function SessionRowIdleMark() {
@@ -1465,7 +1501,7 @@ export function SidebarRowEndSlot({
     });
   // Idle is the quietest fact a row carries: any status mark replaces it, and it
   // sits beside (never instead of) the resting metrics.
-  const idle = useContext(SidebarIdleSessionsContext).has(sessionId ?? '');
+  const idle = useSidebarRowIdle(sessionId);
   const restWithIdle =
     idle && restIcon ? (
       <span {...stylex.props(rowParts.idleMark)}>
@@ -1530,14 +1566,14 @@ export function SidebarRowEndSlot({
     // revealed action lands, so the row's rightmost mark never shifts on hover.
     <div data-session-row-end-slot="" {...endSlotStyle}>
       {hasRest ? (
-        // A status mark centres in one 20px column, the same column the revealed
-        // actions and a folded group's mark centre their 14px icons in, so it
-        // lines up with both instead of sitting 3px right of them.
+        // Status marks and the compact ⌘ pill share the actions' 20px centre
+        // column. Let the wider Control pill size the slot so the title
+        // truncates before it and the digit stays inside the row.
         <span
           className={cn(
             stylex.props(
               rowParts.rest,
-              showStatus && rowParts.restStatus,
+              (showStatus || shortcut?.platform === 'mac') && rowParts.restStatus,
               showActions && rowParts.restFade
             ).className,
             showActions && fadeClassName
@@ -1822,21 +1858,27 @@ export function SidebarGroupActivityMark({
 }
 
 /**
- * A GitHub owner (user/org) avatar resolved from just `owner/repo`: the owner's
- * avatar, falling back to the GitHub glyph while it loads, when the handle can't be
- * resolved, or on load error. Shared by the repo group header (`task-list.tsx`) and
- * the session info card. The caller's className threads into BOTH the glyph and the
- * `<img>`, so it can carry size + the header's hover-fade / absolute positioning.
+ * Remote repository identity mark shared by sidebar group headers, Updated rows,
+ * and `SessionInfoCard`. Renders the static GitLab mark for GitLab hosts (never
+ * requesting a GitHub avatar for a GitLab namespace) and the cached GitHub owner
+ * avatar with a `<Github />` fallback for GitHub hosts.
+ *
+ * `provider` is required so callers cannot silently omit host resolution.
  */
-export function GitHubOwnerIcon({
+export function RemoteRepoIcon({
   repoFullName,
+  provider,
   className,
+  avatarClassName,
   style,
   crossOrigin,
   onImageLoad,
 }: {
   repoFullName: string | null;
+  provider: GitHostKind | null | undefined;
   className?: string;
+  /** Optional styling applied only to the avatar `<img>` (not SVG glyphs). */
+  avatarClassName?: string;
   style?: CSSProperties;
   crossOrigin?: 'anonymous' | 'use-credentials' | '';
   onImageLoad?: ReactEventHandler<HTMLImageElement>;
@@ -1844,6 +1886,9 @@ export function GitHubOwnerIcon({
   const ownerHandle = repoFullName ? (repoFullName.split('/')[0] ?? '').trim() : '';
   const [failed, setFailed] = useState(false);
 
+  if (provider === 'gitlab') {
+    return <GitLabIcon className={className} style={style} aria-hidden="true" />;
+  }
   if (!ownerHandle || failed) {
     return <Github className={className} style={style} aria-hidden="true" />;
   }
@@ -1852,7 +1897,7 @@ export function GitHubOwnerIcon({
       src={getGitHubOwnerAvatarUrl(ownerHandle)}
       alt=""
       aria-hidden="true"
-      className={cn(stylex.props(rowParts.ownerAvatar).className, className)}
+      className={cn(stylex.props(rowParts.ownerAvatar).className, avatarClassName ?? className)}
       style={style}
       crossOrigin={crossOrigin}
       onLoad={onImageLoad}
@@ -1862,13 +1907,13 @@ export function GitHubOwnerIcon({
 }
 
 // Shared section-header metrics. Every sidebar organize mode (Workspace local
-// project / GitHub Worktrees sections and the flat Updated list) uses these so
+// project / Repositories sections and the flat Updated list) uses these so
 // section labels read identically (the footnote role, in the sidebar's muted
 // ink — a step quieter than the session titles under them, but not a further
 // fade: /55 and then /70 left "Pinned"/"Chats" and the filter icon nearly
 // illegible on light sidebars).
 /**
- * Top-level group label (a machine, GitHub Worktrees, Chats). Projects and
+ * Top-level group label (a machine, Repositories, Chats). Projects and
  * repos sit flush below it, so the header is told apart by type alone: about
  * 12px medium at the default tier, muted, a 26px row with no hover fill, above
  * the 13px rows with a hover fill. Every group label uses exactly this class —
@@ -2036,7 +2081,6 @@ export function SidebarSectionHeader({
     ) : null;
   const trailingActivityMark = menu && activityMark ? activityMark : null;
   const toggleActivityMark = !menu && activityMark ? activityMark : null;
-  const overlayMenuOnHover = Boolean(menu) && !isMobile;
   const toggle = (
     <div
       role={canToggle ? 'button' : undefined}
@@ -2071,7 +2115,7 @@ export function SidebarSectionHeader({
               collapsed ? rowParts.collapsed : rowParts.expanded
             ).className,
             // This shared header is reserved for top-level sections (Chats,
-            // machine names, GitHub Worktrees), whose folded affordance stays visible.
+            // machine names, Repositories), whose folded affordance stays visible.
             !collapsed && !isMobile && stylex.props(rowParts.chevronReveal).className
           )}
           aria-hidden="true"
@@ -2090,53 +2134,73 @@ export function SidebarSectionHeader({
       )}
     >
       {wrapToggle ? wrapToggle(toggle) : toggle}
-      {menu || trailingActivityMark || action ? (
-        <div
+      {menu || action ? (
+        <SidebarSectionHeaderEnd
+          menu={menu}
+          action={action}
+          activityMark={trailingActivityMark}
+          onToggle={canToggle ? handleToggle : undefined}
+          isMobile={isMobile}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+/** A folded section's status gives its slot to the menu on hover or keyboard focus. */
+export function SidebarSectionHeaderEnd({
+  menu,
+  action,
+  activityMark,
+  onToggle,
+  isMobile,
+}: {
+  menu?: ReactNode;
+  action?: ReactNode;
+  activityMark?: ReactNode;
+  onToggle?: () => void;
+  isMobile?: boolean;
+}) {
+  const overlayMenuOnHover = Boolean(menu) && !isMobile;
+  const mark = activityMark ? (
+    <span
+      onClick={onToggle}
+      {...stylex.props(
+        rowParts.sectionActivity,
+        Boolean(onToggle) && rowParts.clickable,
+        overlayMenuOnHover && rowParts.sectionActivityHide
+      )}
+    >
+      {activityMark}
+    </span>
+  ) : null;
+  return (
+    <div
+      {...stylex.props(
+        rowParts.sectionEnd,
+        Boolean(action) && rowParts.sectionEndAction,
+        !action && (overlayMenuOnHover || mark) && rowParts.sectionEndMark
+      )}
+    >
+      {overlayMenuOnHover ? (
+        <span
+          data-sidebar-section-menu=""
           {...stylex.props(
-            rowParts.sectionEnd,
-            Boolean(action) && rowParts.sectionEndAction,
-            !action && (overlayMenuOnHover || trailingActivityMark) && rowParts.sectionEndMark
+            rowParts.sectionMenu,
+            Boolean(action) && rowParts.sectionMenuWide,
+            sidebarSectionMenuMarker
           )}
         >
-          {overlayMenuOnHover ? (
-            <span
-              data-sidebar-section-menu=""
-              {...stylex.props(
-                rowParts.sectionMenu,
-                Boolean(action) && rowParts.sectionMenuWide,
-                sidebarSectionMenuMarker
-              )}
-            >
-              {trailingActivityMark ? (
-                <span
-                  onClick={canToggle ? handleToggle : undefined}
-                  {...stylex.props(
-                    rowParts.sectionActivity,
-                    canToggle && rowParts.clickable,
-                    rowParts.sectionActivityHide
-                  )}
-                >
-                  {trailingActivityMark}
-                </span>
-              ) : null}
-              <span {...stylex.props(rowParts.sectionMenuOverlay)}>{menu}</span>
-            </span>
-          ) : (
-            <>
-              {menu}
-              {trailingActivityMark ? (
-                <span
-                  onClick={canToggle ? handleToggle : undefined}
-                  {...stylex.props(rowParts.sectionActivity, canToggle && rowParts.clickable)}
-                >
-                  {trailingActivityMark}
-                </span>
-              ) : null}
-            </>
-          )}
-          {action}
-        </div>
-      ) : null}
+          {mark}
+          <span {...stylex.props(rowParts.sectionMenuOverlay)}>{menu}</span>
+        </span>
+      ) : (
+        <>
+          {menu}
+          {mark}
+        </>
+      )}
+      {action}
     </div>
   );
 }

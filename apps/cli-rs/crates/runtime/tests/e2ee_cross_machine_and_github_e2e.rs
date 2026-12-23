@@ -1775,15 +1775,22 @@ impl MemberDerivationQuotaStorePort for FileBackedQuotaStore {
     }
 }
 
-struct AllowProvenance;
+struct AllowProvenance {
+    root: Option<HumanExecutionRoot>,
+}
 
 impl ContinuationProvenancePort for AllowProvenance {
     fn resolve_human_root(
         &self,
-        _ws: &WorkspaceId,
-        _src: &ContinuationSourceTurn,
+        ws: &WorkspaceId,
+        src: &ContinuationSourceTurn,
     ) -> PortResult<Option<HumanExecutionRoot>> {
-        Ok(None)
+        Ok(self.root.as_ref().and_then(|root| {
+            (root.workspace_id == *ws
+                && root.session_id == src.session_id
+                && root.turn_id == src.turn_id)
+                .then(|| root.clone())
+        }))
     }
     fn authorize_local_project(
         &self,
@@ -2151,6 +2158,48 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
         "remote E2EE cancel must sync lastCanceledTurn to target hub"
     );
 
+    remote_hub
+        .mutate_loro_session_doc(
+            &ws,
+            &remote_sid,
+            false,
+            &lody_ports::LoroSessionDocMutation::EnsureAssistantTurn {
+                assistant_id: "assistant:e2ee-running".into(),
+                user_turn_id: "e2ee-running".into(),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                started_at: 1_767_225_600_000,
+                model_info: None,
+            },
+        )
+        .unwrap();
+    bridge
+        .ensure_remote_session_synced(&ws.0, &remote_sid)
+        .unwrap();
+    let interrupted = extract_json_payload(
+        caller_runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat("op-e2ee-interrupt-ok", Some("interrupt")),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        interrupted["delivery"], "interrupt_requested",
+        "{interrupted}"
+    );
+    let control = remote_hub
+        .read_loro_session_control(&ws, &remote_sid)
+        .unwrap();
+    assert_eq!(
+        control.cancel_turn_id.as_deref(),
+        Some("assistant:e2ee-running")
+    );
+    assert_eq!(control.cancel_pause_inbox, Some(false));
+    assert_eq!(control.queued_count, 1);
+
     // 2. Unknown security mode MUST fail closed (UNSUPPORTED)!
     let ws_unknown = WorkspaceId("ws-unknown-1".to_string());
     let unknown_hub =
@@ -2319,15 +2368,44 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
             .unwrap(),
     );
     assert_eq!(disabled_code, "UNSUPPORTED");
+    let (interrupt_code, _, _) = extract_err_code(
+        caller_runtime
+            .execute_async(
+                &principal,
+                AppCommand::McpSessionChat {
+                    req: make_chat("op-rc-interrupt-disabled", Some("interrupt")),
+                },
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(interrupt_code, "UNSUPPORTED");
+    assert_eq!(
+        remote_hub
+            .read_loro_session_control(&ws, &remote_sid)
+            .unwrap(),
+        control
+    );
     caller_runtime.set_e2ee_remote_control_enabled(true);
 
     // 4. Target daemon `E2eeRemoteRpcGateway` + `RealtimeJournal` + `MemberDerivationQuota`:
     // enforce ExecutionIntentV2 signature verification, revoked device denial, and non-Owner 20-cap!
     let quota_path = tmp.path().join("quota-store.json");
+    let member_root_initial = HumanExecutionRoot {
+        workspace_id: ws.clone(),
+        genesis,
+        session_id: remote_sid.clone(),
+        turn_id: "turn-active-1".into(),
+        requester: lody_ports::UserId(member_uid_str.to_string()),
+        target_machine_id: remote_mid.clone(),
+        owner: false,
+    };
     let quota = Arc::new(MemberDerivationQuota::new(
         remote_mid.clone(),
         Arc::new(FileBackedQuotaStore::open(quota_path.clone())),
-        Arc::new(AllowProvenance),
+        Arc::new(AllowProvenance {
+            root: Some(member_root_initial),
+        }),
     ));
     let journal = Arc::new(RealtimeJournal::new(Arc::new(
         InMemoryRealtimeJournalStore::default(),
@@ -2421,11 +2499,12 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
         PortErrorKind::Unauthorized | PortErrorKind::Forbidden | PortErrorKind::InvalidInput
     ));
 
-    // Non-Owner 20-derivation persistent quota: 20 signed RPCs succeed, 21st denied!
+    // Non-Owner 20-derivation persistent quota: 20 derived RPCs under a verified human root succeed, 21st denied!
     for i in 0..20usize {
         let req_id = format!("req-member-{i}");
         let p = json!({
             "sessionId": remote_sid,
+            "rootTurnId": "turn-active-1",
             "expectedTurnId": "turn-active-1",
             "userTurnId": format!("user-steer-{i}"),
             "userId": member_uid_str,
@@ -2466,15 +2545,27 @@ async fn e2ee_cross_machine_mcp_dispatch_and_fail_closed_security_boundaries() {
     }
 
     // Reopen quota store to prove persistence across restart, then attempt #21!
+    let member_root = HumanExecutionRoot {
+        workspace_id: ws.clone(),
+        genesis,
+        session_id: remote_sid.clone(),
+        turn_id: "turn-active-1".into(),
+        requester: lody_ports::UserId(member_uid_str.to_string()),
+        target_machine_id: remote_mid.clone(),
+        owner: false,
+    };
     let restarted_quota = Arc::new(MemberDerivationQuota::new(
         remote_mid.clone(),
         Arc::new(FileBackedQuotaStore::open(quota_path)),
-        Arc::new(AllowProvenance),
+        Arc::new(AllowProvenance {
+            root: Some(member_root),
+        }),
     ));
     remote_runtime.set_member_derivation_quota(restarted_quota);
     let req_21 = "req-member-20".to_string();
     let p_21 = json!({
         "sessionId": remote_sid,
+        "rootTurnId": "turn-active-1",
         "expectedTurnId": "turn-active-1",
         "userTurnId": "user-steer-20",
         "userId": member_uid_str,

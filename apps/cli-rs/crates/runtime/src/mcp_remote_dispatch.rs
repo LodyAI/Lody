@@ -1,6 +1,10 @@
 //! Remote-machine MCP `lody_session_create` and `lody_session_chat` authorization,
 //! presence/flock synchronization, and cloud dispatch orchestration.
 
+#[path = "mcp_remote_interrupt.rs"]
+mod interrupt;
+pub(crate) use interrupt::RemoteInterrupt;
+
 use crate::DaemonRuntime;
 use crate::mcp_cloud_wake::{
     BatchCloudWakeCache, ensure_remote_machine_ready_or_wake, is_transient_port_error,
@@ -62,6 +66,30 @@ fn session_watch_room(target_sid: &str, is_roost: bool) -> DataPlaneRoom {
             doc_id: format!("session-{target_sid}"),
         }
     }
+}
+
+fn remote_machine_capabilities(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    target_machine_id: &str,
+) -> Option<serde_json::Map<String, Value>> {
+    let machine_room = format!("machine-{target_machine_id}");
+    let Ok(rows) =
+        data_plane.flock_scan_prefix(workspace_id, &DataPlaneRoom::Meta, &["m", &machine_room])
+    else {
+        return None;
+    };
+    rows.into_iter().find_map(|(k, v)| {
+        if k.len() >= 3 && k[1] == machine_room && k[2] == "protocolCapabilities" {
+            v.as_object().cloned()
+        } else if k.len() == 2 && k[1] == machine_room {
+            v.get("protocolCapabilities")
+                .and_then(Value::as_object)
+                .cloned()
+        } else {
+            None
+        }
+    })
 }
 
 fn read_session_history_backend(
@@ -220,6 +248,7 @@ pub(crate) struct RemoteChatTarget {
     pub(crate) agent_config: Value,
     pub(crate) mcp_server_ids: Option<Vec<String>>,
     pub(crate) target_busy: bool,
+    pub(crate) interrupt: Option<RemoteInterrupt>,
     pub(crate) entries: Vec<Value>,
 }
 
@@ -408,10 +437,12 @@ fn local_session_has_materialized_turn(
     }
     op_kind == OperationKind::SessionChat
         && data_plane
-            .read_session_doc_snapshot_fields(ws, target_sid)
-            .ok()
-            .flatten()
-            .is_some_and(|snap| snap.queued_count > 0)
+            .read_loro_session_mq_entries(ws, target_sid)
+            .is_ok_and(|items| {
+                items.iter().any(|item| {
+                    item.get("userTurnId").and_then(Value::as_str) == Some(user_turn_id)
+                })
+            })
 }
 
 fn verify_agent_config_machine_ownership(
@@ -1094,23 +1125,8 @@ impl DaemonRuntime {
         if invoking_history_backend != Some("roost") {
             return Some("loro".to_string());
         }
-        let machine_room = format!("machine-{target_machine_id}");
-        let Ok(rows) =
-            data_plane.flock_scan_prefix(workspace_id, &DataPlaneRoom::Meta, &["m", &machine_room])
+        let Some(caps) = remote_machine_capabilities(data_plane, workspace_id, target_machine_id)
         else {
-            return Some("loro".to_string());
-        };
-        let Some(caps) = rows.into_iter().find_map(|(k, v)| {
-            if k.len() >= 3 && k[1] == machine_room && k[2] == "protocolCapabilities" {
-                v.as_object().cloned()
-            } else if k.len() == 2 && k[1] == machine_room {
-                v.get("protocolCapabilities")
-                    .and_then(Value::as_object)
-                    .cloned()
-            } else {
-                None
-            }
-        }) else {
             return Some("loro".to_string());
         };
         let supports_roost = caps
@@ -1151,15 +1167,6 @@ impl DaemonRuntime {
         req_mcp_server_ids: Option<&[String]>,
         wake_cache: Option<&mut BatchCloudWakeCache>,
     ) -> Result<RemoteChatTarget, McpStructuredError> {
-        if delivery_mode == "interrupt" {
-            return Err(err_struct(
-                "UNSUPPORTED",
-                format!(
-                    "Remote deliveryMode='{delivery_mode}' is not supported yet; use deliveryMode='queue' or deliveryMode='steer'"
-                ),
-                false,
-            ));
-        }
         let is_roost = target_meta.history_backend.as_deref() == Some("roost");
 
         let target_machine_id = target_meta.machine_id.as_str();
@@ -1184,10 +1191,15 @@ impl DaemonRuntime {
 
         self.sync_remote_machine_flock(&remote_handle, workspace_id, target_machine_id)
             .await?;
+        // Roost stores its queue and cancelRequest in the session document too.
+        if delivery_mode == "interrupt" {
+            self.sync_remote_session_doc(&remote_handle, workspace_id, target_sid)
+                .await?;
+        }
         if is_roost {
             self.sync_remote_roost_history_for_read(workspace_id, target_sid)
                 .await;
-        } else {
+        } else if delivery_mode != "interrupt" {
             self.sync_remote_session_for_read(
                 workspace_id,
                 target_sid,
@@ -1235,7 +1247,17 @@ impl DaemonRuntime {
             .unwrap_or_default();
         let target_busy = remote_session_is_busy(&entries);
 
+        let interrupt = if target_busy
+            && delivery_mode == "interrupt"
+            && target_meta.has_explicit_owner
+            && target_meta.owner_user_id == requester_uid.0
+        {
+            RemoteInterrupt::observe(data_plane, workspace_id, target_meta, &entries)
+        } else {
+            None
+        };
         Ok(RemoteChatTarget {
+            interrupt,
             target_machine_id: target_machine_id.to_string(),
             agent_config,
             mcp_server_ids,
@@ -2758,7 +2780,11 @@ impl DaemonRuntime {
                     self.wake_workspace_supervisor(workspace_id);
                 }
             }
-            DataPlaneRoom::FlockDoc { .. } => {}
+            DataPlaneRoom::FlockDoc { flock_doc_id } => {
+                if flock_doc_id == &format!("{}:mf:{}", workspace_id.0, self.deps.machine_id.0) {
+                    crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
+                }
+            }
         }
     }
 }

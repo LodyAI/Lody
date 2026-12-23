@@ -16,6 +16,8 @@ import {
   experimentalFeaturesEnabledAtom,
   LODY_AGENT_SPOTLIGHT_SEEN_STORAGE_KEY,
   lodyAgentBetaEnabledAtom,
+  lodyAgentFeatureEnabledAtom,
+  lodyAgentSpotlightEnabledAtom,
   lodyAgentSpotlightSeenAtom,
   roostHistoryExperimentEnabledAtom,
   roostHistoryFeatureEnabledAtom,
@@ -28,8 +30,10 @@ import { MobileSettingsFoldContext } from '../src/components/mobile/mobile-setti
 import { MobileStatsSettings } from '../src/components/mobile/mobile-stats-settings';
 
 import { MobileSettingsLayout } from '../src/components/mobile/mobile-settings-layout';
+import { PlatformContext } from '@lody/platform/react';
+import type { PlatformProvider } from '@lody/platform';
 import { initI18n } from '../src/i18n';
-import { TestCloudPlatformProvider } from './test-platform';
+import { TEST_CLOUD_PLATFORM, TestCloudPlatformProvider } from './test-platform';
 
 const usageCache = vi.hoisted(() => ({
   value: null as null | {
@@ -207,13 +211,17 @@ describe('SettingsCategoryList', () => {
     store?.set(e2eeWorkspaceCreationEnabledAtom, false);
     container = document.createElement('div');
     root = createRoot(container);
+    const cloudWithE2ee: PlatformProvider = {
+      ...TEST_CLOUD_PLATFORM,
+      e2eeWorkspaces: {} as PlatformProvider['e2eeWorkspaces'],
+    };
     await act(async () =>
       root?.render(
-        <TestCloudPlatformProvider>
+        <PlatformContext.Provider value={cloudWithE2ee}>
           <Provider store={store}>
             <BetaFeaturesSection />
           </Provider>
-        </TestCloudPlatformProvider>
+        </PlatformContext.Provider>
       )
     );
     const control = container.querySelector<HTMLElement>(
@@ -388,7 +396,7 @@ describe('SettingsCategoryList', () => {
       { heading: 'Workspace', items: ['workspace', 'people', 'machines', 'projects', 'github'] },
       { heading: 'Agent', items: ['agents', 'mcp', 'agent-roles', 'prompt-shortcuts', 'memory'] },
       { heading: 'Usage & billing', items: ['ai-usage', 'billing'] },
-      { heading: null, items: ['about'] },
+      { heading: null, items: ['feedback', 'about'] },
     ]);
   });
 
@@ -571,6 +579,74 @@ describe('SettingsCategoryList', () => {
     expect(store.get(lodyAgentSpotlightSeenAtom)).toBe(true);
     expect(store.get(settingsDialogOpenAtom)).toBe(false);
     expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+  });
+
+  it('does not auto-open the Lody Agent spotlight without explicit Beta opt-in and Developer mode', async () => {
+    if (!store) throw new Error('Missing test store');
+    store.set(currentWorkspaceSlugAtom, 'acme');
+    store.set(agentConfigMetaCacheAtom, {});
+    store.set(lodyAgentSpotlightSeenAtom, false);
+    store.set(developerModeEnabledAtom, true);
+    store.set(lodyAgentBetaEnabledAtom, false);
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    await act(async () => {
+      root?.render(
+        <TestCloudPlatformProvider>
+          <Provider store={store}>
+            <LodyAgentSpotlightHost />
+          </Provider>
+        </TestCloudPlatformProvider>
+      );
+      await vi.dynamicImportSettled();
+    });
+
+    expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Beta opt-in alone without Developer mode also stays gated.
+    await act(async () => {
+      store?.set(developerModeEnabledAtom, false);
+      store?.set(lodyAgentBetaEnabledAtom, true);
+      await vi.dynamicImportSettled();
+    });
+
+    expect(store.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
+    expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+
+    // Even if Lody Agent were broadly enabled by default without explicit Beta opt-in,
+    // Spotlight must never fire as an unsolicited modal on workspace load.
+    const originalRead = lodyAgentFeatureEnabledAtom.read;
+    try {
+      const freshStore = createStore();
+      freshStore.set(currentWorkspaceSlugAtom, 'acme');
+      freshStore.set(agentConfigMetaCacheAtom, {});
+      freshStore.set(lodyAgentSpotlightSeenAtom, false);
+      freshStore.set(developerModeEnabledAtom, false);
+      freshStore.set(lodyAgentBetaEnabledAtom, false);
+      lodyAgentFeatureEnabledAtom.read = () => true;
+
+      expect(freshStore.get(lodyAgentFeatureEnabledAtom)).toBe(true);
+      expect(freshStore.get(lodyAgentSpotlightEnabledAtom)).toBe(false);
+
+      await act(async () => {
+        root?.render(
+          <TestCloudPlatformProvider>
+            <Provider store={freshStore}>
+              <LodyAgentSpotlightHost />
+            </Provider>
+          </TestCloudPlatformProvider>
+        );
+        await vi.dynamicImportSettled();
+      });
+
+      expect(document.body.querySelector('[data-lody-dialog-content]')).toBeNull();
+    } finally {
+      lodyAgentFeatureEnabledAtom.read = originalRead;
+    }
   });
 
   function getButton(name: string): HTMLButtonElement {

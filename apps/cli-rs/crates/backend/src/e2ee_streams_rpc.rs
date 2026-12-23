@@ -216,6 +216,9 @@ pub struct E2eeInboundRpcFrame {
     pub workspace_id: String,
     pub machine_id: String,
     pub envelope: E2eeRpcEnvelope,
+    /// Exact raw UTF-8 byte length of this single JSON envelope as received on the wire
+    /// (measured before JSON parsing/re-serialization for spec §2 budget enforcement).
+    pub raw_envelope_bytes: usize,
     /// Authenticated HTTP response server timestamp (epoch ms) for `RealtimeJournal`'s
     /// 10-minute clock skew fence (`Date` / `Stream-Server-Time-Ms`).
     pub authenticated_now_ms: Option<u64>,
@@ -228,6 +231,7 @@ impl fmt::Debug for E2eeInboundRpcFrame {
             .field("workspace_id", &self.workspace_id)
             .field("machine_id", &self.machine_id)
             .field("envelope", &self.envelope)
+            .field("raw_envelope_bytes", &self.raw_envelope_bytes)
             .field("authenticated_now_ms", &self.authenticated_now_ms)
             .field("stream_offset", &self.stream_offset)
             .finish()
@@ -469,7 +473,7 @@ impl E2eeStreamsRpcTransport {
         Ok(fresh)
     }
 
-    fn invalidate_token(&self, workspace_id: &str) {
+    pub fn invalidate_token(&self, workspace_id: &str) {
         self.cached_tokens.lock().remove(workspace_id);
     }
 
@@ -584,7 +588,31 @@ impl E2eeStreamsRpcTransport {
 
         for attempt in 0..MAX_TRANSIENT_APPEND_ATTEMPTS {
             let tok = self.resolve_token(workspace_id, false).await?;
-            self.ensure_json_stream(stream_url, &tok.token).await?;
+            if let Err(err) = self.ensure_json_stream(stream_url, &tok.token).await {
+                if err.kind == PortErrorKind::Unauthorized && !refreshed {
+                    refreshed = true;
+                    self.invalidate_token(workspace_id);
+                    let _refreshed = self.resolve_token(workspace_id, true).await?;
+                    continue;
+                }
+                if err.disposition.is_auth_revoked()
+                    || err.kind == PortErrorKind::Forbidden
+                    || !err.disposition.is_retryable()
+                    || attempt + 1 >= MAX_TRANSIENT_APPEND_ATTEMPTS
+                {
+                    return Err(err);
+                }
+                let retry_after = match err.disposition {
+                    ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                    _ => err.retry_after_ms(),
+                };
+                let now_mono = self.clock.now_monotonic_ms().as_u64();
+                let delay = backoff.on_connection_closed(None, now_mono, retry_after);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                continue;
+            }
             let resp = self
                 .streams
                 .short_http_client()
@@ -654,20 +682,46 @@ impl E2eeStreamsRpcTransport {
     async fn dispatch_envelopes(
         &self,
         ctx: &EnvelopeDispatchContext<'_>,
-        envelopes: Vec<E2eeRpcEnvelope>,
+        envelopes: Vec<(E2eeRpcEnvelope, usize)>,
         handler: &Arc<dyn E2eeRpcRequestHandler>,
     ) -> PortResult<usize> {
         let mut processed = 0usize;
-        for envelope in envelopes {
-            envelope.validate()?;
+        for (envelope, raw_envelope_bytes) in envelopes {
+            if let Err(err) = envelope.validate() {
+                lody_telemetry::tracing::warn!(
+                    workspace_id = %ctx.workspace_id,
+                    envelope_id = %envelope.id,
+                    error = %err,
+                    "discarding invalid e2ee-rpc envelope"
+                );
+                continue;
+            }
             let inbound = E2eeInboundRpcFrame {
                 workspace_id: ctx.workspace_id.to_string(),
                 machine_id: ctx.machine_id.to_string(),
                 envelope,
+                raw_envelope_bytes,
                 authenticated_now_ms: ctx.authenticated_now_ms,
                 stream_offset: ctx.stream_offset.to_string(),
             };
-            if let Some(reply) = handler.handle_encrypted_frame(inbound).await? {
+            let reply = match handler.handle_encrypted_frame(inbound).await {
+                Ok(reply) => reply,
+                Err(err)
+                    if matches!(
+                        err.kind,
+                        PortErrorKind::InvalidInput | PortErrorKind::Conflict
+                    ) =>
+                {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %ctx.workspace_id,
+                        error = %err,
+                        "discarding poison e2ee-rpc frame so stream cursor can advance"
+                    );
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(reply) = reply {
                 let res_stream_id =
                     e2ee_rpc_res_stream_id(ctx.workspace_id, &reply.requester_device_id)?;
                 let res_url = e2ee_rpc_res_stream_url(
@@ -697,11 +751,41 @@ impl E2eeStreamsRpcTransport {
         let req_stream_id = e2ee_rpc_req_stream_id(workspace_id, machine_id)?;
         let mut tok = self.resolve_token(workspace_id, false).await?;
         let mut refreshed = false;
+        let mut ensure_backoff = StreamBackoff::new(StreamBackoff::seed_for(
+            0x4532_4552_5043_504F,
+            &[workspace_id, machine_id],
+        ));
+        let mut ensure_attempts = 0usize;
 
         loop {
             let req_url = e2ee_rpc_req_stream_url(&tok.gateway_base_url, workspace_id, machine_id)?;
             validate_e2ee_rpc_stream_url(&req_url, &req_stream_id)?;
-            self.ensure_json_stream(&req_url, &tok.token).await?;
+            if let Err(err) = self.ensure_json_stream(&req_url, &tok.token).await {
+                if err.kind == PortErrorKind::Unauthorized && !refreshed {
+                    refreshed = true;
+                    self.invalidate_token(workspace_id);
+                    tok = self.resolve_token(workspace_id, true).await?;
+                    continue;
+                }
+                if !err.disposition.is_auth_revoked()
+                    && err.kind != PortErrorKind::Forbidden
+                    && err.disposition.is_retryable()
+                    && ensure_attempts + 1 < MAX_TRANSIENT_APPEND_ATTEMPTS
+                {
+                    ensure_attempts += 1;
+                    let retry_after = match err.disposition {
+                        ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                        _ => err.retry_after_ms(),
+                    };
+                    let now_mono = self.clock.now_monotonic_ms().as_u64();
+                    let delay = ensure_backoff.on_connection_closed(None, now_mono, retry_after);
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    continue;
+                }
+                return Err(err);
+            }
             let cur_offset = self.current_cursor(workspace_id, machine_id);
             let live_url = format!(
                 "{req_url}?live=long-poll&offset={}",
@@ -730,7 +814,15 @@ impl E2eeStreamsRpcTransport {
             }
             if status == StatusCode::NOT_FOUND {
                 self.ensured_streams.lock().remove(&req_url);
-                self.ensure_json_stream(&req_url, &tok.token).await?;
+                if let Err(err) = self.ensure_json_stream(&req_url, &tok.token).await {
+                    if err.kind == PortErrorKind::Unauthorized && !refreshed {
+                        refreshed = true;
+                        self.invalidate_token(workspace_id);
+                        tok = self.resolve_token(workspace_id, true).await?;
+                        continue;
+                    }
+                    return Err(err);
+                }
                 return Ok(0);
             }
             if !status.is_success() {
@@ -754,7 +846,17 @@ impl E2eeStreamsRpcTransport {
                 .map_err(|e| classify_transport_error("e2ee-rpc long-poll body", e))?;
             self.token_source.check_pulls_allowed(workspace_id)?;
 
-            let envelopes = parse_json_envelopes_slice(&body)?;
+            let envelopes = match parse_json_envelopes_slice(&body) {
+                Ok(envelopes) => envelopes,
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        workspace_id = %workspace_id,
+                        error = %err,
+                        "discarding malformed e2ee-rpc long-poll payload so stream cursor can advance"
+                    );
+                    Vec::new()
+                }
+            };
             let next_offset = header_next_offset.as_deref().unwrap_or(&cur_offset);
             let ctx = EnvelopeDispatchContext {
                 workspace_id,
@@ -821,86 +923,90 @@ impl E2eeStreamsRpcTransport {
                     .await
                     .map(|_| None),
                 E2eeRpcLiveMode::Sse => {
-                    self.ensure_json_stream(&req_url, &tok.token).await?;
-                    let cur_offset = self.current_cursor(workspace_id, machine_id);
-                    let sse_url = format!(
-                        "{req_url}?live=sse&offset={}",
-                        encode_uri_component(&cur_offset)
-                    );
-                    let server_time_holder = Arc::new(Mutex::new(None::<u64>));
-                    let server_time_open = Arc::clone(&server_time_holder);
-                    let established_mono = Arc::new(Mutex::new(None::<u64>));
-                    let established_open = Arc::clone(&established_mono);
-                    let clock_open = Arc::clone(&self.clock);
-                    let this = Arc::clone(self);
-                    let ws_cb = workspace_id.to_string();
-                    let mid_cb = machine_id.to_string();
-                    let gw_cb = tok.gateway_base_url.clone();
-                    let handler_cb = Arc::clone(&handler);
-                    let server_time_ev = Arc::clone(&server_time_holder);
+                    if let Err(err) = self.ensure_json_stream(&req_url, &tok.token).await {
+                        Err(err)
+                    } else {
+                        let cur_offset = self.current_cursor(workspace_id, machine_id);
+                        let sse_url = format!(
+                            "{req_url}?live=sse&offset={}",
+                            encode_uri_component(&cur_offset)
+                        );
+                        let server_time_holder = Arc::new(Mutex::new(None::<u64>));
+                        let server_time_open = Arc::clone(&server_time_holder);
+                        let established_mono = Arc::new(Mutex::new(None::<u64>));
+                        let established_open = Arc::clone(&established_mono);
+                        let clock_open = Arc::clone(&self.clock);
+                        let this = Arc::clone(self);
+                        let ws_cb = workspace_id.to_string();
+                        let mid_cb = machine_id.to_string();
+                        let gw_cb = tok.gateway_base_url.clone();
+                        let handler_cb = Arc::clone(&handler);
+                        let server_time_ev = Arc::clone(&server_time_holder);
 
-                    let sse_cancel = cancel.child_token();
-                    let mut state_watch = self.token_source.subscribe_state_changes();
-                    let sse_fut = self.streams.open_crdt_sse_once_with_server_time(
-                        &sse_url,
-                        &tok.token,
-                        &sse_cancel,
-                        move |server_time_ms| {
-                            *server_time_open.lock() = server_time_ms;
-                            *established_open.lock() = Some(clock_open.now_monotonic_ms().as_u64());
-                        },
-                        move |ev| {
-                            let this = Arc::clone(&this);
-                            let ws_cb = ws_cb.clone();
-                            let mid_cb = mid_cb.clone();
-                            let gw_cb = gw_cb.clone();
-                            let handler_cb = Arc::clone(&handler_cb);
-                            let server_time_ev = Arc::clone(&server_time_ev);
-                            async move {
-                                this.token_source.check_pulls_allowed(&ws_cb)?;
-                                if ev.event_type == "control" {
-                                    if let Ok(val) = serde_json::from_str::<Value>(&ev.data)
-                                        && let Some(next) =
-                                            val.get("streamNextOffset").and_then(Value::as_str)
-                                    {
-                                        let _advanced =
-                                            this.record_cursor_advance(&ws_cb, &mid_cb, next)?;
+                        let sse_cancel = cancel.child_token();
+                        let mut state_watch = self.token_source.subscribe_state_changes();
+                        let sse_fut = self.streams.open_crdt_sse_once_with_server_time(
+                            &sse_url,
+                            &tok.token,
+                            &sse_cancel,
+                            move |server_time_ms| {
+                                *server_time_open.lock() = server_time_ms;
+                                *established_open.lock() =
+                                    Some(clock_open.now_monotonic_ms().as_u64());
+                            },
+                            move |ev| {
+                                let this = Arc::clone(&this);
+                                let ws_cb = ws_cb.clone();
+                                let mid_cb = mid_cb.clone();
+                                let gw_cb = gw_cb.clone();
+                                let handler_cb = Arc::clone(&handler_cb);
+                                let server_time_ev = Arc::clone(&server_time_ev);
+                                async move {
+                                    this.token_source.check_pulls_allowed(&ws_cb)?;
+                                    if ev.event_type == "control" {
+                                        if let Ok(val) = serde_json::from_str::<Value>(&ev.data)
+                                            && let Some(next) =
+                                                val.get("streamNextOffset").and_then(Value::as_str)
+                                        {
+                                            let _advanced =
+                                                this.record_cursor_advance(&ws_cb, &mid_cb, next)?;
+                                        }
+                                        return Ok(());
                                     }
-                                    return Ok(());
+                                    if ev.event_type == "data" && !ev.data.trim().is_empty() {
+                                        let envelopes = parse_sse_json_envelopes(&ev.data)?;
+                                        let auth_now = *server_time_ev.lock();
+                                        let cur = this.current_cursor(&ws_cb, &mid_cb);
+                                        let ctx = EnvelopeDispatchContext {
+                                            workspace_id: &ws_cb,
+                                            machine_id: &mid_cb,
+                                            gateway_base_url: &gw_cb,
+                                            stream_offset: &cur,
+                                            authenticated_now_ms: auth_now,
+                                        };
+                                        let _dispatched = this
+                                            .dispatch_envelopes(&ctx, envelopes, &handler_cb)
+                                            .await?;
+                                    }
+                                    Ok(())
                                 }
-                                if ev.event_type == "data" && !ev.data.trim().is_empty() {
-                                    let envelopes = parse_sse_json_envelopes(&ev.data)?;
-                                    let auth_now = *server_time_ev.lock();
-                                    let cur = this.current_cursor(&ws_cb, &mid_cb);
-                                    let ctx = EnvelopeDispatchContext {
-                                        workspace_id: &ws_cb,
-                                        machine_id: &mid_cb,
-                                        gateway_base_url: &gw_cb,
-                                        stream_offset: &cur,
-                                        authenticated_now_ms: auth_now,
-                                    };
-                                    let _dispatched = this
-                                        .dispatch_envelopes(&ctx, envelopes, &handler_cb)
-                                        .await?;
-                                }
-                                Ok(())
-                            }
-                        },
-                    );
-                    tokio::pin!(sse_fut);
-                    loop {
-                        tokio::select! {
-                            res = &mut sse_fut => break res.map(Some),
-                            changed = async {
-                                match state_watch.as_mut() {
-                                    Some(rx) => rx.changed().await.is_ok(),
-                                    None => std::future::pending().await,
-                                }
-                            } => {
-                                if !changed {
-                                    state_watch = None;
-                                } else if self.token_source.check_pulls_allowed(workspace_id).is_err() {
-                                    sse_cancel.cancel();
+                            },
+                        );
+                        tokio::pin!(sse_fut);
+                        loop {
+                            tokio::select! {
+                                res = &mut sse_fut => break res.map(Some),
+                                changed = async {
+                                    match state_watch.as_mut() {
+                                        Some(rx) => rx.changed().await.is_ok(),
+                                        None => std::future::pending().await,
+                                    }
+                                } => {
+                                    if !changed {
+                                        state_watch = None;
+                                    } else if self.token_source.check_pulls_allowed(workspace_id).is_err() {
+                                        sse_cancel.cancel();
+                                    }
                                 }
                             }
                         }
@@ -970,7 +1076,7 @@ struct EnvelopeDispatchContext<'a> {
     authenticated_now_ms: Option<u64>,
 }
 
-fn parse_sse_json_envelopes(raw: &str) -> PortResult<Vec<E2eeRpcEnvelope>> {
+fn parse_sse_json_envelopes(raw: &str) -> PortResult<Vec<(E2eeRpcEnvelope, usize)>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
@@ -983,13 +1089,83 @@ fn parse_sse_json_envelopes(raw: &str) -> PortResult<Vec<E2eeRpcEnvelope>> {
     {
         return Ok(envelopes);
     }
-    Err(PortError::new(
-        PortErrorKind::InvalidInput,
-        "malformed e2ee-rpc SSE JSON envelope payload",
-    ))
+    lody_telemetry::tracing::warn!(
+        raw_len = trimmed.len(),
+        "discarding malformed e2ee-rpc SSE JSON envelope payload"
+    );
+    Ok(Vec::new())
 }
 
-fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<E2eeRpcEnvelope>> {
+fn parse_json_array_envelopes(raw_array: &str) -> PortResult<Vec<(E2eeRpcEnvelope, usize)>> {
+    let trimmed = raw_array.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid e2ee-rpc JSON array",
+        ));
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    let mut expect_comma = false;
+    loop {
+        let rest = &inner[pos..];
+        let ws = rest.len() - rest.trim_start().len();
+        pos += ws;
+        if pos >= inner.len() {
+            break;
+        }
+        if expect_comma {
+            if inner.as_bytes()[pos] != b',' {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    "invalid e2ee-rpc JSON array separator",
+                ));
+            }
+            pos += 1;
+            let after_comma = &inner[pos..];
+            pos += after_comma.len() - after_comma.trim_start().len();
+        }
+        let elem_slice = &inner[pos..];
+        let mut iter = serde_json::Deserializer::from_str(elem_slice).into_iter::<Value>();
+        let Some(item) = iter.next() else {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "truncated e2ee-rpc JSON array element",
+            ));
+        };
+        let val = item.map_err(|err| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("invalid e2ee-rpc envelope element: {err}"),
+            )
+        })?;
+        let consumed = iter.byte_offset();
+        let raw_len = elem_slice[..consumed].trim().len();
+        pos += consumed;
+        expect_comma = true;
+        match serde_json::from_value::<E2eeRpcEnvelope>(val) {
+            Ok(env) => match env.validate() {
+                Ok(()) => out.push((env, raw_len)),
+                Err(err) => {
+                    lody_telemetry::tracing::warn!(
+                        error = %err,
+                        "discarding invalid e2ee-rpc envelope element in array"
+                    );
+                }
+            },
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    error = %err,
+                    "discarding malformed e2ee-rpc envelope element in array"
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<(E2eeRpcEnvelope, usize)>> {
     let trimmed_str = std::str::from_utf8(bytes)
         .map_err(|_| PortError::new(PortErrorKind::InvalidInput, "e2ee-rpc payload not utf8"))?
         .trim();
@@ -997,42 +1173,46 @@ fn parse_json_envelopes_slice(bytes: &[u8]) -> PortResult<Vec<E2eeRpcEnvelope>> 
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    let stream = serde_json::Deserializer::from_str(trimmed_str).into_iter::<Value>();
-    for item in stream {
+    let mut stream = serde_json::Deserializer::from_str(trimmed_str).into_iter::<Value>();
+    let mut prev_offset = 0usize;
+    while let Some(item) = stream.next() {
         let val = item.map_err(|err| {
             PortError::new(
                 PortErrorKind::InvalidInput,
                 format!("invalid e2ee-rpc JSON value: {err}"),
             )
         })?;
+        let next_offset = stream.byte_offset();
+        let raw_item = trimmed_str[prev_offset..next_offset].trim();
+        prev_offset = next_offset;
         match val {
-            Value::Array(arr) => {
-                for elem in arr {
-                    let env: E2eeRpcEnvelope = serde_json::from_value(elem).map_err(|err| {
-                        PortError::new(
-                            PortErrorKind::InvalidInput,
-                            format!("invalid e2ee-rpc envelope element: {err}"),
-                        )
-                    })?;
-                    env.validate()?;
-                    out.push(env);
-                }
+            Value::Array(_) => {
+                out.extend(parse_json_array_envelopes(raw_item)?);
             }
             obj @ Value::Object(_) => {
-                let env: E2eeRpcEnvelope = serde_json::from_value(obj).map_err(|err| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        format!("invalid e2ee-rpc envelope object: {err}"),
-                    )
-                })?;
-                env.validate()?;
-                out.push(env);
+                let raw_len = raw_item.len();
+                match serde_json::from_value::<E2eeRpcEnvelope>(obj) {
+                    Ok(env) => match env.validate() {
+                        Ok(()) => out.push((env, raw_len)),
+                        Err(err) => {
+                            lody_telemetry::tracing::warn!(
+                                error = %err,
+                                "discarding invalid e2ee-rpc envelope object"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        lody_telemetry::tracing::warn!(
+                            error = %err,
+                            "discarding malformed e2ee-rpc envelope object"
+                        );
+                    }
+                }
             }
             _ => {
-                return Err(PortError::new(
-                    PortErrorKind::InvalidInput,
-                    "e2ee-rpc stream item must be an envelope object or array",
-                ));
+                lody_telemetry::tracing::warn!(
+                    "discarding non-object/non-array e2ee-rpc stream item"
+                );
             }
         }
     }
@@ -1109,5 +1289,47 @@ mod tests {
             bad_short.validate().unwrap_err().kind,
             PortErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn parse_json_envelopes_measures_raw_wire_bytes_not_reserialized() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let frame = "ab".repeat(143);
+        let padding = " ".repeat(262_200);
+        let padded_single = format!(r#"{{"id":"{id}",{padding}"frame":"{frame}"}}"#);
+        let single_parsed = parse_json_envelopes_slice(padded_single.as_bytes()).unwrap();
+        assert_eq!(single_parsed.len(), 1);
+        assert_eq!(single_parsed[0].1, padded_single.len());
+        assert!(single_parsed[0].1 > 262_144);
+        assert!(serde_json::to_vec(&single_parsed[0].0).unwrap().len() < 1024);
+
+        let compact = format!(r#"{{"id":"{id}","frame":"{frame}"}}"#);
+        let arr_wire = format!("[{compact}, {padded_single}]");
+        let arr_parsed = parse_json_envelopes_slice(arr_wire.as_bytes()).unwrap();
+        assert_eq!(arr_parsed.len(), 2);
+        assert_eq!(arr_parsed[0].1, compact.len());
+        assert_eq!(arr_parsed[1].1, padded_single.len());
+    }
+
+    #[test]
+    fn parse_envelopes_skips_poison_items_and_retains_valid_ones() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let frame = "ab".repeat(143);
+        let valid = format!(r#"{{"id":"{id}","frame":"{frame}"}}"#);
+        let bad_short = format!(r#"{{"id":"{id}","frame":"abcd"}}"#);
+        let bad_schema = r#"{"not":"an-envelope"}"#;
+        let arr_wire = format!("[{bad_schema}, {bad_short}, {valid}]");
+        let parsed = parse_json_envelopes_slice(arr_wire.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0.id, id);
+
+        let stream_wire = format!("123\n{bad_schema}\n{valid}\n");
+        let stream_parsed = parse_json_envelopes_slice(stream_wire.as_bytes()).unwrap();
+        assert_eq!(stream_parsed.len(), 1);
+        assert_eq!(stream_parsed[0].0.id, id);
+
+        // Completely unparseable SSE poison payload returns Ok(vec![]) so cursor can advance.
+        let poison_sse = parse_sse_json_envelopes("<<<not-json-or-base64>>>").unwrap();
+        assert!(poison_sse.is_empty());
     }
 }

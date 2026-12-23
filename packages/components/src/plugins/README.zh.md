@@ -4,7 +4,7 @@
 
 扩展由产品维护并静态编译。`builtins/catalog.ts` 直接导入客户端定义；manifest 和机器 catalog 不构成代码加载授权。不提供第三方包安装、npm 分发、机器包同步、动态模块执行或公共 SDK 兼容承诺。
 
-工作区宿主合并两类来源：编译进产品的客户端定义（Worktrees、Aqua、Inline Attachments 和 Pulse），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。Manifest 可声明可选的 `author`（字符串或 `{ name, url?, official? }`）与 `stage`（`experimental | beta | internal | stable`）元数据。**设置 → 插件** 为每个客户端内置扩展提供按工作区持久化的宿主级 `Switch` 总开关（关闭即通过 `AbortSignal` 即时卸载），并通过详情弹窗承载各扩展的专属偏好与运行诊断。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
+工作区宿主合并两类来源：编译进产品的客户端定义（InstaBox、Worktrees、Aqua、Inline Attachments 和 Pulse），以及经授权 RPC 读取的机器内部工作流 catalog（例如 Sorbet）。Manifest 可声明可选的 `author`（字符串或 `{ name, url?, official? }`）与 `stage`（`experimental | beta | internal | stable`）元数据。**设置 → 插件** 为每个客户端内置扩展提供按工作区持久化的宿主级 `Switch` 总开关（关闭即通过 `AbortSignal` 即时卸载），并通过详情弹窗承载各扩展的专属偏好与运行诊断。纯机器条目即使禁用也保留在设置中，但不执行客户端 registry。设置保留启用、禁用、配置、密钥及显式工作流授权。已启用且机主可见的条目向现有 Role 和 workflow catalog 提供提示词、provider 和 MCP 元数据。授权仍经所属机器的业务 RPC；声明本身不授予权限。
 
 声明的 `config` 以设置行呈现：`settings-fields.tsx` 用 `@lody/ui` 控件在设置页的 `CompactSection`/`CompactRow` 语法中绘制每个字段，自定义页面同样如此。扩展页面因此不会成为一套由裸标签和浏览器原生控件组成的第二设计语言。
 
@@ -34,6 +34,8 @@ Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时�
 
 用 `lody.files.registerEditor({ extensions: ['.excalidraw'], Component: CanvasEditor })` 注册文本编辑器。文件后缀匹配忽略大小写。原有查看器通过 `FileEditorProps` 传入 `session`、`path`、完整的 `text` 和 `active`。仅在提供 `onChange` 时可编辑，调用它并传入修改后的全文即可沿用宿主的保存流程。可预览的文本附件只读，`path` 为文件名。二进制、分页和截断内容保留原有查看器。预览开关可切回源码。
 
+工作区级编辑器可通过 `lody.files.registerEditor({ extensions: ['.board'], icon: 'board.svg', Component: BoardEditor })` 指定文件图标。在 manifest 的 `assets` 中声明相对路径，并通过插件的资源读取函数提供文件内容。文件树、标签页和文件引用会显示匹配编辑器的图标。编辑器未提供图标或已停用时，使用内置图标。
+
 离线界面优先使用 `lodyQueries`。`sessionSetAnnotation` 和 `projectSetAnnotation` 接受 `{ value }`，限制为 4 KiB UTF-8 JSON。宿主选择扩展命名空间；摘要通过 `annotations[pluginId]` 暴露值。
 
 规范化的 workspace 读取由 [`workspace-client.ts`](workspace-client.ts) 接收工作区存储推送的每次变化，因此其 `refresh` 回调无需执行操作。
@@ -50,4 +52,4 @@ Screen 使用 `/$workspaceName/p/$pluginId/$screenId`；`nav: "sidebar"` 同时�
 
 `composer.inlineAttachments.configure` 在开启 **Beta → 内部扩展** 且在 **设置 → 插件** 中手动打开 **Inline Attachments**（默认关闭）后，启用输入框段落内的内联附件定位芯片；偏好设置位于 **设置 → 插件 → Inline Attachments**（`enabled`、`autoInsert`、`chipDetail`、`atMenuMode`），禁用扩展或关闭内部扩展时随 `AbortSignal` 即时回退为原有无位置附件行为。
 
-`builtins/pulse`（默认关闭，需在 **设置 → 插件** 中手动开启）贡献 `/$workspaceName/p/pulse/overview` 可观测性页面（周期复盘与设置体检、跨机器活跃运行编排树、单会话 Trace 瀑布流）、可选的侧栏顶部入口及会话顶栏 Trace 抽屉，基于受并发上限约束的 `lodyQueries` 本地读取；偏好设置位于 **设置 → 插件 → Pulse**（`showSidebarEntry`、`showSessionHeaderAction`、`defaultRange`、`sampleLimit`）。
+`builtins/pulse`（默认关闭，需在 **设置 → 插件** 中手动开启）贡献 `/$workspaceName/p/pulse/overview` 可观测性页面（周期复盘与设置体检、跨机器活跃运行编排树、单会话 Trace 瀑布流）、可选的侧栏顶部入口及会话顶栏 Trace 抽屉，基于受并发上限约束的 `lodyQueries` 本地读取；偏好设置位于 **设置 → 插件 → Pulse**（`showSidebarEntry`、`showSessionHeaderAction`、`defaultRange`、`sampleLimit`）。复盘的轮次采样按 `turnId` 合并多次拉取的页并抑制活跃会话的重验证，见[采样合并决策](../../../../.agents/notes/implemented/bug-fix/2026-12-29-pulse-sampler-turn-merge.zh.md)。

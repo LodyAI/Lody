@@ -86,7 +86,8 @@ async function loadCliServiceModule({
   probeRuntimeState,
   localControlClient,
   logs,
-  consoleErrors
+  consoleErrors,
+  appServerCutoverChildEnv = {}
 } = {}) {
   const source = await readFile(new URL('./cli-service.ts', import.meta.url), 'utf8')
   const exports = {}
@@ -201,6 +202,9 @@ async function loadCliServiceModule({
     '../native-engine-switch': {
       nativeEngineDaemonEnv: () => ({})
     },
+    '../app-server-cutover-switch': {
+      appServerCutoverChildEnv: () => appServerCutoverChildEnv
+    },
     './e2ee-iroh-config': {
       desktopIrohConfig: () => null
     },
@@ -214,7 +218,7 @@ async function loadCliServiceModule({
       })
     },
     './desktop-execution-host': {
-      DESKTOP_HOST_ACCESS_DENIED_MESSAGE: 'access denied'
+      desktopHostAccessDeniedMessage: () => 'access denied'
     },
     './shell-env': {
       getUserShellEnvCachedLegacy: async () => ({}),
@@ -317,6 +321,37 @@ void test('default environment never selects bundled Rust CLI even when Rust bin
   assert.equal(spawned[0].command, process.execPath)
   assert.deepEqual([...spawned[0].args], [fixture.nodeDistEntry, '--version'])
   assert.equal(spawned[0].options.env.ELECTRON_RUN_AS_NODE, '1')
+})
+
+void test('the embedded CLI is launched with the resolved Rust Engine flags and this process keeps its own environment', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  writeFixtureFile(fixture.nodeDistEntry, '// node cli\n')
+  const flags = {
+    LODY_DESKTOP_APP_SERVER: '1',
+    LODY_DESKTOP_APP_SERVER_MODULES: 'workspaceMeta,roostSessions,todayBridge,e2eeRuntime',
+    LODY_DESKTOP_APP_SERVER_SOURCE: 'setting'
+  }
+  const { module, spawned, syntheticProcess } = await loadCliServiceModule({
+    env: {},
+    resourcesPath: fixture.resourcesPath,
+    appPath: fixture.appPath,
+    dataDir: fixture.dataDir,
+    appServerCutoverChildEnv: flags
+  })
+
+  await new module.CliService().run(['--version'], {
+    preResolvedShellEnv: {},
+    preResolvedProxyEnv: {}
+  })
+
+  assert.equal(spawned.length, 1)
+  for (const [key, value] of Object.entries(flags)) {
+    assert.equal(spawned[0].options.env[key], value, key)
+  }
+  // `app.relaunch()` inherits this environment; the flags must not have been written into it.
+  for (const key of Object.keys(flags)) {
+    assert.equal(Object.hasOwn(syntheticProcess.env, key), false, key)
+  }
 })
 
 void test('LODY_CLI_RUNTIME=rust selects bundled Rust CLI binary in precedence order', async (t) => {
@@ -1637,4 +1672,91 @@ void test('CliService contains renderer disposal races and preserves healthy cli
   assert.equal(healthy.states.at(-1)?.localAgentEnabled, true)
 
   await service.shutdownForQuit(1_000)
+})
+
+void test('sendLocalMachineRpc enforces 262,144-byte bounds and local-agent gating for Code Collab v3', async (t) => {
+  const fixture = createCliFixtureWorkspace(t)
+  const sent = []
+  let nextReply = {
+    ok: true,
+    result: {
+      status: 'ok',
+      hostInstance: '0123456789abcdef0123456789abcdef',
+      capabilityGeneration: 1,
+      capabilities: { codeCollabV3LocalBrowse: 1, codeCollabV3LocalDiffList: 1 }
+    }
+  }
+  const { module } = await loadCliServiceModule({
+    dataDir: fixture.dataDir,
+    appPath: fixture.appPath,
+    localControlClient: {
+      machineRpc: (message) => {
+        sent.push(message)
+        return effectMod.Effect.succeed(nextReply)
+      }
+    }
+  })
+  const service = new module.CliService()
+
+  const validContext = {
+    machineId: 'machine-local',
+    workspaceId: 'ws-1',
+    ownerSessionId: 'owner-1',
+    method: 'code-collab/v3-context',
+    params: { sessionId: 'session-1' }
+  }
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(validContext))),
+    nextReply
+  )
+  assert.equal(sent.length, 1)
+
+  // Request exceeding 262,144 UTF-8 bytes fails before hitting localControlClient.
+  const hugeQuery = {
+    machineId: 'machine-local',
+    workspaceId: 'ws-1',
+    ownerSessionId: 'owner-1',
+    method: 'code-collab/v3-query',
+    params: {
+      sessionId: 'session-1',
+      rootId: 'main',
+      hostInstance: '0123456789abcdef0123456789abcdef',
+      capabilityGeneration: 1,
+      kind: 'check',
+      paths: Array.from({ length: 128 }, (_, i) => `p${i}-${'中'.repeat(700)}`)
+    }
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(hugeQuery))), {
+    ok: false,
+    error: 'invalid_request'
+  })
+  assert.equal(sent.length, 1)
+
+  // Oversized response from localControlClient is rejected before returning to renderer.
+  nextReply = {
+    ok: true,
+    result: {
+      status: 'ok',
+      revision: 'rev-1',
+      entries: Array.from({ length: 128 }, (_, i) => ({
+        name: `f${i}-${'a'.repeat(2100)}`,
+        kind: 'file'
+      })),
+      nextCursor: null,
+      coverage: 'partial',
+      consistency: 'live'
+    }
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(validContext))), {
+    ok: false,
+    error: 'response_too_large'
+  })
+
+  // Disabling local agent blocks local v3 calls before hitting localControlClient.
+  service.setCliAutoStartEnabled(false)
+  assert.deepEqual(JSON.parse(JSON.stringify(await service.sendLocalMachineRpc(validContext))), {
+    ok: false,
+    error: 'local_agent_disabled'
+  })
+  assert.equal(sent.length, 2)
 })

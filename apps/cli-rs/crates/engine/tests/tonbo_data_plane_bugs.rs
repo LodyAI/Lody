@@ -202,6 +202,50 @@ fn auth_only_first_probe_creates_a_readable_row_and_preserves_probe_states() {
 }
 
 #[test]
+fn an_empty_catalog_never_replaces_a_usable_row_of_the_same_launch() {
+    let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
+    let (workspace, room) = machine_flock();
+    let read = || {
+        hub.flock_get_optional(&workspace, &room, &["acpCapability", CONFIG])
+            .unwrap()
+            .unwrap()
+    };
+    let write = |entry: &Value| {
+        hub.write_acp_capabilities(&workspace, MACHINE, CONFIG, entry)
+            .unwrap()
+    };
+    let row = |source: &str, models: Value, config_options: Value| {
+        json!({
+            "cliType": "registry", "agentType": "test-agent", "models": models, "modes": [],
+            "configOptions": config_options, "fetchedAt": 1, "sourceVersion": source
+        })
+    };
+    let usable = row(
+        "runtime-1",
+        json!([{"modelId": "alpha", "name": "Alpha"}]),
+        json!([]),
+    );
+    write(&usable);
+
+    // A network blip or auth lag answers with nothing, or with a model picker without choices.
+    let empty = row("runtime-1", json!([]), json!([]));
+    let empty_picker = row(
+        "runtime-1",
+        json!([]),
+        json!([{"id": "model", "name": "Model", "category": "model", "type": "select", "options": []}]),
+    );
+    for failed_read in [&empty, &empty_picker] {
+        write(failed_read);
+        assert_eq!(read(), usable);
+    }
+
+    // A changed launch describes a different catalog, so its answer is recorded as is.
+    let relaunched = row("runtime-2", json!([]), json!([]));
+    write(&relaunched);
+    assert_eq!(read(), relaunched);
+}
+
+#[test]
 fn an_occupied_hash_and_a_legacy_reference_survive_until_their_models_are_reprobed() {
     let hub = LoroEngineHub::in_memory(MachineId(MACHINE.into()));
     let (workspace, room) = machine_flock();

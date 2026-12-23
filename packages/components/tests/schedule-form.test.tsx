@@ -198,7 +198,9 @@ describe('Schedule editor', () => {
         />
       )
     );
-    expect(container.querySelector('input')?.value).toBe('2026-11-01T01:30');
+    expect(container.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toBe(
+      '2026-11-01T01:30'
+    );
     await act(async () =>
       root.render(
         <ScheduledMessageTimeFields
@@ -211,7 +213,9 @@ describe('Schedule editor', () => {
         />
       )
     );
-    expect(container.querySelector('input')?.value).toBe('2026-11-01T17:30');
+    expect(container.querySelector<HTMLInputElement>('input[type="datetime-local"]')?.value).toBe(
+      '2026-11-01T17:30'
+    );
   });
 
   it('preserves typed composer changes in the saved Agent configuration', () => {
@@ -819,6 +823,34 @@ describe('Schedule MCP composer menu', () => {
       updatedAt: 0,
     },
   ];
+
+  it.each([3, 4])(
+    'only offers to override inherited MCP servers on capable schedule hosts (v%i)',
+    async (schedules) => {
+      const { McpSendAttentionDialog } = await import('@/components/chat/mcp-send-attention');
+      await act(async () => {
+        root.render(
+          <McpSendAttentionDialog
+            mode="schedule"
+            scheduleMachine={{ protocolCapabilities: { schedules } }}
+            request={{
+              machineName: 'Build host',
+              issues: [{ serverId: 'mcp-github', serverName: 'GitHub', state: 'needs_sign_in' }],
+            }}
+            onCancel={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onWithout={vi.fn()}
+            onContinue={vi.fn()}
+          />
+        );
+      });
+      const dialog = document.querySelector('[data-mcp-send-attention]')!;
+      expect(dialog.textContent).toContain(en['session.mcp.attention.saveAnyway']);
+      expect(dialog.textContent?.includes(en['session.mcp.attention.saveWithout'])).toBe(
+        schedules >= 4
+      );
+    }
+  );
 
   it('distinguishes follow-default (undefined), explicit empty [], and explicit server selection in the composer "+" menu', async () => {
     const { AttachmentAddMenu } = await import('@/components/chat/attachment-add-menu');

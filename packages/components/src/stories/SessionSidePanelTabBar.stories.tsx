@@ -129,6 +129,7 @@ const ALL_PANELS: SessionSidePanelOption[] = [
   { id: 'changes', label: 'All Changes', kind: 'changes' },
   { id: 'browser', label: 'Browser', kind: 'browser' },
   { id: 'ios-simulator', label: 'iOS Simulator', kind: 'ios-simulator' },
+  { id: 'android-emulator', label: 'Android Emulator', kind: 'android-emulator' },
   { id: 'pr', label: 'PR', kind: 'pr' },
 ];
 const INITIAL_TABS: SessionSidePanelTabItem[] = [

@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, spawnSync } from 'node:child_process'
+import { buildNotificationPermission } from './build-notification-permission.mjs'
 
 import {
   stagedRoostBindingPath,
@@ -18,6 +19,10 @@ import {
   shouldInjectSparklePublicKey,
   sparkleInfoPlistPath
 } from './sparkle-packaging.mjs'
+import {
+  assertPackagedAppServerBinary,
+  resolveBuilderReleaseChannel
+} from './app-server-packaging.mjs'
 import {
   assertPackagedRustCliBinary,
   defaultInheritEntitlementsPath,
@@ -70,6 +75,52 @@ export function prepareAndVerifyPackagedRustCli({
   return rustCheck
 }
 
+/**
+ * `lody-app-server` rides along in Nightly/Canary builds only. Verify it where it ships,
+ * sign it like the bundled `lody`, and fail when any other build carries a copy.
+ */
+export function prepareAndVerifyPackagedAppServer({
+  packedCliDir,
+  resourcesDir,
+  platform,
+  archName,
+  channel,
+  entitlementsPath = defaultInheritEntitlementsPath,
+  hasSigningCredentials = hasCodeSigningCredentials(process.env),
+  hostPlatform = process.platform,
+  env = process.env,
+  fsImpl = fs,
+  spawn = spawnSync
+}) {
+  const appServerCheck = assertPackagedAppServerBinary({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    arch: archName,
+    channel,
+    hostPlatform,
+    fsImpl,
+    spawn
+  })
+  if (appServerCheck.present) {
+    console.log(`[app-server] verified packaged binary at ${appServerCheck.binaryPath}`)
+    if ((platform === 'darwin' || platform === 'mas') && hostPlatform === 'darwin') {
+      const signInfo = signMacPackagedRustCliBinary({
+        binaryPath: appServerCheck.binaryPath,
+        entitlementsPath,
+        hasSigningCredentials,
+        env,
+        fsImpl,
+        spawn
+      })
+      console.log(
+        `[app-server] codesigned macOS binary with hardened runtime (identity=${signInfo.identity})`
+      )
+    }
+  }
+  return appServerCheck
+}
+
 const ARCH_NAMES = { 0: 'ia32', 1: 'x64', 2: 'armv7l', 3: 'arm64', 4: 'universal' }
 const SMOKE_TIMEOUT_MS = 120_000
 const DEEPSEEK_PACKAGED_ASSETS = [
@@ -115,6 +166,8 @@ export default async function afterPack(context) {
     const appDir = path.join(context.appOutDir, `${productFilename}.app`)
     binaryPath = path.join(appDir, 'Contents', 'MacOS', productFilename)
     resourcesDir = path.join(appDir, 'Contents', 'Resources')
+    // Compile for this target before the app and its nested binaries are signed.
+    buildNotificationPermission(resourcesDir, archName)
   } else {
     const executableName =
       context.packager.platformSpecificBuildOptions?.executableName ?? productFilename
@@ -237,6 +290,13 @@ export default async function afterPack(context) {
     platform,
     archName
   })
+  const appServerCheck = prepareAndVerifyPackagedAppServer({
+    packedCliDir,
+    resourcesDir,
+    platform,
+    archName,
+    channel: resolveBuilderReleaseChannel(context.packager.config)
+  })
 
   if (
     shouldAdHocSignSparkleApp({
@@ -257,6 +317,18 @@ export default async function afterPack(context) {
       if (postAdHocVerify.error || postAdHocVerify.status !== 0) {
         throw new Error(
           `[rust-cli] codesign verification failed after ad-hoc app signing: ${postAdHocVerify.error?.message ?? postAdHocVerify.stderr}`
+        )
+      }
+    }
+    if (appServerCheck.present && process.platform === 'darwin') {
+      const postAdHocVerify = spawnSync(
+        'codesign',
+        ['--verify', '--strict', appServerCheck.binaryPath],
+        { encoding: 'utf8' }
+      )
+      if (postAdHocVerify.error || postAdHocVerify.status !== 0) {
+        throw new Error(
+          `[app-server] codesign verification failed after ad-hoc app signing: ${postAdHocVerify.error?.message ?? postAdHocVerify.stderr}`
         )
       }
     }
@@ -334,6 +406,27 @@ export default async function afterPack(context) {
       )
     }
     console.log(`[rust-cli-smoke] packaged Rust CLI --version OK (${rustSmoke.stdout.trim()})`)
+  }
+
+  if (appServerCheck.present) {
+    const appServerSmoke = spawnSync(appServerCheck.binaryPath, ['--version'], {
+      env: { ...process.env, LODY_DISABLE_SHELL_ENV: '1' },
+      encoding: 'utf8',
+      timeout: SMOKE_TIMEOUT_MS,
+      windowsHide: true
+    })
+    if (appServerSmoke.error || appServerSmoke.status !== 0) {
+      const detail = [appServerSmoke.error?.message, appServerSmoke.stderr, appServerSmoke.stdout]
+        .filter(Boolean)
+        .join('\n')
+        .slice(-4000)
+      throw new Error(
+        `[app-server-smoke] packaged lody-app-server failed --version (exit ${String(appServerSmoke.status)}).\n${detail}`
+      )
+    }
+    console.log(
+      `[app-server-smoke] packaged lody-app-server --version OK (${appServerSmoke.stdout.trim()})`
+    )
   }
 
   const roostProbe = spawnSync(
@@ -504,6 +597,47 @@ export default async function afterPack(context) {
   }
   console.log(`[sorbet] packaged bundled runtime --version OK (${sorbetSmoke.stdout.trim()})`)
 
+  if (platform === 'win32' && archName !== 'ia32') {
+    const koffiProbe = [
+      `const { createRequire } = require('node:module');`,
+      `const { pathToFileURL } = require('node:url');`,
+      `const path = require('node:path');`,
+      `const sorbetRoot = ${JSON.stringify(path.resolve(packedSorbetDir))};`,
+      `const cjsKoffi = createRequire(path.join(sorbetRoot, 'dist', 'index.js'))('koffi');`,
+      `if (typeof cjsKoffi.load !== 'function') throw new Error('koffi CJS load missing');`,
+      `import(pathToFileURL(path.join(sorbetRoot, 'node_modules', 'koffi', 'index.js')).href).then(({ default: esmKoffi }) => {`,
+      `  if (typeof esmKoffi?.load !== 'function') throw new Error('koffi ESM load missing');`,
+      `  esmKoffi.load('kernel32.dll');`,
+      `  console.log('sorbet-koffi-ok');`,
+      `}, (error) => { console.error(error); process.exitCode = 1; });`
+    ].join('')
+    const koffiProbeResult = spawnSync(cliRuntimePath, ['-e', koffiProbe], {
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', NODE_PATH: '' },
+      encoding: 'utf8',
+      timeout: SMOKE_TIMEOUT_MS,
+      windowsHide: true
+    })
+    if (
+      koffiProbeResult.error ||
+      koffiProbeResult.status !== 0 ||
+      !koffiProbeResult.stdout.includes('sorbet-koffi-ok')
+    ) {
+      const detail = [
+        koffiProbeResult.error?.message,
+        koffiProbeResult.stderr,
+        koffiProbeResult.stdout
+      ]
+        .filter(Boolean)
+        .join('\n')
+        .slice(-4000)
+      throw new Error(
+        `[embedded-cli-smoke] bundled Sorbet koffi binding failed to load kernel32.dll in the packed app ` +
+          `(exit ${String(koffiProbeResult.status)}).\n${detail}`
+      )
+    }
+    console.log('[sorbet] packaged bundled runtime Windows koffi probe OK')
+  }
+
   await probePackagedSorbetProxyStartup({
     cliRuntimePath,
     packedSorbetDir,
@@ -632,6 +766,7 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     path.join('dist', 'acp-service.js'),
     path.join('dist', 'build-id'),
     path.join('dist', 'filesystem-worker.js'),
+    path.join('dist', 'image-worker.js'),
     path.join('dist', 'isolate-worker.mjs'),
     path.join('dist', 'plugin', 'codemode.js'),
     path.join('dist', 'plugin', 'runtime.js'),
@@ -718,6 +853,41 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     if (hasSeccomp || !fs.existsSync(path.join(srtVendorDir, 'srt-win', arch, 'srt-win.exe'))) {
       throw new Error(`[sorbet] win32-${arch} package missing srt-win.exe or includes seccomp`)
     }
+  }
+  const koffiDir = path.join(packedSorbetDir, 'node_modules', 'koffi')
+  const koromixScopeDir = path.join(packedSorbetDir, 'node_modules', '@koromix')
+  if (platform === 'win32') {
+    const requiredKoffiPaths = [
+      'package.json',
+      'index.js',
+      'index.cjs',
+      path.join('src', 'koffi', 'index.js'),
+      path.join('src', 'koffi', 'src', 'static.js')
+    ]
+    for (const relPath of requiredKoffiPaths) {
+      if (!fs.existsSync(path.join(koffiDir, relPath))) {
+        throw new Error(`[sorbet] win32-${arch} package missing node_modules/koffi/${relPath}`)
+      }
+    }
+    const koromixDirs = fs.existsSync(koromixScopeDir)
+      ? fs
+          .readdirSync(koromixScopeDir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+      : []
+    const expectedKoromixDir = `koffi-win32-${arch}`
+    if (
+      koromixDirs.length !== 1 ||
+      koromixDirs[0] !== expectedKoromixDir ||
+      !fs.existsSync(path.join(koromixScopeDir, expectedKoromixDir, 'index.js')) ||
+      !fs.existsSync(path.join(koromixScopeDir, expectedKoromixDir, `win32_${arch}`, 'koffi.node'))
+    ) {
+      throw new Error(
+        `[sorbet] win32-${arch} package koffi binding mismatch: found [${koromixDirs.join(', ')}]`
+      )
+    }
+  } else if (fs.existsSync(koffiDir) || fs.existsSync(koromixScopeDir)) {
+    throw new Error(`[sorbet] ${platform}-${arch} package must not include Windows koffi runtime`)
   }
 }
 

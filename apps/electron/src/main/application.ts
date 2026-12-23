@@ -26,10 +26,11 @@ import { handleDeepLink, initializeAuthDeepLinks } from './deep-link'
 import type { DesktopLaunchEvent } from './services/desktop-launch-buffer'
 import { registerLodyProtocolClient } from './protocol-client'
 import { getDesktopCallbackProtocol } from './desktop-channel'
-import { registerIpcServices } from './ipc/register-services'
-import { appServerCutoverDaemonEnv, initAppServerCutoverSwitch } from './app-server-cutover-switch'
+import { disposeIpcServices, registerIpcServices } from './ipc/register-services'
+import { initAppServerCutoverSwitch } from './app-server-cutover-switch'
 import { initNativeEngineSwitch } from './native-engine-switch'
 import {
+  focusMainWindow,
   openMainWindow,
   openOrFocusMainWindow,
   reloadMainWindowForDevbar,
@@ -39,12 +40,13 @@ import {
 import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 import {
   getMainWindow,
+  getPreferredConversationWindow,
   isAppQuitting,
   productWindows,
   setAppQuitting,
   setWindowsTrayAvailable
 } from './window-state'
-import { CliService } from './services/cli-service'
+import { CliService, resolveUserProcessEnv } from './services/cli-service'
 import { createElectronStorageGuard } from './services/storage-guard-electron'
 import { observeCliStorageWriteFailures } from './services/storage-guard-cli'
 import type { DesktopExecutionHost } from './services/desktop-execution-host'
@@ -120,10 +122,9 @@ export function startApplication(
   selfhost: Selfhost | null
 ): void {
   initNativeEngineSwitch()
+  // Resolved flags reach the embedded daemon through its own launch env (`cli-service`), never this
+  // process's: `app.relaunch()` inherits `process.env`, where a derived value would pin the engine.
   const appServerCutover = initAppServerCutoverSwitch()
-  if (appServerCutover.enabled) {
-    Object.assign(process.env, appServerCutoverDaemonEnv(appServerCutover))
-  }
   const createShellRuntime = () =>
     makeApplicationRuntime(LoginShellCacheLive.pipe(Layer.provide(loginShellEnvLayer())), {
       recover: recoverLoginShellCacheShutdown,
@@ -312,12 +313,62 @@ export function startApplication(
         forceEnable: process.env.LODY_ELECTRON_ENABLE_UPDATER === '1'
       })
     })
+    const trustedAuthUrl =
+      selfhost?.VITE_CONVEX_DEPLOY_URL ?? import.meta.env.VITE_CONVEX_DEPLOY_URL
+    const trustedAuthSiteUrl =
+      selfhost?.VITE_CONVEX_SITE_URL ?? import.meta.env.VITE_CONVEX_SITE_URL ?? trustedAuthUrl
+    const trustedServerUrl = selfhost?.VITE_SERVER_URL ?? import.meta.env.VITE_SERVER_URL
     const appServerRuntime = new AppServerRuntime({
       authService,
       selfhostOrigin: selfhost?.VITE_CONVEX_DEPLOY_URL,
-      getCutoverSwitch: () => appServerCutover
+      ...(isLocalPlatform()
+        ? {}
+        : {
+            authSiteOrigin: trustedAuthSiteUrl,
+            controlApiOrigin: trustedAuthUrl
+          }),
+      getLocalAgentAutoStartEnabled: () => cliService.getCliAutoStartEnabled(),
+      resolveUserProcessEnv,
+      spawnEnvOverrides: isLocalPlatform()
+        ? { LODY_PLATFORM: mainPlatformKind }
+        : {
+            LODY_PLATFORM: mainPlatformKind,
+            ...(trustedAuthUrl ? { LODY_AUTH_URL: trustedAuthUrl } : {}),
+            ...(trustedAuthSiteUrl ? { LODY_AUTH_SITE_URL: trustedAuthSiteUrl } : {}),
+            ...(trustedServerUrl ? { LODY_SERVER_URL: trustedServerUrl } : {}),
+            ...(selfhost?.VITE_CONVEX_DEPLOY_URL
+              ? { LODY_DESKTOP_SELFHOST_ORIGIN: selfhost.VITE_CONVEX_DEPLOY_URL }
+              : {}),
+            ...(import.meta.env.VITE_LORO_STREAMS_BASE_URL
+              ? { LODY_LORO_STREAMS_BASE_URL: import.meta.env.VITE_LORO_STREAMS_BASE_URL }
+              : {}),
+            LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
+          },
+      getCutoverSwitch: () => appServerCutover,
+      probeDaemonState: () => cliService.probeLocalDaemonState(),
+      resetDaemonE2eeIdentity: (message) => cliService.resetLocalE2eeIdentity(message),
+      onAgentSubsystemStateChanged: () => {
+        cliService.syncExternalCliState()
+        if (
+          appServerRuntime.isHostControlActive &&
+          appServerRuntime.getAgentSubsystemCliState({
+            localAgentEnabled: cliService.getCliAutoStartEnabled(),
+            preventSleepEnabled: cliService.getCliState().preventSleepEnabled
+          }).phase === 'running'
+        ) {
+          loroDataPlaneRelay?.wake()
+        }
+      }
     })
-    const notificationService = new NotificationService(() => getMainWindow())
+    cliService.setExternalCliStateProvider((options) =>
+      appServerRuntime.isHostControlActive
+        ? appServerRuntime.getAgentSubsystemCliState(options)
+        : null
+    )
+    const notificationService = new NotificationService(
+      (options) => getPreferredConversationWindow(options),
+      focusMainWindow
+    )
     const windowsTrayService = new WindowsTrayService({
       iconPath: trayIcon,
       productName: PRODUCT_NAME,
@@ -342,7 +393,10 @@ export function startApplication(
     electronApp.setAppUserModelId(desktopInstallationProfile.desktopAppId)
     const globalShortcutsService = createGlobalShortcutsService(icon)
     globalShortcutsService.registerAll()
-    app.once('will-quit', () => globalShortcutsService.dispose())
+    app.once('will-quit', () => {
+      disposeIpcServices()
+      globalShortcutsService.dispose()
+    })
     windowShortcuts.install(app, {
       getFocusedWindow: () => BrowserWindow.getFocusedWindow(),
       isDev: is.dev,
@@ -433,7 +487,9 @@ export function startApplication(
         await appServerRuntime.start().catch(() => false)
         if (isAppQuitting()) return
         if (appServerRuntime.isHostControlActive) {
-          await appServerRuntime.setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+          await appServerRuntime.initializeWorkspaceAndAgent(() =>
+            cliService.getCliAutoStartEnabled()
+          )
           return
         }
       }
@@ -606,7 +662,7 @@ export function startApplication(
 export function handleDesktopLaunch(event: DesktopLaunchEvent): void {
   if (event.url) handleDeepLink(event.url)
   if (event.activate) {
-    const window = getMainWindow()
+    const window = getPreferredConversationWindow()
     if (window && !window.isDestroyed()) openOrFocusMainWindow({ icon })
   }
 }

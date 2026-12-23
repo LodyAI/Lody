@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { useTranslation } from 'react-i18next';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -107,6 +108,7 @@ export function BrowserPreviewToolbar({
   trailingSlot,
   className,
 }: BrowserPreviewToolbarProps) {
+  const { t } = useTranslation();
   return (
     <div {...withClassName(stylex.props(styles.toolbar), className)}>
       <div {...stylex.props(styles.navGroup)}>
@@ -117,7 +119,7 @@ export function BrowserPreviewToolbar({
           icon
           disabled={!canGoBack}
           onClick={onBack}
-          aria-label="Back"
+          aria-label={t('sessions.browser.back', 'Back')}
         >
           <ArrowLeft {...stylex.props(styles.glyph14)} />
         </Button>
@@ -128,7 +130,7 @@ export function BrowserPreviewToolbar({
           icon
           disabled={!canGoForward}
           onClick={onForward}
-          aria-label="Forward"
+          aria-label={t('sessions.browser.forward', 'Forward')}
         >
           <ArrowRight {...stylex.props(styles.glyph14)} />
         </Button>
@@ -138,7 +140,11 @@ export function BrowserPreviewToolbar({
           size="mini"
           icon
           onClick={onReload}
-          aria-label={loading ? 'Stop loading' : 'Reload'}
+          aria-label={
+            loading
+              ? t('sessions.browser.stop', 'Stop loading')
+              : t('sessions.browser.reload', 'Reload')
+          }
         >
           {loading ? (
             <X {...stylex.props(styles.glyph14)} />
@@ -163,7 +169,10 @@ export function BrowserPreviewToolbar({
             size="mini"
             icon={!annotateLabel}
             aria-label={
-              annotateAriaLabel ?? (annotating ? 'Exit annotation mode' : 'Annotate page')
+              annotateAriaLabel ??
+              (annotating
+                ? t('sessions.browser.annotationDisable', 'Exit annotation mode')
+                : t('sessions.browser.annotationEnable', 'Annotate page'))
             }
             aria-pressed={annotating}
             onClick={onToggleAnnotate}
@@ -179,7 +188,7 @@ export function BrowserPreviewToolbar({
             size="mini"
             icon
             onClick={onShare}
-            aria-label="Share preview"
+            aria-label={t('sessions.browser.share', 'Share preview')}
           >
             <Share2 {...stylex.props(styles.glyph14)} />
           </Button>
@@ -191,7 +200,7 @@ export function BrowserPreviewToolbar({
             size="mini"
             icon
             onClick={onOpenExternal}
-            aria-label="Open external"
+            aria-label={t('sessions.browser.openExternal', 'Open in default browser')}
           >
             <ExternalLink {...stylex.props(styles.glyph14)} />
           </Button>

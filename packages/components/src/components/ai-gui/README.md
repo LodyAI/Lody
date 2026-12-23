@@ -54,14 +54,25 @@ the reasoning behind those rules.
   Rendering and search extraction share CJK-friendly emphasis parsing, so bold
   sentences ending in punctuation can touch subsequent prose without exposing
   their markers; see [CJK emphasis](../../../../../specs/markdown-cjk-emphasis.md).
-  After mounting in the browser, the renderer loads KaTeX's bundled Copy-tex
-  extension through `markdown-math-copy.ts`, keeping Node imports free of DOM
-  access. The extension converts selected rendered formulas to LaTeX
-  in the clipboard's plain text (`$...$` inline, `$$...$$` display), including
-  selections mixed with prose; the selected HTML is preserved. Partial formula
-  selections expand to the complete formula. The native selection guard stops
-  incomplete copy events before the extension can write clipboard data; see the
-  [integration note](../../../../../.agents/notes/implemented/feature/2026-10-16-math-selection-copy.md).
+  After mounting in the browser, the renderer acquires the ref-counted document
+  copy listener from `markdown-selection-copy.ts` on its `ownerDocument` (bubble
+  phase, strictly after `useConversationTextSelection`'s capture guard, with
+  `@lody/ui/dom-realm` guards for detached popup windows and zero module-level
+  DOM access). Native selection copies normalize GitHub/resource/file chips
+  (stripping flex wrappers and decorative icons to clean inline `owner/repo#123`
+  links or labels), emit `font-weight: 700` on copied `h1`–`h6` elements so
+  editors without native heading blocks such as Slack retain bold without
+  injecting `<strong>`, strip embedded code-block/table/mermaid chrome, preserve
+  code and diff line breaks, and convert selected KaTeX formulas to LaTeX in
+  `text/plain` (`$...$` inline, `$$...$$` display, expanding partial selections)
+  while preserving `.katex` HTML. Message and code-block copy buttons stay raw
+  source text, and ordinary prose keeps browser default copying. `markdown-selection-copy.ts`
+  also owns the shared `MARKDOWN_DOM` markers and range/DOM helpers reused by
+  `message-quote-markdown.ts`, `message-quote-navigation.ts`, and `markdown-table.tsx`.
+  GitHub reference chips pair their body and localized `aria-label` structurally
+  through `useGitHubReferenceChip` rather than emitting an inline visually-hidden
+  text node. See the
+  [selection copy decision](../../../../../.agents/notes/implemented/feature/2026-12-22-markdown-selection-copy.md).
   `markdown-code-block.tsx` owns fenced
   blocks, wrap, and Markdown-fence preview (`markdown-code-highlight.ts` the Highlights
   tokens). Unsupported optional languages use an isolated Shiki fallback;
@@ -251,7 +262,7 @@ states, and the "no output" status).
   A directory placeholder keeps the local body until formal history is hydrated;
   the formal row then wins once under the same key. These rows stay outside
   authoritative history and outline/export facts. Sending feedback does not imply
-  owner delivery or execution. [Decision](../../../../../.agents/notes/proposed/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
+  owner delivery or execution. [Decision](../../../../../.agents/notes/implemented/architecture/2026-10-13-backend-independent-send-acceptance.md#local-row-anchoring-and-hydrated-handoff).
 - **Touch input before scroll delivery.** The adapter releases following on a single
   upward conversation pan, including its final touch position when no move was
   delivered. The controller adopts post-touch momentum as reader movement even if
@@ -273,7 +284,7 @@ states, and the "no output" status).
   follow at the exact edge; near-edge recovery needs that native signal.
   [Decision and verification](../../../../../.agents/notes/implemented/bug-fix/2026-10-11-mobile-conversation-bottom-ownership.md).
 - **`buildChatStreamItems()` filtering.** An empty assistant entry renders `null`,
-  which Virtua cannot measure, and a duplicate history id produces a duplicate key
+  which the scroll engine cannot measure, and a duplicate history id produces a duplicate key
   that desyncs the list.
 - **`message.finished`.** It is also set during teardown, so it cannot prove that a
   turn completed.
@@ -292,7 +303,7 @@ states, and the "no output" status).
 - **No replay on a live row remount.** A session switch or virtualized row
   remount can mount a stream with existing text. The patched engine seeds that
   text as revealed and continues to animate later additions.
-- **The gutter rule.** Virtua rows are absolutely positioned and ignore scroller
+- **The gutter rule.** Conversation rows are absolutely positioned and ignore scroller
   padding, so the rail has to come from `ConversationColumn`.
 - **The Mermaid viewer replacement, and click-to-activate in a message.**
   The earlier bundled overlay could not be left on touch, and the pan/zoom canvas
@@ -302,6 +313,14 @@ states, and the "no output" status).
   [mermaid-diagram-rendering.md](mermaid-diagram-rendering.md).
 
 ## Manual disclosures
+
+Compute the visible answer boundary once per finished segment. The local Loro
+reader projects headers for long assistant replies, including streaming ones.
+Mounted rows read nested content by container id. The reader retains the last
+128 fields. Use lengths and block metadata for summaries so building virtual
+rows does not read every body. Search and copy explicitly traverse folded
+prose in display order for copy and source order for search. Plugin block ids
+count all preceding fences in source order, including unsupported languages.
 
 Opening or closing a work group, tool group, command detail or terminal detail
 switches the conversation to reading mode and holds the clicked header at its
@@ -431,10 +450,16 @@ initial `created` status as “Sent”. The header reports the total and expands
 lists longer than five rows; the default viewport holds five compact rows with internal
 scrolling. Expanded lists retain the Subagent Task panel’s 22rem height cap and internal
 scrollbar. Controls use `@lody/ui`.
-`buildChatVirtualRows` combines consecutive pure progress records of the same kind
-(`create` vs `chat`, including separate MCP calls) under the first record's key without
-ever merging create and chat rows together; a different message or an unhydrated turn
-ends the group. The row retains its final turn index so visible
+`buildChatVirtualRows` combines consecutive pure session-activity records (create and
+chat progress, including separate MCP calls, and parent-side `session_settled` notices)
+under the first record's key; a different message or an unhydrated turn ends the group.
+`session-activity-panel.tsx` keeps a single-kind group in its standalone panel. A group
+mixing kinds (e.g. send then settle) renders as one card with one row per target
+Session in first-appearance order, so the same Session is never listed twice: the
+header joins the per-kind counts; a settled Session's mark is the green settled check,
+otherwise the mark shows its latest create/chat status, and a deferred settle shows its
+label after the title. The trailing slot holds only the agent, so every column lines up
+across rows. Past five rows the list scrolls inside the card. The row retains its final turn index so visible
 range reporting keeps every grouped turn hydrated. Failure summaries
 remain outside the bounded card list, and card navigation/title/status remain live.
 Message-selection mode keeps original rows so each selected id matches one record.
@@ -452,9 +477,10 @@ a missing persisted-history message variant.
 `settled-session-list.tsx` renders `system_notice` (`name: "session_settled"`) records
 written by MCP `lody_session_manage(action="settle")`. In the calling conversation,
 settled child targets render in a Subagent Task-style panel with a green `CheckCircle2`
-header, clean title + agent/role rows (no per-row checkmarks, optional deferred label),
-and a centered bottom "Show more" / "Show less" disclosure row when more than five
-targets are present; consecutive pure settled rows coalesce in `buildChatVirtualRows`.
+header, clean title + agent/role rows (no per-row checkmarks, but an empty mark column
+so titles share the rail of the header text and of sent/created rows; optional deferred
+label), and a centered bottom "Show more" / "Show less" disclosure row when more than
+five targets are present.
 In a settled child conversation (`sourceSession` present) or self-settle, it renders an
 inline dashed divider notice with clickable parent navigation and ellipsis truncation.
 

@@ -65,8 +65,11 @@ function NestedSurfacesHarness({ onPageBack }: { onPageBack: () => void }) {
 describe('mobile back navigation stack', () => {
   let container: HTMLDivElement;
   let root: Root;
+  const originalAnimate = Object.getOwnPropertyDescriptor(Element.prototype, 'animate');
+  const animateSpy = vi.fn();
 
   beforeEach(() => {
+    Element.prototype.animate = animateSpy.mockClear();
     consumeMobileBackNavigation();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     container = document.createElement('div');
@@ -82,15 +85,15 @@ describe('mobile back navigation stack', () => {
     consumeMobileBackNavigation();
     container.remove();
     vi.useRealTimers();
+    // Other sidebar tests in this jsdom worker rely on Web Animations being absent.
+    if (originalAnimate) Object.defineProperty(Element.prototype, 'animate', originalAnimate);
+    else Reflect.deleteProperty(Element.prototype, 'animate');
   });
 
   it('slides a drill page off to the right and reveals the destination instead of pushing it right-to-left', async () => {
     await act(async () => {
       root.render(<DrillStackHarness />);
     });
-
-    const animateSpy = vi.fn();
-    Element.prototype.animate = animateSpy;
 
     let handled = false;
     await act(async () => {

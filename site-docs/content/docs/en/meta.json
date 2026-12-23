@@ -1,4 +1,11 @@
 {
   "title": "Lody Docs",
-  "pages": ["index", "(getting-started)", "(core-concepts)", "(guides)", "(reference)", "(migrating)"]
+  "pages": [
+    "index",
+    "(getting-started)",
+    "(core-concepts)",
+    "(guides)",
+    "(workspace-tools)",
+    "(reference)"
+  ]
 }

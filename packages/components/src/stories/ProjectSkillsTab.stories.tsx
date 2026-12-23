@@ -282,3 +282,91 @@ export const GroupError: Story = {
     ],
   },
 };
+
+const GITHUB_LOCKFILE_GROUPS: ProjectSkillResolvedGroup[] = [
+  {
+    scope: 'project',
+    dir: 'skills',
+    registration: 'found',
+    truncated: false,
+    skills: [
+      {
+        id: 'skills/workspace-mcp',
+        name: 'workspace-mcp',
+        description: 'Inspect local repository status and run structured workspace queries.',
+        version: '1.1.0',
+        author: 'acme-platform',
+        relativePath: 'skills/workspace-mcp/SKILL.md',
+        isSymlink: false,
+        content: [
+          '## Overview',
+          'Use this skill to query workspace status and inspect build diagnostics.',
+          '1. Run `pnpm status` to check repo health.',
+          '2. Report actionable findings concisely.',
+        ].join('\n'),
+      },
+    ],
+  },
+  {
+    scope: 'project',
+    dir: 'skills-lock.json',
+    sourceKind: 'lockfile',
+    registration: 'found',
+    truncated: false,
+    skills: [
+      {
+        id: 'skills-lock.json/open-code-review',
+        name: 'open-code-review',
+        relativePath: 'skills/open-code-review/SKILL.md',
+        isSymlink: false,
+        lockfile: {
+          source: 'acme-org/open-code-review',
+          sourceType: 'github',
+          ref: 'v1.14.5',
+          commit: 'de86a3b8461833376ede9c1ad03cf267d9056432',
+          skillPath: 'skills/open-code-review/SKILL.md',
+        },
+      },
+      {
+        id: 'skills-lock.json/release-audit',
+        name: 'release-audit',
+        relativePath: 'skills/release-audit/SKILL.md',
+        isSymlink: false,
+        lockfile: {
+          source: 'acme-org/agent-skills',
+          sourceType: 'github',
+          commit: '7f42c91b8a34d20e91a5f0c18b7e6d2341a0bc9e',
+          skillPath: 'skills/release-audit/SKILL.md',
+        },
+      },
+      {
+        id: 'skills-lock.json/workspace-mcp',
+        name: 'workspace-mcp',
+        description: 'Inspect local repository status and run structured workspace queries.',
+        version: '1.1.0',
+        author: 'acme-platform',
+        relativePath: 'skills/workspace-mcp/SKILL.md',
+        isSymlink: false,
+        content: [
+          '## Overview',
+          'Use this skill to query workspace status and inspect build diagnostics.',
+        ].join('\n'),
+        lockfile: {
+          source: './skills',
+          sourceType: 'local',
+        },
+      },
+    ],
+  },
+];
+
+export const GitHubSkillsLockfile: Story = {
+  args: {
+    status: 'ready',
+    groups: GITHUB_LOCKFILE_GROUPS,
+    stale: false,
+    fetchedAt: FETCHED_AT,
+    onRefresh: noop,
+    onOpenWorktreeSetup: noop,
+  },
+};

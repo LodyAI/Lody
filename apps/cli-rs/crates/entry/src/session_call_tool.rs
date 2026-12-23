@@ -211,7 +211,7 @@ pub async fn execute_session_call_tool(
     if req
         .arguments
         .as_object()
-        .is_some_and(|obj| obj.contains_key("attachments"))
+        .is_some_and(|obj| obj.get("attachments").is_some_and(|v| !v.is_null()))
         && resolved.workdir.is_none()
     {
         return Err(PortError::with_code(
@@ -298,7 +298,8 @@ pub(crate) async fn handle_machine_rpc_session_call_tool(
             ));
         }
         SessionToolAccountBinding::LocalOnly => {
-            let trimmed_local_uid = st.local_user_id.trim();
+            let local_uid = st.current_local_user_id();
+            let trimmed_local_uid = local_uid.trim();
             if trimmed_local_uid.is_empty() {
                 return Err(PortError::new(
                     PortErrorKind::Unauthorized,

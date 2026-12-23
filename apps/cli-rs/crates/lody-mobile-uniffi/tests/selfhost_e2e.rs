@@ -9,10 +9,7 @@
 //! `pnpm install` output fails the test. `LODY_SELFHOST_NODE` overrides `node`.
 #![allow(clippy::disallowed_methods)]
 
-use base64::{
-    Engine as _,
-    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientError, MobileClientEvent, MobileEventListener,
     MobileKekCustodyBridge, MobileLodyClient, MobileProductionConfig, MobileTodayCommand,
@@ -75,6 +72,7 @@ impl SelfhostServer {
         let node = std::env::var_os("LODY_SELFHOST_NODE").unwrap_or_else(|| "node".into());
         let dir = tempfile::tempdir().expect("selfhost tempdir");
         let mut child = Command::new(&node)
+            .env("LODY_SELFHOST_NATIVE_READS", "1")
             .current_dir(&root)
             .args(["--no-use-env-proxy", "--import"])
             .arg(&loader)
@@ -388,96 +386,117 @@ fn command(client: &MobileLodyClient, command: Value) -> Value {
     serde_json::from_str::<Value>(&raw).expect("command reply")["reply"]["data"].take()
 }
 
-fn scan_namespaces(
-    dir: &Path,
-    phase: &str,
-    plain_ws: &str,
-    encrypted_ws: &str,
-    nonce: &str,
-    secrets: [(&str, &str); 2],
-) {
-    let plain = format!("ns_{}.sqlite3", hex::encode(plain_ws));
-    let encrypted = format!("ns_{}.sqlite3", hex::encode(encrypted_ws));
-    let mut needles = Vec::new();
-    for (label, text) in secrets {
-        needles.push((label, "utf8", text.to_owned()));
-        needles.push((label, "hex", hex::encode(text)));
-        needles.push((label, "HEX", hex::encode_upper(text)));
-        // A canary may be embedded in a larger Base64 payload. Match full triples at
-        // all three alignments so surrounding bytes and padding cannot hide it.
-        for offset in 0..3 {
-            let bytes = &text.as_bytes()[offset..];
-            let triples = &bytes[..bytes.len() / 3 * 3];
-            let standard = STANDARD_NO_PAD.encode(triples);
-            let url = URL_SAFE_NO_PAD.encode(triples);
-            if url != standard {
-                needles.push((label, "base64url", url));
-            }
-            needles.push((label, "base64", standard));
-        }
-    }
-    let mut databases = 0;
-    let mut wals = 0;
-    let mut shms = 0;
-    let mut scanned = 0;
-    let mut encrypted_wal_bytes = 0;
-    let mut controls = 0;
-    let mut leaks = Vec::new();
-    for entry in std::fs::read_dir(dir).expect("mobile namespaces") {
-        let path = entry.expect("namespace entry").path();
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .expect("namespace filename");
-        if !name.starts_with("ns_") {
-            continue;
-        }
-        let db = name
-            .strip_suffix("-wal")
-            .or_else(|| name.strip_suffix("-shm"))
-            .unwrap_or(name);
-        if !db.ends_with(".sqlite3") {
-            continue;
-        }
-        let bytes = std::fs::read(&path).expect("read namespace file");
-        scanned += bytes.len();
-        if name.ends_with("-wal") {
-            wals += 1;
-            if db == encrypted {
-                encrypted_wal_bytes = bytes.len();
-            }
-        } else if name.ends_with("-shm") {
-            shms += 1;
-        } else {
-            databases += 1;
-        }
-        if db == plain {
-            controls += bytes
-                .windows(nonce.len())
-                .filter(|w| *w == nonce.as_bytes())
-                .count();
-        }
-        for (label, encoding, needle) in &needles {
-            if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
-                leaks.push((name.to_owned(), label, encoding));
-            }
-        }
-    }
-    println!(
-        "R19 {phase}: db={databases} wal={wals} shm={shms} bytes={scanned} plaintext_control_hits={controls} encrypted_canary_hits={}",
-        leaks.len()
+#[path = "../../engine/tests/support/legacy_namespace.rs"]
+mod legacy_namespace;
+
+fn seal_mobile_fixture(env: &Env, ws: &str) {
+    use lody_mobile_uniffi::callbacks::MobileLoroKekCustody;
+    use loro_e2ee::loro_e2ee_core::{kdf::hkdf_sha256, protocol::epoch::custody::NodeDeviceKind};
+    use loro_e2ee::{CustodyContainer, CustodyScope, KekCustody, custody_kek_aad};
+
+    let db = rusqlite::Connection::open_with_flags(
+        env.data_dir().join("e2ee.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (server_id, group_id, blob): (String, [u8; 32], Vec<u8>) = db
+        .query_row(
+            "SELECT server_id, group_id, custody_blob FROM e2ee_group_state",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let scope = CustodyScope {
+        server_id,
+        group_id,
+    };
+    let container = CustodyContainer::decode(&blob).unwrap();
+    let aad = custody_kek_aad(&scope, &container.device_id).unwrap();
+    let custody = MobileLoroKekCustody::new(Arc::new(Keychain), ws, "lody-host-kek");
+    let dek = env
+        .rt
+        .block_on(custody.unwrap_kek(&container.key_id, &aad, &container.wrapped_dek))
+        .unwrap();
+    let (secrets, identity) = loro_e2ee::custody::open_device_secrets(
+        &dek,
+        &scope.group_id,
+        NodeDeviceKind::Personal,
+        &ProtocolProfile::LODY_V1,
+        &container.encrypted_device_blob,
+    )
+    .unwrap();
+    let mut info = format!("lody/namespace-at-rest-key/v1\0{}\0", scope.server_id).into_bytes();
+    info.extend_from_slice(&identity.device_id);
+    let key = loro_repo_engine::AtRestKey::from_zeroizing(
+        hkdf_sha256::<32>(&secrets.encryption_seed, Some(&scope.group_id), &info).unwrap(),
     );
-    assert!(leaks.is_empty(), "R19 plaintext leaks: {leaks:?}");
-    if phase == "live" {
-        assert!(
-            encrypted_wal_bytes > 0,
-            "scan missed the live encrypted WAL"
-        );
-    }
-    for db in [plain, encrypted] {
-        assert!(dir.join(db).metadata().expect("workspace database").len() > 0);
-    }
-    assert!(controls > 0, "plaintext prompt absent from its namespace");
+    legacy_namespace::seal_legacy(&env.data_dir().join("repo"), ws, key);
+}
+
+// Re-encrypt the active package with Electron's opaque source label. Keep the original
+// service locator, recovery identity, ledger anchor, password slots and file wrap.
+fn publish_desktop_package(env: &Env, file: &[u8], site: &str, vault_id: &str) {
+    use loro_e2ee::dto::RecoveryVaultCiphertextDto as Dto;
+    use loro_e2ee::loro_e2ee_core::protocol::vault::{RecoveryVault, seal_index_with_rng};
+
+    let (_, jwt) = env.send(
+        env.http
+            .get(format!("{site}/api/auth/convex/token"))
+            .bearer_auth(&env.token),
+    );
+    let rpc = |kind: &str, method: &str, args: Value| {
+        let (status, mut reply) = env.send(env.http.post(format!("{}/api/{kind}", env.url("convexUrl")))
+            .bearer_auth(jwt["token"].as_str().unwrap())
+            .json(&json!({"path": format!("e2eeRecoveryVault:{method}"), "format": "json", "args": args})));
+        assert_eq!(status, 200, "{method}");
+        assert_eq!(reply["status"], "success", "{method}");
+        reply["value"].take()
+    };
+    let read = |method, args| {
+        serde_json::from_value::<Dto>(rpc("query", method, args))
+            .unwrap()
+            .to_core()
+            .unwrap()
+    };
+    let entry = |id: &str| read("readEntry", json!({"vaultId":vault_id, "entryId":id}));
+    let current = read("readIndex", json!({"vaultId":vault_id}));
+    let vault =
+        RecoveryVault::open_with_file(file, site, &entry(vault_id), Some(&current), None).unwrap();
+    let mut index = vault.index().clone();
+    let active = index.entries.iter_mut().find(|r| !r.retired).unwrap();
+    let mut package = vault
+        .open_workspace_entry(active, &entry(&active.entry_id))
+        .unwrap();
+    package.trust.source = "desktop verified ledger".into();
+    let mut rng = loro_e2ee::OsCryptoRng;
+    let (ciphertext, reference) = vault
+        .seal_workspace_entry(&hex::encode([0x42; 32]), &package, &mut rng)
+        .unwrap();
+    *active = reference;
+    assert_eq!(
+        rpc(
+            "mutation",
+            "putImmutable",
+            json!({
+                "vaultId":vault_id, "entry":Dto::from_core(&ciphertext),
+            })
+        )["ok"],
+        true
+    );
+    let pin = vault.pin().unwrap();
+    let next =
+        seal_index_with_rng(vault.master_key(), vault_id, Some(pin), &index, &mut rng).unwrap();
+    assert_eq!(
+        rpc(
+            "mutation",
+            "compareAndSwapIndex",
+            json!({
+                "vaultId":vault_id, "expected":{"revision":pin.revision, "digest":pin.digest},
+                "next":Dto::from_core(&next), "referencedEntryIds":index.referenced_entry_ids(),
+            })
+        )["outcome"],
+        "Committed"
+    );
 }
 
 #[test]
@@ -584,6 +603,7 @@ fn selfhost_journey() {
         json!({
             "workspaceId": ws, "sessionId": sid, "machineId": machine,
             "agentConfigId": env.url("agentConfigId"), "title": "Selfhost E2E",
+            "projectId":format!("{machine}:local:{}",env.url("localProjectId")), "useWorktree":false,
             "prompt": format!("Mobile selfhost turn [{nonce}]"), "billingEntitlement": null,
         }),
     );
@@ -593,6 +613,108 @@ fn selfhost_journey() {
     events.wait_event("scripted-acp reply echoing the nonce", from, |e| {
         e.contains(&format!("Echo: Mobile selfhost turn [{nonce}]")) && e.contains("assistant")
     });
+
+    let stats = || {
+        env.send(env.http.get(format!("{site}/__audit/native-reads")))
+            .1
+    };
+    let before = stats();
+    assert_eq!(before["registered"], true, "{before}");
+    let mut page = json!({"workspaceId":ws,"userId":env.ready["testAccount"]["userId"],"sessionId":sid,"relativePath":"","limit":1});
+    let first = call(&client, "listDir", page.clone());
+    assert_eq!(
+        first["entries"].as_array().map(Vec::len),
+        Some(1),
+        "{first}"
+    );
+    page["cursor"] = json!(first["nextCursor"].as_str().expect("first continuation"));
+    let second = call(&client, "listDir", page);
+    assert_ne!(first["entries"], second["entries"]);
+    assert_eq!(second["entries"].as_array().map(Vec::len), Some(1));
+    let file = call(
+        &client,
+        "readFile",
+        json!({"workspaceId":ws,"sessionId":sid,"path":"src/hello.ts"}),
+    );
+    assert_eq!(
+        file["text"], "export const greeting = \"hello-parity\";\n",
+        "{file}"
+    );
+    let chunk = call(
+        &client,
+        "readFileChunk",
+        json!({"workspaceId":ws,"sessionId":sid,"path":"src/hello.ts","offset":0}),
+    );
+    assert_eq!(chunk["sizeBytes"], file["bytes"], "{chunk}");
+    assert!(
+        chunk["revision"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("cc3.")),
+        "{chunk}"
+    );
+    let changes = call(
+        &client,
+        "workspaceChanges",
+        json!({"workspaceId":ws,"sessionId":sid,"scope":"uncommitted","limit":16}),
+    );
+    assert!(
+        changes["files"]
+            .as_array()
+            .is_some_and(|files| files.iter().any(|entry| entry["path"] == "README.md")),
+        "{changes}"
+    );
+    let diff = call(
+        &client,
+        "fileDiff",
+        json!({"workspaceId":ws,"sessionId":sid,"scope":"uncommitted","path":"README.md"}),
+    );
+    assert_eq!(diff["old"]["text"], "# Parity Fixture Repo\n", "{diff}");
+    assert_eq!(diff["new"]["text"], "# Mobile reading fixture\n", "{diff}");
+    let after = stats();
+    assert_eq!(
+        after,
+        json!({"directory":before["directory"].as_u64().unwrap()+1,"issued":1,"verified":1,"registered":true})
+    );
+
+    // Synthetic output from Android's encodeRustRuntimeCommand. Exercise the
+    // same payload via Swift's runtimeCall too, against the live session.
+    let commands: std::collections::BTreeMap<String, Value> =
+        serde_json::from_str(include_str!("android-code-collab.json")).unwrap();
+    assert_eq!(commands.len(), 6);
+    for (action, mut command) in commands {
+        assert_eq!(command["command"]["action"], action);
+        let payload = &mut command["command"]["payload"];
+        assert_eq!(payload["workspaceId"], "ws-1");
+        assert_eq!(payload["sessionId"], "s1");
+        payload["workspaceId"] = json!(ws);
+        payload["sessionId"] = json!(sid);
+        if action == "listDir" {
+            assert_eq!(payload["userId"], "user-1");
+            payload["userId"] = env.ready["testAccount"]["userId"].clone();
+        }
+        let expected = if action == "readFile" {
+            // No selected session means the read must stop before reaching the host.
+            payload["sessionId"] = json!("missing-session");
+            MobileClientError::not_found("session_not_found")
+        } else {
+            // An old cursor or v3 revision cannot be forwarded to a legacy method.
+            if action == "readFileChunk" {
+                payload["revision"] = json!("cc3.invalid");
+            }
+            MobileClientError::new("stale", "stale")
+        };
+        let swift_params = payload.to_string();
+        assert_eq!(
+            client.execute_json(command.to_string()),
+            Err(expected.clone()),
+            "{action}"
+        );
+        assert_eq!(
+            client.runtime_call(action.clone(), swift_params),
+            Err(expected),
+            "{action}"
+        );
+    }
 
     // Feature RPC over Streams gets a validated daemon reply (this daemon runs without preview
     // control, so the reply is its typed refusal rather than a timeout); unpinned fails closed.
@@ -640,6 +762,19 @@ fn selfhost_journey() {
         "{}",
         ping.result
     );
+    let denied = env
+        .rt
+        .block_on(rpc.send_feature_rpc(
+            &WorkspaceId(ws.clone()),
+            &MachineId(machine.clone()),
+            "selfhost-protected-directory",
+            "code-collab/v3-query",
+            json!({"sessionId":sid,"rootId":"main","kind":"dir","path":"",
+            "hostInstance":"0123456789abcdef0123456789abcdef","capabilityGeneration":1,"limit":1}),
+            None,
+        ))
+        .expect_err("encrypted mobile v3 cannot use a plaintext workspace");
+    assert_eq!(denied.kind, PortErrorKind::Forbidden);
     let refused = preview_status(&ws, "selfhost-preview").expect_err("no preview control");
     assert_eq!(
         (refused.kind, refused.message.as_str()),
@@ -728,25 +863,18 @@ fn selfhost_journey() {
     let rebound = open_encrypted_attachment(ews.clone(), "other-session".into(), manifest, chunks);
     assert!(rebound.is_err(), "attachment AAD must bind the session");
 
-    // 4. Scan while the WAL is live and after suspension checkpoints the databases.
+    // 4. Check both namespace schemas with SQLite before and after suspension.
     let sync = command(
         &client,
         json!({"domain": "workspace", "action": "sync", "workspace_id": ews}),
     );
     assert_eq!(sync["blockedRooms"], 0, "{sync}");
-    let scan = |phase| {
-        scan_namespaces(
-            &env.data_dir().join("repo/namespaces"),
-            phase,
-            &ws,
-            &ews,
-            &nonce,
-            [("chat", &chat), ("today", &today)],
-        )
-    };
-    scan("live");
+    let repo_root = env.data_dir().join("repo");
+    for id in [&ws, &ews] {
+        assert_eq!(legacy_namespace::schema(&repo_root, id), 1);
+    }
     client.suspend(5_000).expect("suspend");
-    scan("suspended");
+    assert_eq!(legacy_namespace::schema(&repo_root, &ews), 1);
     client.resume().expect("resume");
     client.trim_memory(1, 1).expect("trim");
     let second = open_mobile_lody_client_production(env.config(&env.data_dir(), false));
@@ -811,6 +939,8 @@ fn selfhost_journey() {
     client.stop().expect("stop");
     drop(client);
 
+    seal_mobile_fixture(&env, &ews);
+
     // 5. First prove local recovery offline. Then keep custody and pins but set aside
     // the closed repo so the same device must download the encrypted documents.
     for offline in [true, false] {
@@ -834,6 +964,7 @@ fn selfhost_journey() {
         if !offline {
             attach(&client, &events, &ews, 1);
         }
+        assert_eq!(legacy_namespace::schema(&repo_root, &ews), 1);
         let session = |workspace: &str, session: &str| {
             command(
                 &client,
@@ -866,6 +997,7 @@ fn selfhost_journey() {
     }
 
     // 6. No pins, custody, Repo files or shared keychain on either new device.
+    publish_desktop_package(&env, &bytes, &site, parsed.vault_id());
     let mut admitted = vec![creator, recovery, first_r];
     let mut restored_clients = Vec::new();
     for (dir, field, unlock) in [
@@ -958,9 +1090,6 @@ fn selfhost_journey() {
             scan_disk(
                 &env.data.path().join(dir),
                 &[
-                    today.as_bytes(),
-                    chat.as_bytes(),
-                    restored_secret.as_bytes(),
                     password.as_bytes(),
                     file.as_bytes(),
                     &bytes,

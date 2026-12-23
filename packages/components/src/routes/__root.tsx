@@ -2,6 +2,7 @@ import { getGithubProjectKey } from '@lody/shared/session-visibility';
 import { navigateToResolvedPath } from '@/lib/deep-link-path';
 import { receiveMagpieImportAtom } from '@/atoms/magpie-import';
 import { isMagpieImportLink } from '@lody/shared';
+import { QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import {
   createRootRouteWithContext,
   Outlet,
@@ -9,6 +10,7 @@ import {
   useNavigate,
   useRouter,
 } from '@tanstack/react-router';
+import { machineRpcKeys } from '@/lib/query-client';
 import { usePostHog } from '@/lib/posthog-context';
 import AppInitializer from '@/components/AppInitializer';
 import { ThemeProvider } from '../theme-provider';
@@ -124,8 +126,25 @@ export const Route = createRootRouteWithContext<RouterContext>()({
   }),
 });
 
+function MachineRpcQueryCacheGuard() {
+  const queryClient = useQueryClient();
+  const workspaceId = useAtomValue(currentWorkspaceIdAtom);
+  const previousWorkspaceIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const previous = previousWorkspaceIdRef.current;
+    previousWorkspaceIdRef.current = workspaceId ?? null;
+    if (previous && previous !== workspaceId) {
+      queryClient.removeQueries({ queryKey: machineRpcKeys.workspace(previous) });
+    }
+  }, [queryClient, workspaceId]);
+
+  return null;
+}
+
 function RootComponent() {
-  const { authClient, createE2eeRuntime, prepareE2eeCreation } = useRouter().options.context;
+  const { authClient, queryClient, createE2eeRuntime, prepareE2eeCreation } =
+    useRouter().options.context;
   useLayoutEffect(() => keepAppRootOffBodyTail(), []);
 
   // Local (open-source) platform: same inner app shell, but the auth/Convex
@@ -134,27 +153,33 @@ function RootComponent() {
   // implementation lands later); the branch is build-time constant.
   if (isLocalAppPlatform()) {
     return (
-      <PlatformContext.Provider value={getLocalPlatformProvider()}>
-        <LocalPlatformAuthProvider authClient={authClient}>
-          <RootApp />
-        </LocalPlatformAuthProvider>
-      </PlatformContext.Provider>
+      <QueryClientProvider client={queryClient}>
+        <MachineRpcQueryCacheGuard />
+        <PlatformContext.Provider value={getLocalPlatformProvider()}>
+          <LocalPlatformAuthProvider authClient={authClient}>
+            <RootApp />
+          </LocalPlatformAuthProvider>
+        </PlatformContext.Provider>
+      </QueryClientProvider>
     );
   }
 
   return (
-    <ConvexProvider authClient={authClient}>
-      <StableSessionProvider>
-        <AuthenticatedConvexProvider>
-          <CloudPlatformProvider
-            createE2eeRuntime={createE2eeRuntime}
-            prepareE2eeCreation={prepareE2eeCreation}
-          >
-            <RootApp />
-          </CloudPlatformProvider>
-        </AuthenticatedConvexProvider>
-      </StableSessionProvider>
-    </ConvexProvider>
+    <QueryClientProvider client={queryClient}>
+      <MachineRpcQueryCacheGuard />
+      <ConvexProvider authClient={authClient}>
+        <StableSessionProvider>
+          <AuthenticatedConvexProvider>
+            <CloudPlatformProvider
+              createE2eeRuntime={createE2eeRuntime}
+              prepareE2eeCreation={prepareE2eeCreation}
+            >
+              <RootApp />
+            </CloudPlatformProvider>
+          </AuthenticatedConvexProvider>
+        </StableSessionProvider>
+      </ConvexProvider>
+    </QueryClientProvider>
   );
 }
 

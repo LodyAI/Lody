@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
 
+use crate::code_collab_v3::{
+    CODE_COLLAB_V3_MAX_TOKEN_LEN, CodeCollabV3DiffEntry, CodeCollabV3DiffRequest,
+    CodeCollabV3DiffResponse, CodeCollabV3ErrorCode, CodeCollabV3MessageBudget,
+};
 use crate::error::PortResult;
 use crate::identity::{SessionId, VerifiedPrincipal, WorkspaceId};
+use crate::storage::NonGitCurrentDiffDescriptor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -242,6 +247,214 @@ pub trait CodeCollabRpcPort: Send + Sync {
         _req: &CodeCollabReadBlobRequest,
     ) -> PortResult<CodeCollabRpcResult<CodeCollabReadBlobOk>> {
         Ok(Err(unavailable()))
+    }
+
+    fn v3_context(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3::CodeCollabV3ContextRequest,
+    ) -> PortResult<crate::code_collab_v3::CodeCollabV3ContextResponse> {
+        Ok(crate::code_collab_v3::CodeCollabV3ContextResponse::error(
+            crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+        ))
+    }
+
+    fn v3_query(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3::CodeCollabV3QueryRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3::CodeCollabV3QueryResponse> {
+        Ok(crate::code_collab_v3::CodeCollabV3QueryResponse::error(
+            crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+        ))
+    }
+
+    fn v3_diff(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3::CodeCollabV3DiffRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3::CodeCollabV3DiffResponse> {
+        Ok(crate::code_collab_v3::CodeCollabV3DiffResponse::error(
+            crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+        ))
+    }
+
+    fn v3_read(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3_files::CodeCollabV3ReadRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3_files::CodeCollabV3ReadResponse> {
+        Ok(
+            crate::code_collab_v3_files::CodeCollabV3ReadResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+            ),
+        )
+    }
+
+    /// Owner-only Feature RPC, scoped to the verified ledger admission.
+    fn v3_e2ee_save(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3_files::CodeCollabV3SaveRequest,
+        _genesis: &[u8; 32],
+        _generation: &str,
+    ) -> PortResult<crate::code_collab_v3_files::CodeCollabV3SaveResponse> {
+        Err(crate::PortError::capability_unavailable(
+            "codeCollabV3E2eeSave",
+        ))
+    }
+
+    fn v3_save(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3_files::CodeCollabV3SaveRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3_files::CodeCollabV3SaveResponse> {
+        Ok(
+            crate::code_collab_v3_files::CodeCollabV3SaveResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+            ),
+        )
+    }
+
+    fn v3_diff_read(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _req: &crate::code_collab_v3_diff::CodeCollabV3DiffReadRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3_diff::CodeCollabV3DiffReadResponse> {
+        Ok(
+            crate::code_collab_v3_diff::CodeCollabV3DiffReadResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+            ),
+        )
+    }
+
+    fn v3_streams_query(
+        &self,
+        _caller: &crate::code_collab_v3::CodeCollabV3VerifiedStreamsCaller,
+        _req: &crate::code_collab_v3::CodeCollabV3QueryRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3::CodeCollabV3QueryResponse> {
+        Ok(crate::code_collab_v3::CodeCollabV3QueryResponse::error(
+            crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+        ))
+    }
+
+    fn v3_e2ee_diff(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _caller_is_owner: bool,
+        _req: &crate::code_collab_v3::CodeCollabV3DiffRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3::CodeCollabV3DiffResponse> {
+        Ok(crate::code_collab_v3::CodeCollabV3DiffResponse::error(
+            crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+        ))
+    }
+
+    fn v3_e2ee_diff_read(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _caller_is_owner: bool,
+        _req: &crate::code_collab_v3_diff::CodeCollabV3DiffReadRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3_diff::CodeCollabV3DiffReadResponse> {
+        Ok(
+            crate::code_collab_v3_diff::CodeCollabV3DiffReadResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+            ),
+        )
+    }
+
+    fn v3_streams_diff(
+        &self,
+        _caller: &crate::code_collab_v3::CodeCollabV3VerifiedStreamsCaller,
+        _req: &crate::code_collab_v3::CodeCollabV3DiffRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3::CodeCollabV3DiffResponse> {
+        Ok(crate::code_collab_v3::CodeCollabV3DiffResponse::error(
+            crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+        ))
+    }
+
+    fn v3_streams_read(
+        &self,
+        _caller: &crate::code_collab_v3::CodeCollabV3VerifiedStreamsCaller,
+        _req: &crate::code_collab_v3_files::CodeCollabV3ReadRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3_files::CodeCollabV3ReadResponse> {
+        Ok(
+            crate::code_collab_v3_files::CodeCollabV3ReadResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::UnsupportedBeforeDispatch,
+            ),
+        )
+    }
+
+    fn v3_streams_diff_read(
+        &self,
+        _caller: &crate::code_collab_v3::CodeCollabV3VerifiedStreamsCaller,
+        _req: &crate::code_collab_v3_diff::CodeCollabV3DiffReadRequest,
+        _budget: CodeCollabV3MessageBudget,
+    ) -> PortResult<crate::code_collab_v3_diff::CodeCollabV3DiffReadResponse> {
+        Ok(
+            crate::code_collab_v3_diff::CodeCollabV3DiffReadResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::UnsupportedBeforeDispatch,
+            ),
+        )
+    }
+
+    /// All save operations require a verified machine write grant. Recheck
+    /// `guard` under the physical path lock immediately before replacing a file.
+    fn v3_streams_save(
+        &self,
+        _caller: &crate::code_collab_v3::CodeCollabV3VerifiedStreamsCaller,
+        _req: &crate::code_collab_v3_files::CodeCollabV3SaveRequest,
+        _budget: CodeCollabV3MessageBudget,
+        _guard: &(dyn Fn() -> bool + Sync),
+    ) -> PortResult<crate::code_collab_v3_files::CodeCollabV3SaveResponse> {
+        Ok(
+            crate::code_collab_v3_files::CodeCollabV3SaveResponse::error(
+                crate::code_collab_v3::CodeCollabV3ErrorCode::UnsupportedBeforeDispatch,
+            ),
+        )
+    }
+
+    /// Check ledger readiness only for opted-in registration and saves.
+    fn v3_streams_save_ready(&self) -> bool {
+        false
+    }
+
+    /// Declares the plain-Streams read capabilities implemented by this handler.
+    fn v3_streams_capabilities(&self) -> crate::code_collab_v3::CodeCollabV3Capabilities {
+        crate::code_collab_v3::CodeCollabV3Capabilities::streams_list()
+    }
+
+    fn v3_host_instance(&self) -> Option<String> {
+        None
+    }
+
+    fn purge_v3_principal_caches(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _principal_key: &str,
+    ) {
+    }
+
+    /// Returns `true` only when `(session_id, root_id)` is provably exclusive to this session
+    /// (dedicated worktree distinct from shared project root, or per-session chat directory).
+    /// Fails closed (`Ok(false)`) when isolation cannot be proven.
+    fn v3_root_is_session_exclusive(
+        &self,
+        _ctx: CodeCollabCallContext<'_>,
+        _session_id: &str,
+        _root_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
     }
 }
 
@@ -593,4 +806,333 @@ pub trait CodeCollabFilesPort: Send + Sync {
         length: usize,
     ) -> CodeCollabRpcResult<Vec<u8>>;
     fn gzip_base64(&self, bytes: &[u8]) -> CodeCollabRpcResult<String>;
+
+    fn v3_open_dir_scanner(
+        &self,
+        _root: &Path,
+        _relative_path: &str,
+    ) -> Result<
+        Box<dyn crate::code_collab_v3::CodeCollabV3DirScanner>,
+        crate::code_collab_v3::CodeCollabV3ScanError,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ScanError::Unavailable)
+    }
+
+    fn v3_open_search_scanner(
+        &self,
+        _root: &Path,
+        _query: &str,
+    ) -> Result<
+        Box<dyn crate::code_collab_v3::CodeCollabV3SearchScanner>,
+        crate::code_collab_v3::CodeCollabV3ScanError,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ScanError::Unavailable)
+    }
+
+    fn v3_check_paths(
+        &self,
+        _root: &Path,
+        _paths: &[String],
+    ) -> Result<
+        Vec<crate::code_collab_v3::CodeCollabV3CheckEntryKind>,
+        crate::code_collab_v3::CodeCollabV3ScanError,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ScanError::Unavailable)
+    }
+
+    fn resolve_v3_diff_base(
+        &self,
+        _root: &Path,
+        _scope: CodeCollabAllChangesScope,
+        _base_branch: Option<&str>,
+    ) -> Result<CodeCollabV3GitBase, CodeCollabDiffUnavailableReason> {
+        Err(CodeCollabDiffUnavailableReason::BaseUnavailable)
+    }
+    fn list_v3_git_changes(
+        &self,
+        _root: &Path,
+        _base: &str,
+        _head: &str,
+        _max_entries: usize,
+    ) -> Result<CodeCollabV3GitChangeList, CodeCollabV3GitDiffError> {
+        Err(CodeCollabV3GitDiffError::Unavailable(
+            CodeCollabDiffUnavailableReason::BaseUnavailable,
+        ))
+    }
+    fn hydrate_v3_git_diff_entries(
+        &self,
+        _root: &Path,
+        _base: &str,
+        _items: &[CodeCollabV3GitChangeCandidate],
+        _max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<Vec<CodeCollabV3DiffEntry>> {
+        Err(unavailable())
+    }
+    fn probe_v3_non_git_diff_entries(
+        &self,
+        _root: &Path,
+        _items: &[NonGitCurrentDiffDescriptor],
+        _max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<Vec<CodeCollabV3DiffEntry>> {
+        Err(unavailable())
+    }
+
+    /// Inspects a workspace file for `v3-query(kind:file)` with bounded prefix sniffing or
+    /// streaming SHA-256 verification when `require_digest` is true.
+    fn v3_inspect_file(
+        &self,
+        _root: &Path,
+        _rel_path: &str,
+        _require_digest: bool,
+    ) -> Result<
+        crate::code_collab_v3_files::CodeCollabV3FileInspection,
+        crate::code_collab_v3::CodeCollabV3ErrorCode,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable)
+    }
+
+    /// Reads an exact bounded byte range `[offset, offset + length)` while verifying the file's
+    /// identity matches `expected_identity` before and after the read.
+    fn v3_read_file_range(
+        &self,
+        _root: &Path,
+        _rel_path: &str,
+        _expected_identity: &crate::code_collab_v3_files::CodeCollabV3FileIdentity,
+        _offset: u64,
+        _length: usize,
+    ) -> Result<Vec<u8>, crate::code_collab_v3::CodeCollabV3ErrorCode> {
+        Err(crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable)
+    }
+
+    /// Encodes a single raw block (<= 64 KiB) using `raw` or single-member `gzip` based on
+    /// `allow_gzip` and net size reduction.
+    fn v3_encode_block(
+        &self,
+        _raw: &[u8],
+        _allow_gzip: bool,
+    ) -> Result<
+        crate::code_collab_v3_files::CodeCollabV3EncodedBlock,
+        crate::code_collab_v3::CodeCollabV3ErrorCode,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable)
+    }
+
+    /// Performs one bounded scanning step for `locateLine`, handling cross-chunk CRLF and
+    /// ignoring U+2028/U+2029.
+    #[allow(clippy::too_many_arguments)]
+    fn v3_locate_line_step(
+        &self,
+        _root: &Path,
+        _rel_path: &str,
+        _expected_identity: &crate::code_collab_v3_files::CodeCollabV3FileIdentity,
+        _target_line: u64,
+        _start_offset: u64,
+        _start_line: u64,
+        _prev_was_cr: bool,
+        _max_scan_bytes: usize,
+    ) -> Result<
+        crate::code_collab_v3_files::CodeCollabV3LocateStepResult,
+        crate::code_collab_v3::CodeCollabV3ErrorCode,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable)
+    }
+
+    /// Initializes the durable SQLite save ledger during host lifecycle startup (never on pure read).
+    fn v3_save_ledger_init(&self, _ledger_path: &Path) -> bool {
+        false
+    }
+
+    /// Pure-read probe verifying an already-initialized save ledger exists on disk without
+    /// creating directories or databases.
+    fn v3_save_ledger_probe(&self, _ledger_path: &Path) -> bool {
+        false
+    }
+
+    /// Reads an existing durable save ledger record by `save_id` (fail-closed on I/O or DB error).
+    fn v3_save_ledger_get(
+        &self,
+        _ledger_path: &Path,
+        _save_id: &str,
+    ) -> Result<
+        Option<crate::code_collab_v3_files::CodeCollabV3SaveLedgerRecord>,
+        crate::code_collab_v3::CodeCollabV3ErrorCode,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable)
+    }
+
+    /// Atomically claims a `save_id` inside `BEGIN IMMEDIATE` if absent; never overwrites an
+    /// existing record (terminal, committing, or unknown).
+    fn v3_save_ledger_claim(
+        &self,
+        _ledger_path: &Path,
+        _record: &crate::code_collab_v3_files::CodeCollabV3SaveLedgerRecord,
+        _now_ms: i64,
+    ) -> Result<
+        crate::code_collab_v3_files::CodeCollabV3SaveClaimOutcome,
+        crate::code_collab_v3::CodeCollabV3ErrorCode,
+    > {
+        Err(crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable)
+    }
+
+    /// Transitions a `committing` record owned by `expected_host_instance` and
+    /// `expected_intent_hash` to an immutable terminal or `unknown` state.
+    #[allow(clippy::too_many_arguments)]
+    fn v3_save_ledger_finalize(
+        &self,
+        _ledger_path: &Path,
+        _save_id: &str,
+        _expected_host_instance: &str,
+        _expected_intent_hash: &str,
+        _new_state: crate::code_collab_v3_files::CodeCollabV3SaveLedgerState,
+        _receipt_json: Option<&str>,
+        _updated_at_ms: i64,
+    ) -> Result<bool, crate::code_collab_v3::CodeCollabV3ErrorCode> {
+        Err(crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable)
+    }
+
+    /// Executes the locked, conditional, durable atomic replacement for `v3-save` (`single` or
+    /// `commit`), sharing the same physical path lock as v2 `save-text`.
+    #[allow(clippy::too_many_arguments)]
+    fn v3_save_replace_file(
+        &self,
+        _root: &Path,
+        _rel_path: &str,
+        _base_version: &str,
+        _base_digest: &str,
+        _new_digest: &str,
+        _format: Option<&CodeCollabTextFormat>,
+        _bytes: &[u8],
+        _temp_nonce: &str,
+        _ledger_path: &Path,
+        _committing_record: &crate::code_collab_v3_files::CodeCollabV3SaveLedgerRecord,
+        _now_ms: i64,
+        _fault_mode: crate::code_collab_v3_files::CodeCollabV3SaveFaultMode,
+        _reverify_write_access: &(
+             dyn Fn() -> Result<(), crate::code_collab_v3::CodeCollabV3ErrorCode> + Sync
+         ),
+    ) -> crate::code_collab_v3_files::CodeCollabV3SaveWriteOutcome {
+        crate::code_collab_v3_files::CodeCollabV3SaveWriteOutcome::Error(
+            crate::code_collab_v3::CodeCollabV3ErrorCode::Unavailable,
+        )
+    }
+
+    fn read_v3_git_blob_verified(
+        &self,
+        _root: &Path,
+        _oid: &str,
+        _max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<crate::code_collab_v3_diff::CodeCollabV3VerifiedFileRead> {
+        Err(unavailable())
+    }
+    fn read_v3_disk_file_verified(
+        &self,
+        _root: &Path,
+        _rel_path: &str,
+        _expected_disk_version: Option<&str>,
+        _max_raw_bytes: usize,
+    ) -> CodeCollabRpcResult<crate::code_collab_v3_diff::CodeCollabV3VerifiedFileRead> {
+        Err(unavailable())
+    }
+    fn read_v3_disk_range_verified(
+        &self,
+        _root: &Path,
+        _rel_path: &str,
+        _expected_disk_version: &str,
+        _offset: u64,
+        _length: usize,
+    ) -> CodeCollabRpcResult<crate::code_collab_v3_diff::CodeCollabV3VerifiedFileRead> {
+        Err(unavailable())
+    }
+}
+
+pub fn parse_v3_diff_request(
+    params: &Value,
+) -> Result<CodeCollabV3DiffRequest, Box<CodeCollabV3DiffResponse>> {
+    let req = CodeCollabV3DiffRequest::deserialize(params).map_err(|_| {
+        Box::new(CodeCollabV3DiffResponse::error(
+            CodeCollabV3ErrorCode::InvalidRequest,
+        ))
+    })?;
+    validate_v3_diff_request(&req)?;
+    Ok(req)
+}
+
+pub fn validate_v3_diff_request(
+    req: &CodeCollabV3DiffRequest,
+) -> Result<(), Box<CodeCollabV3DiffResponse>> {
+    crate::code_collab_v3_diff::validate_v3_diff_request_extended(req)
+}
+
+/// Identifiers use the wire byte limit before any session or Turn lookup.
+pub fn is_valid_v3_id(raw: &str) -> bool {
+    !raw.trim().is_empty()
+        && raw.len() <= CODE_COLLAB_V3_MAX_TOKEN_LEN
+        && !raw.bytes().any(|b| b.is_ascii_control())
+}
+
+/// A member root includes its prefix in the same byte budget as the TS schema.
+pub fn is_valid_v3_root_id(root_id: &str) -> bool {
+    if root_id == "main" {
+        return true;
+    }
+    let Some(id) = root_id.strip_prefix("member:") else {
+        return false;
+    };
+    if id.is_empty()
+        || root_id.len() > CODE_COLLAB_V3_MAX_TOKEN_LEN
+        || matches!(id, "__proto__" | "constructor" | "prototype")
+    {
+        return false;
+    }
+    let mut bytes = id.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Cursors and revisions are nonempty printable ASCII without spaces.
+pub fn is_valid_v3_opaque_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= CODE_COLLAB_V3_MAX_TOKEN_LEN
+        && token.bytes().all(|b| b.is_ascii_graphic())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeCollabV3GitDiffError {
+    Unavailable(CodeCollabDiffUnavailableReason),
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeCollabV3GitBase {
+    pub base: String,
+    pub head: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CodeCollabV3GitChangeCandidate {
+    /// Lossless raw OS path bytes from Git NUL-terminated output.
+    pub raw_path: Vec<u8>,
+    pub raw_previous_path: Option<Vec<u8>>,
+    /// Lossless UTF-8 display path for JSON (`unavailable` non-UTF-8 names use percent encoding).
+    pub path: String,
+    pub previous_path: Option<String>,
+    pub is_non_utf8: bool,
+    pub is_untracked: bool,
+    pub git_status: String,
+    pub old_mode: String,
+    pub new_mode: String,
+    pub old_oid: String,
+    /// Worktree identity captured without reading the file body. Recheck before hydration.
+    pub disk_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeCollabV3GitChangeList {
+    pub base: String,
+    pub head: String,
+    pub entries: Vec<CodeCollabV3GitChangeCandidate>,
+    pub limited_reason: Option<String>,
 }

@@ -1110,6 +1110,22 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       clearFirstKeyPoll();
       refreshNative();
     });
+    const unsubscribeSealingHeld = onIpcEvent('e2ee.sealingHeld', ({ workspaceId, held }) => {
+      if (workspaceId !== effectiveWorkspaceId || disposed || retired) return;
+      if (held) {
+        setKeyUpdateWorkspace(effectiveWorkspaceId);
+        waitForKey('save');
+        refreshNative();
+        return;
+      }
+      setKeyReceptionWait((previous) =>
+        previous?.workspaceId === effectiveWorkspaceId && previous.phase === 'save'
+          ? null
+          : previous
+      );
+      setKeyUpdateWorkspace((previous) => (previous === effectiveWorkspaceId ? null : previous));
+      refreshNative();
+    });
     let encryptedAccess: ReturnType<typeof createE2eeContent> | null = null;
     const disposeRuntime = (): Promise<void> => {
       if (disposal) return disposal;
@@ -1496,6 +1512,10 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
                     previous?.workspaceId === effectiveWorkspaceId ? null : previous
                   );
               },
+              onLateInstallation: () => {
+                if (disposed || retired) return;
+                refreshNative();
+              },
               onMemberRemoved: handleMemberRemoval,
               authToken: () => tokenRef.current,
             });
@@ -1571,6 +1591,17 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
           workspaceSlug,
           workspaceId: effectiveWorkspaceId,
           apiBaseUrl: API_BASE_URL,
+          ...(!isLocalPlatform &&
+          !encryptedAccess &&
+          platform.capabilities.has('teamSharing') &&
+          platform.sessionAccess
+            ? {
+                streamsReadAccess: {
+                  session: platform.identity.session,
+                  port: platform.sessionAccess,
+                },
+              }
+            : {}),
           eagerSyncSurface,
           backgroundWork: !isTodayWindow(),
           // Platform assembly is the only authority for room topology. Do not
@@ -1694,6 +1725,7 @@ export function RuntimeProvider({ children }: { children: ReactNode }) {
       unsubscribePowerState();
       unsubscribeLedgerChange();
       unsubscribeAccessLost();
+      unsubscribeSealingHeld();
       initializationAbort.abort();
       setPluginAdmission(null);
       setRuntime(null);

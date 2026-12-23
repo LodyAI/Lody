@@ -338,6 +338,8 @@ fn build_coordinator(
             session_control: None,
             preview_control: None,
             provider_check: None,
+            code_collab_rpc: None,
+            code_collab_streams_auth: None,
             data_dir: data_dir.to_path_buf(),
             machine_id: "m_test".to_string(),
             default_machine_name: "TestBox".to_string(),
@@ -823,4 +825,140 @@ async fn today_writes_follow_catalog_roles_and_route_encoded_members() {
         PortErrorKind::Forbidden
     );
     cancel.cancel();
+}
+
+#[tokio::test]
+async fn in_memory_desktop_host_session_never_reloads_disk_credentials_and_uses_host_reloader() {
+    let state = Arc::new(MockAuthServerState::default());
+    *state.catalog_user_id.lock() = "user_desktop".to_string();
+    let (origin, server) = spawn_mock_server(Arc::clone(&state)).await;
+    let dir = tempfile::tempdir().unwrap();
+
+    // Seed valid V3 on-disk credentials with real `token` field.
+    std::fs::write(
+        dir.path().join("credentials.json"),
+        json!({
+            "version": 3,
+            "token": "cli_tok_from_disk",
+            "user": { "id": "user_desktop" },
+            "serverOrigin": origin
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    struct StubReloader {
+        next: Mutex<Option<CloudCredentials>>,
+    }
+
+    #[async_trait::async_trait]
+    impl InMemoryCredentialReloader for StubReloader {
+        async fn reload_credentials(
+            &self,
+            _force_refresh: bool,
+        ) -> PortResult<Option<CloudCredentials>> {
+            Ok(self.next.lock().clone())
+        }
+    }
+
+    let reloader = Arc::new(StubReloader {
+        next: Mutex::new(None),
+    });
+    let env = CloudEnvConfig {
+        is_cloud_platform: true,
+        auth_url: Some(origin.clone()),
+        auth_site_url: Some(origin.clone()),
+        server_url: Some(origin.clone()),
+        loro_streams_ws_enabled: false,
+        https_proxy: None,
+        no_proxy: Vec::new(),
+    };
+    let initial_creds = CloudCredentials {
+        token: "cli_tok_desktop_initial".to_string(),
+        user_id: Some("user_desktop".to_string()),
+        machine_id: Some("m-test".to_string()),
+        machine_name: Some("test-host".to_string()),
+    };
+    let cfg = CloudSessionConfig::from_env_and_credentials(&env, initial_creds, None).expect("cfg");
+    let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
+    let session = CloudSessionRuntime::new_in_memory(
+        convex,
+        cfg,
+        Some(env),
+        None,
+        dir.path().to_path_buf(),
+        Some(Arc::clone(&reloader) as Arc<dyn InMemoryCredentialReloader>),
+    );
+    let (coord_base, root_cancel, _clock) = build_coordinator(
+        &origin,
+        dir.path(),
+        "cli_tok_desktop_initial",
+        "user_desktop",
+        &["ws_alpha"],
+    );
+    let coord = Arc::new(CloudCoordinator {
+        session,
+        ..Arc::try_unwrap(coord_base).ok().expect("unique coord")
+    });
+
+    // 1. Sync reload NEVER reads disk credentials.json (even when same-user V3 token is on disk).
+    assert!(matches!(
+        coord.try_reload_bound_credentials(Some("ws_alpha")),
+        CredentialReloadOutcome::Unchanged
+    ));
+    assert_eq!(
+        coord.current_convex().config().credentials.token,
+        "cli_tok_desktop_initial"
+    );
+
+    // 2. Async reload with host reloader returning None stays Unchanged (never falls back to disk).
+    assert!(matches!(
+        coord
+            .try_reload_bound_credentials_async(Some("ws_alpha"), true)
+            .await,
+        CredentialReloadOutcome::Unchanged
+    ));
+    assert_eq!(
+        coord.current_convex().config().credentials.token,
+        "cli_tok_desktop_initial"
+    );
+
+    // 3. Async reload with host reloader returning a foreign user is Rejected.
+    *reloader.next.lock() = Some(CloudCredentials {
+        token: "cli_tok_foreign".to_string(),
+        user_id: Some("user_foreign".to_string()),
+        machine_id: Some("m-test".to_string()),
+        machine_name: Some("test-host".to_string()),
+    });
+    assert!(matches!(
+        coord
+            .try_reload_bound_credentials_async(Some("ws_alpha"), true)
+            .await,
+        CredentialReloadOutcome::Rejected(err) if err.kind == PortErrorKind::Forbidden
+    ));
+    assert_eq!(
+        coord.current_convex().config().credentials.token,
+        "cli_tok_desktop_initial"
+    );
+
+    // 4. Async reload with host reloader returning a fresh key for the same desktop user succeeds.
+    *reloader.next.lock() = Some(CloudCredentials {
+        token: "cli_tok_desktop_refreshed".to_string(),
+        user_id: Some("user_desktop".to_string()),
+        machine_id: Some("m-test".to_string()),
+        machine_name: Some("test-host".to_string()),
+    });
+    assert!(matches!(
+        coord
+            .try_reload_bound_credentials_async(Some("ws_alpha"), true)
+            .await,
+        CredentialReloadOutcome::Updated(_, _)
+    ));
+    assert_eq!(
+        coord.current_convex().config().credentials.token,
+        "cli_tok_desktop_refreshed"
+    );
+
+    root_cancel.cancel();
+    server.abort();
 }

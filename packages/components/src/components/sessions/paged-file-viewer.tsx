@@ -53,10 +53,16 @@ const styles = stylex.create({
 export function PagedFileViewer({
   source,
   active = true,
+  targetLine,
+  focusRequestSeq,
+  onLoadFullForEdit,
   onOpenExternal,
 }: {
   source: PagedFileSource;
   active?: boolean;
+  targetLine?: number;
+  focusRequestSeq?: number;
+  onLoadFullForEdit?: () => void;
   onOpenExternal?: () => void;
 }) {
   const { t } = useTranslation();
@@ -69,6 +75,22 @@ export function PagedFileViewer({
   }>();
   const pages = Math.max(1, Math.ceil(source.sizeBytes / source.pageBytes));
   const current = Math.min(page, pages - 1);
+  useEffect(() => {
+    if (!active || !source.locateLine) return undefined;
+    if (typeof targetLine !== 'number' || !Number.isSafeInteger(targetLine) || targetLine < 1) {
+      return undefined;
+    }
+    const controller = new AbortController();
+    void source.locateLine(targetLine, controller.signal).then(
+      (offset) => {
+        if (controller.signal.aborted || offset === null || offset < 0) return;
+        const targetPage = Math.min(pages - 1, Math.floor(offset / source.pageBytes));
+        setPage(targetPage);
+      },
+      () => undefined
+    );
+    return () => controller.abort();
+  }, [active, focusRequestSeq, pages, source, targetLine]);
   useEffect(() => {
     if (!active) return undefined;
     const controller = new AbortController();
@@ -106,6 +128,11 @@ export function PagedFileViewer({
               }),
           }}
         />
+        {onLoadFullForEdit ? (
+          <Button variant="ghost" size="small" onClick={onLoadFullForEdit}>
+            {t('sessions.fileViewer.loadFullForEdit', 'Load full file to edit')}
+          </Button>
+        ) : null}
         {onOpenExternal ? (
           <Button variant="ghost" size="small" onClick={onOpenExternal}>
             {t('sessions.fileActions.openInDefaultApp', 'Open in default app')}

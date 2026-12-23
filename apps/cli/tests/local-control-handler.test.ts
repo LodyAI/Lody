@@ -13,6 +13,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import {
+  LOCAL_MACHINE_RPC_PATH,
+  LOCAL_MACHINE_RPC_PROXY_PATH,
   LocalProjectControlResponse,
   type LocalProjectControlRequest,
   LocalSessionControlRequest,
@@ -74,6 +76,116 @@ const createSessionRequest = (): LocalSessionControlRequest => ({
 });
 
 describe('LocalControlHandler', () => {
+  it('explicitly rejects code-collab/v3-* with method_unavailable without dispatching local or proxy handlers', async () => {
+    vi.stubEnv('LODY_CODE_COLLAB_V3_STREAMS_READ', undefined);
+    const dispatch = vi.fn(async () => ({ ok: false as const, error: 'unexpected dispatch' }));
+    const handler = new LocalControlHandler({
+      machineId: 'machine-1',
+      logger,
+      dispatchSession: vi.fn(),
+      dispatchProject: vi.fn(),
+      dispatchMachineRpc: dispatch,
+      dispatchMachineRpcProxy: dispatch,
+    });
+    const send = (path: string, body: unknown) =>
+      handler.handle({ path, rawBody: JSON.stringify(body), requestId: 1 });
+    const unavailable = {
+      status: 501,
+      payload: { ok: false, code: 'method_unavailable', error: 'method_unavailable' },
+    };
+    const hostInstance = '0123456789abcdef0123456789abcdef';
+
+    for (const payload of [
+      {
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1',
+        method: 'code-collab/v3-context',
+        params: { sessionId: 'session-1' },
+      },
+      {
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1',
+        method: 'code-collab/v3-query',
+        params: {
+          sessionId: 'session-1',
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          kind: 'dir',
+          path: '',
+        },
+      },
+      {
+        machineId: 'machine-1',
+        workspaceId: 'workspace-1',
+        method: 'code-collab/v3-diff',
+        params: {
+          sessionId: 'session-1',
+          rootId: 'main',
+          hostInstance,
+          capabilityGeneration: 1,
+          source: { kind: 'current', scope: 'uncommitted' },
+        },
+      },
+    ]) {
+      expect(await send(LOCAL_MACHINE_RPC_PATH, payload)).toEqual(unavailable);
+      expect(
+        await send(LOCAL_MACHINE_RPC_PROXY_PATH, {
+          requesterUserId: 'user-1',
+          requesterMachineId: 'machine-1',
+          request: { ...payload, machineId: 'machine-2' },
+        })
+      ).toEqual(unavailable);
+    }
+    expect(dispatch).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
+  });
+
+  it('admits the opt-in v3 local handshake while keeping proxy requests unavailable', async () => {
+    const context = {
+      status: 'ok' as const,
+      hostInstance: '0123456789abcdef0123456789abcdef',
+      capabilityGeneration: 1,
+      capabilities: { codeCollabV3LocalBrowse: 1 as const },
+    };
+    const handler = new LocalControlHandler({
+      machineId: 'machine-1',
+      logger,
+      dispatchSession: vi.fn(),
+      dispatchProject: vi.fn(),
+      dispatchMachineRpc: async () => ({ ok: true, result: context }),
+      dispatchMachineRpcProxy: async () => {
+        throw new Error('must not forward v3');
+      },
+    });
+    const request = {
+      machineId: 'machine-1',
+      workspaceId: 'workspace-1',
+      method: 'code-collab/v3-context',
+      params: { sessionId: 'session-1' },
+    };
+    const send = (path: string, body: unknown) =>
+      handler.handle({ path, rawBody: JSON.stringify(body), requestId: 1 });
+    vi.stubEnv('LODY_CODE_COLLAB_V3_STREAMS_READ', '1');
+    try {
+      expect(await send(LOCAL_MACHINE_RPC_PATH, request)).toEqual({
+        status: 200,
+        payload: { ok: true, result: context },
+      });
+      expect(
+        await send(LOCAL_MACHINE_RPC_PROXY_PATH, {
+          requesterUserId: 'user-1',
+          requesterMachineId: 'machine-1',
+          request: { ...request, machineId: 'machine-2' },
+        })
+      ).toMatchObject({ status: 501 });
+      vi.stubEnv('LODY_CODE_COLLAB_V3_STREAMS_READ', '0');
+      expect(await send(LOCAL_MACHINE_RPC_PATH, request)).toMatchObject({ status: 501 });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('does not promote possession of the local socket to plugin approval', async () => {
     const applied: unknown[] = [];
     const expected = { command: { action: 'reload', pluginId: 'demo' }, encryptedWorkspaceId: 'w' };

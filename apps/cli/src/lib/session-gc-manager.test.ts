@@ -264,6 +264,24 @@ describe('SessionGCManager', () => {
 
       await expect(manager.evictIdleForWasmPressure()).resolves.toBe(1);
       expect(cleanMock.mock.calls).toEqual([[idle]]);
+
+      // A memory_limit rejection drops the 2-minute idle delay and background sparing,
+      // while still protecting active turns and brand-new sessions without an activity record.
+      const background = 'background' as SessionId;
+      const active = 'active' as SessionId;
+      const brandNew = 'brand-new' as SessionId;
+      sessionActivities.delete(idle);
+      sessionActivities.set(background, Date.now() - 10_000);
+      nativeWork.set(background, 'background');
+      sessionActivities.set(active, Date.now() - 60_000);
+      activeTurns.add(active);
+
+      const emergencyManager = createManager(undefined, 'linux', {
+        getSessionIds: () => [...sessionActivities.keys(), brandNew],
+      });
+      cleanMock.mockClear();
+      await expect(emergencyManager.evictIdleForWasmPressure('memory_limit')).resolves.toBe(2);
+      expect(cleanMock.mock.calls).toEqual([[fresh], [background]]);
     });
 
     it('does not clean sessions with active turns', async () => {
@@ -600,11 +618,11 @@ describe('SessionGCManager', () => {
       mockedGetMemoryPressureSnapshot.mockResolvedValue({
         availableMemoryBytes: 4 * 1024 * 1024 * 1024,
         effectiveMemoryLimitBytes: 32 * 1024 * 1024 * 1024,
-        availableCommitBytes: 256 * 1024 * 1024,
+        availableCommitBytes: 150 * 1024 * 1024,
         commitLimitBytes: 40 * 1024 * 1024 * 1024,
-        committedBytes: 39.75 * 1024 * 1024 * 1024,
+        committedBytes: 40 * 1024 * 1024 * 1024 - 150 * 1024 * 1024,
         commitGrowthBytes: 0,
-        effectiveAvailableCommitBytes: 256 * 1024 * 1024,
+        effectiveAvailableCommitBytes: 150 * 1024 * 1024,
       });
 
       const result = await manager.evictForMemoryPressure();
@@ -614,6 +632,7 @@ describe('SessionGCManager', () => {
       expect(result.stillUnderPressure).toBe(true);
       expect(result.pressureReason).toBe('commit');
       expect(result.commitThresholdBytes).toBe(1024 * 1024 * 1024);
+      expect(result.commitRefusalFloorBytes).toBe(200 * 1024 * 1024);
     });
 
     it('evicts idle sessions to recover commit headroom on windows', async () => {
@@ -659,6 +678,7 @@ describe('SessionGCManager', () => {
       platform,
       thresholdBytes: 1 * GB,
       commitThresholdBytes: 1 * GB,
+      commitRefusalFloorBytes: 200 * 1024 * 1024,
       psiStallAvg10: 10,
       cgroupHardFloorBytes: 128 * 1024 * 1024,
     });
@@ -807,6 +827,44 @@ describe('SessionGCManager', () => {
             thresholds('win32')
           )
         ).toEqual({ evict: false, block: false, reason: null });
+      });
+
+      it('reclaims but does not refuse a fixed page file that still has a few hundred MB', () => {
+        // Reported on a 16 GB machine with the page file fixed or disabled: 4 GB physical free,
+        // 824 MB below a commit limit that cannot grow. Refusing there was a false positive;
+        // Firefox only acts below 200 MB, where its crash telemetry places most commit OOMs.
+        const fixedPageFile = {
+          availableMemoryBytes: 4 * GB,
+          effectiveMemoryLimitBytes: 16 * GB,
+          availableCommitBytes: 824 * 1024 * 1024,
+          commitLimitBytes: 16 * GB,
+          committedBytes: 16 * GB - 824 * 1024 * 1024,
+          commitGrowthBytes: 0,
+          effectiveAvailableCommitBytes: 824 * 1024 * 1024,
+        };
+        expect(
+          evaluateMemoryPressure(fixedPageFile, {
+            ...thresholds('win32'),
+            commitThresholdBytes: 1575 * 1024 * 1024,
+          })
+        ).toEqual({ evict: true, block: false, reason: 'commit' });
+      });
+
+      it('refuses only below the fixed commit floor once the limit cannot grow', () => {
+        const nearlyExhausted = {
+          availableMemoryBytes: 4 * GB,
+          effectiveMemoryLimitBytes: 16 * GB,
+          availableCommitBytes: 150 * 1024 * 1024,
+          commitLimitBytes: 16 * GB,
+          committedBytes: 16 * GB - 150 * 1024 * 1024,
+          commitGrowthBytes: 0,
+          effectiveAvailableCommitBytes: 150 * 1024 * 1024,
+        };
+        expect(evaluateMemoryPressure(nearlyExhausted, thresholds('win32'))).toEqual({
+          evict: true,
+          block: true,
+          reason: 'commit',
+        });
       });
 
       it('reclaims but does not refuse when page file growth is undetermined', () => {

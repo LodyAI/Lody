@@ -1,3 +1,4 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
 import { createHash } from 'node:crypto';
 import { closeLoginShellApplicationLegacy } from '@/agent/login-shell-env';
 import { SYNC_CONFIRMATION_TIMEOUT_MS } from '@/lib/loro/timeout-utils';
@@ -598,6 +599,7 @@ export async function withMachineRpcClient<T>(
         );
         const authCallback = streamsTokenProvider.createAuthCallback();
         return createLoroStreamsJsonStreamClient({
+          host: cliStreamsHost,
           bucketId: LORO_STREAMS_BUCKET_ID,
           getToken: () => streamsTokenProvider.getToken(),
           auth: authCallback,

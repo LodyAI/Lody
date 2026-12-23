@@ -222,6 +222,45 @@ export function peekSessionImageUrl(
   return (shareSafe ? entry.dataUrl : entry.blobUrl) ?? null;
 }
 
+/**
+ * Today images share this cache: one byte budget, one eviction order, one
+ * generation. `load` runs once per key while in flight.
+ */
+export async function loadCachedImageUrl(key: string, load: () => Promise<Blob>): Promise<string> {
+  const cached = imageCache.get(key);
+  if (cached) {
+    touchCacheEntry(cached);
+    return cached.blobUrl;
+  }
+  const pending = inFlightCache.get(key);
+  if (pending) return (await pending).blobUrl;
+  const generation = cacheGeneration;
+  const request = (async () => {
+    const blob = await load();
+    if (generation !== cacheGeneration) throw new Error('Image request retired');
+    return writeBlobToMemoryCache(key, blob);
+  })();
+  inFlightCache.set(key, request);
+  try {
+    return (await request).blobUrl;
+  } finally {
+    if (inFlightCache.get(key) === request) inFlightCache.delete(key);
+  }
+}
+
+/** Synchronous hit for a key loaded or seeded through `loadCachedImageUrl`. */
+export function peekCachedImageUrl(key: string): string | null {
+  const entry = imageCache.get(key);
+  if (!entry) return null;
+  touchCacheEntry(entry);
+  return entry.blobUrl;
+}
+
+/** Make just-uploaded bytes visible without a download. */
+export function seedCachedImage(key: string, blob: Blob): string {
+  return writeBlobToMemoryCache(key, blob).blobUrl;
+}
+
 const getLocalSessionImageCacheEntry = async (
   args: GetSessionImageCacheEntryArgs
 ): Promise<CacheEntry> => {
@@ -410,9 +449,7 @@ const getSessionImageCacheEntry = async (
   }
 };
 
-export const getSessionImageBlob = async (
-  args: GetSessionImageCacheEntryArgs
-): Promise<Blob> => {
+export const getSessionImageBlob = async (args: GetSessionImageCacheEntryArgs): Promise<Blob> => {
   const entry = await getSessionImageCacheEntry(args);
   return entry.blob;
 };

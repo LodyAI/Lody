@@ -29,6 +29,11 @@ Translation: current
   test、agent config 验证）不会把不可用的 provider 报告为已验证，同时让模型选择器回退到当前
   已选模型，而不是渲染一个空列表。
 
+降级结果也永远不会覆盖同一 `capabilitySourceVersion` 下的可用条目。网络抖动或凭据延迟可能让
+Agent 回报一个完全没有 model、mode 和 config option 的结果，或一个空的 model select
+（`isEmptyAcpCapabilityCatalog`）。此时 capability 写入保留可用条目、不写任何内容，得到这种结果的
+refresh 报告失败。不同 source version 下的空结果照常记录，因为它描述的是另一次启动。
+
 任何启动输入的变化——二进制、override、命令或任一环境变量值——都会 miss。
 
 这份启动输入记录有意只保存在应答机器的内存里。条目本身存在 Machine Flock 文档中，而该文档会

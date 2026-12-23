@@ -1,0 +1,147 @@
+---
+title: マシンと接続
+description: ローカルのデスクトップ、リモートの Linux / macOS / Windows サーバー、チーム共有コンピューターを Lody に接続し、Settings → Machines から一括管理します。
+---
+
+# マシンと接続
+
+**マシン（Machine）**は、コーディングエージェントが実際に実行される場所です。ファイルの読み書き、ビルドやテストの実行、[Worktree](/ja/docs/worktrees) の管理、[プレビュー](/ja/docs/preview)の起動をすべて担います。Lody は操作画面（デスクトップ・Web・モバイル）と実行マシンを分離しているため、接続されたどのコンピューター上のタスクもどこからでも操作できます。
+
+## 3 種類のマシン
+
+| 種類 | 実行場所 | 適した用途 | セットアップ |
+| --- | --- | --- | --- |
+| **デスクトップ内蔵デーモン** | 自分のノート PC やワークステーション | 日常のローカル開発 | Lody デスクトップを起動すると自動で有効化 |
+| **スタンドアロンリモートサーバー CLI** | Linux / macOS / Windows サーバー・VM | 重いビルド、常時稼働の開発機、SSH 専用サーバー | 30 分有効の `--auth` ペアリングトークン付き 1 行インストーラー |
+| **チーム共有マシン** | チームメンバーが接続している PC やサーバー | 共有ビルドマシンや GitHub 外のチームプロジェクト | 所有者が **Share machine** を有効化 |
+
+## インストールコマンドを選ぶ
+
+<QuickstartInstallPreview locale="ja" />
+
+## 1. デスクトップ内蔵デーモン
+
+<SettingsSpotlightPreview locale="ja" target="this-computer" />
+
+Lody デスクトップにサインインすると、同梱のローカルデーモンがバックグラウンドで自動起動します。別途 CLI をインストールしなくても、お使いのコンピューターがすぐに **Settings → Machines** にオンライン表示されます。
+
+<Callout type="info" title="デスクトップをリモート操作専用コントローラーとして使う">
+  エージェントをリモートサーバーやチーム共有マシンだけで実行したい場合は、**Settings → Preferences → This computer** を開き、**Run local agent** をオフにしてください。ローカルのエージェント実行だけを止めつつ、ワークスペース内の他マシンを操作するクライアントとしてそのまま使えます。
+</Callout>
+
+## 2. スタンドアロンリモートサーバー CLI
+
+デスクトップアプリをインストールせずに、ヘッドレス Linux サーバー、リモート macOS ビルド機、Windows ワークステーションを接続できます。
+
+<Steps>
+<Step>
+
+### ペアリングコマンドを生成する
+
+<SettingsSpotlightPreview locale="ja" target="machines" />
+
+Lody で **Settings → Machines → Add machine → Command line** を開きます。ワンタイムの `--auth` ペアリングトークンを含む 1 行のインストールコマンドが生成されます。
+
+<Callout type="warn" title="トークンの有効期限は 30 分">
+  生成された `--auth` トークンは **30 分**で失効します。信頼できないマシンには決して共有しないでください。作業前に期限切れになった場合は、同じダイアログから新しいコマンドを再生成してください。
+</Callout>
+
+</Step>
+<Step>
+
+### 対象マシンでインストーラーを実行する
+
+<Tabs items={['macOS / Linux', 'Windows (PowerShell)']}>
+<Tab value="macOS / Linux">
+
+```bash
+curl -fsSL 'https://api.lody.ai/install.sh' | sh -s -- --channel 'stable' --auth '<pairing-token>'
+```
+
+`systemd` を使用するヘッドレス Linux サーバーでは、SSH 切断後もデーモンが稼働し続けるようユーザーリンガリングを有効にしてください。
+
+```bash
+loginctl enable-linger "$USER"
+```
+
+</Tab>
+<Tab value="Windows (PowerShell)">
+
+```powershell
+& ([scriptblock]::Create((irm 'https://api.lody.ai/install.ps1'))) -Channel 'stable' -Auth '<pairing-token>'
+```
+
+</Tab>
+</Tabs>
+
+インストーラーはチェックサムを検証し、`~/.local/bin` に `lody` をインストールしたうえでマシンをペアリングし、デーモン（`lody daemon start`）の起動とログイン時の自動起動登録を行います。`npm`/`npx` でのインストールやデーモンオプションは [CLI リファレンス](/ja/docs/cli)を参照してください。
+
+</Step>
+</Steps>
+
+## 3. チーム共有マシン
+
+<SettingsSpotlightPreview locale="ja" target="machines-share" />
+
+接続した個人用 PC やリモートサーバーはすべて**デフォルトで非公開**です。共有ワークスペースに所属していても、他のメンバーからは見えず、セッションも実行できません。
+
+- **マシンの共有：** マシン所有者が **Settings → Machines** を開き、対象マシンを選択して **Share machine** をオンにします（セッション共有メニューの **Share device with team…** からも可能）。これにより、チームメンバーは認可済み Git リポジトリや共有フォルダーに対してそのマシンを選択できるようになります。
+- **非公開フォルダーはそのまま保護：** マシンを共有しても個人のローカルディレクトリは公開されません。ローカルフォルダーは [ローカルプロジェクト](/ja/docs/local-project) で **Share project with team…** を有効にするまで非公開のままです。
+
+ワークスペースのロールと公開ルールについては[チームと権限](/ja/docs/team)を参照してください。
+
+## Settings → Machines でマシン群を管理する
+
+**Settings → Machines** を開くと、ワークスペースに接続されたすべてのマシンを確認・操作できます。
+
+- **検索と絞り込み：** マシン名、所有者、OS で絞り込み（`Search name, owner, or OS…`）できるため、大規模なチームでも目的のサーバーを素早く見つけられます。
+- **一括アップデート：** **Update all my machines** をクリックすると、各マシンの設定チャンネルに応じた最新リリースをまとめて展開します。管理下のデーモンは起動検証を行い、新バージョンの起動に失敗した場合は自動でロールバックします。
+- **ライブのリソース使用状況：** マシンビューから CPU、メモリ、常駐エージェントセッションを確認できます。詳しくは[デバイスリソース監視](/ja/docs/device-resource-monitoring)をご覧ください。
+
+### マシン単位の操作
+
+| 操作 | 内容 |
+| --- | --- |
+| **Ping** | Lody とマシンデーモン間の往復接続とレイテンシを計測します。 |
+| **Restart daemon** | SSH 接続なしで、リモートの `lody` バックグラウンドデーモンを再起動します。 |
+| **Update when idle** | 実行中の会話がすべて完了するのを待ってから、安全にデーモンを更新・再起動します。 |
+| **Update now** | 即座に更新します（実行中のターンは中断されますが、完了後に各会話を再開できます）。 |
+| **インラインでの名前変更** | 詳細ヘッダーのマシン名をクリックして、`mac-studio` や `eu-build-01` のような分かりやすい名前を付けられます。 |
+| **Restore old machine identity** | 再インストールしたデーモンを以前のオフラインマシン ID に再紐付けし、過去のセッションとの関連を維持します。オフライン環境では `lody machine restore-id <machineId>` でも実行可能です。 |
+| **Revoke machine access** | マシンを**すべての**ワークスペースから即座にサインアウトします。再接続には新しいペアリングが必要です。 |
+| **Remove from workspace** | 該当マシン上のファイルを消去せずに、オフラインマシンの項目を現在のワークスペース一覧から削除します。 |
+
+<Callout type="info" title="Restore old machine identity を使うタイミング">
+  **Restore old machine identity**（または `lody machine restore-id <machineId>`）は、再インストールやローカルの `~/.lody` 状態の消失後に、古い ID で稼働しているマシンが他に存在しない場合にのみ使用してください。会話履歴との紐付けは復元されますが、削除済みのローカルファイルやプロバイダー設定は復元されません。
+</Callout>
+
+## よくある質問
+
+### Mac や PC に CLI を別途インストールする必要がありますか？
+
+いいえ。Lody デスクトップがローカルデーモンを自動で同梱・管理します。スタンドアロンインストーラーが必要になるのは、デスクトップアプリを動かさないヘッドレスサーバーやリモートマシンだけです。
+
+### マシンを共有すると、チームメンバーが自分のローカルファイルを閲覧できるようになりますか？
+
+いいえ。**Share machine** を有効にすると、チームメンバーはワークスペースの Git リポジトリおよび明示的に共有したローカルプロジェクト上でのみセッションを実行できます。その他のローカルフォルダーは引き続き非公開です。
+
+### リモートデーモンのアップデートに失敗した場合はどうなりますか？
+
+管理下のデーモンアップデートは、切り替え完了前に新バージョンが正常起動するかを検証します。起動に失敗した場合、Lody は自動的に前のデーモンバージョンへロールバックします。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/device-resource-monitoring" title="デバイスリソース監視">
+    各マシンの CPU、メモリ、常駐セッションを監視します。
+  </Card>
+  <Card href="/ja/docs/ai-providers" title="AI Providers">
+    接続した各マシンで Claude Code、Codex、ACP ランタイムを構成します。
+  </Card>
+  <Card href="/ja/docs/team" title="チームと権限">
+    マシン共有、プロジェクトの公開範囲、ワークスペースロールの連携を理解します。
+  </Card>
+  <Card href="/ja/docs/cli" title="CLI リファレンス">
+    すべてのインストーラーオプション、デーモン管理、ヘッドレスサーバー向けコマンドを確認します。
+  </Card>
+</Cards>

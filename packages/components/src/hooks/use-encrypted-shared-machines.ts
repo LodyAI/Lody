@@ -3,7 +3,10 @@ import { useAtomValue } from 'jotai';
 import type { MachineId, MachineViewMeta } from '@lody/shared';
 import { usePlatform } from '@lody/platform/react';
 import { activeWorkspaceRuntimeAtom } from '@/atoms/runtime';
-import { subscribeE2eeLedgerChanges } from '../providers/e2ee-runtime-notifications';
+import {
+  subscribeE2eeLedgerChanges,
+  subscribeE2eeMachineSharingChanges,
+} from '../providers/e2ee-runtime-notifications';
 import {
   acquireEncryptedSharedMachineStore,
   createEncryptedSharedMachineStore,
@@ -15,9 +18,9 @@ const EMPTY: EncryptedSharedMachines = new Map();
 const noop = () => () => {};
 
 /**
- * Other members' machines this member may use in the active encrypted workspace,
- * from the host's verified policy view only. Ordinary workspaces, hosts without
- * the read port and pending runtimes return an empty map and start no reads.
+ * Machines (owned and other members') with verified sharing enabled in the active
+ * encrypted workspace, from the host's verified policy view only. Ordinary workspaces,
+ * hosts without the read port and pending runtimes return an empty map and start no reads.
  */
 export function useEncryptedSharedMachines(input: {
   workspaceId: string | null;
@@ -56,10 +59,12 @@ export function useEncryptedSharedMachines(input: {
       if (document.visibilityState === 'visible') refresh();
     };
     const unsubscribeLedger = subscribeE2eeLedgerChanges(accountId, workspaceId, refresh);
+    const unsubscribeSharing = subscribeE2eeMachineSharingChanges(accountId, workspaceId, refresh);
     window.addEventListener('online', refresh);
     document.addEventListener('visibilitychange', onVisible);
     return () => {
       unsubscribeLedger();
+      unsubscribeSharing();
       window.removeEventListener('online', refresh);
       document.removeEventListener('visibilitychange', onVisible);
       setLease(null);
@@ -72,8 +77,7 @@ export function useEncryptedSharedMachines(input: {
   const candidateKey = useMemo(() => {
     if (!store || !accountId) return '';
     const ids: string[] = [];
-    for (const [machineId, meta] of input.rawMachines)
-      if (meta.ownerUserId && meta.ownerUserId !== accountId) ids.push(machineId);
+    for (const [machineId, meta] of input.rawMachines) if (meta.ownerUserId) ids.push(machineId);
     return ids.sort().join('\0');
   }, [accountId, input.rawMachines, store]);
   useEffect(() => {

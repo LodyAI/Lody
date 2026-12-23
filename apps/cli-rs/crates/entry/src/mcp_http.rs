@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
@@ -419,11 +419,11 @@ fn builtin_mcp_tool_definitions() -> Value {
     for (tool, actions) in [
         (
             &mut today,
-            "read{date?,member?,under?,depth?,limit?,timeZone?} | list | search{query?,todo?,date?,last?,from?,to?,member?,allMembers?,limit?,timeZone?}",
+            "read{date?,member?,under?,depth?,limit?,timeZone?} | list | search{query?,todo?,date?,last?,from?,to?,member?,allMembers?,limit?,timeZone?} | getImage{target,out?}",
         ),
         (
             &mut edit,
-            "add{text,date?,member?,under?,top?,before?,after?,todo?,outline?,timeZone?} | edit{ref,text,date?,member?,expectText?,allowDropMentions?,timeZone?} | todo | move | rm",
+            "add{text,markdown?,kind?,lang?,date?,member?,under?,top?,before?,after?,todo?,outline?,timeZone?} | edit{ref,text,markdown?,kind?,lang?,date?,member?,expectText?,allowDropMentions?,timeZone?} | cell{target,row,col,text} | todo | move | rm | uploadImage{target,path|url,alt?,displayWidth?} | removeImage{target} | editImage{target,alt?,displayWidth?|null}",
         ),
     ] {
         let fields = &mut tool["inputSchema"]["properties"];
@@ -439,7 +439,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "annotations": {"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},
             "inputSchema": {
                 "type": "object",
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "command": {"description":"Command name; omit for the command index.","type":"string","minLength":1,"maxLength":100},
@@ -545,6 +545,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "description": "Discover this Session/worktree mode and available machine, project and agent configuration choices.",
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "machineId": {"description":"Optional machine id to filter local projects and agent configs.","type":"string","minLength":1},
@@ -560,6 +561,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "description": "Delegate work to a new conversation with a chosen machine and shared or isolated code directory.",
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "attachments": {"description":"Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.","maxItems":8,"type":"array","items":{"type":"string","minLength":1}},
@@ -592,21 +594,22 @@ fn builtin_mcp_tool_definitions() -> Value {
         {
             "name": "lody_session_chat",
             "title": "Send a prompt to a Lody session",
-            "description": "Send work to an existing conversation; queues behind active turns by default, or steers with deliveryMode=\"steer\".",
+            "description": "Send work to an existing conversation. Queue by default, steer, or explicitly interrupt the active turn.",
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "mcpServerIds": {"description":"Workspace MCP ids for this turn. Omit for project defaults on create or the target conversation selection on chat; [] selects none.","maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},
-                    "deliveryMode": {"description":"queue (default): safely wait behind any active turn without interrupting it. steer: redirect a busy target active turn immediately when supported.","type":"string","enum":["queue","steer"]},
+                    "deliveryMode": {"description":"queue (default) waits. steer redirects a supported active turn. interrupt queues first and explicitly requests a stop of the observed turn.","type":"string","enum":["queue","steer","interrupt"]},
                     "operationId": {"description":"Caller-chosen durable Operation id. Required unless using the temporary wait=true compatibility adapter.","type":"string","minLength":1,"maxLength":64,"pattern":"^[A-Za-z0-9._-]+$"},
                     "deadlineSeconds": {"type":"integer","minimum":60,"maximum":604800},
                     "sessionId": {"description":"Target session ID, @mention, lody:// link, or ID prefix (single mode).","type":"string","minLength":1},
                     "prompt": {"description":"User prompt; optional with attachments.","type":"string"},
                     "quotes": {"description":"Messages to quote verbatim, e.g. the human instruction you are relaying. Lody appends each original text with its recorded author; sessionId defaults to the current Session. An unreadable message is marked unverified instead of failing the chat.","maxItems":3,"type":"array","items":{"type":"object","properties":{"sessionId":{"type":"string","minLength":1},"messageId":{"type":"string","minLength":1}},"required":["messageId"],"additionalProperties":false}},
                     "attachments": {"description":"Caller-machine files; absolute or session-workspace-relative paths. Uploaded as target input.","maxItems":8,"type":"array","items":{"type":"string","minLength":1}},
-                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly.","type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},
-                    "items": {"description":"Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches.","maxItems":20,"type":"array","items":{"type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}}
+                    "defaults": {"description":"Batch mode: item defaults; items override fields shallowly.","type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer","interrupt"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false},
+                    "items": {"description":"Batch mode: 1-20 chats in one Operation; only operationId, deadlineSeconds and defaults may accompany it. Keep per-item prompts concise; send long custom prompts one call each or in small batches.","maxItems":20,"type":"array","items":{"type":"object","properties":{"mcpServerIds":{"maxItems":1000,"type":"array","items":{"type":"string","minLength":1,"maxLength":256}},"deliveryMode":{"type":"string","enum":["queue","steer","interrupt"]},"sessionId":{"type":"string","minLength":1},"prompt":{"type":"string","minLength":1},"label":{"type":"string","minLength":1,"maxLength":128}},"additionalProperties":false}}
                 }
             }
         },
@@ -689,6 +692,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "annotations": {"readOnlyHint":true},
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "query": {"type":"string","minLength":1,"maxLength":200},
@@ -730,6 +734,7 @@ fn builtin_mcp_tool_definitions() -> Value {
             "annotations": {"readOnlyHint":true},
             "inputSchema": {
                 "type": "object",
+                "required": [],
                 "additionalProperties": false,
                 "properties": {
                     "sessionId": {"description":"Target session ID, @mention, ID prefix, or current. Defaults to current. Also accepts a full lody://session/<sessionId>?workspace=<workspaceId> link (workspace must match this tool context), or a legacy session:// URI.","type":"string","minLength":1},
@@ -911,6 +916,135 @@ fn validate_schedule_target(raw: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
+static BUILTIN_TOOL_SCHEMAS: LazyLock<HashMap<String, Value>> = LazyLock::new(|| {
+    builtin_mcp_tool_definitions()
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| {
+            let name = tool.get("name").and_then(Value::as_str)?.to_owned();
+            let schema = tool.get("inputSchema")?.clone();
+            Some((name, schema))
+        })
+        .collect()
+});
+
+fn schema_allows_null(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if obj.get("type").is_some_and(|t| {
+        t.as_str() == Some("null")
+            || t.as_array()
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("null")))
+    }) {
+        return true;
+    }
+    if obj.get("const").is_some_and(Value::is_null)
+        || obj
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(Value::is_null))
+    {
+        return true;
+    }
+    ["anyOf", "oneOf"].iter().any(|key| {
+        obj.get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| branches.iter().any(schema_allows_null))
+    })
+}
+
+fn matching_union_branch<'a>(
+    schema: &'a serde_json::Map<String, Value>,
+    value: &serde_json::Map<String, Value>,
+) -> Option<&'a Value> {
+    let branches = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))
+        .and_then(Value::as_array)?;
+    let mut matched = branches.iter().filter(|branch| {
+        let Some(props) = branch.get("properties").and_then(Value::as_object) else {
+            return false;
+        };
+        let mut has_const = false;
+        for (key, prop) in props {
+            if let Some(expected) = prop.get("const") {
+                has_const = true;
+                if value.get(key) != Some(expected) {
+                    return false;
+                }
+            }
+        }
+        has_const
+    });
+    let first = matched.next()?;
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+fn strip_optional_nulls_by_schema(schema: &Value, value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            let Some(item_schema) = schema.get("items").filter(|s| s.is_object()) else {
+                return value.clone();
+            };
+            Value::Array(
+                items
+                    .iter()
+                    .map(|item| strip_optional_nulls_by_schema(item_schema, item))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            let Some(schema_obj) = schema.as_object() else {
+                return value.clone();
+            };
+            if let Some(branch) = matching_union_branch(schema_obj, map) {
+                return strip_optional_nulls_by_schema(branch, value);
+            }
+            let Some(props) = schema_obj.get("properties").and_then(Value::as_object) else {
+                return value.clone();
+            };
+            let required: HashSet<&str> = schema_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (key, entry) in map {
+                let Some(prop_schema) = props.get(key) else {
+                    out.insert(key.clone(), entry.clone());
+                    continue;
+                };
+                if entry.is_null()
+                    && !required.contains(key.as_str())
+                    && !schema_allows_null(prop_schema)
+                {
+                    continue;
+                }
+                out.insert(
+                    key.clone(),
+                    strip_optional_nulls_by_schema(prop_schema, entry),
+                );
+            }
+            Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+fn normalize_tool_args(tool_name: &str, args: &Value) -> Value {
+    match BUILTIN_TOOL_SCHEMAS.get(tool_name) {
+        Some(schema) => strip_optional_nulls_by_schema(schema, args),
+        None => args.clone(),
+    }
+}
+
 async fn execute_tool_call(
     st: &McpDispatcher,
     ctx: &McpRequestContext,
@@ -918,6 +1052,8 @@ async fn execute_tool_call(
     tool_name: &str,
     args: &Value,
 ) -> Value {
+    let normalized = normalize_tool_args(tool_name, args);
+    let args = &normalized;
     if let VerifiedPrincipal::AgentSession {
         workspace_id: p_ws,
         session_id: p_sid,
@@ -2047,6 +2183,8 @@ pub async fn start_mcp_http_server_with_registry(
         token: token.clone(),
     };
     service.set_mcp_http_endpoint(endpoint.clone());
+    let service_for_clear = Arc::clone(&service);
+    let endpoint_url_for_clear = endpoint.url.clone();
 
     let token_registry = Arc::new(McpHttpTokenRegistry::new());
     let state = Arc::new(McpHttpServerState {
@@ -2062,7 +2200,24 @@ pub async fn start_mcp_http_server_with_registry(
         .with_state((state, local_addr))
         .into_make_service_with_connect_info::<SocketAddr>();
 
+    struct McpEndpointClearGuard {
+        service: Arc<dyn ApplicationService>,
+        expected_url: String,
+    }
+
+    impl Drop for McpEndpointClearGuard {
+        fn drop(&mut self) {
+            self.service.clear_mcp_http_endpoint(&self.expected_url);
+        }
+    }
+
+    let clear_guard = McpEndpointClearGuard {
+        service: service_for_clear,
+        expected_url: endpoint_url_for_clear,
+    };
+
     let task = tokio::spawn(async move {
+        let _clear_guard = clear_guard;
         lody_telemetry::ResultObserveExt::log_warn_if_err(
             axum::serve(listener, app)
                 .with_graceful_shutdown(async move {
@@ -2077,597 +2232,5 @@ pub async fn start_mcp_http_server_with_registry(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use lody_app::{ClockPort, SequentialIdGenerator, VirtualClock};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    struct RecordingMcpAppService {
-        ids: Arc<SequentialIdGenerator>,
-        clock: Arc<VirtualClock>,
-        recorded_calls: Mutex<Vec<(VerifiedPrincipal, String)>>,
-    }
-
-    impl RecordingMcpAppService {
-        fn new() -> Self {
-            Self {
-                ids: Arc::new(SequentialIdGenerator::new(1)),
-                clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
-                recorded_calls: Mutex::new(Vec::new()),
-            }
-        }
-    }
-
-    impl ApplicationService for RecordingMcpAppService {
-        fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse> {
-            self.recorded_calls
-                .lock()
-                .push((caller.clone(), format!("{cmd:?}")));
-            match cmd {
-                AppCommand::ReportPreviewCandidate { candidate, .. } => {
-                    Ok(AppResponse::PreviewCandidateReported(candidate))
-                }
-                _ => Ok(AppResponse::QueuedInputWithdrawn {
-                    session_id: SessionId("s".to_string()),
-                    turn_id: TurnId("t".to_string()),
-                    withdrawn: true,
-                }),
-            }
-        }
-
-        fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse> {
-            self.recorded_calls
-                .lock()
-                .push((caller.clone(), format!("{query:?}")));
-            Ok(AppResponse::TerminalAck)
-        }
-
-        fn clock(&self) -> Arc<dyn ClockPort> {
-            Arc::clone(&self.clock) as Arc<dyn ClockPort>
-        }
-
-        fn ids(&self) -> Arc<dyn IdGeneratorPort> {
-            Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
-        }
-    }
-
-    async fn post_mcp_http(
-        addr: &str,
-        bearer: &str,
-        extra_headers: &[(&str, &str)],
-        body: &str,
-    ) -> (u16, String) {
-        let host_port = addr
-            .strip_prefix("http://")
-            .and_then(|s| s.strip_suffix("/mcp"))
-            .expect("http url");
-        let mut stream = tokio::net::TcpStream::connect(host_port)
-            .await
-            .expect("connect mcp http");
-        let mut req = format!(
-            "POST /mcp HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\nAuthorization: Bearer {bearer}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-            body.len()
-        );
-        for (k, v) in extra_headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
-        req.push_str(body);
-        stream.write_all(req.as_bytes()).await.expect("write req");
-        stream.flush().await.expect("flush req");
-        let mut resp_bytes = Vec::new();
-        stream
-            .read_to_end(&mut resp_bytes)
-            .await
-            .expect("read resp");
-        let resp_str = String::from_utf8_lossy(&resp_bytes).into_owned();
-        let (head, body_part) = resp_str.split_once("\r\n\r\n").unwrap_or((&resp_str, ""));
-        let status = head
-            .lines()
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-        (status, body_part.to_string())
-    }
-
-    #[tokio::test]
-    async fn mcp_http_tool_results_follow_the_requested_revision() {
-        let shutdown = CancellationToken::new();
-        let (endpoint, task) = start_mcp_http_server(
-            Arc::new(RecordingMcpAppService::new()),
-            "m-local",
-            "0.1.0",
-            shutdown.clone(),
-        )
-        .await
-        .unwrap();
-        let context = encode_mcp_context_headers(&McpRequestContext {
-            workspace_id: WorkspaceId("ws-a".into()),
-            session_id: SessionId("sess-a".into()),
-            machine_id: "m-local".into(),
-            workdir: "/tmp".into(),
-            source_turn_id: None,
-        });
-        for version in ["2026-07-28", "2025-11-25", "2025-06-18"] {
-            let mut headers: Vec<_> = context
-                .iter()
-                .map(|(k, v)| (k.as_str(), v.as_str()))
-                .collect();
-            headers.push(("mcp-protocol-version", version));
-            let body = json!([
-                {"jsonrpc":"2.0","id":1,"method":"tools/list"},
-                {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lody_help","arguments":{}}},
-                {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lody_feedback","arguments":{}}},
-                {"jsonrpc":"2.0","id":4,"method":"not/a/method"},
-                {"jsonrpc":"2.0","method":"notifications/initialized"}
-            ]);
-            let (status, raw) =
-                post_mcp_http(&endpoint.url, &endpoint.token, &headers, &body.to_string()).await;
-            assert_eq!(status, 200);
-            let response: Value = serde_json::from_str(&raw).unwrap();
-            assert_eq!(response.as_array().unwrap().len(), 4);
-            assert!(
-                response[0]["result"]["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|t| t["name"] == "lody_feedback")
-            );
-            assert!(response[1]["result"]["content"].is_array());
-            assert_eq!(response[2]["result"]["isError"], true);
-            assert!(response[3].get("result").is_none());
-            let list = &response[0]["result"];
-            if version == "2026-07-28" {
-                assert_eq!(list["ttlMs"], 0);
-                assert_eq!(list["cacheScope"], "private");
-            } else {
-                assert!(list.get("ttlMs").is_none());
-                assert!(list.get("cacheScope").is_none());
-            }
-            for index in 0..3 {
-                let result = &response[index]["result"];
-                if version == "2026-07-28" {
-                    assert_eq!(result["resultType"], "complete");
-                    assert_eq!(
-                        result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
-                        "lody"
-                    );
-                } else {
-                    assert!(result.get("resultType").is_none());
-                }
-            }
-        }
-        shutdown.cancel();
-        task.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn x02_scoped_tokens_derive_trusted_principal_and_block_header_spoofing() {
-        let svc = Arc::new(RecordingMcpAppService::new());
-        let shutdown = CancellationToken::new();
-        let (endpoint, registry, task) = start_mcp_http_server_with_registry(
-            Arc::clone(&svc) as Arc<dyn ApplicationService>,
-            "m-local",
-            "0.1.0",
-            true,
-            shutdown.clone(),
-        )
-        .await
-        .expect("start mcp http");
-
-        let token_a = registry.mint_scoped_token(
-            svc.ids().as_ref(),
-            McpHttpTokenScope {
-                workspace_id: WorkspaceId("ws-a".to_string()),
-                session_id: SessionId("sess-a".to_string()),
-                turn_id: Some(TurnId("turn-a1".to_string())),
-                principal: VerifiedPrincipal::AgentSession {
-                    workspace_id: WorkspaceId("ws-a".to_string()),
-                    session_id: SessionId("sess-a".to_string()),
-                    machine_id: MachineId("m-local".to_string()),
-                    account_id: None,
-                },
-                machine_id: "m-local".to_string(),
-                workdir: "/tmp/ws-a".to_string(),
-            },
-        );
-        let _token_b = registry.mint_scoped_token(
-            svc.ids().as_ref(),
-            McpHttpTokenScope {
-                workspace_id: WorkspaceId("ws-b".to_string()),
-                session_id: SessionId("sess-b".to_string()),
-                turn_id: Some(TurnId("turn-b1".to_string())),
-                principal: VerifiedPrincipal::AgentSession {
-                    workspace_id: WorkspaceId("ws-b".to_string()),
-                    session_id: SessionId("sess-b".to_string()),
-                    machine_id: MachineId("m-local".to_string()),
-                    account_id: None,
-                },
-                machine_id: "m-local".to_string(),
-                workdir: "/tmp/ws-b".to_string(),
-            },
-        );
-
-        let call_body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "lody_operation",
-                "arguments": { "action": "list" }
-            }
-        })
-        .to_string();
-
-        // 1. Token A with NO context headers derives (ws-a, sess-a) directly from token registry.
-        let (status_ok, _) = post_mcp_http(&endpoint.url, &token_a, &[], &call_body).await;
-        assert_eq!(status_ok, 200);
-        {
-            let calls = svc.recorded_calls.lock();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(
-                calls[0].0,
-                VerifiedPrincipal::AgentSession {
-                    workspace_id: WorkspaceId("ws-a".to_string()),
-                    session_id: SessionId("sess-a".to_string()),
-                    machine_id: MachineId("m-local".to_string()),
-                    account_id: None,
-                }
-            );
-        }
-
-        // 2. Token A with spoofed session/workspace headers is rejected with 403 Forbidden.
-        let (status_spoof_sid, _) = post_mcp_http(
-            &endpoint.url,
-            &token_a,
-            &[
-                (MCP_HTTP_SESSION_ID_HEADER, "sess-b"),
-                (MCP_HTTP_WORKSPACE_ID_HEADER, "ws-a"),
-                (MCP_HTTP_MACHINE_ID_HEADER, "m-local"),
-            ],
-            &call_body,
-        )
-        .await;
-        assert_eq!(status_spoof_sid, 403);
-
-        let (status_spoof_ws, _) = post_mcp_http(
-            &endpoint.url,
-            &token_a,
-            &[
-                (MCP_HTTP_SESSION_ID_HEADER, "sess-a"),
-                (MCP_HTTP_WORKSPACE_ID_HEADER, "ws-b"),
-                (MCP_HTTP_MACHINE_ID_HEADER, "m-local"),
-            ],
-            &call_body,
-        )
-        .await;
-        assert_eq!(status_spoof_ws, 403);
-
-        // 3. Legacy shared token cannot impersonate a session that has minted scoped tokens.
-        let legacy_headers = encode_mcp_context_headers(&McpRequestContext {
-            session_id: SessionId("sess-a".to_string()),
-            workspace_id: WorkspaceId("ws-a".to_string()),
-            machine_id: "m-local".to_string(),
-            workdir: "/tmp/ws-a".to_string(),
-            source_turn_id: None,
-        });
-        let legacy_hdr_refs: Vec<(&str, &str)> = legacy_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let (status_legacy_blocked, _) =
-            post_mcp_http(&endpoint.url, &endpoint.token, &legacy_hdr_refs, &call_body).await;
-        assert_eq!(status_legacy_blocked, 403);
-        assert_eq!(svc.recorded_calls.lock().len(), 1);
-
-        shutdown.cancel();
-        task.await.expect("mcp task join");
-    }
-
-    #[tokio::test]
-    async fn a2_1_mcp_http_accepts_over_3mib_json_body() {
-        let svc = Arc::new(RecordingMcpAppService::new());
-        let shutdown = CancellationToken::new();
-        let (endpoint, registry, task) = start_mcp_http_server_with_registry(
-            Arc::clone(&svc) as Arc<dyn ApplicationService>,
-            "m-local",
-            "0.1.0",
-            false,
-            shutdown.clone(),
-        )
-        .await
-        .expect("start mcp http");
-
-        let token = registry.mint_scoped_token(
-            svc.ids().as_ref(),
-            McpHttpTokenScope {
-                workspace_id: WorkspaceId("ws-a2".to_string()),
-                session_id: SessionId("sess-a2".to_string()),
-                turn_id: Some(TurnId("turn-a2".to_string())),
-                principal: VerifiedPrincipal::AgentSession {
-                    workspace_id: WorkspaceId("ws-a2".to_string()),
-                    session_id: SessionId("sess-a2".to_string()),
-                    machine_id: MachineId("m-local".to_string()),
-                    account_id: None,
-                },
-                machine_id: "m-local".to_string(),
-                workdir: "/tmp/ws-a2".to_string(),
-            },
-        );
-
-        let large_blob = "m".repeat(3 * 1024 * 1024 + 64 * 1024);
-        let call_body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "lody_operation",
-                "arguments": {
-                    "action": "list",
-                    "payload": large_blob,
-                }
-            }
-        })
-        .to_string();
-        assert!(call_body.len() > 3 * 1024 * 1024);
-
-        let (status, resp_body) = post_mcp_http(&endpoint.url, &token, &[], &call_body).await;
-        assert_eq!(
-            status, 200,
-            "mcp_http should accept >3 MiB JSON without 413: {resp_body}"
-        );
-        assert_eq!(svc.recorded_calls.lock().len(), 1);
-
-        shutdown.cancel();
-        task.await.expect("mcp task join");
-    }
-
-    #[tokio::test]
-    async fn scoped_token_propagates_source_turn_id_and_ignores_payload_and_headers() {
-        struct CaptureCreateChatService {
-            ids: Arc<SequentialIdGenerator>,
-            clock: Arc<VirtualClock>,
-            commands: Mutex<Vec<AppCommand>>,
-        }
-
-        impl ApplicationService for CaptureCreateChatService {
-            fn execute(
-                &self,
-                _caller: &VerifiedPrincipal,
-                cmd: AppCommand,
-            ) -> PortResult<AppResponse> {
-                self.commands.lock().push(cmd);
-                Ok(AppResponse::McpOrchestration(
-                    lody_app::McpOrchestrationOutcome::Json {
-                        payload: json!({ "state": "active" }),
-                    },
-                ))
-            }
-
-            fn query(
-                &self,
-                _caller: &VerifiedPrincipal,
-                _query: AppQuery,
-            ) -> PortResult<AppResponse> {
-                Ok(AppResponse::TerminalAck)
-            }
-
-            fn clock(&self) -> Arc<dyn ClockPort> {
-                Arc::clone(&self.clock) as Arc<dyn ClockPort>
-            }
-
-            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
-                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
-            }
-        }
-
-        let svc = Arc::new(CaptureCreateChatService {
-            ids: Arc::new(SequentialIdGenerator::new(10)),
-            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
-            commands: Mutex::new(Vec::new()),
-        });
-        let shutdown = CancellationToken::new();
-        let (endpoint, registry, task) = start_mcp_http_server_with_registry(
-            Arc::clone(&svc) as Arc<dyn ApplicationService>,
-            "m-local",
-            "0.1.0",
-            true,
-            shutdown.clone(),
-        )
-        .await
-        .expect("start mcp http");
-
-        let scoped_token = registry.mint_scoped_token(
-            svc.ids().as_ref(),
-            McpHttpTokenScope {
-                workspace_id: WorkspaceId("ws-turn".to_string()),
-                session_id: SessionId("sess-turn".to_string()),
-                turn_id: Some(TurnId("turn-scoped-1".to_string())),
-                principal: VerifiedPrincipal::AgentSession {
-                    workspace_id: WorkspaceId("ws-turn".to_string()),
-                    session_id: SessionId("sess-turn".to_string()),
-                    machine_id: MachineId("m-local".to_string()),
-                    account_id: Some(lody_app::UserId("u-1".to_string())),
-                },
-                machine_id: "m-local".to_string(),
-                workdir: "/tmp/ws-turn".to_string(),
-            },
-        );
-
-        let create_body = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {
-                "name": "lody_session_create",
-                "arguments": {
-                    "operationId": "op-http-create",
-                    "prompt": "do work",
-                    "workContext": { "kind": "chat" },
-                    "sourceTurnId": "turn-payload-spoof"
-                }
-            }
-        })
-        .to_string();
-        let chat_body = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": "lody_session_chat",
-                "arguments": {
-                    "operationId": "op-http-chat",
-                    "sessionId": "sess-target",
-                    "prompt": "follow up",
-                    "sourceTurnId": "turn-payload-spoof"
-                }
-            }
-        })
-        .to_string();
-
-        let (s1, _) = post_mcp_http(&endpoint.url, &scoped_token, &[], &create_body).await;
-        assert_eq!(s1, 200);
-        let (s2, _) = post_mcp_http(&endpoint.url, &scoped_token, &[], &chat_body).await;
-        assert_eq!(s2, 200);
-
-        let legacy_headers = encode_mcp_context_headers(&McpRequestContext {
-            session_id: SessionId("sess-unscoped".to_string()),
-            workspace_id: WorkspaceId("ws-turn".to_string()),
-            machine_id: "m-local".to_string(),
-            workdir: "/tmp/ws-turn".to_string(),
-            source_turn_id: Some(TurnId("must-not-serialize-into-headers".to_string())),
-        });
-        assert!(
-            !legacy_headers.iter().any(|(k, _)| k.contains("turn")),
-            "context headers must never encode source_turn_id"
-        );
-        let legacy_hdr_refs: Vec<(&str, &str)> = legacy_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let (s3, _) = post_mcp_http(
-            &endpoint.url,
-            &endpoint.token,
-            &legacy_hdr_refs,
-            &create_body,
-        )
-        .await;
-        assert_eq!(s3, 200);
-
-        {
-            let cmds = svc.commands.lock();
-            assert_eq!(cmds.len(), 3);
-            match &cmds[0] {
-                AppCommand::McpSessionCreate { req } => {
-                    assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
-                }
-                other => panic!("expected McpSessionCreate, got {other:?}"),
-            }
-            match &cmds[1] {
-                AppCommand::McpSessionChat { req } => {
-                    assert_eq!(req.source_turn_id.as_deref(), Some("turn-scoped-1"));
-                }
-                other => panic!("expected McpSessionChat, got {other:?}"),
-            }
-            match &cmds[2] {
-                AppCommand::McpSessionCreate { req } => {
-                    assert_eq!(req.source_turn_id, None);
-                }
-                other => panic!("expected legacy McpSessionCreate, got {other:?}"),
-            }
-        }
-
-        // Deserializing wire JSON cannot inject `sourceTurnId` into request structs.
-        let deserialized_create: lody_app::McpCreateRequest = serde_json::from_value(json!({
-            "workspaceId": "ws-turn",
-            "invokingSessionId": "sess-turn",
-            "operationId": "op-1",
-            "prompt": "hi",
-            "sourceTurnId": "turn-spoof"
-        }))
-        .expect("deserialize McpCreateRequest");
-        assert_eq!(deserialized_create.source_turn_id, None);
-
-        shutdown.cancel();
-        task.await.expect("mcp task join");
-    }
-
-    #[tokio::test]
-    async fn report_preview_candidate_rejects_non_loopback_and_accepts_loopback() {
-        let svc = Arc::new(RecordingMcpAppService::new());
-        let shutdown = CancellationToken::new();
-        let (endpoint, task) =
-            start_mcp_http_server(svc.clone(), "m-local", "test-ver", shutdown.clone())
-                .await
-                .expect("spawn mcp");
-
-        let headers = encode_mcp_context_headers(&McpRequestContext {
-            session_id: SessionId("sess-prev".to_string()),
-            workspace_id: WorkspaceId("ws-prev".to_string()),
-            machine_id: "m-local".to_string(),
-            workdir: "/tmp/ws-prev".to_string(),
-            source_turn_id: None,
-        });
-        let hdr_refs: Vec<(&str, &str)> = headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-
-        for bad_host in [
-            "0.0.0.0",
-            "169.254.169.254",
-            "8.8.8.8",
-            "example.com",
-            "[::]",
-        ] {
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "lody_report_preview_candidate",
-                    "arguments": { "host": bad_host, "port": 3000 }
-                }
-            })
-            .to_string();
-            let (status, resp_str) =
-                post_mcp_http(&endpoint.url, &endpoint.token, &hdr_refs, &body).await;
-            assert_eq!(status, 200);
-            let resp: Value = serde_json::from_str(&resp_str).expect("json");
-            assert_eq!(
-                resp["result"]["isError"], true,
-                "expected non-loopback host {bad_host} to be rejected: {resp}"
-            );
-            let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
-            assert!(
-                text.contains("host_not_loopback"),
-                "expected host_not_loopback for {bad_host}, got {text}"
-            );
-        }
-
-        for good_host in ["localhost", "127.0.0.1", "[::1]"] {
-            let body = json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {
-                    "name": "lody_report_preview_candidate",
-                    "arguments": { "host": good_host, "port": 3000, "protocol": "http" }
-                }
-            })
-            .to_string();
-            let (status, resp_str) =
-                post_mcp_http(&endpoint.url, &endpoint.token, &hdr_refs, &body).await;
-            assert_eq!(status, 200);
-            let resp: Value = serde_json::from_str(&resp_str).expect("json");
-            assert!(
-                resp["result"]["isError"].as_bool() != Some(true),
-                "expected loopback host {good_host} to succeed: {resp}"
-            );
-        }
-
-        shutdown.cancel();
-        task.await.expect("mcp task join");
-    }
-}
+#[path = "../tests/support/mcp_http_tests.rs"]
+mod tests;

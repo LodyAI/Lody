@@ -1,5 +1,10 @@
 import type { BrowserWindow } from 'electron'
 import { extractDeepLinkFromArgv } from './deep-link-url'
+import {
+  extractRendererWorkspaceSlug,
+  selectConversationWindow,
+  type ConversationWindowCandidate
+} from './window-selection'
 
 let mainWindow: BrowserWindow | null = null
 let pendingDeepLink: string | null = extractDeepLinkFromArgv(process.argv)
@@ -27,6 +32,8 @@ export function isWarmWindow(window: BrowserWindow): boolean {
 }
 
 const companionWindows = new WeakMap<BrowserWindow, BrowserWindow | null>()
+const windowFocusOrder = new WeakMap<BrowserWindow, number>()
+let focusSequence = 0
 
 /**
  * Single-surface companions (the Today window) are user-facing but never take
@@ -51,6 +58,36 @@ export function isOwnedCompanionWindow(window: BrowserWindow): boolean {
 
 export function getMainWindow(): BrowserWindow | null {
   return mainWindow
+}
+
+/**
+ * Returns the conversation window to reuse for notifications, deep links, and
+ * app activation. Prefers visible, non-minimized product windows over a hidden
+ * primary window (for example after closing the primary window on macOS while
+ * another conversation window stays open, such as in fullscreen on another Space).
+ */
+export function getPreferredConversationWindow(options?: {
+  workspaceSlug?: string | null
+}): BrowserWindow | null {
+  const currentMain = getMainWindow()
+  const candidates: ConversationWindowCandidate<BrowserWindow>[] = []
+  for (const candidate of productWindows) {
+    if (candidate.isDestroyed() || isWarmWindow(candidate) || companionWindows.has(candidate)) {
+      continue
+    }
+    candidates.push({
+      window: candidate,
+      destroyed: false,
+      visible: candidate.isVisible(),
+      minimized: candidate.isMinimized(),
+      isMain: candidate === currentMain,
+      lastFocusedSeq: windowFocusOrder.get(candidate) ?? 0,
+      workspaceSlug: candidate.webContents.isDestroyed()
+        ? null
+        : extractRendererWorkspaceSlug(candidate.webContents.getURL())
+    })
+  }
+  return selectConversationWindow(candidates, options)
 }
 
 export function setMainWindow(window: BrowserWindow | null): void {
@@ -86,6 +123,11 @@ export function isWindowsTrayAvailable(): boolean {
 export function registerProductWindow(window: BrowserWindow, warm: boolean): void {
   productWindows.add(window)
   if (warm) markWarmWindow(window)
+  window.on('focus', () => {
+    if (isWarmWindow(window) || companionWindows.has(window)) return
+    focusSequence += 1
+    windowFocusOrder.set(window, focusSequence)
+  })
   window.once('closed', () => {
     productWindows.delete(window)
     if (getMainWindow() === window) {

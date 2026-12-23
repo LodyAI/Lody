@@ -15,9 +15,13 @@ base64.workspace = true
 chrono.workspace = true
 chrono-tz.workspace = true
 fd-lock.workspace = true
+flate2.workspace = true
 flock-rs.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+http.workspace = true
+hyper-util.workspace = true
+image.workspace = true
 lody-agent.workspace = true
 lody-app.workspace = true
 lody-core.workspace = true
@@ -34,15 +38,20 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
+tempfile.workspace = true
+thumbhash.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 uuid.workspace = true
+webp.workspace = true
 zeroize.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
 lody-engine.workspace = true
+lody-sqlite.workspace = true
 lody-worktree.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
@@ -50,9 +59,6 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework.workspace = true
 
 [lints]
 workspace = true

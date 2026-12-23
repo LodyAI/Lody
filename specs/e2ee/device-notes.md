@@ -116,5 +116,6 @@ of this decision.
 `apps/cli/src/lib/e2ee/machine-device-note.ts` owns a machine's own row. Tests beside
 them cover precedence, retry, malformed rows and label cleaning. A row is about 130 to
 150 bytes before encryption with a typical label and at most about 500; a document with
-100 devices and both rows measured about 6 KB as a Flock file. Each device causes at
-most two row writes in its lifetime.
+100 devices and both rows measured about 6 KB as a Flock file. Each device has at
+most two rows. The format rules above describe the TypeScript clients. The Rust client has
+its own label cleaning and counts the 128 limit in code points.

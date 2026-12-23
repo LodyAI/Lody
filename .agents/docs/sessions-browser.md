@@ -93,8 +93,8 @@ this page is the full text of the rules summarised there.
   safe. `parseBrowserAddress` never routes LAN there and `PreviewTargetApproval.targetClass` is
   the literal `'loopback'`, but the CLI's `normalizeTarget` is the authoritative rejection.
   The public engine has NO network guard — no resolver check, no per-request hostname policy.
-  It is a sandboxed view with no preload, script injection, page capture, or agent tool, so
-  the only reader of what it renders is the person looking at it, and it is strictly less
+  It is a sandboxed view with no preload, script injection, or agent tool. Its only page
+  capture is the freeze frame `captureSnapshot` returns to the renderer, so the only reader of what it renders is the person looking at it, and it is strictly less
   capable than the user's own Chrome. The DNS guard it once had broke every fake-IP proxy user
   (Clash, Surge, sing-box, Shadowrocket — all their answers land in `198.18.0.0/15`) while
   protecting nothing. The engine split is therefore by hostname TEXT: a public name that
@@ -103,17 +103,17 @@ this page is the full text of the rules summarised there.
   A guard must return if the view gains a non-human READER, attached to that path rather than
   to human navigation. A non-human NAVIGATOR already exists and is handled here, not in
   Electron: a Managed Preview page is served by the agent machine, so the navigation requests
-  its injected script posts up (`handleManagedNavigationRequest`) are agent-authored. Those
-  carry `fromPageContent`, and `openAddress` refuses a private-LAN destination for them —
+  its injected script posts up (`onNavigationRequest`) are agent-authored. Those
+  carry `fromPage`, and `openAddress` refuses a private-LAN destination for them —
   public is an ordinary external link and loopback still needs its own approval in the managed
   branch, but a LAN address would open silently on the USER's network at a page's request.
   Only the address bar may reach one.
   The composer info-bar Browser action is an explicit candidate-navigation request, not merely a
   panel-open action. It opens the reported candidate even when another page is already visible.
-  An eligible local Agent report already starts background remote preparation using
-  the active Session owner's execution identity. The click joins that work or reuses
-  the resulting endpoint. It remains exact-target authorization when a new endpoint
-  is needed, without a confirmation dialog; the CLI accepts only LOOPBACK targets.
+  Reports validate and record loopback candidates without opening tunnels.
+  Same-machine desktop navigation acquires a local proxy. Remote navigation
+  authorizes the exact target and creates or reuses a Quick Tunnel. Sharing
+  from the desktop keeps the local viewer mounted even if tunnel creation fails.
   Enter on a typed loopback address and Share likewise authorize the exact target,
   without a second confirmation. No candidate is required for a user-started server.
   The approver is any authenticated user with Session machine/project access (machine owner or authorized team member; encrypted workspaces still require a verified writer role).

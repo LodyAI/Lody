@@ -236,6 +236,25 @@ fn delete_worktree_script_dir(data_dir: &Path, local_project_id: &str) {
     );
 }
 
+#[derive(Clone)]
+pub struct ProjectControlHost {
+    pub service: Arc<dyn ApplicationService>,
+    pub data_dir: PathBuf,
+    pub home_dir: String,
+    pub machine_id: String,
+}
+
+impl From<&ServerState> for ProjectControlHost {
+    fn from(st: &ServerState) -> Self {
+        Self {
+            service: Arc::clone(&st.service),
+            data_dir: st.data_dir.clone(),
+            home_dir: st.home_dir.clone(),
+            machine_id: st.machine_id.clone(),
+        }
+    }
+}
+
 pub(crate) async fn handle_project_control(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
@@ -244,14 +263,159 @@ pub(crate) async fn handle_project_control(
     if let Err(err) = check_token(&headers, &st.token) {
         return err.into_response();
     }
-    match handle_project_control_inner(st, payload).await {
+    let host = ProjectControlHost::from(st.as_ref());
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: crate::project_history_ipc::local_owner(&st, &payload),
+    };
+    match handle_project_control_inner(host, caller, payload).await {
         Ok(resp) => resp.into_response(),
         Err(err) => err.into_response(),
     }
 }
 
+#[derive(serde::Serialize)]
+struct RemoteProjectControlErr<'a> {
+    ok: bool,
+    #[serde(rename = "type")]
+    kind: &'a str,
+    error: &'a str,
+    message: &'a str,
+}
+
+fn remote_project_err_value(kind: &str, error: &str, message: &str) -> PortResult<Value> {
+    serde_json::to_value(RemoteProjectControlErr {
+        ok: false,
+        kind,
+        error,
+        message,
+    })
+    .map_err(|err| PortError::from_source(PortErrorKind::Internal, "serialize failed", err))
+}
+
+pub(crate) async fn execute_remote_project_control(
+    host: ProjectControlHost,
+    local_user_id: &str,
+    workspace_id: &WorkspaceId,
+    payload: &Value,
+) -> PortResult<Value> {
+    if host.service.is_workspace_encrypted(&workspace_id.0) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_feature_unavailable",
+        ));
+    }
+    execute_scoped_project_control(host, local_user_id, workspace_id, payload).await
+}
+
+/// Executes `local-project/control` for an already owner-verified encrypted RPC caller.
+pub async fn execute_encrypted_project_control(
+    host: ProjectControlHost,
+    caller: VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    payload: &Value,
+) -> PortResult<Value> {
+    let caller_account_id = match &caller {
+        VerifiedPrincipal::EncryptedMember { account_id, .. } => account_id.0.as_str(),
+        other => other
+            .effective_user_id()
+            .map(|u| u.0.as_str())
+            .unwrap_or(""),
+    };
+    execute_scoped_project_control(host, caller_account_id, workspace_id, payload).await
+}
+
+async fn execute_scoped_project_control(
+    host: ProjectControlHost,
+    verified_account_id: &str,
+    workspace_id: &WorkspaceId,
+    payload: &Value,
+) -> PortResult<Value> {
+    let mut request = payload
+        .get("request")
+        .filter(|v| v.is_object())
+        .unwrap_or(payload)
+        .clone();
+    let Some(obj) = request.as_object_mut() else {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "request body must be a JSON object",
+        ));
+    };
+    let kind = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("local-project/control")
+        .to_string();
+    if let Some(req_user) = obj
+        .get("requestedByUserId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && req_user != verified_account_id
+    {
+        return remote_project_err_value(
+            &kind,
+            "access_denied",
+            "requestedByUserId does not match verified account",
+        );
+    }
+    if obj.get("requestedByUserId").is_some()
+        && !obj["requestedByUserId"].is_null()
+        && obj["requestedByUserId"].as_str().is_none()
+    {
+        return remote_project_err_value(
+            &kind,
+            "invalid_request",
+            "requestedByUserId must be a string",
+        );
+    }
+    for key in ["workspaceId", "workspace"] {
+        if let Some(val) = obj.get(key)
+            && !val.is_null()
+        {
+            let Some(raw) = val.as_str().map(str::trim) else {
+                return remote_project_err_value(
+                    &kind,
+                    "invalid_request",
+                    &format!("{key} must be a string"),
+                );
+            };
+            if raw == "*" || (!raw.is_empty() && raw != workspace_id.0) {
+                return remote_project_err_value(
+                    &kind,
+                    "access_denied",
+                    &format!("{key} '{raw}' does not match authorized workspace"),
+                );
+            }
+        }
+    }
+    obj.insert(
+        "workspaceId".to_string(),
+        Value::String(workspace_id.0.clone()),
+    );
+    if obj.contains_key("workspace") {
+        obj.insert(
+            "workspace".to_string(),
+            Value::String(workspace_id.0.clone()),
+        );
+    }
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: (!verified_account_id.is_empty())
+            .then(|| lody_app::UserId(verified_account_id.to_string())),
+    };
+    match handle_project_control_inner(host, caller, request).await {
+        Ok(Json(value)) => Ok(value),
+        Err((_status, Json(value))) => Ok(value),
+    }
+}
+
 async fn handle_project_control_inner(
-    st: Arc<ServerState>,
+    st: ProjectControlHost,
+    caller: VerifiedPrincipal,
     payload: Value,
 ) -> Result<Json<Value>, ProjectControlError> {
     if !payload.is_object() {
@@ -260,10 +424,6 @@ async fn handle_project_control_inner(
             "request body must be a JSON object",
         ));
     }
-    let caller = VerifiedPrincipal::LocalHost {
-        caller_pid: None,
-        account_id: None,
-    };
     let Some(kind) = payload
         .get("type")
         .and_then(Value::as_str)
@@ -936,9 +1096,21 @@ async fn handle_project_control_inner(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(ToOwned::to_owned);
+            let magpie_gateway_url = match payload.get("magpieGatewayUrl") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(raw.clone()),
+                Some(_) => {
+                    return Err(invalid_request_error(
+                        "local-project/list-global-skills",
+                        "magpieGatewayUrl must be a string",
+                    ));
+                }
+            };
             let q = AppQuery::ListGlobalSkills {
                 home_dir,
                 known_fingerprint,
+                data_dir: Some(st.data_dir.clone()),
+                magpie_gateway_url,
             };
             let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
                 .await
@@ -1079,18 +1251,45 @@ async fn handle_project_control_inner(
         "local-project/git-state" => {
             let (workspace_id, local_project_id, root_path) = extract_project_scope(&payload);
             let q = AppQuery::InspectProjectGitSummary {
-                workspace_id,
-                local_project_id,
-                root_path,
+                workspace_id: workspace_id.clone(),
+                local_project_id: local_project_id.clone(),
+                root_path: root_path.clone(),
             };
-            let resp = tokio::task::spawn_blocking(move || service.query(&caller, q))
-                .await
-                .map_err(|e| internal_error(e.to_string()))?;
+            let resp = tokio::task::spawn_blocking(move || {
+                let summary = service.query(&caller, q)?;
+                let branches = match &summary {
+                    AppResponse::ProjectGitSummary(s) if s.git => {
+                        match service.query(
+                            &caller,
+                            AppQuery::ListProjectBranches {
+                                workspace_id,
+                                local_project_id,
+                                root_path,
+                                branch_query: BranchListQuery {
+                                    query: None,
+                                    limit: 10_000,
+                                    cursor: None,
+                                },
+                            },
+                        ) {
+                            Ok(AppResponse::ProjectBranchesListed(page)) if page.git => {
+                                page.branches
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
+                    _ => Vec::new(),
+                };
+                Ok::<_, PortError>((summary, branches))
+            })
+            .await
+            .map_err(|e| internal_error(e.to_string()))?;
             match resp {
-                Ok(AppResponse::ProjectGitSummary(summary)) => {
+                Ok((AppResponse::ProjectGitSummary(summary), mut branches)) => {
                     let result = if summary.git {
-                        let mut branches = Vec::new();
-                        if let Some(ref cur) = summary.current_branch {
+                        if let Some(ref cur) = summary.current_branch
+                            && !branches.contains(cur)
+                        {
                             branches.push(cur.clone());
                         }
                         if let Some(ref def) = summary.default_branch
@@ -1098,13 +1297,22 @@ async fn handle_project_control_inner(
                         {
                             branches.push(def.clone());
                         }
-                        json!({
+                        let mut obj = json!({
                             "git": true,
                             "branches": branches,
                             "currentBranch": summary.current_branch,
                             "defaultBranch": summary.default_branch,
                             "githubRepoFullName": summary.github_repo_full_name,
-                        })
+                        });
+                        if let Some(map) = obj.as_object_mut() {
+                            if let Some(remote) = summary.remote_repo {
+                                map.insert("remoteRepo".to_owned(), json!(remote));
+                            }
+                            if let Some(host) = summary.unmatched_remote_host {
+                                map.insert("unmatchedRemoteHost".to_owned(), json!(host));
+                            }
+                        }
+                        obj
                     } else {
                         json!({ "git": false })
                     };
@@ -1139,6 +1347,15 @@ async fn handle_project_control_inner(
                 }
                 Ok(_) => Err(internal_error("unexpected response")),
                 Err(err) => Ok(project_control_err_json("local-project/list", &err)),
+            }
+        }
+        "local-project/sync-history"
+        | "local-project/import-history"
+        | "local-project/resolve-history-conflict" => {
+            match crate::project_history_ipc::run(service, caller, &payload).await {
+                Ok(Ok(response)) => Ok(Json(response)),
+                Ok(Err(err)) => Ok(project_control_err_json(&kind, &err)),
+                Err(err) => Err(invalid_request_error(&kind, err.message())),
             }
         }
         other => Err(invalid_request_error(

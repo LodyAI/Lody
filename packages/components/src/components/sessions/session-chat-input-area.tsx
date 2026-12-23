@@ -1,4 +1,9 @@
 import {
+  McpSendAttentionDialog,
+  type McpSendAttentionRequest,
+} from '@/components/chat/mcp-send-attention';
+import type { McpSendAttention } from '@/hooks/use-session-mcp-selection';
+import {
   hasComposerTransforms,
   prepareComposerText,
   confirmPluginPrompt,
@@ -45,7 +50,7 @@ import { useLatestRef } from '@/hooks/use-latest-ref';
 import type { ConversationView } from '@/lib/conversation-view/types';
 import { useComposerMessageRecall } from './composer-message-recall';
 import { ScheduledMessageTimeDialog } from '../schedules/scheduled-message-time';
-import { formatUpcoming } from '../schedules/schedule-format';
+import { describeScheduledSend } from '../schedules/schedule-format';
 import type { AgentConfigMeta } from '@lody/shared';
 import {
   resolveRunConfigAgentLock,
@@ -59,11 +64,19 @@ import {
   resolveAgentQuotaSummary,
 } from '@/lib/session-usage';
 import {
+  canOpenDesktopSlashHubForElement,
+  openDesktopSlashHubForElement,
+} from '@/components/mentions/desktop-slash-command-hub';
+import {
   buildSlashHubAgentOptions,
   buildSlashHubRoleItems,
   buildSlashHubRunConfigParts,
 } from '@/components/mentions/slash-hub-controller-helpers';
-import type { SlashHubController } from '@/components/mentions/slash-hub-types';
+import type {
+  SlashHubCloudMachinePower,
+  SlashHubController,
+  SlashHubSessionActions,
+} from '@/components/mentions/slash-hub-types';
 import { getMachineMetaMapAtom } from '@/atoms/machines';
 import { onlineMachineResourcesAtom } from '@/atoms/presence';
 import { useProviderQuotaRefresh } from '@/hooks/use-provider-quota-refresh';
@@ -111,21 +124,22 @@ import {
   File as FileIcon,
   MessageSquareQuote,
   Pencil,
+  Trash2,
   TriangleAlert,
   X,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
 import { Button } from '@lody/ui/button';
+import { AlertDialog } from '@/ui/dialog';
 import type { AcpSessionSelectOption } from '@/components/shared/acp-session-select';
 import { useSessionAgentRole, type SessionAgentRoleControl } from '@/hooks/use-session-agent-role';
 import { buildAgentRoleFormValueFromRunConfig } from '@/lib/agent-role-form';
 import {
-  doesAgentRolePinPermissionMode,
+  isPermissionModePinnedByRole,
   resolveTurnAgentRoleForRunConfig,
   type ComposerRunConfigOverrides,
   type SessionTurnAgentRoleSelection as ComposerTurnAgentRoleSelection,
 } from '@/lib/composer-agent-roles';
-import { resolvePermissionModeFace } from '@/lib/permission-mode-face';
 import {
   AgentRoleEditorDialog,
   openAgentRoleEditorForCreate,
@@ -204,12 +218,15 @@ import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { getDroppedFileLocalPath, toPathMentionInsertion } from '@/lib/dropped-local-path';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
 import { toast } from '@/lib/toast';
-import { validateSessionImageFile } from '@/lib/session-image-upload';
+import {
+  validateSessionImageDraftFile,
+  validateSessionImageFile,
+} from '@/lib/session-image-upload';
 import { formatDocumentSelection, type DocumentSelection } from '@/lib/document-selection';
 import { PendingImageMarkupDialog } from './pending-image-markup-dialog';
 import { SESSION_FILE_MAX_SIZE_MB, validateSessionFile } from '@/lib/session-file-upload';
 import { formatFileSize } from '@/lib/session-file-presentation';
-import { SESSION_FILE_MAX_COUNT, SESSION_IMAGE_MAX_SIZE_BYTES } from '@lody/shared';
+import { getSessionImageDraftMaxBytes, SESSION_FILE_MAX_COUNT } from '@lody/shared';
 import type { McpServerId, SessionFilePayload } from '@lody/shared';
 import {
   arePastedTextDraftsEqual,
@@ -239,6 +256,7 @@ import {
   sanitizeConfigOptionValues,
 } from '@/lib/recent-run-configs';
 import { SessionUsagePopover } from './session-usage-popover';
+import { useDesktopComposerFooterBudget } from './use-desktop-composer-footer-budget';
 import type { MachineRateLimits } from '@/lib/session-usage';
 import {
   type ComposerInputElement,
@@ -512,13 +530,18 @@ function AgentSwitchBanner({ switchInfo }: { switchInfo: PendingSwitchNotice }) 
 function QueueEditBanner({
   sessionId,
   edit,
-  onCancel,
+  onDelete,
+  disabled,
 }: {
   sessionId: SessionId;
   edit: SessionComposerQueueEdit;
-  onCancel: () => void;
+  onDelete?: () => Promise<void>;
+  disabled: boolean;
 }) {
   const { t } = useTranslation();
+  const [confirming, setConfirming] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const mobile = useIsMobile();
   return (
     <div {...stylex.props(styles.queueEditBanner)} role="status" data-queue-edit-banner="">
       <Pencil
@@ -535,14 +558,64 @@ function QueueEditBanner({
       <span {...stylex.props(styles.queueEditHint)}>
         {t('sessions.messageQueue.editBannerHint', 'Esc to cancel')}
       </span>
-      <button
-        type="button"
-        {...stylex.props(styles.queueEditChipRemove)}
-        aria-label={t('sessions.messageQueue.cancelEdit', 'Cancel editing')}
-        onClick={onCancel}
-      >
-        <X size={14} strokeWidth={1.75} aria-hidden="true" />
-      </button>
+      {onDelete && (
+        <>
+          <Button
+            type="button"
+            variant="ghost"
+            size={mobile ? 'medium' : 'small'}
+            disabled={disabled || !edit.position}
+            aria-haspopup="dialog"
+            onClick={() => setConfirming(true)}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+            {t('common.delete', 'Delete')}
+          </Button>
+          <AlertDialog.Root
+            open={confirming}
+            onOpenChange={(open) => {
+              if (!deleting) setConfirming(open);
+            }}
+          >
+            <AlertDialog.Content width={400}>
+              <AlertDialog.Header>
+                <AlertDialog.Title>
+                  {t('sessions.messageQueue.deleteTitle', 'Delete queued message {{position}}?', {
+                    position: edit.position,
+                  })}
+                </AlertDialog.Title>
+                <AlertDialog.Description>
+                  {t(
+                    'sessions.messageQueue.deleteDescription',
+                    'This will remove the message from the queue and discard your edits. You cannot undo this.'
+                  )}
+                </AlertDialog.Description>
+              </AlertDialog.Header>
+              <AlertDialog.Footer>
+                <AlertDialog.Cancel disabled={deleting}>
+                  {t('common.cancel', 'Cancel')}
+                </AlertDialog.Cancel>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  disabled={disabled || deleting || !edit.position}
+                  onClick={async () => {
+                    setDeleting(true);
+                    try {
+                      await onDelete();
+                    } finally {
+                      setDeleting(false);
+                      setConfirming(false);
+                    }
+                  }}
+                >
+                  {t('common.delete', 'Delete')}
+                </Button>
+              </AlertDialog.Footer>
+            </AlertDialog.Content>
+          </AlertDialog.Root>
+        </>
+      )}
       {edit.keptBlocks.length > 0 ? (
         <div {...stylex.props(styles.queueEditKept)}>
           {edit.keptBlocks.map((block, index) => (
@@ -788,6 +861,7 @@ const createLocalImageId = (): string => {
 
 /** A queued message being edited in this composer. */
 export type SessionComposerQueueEdit = {
+  cid: string;
   /** 1-based position of the row in the queue. */
   position: number;
   /** Images, files and references the edited message still carries. */
@@ -801,6 +875,7 @@ export interface SessionChatInputAreaProps {
    * cancel button or Escape ends it without changing the queue.
    */
   queueEdit?: SessionComposerQueueEdit | null;
+  onQueueEditDelete?: () => Promise<void>;
   onQueueEditCancel?: () => void;
   /**
    * Keys the explicit Role choice. A queue edit passes its own scope so the
@@ -832,6 +907,8 @@ export interface SessionChatInputAreaProps {
   mcpSelectionReady?: boolean;
   mcpDefaultsFailed?: boolean;
   onRetryMcpDefaults?: () => void;
+  /** Asks before a send whose selected MCP servers the execution machine cannot use. */
+  mcpAttention?: McpSendAttention;
   /** True when the composer run config differs through an unsent user edit. */
   runConfigHasUserEdits?: boolean;
   modeOptions: AcpSessionSelectOption[];
@@ -900,6 +977,8 @@ export interface SessionChatInputAreaProps {
   onVisualAnnotationReferencesSubmitted?: (
     references: VisualAnnotationReferencePayload[]
   ) => void | Promise<void>;
+  slashHubSessionActions?: SlashHubSessionActions;
+  slashHubCloudMachine?: SlashHubCloudMachinePower;
 }
 
 export type SessionTurnAgentRoleSelection = ComposerTurnAgentRoleSelection;
@@ -916,6 +995,8 @@ export type SessionSendMessageOptions = {
   mcpServerIds?: readonly McpServerId[];
   /** Local UI intent; never part of the durable input config. */
   skipMcpOnce?: boolean;
+  /** The user already saw which selected MCP servers cannot load and chose to continue. */
+  mcpAttentionAcknowledged?: boolean;
 };
 
 export type SessionChatInputAreaHandle = {
@@ -924,6 +1005,8 @@ export type SessionChatInputAreaHandle = {
   addDocumentSelection: (selection: DocumentSelection) => boolean;
   setInputText: (text: string) => void;
   focusInput: () => void;
+  canOpenSlashHub: () => boolean;
+  openSlashHub: () => boolean;
   addCommentReference: (reference: CommentReferencePayload) => boolean;
   toggleCommentReference: (reference: CommentReferencePayload) => boolean;
   addVisualAnnotationReference: (reference: VisualAnnotationReferencePayload) => boolean;
@@ -965,6 +1048,7 @@ export const SessionChatInputArea = memo(
       session,
       queueEdit = null,
       onQueueEditCancel,
+      onQueueEditDelete,
       agentRoleSelectionScope,
       isVisible = true,
       claimNavigationFocus,
@@ -985,6 +1069,7 @@ export const SessionChatInputArea = memo(
       mcpSelectionReady,
       mcpDefaultsFailed,
       onRetryMcpDefaults,
+      mcpAttention,
       runConfigHasUserEdits,
       modeOptions,
       modelOptions,
@@ -1019,6 +1104,8 @@ export const SessionChatInputArea = memo(
       onCommentReferencesChange,
       onVisualAnnotationReferencesChange,
       onVisualAnnotationReferencesSubmitted,
+      slashHubSessionActions,
+      slashHubCloudMachine,
     }: SessionChatInputAreaProps,
     ref: React.ForwardedRef<SessionChatInputAreaHandle>
   ) {
@@ -1380,6 +1467,9 @@ export const SessionChatInputArea = memo(
           setSessionMentionRanges(session.id, next);
           setDraftMentionRevision((revision) => revision + 1);
         }
+        if (next.length === 0) {
+          setPersistedMentionRanges((current) => (current.length === 0 ? current : []));
+        }
       },
       [session.id, submissionPending]
     );
@@ -1678,13 +1768,14 @@ export const SessionChatInputArea = memo(
             continue;
           }
 
-          const isImage = file.type.startsWith('image/');
-          if (isImage && file.size > SESSION_IMAGE_MAX_SIZE_BYTES) {
+          const mimeType = file.type.trim().toLowerCase();
+          const isImage = mimeType.startsWith('image/');
+          if (isImage && file.size > getSessionImageDraftMaxBytes(mimeType)) {
             oversizeImageFiles.push(file);
             continue;
           }
 
-          const validationError = validateSessionImageFile(file);
+          const validationError = validateSessionImageDraftFile(file);
           if (validationError) {
             invalidCount += 1;
             issues.push(validationError);
@@ -2411,6 +2502,8 @@ export const SessionChatInputArea = memo(
         focusInput: () => {
           textareaRef.current?.focus();
         },
+        canOpenSlashHub: () => canOpenDesktopSlashHubForElement(textareaRef.current),
+        openSlashHub: () => openDesktopSlashHubForElement(textareaRef.current),
         addCommentReference,
         toggleCommentReference,
         addVisualAnnotationReference,
@@ -2492,6 +2585,9 @@ export const SessionChatInputArea = memo(
     );
 
     const queueEditRef = useLatestRef(queueEdit);
+    const [mcpAttentionRequest, setMcpAttentionRequest] = useState<
+      (McpSendAttentionRequest & { options: SessionSendMessageOptions }) | null
+    >(null);
     const preparing = useRef<AbortController | null>(null);
     useEffect(() => () => preparing.current?.abort(), [workspaceId, session.id, isVisible]);
     const sendMessage = useCallback(
@@ -2526,6 +2622,19 @@ export const SessionChatInputArea = memo(
           (mcpSelectionReady === false && options?.mcpServerIds === undefined)
         ) {
           return;
+        }
+        if (mcpAttention && !options?.mcpAttentionAcknowledged) {
+          const mcpServerIds = [...(options?.mcpServerIds ?? mcp?.selectedIds ?? [])];
+          const issues = mcpAttention.issuesFor(mcpServerIds);
+          if (issues.length > 0) {
+            setMcpAttentionRequest({
+              machineName: mcpAttention.machineName,
+              remote: mcpAttention.remote,
+              issues,
+              options: { ...options, mcpServerIds },
+            });
+            return;
+          }
         }
         if (isMachineRemoved) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
@@ -2894,6 +3003,7 @@ export const SessionChatInputArea = memo(
         isArchived,
         durableAgentRoleReady,
         mcp,
+        mcpAttention,
         mcpSelectionReady,
         firstTurnPromptPrefix,
         scheduled.at,
@@ -3236,14 +3346,12 @@ export const SessionChatInputArea = memo(
       const selectedRole = effectiveAgentRoleControl.items.find(
         (item) => item.role.id === effectiveAgentRoleControl.selectedRoleId
       )?.role;
-      if (!selectedRole) return false;
-      const { source } = resolvePermissionModeFace({
+      return isPermissionModePinnedByRole(selectedRole, {
         modeOptions,
         selectedModeId,
         configOptionSelectors,
         configOptionValues,
       });
-      return doesAgentRolePinPermissionMode(selectedRole, source);
     }, [
       configOptionSelectors,
       configOptionValues,
@@ -3323,12 +3431,17 @@ export const SessionChatInputArea = memo(
       configOptionSelectors,
       configOptionValues,
     });
+    const desktopFooterBudget = useDesktopComposerFooterBudget(!isMobile);
     const footerSelectorNode = (
-      <div {...stylex.props(styles.footerSelectors)}>
+      <div
+        ref={isMobile ? undefined : desktopFooterBudget.rowRef}
+        {...stylex.props(styles.footerSelectors)}
+      >
         {/* Mobile: run-config button is w-full inside this flex-1 slot so the
             model label can shrink. Desktop: two trigger buttons sit natural-
             width with gap (fragment children of this flex row). */}
         <div
+          ref={isMobile ? undefined : desktopFooterBudget.controlsRef}
           {...stylex.props(isMobile ? styles.footerSelectorMobile : styles.footerSelectorDesktop)}
         >
           {mobileFooterSelectorNode ?? desktopFooterSelectorNode}
@@ -3344,6 +3457,7 @@ export const SessionChatInputArea = memo(
           isContextCompacting={isContextCompacting}
           showRateLimitWithoutContext
           displayMode={isMobile ? 'compact' : 'desktop-strip'}
+          stripLayoutBudget={isMobile ? undefined : desktopFooterBudget.budget}
           xstyle={isMobile && styles.mobileUsage}
         />
       </div>
@@ -3478,14 +3592,13 @@ export const SessionChatInputArea = memo(
     const scheduledAction =
       scheduled.at && scheduled.available && !isArchived && !submissionPending && !queueEdit
         ? {
-            label: t('scheduledMessage.composerAction', {
-              time: formatUpcoming(
-                Date.parse(scheduled.at),
-                scheduled.timeZone,
-                Date.now(),
-                i18n.language
-              ),
-            }),
+            label: describeScheduledSend(
+              { at: scheduled.at, repeat: scheduled.repeat },
+              scheduled.timeZone,
+              Date.now(),
+              t,
+              i18n.language
+            ),
             onClick: scheduled.openPicker,
             disabled: scheduled.saving,
           }
@@ -3613,12 +3726,15 @@ export const SessionChatInputArea = memo(
           },
         },
         mcp,
+        sessionActions: slashHubSessionActions,
+        cloudMachine: slashHubCloudMachine,
         onAttach: attachmentAddEnabled ? handleAttachmentAddClick : undefined,
-        onSchedule:
+        schedule:
           (scheduled.available || scheduled.featureUnavailable) && !isArchived && !queueEdit
-            ? scheduled.openPicker
+            ? scheduled.disabledReason
+              ? { status: 'unavailable', reason: scheduled.disabledReason }
+              : { status: 'available', onRun: scheduled.openPicker }
             : undefined,
-        scheduleDisabledReason: scheduled.disabledReason,
         captureUndoSnapshot,
       };
     }, [
@@ -3658,6 +3774,8 @@ export const SessionChatInputArea = memo(
       session.machineId,
       sessionMachineMetaMap,
       sessionOnlineMachineResources,
+      slashHubCloudMachine,
+      slashHubSessionActions,
       submissionPending,
       t,
     ]);
@@ -3761,7 +3879,9 @@ export const SessionChatInputArea = memo(
             <QueueEditBanner
               sessionId={session.id}
               edit={queueEditWithInlineCleanup}
-              onCancel={cancelQueueEdit}
+              key={queueEditWithInlineCleanup.cid}
+              onDelete={onQueueEditDelete}
+              disabled={submissionPending}
             />
           ) : pendingAgentSwitch ? (
             <AgentSwitchBanner switchInfo={pendingAgentSwitch} />
@@ -3800,6 +3920,9 @@ export const SessionChatInputArea = memo(
         {isVisible && scheduled.pickerOpen && !submissionPending ? (
           <ScheduledMessageTimeDialog
             at={scheduled.at}
+            repeat={scheduled.repeat}
+            allowRepeat
+            targetIsCloudMachine={scheduled.targetIsCloudMachine}
             timeZone={scheduled.timeZone}
             onApply={scheduled.apply}
             onClose={scheduled.closePicker}
@@ -3838,6 +3961,35 @@ export const SessionChatInputArea = memo(
             />
           ) : null}
           {composerNode}
+          {mcpAttention ? (
+            <McpSendAttentionDialog
+              request={mcpAttentionRequest}
+              onCancel={() => setMcpAttentionRequest(null)}
+              onOpenSettings={(serverId) => {
+                setMcpAttentionRequest(null);
+                mcpAttention.openSettings(serverId as McpServerId);
+              }}
+              onWithout={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (!request) return;
+                const blocked = new Set(request.issues.map((issue) => issue.serverId));
+                void sendMessage({
+                  ...request.options,
+                  mcpServerIds: (request.options.mcpServerIds ?? []).filter(
+                    (id) => !blocked.has(id)
+                  ),
+                  mcpAttentionAcknowledged: true,
+                });
+              }}
+              onContinue={() => {
+                const request = mcpAttentionRequest;
+                setMcpAttentionRequest(null);
+                if (request)
+                  void sendMessage({ ...request.options, mcpAttentionAcknowledged: true });
+              }}
+            />
+          ) : null}
           {imageMarkup?.sessionId === session.id && !isArchived && !submissionPending ? (
             <PendingImageMarkupDialog
               key={imageMarkup.id}

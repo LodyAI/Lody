@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import {
   createLodyWorkspaceRoutes,
   META_ROOM,
+  RepoRpcError,
   type RepoClient,
   type RoomKey,
 } from '@loro-dev/loro-repo-client';
@@ -61,7 +62,22 @@ export interface NativeEncryptedWorkspaceOptions {
   readonly genesisHash: string;
   readonly writer: string;
   readonly contentToken: (rejectedToken?: string) => Promise<NativeContentToken>;
-  readonly syncKeyring: () => Promise<{ readonly mayWrite: boolean }>;
+  readonly syncKeyring: () => Promise<{
+    readonly mayWrite: boolean;
+    readonly graceRemainingMs?: number;
+    readonly graceDeadlineMs?: number;
+    readonly sealingHeld?: boolean;
+    readonly missingEpochs?: readonly number[];
+    readonly sealEpoch?: number;
+  }>;
+  /**
+   * Called when `syncKeyring()` transitions into or out of sealing held due to
+   * a missing current key (for example, once the fifteen-minute observation budget expires).
+   */
+  readonly onSealingHeldChange?: (
+    held: boolean,
+    report: { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+  ) => void;
   readonly pendingWipe: NativePendingWipe;
   readonly identities: NativeLocalIdentities;
   /**
@@ -250,30 +266,79 @@ export function nativeLocalIdentities(dataDir: string, workspaceId: string): Nat
 }
 
 /**
- * Removes the namespace now, or, when the host is unreachable (removal while it is
- * down), as soon as the connection is back. The marker is durable first, so a
- * process exit meanwhile leaves it to the next start's sweep.
+ * Removes the namespace now, or finishes in the background: as soon as the
+ * connection is back when the host is unreachable (removal while it is down), and
+ * on a backoff when it cannot release the namespace yet (`NAMESPACE_DROP_BUSY`,
+ * a sync on a stalled network), which no reconnect would ever follow. The marker
+ * is durable first, so a process exit meanwhile leaves it to the next start's sweep.
  */
 export async function wipeNativeNamespace(
   options: Pick<
     NativeEncryptedWorkspaceOptions,
-    'client' | 'workspaceId' | 'pendingWipe' | 'identities'
+    'client' | 'workspaceId' | 'pendingWipe' | 'identities' | 'scheduleRetry'
   >
 ) {
   await options.pendingWipe.write();
   try {
     await finishNativeWipe(options);
   } catch (error) {
-    let finishing = false;
-    const off = options.client.onConnectionStateChange((state) => {
-      if (state !== 'connected' || finishing) return;
-      finishing = true;
-      finishNativeWipe(options).then(off, () => {
-        finishing = false;
-      });
-    });
+    finishNativeWipeLater(options, error);
     throw error;
   }
+}
+
+const isNamespaceDropBusy = (error: unknown) =>
+  error instanceof RepoRpcError && /NAMESPACE_DROP_BUSY/.test(`${error.message} ${error.detail}`);
+
+/** Each namespace has at most one background finisher per client; this hands it a failure. */
+const laterWipes = new WeakMap<RepoClient, Map<string, (error: unknown) => void>>();
+
+function finishNativeWipeLater(options: Parameters<typeof wipeNativeNamespace>[0], error: unknown) {
+  const { client, workspaceId } = options;
+  let byNamespace = laterWipes.get(client);
+  if (!byNamespace) laterWipes.set(client, (byNamespace = new Map()));
+  const running = byNamespace.get(workspaceId);
+  if (running) return running(error);
+
+  let delay = REMOTE_RETRY_FIRST_MS;
+  let cancel: (() => void) | undefined;
+  let attempting = false;
+  let done = false;
+  const stop = () => {
+    done = true;
+    cancel?.();
+    off();
+    byNamespace.delete(workspaceId);
+  };
+  const failed = (cause: unknown) => {
+    if (done || cancel || !isNamespaceDropBusy(cause)) return;
+    cancel = (options.scheduleRetry ?? timerRetry)(() => {
+      cancel = undefined;
+      void attempt();
+    }, delay);
+    delay = Math.min(delay * 2, REMOTE_RETRY_MAX_MS);
+  };
+  const attempt = async () => {
+    if (done || attempting) return;
+    if (client.connectionState === 'closed') return stop();
+    attempting = true;
+    cancel?.();
+    cancel = undefined;
+    try {
+      await finishNativeWipe(options, { onlyIfPending: true });
+      stop();
+    } catch (cause) {
+      failed(cause);
+    } finally {
+      attempting = false;
+    }
+  };
+  const off = client.onConnectionStateChange((state) => {
+    if (state === 'connected') void attempt();
+    else if (state === 'closed') stop();
+  });
+  byNamespace.set(workspaceId, failed);
+  failed(error);
 }
 
 /**
@@ -446,13 +511,36 @@ async function serveTokens(
  * connection that never configured the namespace while another process still
  * holds it, so it is not part of the wipe. The remote goes first: removing it after
  * the drop would reopen an empty namespace.
+ *
+ * Attempts on one connection run one after another, so an attach that finishes a
+ * pending wipe first waits out an attempt already under way. `onlyIfPending`
+ * (background retries) does nothing once the marker is cleared: the namespace may
+ * hold a new pairing's data by then.
  */
-export async function finishNativeWipe(
+export function finishNativeWipe(
   options: Pick<
     NativeEncryptedWorkspaceOptions,
     'client' | 'workspaceId' | 'pendingWipe' | 'identities'
-  >
-) {
+  >,
+  { onlyIfPending = false } = {}
+): Promise<void> {
+  const { client, workspaceId } = options;
+  let byNamespace = wipeQueues.get(client);
+  if (!byNamespace) wipeQueues.set(client, (byNamespace = new Map()));
+  const attempt = (byNamespace.get(workspaceId) ?? Promise.resolve()).then(async () => {
+    if (onlyIfPending && !(await options.pendingWipe.read())) return;
+    await dropPendingNamespace(options);
+  });
+  byNamespace.set(
+    workspaceId,
+    attempt.catch(() => {})
+  );
+  return attempt;
+}
+
+const wipeQueues = new WeakMap<RepoClient, Map<string, Promise<void>>>();
+
+async function dropPendingNamespace(options: Parameters<typeof finishNativeWipe>[0]) {
   const { client, workspaceId } = options;
   await notifyNativeNamespaceWipe(client, workspaceId);
   setNativeNamespaceRemote(client, workspaceId, undefined);
@@ -615,6 +703,7 @@ export async function attachNativeEncryptedWorkspace(
     }
   };
   const pauseSync = (preservePending: boolean) => {
+    clearGraceTimer();
     cancelRetry?.();
     cancelRetry = undefined;
     if (slot?.source === options.contentToken) slot.source = undefined;
@@ -698,20 +787,51 @@ export async function attachNativeEncryptedWorkspace(
       return;
     }
     keyringInstalled = false;
-    let mayWrite: boolean;
+    let report: Awaited<ReturnType<NativeEncryptedWorkspaceOptions['syncKeyring']>>;
     try {
-      ({ mayWrite } = await options.syncKeyring());
+      report = await options.syncKeyring();
     } catch (error) {
       if (closed) return;
       const haltedNow = isEffectivelyHalted();
       await applyHalt(!haltedNow && !everInstalled, haltedNow);
       throw error;
     }
+    const { mayWrite, graceRemainingMs, graceDeadlineMs, missingEpochs, sealingHeld } = report;
     if (closed) return;
     if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
       await applyHalt(false, isEffectivelyHalted());
       return;
     }
+    const resolvedGraceRemainingMs =
+      graceDeadlineMs !== undefined ? Math.max(0, graceDeadlineMs - Date.now()) : graceRemainingMs;
+    const graceExpired =
+      mayWrite &&
+      resolvedGraceRemainingMs !== undefined &&
+      (!Number.isFinite(resolvedGraceRemainingMs) || resolvedGraceRemainingMs <= 0);
+    const effectiveMayWrite = mayWrite && !graceExpired;
+    const sealingReport = {
+      ...(missingEpochs ? { missingEpochs } : {}),
+      ...(report.sealEpoch !== undefined ? { sealEpoch: report.sealEpoch } : {}),
+    };
+    if (effectiveMayWrite && resolvedGraceRemainingMs !== undefined) {
+      armGraceTimer(resolvedGraceRemainingMs, sealingReport);
+    } else {
+      clearGraceTimer();
+    }
+    if (graceExpired) {
+      await holdSealingOnEngine();
+      if (closed) return;
+      if (isEffectivelyHalted() || myEpoch !== syncEpoch) {
+        await applyHalt(false, isEffectivelyHalted());
+        return;
+      }
+    }
+    const heldDueToMissingKey =
+      !effectiveMayWrite &&
+      (graceExpired ||
+        sealingHeld === true ||
+        (sealingHeld === undefined && (missingEpochs?.length ?? 0) > 0));
+    notifySealingHeld(heldDueToMissingKey, sealingReport);
     everInstalled = true;
     keyringInstalled = true;
     clearNativeColdSynced(client, workspaceId);
@@ -723,10 +843,10 @@ export async function attachNativeEncryptedWorkspace(
     }
     await setNativeNamespaceReceiveHalted(client, workspaceId, false);
     if (closed) return;
-    setNativeWriterState(client, workspaceId, mayWrite ? 'bound' : 'read-only');
+    setNativeWriterState(client, workspaceId, effectiveMayWrite ? 'bound' : 'read-only');
     await client.setSnapshotPolicy(workspaceId, {
       ...NATIVE_ENCRYPTED_SNAPSHOT_POLICY,
-      enabled: mayWrite,
+      enabled: effectiveMayWrite,
     });
     if (closed) return;
     if (options.offline) {
@@ -748,7 +868,7 @@ export async function attachNativeEncryptedWorkspace(
       client,
       workspaceId,
       options.contentToken,
-      mayWrite,
+      effectiveMayWrite,
       () => closed || isEffectivelyHalted() || myEpoch !== syncEpoch,
       (bound) => {
         slot = bound;
@@ -780,7 +900,11 @@ export async function attachNativeEncryptedWorkspace(
     }
     if (remoteConfigured) {
       const myLiveEpoch = liveRoomEpoch;
-      void holdLiveRooms(myLiveEpoch).catch(() => {});
+      await holdLiveRooms(myLiveEpoch).catch(() => {});
+      if (!closed && (isEffectivelyHalted() || myEpoch !== syncEpoch)) {
+        await applyHalt(false, isEffectivelyHalted());
+        return;
+      }
     }
   };
   const stopServing = () => {
@@ -789,6 +913,7 @@ export async function attachNativeEncryptedWorkspace(
     options.signal?.removeEventListener('abort', onAbort);
     syncEpoch += 1;
     roostCapabilityChecked = false;
+    clearGraceTimer();
     cancelRetry?.();
     cancelRetry = undefined;
     offState?.();
@@ -814,6 +939,59 @@ export async function attachNativeEncryptedWorkspace(
   let keyringInstalled = false;
   let retryDelay = REMOTE_RETRY_FIRST_MS;
   let cancelRetry: (() => void) | undefined;
+  let cancelGraceTimer: (() => void) | undefined;
+  let lastSealingHeld = false;
+  let lastGraceReport:
+    | { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+    | undefined;
+  const notifySealingHeld = (
+    held: boolean,
+    report?: { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+  ) => {
+    if (held === lastSealingHeld) return;
+    lastSealingHeld = held;
+    try {
+      options.onSealingHeldChange?.(held, {
+        ...(report?.missingEpochs ? { missingEpochs: report.missingEpochs } : {}),
+        ...(report?.sealEpoch !== undefined ? { sealEpoch: report.sealEpoch } : {}),
+      });
+    } catch {
+      /* Observational only: never abort keyring installation. */
+    }
+  };
+  const clearGraceTimer = () => {
+    cancelGraceTimer?.();
+    cancelGraceTimer = undefined;
+    lastGraceReport = undefined;
+  };
+  const enforceGraceExpiry = () => {
+    cancelGraceTimer = undefined;
+    if (closed || isEffectivelyHalted()) return;
+    const graceReport = lastGraceReport;
+    lastGraceReport = undefined;
+    // Invalidate any in-flight install that started before the budget expired so
+    // it cannot restore `'bound'` or apply a stale pre-expiry keyring report.
+    syncEpoch += 1;
+    setNativeWriterState(client, workspaceId, 'read-only');
+    void holdSealingOnEngine();
+    notifySealingHeld(true, graceReport);
+    void reinstall().catch((error: unknown) => options.onInstallFailure?.(error));
+  };
+  const armGraceTimer = (
+    delayMs: number,
+    report?: { readonly missingEpochs?: readonly number[]; readonly sealEpoch?: number }
+  ) => {
+    clearGraceTimer();
+    if (closed || isEffectivelyHalted()) return;
+    if (!Number.isFinite(delayMs)) return;
+    lastGraceReport = report;
+    if (delayMs <= 0) {
+      enforceGraceExpiry();
+      return;
+    }
+    const boundedDelay = Math.max(1, Math.min(Math.ceil(delayMs), 2_147_483_647));
+    cancelGraceTimer = timerRetry(enforceGraceExpiry, boundedDelay);
+  };
   const scheduleRetry = options.scheduleRetry ?? timerRetry;
   const armRetry = (force = false) => {
     if (

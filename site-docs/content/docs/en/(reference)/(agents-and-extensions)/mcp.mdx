@@ -1,0 +1,120 @@
+---
+title: MCP Servers
+description: Connect all 15 official one-click MCP integrations or custom stdio and Streamable HTTP servers, authorize OAuth locally or remotely, and toggle MCP tools per turn.
+---
+
+# MCP Servers
+
+Manage Model Context Protocol (MCP) servers for your workspace under **Settings → MCP**. Adding a server once makes its definition available across your workspace while keeping authentication tokens and OAuth sessions strictly local to each machine.
+
+## Official One-Click Integrations (15)
+
+<SettingsSpotlightPreview locale="en" target="mcp" />
+
+Open **Settings → MCP → Add server → Integrations** (or run `lody mcp catalog` and `lody mcp add --official <id>`) to add any of Lody's 15 curated MCP servers with prefilled endpoints and descriptions:
+
+| Integration | CLI ID | Category | Transport | Auth |
+| --- | --- | --- | --- | --- |
+| **Context7** | `context7` | Documentation | Streamable HTTP | None |
+| **DeepWiki** | `deepwiki` | Documentation | Streamable HTTP | None |
+| **Microsoft Learn** | `microsoft-learn` | Documentation | Streamable HTTP | None |
+| **Cloudflare Docs** | `cloudflare-docs` | Documentation | Streamable HTTP | None |
+| **Exa** | `exa` | Search | Streamable HTTP | None |
+| **Linear** | `linear` | Productivity | Streamable HTTP | Local OAuth |
+| **Notion** | `notion` | Productivity | Streamable HTTP | Local OAuth |
+| **Sentry** | `sentry` | Development | Streamable HTTP | Local OAuth |
+| **Supabase** | `supabase` | Development | Streamable HTTP | Local OAuth |
+| **GitHub** | `github` | Development | Streamable HTTP | Token (`GITHUB_PERSONAL_ACCESS_TOKEN`) |
+| **Stripe** | `stripe` | Development | Streamable HTTP | Local OAuth |
+| **PostHog** | `posthog` | Development | Streamable HTTP | Local OAuth |
+| **Playwright** | `playwright` | Browser | `stdio` (`npx -y @playwright/mcp@latest`) | None |
+| **Chrome DevTools** | `chrome-devtools` | Browser | `stdio` (`npx -y chrome-devtools-mcp@latest`) | None |
+| **Figma** | `figma-desktop` | Design | Streamable HTTP (`http://127.0.0.1:3845/mcp`, local desktop app) | None |
+
+Adding an official integration writes an ordinary workspace MCP entry—you can rename it, toggle whether new sessions enable it by default, and inspect which machines have it ready from the unified **Settings → MCP** list.
+
+## Custom MCP Servers (`stdio` & Streamable HTTP)
+
+Switch to **Settings → MCP → Add server → Custom** (or run `lody mcp add`) to connect your own MCP server:
+
+- **`stdio`**: launches a local executable and argument list on the machine running the session (`--command`, repeatable `--arg`, `--env KEY=VALUE`, and `--env-passthrough KEY`).
+- **Streamable HTTP (`http`)**: connects to a remote or loopback MCP endpoint URL (`--url`, optional `--bearer-token` or repeatable `--header Name:value`, or local OAuth).
+
+<Callout type="warn" title="Streamable HTTP and stdio only — legacy SSE is not supported">
+Custom MCP servers in Lody support **`stdio`** and **Streamable HTTP (`http`)** only. Legacy HTTP+SSE transport is intentionally excluded.
+</Callout>
+
+## Workspace Definitions vs. Machine Secret Boundary
+
+Lody separates shared configuration from private credentials so teams can share MCP server definitions safely:
+
+- **Shared in workspace:** server name, description, transport (`stdio` or `http`), endpoint URL or launch command/args, and non-secret headers or `${VAR}` placeholders.
+- **Private on each machine:** OAuth tokens and personal access tokens are stored unencrypted in local files on that machine that only your user account can read (never synced to the workspace or other devices).
+- **Safe shared references:** reference host environment variables with `${VAR}` (for example `${GITHUB_PERSONAL_ACCESS_TOKEN}` in an HTTP bearer token) or `envPassthrough` for `stdio` commands so every teammate uses their own machine's credentials.
+- **Per-machine status:** each row in **Settings → MCP** reports the selected machine's credential-free readiness summary (discovered tool count, or sign-in / token required) and shows which of your machines are ready.
+
+## Local OAuth & Remote Server Sign-In
+
+OAuth and token-authenticated servers must be authorized on each machine that runs them:
+
+<Tabs items={['Desktop App', 'Remote Server / Separate Browser']}>
+<Tab value="Desktop App">
+
+1. Open **Settings → MCP**, select the machine, and click **Sign in** (or **Add token**) on the server row.
+2. Complete OAuth in your browser; Lody receives the local callback automatically and updates the row with the discovered tool count.
+
+</Tab>
+<Tab value="Remote Server / Separate Browser">
+
+When authenticating a headless server—or when the browser you want to sign in with is on a different computer:
+
+- **In the app:** click **Browser on another computer?** in the sign-in dialog, open the copied authorization link in your browser, and when the redirect lands on an `http://127.0.0.1/...` page that cannot load there, copy that full callback URL from the browser address bar and paste it back into Lody.
+- **Over SSH / CLI:** run `lody mcp auth login <server>`, open the printed URL in any browser, and paste the final `http://127.0.0.1/...` callback URL back into the terminal. For token-based servers (like GitHub), run `lody mcp auth token <server>` to store a token from stdin without putting it on argv.
+
+</Tab>
+</Tabs>
+
+## Default Selection & Per-Turn Toggling
+
+### Default precedence: `project > machine > workspace`
+
+Lody resolves which MCP servers start enabled in a new session using three layered defaults—more specific layers win:
+
+1. **Project default** (highest priority): overrides for a specific repository or local project.
+2. **Machine default**: overrides scoped to a specific machine.
+3. **Workspace default**: the baseline `enabledByDefault` toggle on each workspace MCP server.
+
+### Toggle MCP servers per turn
+
+You can enable or disable MCP servers for an active conversation without editing workspace defaults:
+
+- **Desktop:** type `/` in the composer, choose **MCP**, toggle the servers you want, and press **`⌘Enter`** (`Ctrl+Enter` on Windows/Linux) when done.
+- **Mobile:** tap **`+`** next to the composer and choose **MCP**.
+
+## Manage MCP from the CLI
+
+Use `lody mcp` to inspect the official catalog, add/update servers, and manage credentials on headless hosts—see the full command reference in [CLI: Agents, MCP, Today & Automations](/docs/cli-automation#lody-mcp).
+
+```bash
+lody mcp catalog
+lody mcp add --official linear --default
+lody mcp auth login linear
+lody mcp auth status
+```
+
+## Next
+
+<Cards>
+  <Card href="/docs/cli-automation" title="CLI: Agents, MCP, Today & Automations">
+    Full flag reference for `lody mcp`, `lody mcp auth`, and related automation commands.
+  </Card>
+  <Card href="/docs/slash-commands" title="Slash Command Hub">
+    Toggle MCP servers, models, and roles inline with `/` during any session.
+  </Card>
+  <Card href="/docs/session-orchestration" title="Agent Session Control">
+    Learn how Lody's built-in MCP tools let agents coordinate other sessions.
+  </Card>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Check provider runtimes and machine-scoped configurations.
+  </Card>
+</Cards>

@@ -67,6 +67,16 @@ export class MachineRuntime {
     // receiver already refuses members fast; this is the last gate before side effects.
     if (e2eeRpcPolicy(request.method)?.ownerOnly === true && context?.machineOwner !== true)
       throw new Error('Verified machine owner required');
+    if (
+      request.method === 'machine/git-host-control' &&
+      request.params.action === 'list-github-prs' &&
+      context?.machineOwner !== true
+    )
+      return {
+        ok: false as const,
+        code: 'e2ee_machine_not_owned',
+        error: 'Verified machine owner required',
+      };
     const config = this.options.handlerConfig;
     if (
       !config.encryptedWorkspace ||
@@ -175,7 +185,9 @@ export class MachineRuntime {
     // device, so account memory providers stay with the local channel.
     if (request.method === 'machine/memory' && isLocalOnlyMemoryProvider(request.params.providerId))
       throw new Error('e2ee_feature_unavailable');
-    return this.dispatchLocalMachineRpc(request, context?.signal);
+    return this.dispatchLocalMachineRpc(request, context?.signal, {
+      allowMachineOwnerGitHubCredentials: context?.machineOwner === true,
+    });
   }
   async workflowProjectExists(id: string) {
     return !!(await this.requireSessionManager().resolveLocalProjectRootPath(
@@ -512,7 +524,8 @@ export class MachineRuntime {
 
   async dispatchLocalMachineRpc(
     message: LocalMachineRpcRequestValidated,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    options?: { allowMachineOwnerGitHubCredentials?: boolean }
   ): Promise<LocalMachineRpcResponse> {
     if (
       this.options.handlerConfig.encryptedWorkspace &&
@@ -520,7 +533,7 @@ export class MachineRuntime {
     )
       throw new Error('e2ee_feature_unavailable');
     const handler = this.requireHandler();
-    return await handler.handleLocalMachineRpc(message, signal);
+    return await handler.handleLocalMachineRpc(message, signal, options);
   }
 
   async dispatchRemoteMachineRpcProxy(
@@ -570,10 +583,11 @@ export class MachineRuntime {
     this.gcManager.start();
     const gcManager = this.gcManager;
     this.unregisterLoroMemoryEvictor?.();
-    this.unregisterLoroMemoryEvictor = loroWasmMemoryRecovery.registerEvictor(() =>
-      gcManager.evictIdleForWasmPressure()
+    this.unregisterLoroMemoryEvictor = loroWasmMemoryRecovery.registerEvictor((trigger) =>
+      gcManager.evictIdleForWasmPressure(trigger)
     );
 
+    handler.setReadMemoryPressureReason(async () => gcManager.readMemoryPressureReason());
     handler.setEvictForMemoryPressure(async (excludeSessionId) => {
       if (this.gcManager) {
         return await this.gcManager.evictForMemoryPressure(excludeSessionId);

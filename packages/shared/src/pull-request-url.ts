@@ -1,5 +1,6 @@
 import {
   DEFAULT_GITHUB_BASE_URL,
+  formatPullRequestNumber,
   normalizeGitHostBaseUrl,
   normalizeRepoPathSegments,
   type GitHostInstanceDescriptor,
@@ -155,6 +156,17 @@ export function formatPullRequestUrl(
   }
   const cleanRepo = target.repoFullName.trim().replace(/^\/+|\/+$/g, '');
   return `${DEFAULT_GITHUB_BASE_URL}/${cleanRepo}/pull/${target.number}`;
+}
+
+/** Short display label (`owner/repo#42` or `group/sub/repo!7`), falling back to the raw URL. */
+export function formatPullRequestShortLabel(
+  url: string,
+  knownInstances: readonly GitHostInstanceDescriptor[] = []
+): string {
+  const parsed = parsePullRequestUrl(url, knownInstances, { allowLooseGitHub: true });
+  return parsed
+    ? `${parsed.repoFullName}${formatPullRequestNumber(parsed.provider, parsed.number)}`
+    : url;
 }
 
 /** Comparison key of a supported URL; null when no provider accepts it. */

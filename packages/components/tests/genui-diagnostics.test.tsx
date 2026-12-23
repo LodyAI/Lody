@@ -16,12 +16,33 @@ import {
   createStoredGenuiFingerprintStore,
   type GenuiSurfaceReport,
 } from '../src/components/ai-gui/genui/genui-diagnostics';
+import {
+  createGenuiCapabilities,
+  resolveGenuiDownloadMimeType,
+  resolveGenuiOpenFileTarget,
+  sanitizeGenuiDownloadFilename,
+} from '../src/components/ai-gui/genui/genui-capabilities';
+import { GenuiCapabilitiesContext } from '../src/components/ai-gui/genui/genui-capabilities-context';
 import { GenuiDiagnosticsContext } from '../src/components/ai-gui/genui/genui-diagnostics-context';
+import { GenuiStateContext } from '../src/components/ai-gui/genui/genui-state-context';
+import {
+  GENUI_HTML_CHANNEL,
+  buildGenuiHtmlDocument,
+  createGenuiHtmlActiveRegistry,
+} from '../src/components/ai-gui/genui/genui-html-document';
+import { GenuiHtmlSurface } from '../src/components/ai-gui/genui/genui-html-surface';
+import {
+  appendGenuiStateNote,
+  createGenuiStateTracker,
+} from '../src/components/ai-gui/genui/genui-state-feedback';
+import { GenuiSurfaceScopeContext } from '../src/components/ai-gui/genui/genui-surface-scope-context';
+import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
 
-const { GenuiSurface } = await import('../src/components/ai-gui/genui/genui-surface');
+const { createGenuiSurfaceStateStore, defaultGenuiSurfaceStateStore, GenuiSurface } =
+  await import('../src/components/ai-gui/genui/genui-surface');
 
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
@@ -385,5 +406,873 @@ describe('GenuiSurface diagnostics reporting', () => {
     expect(queue.pendingSurfaces).toBe(1);
     const note = queue.formatNote() ?? '';
     expect(note.match(/unknown component 'Progres'/g)).toHaveLength(1);
+  });
+});
+
+describe('GenuiSurface state store and scope isolation', () => {
+  const COUNTER_CODE = [
+    '{@state const [count, setCount] = useState(0)}',
+    '<Card>',
+    '  <Text>Count: {count}</Text>',
+    '  <Button onClick={() => setCount((c) => c + 1)}>Increment</Button>',
+    '</Card>',
+  ].join('\n');
+  const COUNTER_MARKDOWN = `\`\`\`genui\n${COUNTER_CODE}\n\`\`\``;
+
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(() => {
+    defaultGenuiSurfaceStateStore.clear();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root?.unmount());
+    container?.remove();
+    root = undefined;
+    container = undefined;
+    defaultGenuiSurfaceStateStore.clear();
+  });
+
+  it('bounds unmounted surface state with LRU eviction while pinning mounted surfaces', () => {
+    const store = createGenuiSurfaceStateStore({ maxEntries: 2 });
+    const a = store.get('a');
+    a.declare('count', 1);
+    const releaseA = store.retain('a');
+
+    const b = store.get('b');
+    b.declare('count', 2);
+    const releaseB = store.retain('b');
+
+    // Both A and B are mounted, so adding C must not evict either active surface.
+    const c = store.get('c');
+    c.declare('count', 3);
+    const releaseC = store.retain('c');
+    expect(store.size).toBe(3);
+    expect(store.has('a')).toBe(true);
+    expect(store.has('b')).toBe(true);
+    expect(store.has('c')).toBe(true);
+
+    // Unmounting A makes it eligible; size drops back to the cap.
+    releaseA();
+    expect(store.size).toBe(2);
+    expect(store.has('a')).toBe(false);
+    expect(store.has('b')).toBe(true);
+    expect(store.has('c')).toBe(true);
+
+    // Unmount B and C, touch B so C becomes LRU, then insert D: C is evicted, B stays.
+    releaseB();
+    releaseC();
+    expect(store.get('b')).toBe(b);
+    store.get('d');
+    expect(store.size).toBe(2);
+    expect(store.has('b')).toBe(true);
+    expect(store.has('c')).toBe(false);
+    expect(store.has('d')).toBe(true);
+  });
+
+  it('preserves state across remount within cap and resets once evicted past cap', async () => {
+    const store = createGenuiSurfaceStateStore({ maxEntries: 1 });
+    const renderSurface = async (surfaceId: string) => {
+      await act(async () => {
+        root?.render(
+          withTestI18n(
+            createElement(GenuiSurface, {
+              code: COUNTER_CODE,
+              surfaceId,
+              stateStore: store,
+            }),
+            testI18n
+          )
+        );
+      });
+    };
+
+    await renderSurface('s1');
+    const inc = container!.querySelector('button')!;
+    await act(async () => inc.click());
+    expect(container!.textContent).toContain('Count: 1');
+
+    // Unmount and remount the same surface while within cap: state survives.
+    await act(async () => root?.unmount());
+    root = createRoot(container!);
+    await renderSurface('s1');
+    expect(container!.textContent).toContain('Count: 1');
+
+    // Mounting a different surface after s1 unmounts evicts s1 (maxEntries=1).
+    await renderSurface('s2');
+    expect(container!.textContent).toContain('Count: 0');
+    expect(store.has('s1')).toBe(false);
+
+    // Returning to s1 starts fresh from its initializer.
+    await renderSurface('s1');
+    expect(container!.textContent).toContain('Count: 0');
+  });
+
+  it('isolates genui surfaces across messages, sessions, and standalone renderers while preserving virtualized remount state', async () => {
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(
+            'div',
+            null,
+            createElement(
+              GenuiSurfaceScopeContext.Provider,
+              { value: 'session:alpha' },
+              createElement(
+                'section',
+                { 'data-testid': 'alpha-m1' },
+                createElement(MarkdownRenderer, {
+                  text: COUNTER_MARKDOWN,
+                  searchBlockId: 'message:m1:item:0:text',
+                })
+              ),
+              createElement(
+                'section',
+                { 'data-testid': 'alpha-m2' },
+                createElement(MarkdownRenderer, {
+                  text: COUNTER_MARKDOWN,
+                  searchBlockId: 'message:m2:item:0:text',
+                })
+              )
+            ),
+            createElement(
+              GenuiSurfaceScopeContext.Provider,
+              { value: 'session:beta' },
+              createElement(
+                'section',
+                { 'data-testid': 'beta-m1' },
+                createElement(MarkdownRenderer, {
+                  text: COUNTER_MARKDOWN,
+                  searchBlockId: 'message:m1:item:0:text',
+                })
+              )
+            ),
+            createElement(
+              'section',
+              { 'data-testid': 'standalone-a' },
+              createElement(MarkdownRenderer, { text: COUNTER_MARKDOWN })
+            ),
+            createElement(
+              'section',
+              { 'data-testid': 'standalone-b' },
+              createElement(MarkdownRenderer, { text: COUNTER_MARKDOWN })
+            )
+          ),
+          testI18n
+        )
+      );
+    });
+
+    const section = (id: string) => container!.querySelector(`[data-testid="${id}"]`)!;
+
+    // Click inside alpha-m1 only; other messages in same session, same messageId in another
+    // session, and standalone renderers must stay at 0.
+    await act(async () => section('alpha-m1').querySelector('button')!.click());
+    expect(section('alpha-m1').textContent).toContain('Count: 1');
+    expect(section('alpha-m2').textContent).toContain('Count: 0');
+    expect(section('beta-m1').textContent).toContain('Count: 0');
+
+    // Click inside standalone-a only; standalone-b stays isolated at 0.
+    await act(async () => section('standalone-a').querySelector('button')!.click());
+    expect(section('standalone-a').textContent).toContain('Count: 1');
+    expect(section('standalone-b').textContent).toContain('Count: 0');
+
+    // Simulate virtualized row unmount + remount for alpha-m1: its committed state survives.
+    await act(async () => root?.unmount());
+    root = createRoot(container!);
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(
+            GenuiSurfaceScopeContext.Provider,
+            { value: 'session:alpha' },
+            createElement(MarkdownRenderer, {
+              text: COUNTER_MARKDOWN,
+              searchBlockId: 'message:m1:item:0:text',
+            })
+          ),
+          testI18n
+        )
+      );
+    });
+    expect(container!.textContent).toContain('Count: 1');
+  });
+});
+
+describe('createGenuiCapabilities and event-only guard', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(() => {
+    defaultGenuiSurfaceStateStore.clear();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root?.unmount());
+    container?.remove();
+    root = undefined;
+    container = undefined;
+    defaultGenuiSurfaceStateStore.clear();
+  });
+
+  it('wires sendPrompt, fillPrompt, copy, openFile, openSession, openToday, downloadText, and toast with validation', async () => {
+    const prompts: string[] = [];
+    const drafts: string[] = [];
+    const copied: string[] = [];
+    const files: string[] = [];
+    const sessions: Array<{ sessionId: string; workspaceId?: string }> = [];
+    const todays: Array<{ workspaceId: string; userId: string; date: string; focus?: string }> = [];
+    const downloads: Array<{ filename: string; content: string; mimeType: string }> = [];
+    const toasts: Array<{ message: string; tone: string }> = [];
+    let failCopy = false;
+
+    const caps = createGenuiCapabilities({
+      workspaceId: 'ws-1',
+      currentUserId: 'user-1',
+      getTodayDate: () => '2026-12-19',
+      sendPrompt: (p) => void prompts.push(p),
+      fillPrompt: (t) => void drafts.push(t),
+      copyText: async (t) => {
+        if (failCopy) throw new Error('clipboard denied');
+        copied.push(t);
+      },
+      openFile: (f) => void files.push(f),
+      openSession: (s) => void sessions.push(s),
+      openToday: (t) => void todays.push(t),
+      downloadFile: (filename, content, mimeType) =>
+        void downloads.push({ filename, content, mimeType }),
+      showToast: (message, tone) => void toasts.push({ message, tone }),
+    });
+
+    caps.sendPrompt('  run tests  ');
+    caps.sendPrompt('   ');
+    expect(prompts).toEqual(['run tests']);
+
+    caps.fillPrompt('draft message');
+    expect(drafts).toEqual(['draft message']);
+
+    caps.copy('hello');
+    await Promise.resolve();
+    failCopy = true;
+    caps.copy('nope');
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(copied).toEqual(['hello']);
+    expect(toasts).toEqual([
+      { message: 'Copied', tone: 'success' },
+      { message: 'Unable to copy', tone: 'danger' },
+    ]);
+
+    caps.openFile('src/app.ts', { line: 12, endLine: 20 });
+    caps.openFile('src/app.ts:42', { line: 99 });
+    caps.openFile('https://evil.example/a.ts');
+    caps.openFile('javascript:alert(1)');
+    expect(files).toEqual(['src/app.ts:12-20', 'src/app.ts:42']);
+    expect(resolveGenuiOpenFileTarget('C:\\repo\\main.ts', { line: 5 })).toBe(
+      'C:\\repo\\main.ts:5'
+    );
+
+    caps.openSession('sess-42');
+    caps.openSession('lody://session/sess-99?workspace=ws-2');
+    caps.openSession('bad session/with spaces');
+    expect(sessions).toEqual([
+      { sessionId: 'sess-42', workspaceId: 'ws-1' },
+      { sessionId: 'sess-99', workspaceId: 'ws-2' },
+    ]);
+
+    caps.openToday();
+    caps.openToday('2026-12-20');
+    caps.openToday('lody://today/user-2/2026-12-21?workspace=ws-2');
+    caps.openToday({ date: '2026-12-22', userId: 'user-3' });
+    caps.openToday({ date: 'not-a-date' });
+    expect(todays).toEqual([
+      { workspaceId: 'ws-1', userId: 'user-1', date: '2026-12-19' },
+      { workspaceId: 'ws-1', userId: 'user-1', date: '2026-12-20' },
+      { workspaceId: 'ws-2', userId: 'user-2', date: '2026-12-21' },
+      { workspaceId: 'ws-1', userId: 'user-3', date: '2026-12-22' },
+    ]);
+
+    caps.downloadText('../report:2026.csv', 'a,b\n1,2');
+    caps.downloadText('payload.html', '<script>alert(1)</script>');
+    expect(downloads).toEqual([
+      { filename: '-report-2026.csv', content: 'a,b\n1,2', mimeType: 'text/csv;charset=utf-8' },
+      {
+        filename: 'payload.html',
+        content: '<script>alert(1)</script>',
+        mimeType: 'text/plain;charset=utf-8',
+      },
+    ]);
+    expect(sanitizeGenuiDownloadFilename('...')).toBe('download.txt');
+    expect(resolveGenuiDownloadMimeType('data.json')).toBe('application/json;charset=utf-8');
+
+    toasts.length = 0;
+    caps.toast('Done', 'success');
+    caps.toast('Careful', 'warning');
+    caps.toast('Boom', 'error');
+    caps.toast('Heads up', 'info');
+    caps.toast('x'.repeat(300), 'neutral');
+    expect(toasts.slice(0, 4)).toEqual([
+      { message: 'Done', tone: 'success' },
+      { message: 'Careful', tone: 'warning' },
+      { message: 'Boom', tone: 'danger' },
+      { message: 'Heads up', tone: 'neutral' },
+    ]);
+    expect(toasts[4]!.message.length).toBeLessThanOrEqual(240);
+    expect(toasts[4]!.message.endsWith('…')).toBe(true);
+  });
+
+  it('blocks passive render-time calls to lody.* while allowing event-triggered calls', async () => {
+    const called: string[] = [];
+    const reports: GenuiSurfaceReport[] = [];
+    const capabilities = {
+      copy: (text: unknown) => void called.push(`copy:${String(text)}`),
+      sendPrompt: (text: unknown) => void called.push(`send:${String(text)}`),
+    };
+
+    // Passive render call must fail with an eval diagnostic and never run the host action.
+    await act(async () => {
+      root?.render(
+        createElement(
+          GenuiDiagnosticsContext.Provider,
+          { value: (report) => void reports.push(report) },
+          createElement(
+            GenuiCapabilitiesContext.Provider,
+            { value: capabilities },
+            withTestI18n(
+              createElement(GenuiSurface, {
+                code: "<Card><Text>{lody.sendPrompt('passive')}</Text><Button onClick={() => lody.copy('clicked')}>Copy</Button></Card>",
+                surfaceId: 'guard-test',
+              }),
+              testI18n
+            )
+          )
+        )
+      );
+    });
+
+    expect(called).toEqual([]);
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.diagnostics).toEqual([
+      { phase: 'eval', message: 'lody.sendPrompt can only be called from an event handler' },
+    ]);
+
+    // User click on the button runs the host action normally.
+    await act(async () => container!.querySelector('button')!.click());
+    expect(called).toEqual(['copy:clicked']);
+  });
+
+  it('tracks dirty surface state once per change and leaves untouched defaults silent', async () => {
+    const tracker = createGenuiStateTracker({ maxSurfaces: 2, maxPromptChars: 300 });
+    expect(tracker.formatNote()).toBeNull();
+
+    const code = `{@state const [plan, setPlan] = useState('starter')}
+{@state const [annual, setAnnual] = useState(false)}
+<Card>
+  <SegmentedControl value={plan} onChange={setPlan} options={[{ value: 'starter', label: 'Starter' }, { value: 'pro', label: 'Pro' }]} />
+  <Checkbox checked={annual} onChange={setAnnual}>Annual billing</Checkbox>
+</Card>`;
+
+    await act(async () => {
+      root?.render(
+        createElement(
+          GenuiStateContext.Provider,
+          { value: tracker.record },
+          withTestI18n(
+            createElement(GenuiSurface, { code, surfaceId: 'msg-1/genui@42' }),
+            testI18n
+          )
+        )
+      );
+    });
+
+    // Untouched initial defaults must never be sent.
+    expect(tracker.formatNote()).toBeNull();
+
+    // Clicking "Pro" mutates `plan` only; `annual` stays untouched and omitted.
+    const proBtn = Array.from(container!.querySelectorAll('button')).find(
+      (b) => b.textContent === 'Pro'
+    );
+    expect(proBtn).toBeDefined();
+    await act(async () => proBtn!.click());
+
+    const note1 = tracker.formatNote();
+    expect(note1).toContain('msg-1/genui@42');
+    expect(note1).toContain('"plan":"pro"');
+    expect(note1).not.toContain('annual');
+
+    // Authored user text stays clean while execution prompt receives the note.
+    const authoredBlocks: SessionInputBlock[] = [
+      { type: 'text', text: 'Apply my current settings' },
+    ];
+    const executionPrompt = appendGenuiStateNote('Apply my current settings', note1);
+    const config = buildSessionTurnInputConfig({
+      inputBlocks: authoredBlocks,
+      prompt: executionPrompt,
+      cliType: 'builtin',
+      agentType: 'claude',
+    });
+    expect(resolveSessionAuthoredText(config)).toBe('Apply my current settings');
+    expect(config.prompt).toContain('"plan":"pro"');
+
+    // Once accepted, identical state is not repeated on the next turn.
+    tracker.markSent();
+    expect(tracker.formatNote()).toBeNull();
+
+    // Clicking the checkbox label toggles `annual`, producing a fresh state note.
+    const checkboxLabel = Array.from(container!.querySelectorAll('label')).find((l) =>
+      l.textContent?.includes('Annual billing')
+    );
+    expect(checkboxLabel).toBeDefined();
+    await act(async () => checkboxLabel!.click());
+
+    const note2 = tracker.formatNote();
+    expect(note2).toContain('"plan":"pro"');
+    expect(note2).toContain('"annual":true');
+  });
+
+  it('supports unified onChange and legacy onValueChange/onCheckedChange/items aliases side by side', async () => {
+    const code = `{@state const [v, setV] = useState(false)}
+{@state const [text, setText] = useState('')}
+<Column>
+  <Switch checked={v} onCheckedChange={setV}>Legacy switch</Switch>
+  <Input value={text} onValueChange={setText} placeholder="legacy-input" />
+  <Text data-out>{v ? 'ON' : 'OFF'}:{text}</Text>
+</Column>`;
+    await act(async () => {
+      root?.render(withTestI18n(createElement(GenuiSurface, { code, surfaceId: 'legacy-compat' }), testI18n));
+    });
+    expect(container!.textContent).toContain('OFF:');
+    const sw = container!.querySelector('button[role="switch"]') as HTMLButtonElement | null;
+    expect(sw).toBeTruthy();
+    await act(async () => sw!.click());
+    expect(container!.textContent).toContain('ON:');
+  });
+
+  it('runs host-managed useInterval, clickable Box/SVG shapes, and interactive Chart onSelect', async () => {
+    vi.useFakeTimers();
+    try {
+      const code = `const [step, setStep] = useState(0)
+const [running, setRunning] = useState(true)
+const [picked, setPicked] = useState('none')
+useInterval(() => setStep((s) => s + 1), running ? 200 : null)
+<Column gap={8}>
+  <Text>step={step};picked={picked}</Text>
+  <Box onClick={() => setRunning(!running)}>Toggle</Box>
+  <svg viewBox="0 0 40 40" width="40" height="40">
+    <circle cx="20" cy="20" r="12" onClick={() => setPicked('svg-node')} />
+  </svg>
+  <Chart
+    type="bar"
+    xKey="name"
+    series={[{ dataKey: 'v', label: 'Score' }]}
+    data={[{ name: 'Run1', v: 10 }, { name: 'Run2', v: 25 }]}
+    onSelect={(row) => setPicked(row.name)}
+  />
+</Column>`;
+      await act(async () => {
+        root?.render(
+          withTestI18n(
+            createElement(GenuiSurface, { code, surfaceId: 'expressive-live' }),
+            testI18n
+          )
+        );
+      });
+      expect(container!.textContent).toContain('step=0;picked=none');
+
+      // Advance fake timers -> useInterval ticks twice.
+      await act(async () => {
+        vi.advanceTimersByTime(450);
+      });
+      expect(container!.textContent).toContain('step=2;picked=none');
+
+      // Clicking the interactive Box pauses the timer.
+      const toggleBox = Array.from(container!.querySelectorAll('[role="button"]')).find(
+        (el) => el.textContent === 'Toggle'
+      ) as HTMLElement | undefined;
+      expect(toggleBox).toBeDefined();
+      await act(async () => toggleBox!.click());
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(container!.textContent).toContain('step=2;picked=none');
+
+      // Clicking the SVG circle triggers its onClick handler.
+      const circle = container!.querySelector('circle') as SVGCircleElement | null;
+      expect(circle).toBeTruthy();
+      await act(async () => {
+        circle!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(container!.textContent).toContain('picked=svg-node');
+
+      // Clicking a Chart bar triggers onSelect(row).
+      const bars = container!.querySelectorAll('[data-genui-chart="bar"] rect');
+      expect(bars.length).toBeGreaterThanOrEqual(2);
+      await act(async () => {
+        bars[1]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      expect(container!.textContent).toContain('picked=Run2');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('handles SVG viewBox pointer dragging, Input Enter onSubmit, and NumberField steppers', async () => {
+    const code = `const [pt, setPt] = useState({ x: 0, y: 0, pressed: false })
+const [draft, setDraft] = useState('add-me')
+const [submitted, setSubmitted] = useState('')
+const [qty, setQty] = useState(3)
+<Column gap={8}>
+  <Text>pt={pt.x},{pt.y},{String(pt.pressed)};sub={submitted};qty={qty}</Text>
+  <svg
+    viewBox="0 0 200 100"
+    width="200"
+    height="100"
+    onPointerDown={(p) => setPt(p)}
+    onPointerMove={(p) => setPt(p)}
+    onPointerUp={(p) => setPt(p)}
+  >
+    <rect x="0" y="0" width="200" height="100" fill="none" />
+  </svg>
+  <Input value={draft} onChange={setDraft} onSubmit={(v) => setSubmitted(String(v))} />
+  <NumberField label="Servings" value={qty} min={1} max={10} step={2} onChange={setQty} />
+</Column>`;
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiSurface, { code, surfaceId: 'pointer-submit-stepper' }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.textContent).toContain('pt=0,0,false;sub=;qty=3');
+
+    // Mock bounding box (400x200 -> 2x scale over 200x100 viewBox) and dispatch pointer sequence.
+    const svg = container!.querySelector('svg') as SVGSVGElement | null;
+    expect(svg).toBeTruthy();
+    svg!.getBoundingClientRect = () =>
+      ({
+        left: 10,
+        top: 20,
+        width: 400,
+        height: 200,
+        right: 410,
+        bottom: 220,
+        x: 10,
+        y: 20,
+        toJSON: () => {},
+      }) as DOMRect;
+
+    const makePointer = (type: string, clientX: number, clientY: number, buttons: number) => {
+      const ev = new MouseEvent(type, { bubbles: true, clientX, clientY, buttons });
+      return ev;
+    };
+
+    await act(async () => {
+      svg!.dispatchEvent(makePointer('pointerdown', 110, 120, 1));
+    });
+    expect(container!.textContent).toContain('pt=50,50,true');
+
+    await act(async () => {
+      svg!.dispatchEvent(makePointer('pointermove', 310, 170, 1));
+    });
+    expect(container!.textContent).toContain('pt=150,75,true');
+
+    await act(async () => {
+      svg!.dispatchEvent(makePointer('pointerup', 310, 170, 0));
+    });
+    expect(container!.textContent).toContain('pt=150,75,false');
+
+    // Pressing Enter inside Input fires onSubmit with current value.
+    const textInput = container!.querySelector('input[type="text"]') as HTMLInputElement | null;
+    expect(textInput).toBeTruthy();
+    await act(async () => {
+      textInput!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(container!.textContent).toContain('sub=add-me');
+
+    // Clicking NumberField increment button advances qty by step=2 (3 -> 5).
+    const incBtn = container!.querySelector(
+      'button[aria-label="Increase Servings"]'
+    ) as HTMLButtonElement | null;
+    expect(incBtn).toBeTruthy();
+    await act(async () => {
+      incBtn!.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, button: 0 }));
+      incBtn!.click();
+    });
+    expect(container!.textContent).toContain('qty=5');
+  });
+});
+
+describe('genui-html sandboxed escape hatch', () => {
+  let root: Root | undefined;
+  let container: HTMLDivElement | undefined;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    document.documentElement.classList.remove('dark', 'light');
+  });
+
+  afterEach(async () => {
+    await act(async () => root?.unmount());
+    container?.remove();
+    root = undefined;
+    container = undefined;
+    document.documentElement.classList.remove('dark', 'light');
+  });
+
+  it('strips author CSP/base/refresh overrides and injects zero-network CSP, theme vars, and bridge', () => {
+    const html = buildGenuiHtmlDocument(
+      `<!doctype html><html><head>
+        <meta http-equiv="Content-Security-Policy" content="default-src *">
+        <meta http-equiv="refresh" content="0;url=https://evil.example">
+        <base href="https://evil.example/">
+        <title>Pendulum</title>
+      </head><body><canvas id="c"></canvas><script>console.log("</script>")</script></body></html>`,
+      {
+        nonce: 'abc123',
+        theme: {
+          colorScheme: 'dark',
+          vars: { '--lody-accent': 'hsl(27 100% 80%)', '--lody-text': 'hsl(0 0% 100%)' },
+        },
+      }
+    );
+    expect(html).toContain("default-src 'none'");
+    expect(html).toContain("connect-src 'none'");
+    expect(html).not.toContain('default-src *');
+    expect(html).not.toContain('evil.example');
+    expect(html).toContain('https://html-file-preview.invalid/');
+    expect(html).toContain('color-scheme: dark;');
+    expect(html).toContain('--lody-accent: hsl(27 100% 80%);');
+    expect(html).toContain('data-lody-genui-bridge="true"');
+  });
+
+  it('withholds iframe while streaming, auto-mounts credentialless sandbox on automatic engines, and gates opt-in/unsupported engines', async () => {
+    const sample = '<title>Synth</title><canvas id="c"></canvas>';
+
+    // Streaming never mounts an iframe.
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiHtmlSurface, {
+            code: sample,
+            streaming: true,
+            supportOverride: 'automatic',
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.querySelector('iframe')).toBeNull();
+    expect(container!.querySelector('[data-lody-genui-html-streaming]')).toBeTruthy();
+
+    // Unsupported engine renders fallback without mounting an iframe.
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiHtmlSurface, {
+            code: sample,
+            supportOverride: 'unsupported',
+            fallback: createElement('pre', { 'data-fallback': '1' }, sample),
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.querySelector('iframe')).toBeNull();
+    expect(container!.querySelector('[data-fallback="1"]')).toBeTruthy();
+
+    // Opt-in engine (WebKit) requires clicking Run before mounting.
+    await act(async () => {
+      root?.render(
+        withTestI18n(
+          createElement(GenuiHtmlSurface, {
+            code: sample,
+            supportOverride: 'opt-in',
+            registry: createGenuiHtmlActiveRegistry(3),
+          }),
+          testI18n
+        )
+      );
+    });
+    expect(container!.querySelector('iframe')).toBeNull();
+    const runBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Run')
+    );
+    expect(runBtn).toBeDefined();
+    await act(async () => runBtn!.click());
+    const iframe = container!.querySelector('iframe') as HTMLIFrameElement | null;
+    expect(iframe).toBeTruthy();
+    expect(iframe!.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(iframe!.hasAttribute('credentialless')).toBe(true);
+    expect(iframe!.referrerPolicy).toBe('no-referrer');
+    expect(iframe!.srcdoc).toContain("connect-src 'none'");
+  });
+
+  it('verifies message source + nonce for resize/capabilities, preserves iframe on expand, syncs theme live, and enforces LRU cap', async () => {
+    const registry = createGenuiHtmlActiveRegistry(2);
+    const copied: string[] = [];
+    const opened: string[] = [];
+    const caps = {
+      copy: (text: string) => void copied.push(text),
+      openFile: (path: string) => void opened.push(path),
+    };
+
+    const renderList = async (ids: string[]) => {
+      await act(async () => {
+        root?.render(
+          createElement(
+            GenuiCapabilitiesContext.Provider,
+            { value: caps },
+            withTestI18n(
+              createElement(
+                'div',
+                null,
+                ...ids.map((id) =>
+                  createElement(GenuiHtmlSurface, {
+                    key: id,
+                    surfaceId: id,
+                    code: `<title>${id}</title><canvas></canvas>`,
+                    supportOverride: 'automatic',
+                    registry,
+                  })
+                )
+              ),
+              testI18n
+            )
+          )
+        );
+      });
+    };
+
+    await renderList(['w1']);
+    const iframe = container!.querySelector('iframe') as HTMLIFrameElement;
+    expect(iframe).toBeTruthy();
+    const nonceMatch = /var NONCE = "([^"]+)"/.exec(iframe.srcdoc);
+    expect(nonceMatch).toBeTruthy();
+    const nonce = nonceMatch![1];
+
+    // Mock contentWindow identity and spy on postMessage for live theme updates.
+    const posted: unknown[] = [];
+    const fakeWin = { postMessage: (msg: unknown) => void posted.push(msg) } as unknown as Window;
+    Object.defineProperty(iframe, 'contentWindow', { value: fakeWin, configurable: true });
+
+    // Wrong nonce and wrong source are ignored.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: { channel: GENUI_HTML_CHANNEL, nonce: 'wrong', type: 'resize', height: 500 },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: window,
+          data: { channel: GENUI_HTML_CHANNEL, nonce, type: 'resize', height: 500 },
+        })
+      );
+    });
+    const hostDiv = iframe.parentElement as HTMLDivElement;
+    expect(hostDiv.style.height).toBe('280px');
+
+    // Valid resize clamps to max 720px; toggling Expand increases clamp without recreating iframe.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: { channel: GENUI_HTML_CHANNEL, nonce, type: 'resize', height: 850 },
+        })
+      );
+    });
+    expect(hostDiv.style.height).toBe('720px');
+
+    const expandBtn = container!.querySelector('button[aria-label="Expand"]') as HTMLButtonElement;
+    expect(expandBtn).toBeTruthy();
+    await act(async () => expandBtn.click());
+    expect(container!.querySelector('iframe')).toBe(iframe);
+    expect(hostDiv.style.height).toBe('850px');
+
+    // Capability bridge rejects passive calls and disallowed actions, allows user-activated copy.
+    await act(async () => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: {
+            channel: GENUI_HTML_CHANNEL,
+            nonce,
+            type: 'capability',
+            action: 'copy',
+            args: ['passive'],
+            userActivated: false,
+          },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: {
+            channel: GENUI_HTML_CHANNEL,
+            nonce,
+            type: 'capability',
+            action: 'openFile',
+            args: ['/etc/passwd'],
+            userActivated: true,
+          },
+        })
+      );
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: fakeWin,
+          data: {
+            channel: GENUI_HTML_CHANNEL,
+            nonce,
+            type: 'capability',
+            action: 'copy',
+            args: ['chord-Cmaj7'],
+            userActivated: true,
+          },
+        })
+      );
+    });
+    expect(opened).toEqual([]);
+    expect(copied).toEqual(['chord-Cmaj7']);
+
+    // Switching root class to dark posts a live theme update without reloading the iframe.
+    await act(async () => {
+      document.documentElement.classList.add('dark');
+      await Promise.resolve();
+    });
+    expect(
+      posted.some(
+        (m) =>
+          typeof m === 'object' &&
+          m !== null &&
+          (m as { type?: string; colorScheme?: string }).type === 'theme' &&
+          (m as { colorScheme?: string }).colorScheme === 'dark'
+      )
+    ).toBe(true);
+    expect(container!.querySelector('iframe')).toBe(iframe);
+
+    // LRU cap (maxActive = 2): adding w2 and w3 sleeps w1, keeping only 2 live iframes.
+    await renderList(['w1', 'w2', 'w3']);
+    expect(container!.querySelectorAll('iframe')).toHaveLength(2);
+    expect(container!.querySelectorAll('[data-lody-genui-html-paused]')).toHaveLength(1);
+
+    // Clicking Resume on w1 reactivates it and sleeps w2 (still 2 live iframes).
+    const resumeBtn = Array.from(container!.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Resume')
+    );
+    expect(resumeBtn).toBeDefined();
+    await act(async () => resumeBtn!.click());
+    expect(container!.querySelectorAll('iframe')).toHaveLength(2);
+    expect(container!.querySelectorAll('[data-lody-genui-html-paused]')).toHaveLength(1);
   });
 });

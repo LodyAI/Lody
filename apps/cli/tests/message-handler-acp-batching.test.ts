@@ -17,9 +17,12 @@ import type {
   WorkspaceId,
 } from '@lody/shared';
 
+import { ConvexHttpClient } from 'convex/browser';
+import type { CloudUsagePort } from '@lody/platform';
 import { LODY_EXTENSION_METHODS, type SessionUsageUpdate } from 'acp-extension-core';
 import type { TurnOutcomeFact } from '@lody/shared/notifications';
 import { MessageHandler } from '../src/lib/message-handler';
+import { UsageTrackingService } from '../src/lib/usage/usage-tracking-service';
 import { SessionDocument } from '../src/lib/loro/doc';
 import type { LoroDocumentManager } from '../src/lib/loro/doc';
 import { SessionManager } from '../src/session/session-manager';
@@ -82,7 +85,8 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 
 // Repo setup/teardown crosses native async work, so run it on real timers.
 // Restoring real timers cannot settle yields already queued on a fake clock:
-// persistence can await setTimeout(0). Tests without batch-window assertions
+// persistence awaits setTimeout(0) once a drain exceeds 5ms, so on a slow
+// machine a fake clock hangs it. Tests without batch-window assertions
 // should keep real timers for the whole repo lifetime.
 const destroyRepoOnRealTimers = async (repo: LoroRepo) => {
   if (vi.isFakeTimers()) {
@@ -93,7 +97,12 @@ const destroyRepoOnRealTimers = async (repo: LoroRepo) => {
 
 const createHandlerHarness = async (
   sessionIds: SessionId[],
-  createManager?: (logger: Logger, document: LoroDocumentManager) => SessionManager
+  createManager?: (logger: Logger, document: LoroDocumentManager) => SessionManager,
+  options?: {
+    workspaceId?: WorkspaceId;
+    usage?: CloudUsagePort | null;
+    isTransportConnected?: () => boolean;
+  }
 ) => {
   const logger = createSilentLogger();
   const fakeTimersActive = vi.isFakeTimers();
@@ -111,9 +120,16 @@ const createHandlerHarness = async (
     vi.useFakeTimers();
   }
 
+  const streamsOnlineListeners = new Set<(reason: string) => void | Promise<void>>();
   const workspaceDocument = {
     getRemoteStreamsGeneration: () => undefined,
-    isTransportConnected: vi.fn(() => true),
+    isTransportConnected: vi.fn(options?.isTransportConnected ?? (() => true)),
+    onStreamsOnline: vi.fn((listener: (reason: string) => void | Promise<void>) => {
+      streamsOnlineListeners.add(listener);
+      return () => {
+        streamsOnlineListeners.delete(listener);
+      };
+    }),
     markMachineFlockDocDirty: vi.fn(),
     registerMachine: vi.fn(),
     openIdleSessionReader: async () => undefined,
@@ -151,13 +167,14 @@ const createHandlerHarness = async (
     logger,
     {
       token: 't',
-      workspaceId: 'ws-1' as WorkspaceId,
+      workspaceId: options?.workspaceId ?? ('ws-1' as WorkspaceId),
       userId: 'u-1',
       machineId: 'm-1',
       machineName: 'machine',
       cliVersion: '0.0.0',
       cloudPort: createTestCloudPort({
         attachmentUpload: { serverBaseUrl: 'https://uploads.example.test' },
+        ...(options?.usage !== undefined ? { usage: options.usage } : {}),
       }),
     }
   );
@@ -166,6 +183,12 @@ const createHandlerHarness = async (
     repo,
     docs,
     workspaceDocument,
+    streamsOnlineListeners,
+    emitStreamsOnline: (reason = 'meta-room-joined') => {
+      for (const listener of [...streamsOnlineListeners]) {
+        void listener(reason);
+      }
+    },
     sessionManager,
     sessionManagerMock,
     handler,
@@ -1111,6 +1134,7 @@ describe('MessageHandler ACP batching', () => {
   it.each(['turn-2', undefined] as const)(
     'does not route intermediate setup updates into the previous finalized turn snapshot (basedOnUserTurnId=%s)',
     async (basedOnUserTurnId) => {
+      vi.useRealTimers();
       const h = await createRecoveryHarness();
       try {
         wireIntermediateConfigSwitch(h);
@@ -2032,6 +2056,7 @@ describe('MessageHandler ACP batching', () => {
       submitted: ['old', 'replacement'],
     },
   ])('does not replay after output or retry a second time ($submitted)', async (options) => {
+    vi.useRealTimers();
     const h = await createRecoveryHarness(options);
     try {
       await h.service.continueSession(h.message);
@@ -2657,6 +2682,7 @@ describe('MessageHandler ACP batching', () => {
         usageTrackingService: {
           recordSessionUsageUpdate: (input: unknown) => recorded.push(input),
           flushSessionUsage: async () => {},
+          flushWorkspaceUsage: async () => {},
         },
       });
       const host = handler as unknown as {
@@ -2709,6 +2735,233 @@ describe('MessageHandler ACP batching', () => {
       }
     }
   );
+
+  it('flushes staged workspace usage when Streams comes online without touching other workspaces or running after cleanup', async () => {
+    vi.useRealTimers();
+    const persisted: Array<{ workspaceId: string; sessionId: string; inputTokens: number }> = [];
+    const usageService = new UsageTrackingService({
+      convexUrl: 'https://synthetic.convex.cloud',
+      cliToken: 'synthetic',
+      logger: createSilentLogger(),
+    });
+    const usagePort: CloudUsagePort = {
+      recordSessionUsageUpdate: (input) =>
+        usageService.recordSessionUsageUpdate({
+          ...input,
+          cliType: input.cliType as 'claude' | 'custom',
+          update: input.update as SessionUsageUpdate,
+        }),
+      flushSessionUsage: async (id) => await usageService.flushSessionUsage(id),
+      flushWorkspaceUsage: async (wsId) => await usageService.flushWorkspaceUsage(wsId),
+    };
+
+    let online = false;
+    const sessionId = 'offline-usage-session' as SessionId;
+    const { repo, handler, streamsOnlineListeners, emitStreamsOnline } = await createHandlerHarness(
+      [sessionId],
+      undefined,
+      {
+        workspaceId: 'ws-1' as WorkspaceId,
+        usage: usagePort,
+        isTransportConnected: () => online,
+      }
+    );
+
+    const makeUpdate = (tokens: number): SessionUsageUpdate => {
+      const counters = { inputTokens: tokens, outputTokens: 5, cacheReadInputTokens: 0 };
+      return { sessionId: 'acp-1', usage: counters, modelUsage: { synthetic: { ...counters } } };
+    };
+
+    const mutationSpy = vi
+      .spyOn(ConvexHttpClient.prototype, 'mutation')
+      .mockImplementation(async (_method, args) => {
+        const payload = args as {
+          workspaceId: string;
+          sessionId: string;
+          usage: { inputTokens: number };
+        };
+        persisted.push({
+          workspaceId: payload.workspaceId,
+          sessionId: payload.sessionId,
+          inputTokens: payload.usage.inputTokens,
+        });
+        return { success: true };
+      });
+
+    try {
+      usagePort.recordSessionUsageUpdate({
+        workspaceId: 'ws-1' as WorkspaceId,
+        sessionId,
+        acpSessionId: 'acp-1',
+        userId: 'u-1',
+        machineId: 'm-1' as MachineId,
+        cliType: 'claude',
+        update: makeUpdate(120),
+      });
+      usagePort.recordSessionUsageUpdate({
+        workspaceId: 'ws-2' as WorkspaceId,
+        sessionId: 'other-ws-session' as SessionId,
+        acpSessionId: 'acp-2',
+        userId: 'u-1',
+        machineId: 'm-1' as MachineId,
+        cliType: 'claude',
+        update: makeUpdate(999),
+      });
+
+      const host = handler as unknown as {
+        flushSessionUsage(id: SessionId): Promise<void>;
+      };
+      await host.flushSessionUsage(sessionId);
+      expect(persisted).toEqual([]);
+
+      emitStreamsOnline('meta-room-detached');
+      await Promise.resolve();
+      expect(persisted).toEqual([]);
+
+      online = true;
+      emitStreamsOnline('meta-room-joined');
+      await vi.waitFor(() => {
+        expect(persisted).toEqual([{ workspaceId: 'ws-1', sessionId, inputTokens: 120 }]);
+      });
+
+      await handler.cleanup();
+      expect(streamsOnlineListeners.size).toBe(0);
+
+      usagePort.recordSessionUsageUpdate({
+        workspaceId: 'ws-1' as WorkspaceId,
+        sessionId,
+        acpSessionId: 'acp-1',
+        userId: 'u-1',
+        machineId: 'm-1' as MachineId,
+        cliType: 'claude',
+        update: makeUpdate(240),
+      });
+      emitStreamsOnline('meta-room-joined');
+      await Promise.resolve();
+      expect(persisted).toHaveLength(1);
+    } finally {
+      mutationSpy.mockRestore();
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('drains pending usage handlers and flushes workspace usage during online cleanup before closing stores', async () => {
+    vi.useRealTimers();
+    const events: string[] = [];
+    const pendingHandler = Promise.withResolvers<void>();
+    const sessionId = 'cleanup-active-session' as SessionId;
+    const usagePort: CloudUsagePort = {
+      recordSessionUsageUpdate: () => {},
+      flushSessionUsage: async () => {},
+      flushWorkspaceUsage: async (wsId) => {
+        events.push(`flushWorkspaceUsage:${wsId}`);
+      },
+    };
+    const { repo, handler, sessionManagerMock } = await createHandlerHarness(
+      [sessionId],
+      undefined,
+      {
+        workspaceId: 'ws-1' as WorkspaceId,
+        usage: usagePort,
+        isTransportConnected: () => true,
+      }
+    );
+    sessionManagerMock.cleanUp.mockImplementation(
+      async (opts?: { keepWorkspaceDocumentOpen?: boolean }) => {
+        events.push(
+          opts?.keepWorkspaceDocumentOpen
+            ? 'sessionManager.cleanUp:keepOpen'
+            : 'sessionManager.cleanUp:final'
+        );
+      }
+    );
+
+    const host = handler as unknown as { store: SessionTransientStore };
+    const stagedTask = pendingHandler.promise.then(() => {
+      events.push('pendingUsageHandler:settled');
+    });
+    host.store.get(sessionId).pendingUsageHandlers.add(stagedTask);
+    void stagedTask.finally(() => {
+      host.store.get(sessionId).pendingUsageHandlers.delete(stagedTask);
+    });
+
+    try {
+      const cleanupPromise = handler.cleanup();
+      await vi.waitFor(() => {
+        expect(events).toContain('sessionManager.cleanUp:keepOpen');
+      });
+      expect(events).not.toContain('flushWorkspaceUsage:ws-1');
+      pendingHandler.resolve();
+      await cleanupPromise;
+
+      expect(events).toEqual([
+        'sessionManager.cleanUp:keepOpen',
+        'pendingUsageHandler:settled',
+        'flushWorkspaceUsage:ws-1',
+        'sessionManager.cleanUp:final',
+      ]);
+    } finally {
+      await destroyRepoOnRealTimers(repo);
+    }
+  });
+
+  it('skips cleanup usage flush while offline and bounds a hung flush so shutdown finishes cleanly', async () => {
+    vi.useRealTimers();
+    const offlineFlushes: WorkspaceId[] = [];
+    const offlineHarness = await createHandlerHarness([], undefined, {
+      workspaceId: 'ws-offline' as WorkspaceId,
+      usage: {
+        recordSessionUsageUpdate: () => {},
+        flushSessionUsage: async () => {},
+        flushWorkspaceUsage: async (wsId) => {
+          offlineFlushes.push(wsId);
+        },
+      },
+      isTransportConnected: () => false,
+    });
+    try {
+      await offlineHarness.handler.cleanup();
+      expect(offlineFlushes).toEqual([]);
+    } finally {
+      await destroyRepoOnRealTimers(offlineHarness.repo);
+    }
+
+    const hungFlush = Promise.withResolvers<void>();
+    const flushStarted = Promise.withResolvers<void>();
+    const hungHarness = await createHandlerHarness([], undefined, {
+      workspaceId: 'ws-hung' as WorkspaceId,
+      usage: {
+        recordSessionUsageUpdate: () => {},
+        flushSessionUsage: async () => {},
+        flushWorkspaceUsage: async () => {
+          flushStarted.resolve();
+          await hungFlush.promise;
+        },
+      },
+      isTransportConnected: () => true,
+    });
+
+    try {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      let cleanupDone = false;
+      const cleanupPromise = hungHarness.handler.cleanup().then(() => {
+        cleanupDone = true;
+      });
+      await flushStarted.promise;
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(cleanupDone).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(1);
+      await cleanupPromise;
+      expect(cleanupDone).toBe(true);
+      expect(hungHarness.sessionManagerMock.cleanUp).toHaveBeenLastCalledWith();
+
+      hungFlush.reject(new Error('late rejection after cleanup timeout'));
+      await Promise.resolve();
+    } finally {
+      await destroyRepoOnRealTimers(hungHarness.repo);
+    }
+  });
 
   it('records each turn its own token usage deltas, including late reports', async () => {
     vi.useRealTimers();

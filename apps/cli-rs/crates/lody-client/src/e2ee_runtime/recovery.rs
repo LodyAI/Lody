@@ -63,6 +63,8 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 const RECOVERY_PBKDF2_ITERATIONS: u32 = 210_000;
+const MIN_RECOVERY_PBKDF2_ITERATIONS: u32 = 100_000;
+const MAX_RECOVERY_PBKDF2_ITERATIONS: u32 = 2_000_000;
 
 fn rp_id_from_locator(locator: &str) -> PortResult<String> {
     url::Url::parse(locator)
@@ -147,7 +149,7 @@ fn int_e(m: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::Internal, m)
 }
 
-fn resolve_locator(
+pub(super) fn resolve_locator(
     engine: &LoroE2eeRuntimeEngine,
     explicit: Option<&str>,
     fallback: Option<&str>,
@@ -202,7 +204,7 @@ fn decode_vault_ct(val: Value, label: &str) -> PortResult<Option<VaultCiphertext
         .map_err(|e| forb(format!("invalid vault ciphertext: {e}")))
 }
 
-async fn load_password_slots(
+pub(super) async fn load_password_slots(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
 ) -> PortResult<Vec<Option<VaultCiphertext>>> {
@@ -227,7 +229,10 @@ async fn assert_passkey_prf(
     validate_typed_assertion(&assertion)
 }
 
-async fn has_installed_custody(engine: &LoroE2eeRuntimeEngine, gid: GroupId) -> PortResult<bool> {
+pub(super) async fn has_installed_custody(
+    engine: &LoroE2eeRuntimeEngine,
+    gid: GroupId,
+) -> PortResult<bool> {
     let st = engine
         .store
         .load(&custody_scope(engine, gid))
@@ -714,6 +719,8 @@ impl LoroE2eeRuntimeEngine {
         ws: &WorkspaceId,
         payload: &Value,
     ) -> PortResult<Value> {
+        let ws_lock = self.desktop_workspace_lock(ws);
+        let _ws_guard = ws_lock.lock().await;
         let new_key_id = require_str(payload, "newKeyId")?;
         let new_kek = self.kek_adapter(
             ws,
@@ -786,11 +793,18 @@ pub(super) fn seal_recovery_bundle_json(
     payload: &Value,
     password: Option<&str>,
 ) -> PortResult<(String, String)> {
-    let pw = password
+    let trimmed = password
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| Zeroizing::new(s.to_string()))
-        .unwrap_or_else(|| Zeroizing::new(hex::encode(random_bytes::<16>().unwrap_or([0u8; 16]))));
+        .ok_or_else(|| {
+            inv("invalid_params: recovery password must not be empty and must be at least 12 characters")
+        })?;
+    if normalize_recovery_password(trimmed).is_err() {
+        return Err(inv(
+            "invalid_params: recovery password must be at least 12 characters",
+        ));
+    }
+    let pw = Zeroizing::new(trimmed.to_string());
     let (salt, iv) = (random_bytes::<16>()?, random_bytes::<12>()?);
     let key = Zeroizing::new(pbkdf2_hmac_sha256(
         pw.as_bytes(),
@@ -846,8 +860,11 @@ pub(super) fn open_recovery_bundle_json(bundle_json: &str, password: &str) -> Po
             .unwrap_or(def_it),
     )
     .map_err(|_| bad())?;
-    if iterations < 100_000 {
+    if iterations < MIN_RECOVERY_PBKDF2_ITERATIONS {
         return Err(inv("e2ee_recovery_weak_kdf"));
+    }
+    if iterations > MAX_RECOVERY_PBKDF2_ITERATIONS {
+        return Err(inv("e2ee_recovery_kdf_too_expensive"));
     }
     let b64 = |m: &serde_json::Map<String, Value>, k: &str| -> PortResult<Vec<u8>> {
         BASE64_STANDARD
@@ -1134,7 +1151,7 @@ type ProvisionedVault = (
     Option<VerifiedPasskeyPrf>,
 );
 
-async fn cloud_put_and_optional_cas(
+pub(super) async fn cloud_put_and_optional_cas(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vid: &str,
     ct: &VaultCiphertext,
@@ -1468,7 +1485,7 @@ async fn persist_vault_state(
     Ok(())
 }
 
-async fn cloud_read_entry(
+pub(super) async fn cloud_read_entry(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     entry_id: &str,
@@ -1483,7 +1500,7 @@ async fn cloud_read_entry(
     )
 }
 
-async fn cloud_read_index(
+pub(super) async fn cloud_read_index(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
 ) -> PortResult<Option<VaultCiphertext>> {
@@ -1495,7 +1512,7 @@ async fn cloud_read_index(
     decode_vault_ct(val, "e2eeRecoveryVault:readIndex")
 }
 
-async fn cloud_put_entry(
+pub(super) async fn cloud_put_entry(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     ct: &VaultCiphertext,
@@ -1511,7 +1528,7 @@ async fn cloud_put_entry(
     Ok(())
 }
 
-async fn cloud_cas_index(
+pub(super) async fn cloud_cas_index(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     vault_id: &str,
     update: &IndexUpdate,
@@ -1541,7 +1558,7 @@ async fn cloud_cas_index(
     Ok(())
 }
 
-async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResult<bool> {
+pub(super) async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResult<bool> {
     let reply = cloud
         .call_e2ee_endpoint(Ep::E2eeRecoveryVaultHasAccountVault)
         .await?;
@@ -1551,7 +1568,7 @@ async fn cloud_has_account_vault(cloud: &Arc<dyn E2eeCloudRpcPort>) -> PortResul
         .ok_or_else(|| unavail("missing boolean 'exists' field"))
 }
 
-async fn cloud_replacement_state(
+pub(super) async fn cloud_replacement_state(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
 ) -> PortResult<(Option<String>, Option<String>)> {
     let reply = cloud
@@ -1802,7 +1819,7 @@ async fn collect_unlocked_encrypted_workspaces(
     Ok(out)
 }
 
-async fn resolve_genesis_record_bytes(
+pub(super) async fn resolve_genesis_record_bytes(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,
     genesis_hash: &str,
@@ -2233,21 +2250,25 @@ async fn unlock_runtime_with_cred(
     }
 }
 
-async fn revoke_prior_recovery_devices(
+async fn revoke_matching_recovery_devices(
     engine: &LoroE2eeRuntimeEngine,
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     ws: &WorkspaceId,
     rt: &loro_e2ee::E2eeRuntime,
     gid: GroupId,
     mid: MembershipId,
-    keep_r: [u8; 32],
+    should_revoke: impl Fn(&[u8; 32]) -> bool,
 ) -> PortResult<()> {
+    // Finish or clear any staged rotation left by a previous interrupted revoke before reading the ledger.
+    drop(Box::pin(rt.resume_pending_rotations()).await);
     let (_recs, view) = fetch_and_verify_ledger_from_cloud(engine, cloud, &ws.0, gid).await?;
     let snap = view.inspect_state();
     let targets: Vec<[u8; 32]> = snap
         .devices
         .iter()
-        .filter(|&(d, v)| v.membership_id == mid && v.kind == DeviceKind::Recovery && *d != keep_r)
+        .filter(|&(d, v)| {
+            v.membership_id == mid && v.kind == DeviceKind::Recovery && should_revoke(d)
+        })
         .map(|(d, _)| *d)
         .collect();
     if targets.is_empty() {
@@ -2282,6 +2303,30 @@ async fn revoke_prior_recovery_devices(
         v = Box::pin(fut).await?;
     }
     Ok(())
+}
+
+pub(super) async fn revoke_prior_recovery_devices(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    ws: &WorkspaceId,
+    rt: &loro_e2ee::E2eeRuntime,
+    gid: GroupId,
+    mid: MembershipId,
+    keep_r: [u8; 32],
+) -> PortResult<()> {
+    revoke_matching_recovery_devices(engine, cloud, ws, rt, gid, mid, |d| *d != keep_r).await
+}
+
+pub(super) async fn revoke_specific_recovery_device(
+    engine: &LoroE2eeRuntimeEngine,
+    cloud: &Arc<dyn E2eeCloudRpcPort>,
+    ws: &WorkspaceId,
+    rt: &loro_e2ee::E2eeRuntime,
+    gid: GroupId,
+    mid: MembershipId,
+    target_r: [u8; 32],
+) -> PortResult<()> {
+    revoke_matching_recovery_devices(engine, cloud, ws, rt, gid, mid, |d| *d == target_r).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2886,9 +2931,19 @@ async fn seal_and_install_custody_and_unlock(
         .save_atomic(scope, existing_rev, &local_state)
         .await
         .err_int("store save")?;
-    let rt = engine
-        .resolve_runtime_for_command(ws, Some(scope.group_id))
-        .await?;
+    // New keys replace what a removal retired on this device, so its slot starts over.
+    engine.workspaces.write().retain(|id, slot| {
+        id != ws
+            || !matches!(slot, WorkspaceE2eeSlot::Encrypted(slot) if slot.revoked_reason.is_some())
+    });
+    // The active keyring: a desktop host has no mobile keyring to answer the unlock.
+    let rt = super::lifecycle::resolve_runtime_for_command_with_keyring(
+        engine,
+        ws,
+        Some(scope.group_id),
+        true,
+    )
+    .await?;
     Box::pin(rt.unlock())
         .await
         .map_err(|e| engine.handle_runtime_err(ws, e))?;
@@ -2933,59 +2988,5 @@ pub(super) async fn try_install_custody_from_mailbox(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovery_parsers_and_rp_id_contracts() {
-        let (h, d) = ("aa".repeat(32), "bb".repeat(32));
-        let p1 = parse_checkpoint_anchor(&format!("7:{h}")).unwrap();
-        assert_eq!((p1.0, p1.1, p1.2), (7, [0xaa; 32], None));
-        let j = format!(r#"{{"position":3,"head":"{h}","stateDigest":"{d}"}}"#);
-        let p2 = parse_checkpoint_anchor(&j).unwrap();
-        assert_eq!((p2.0, p2.2), (3, Some([0xbb; 32])));
-        let bad = format!(r#"{{"position":1,"head":"{h}","stateDigest":"bad"}}"#);
-        assert!(parse_checkpoint_anchor(&bad).is_none());
-        assert!(parse_checkpoint_anchor("not-an-anchor").is_none());
-        assert_eq!(strip_pairing_uri_prefix("LODY://PAIR/abc-123 "), "abc-123");
-        let u = "lody://e2ee/pair?x=1&code=xyz";
-        assert_eq!(strip_pairing_uri_prefix(u), "xyz");
-        assert_eq!(strip_pairing_uri_prefix("raw"), "raw");
-        let rp = rp_id_from_locator("HTTPS://Lody.Example:8443/v").unwrap();
-        assert_eq!(rp, "lody.example");
-        assert!(rp_id_from_locator("not-a-url").is_err());
-        let kdf = parse_kdf_params(&json!({})).unwrap();
-        assert_eq!((kdf.m_cost_kib, kdf.t_cost, kdf.p_cost), (65_536, 3, 1));
-    }
-
-    #[test]
-    fn recovery_bundle_v2_roundtrip_and_failure_contracts() {
-        let (gh, dev, pw) = ("11".repeat(32), "22".repeat(32), "pw");
-        let payload = json!({
-            "workspaceId": "ws", "genesisHash": gh, "deviceId": dev,
-            "deviceCredential": "33".repeat(32),
-            "epochKeys": [{"epoch": 0, "keyHex": "44".repeat(32)}],
-        });
-        let (b, fname) = seal_recovery_bundle_json("ws", &gh, &dev, &payload, Some(pw)).unwrap();
-        assert_eq!(fname, "lody-recovery-ws.json");
-        let opened = open_recovery_bundle_json(&b, pw).unwrap();
-        assert_eq!(opened["deviceCredential"], json!("33".repeat(32)));
-        assert_eq!(opened["epochKeys"][0]["keyHex"], json!("44".repeat(32)));
-        assert_eq!(
-            open_recovery_bundle_json(&b, "bad").unwrap_err().kind,
-            PortErrorKind::Forbidden
-        );
-        let mut weak: Value = serde_json::from_str(&b).unwrap();
-        weak["kdf"]["iterations"] = json!(5000);
-        assert!(
-            open_recovery_bundle_json(&weak.to_string(), pw)
-                .unwrap_err()
-                .message
-                .contains("weak_kdf")
-        );
-        let mut tampered: Value = serde_json::from_str(&b).unwrap();
-        tampered["workspaceId"] = json!("other");
-        let err = open_recovery_bundle_json(&tampered.to_string(), pw).unwrap_err();
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
-    }
-}
+#[path = "recovery_tests.rs"]
+mod tests;

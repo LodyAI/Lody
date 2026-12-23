@@ -916,6 +916,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       revokeDevice: (id, device, confirmation) =>
         call(id, 'revokeDevice', [id, device, confirmation]),
       revokeDeviceAndRotate: (id, device) => call(id, 'revokeDeviceAndRotate', [id, device]),
+      ownerRemovalRotatesKey: true,
       removeMember: (id, member) => call(id, 'removeMember', [id, member]),
       setMemberRole: (id, member, role) => call(id, 'setMemberRole', [id, member, role]),
       // Team management on the portable runtime (admin side). The member relay port is
@@ -924,8 +925,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       createMemberInvitation: (input) =>
         call(input.workspaceId, 'createMemberInvitation', [{ ...input }]),
       memberJoinRequests: (id) => call(id, 'memberJoinRequests', [id]),
-      approveMemberJoin: (id, requestId, mode) =>
-        call(id, 'approveMemberJoin', [id, requestId, mode]),
+      approveMemberJoin: (id, ...args) => call(id, 'approveMemberJoin', [id, ...args]),
       memberKeyDeliveries: (id) => call(id, 'memberKeyDeliveries', [id]),
       retryMemberKeyDelivery: (id, requestId) =>
         call(id, 'retryMemberKeyDelivery', [id, requestId]),

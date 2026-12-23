@@ -1,7 +1,7 @@
 import { commands } from './registry';
 import { getCommandPaletteOpen, setCommandPaletteOpen } from './palette-state';
 import { getCommandKeybindings, type ShortcutCommandId } from './shortcuts';
-import type { CommandCategory } from './types';
+import type { CommandCategory, CommandPaletteVisibility } from './types';
 
 let registered = false;
 let disposers: Array<() => void> = [];
@@ -13,6 +13,7 @@ type BuiltInCommandDefinition = {
   /** English fallback used when the i18n key is missing. */
   title: string;
   category: CommandCategory;
+  paletteVisibility?: CommandPaletteVisibility;
 };
 
 // Placeholder registrations so EVERY shortcut shows up in the command palette / keyboard
@@ -64,6 +65,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     category: 'Navigation',
   },
   {
+    id: 'prs.open',
+    titleKey: 'commands.prs.open',
+    title: 'Open Pull Requests',
+    category: 'Navigation',
+  },
+  {
     id: 'session.archiveCurrent',
     titleKey: 'commands.session.archiveCurrent',
     title: 'Archive Current Chat',
@@ -91,6 +98,12 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     id: 'session.focusInput',
     titleKey: 'commands.session.focusInput',
     title: 'Focus Current Input',
+    category: 'Editor',
+  },
+  {
+    id: 'session.openSlashHub',
+    titleKey: 'commands.session.openSlashHub',
+    title: 'Open Slash Command Hub',
     category: 'Editor',
   },
   {
@@ -164,6 +177,7 @@ const UNAVAILABLE_COMMANDS: BuiltInCommandDefinition[] = [
     titleKey: `commands.session.switchToVisible${slot}`,
     title: `Switch to Session ${slot}`,
     category: 'Navigation' as const,
+    paletteVisibility: 'searchOnly' as const,
   })),
   {
     id: 'session.cycleMode',
@@ -219,6 +233,8 @@ export function registerBuiltInCommands(): void {
       title: 'Open Command Palette',
       category: 'View',
       keybindings: getCommandKeybindings('palette.toggle'),
+      // Self-referential inside an already-open palette; stays visible in Keyboard Shortcuts settings.
+      paletteVisibility: 'never',
       // Reaching the palette must never depend on where the caret is.
       allowInTextInput: true,
       run: () => {
@@ -235,6 +251,7 @@ export function registerBuiltInCommands(): void {
         title: definition.title,
         category: definition.category,
         keybindings: getCommandKeybindings(definition.id),
+        paletteVisibility: definition.paletteVisibility,
         when: () => false,
         run: () => {},
       })

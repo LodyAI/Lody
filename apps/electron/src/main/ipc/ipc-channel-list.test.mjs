@@ -385,6 +385,7 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
     const syncLogsDir = join(fixtureDir, 'sync-logs')
     await mkdir(syncLogsDir, { recursive: true })
     const syncLogExports = await load('./services/sync-logs-ipc.ts', {
+      '../../app-language': { translateAppText: (key) => key },
       electron: {
         ...electron,
         dialog: {
@@ -548,6 +549,30 @@ void test('privileged IPC rejects browser views, iframes and unknown windows bef
       await new Promise((resolve) => setImmediate(resolve))
     const replica = new LoroDoc()
     replica.import(docEvents[0].event.file)
+    const legacyInput = {
+      ...scope,
+      docId: 'preview-comment-legacy-state',
+      source: 'renderer:test-window'
+    }
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.needsLegacyDoc')(primary, legacyInput),
+      true
+    )
+    const legacySeed = new LoroDoc()
+    legacySeed.getMap('meta').set('from', 'legacy')
+    legacySeed.commit()
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.importLegacyDoc')(primary, {
+        ...legacyInput,
+        snapshot: legacySeed.export({ mode: 'snapshot' }),
+        version: Object.fromEntries(legacySeed.oplogVersion().toJSON())
+      }),
+      'imported'
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.needsLegacyDoc')(primary, legacyInput),
+      false
+    )
     for (const event of docEvents.filter((e) => e.event.kind === 'changes'))
       for (const update of event.event.updates) replica.import(update)
     assert.deepEqual(replica.getMap('meta').toJSON(), { sessionId: 'a' })
@@ -2490,6 +2515,14 @@ void test('cloud and encrypted NativeWorkspaceMetaIpc enforces write guards, adm
     assert.equal(
       await handlers.get('nativeWorkspaceMeta.roostSupported')(win1, { workspaceId: cloudWs }),
       true
+    )
+    assert.equal(
+      await handlers.get('nativeWorkspaceMeta.needsLegacyDoc')(win1, {
+        workspaceId: cloudWs,
+        docId: 'preview-comment-cloud-state',
+        source: 'renderer:test-window'
+      }),
+      false
     )
     const cloudObsId = '00000000-0000-4000-8000-000000000301'
     const cloudEvents = []

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SessionMeta } from '@lody/shared';
 import { getSessionGitHubState } from '../src/lib/session-github-state';
 import {
-  resolveSessionInfoBarAutoDeliveryToggle,
+  resolveSessionInfoBarAutoDeliveryAction,
   resolveSessionInfoBarGitHubActionIds,
   shouldDisableSessionInfoBarGitHubActionForHydration,
 } from '../src/components/sessions/session-info-action-state';
@@ -279,89 +279,72 @@ it('keeps local agent repair actions without offering unavailable hosted mutatio
   ).toEqual(['fix-ci-errors']);
 });
 
-describe('resolveSessionInfoBarAutoDeliveryToggle', () => {
-  const IDLE_REMOTE = {
-    hasObservableRemote: true,
-    workspaceDirty: false,
-    workspaceUnpushed: false,
-    hasExistingPr: false,
-    prStatus: null,
-    autoDeliveryOn: false,
+describe('resolveSessionInfoBarAutoDeliveryAction', () => {
+  const BASE_DELIVERY = {
+    canShowRemoteActions: true,
+    gitHostProvider: 'github',
+    continuationAutoDeliver: false,
+    autoDeliveryStatusState: null,
     isEncryptedWorkspace: false,
-    automationSettingsAvailable: true,
+    settingsUnavailable: false,
   } as const;
 
-  it('shows the switch for uncommitted work, unpushed commits, or an open or draft PR', () => {
-    const enabled = { checked: false, disabledReason: null };
+  it('restricts Auto delivery to GitHub and GitLab remotes', () => {
+    expect(resolveSessionInfoBarAutoDeliveryAction(BASE_DELIVERY)).toEqual({
+      available: true,
+      active: false,
+    });
     expect(
-      resolveSessionInfoBarAutoDeliveryToggle({ ...IDLE_REMOTE, workspaceDirty: true })
-    ).toEqual(enabled);
-    expect(
-      resolveSessionInfoBarAutoDeliveryToggle({ ...IDLE_REMOTE, workspaceUnpushed: true })
-    ).toEqual(enabled);
-    for (const prStatus of ['open', 'draft'] as const)
+      resolveSessionInfoBarAutoDeliveryAction({ ...BASE_DELIVERY, gitHostProvider: 'gitlab' })
+    ).toEqual({
+      available: true,
+      active: false,
+    });
+    for (const provider of ['other', null, undefined] as const) {
       expect(
-        resolveSessionInfoBarAutoDeliveryToggle({ ...IDLE_REMOTE, hasExistingPr: true, prStatus })
-      ).toEqual(enabled);
-  });
-
-  it('hides the switch when there is nothing to deliver', () => {
-    expect(resolveSessionInfoBarAutoDeliveryToggle(IDLE_REMOTE)).toBeNull();
-    for (const prStatus of ['merged', 'closed'] as const)
-      expect(
-        resolveSessionInfoBarAutoDeliveryToggle({ ...IDLE_REMOTE, hasExistingPr: true, prStatus })
+        resolveSessionInfoBarAutoDeliveryAction({ ...BASE_DELIVERY, gitHostProvider: provider })
       ).toBeNull();
-  });
-
-  it('hides the switch for a repository Lody cannot observe through a hosted remote', () => {
+    }
     expect(
-      resolveSessionInfoBarAutoDeliveryToggle({
-        ...IDLE_REMOTE,
-        hasObservableRemote: false,
-        workspaceDirty: true,
-        workspaceUnpushed: true,
-      })
+      resolveSessionInfoBarAutoDeliveryAction({ ...BASE_DELIVERY, canShowRemoteActions: false })
     ).toBeNull();
   });
 
-  it('keeps an enabled switch visible as on even after the work it covers is published', () => {
+  it('derives offline active state from non-merged status and prefers encrypted-workspace over machine-unreachable', () => {
     expect(
-      resolveSessionInfoBarAutoDeliveryToggle({ ...IDLE_REMOTE, autoDeliveryOn: true })
-    ).toEqual({ checked: true, disabledReason: null });
-  });
-
-  it('can be turned on while the agent is busy, unlike agent-driven repository actions', () => {
-    const busyDirty = { ...BASE_INPUT, workspaceDirty: true, hasChanges: true, isAgentBusy: true };
-    expect(resolveSessionInfoBarGitHubActionIds(busyDirty)).toEqual([]);
-    // The toggle takes no busy input: delivery requests queue until the Session is idle.
-    expect(
-      resolveSessionInfoBarAutoDeliveryToggle({ ...IDLE_REMOTE, workspaceDirty: true })
-    ).toEqual({ checked: false, disabledReason: null });
-  });
-
-  it('disables the switch with a reason instead of hiding it', () => {
-    expect(
-      resolveSessionInfoBarAutoDeliveryToggle({
-        ...IDLE_REMOTE,
-        workspaceDirty: true,
+      resolveSessionInfoBarAutoDeliveryAction({
+        ...BASE_DELIVERY,
+        continuationAutoDeliver: null,
+        autoDeliveryStatusState: 'ci',
         isEncryptedWorkspace: true,
-        automationSettingsAvailable: false,
+        settingsUnavailable: true,
       })
-    ).toEqual({ checked: false, disabledReason: 'encrypted-workspace' });
+    ).toEqual({
+      available: false,
+      active: true,
+      disabledReason: 'encrypted-workspace',
+    });
     expect(
-      resolveSessionInfoBarAutoDeliveryToggle({
-        ...IDLE_REMOTE,
-        hasExistingPr: true,
-        prStatus: 'open',
-        automationSettingsAvailable: false,
+      resolveSessionInfoBarAutoDeliveryAction({
+        ...BASE_DELIVERY,
+        continuationAutoDeliver: null,
+        autoDeliveryStatusState: 'ci',
       })
-    ).toEqual({ checked: false, disabledReason: 'machine-unreachable' });
+    ).toEqual({
+      available: false,
+      active: true,
+      disabledReason: 'machine-unreachable',
+    });
     expect(
-      resolveSessionInfoBarAutoDeliveryToggle({
-        ...IDLE_REMOTE,
-        autoDeliveryOn: true,
-        automationSettingsAvailable: false,
+      resolveSessionInfoBarAutoDeliveryAction({
+        ...BASE_DELIVERY,
+        continuationAutoDeliver: null,
+        autoDeliveryStatusState: 'merged',
       })
-    ).toEqual({ checked: true, disabledReason: 'machine-unreachable' });
+    ).toEqual({
+      available: false,
+      active: false,
+      disabledReason: 'machine-unreachable',
+    });
   });
 });

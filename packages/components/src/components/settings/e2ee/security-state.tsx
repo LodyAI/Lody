@@ -167,7 +167,7 @@ export function E2eeSettingsIcon() {
   return <E2eeSettingsGlyph attention={attention} />;
 }
 
-/** True while a link join request waits for this manager; woken by push hints with 15 s fallback. */
+/** True while a link or email join request waits for this manager; woken by push hints with 15 s fallback. */
 export function useMemberJoinAttention(
   native: E2eeWorkspaceRuntime | undefined,
   workspaceId: string | null,
@@ -204,7 +204,8 @@ export function useMemberJoinAttention(
                 key,
                 attention: requests.items.some(
                   (request) =>
-                    request.source === 'link' && ['pending', 'admitting'].includes(request.state)
+                    (request.source === 'link' || request.source === 'email') &&
+                    ['pending', 'admitting'].includes(request.state)
                 ),
               });
           } catch {

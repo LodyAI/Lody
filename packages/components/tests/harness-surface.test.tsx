@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { initI18n } from '../src/i18n';
 import { MotionConfig } from 'framer-motion';
-import { act } from 'react';
+import { act, useSyncExternalStore } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getDefaultStore } from 'jotai';
@@ -12,6 +12,7 @@ import type {
   ProviderSetupTask,
   WorkspaceMcpServerMeta,
 } from '@lody/shared';
+import type { SorbetHostSettings, SorbetHostSettingsUpdate } from '@lody/shared/local-machine-rpc';
 
 import { __agentConfigs } from '../src/atoms/agents';
 import { LodyAgentSpotlightDialog } from '../src/components/feature-spotlight';
@@ -20,9 +21,16 @@ import {
   PermissionsPanel,
   PluginsPanel,
   ProvidersPanel,
+  ToolsPanel,
 } from '../src/components/harness/panels';
 import { Settings } from '../src/components/harness/settings';
-import { getHarness, harness, type HarnessState } from '../src/components/harness/store';
+import {
+  harness,
+  type CustomProvider,
+  type HostSettingsStatus,
+} from '../src/components/harness/store';
+import type { SorbetHostSettingsState, SorbetState } from '../src/components/harness/sorbet';
+import { HarnessToastHost, harnessToastManager } from '../src/components/harness/toast';
 import type { DeviceCapabilities } from '../src/components/harness/device-capabilities';
 
 // The machine bridge is mocked at the boundary the panel reads: the resolved
@@ -39,6 +47,7 @@ vi.mock('../src/components/harness/device-capabilities', () => ({
 /** Machines whose Agent store refuses a patch, and how; empty means every write lands. */
 const agentStore = vi.hoisted(() => ({
   refused: new Map<string, 'conflict' | 'not-found' | 'invalid' | 'unavailable'>(),
+  pendingGate: null as null | (() => Promise<void>),
 }));
 const machine = vi.hoisted(() => ({
   supportsEdit: true,
@@ -50,11 +59,90 @@ const machine = vi.hoisted(() => ({
   }>,
   hostPatches: [] as Array<Record<string, unknown>>,
 }));
+const mockSorbet = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  const initialSorbet = (): SorbetState => ({
+    status: 'ready',
+    mirroredAt: null,
+    credentials: {},
+    customs: [],
+    models: [],
+    authenticationMethods: [],
+    authenticationStatus: 'ready',
+  });
+  const initialHost = (): Omit<SorbetHostSettingsState, 'update' | 'retry'> => ({
+    settings: null,
+    supported: false,
+    status: 'unsupported',
+    feedbackSupported: false,
+    clearSupported: false,
+    localeSupported: false,
+    toolsSupported: false,
+    saving: false,
+  });
+  let sorbetState: SorbetState = initialSorbet();
+  let hostState = initialHost();
+  const notify = () => listeners.forEach((listener) => listener());
+  return {
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    getState: () => sorbetState,
+    getHostState: () => hostState,
+    reset: () => {
+      sorbetState = initialSorbet();
+      hostState = initialHost();
+      notify();
+    },
+    applyRemote: (patch: Partial<SorbetState>) => {
+      sorbetState = { ...sorbetState, ...patch };
+      notify();
+    },
+    applyAuthentication: (
+      authenticationMethods: SorbetState['authenticationMethods'],
+      authenticationStatus: SorbetState['authenticationStatus']
+    ) => {
+      sorbetState = { ...sorbetState, authenticationMethods, authenticationStatus };
+      notify();
+    },
+    applyHostSettings: (
+      settings: SorbetHostSettings | null,
+      supported: boolean,
+      options?: {
+        status?: HostSettingsStatus;
+        feedbackSupported?: boolean;
+        clearSupported?: boolean;
+        localeSupported?: boolean;
+        toolsSupported?: boolean;
+      }
+    ) => {
+      hostState = {
+        settings,
+        supported,
+        status: options?.status ?? (supported ? 'ready' : 'unsupported'),
+        feedbackSupported:
+          options?.feedbackSupported ?? (supported && settings?.harnessFeedback !== undefined),
+        clearSupported: options?.clearSupported ?? false,
+        localeSupported: options?.localeSupported ?? false,
+        toolsSupported: options?.toolsSupported ?? false,
+        saving: false,
+      };
+      notify();
+    },
+  };
+});
+
 vi.mock('../src/components/harness/sorbet', () => {
   const actions = {
+    disconnect: async () => {},
+    createEndpoint: async () => '',
+    checkEndpoint: async () => undefined,
+    reloadMethods: async () => {},
+    deleteEndpoint: async () => {},
     refresh: async (providerId?: string) => {
-      const state = getHarness();
-      harness.applyRemote({
+      const state = mockSorbet.getState();
+      mockSorbet.applyRemote({
         credentials: state.credentials,
         customs: state.customs,
         status: 'ready',
@@ -63,12 +151,13 @@ vi.mock('../src/components/harness/sorbet', () => {
         ),
       });
     },
+    syncStore: async () => {},
     updateEndpoint: async (
       providerId: string,
-      endpoint: Pick<HarnessState['customs'][number], 'name' | 'protocol' | 'baseUrl'>
+      endpoint: Pick<CustomProvider, 'name' | 'protocol' | 'baseUrl'>
     ) => {
-      const state = getHarness();
-      harness.applyRemote({
+      const state = mockSorbet.getState();
+      mockSorbet.applyRemote({
         credentials: state.credentials,
         models: state.models,
         status: 'ready',
@@ -77,21 +166,40 @@ vi.mock('../src/components/harness/sorbet', () => {
         ),
       });
     },
+    updateHostSettings: async (patch: SorbetHostSettingsUpdate) => {
+      machine.hostPatches.push(patch as Record<string, unknown>);
+    },
   };
   return {
     useSorbetTarget: () => null,
     useSorbetManagementTarget: () => null,
     useHarnessMachine: () => ({ machine: { id: 'machine-a' } }),
     supportsSorbetEndpointEdit: () => machine.supportsEdit,
-    sorbet: {
-      ...actions,
-      updateHostSettings: async (patch: Record<string, unknown>) => {
-        machine.hostPatches.push(patch);
-      },
-      refreshHostSettings: () => {},
+    useSorbetState: () =>
+      useSyncExternalStore(mockSorbet.subscribe, mockSorbet.getState, mockSorbet.getState),
+    useSorbetHostSettings: () => {
+      const state = useSyncExternalStore(
+        mockSorbet.subscribe,
+        mockSorbet.getHostState,
+        mockSorbet.getHostState
+      );
+      return {
+        ...state,
+        update: actions.updateHostSettings,
+        retry: () => {},
+      };
     },
-    captureSorbetActions: () => actions,
-    isCurrentSorbetActions: (value: unknown) => value === actions,
+    useSorbetActions: () => actions,
+    useSorbetPlugins: () => ({
+      scan: null,
+      supported: false,
+      status: 'unsupported' as const,
+      saving: false,
+      rescanning: false,
+      rescan: () => {},
+      updateConfig: async () => {},
+      configureEntry: async () => {},
+    }),
   };
 });
 
@@ -140,6 +248,9 @@ vi.mock('../src/atoms/agents', async () => {
     }),
     getAllAgentConfigAtom: atom((get) => get(__agentConfigs)),
     cmdPatchAgentConfigAtom: atom(null, async (get, set, input: AgentConfigPatchInput) => {
+      if (agentStore.pendingGate) {
+        await agentStore.pendingGate();
+      }
       const refused = agentStore.refused.get(input.config.machineId);
       if (refused) {
         const { MachineAgentError } = await import('../src/lib/machine-agent-control');
@@ -185,7 +296,11 @@ vi.mock('../src/components/harness/machines', async (importOriginal) => ({
     isLoading: false,
   }),
 }));
-const mcp = vi.hoisted(() => ({ servers: [] as WorkspaceMcpServerMeta[] }));
+const mcp = vi.hoisted(() => ({
+  servers: [] as WorkspaceMcpServerMeta[],
+  machineDefaults: new Map<string, Set<string>>(),
+  lastMachineId: null as string | null,
+}));
 vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
   useWorkspaceMcpCatalog: () => ({ servers: mcp.servers, synced: true }),
   useWorkspaceMcpCatalogActions: () => ({
@@ -194,6 +309,34 @@ vi.mock('../src/hooks/use-workspace-mcp-catalog', () => ({
     },
     remove: async () => {},
   }),
+}));
+vi.mock('../src/hooks/use-scoped-mcp-defaults', () => ({
+  useScopedMcpDefaults: (servers: readonly WorkspaceMcpServerMeta[], machineId: string | null) => {
+    mcp.lastMachineId = machineId;
+    const key = machineId ?? '__workspace__';
+    const current = mcp.machineDefaults.get(key);
+    const effective =
+      current !== undefined
+        ? [...current]
+        : servers.filter((server) => server.enabledByDefault === true).map((server) => server.id);
+    const effectiveSet = new Set(effective);
+    return {
+      machine: machineId ? deviceRows.rows.find((row) => row.id === machineId) : undefined,
+      status: 'ready' as const,
+      management: { kind: 'manage' as const },
+      canManage: true,
+      saving: false,
+      effectiveDefaultIds: effective,
+      isDefaultEnabled: (id: string) => effectiveSet.has(id),
+      setServerDefault: async (server: WorkspaceMcpServerMeta, enabled: boolean) => {
+        const next = new Set(effectiveSet);
+        if (enabled) next.add(server.id);
+        else next.delete(server.id);
+        mcp.machineDefaults.set(key, next);
+      },
+      syncMachineDefaultForServer: async () => {},
+    };
+  },
 }));
 
 const lodyAgent = (machineId: string): AgentConfigMeta =>
@@ -250,6 +393,7 @@ describe('harness models page', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    mockSorbet.reset();
     getDefaultStore().set(__agentConfigs, [lodyAgent('machine-a'), lodyAgent('machine-b')]);
     reprobed.length = 0;
     capabilities.current = { status: 'ready', models: [] };
@@ -259,13 +403,17 @@ describe('harness models page', () => {
   });
 
   afterEach(() => {
+    agentStore.pendingGate = null;
+    agentStore.refused.clear();
+    harnessToastManager.close();
+    vi.useRealTimers();
     act(() => root.unmount());
     container.remove();
   });
 
   const render = () =>
     act(async () => {
-      root.render(<ModelsPanel scope="profile" />);
+      root.render(<ModelsPanel />);
     });
 
   it('draws the Models page from the probe, not the catalogue', async () => {
@@ -371,7 +519,7 @@ describe('harness models page', () => {
     expect(defaultsOn('machine-a')?.configOptionValues).toEqual({ model: 'gateway/kimi-k2' });
   });
 
-  it('makes the picked model and effort what new conversations start with on every device', async () => {
+  it('makes the picked model and effort what new conversations start with on the selected device only', async () => {
     withCapabilities({
       status: 'ready',
       capability: sorbetEntry({}),
@@ -425,15 +573,14 @@ describe('harness models page', () => {
       ).click();
     });
 
-    for (const machineId of ['machine-a', 'machine-b']) {
-      expect(defaultsOn(machineId)).toEqual({
-        configOptionValues: { model: 'gateway/meridian-2' },
-        modelConfigOptionValues: {
-          'gateway/meridian-2': { thought_level: 'high' },
-        },
-      });
-    }
-    expect(new Set(reprobed)).toEqual(new Set(['machine-a', 'machine-b']));
+    expect(defaultsOn('machine-a')).toEqual({
+      configOptionValues: { model: 'gateway/meridian-2' },
+      modelConfigOptionValues: {
+        'gateway/meridian-2': { thought_level: 'high' },
+      },
+    });
+    expect(defaultsOn('machine-b')).toBeUndefined();
+    expect(reprobed).toEqual(['machine-a', 'machine-a']);
   });
 
   it('disables the subagent model picker on machines without host settings', async () => {
@@ -472,7 +619,7 @@ describe('harness models page', () => {
     // The selector's first segment is a vendor prefix (`opencode-go/…`), never
     // the provider: the endpoint is the provider, and its several vendors each
     // earn a sub-group so one gateway's catalogue stays navigable.
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {},
       customs: [
         {
@@ -522,7 +669,7 @@ describe('harness models page', () => {
   });
 
   it('keeps a single-vendor endpoint as one group under its own name', async () => {
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {},
       customs: [
         {
@@ -559,7 +706,7 @@ describe('harness models page', () => {
   });
 
   it('writes the stored child model by its real provider pair and clears back to the main model', async () => {
-    harness.applyHostSettings(
+    mockSorbet.applyHostSettings(
       {
         defaultChildModel: {
           providerId: 'endpoint-uuid',
@@ -607,7 +754,7 @@ describe('harness models page', () => {
   });
 
   it('writes a picked child model by its real provider pair, not the split selector', async () => {
-    harness.applyHostSettings({}, true, { status: 'ready', clearSupported: true });
+    mockSorbet.applyHostSettings({}, true, { status: 'ready', clearSupported: true });
     withCapabilities({
       status: 'ready',
       capability: sorbetEntry({}),
@@ -662,6 +809,138 @@ describe('harness models page', () => {
 
     expect(container.textContent).toContain('Connect a provider first');
   });
+
+  it('reports transient saves in the bottom-right harness toast instead of shifting the panel inline', async () => {
+    vi.useFakeTimers();
+    let release!: () => void;
+    agentStore.pendingGate = () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [{ id: 'anthropic/claude-fable-5', name: 'Claude Fable 5' }],
+      modelOption: {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'anthropic/claude-fable-5',
+        options: [],
+      },
+      effortOption: {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    });
+    await act(async () => {
+      root.render(
+        <HarnessToastHost>
+          <ModelsPanel />
+        </HarnessToastHost>
+      );
+    });
+
+    await act(async () => {
+      (
+        [...container.querySelectorAll('[role="radio"]')].find(
+          (el) => el.textContent === 'Low'
+        ) as HTMLElement
+      ).click();
+    });
+
+    // Never insert an inline "Saving…" banner inside the settings panel.
+    expect(container.textContent).not.toContain('Saving');
+    const loadingToast = document.body.querySelector('[data-type="loading"]');
+    expect(loadingToast).not.toBeNull();
+    expect(loadingToast?.textContent).toContain('Saving…');
+
+    // A loading toast stays visible until the write settles.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(document.body.querySelector('[data-type="loading"]')).not.toBeNull();
+
+    // Settling morphs the same toast in place to "Saved", then auto-dismisses.
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    const savedToast = document.body.querySelector('[data-type="success"]');
+    expect(savedToast).not.toBeNull();
+    expect(savedToast?.textContent).toContain('Saved');
+    expect(document.body.querySelector('[data-type="loading"]')).toBeNull();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(document.body.querySelector('[data-type="success"]')).toBeNull();
+  });
+
+  it('closes the saving toast instead of showing Saved when a write fails', async () => {
+    let release!: () => void;
+    agentStore.pendingGate = () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    agentStore.refused.set('machine-a', 'unavailable');
+    withCapabilities({
+      status: 'ready',
+      capability: sorbetEntry({}),
+      models: [{ id: 'anthropic/claude-fable-5', name: 'Claude Fable 5' }],
+      modelOption: {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'anthropic/claude-fable-5',
+        options: [],
+      },
+      effortOption: {
+        id: 'thought_level',
+        name: 'Thinking',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'high',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'high', name: 'High' },
+        ],
+      },
+    });
+    await act(async () => {
+      root.render(
+        <HarnessToastHost>
+          <ModelsPanel />
+        </HarnessToastHost>
+      );
+    });
+
+    await act(async () => {
+      (
+        [...container.querySelectorAll('[role="radio"]')].find(
+          (el) => el.textContent === 'Low'
+        ) as HTMLElement
+      ).click();
+    });
+    expect(document.body.querySelector('[data-type="loading"]')?.textContent).toContain('Saving…');
+
+    await act(async () => {
+      release();
+      await Promise.resolve();
+    });
+    expect(document.body.querySelector('[data-type="loading"]')).toBeNull();
+    expect(document.body.querySelector('[data-type="success"]')).toBeNull();
+    expect(container.textContent).toContain('Could not save this setting on MyMac.');
+  });
 });
 
 describe('harness providers page: custom endpoints', () => {
@@ -681,12 +960,13 @@ describe('harness providers page: custom endpoints', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    mockSorbet.reset();
     machine.supportsEdit = true;
     machine.discovered = [
       { selector: 'gateway/m-1', providerId: 'gateway', modelId: 'm-1', displayName: 'Meridian 1' },
       { selector: 'other/x', providerId: 'other', modelId: 'x', displayName: 'Other X' },
     ];
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {
         gateway: { provider: 'gateway', method: 'key', account: 'API key', addedAt: 0 },
       },
@@ -700,6 +980,10 @@ describe('harness providers page: custom endpoints', () => {
   });
 
   afterEach(() => {
+    agentStore.pendingGate = null;
+    agentStore.refused.clear();
+    harnessToastManager.close();
+    vi.useRealTimers();
     act(() => root.unmount());
     container.remove();
   });
@@ -740,14 +1024,14 @@ describe('harness providers page: custom endpoints', () => {
       (container.querySelector('form') as HTMLFormElement).requestSubmit();
     });
 
-    expect(getHarness().customs[0]?.name).toBe('Team Gateway');
+    expect(mockSorbet.getState().customs[0]?.name).toBe('Team Gateway');
     expect(container.textContent).toContain('Team Gateway');
     expect(container.querySelector('form')).toBeNull();
   });
 
   it('names the backend on the two OpenAI rows instead of their auth methods', async () => {
     act(() =>
-      harness.applyAuthentication(
+      mockSorbet.applyAuthentication(
         [
           {
             id: 'sorbet:openai:api_key',
@@ -811,9 +1095,12 @@ describe('harness permissions and plugins pages', () => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     window.localStorage.clear();
     harness.reset();
+    mockSorbet.reset();
     getDefaultStore().set(__agentConfigs, [lodyAgent('machine-a'), lodyAgent('machine-b')]);
     reprobed.length = 0;
     agentStore.refused.clear();
+    mcp.machineDefaults.clear();
+    mcp.lastMachineId = null;
     deviceRows.rows.length = 1;
     capabilities.current = {
       status: 'ready',
@@ -844,6 +1131,10 @@ describe('harness permissions and plugins pages', () => {
   });
 
   afterEach(() => {
+    agentStore.pendingGate = null;
+    agentStore.refused.clear();
+    harnessToastManager.close();
+    vi.useRealTimers();
     act(() => root.unmount());
     container.remove();
   });
@@ -853,9 +1144,9 @@ describe('harness permissions and plugins pages', () => {
       el.textContent?.includes(title)
     ) as HTMLButtonElement;
 
-  it('sets one device to full access without touching the others', async () => {
+  it('sets the selected device to full access without touching the others', async () => {
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
     expect(card('Full access').disabled).toBe(false);
@@ -874,36 +1165,54 @@ describe('harness permissions and plugins pages', () => {
       expect((chip as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it('names the device and the reason when a profile write misses one machine', async () => {
-    deviceRows.rows.push({
-      id: 'machine-b',
-      name: 'Travel Mac',
-      kind: 'laptop',
-      status: 'offline',
-      os: 'macOS',
-      host: 'Travel.local',
-      version: '0.76.0',
-    });
-    agentStore.refused.set('machine-b', 'unavailable');
+  it('optimistically selects Autonomy on frame 0 while the device write is in flight, and reverts if refused', async () => {
+    let releasePatch!: () => void;
+    agentStore.pendingGate = () =>
+      new Promise<void>((resolve) => {
+        releasePatch = resolve;
+      });
+    agentStore.refused.set('machine-a', 'unavailable');
+    try {
+      await act(async () => {
+        root.render(<PermissionsPanel />);
+      });
+      expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
+
+      await act(async () => {
+        card('Full access').click();
+      });
+      // Immediately reflects clicked card before the RPC completes.
+      expect(card('Full access').getAttribute('aria-checked')).toBe('true');
+      expect(card('Ask first').getAttribute('aria-checked')).toBe('false');
+
+      await act(async () => {
+        releasePatch();
+        await Promise.resolve();
+      });
+      // Reverts to the persisted value once the machine refuses the write.
+      expect(card('Ask first').getAttribute('aria-checked')).toBe('true');
+      expect(card('Full access').getAttribute('aria-checked')).toBe('false');
+    } finally {
+      agentStore.pendingGate = null;
+    }
+  });
+
+  it('names the selected device and the reason when a write fails and retries it', async () => {
+    agentStore.refused.set('machine-a', 'unavailable');
     await act(async () => {
-      root.render(<PermissionsPanel scope="profile" />);
+      root.render(<PermissionsPanel />);
     });
 
     await act(async () => {
       card('Full access').click();
     });
 
-    // The machine that answered keeps the setting; the notice names the one that did
-    // not and why, instead of a device count the reader cannot act on.
-    expect(defaultsOn('machine-a')).toEqual({
-      configOptionValues: { permission_mode: 'agent-full-access' },
-    });
+    expect(defaultsOn('machine-a')).toBeUndefined();
     expect(defaultsOn('machine-b')).toBeUndefined();
-    expect(container.textContent).toContain('Saved everywhere except Travel Mac.');
+    expect(container.textContent).toContain('Could not save this setting on MyMac.');
     expect(container.textContent).toContain('The machine did not answer.');
-    expect(reprobed).toEqual(['machine-a']);
+    expect(reprobed).toEqual([]);
 
-    // Retry reaches the device that missed it, not the one that already saved.
     agentStore.refused.clear();
     const retry = [...container.querySelectorAll('button')].find(
       (button) => button.textContent === 'Retry'
@@ -911,11 +1220,12 @@ describe('harness permissions and plugins pages', () => {
     await act(async () => {
       retry.click();
     });
-    expect(defaultsOn('machine-b')).toEqual({
+    expect(defaultsOn('machine-a')).toEqual({
       configOptionValues: { permission_mode: 'agent-full-access' },
     });
-    expect(reprobed).toEqual(['machine-a', 'machine-b']);
-    expect(container.textContent).not.toContain('Saved everywhere except');
+    expect(defaultsOn('machine-b')).toBeUndefined();
+    expect(reprobed).toEqual(['machine-a']);
+    expect(container.textContent).not.toContain('Could not save this setting on MyMac.');
   });
 
   it('still reads the internal full-access name runtimes before the rename stored', async () => {
@@ -928,7 +1238,7 @@ describe('harness permissions and plugins pages', () => {
       ...configs().slice(1),
     ]);
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Full access').getAttribute('aria-checked')).toBe('true');
   });
@@ -952,7 +1262,7 @@ describe('harness permissions and plugins pages', () => {
       }),
     };
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Automatic review').disabled).toBe(true);
     expect(card('Full access').disabled).toBe(false);
@@ -963,7 +1273,7 @@ describe('harness permissions and plugins pages', () => {
 
   it('does not show the sandbox-unavailable notice when all modes are offered or under an ask-only ceiling', async () => {
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(container.textContent).not.toContain('Sandbox unavailable');
 
@@ -982,7 +1292,7 @@ describe('harness permissions and plugins pages', () => {
       }),
     };
     await act(async () => {
-      root.render(<PermissionsPanel scope={{ device: 'machine-a' }} />);
+      root.render(<PermissionsPanel />);
     });
     expect(card('Automatic review').disabled).toBe(true);
     expect(card('Full access').disabled).toBe(true);
@@ -990,7 +1300,7 @@ describe('harness permissions and plugins pages', () => {
     expect(container.textContent).toContain('Not offered by this device’s agent.');
   });
 
-  it('attaches a workspace MCP server to new conversations by default', async () => {
+  it('attaches a workspace MCP server to new conversations on the selected device', async () => {
     mcp.servers = [
       {
         id: 'github' as WorkspaceMcpServerMeta['id'],
@@ -1005,18 +1315,31 @@ describe('harness permissions and plugins pages', () => {
     await act(async () => {
       root.render(<PluginsPanel />);
     });
+    expect(mcp.lastMachineId).toBe('machine-a');
+    expect(container.textContent).toContain('Attached to new conversations · MyMac');
     expect(container.textContent).toContain('Issues and pull requests');
     expect(container.textContent).not.toContain('Repo map');
 
     await act(async () => {
       (container.querySelector('[aria-label="Attach GitHub by default"]') as HTMLElement).click();
     });
-    expect(mcp.servers[0]?.enabledByDefault).toBe(true);
+    expect(mcp.machineDefaults.get('machine-a')?.has('github')).toBe(true);
+    expect(mcp.servers[0]?.enabledByDefault).toBe(false);
+  });
+
+  it('does not render an All devices scope switcher on models, plugins, or permissions tabs', async () => {
+    for (const page of ['models', 'plugins', 'permissions'] as const) {
+      await act(async () => {
+        root.render(<Settings stage="settings" page={page} onPage={() => {}} />);
+      });
+      expect(container.textContent).not.toContain('All devices');
+      expect(container.querySelector('[aria-label="Editing scope"]')).toBeNull();
+    }
   });
 
   it('localizes the Settings navigation and Providers surface in Chinese without leaking Sorbet codenames', async () => {
     await initI18n('zh_CN');
-    harness.applyAuthentication(
+    mockSorbet.applyAuthentication(
       [
         {
           id: 'sorbet:anthropic:oauth',
@@ -1029,7 +1352,7 @@ describe('harness permissions and plugins pages', () => {
       ],
       'ready'
     );
-    harness.applyRemote({
+    mockSorbet.applyRemote({
       credentials: {},
       customs: [],
       models: [],
@@ -1037,13 +1360,11 @@ describe('harness permissions and plugins pages', () => {
     });
 
     await act(async () => {
-      root.render(
-        <Settings stage="settings" page="providers" onPage={() => {}} onPair={() => {}} />
-      );
+      root.render(<Settings stage="settings" page="providers" onPage={() => {}} />);
     });
 
     const text = container.textContent ?? '';
-    for (const tab of ['服务商', '模型', '插件', '权限', '设备', '支持']) {
+    for (const tab of ['提供方', '模型', '插件', '权限', '设备', '支持']) {
       expect(text).toContain(tab);
     }
     expect(text).toContain('订阅账号');
@@ -1086,6 +1407,8 @@ describe('harness permissions and plugins pages', () => {
       modelsTab?.click();
     });
     expect(dialog?.textContent).toContain('主模型');
+    expect(dialog?.textContent).not.toContain('所有设备');
+    expect(dialog?.textContent).not.toContain('作用范围');
     expect(window.localStorage.getItem('lody-harness-v1')).toBeNull();
 
     const configureButton = Array.from(dialog?.querySelectorAll('button') ?? []).find(
@@ -1113,7 +1436,7 @@ describe('harness permissions and plugins pages', () => {
       ],
     };
     harness.select('machine-a');
-    harness.applyHostSettings(
+    mockSorbet.applyHostSettings(
       {
         approvalReviewer: { providerId: 'anthropic', modelId: 'claude-haiku-4-5' },
       },
@@ -1142,7 +1465,7 @@ describe('harness permissions and plugins pages', () => {
     });
 
     await act(async () => {
-      harness.applyHostSettings(
+      mockSorbet.applyHostSettings(
         {
           sandboxMode: 'workspace-write',
           network: {
@@ -1189,5 +1512,73 @@ describe('harness permissions and plugins pages', () => {
         allowedDomains: ['api.github.com', 'registry.npmjs.org'],
       },
     });
+  });
+
+  it('shows the tool execution policy and patches it without dropping other policy fields', async () => {
+    await initI18n('en');
+    machine.hostPatches.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyHostSettings(
+      {
+        tools: {
+          read: { maxLines: 123 },
+          edit: { mode: 'anchored', tagWidthBits: 24 },
+        },
+      },
+      true,
+      { toolsSupported: true }
+    );
+
+    await act(async () => {
+      root.render(<ToolsPanel />);
+    });
+
+    const text = container.textContent ?? '';
+    expect(text).toContain('Reading');
+    expect(text).toContain('Edit mode');
+    expect(text).toContain('Anchored');
+
+    const exact = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Exact text'
+    );
+    expect(exact).toBeDefined();
+    await act(async () => {
+      exact?.click();
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      tools: {
+        read: { maxLines: 123 },
+        edit: { mode: 'exact', tagWidthBits: 24 },
+      },
+    });
+
+    const seenLines = container.querySelector<HTMLButtonElement>(
+      '[role="switch"][aria-label="Seen-lines guard"]'
+    );
+    expect(seenLines).not.toBeNull();
+    await act(async () => {
+      seenLines?.click();
+    });
+    expect(machine.hostPatches.at(-1)).toEqual({
+      tools: {
+        read: { maxLines: 123 },
+        edit: { mode: 'anchored', tagWidthBits: 24, seenLines: { enabled: false } },
+      },
+    });
+  });
+
+  it('marks the tool policy unsupported on machines without Host settings v5', async () => {
+    await initI18n('en');
+    machine.hostPatches.length = 0;
+    harness.select('machine-a');
+    mockSorbet.applyHostSettings({}, true, { toolsSupported: false });
+
+    await act(async () => {
+      root.render(<ToolsPanel />);
+    });
+
+    expect(container.textContent).toContain('Not supported by Lody Agent yet');
+    const editMode = container.querySelector('[role="radiogroup"][aria-label="Edit mode"]');
+    expect(editMode?.getAttribute('aria-disabled')).toBe('true');
   });
 });

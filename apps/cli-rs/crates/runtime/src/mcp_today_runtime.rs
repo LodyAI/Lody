@@ -1,5 +1,21 @@
+#[path = "mcp_today_images.rs"]
+mod images;
 #[path = "mcp_today_mentions.rs"]
 mod mentions;
+#[path = "mcp_today_rich.rs"]
+mod rich;
+
+use self::images::{UploadImageArgs, fetch_image, inline_copy, save_image, upload_image};
+use self::rich::{
+    TodayWebContext, code_text, image_json, kind_str, read_node_block, read_node_image,
+    requested_code_lang, single_markdown_fragment, write_node_block, write_node_image,
+};
+use lody_core::today::{
+    TODAY_REDIRECTS_MAP, TodayImageRef, TodayNodeAddress, TodayNodeBlock, TodayParsedFragment,
+    TodayRedirectLookup, TodayTable, TodayTableEdit, edit_today_table, follow_today_redirects,
+    parse_today_markdown, parse_today_table, read_today_table, serialize_today_table,
+    today_node_markdown_lines,
+};
 
 use self::mentions::{
     TodayMentionResolver, TodayRichText, check_mentions_preserved, configure_today_text_styles,
@@ -24,6 +40,9 @@ const TODAY_DOC_PREFIX: &str = "today-";
 const DEFAULT_READ_DEPTH: usize = 3;
 const DEFAULT_READ_LIMIT: usize = 200;
 const DEFAULT_SEARCH_LIMIT: usize = 50;
+/// `getImage` replies carry the MCP inline image under this key; the MCP layer moves it
+/// into an image content block and drops it from the JSON.
+const TODAY_INLINE_IMAGE_KEY: &str = "inlineImage";
 
 fn map_loro_err(err: loro::LoroError) -> PortError {
     PortError::from_source(PortErrorKind::Internal, "today loro operation failed", err)
@@ -233,6 +252,7 @@ struct TargetRef {
 }
 
 fn parse_target_ref(
+    web: &TodayWebContext,
     raw: &str,
     workspace_id: &str,
     default_user_id: &str,
@@ -244,6 +264,33 @@ fn parse_target_ref(
             PortErrorKind::InvalidInput,
             "Node reference cannot be empty",
         ));
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let (link_ws, user_id, date, focus) = web.parse_web_ref(trimmed).ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Not a trusted Today link: {trimmed}"),
+            )
+        })?;
+        if link_ws != workspace_id {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                format!(
+                    "Today link targets workspace {link_ws}, which conflicts with {workspace_id}"
+                ),
+            ));
+        }
+        let node_id = focus.filter(|f| f != "day").ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::InvalidInput,
+                format!("Today link does not point to a specific node: {trimmed}"),
+            )
+        })?;
+        return Ok(TargetRef {
+            user_id,
+            date,
+            node_id,
+        });
     }
     if trimmed.contains("://") {
         let parsed = Url::parse(trimmed).map_err(|err| {
@@ -317,6 +364,195 @@ fn parse_target_ref(
         user_id: default_user_id.to_string(),
         date: default_date.to_string(),
         node_id: trimmed.to_string(),
+    })
+}
+
+/// One node opened on the page it lives on now (§2 redirects followed).
+struct OpenedTarget {
+    user_id: String,
+    date: String,
+    node_id: String,
+    tid: TreeID,
+    doc_id: String,
+    doc: LoroDoc,
+    moved: bool,
+}
+
+impl OpenedTarget {
+    fn link(&self, workspace_id: &str) -> String {
+        build_today_node_link(workspace_id, &self.user_id, &self.date, &self.node_id)
+    }
+
+    /// Adds `moved: true` to a reply when the node moved; the node's current link is the
+    /// reply's `node.link` (or `link` for `getImage`), as in the Node CLI.
+    fn mark_moved(&self, reply: &mut Value) {
+        if let (true, Some(map)) = (self.moved, reply.as_object_mut()) {
+            map.insert("moved".into(), json!(true));
+        }
+    }
+}
+
+fn node_exists(tree: &LoroTree, tid: TreeID) -> bool {
+    tree.contains(tid) && !tree.is_node_deleted(&tid).unwrap_or(true)
+}
+
+fn target_address(workspace_id: &WorkspaceId, target: &TargetRef) -> TodayNodeAddress {
+    TodayNodeAddress {
+        workspace_id: workspace_id.0.clone(),
+        user_id: target.user_id.clone(),
+        date: target.date.clone(),
+        node_id: target.node_id.clone(),
+    }
+}
+
+/// What the page of `at` says about it, opening (and caching) the page once.
+fn redirect_lookup(
+    runtime: &DaemonRuntime,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    pages: &mut HashMap<String, LoroDoc>,
+    at: &TodayNodeAddress,
+) -> PortResult<TodayRedirectLookup> {
+    let tid = parse_tree_id(&at.node_id)?;
+    let doc_id = today_doc_id(&at.user_id, &at.date);
+    if !pages.contains_key(&doc_id) {
+        let (doc, _) = open_today_doc(runtime, dp, workspace_id, &doc_id)?;
+        pages.insert(doc_id.clone(), doc);
+    }
+    let doc = &pages[&doc_id];
+    let redirect = match doc.get_map(TODAY_REDIRECTS_MAP).get(&at.node_id) {
+        Some(ValueOrContainer::Value(LoroValue::String(link))) => Some(link.to_string()),
+        _ => None,
+    };
+    Ok(TodayRedirectLookup {
+        exists: node_exists(&doc.get_tree(TODAY_OUTLINE_TREE), tid),
+        redirect,
+    })
+}
+
+/// Resolves the node references of one request through §2 redirects and remembers which
+/// moved, so the reply can report them. A reference that resolves nowhere is returned
+/// unchanged and fails where the operation looks the node up.
+struct RefResolver<'a> {
+    runtime: &'a DaemonRuntime,
+    dp: &'a Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &'a WorkspaceId,
+    pages: HashMap<String, LoroDoc>,
+    moved: Vec<(String, String)>,
+}
+
+impl<'a> RefResolver<'a> {
+    fn new(
+        runtime: &'a DaemonRuntime,
+        dp: &'a Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &'a WorkspaceId,
+    ) -> Self {
+        Self {
+            runtime,
+            dp,
+            workspace_id,
+            pages: HashMap::new(),
+            moved: Vec::new(),
+        }
+    }
+
+    fn resolve(&mut self, raw: &str, target: TargetRef) -> PortResult<TargetRef> {
+        let (runtime, dp, workspace_id) = (self.runtime, self.dp, self.workspace_id);
+        let pages = &mut self.pages;
+        let found = follow_today_redirects(target_address(workspace_id, &target), |at| {
+            redirect_lookup(runtime, dp, workspace_id, pages, at)
+        })?;
+        match found {
+            Some((at, true)) => {
+                self.moved.push((
+                    raw.to_string(),
+                    build_today_node_link(&workspace_id.0, &at.user_id, &at.date, &at.node_id),
+                ));
+                Ok(TargetRef {
+                    user_id: at.user_id,
+                    date: at.date,
+                    node_id: at.node_id,
+                })
+            }
+            _ => Ok(target),
+        }
+    }
+
+    /// Multi-ref reply shape (`add`, `todo`, `move`, `rm`): `movedRefs: [{ref, link}]` for
+    /// the refs that moved, in input order (`ref` verbatim, `link` the current address);
+    /// omitted when none moved.
+    fn annotate(&self, reply: &mut Value) {
+        let Some(map) = reply.as_object_mut().filter(|_| !self.moved.is_empty()) else {
+            return;
+        };
+        map.insert(
+            "movedRefs".into(),
+            Value::Array(
+                self.moved
+                    .iter()
+                    .map(|(raw, link)| json!({ "ref": raw, "link": link }))
+                    .collect(),
+            ),
+        );
+    }
+
+    /// Single-node reply shape (`read` with `under`, whose `link` is already the node's
+    /// current address): adds `moved: true`.
+    fn annotate_single(&self, reply: &mut Value) {
+        if let (false, Some(map)) = (self.moved.is_empty(), reply.as_object_mut()) {
+            map.insert("moved".into(), json!(true));
+        }
+    }
+}
+
+/// Fails when an anchor resolves to a different page than the one the request already
+/// targets; `add` anchors and `move` refs and anchors must all land on one page.
+fn require_same_page(target: &TargetRef, user_id: &str, date: &str) -> PortResult<()> {
+    if target.user_id != user_id || target.date != date {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!(
+                "Conflicting Today pages across references ({user_id}/{date} vs {}/{}).",
+                target.user_id, target.date
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Opens `target`'s page and follows cross-day redirects (at most 8 hops, same
+/// workspace, loops stop) to the node's current page.
+fn open_target(
+    runtime: &DaemonRuntime,
+    dp: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    target: TargetRef,
+) -> PortResult<OpenedTarget> {
+    let mut pages: HashMap<String, LoroDoc> = HashMap::new();
+    let found = follow_today_redirects(target_address(workspace_id, &target), |at| {
+        redirect_lookup(runtime, dp, workspace_id, &mut pages, at)
+    })?;
+    let Some((at, moved)) = found else {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!(
+                "Today node '{}' not found on {}",
+                target.node_id, target.date
+            ),
+        ));
+    };
+    let doc_id = today_doc_id(&at.user_id, &at.date);
+    let doc = pages
+        .remove(&doc_id)
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "Resolved Today page missing"))?;
+    Ok(OpenedTarget {
+        tid: parse_tree_id(&at.node_id)?,
+        user_id: at.user_id,
+        date: at.date,
+        node_id: at.node_id,
+        doc_id,
+        doc,
+        moved,
     })
 }
 
@@ -529,6 +765,10 @@ struct FlatNode {
     rich: TodayRichText,
     todo: Option<&'static str>,
     collapsed: bool,
+    block: Option<TodayNodeBlock>,
+    image: Option<TodayImageRef>,
+    /// Table nodes: the structured table (the GFM projection is derived from it).
+    table: Option<TodayTable>,
     child_count: usize,
     descendant_count: usize,
     ancestors: Vec<(String, TodayRichText)>,
@@ -571,13 +811,29 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
         let kids = collect_tree_children(tree, parent_id);
         for tid in kids {
             let id_str = tid.to_string();
-            let (rich, todo, collapsed) = match tree.get_meta(tid) {
-                Ok(meta) => (
-                    read_node_rich_text(&meta),
-                    read_node_todo(&meta),
-                    read_node_collapsed(&meta),
-                ),
-                Err(_) => (TodayRichText::default(), None, false),
+            let (rich, todo, collapsed, block, image, table) = match tree.get_meta(tid) {
+                Ok(meta) => {
+                    let block = read_node_block(&meta);
+                    let table = matches!(block, Some(TodayNodeBlock::Table))
+                        .then(|| read_today_table(&meta))
+                        .flatten();
+                    let rich = match &table {
+                        Some(table) => TodayRichText {
+                            text: serialize_today_table(table),
+                            mentions: Vec::new(),
+                        },
+                        None => read_node_rich_text(&meta),
+                    };
+                    (
+                        rich,
+                        read_node_todo(&meta).filter(|_| block.is_none()),
+                        read_node_collapsed(&meta),
+                        block,
+                        read_node_image(&meta),
+                        table,
+                    )
+                }
+                Err(_) => (TodayRichText::default(), None, false, None, None, None),
             };
             let direct_kids = collect_tree_children(tree, TreeParentId::Node(tid));
             let child_count = direct_kids.len();
@@ -590,6 +846,9 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
                 rich: rich.clone(),
                 todo,
                 collapsed,
+                block,
+                image,
+                table,
                 child_count,
                 descendant_count,
                 ancestors: ancestors.to_vec(),
@@ -606,7 +865,9 @@ fn flatten_tree(tree: &LoroTree, start_parent: Option<TreeID>) -> Vec<FlatNode> 
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn node_to_json(
+    web: &TodayWebContext,
     workspace_id: &str,
     user_id: &str,
     date: &str,
@@ -629,7 +890,20 @@ fn node_to_json(
             &node.id_str
         )),
     );
+    if let Some(url) = web.web_url(workspace_id, user_id, date, Some(&node.id_str)) {
+        obj.insert("webUrl".into(), json!(url));
+    }
     obj.insert("parentId".into(), json!(node.parent_str));
+    obj.insert("kind".into(), json!(kind_str(node.block.as_ref())));
+    if let Some(TodayNodeBlock::Code { lang }) = &node.block {
+        obj.insert("lang".into(), json!(lang));
+    }
+    if let Some(table) = &node.table {
+        obj.insert("table".into(), json!(table));
+    }
+    if let Some(image) = &node.image {
+        obj.insert("image".into(), image_json(image));
+    }
     obj.insert("depth".into(), json!(node.depth));
     if let Some(todo) = node.todo {
         obj.insert("todo".into(), json!(todo));
@@ -637,7 +911,7 @@ fn node_to_json(
     obj.insert("collapsed".into(), json!(node.collapsed));
     obj.insert("childCount".into(), json!(node.child_count));
     obj.insert("descendantCount".into(), json!(node.descendant_count));
-    obj.insert("text".into(), json!(resolver.render_rich_text(&node.rich)));
+    obj.insert("text".into(), json!(node_text(node, resolver)));
     obj.insert(
         "mentions".into(),
         Value::Array(resolver.resolve_mentions(&node.rich.mentions)),
@@ -645,7 +919,23 @@ fn node_to_json(
     Value::Object(obj)
 }
 
-fn render_markdown(nodes: &[FlatNode], resolver: &TodayMentionResolver) -> String {
+/// Code and table text is verbatim; text nodes render mentions as titles.
+fn node_text(node: &FlatNode, resolver: &TodayMentionResolver) -> String {
+    if node.block.is_some() {
+        node.rich.text.clone()
+    } else {
+        resolver.render_rich_text(&node.rich)
+    }
+}
+
+/// Indented Markdown list (contract §5 export): code as fences (`math` as `$$`) and
+/// tables as GFM, written alone at the node's indent; images as `![alt](url)` with the
+/// node's https address (or `lody://` link).
+fn render_markdown(
+    nodes: &[FlatNode],
+    resolver: &TodayMentionResolver,
+    image_url: &dyn Fn(&FlatNode) -> String,
+) -> String {
     let mut lines = Vec::with_capacity(nodes.len());
     for node in nodes {
         let indent = "  ".repeat(node.depth);
@@ -654,9 +944,27 @@ fn render_markdown(nodes: &[FlatNode], resolver: &TodayMentionResolver) -> Strin
             Some("done") => "- [x] ",
             _ => "- ",
         };
-        let rendered = resolver.render_rich_text(&node.rich);
-        let escaped = rendered.replace('\n', &format!("\n{indent}  "));
-        lines.push(format!("{indent}{prefix}{escaped}"));
+        let url = image_url(node);
+        let url_of = |_: &TodayImageRef| url.clone();
+        let body = today_node_markdown_lines(
+            &node_text(node, resolver),
+            node.block.as_ref(),
+            node.image.as_ref(),
+            Some(&url_of),
+        );
+        if node.block.is_some() {
+            // A code or table node is its block alone at the node's indent (§5).
+            lines.extend(body.iter().map(|line| format!("{indent}{line}")));
+            continue;
+        }
+        let mut body = body.iter();
+        lines.push(format!(
+            "{indent}{prefix}{}",
+            body.next().map_or("", String::as_str)
+        ));
+        for extra in body {
+            lines.push(format!("{indent}  {extra}"));
+        }
     }
     lines.join("\n")
 }
@@ -711,6 +1019,7 @@ pub(crate) fn handle_today_read(
 ) -> PortResult<Value> {
     let dp = require_dp(runtime)?;
     let caller_uid = prepare_today(runtime, caller, workspace_id)?;
+    let web = TodayWebContext::load(runtime, workspace_id);
     let obj = args.as_object();
     let time_zone = obj
         .and_then(|m| m.get("timeZone"))
@@ -729,9 +1038,13 @@ pub(crate) fn handle_today_read(
                 &caller_uid,
             )?;
             let mut date = default_date;
+            let mut refs = RefResolver::new(runtime, &dp, workspace_id);
             let under_tid = match obj.and_then(|m| m.get("under")).and_then(Value::as_str) {
                 Some(raw_under) => {
-                    let target = parse_target_ref(raw_under, &workspace_id.0, &user_id, &date)?;
+                    let target = refs.resolve(
+                        raw_under,
+                        parse_target_ref(&web, raw_under, &workspace_id.0, &user_id, &date)?,
+                    )?;
                     user_id = target.user_id;
                     date = target.date;
                     Some(parse_tree_id(&target.node_id)?)
@@ -750,7 +1063,12 @@ pub(crate) fn handle_today_read(
                 .unwrap_or(DEFAULT_READ_LIMIT);
 
             let doc_id = today_doc_id(&user_id, &date);
-            let link = build_today_page_link(&workspace_id.0, &user_id, &date);
+            let link = match under_tid {
+                Some(under) => {
+                    build_today_node_link(&workspace_id.0, &user_id, &date, &under.to_string())
+                }
+                None => build_today_page_link(&workspace_id.0, &user_id, &date),
+            };
             let (doc, exists) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
             let tree = doc.get_tree(TODAY_OUTLINE_TREE);
             if let Some(under) = under_tid
@@ -772,13 +1090,29 @@ pub(crate) fn handle_today_read(
             let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
             let resolver =
                 TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
-            let markdown = render_markdown(&bounded, &resolver);
+            let image_url = |node: &FlatNode| {
+                web.web_url(&workspace_id.0, &user_id, &date, Some(&node.id_str))
+                    .unwrap_or_else(|| {
+                        build_today_node_link(&workspace_id.0, &user_id, &date, &node.id_str)
+                    })
+            };
+            let markdown = render_markdown(&bounded, &resolver, &image_url);
             let nodes_json: Vec<Value> = bounded
                 .iter()
-                .map(|n| node_to_json(&workspace_id.0, &user_id, &date, &doc_id, n, &resolver))
+                .map(|n| {
+                    node_to_json(
+                        &web,
+                        &workspace_id.0,
+                        &user_id,
+                        &date,
+                        &doc_id,
+                        n,
+                        &resolver,
+                    )
+                })
                 .collect();
 
-            Ok(json!({
+            let mut reply = json!({
                 "workspaceId": workspace_id.0,
                 "userId": user_id,
                 "date": date,
@@ -791,7 +1125,9 @@ pub(crate) fn handle_today_read(
                 "truncated": truncated,
                 "nodes": nodes_json,
                 "markdown": markdown,
-            }))
+            });
+            refs.annotate_single(&mut reply);
+            Ok(reply)
         }
         "list" => {
             let all_members = obj
@@ -926,8 +1262,15 @@ pub(crate) fn handle_today_read(
                         truncated = true;
                         break;
                     }
-                    let mut val =
-                        node_to_json(&workspace_id.0, &uid, &date, &doc_id, &node, &resolver);
+                    let mut val = node_to_json(
+                        &web,
+                        &workspace_id.0,
+                        &uid,
+                        &date,
+                        &doc_id,
+                        &node,
+                        &resolver,
+                    );
                     if let Some(map) = val.as_object_mut() {
                         let ancestors_json: Vec<Value> = node
                             .ancestors
@@ -952,6 +1295,57 @@ pub(crate) fn handle_today_read(
                 "truncated": truncated,
                 "timeZone": time_zone,
             }))
+        }
+        "getImage" => {
+            let raw_ref = obj
+                .and_then(|m| m.get("target"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "target is required"))?;
+            let default_user = resolve_member_id(
+                obj.and_then(|m| m.get("member")).and_then(Value::as_str),
+                &caller_uid,
+            )?;
+            let default_date = format_ymd(resolve_date_input(
+                runtime,
+                obj.and_then(|m| m.get("date")).and_then(Value::as_str),
+                Some(time_zone),
+            )?);
+            let target =
+                parse_target_ref(&web, raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let opened = open_target(runtime, &dp, workspace_id, target)?;
+            let tree = opened.doc.get_tree(TODAY_OUTLINE_TREE);
+            let image = read_node_image(&tree.get_meta(opened.tid).map_err(map_loro_err)?)
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::NotFound,
+                        format!(
+                            "Node {} on {}/{} has no image.",
+                            opened.node_id, opened.user_id, opened.date
+                        ),
+                    )
+                })?;
+            let (bytes, store_file) = fetch_image(runtime, workspace_id, &image)?;
+            let inline = inline_copy(&image, &bytes);
+            let path = save_image(
+                &image,
+                &bytes,
+                store_file,
+                obj.and_then(|m| m.get("out")).and_then(Value::as_str),
+            )?;
+            let mut reply = json!({
+                "link": opened.link(&workspace_id.0),
+                "path": path.to_string_lossy(),
+                "image": image_json(&image),
+                "bytes": bytes.len(),
+            });
+            opened.mark_moved(&mut reply);
+            if let (Some((mime, data)), Some(map)) = (inline, reply.as_object_mut()) {
+                map.insert(
+                    TODAY_INLINE_IMAGE_KEY.into(),
+                    json!({ "mimeType": mime, "data": BASE64.encode(data) }),
+                );
+            }
+            Ok(reply)
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,
@@ -1066,6 +1460,85 @@ fn create_node_with_content(
     Ok(tid)
 }
 
+/// Creates one parsed Markdown fragment and its children (pre-order ids into `created`).
+/// A table fragment becomes a structured table.
+fn create_parsed_fragment(
+    tree: &LoroTree,
+    parent: TreeParentId,
+    index: usize,
+    fragment: &TodayParsedFragment,
+    workspace_id: &str,
+    created: &mut Vec<TreeID>,
+) -> PortResult<TreeID> {
+    if matches!(fragment.block, Some(TodayNodeBlock::Table)) {
+        let table = parse_today_table(&fragment.text)
+            .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "Invalid Markdown table"))?;
+        let tid = tree.create_at(parent, index).map_err(map_loro_err)?;
+        write_table_node(&tree.get_meta(tid).map_err(map_loro_err)?, table)?;
+        created.push(tid);
+        return Ok(tid);
+    }
+    let code = matches!(fragment.block, Some(TodayNodeBlock::Code { .. }));
+    let rich = if fragment.block.is_some() {
+        TodayRichText {
+            text: fragment.text.clone(),
+            mentions: Vec::new(),
+        }
+    } else {
+        hydrate_today_text(&fragment.text, workspace_id)
+    };
+    let todo = fragment.todo.filter(|_| !code).map(|todo| todo.as_str());
+    let tid = create_node_with_content(tree, parent, index, &rich, todo)?;
+    if code {
+        write_node_block(
+            &tree.get_meta(tid).map_err(map_loro_err)?,
+            fragment.block.as_ref(),
+        )?;
+    }
+    created.push(tid);
+    for (child_index, child) in fragment.children.iter().enumerate() {
+        create_parsed_fragment(
+            tree,
+            TreeParentId::Node(tid),
+            child_index,
+            child,
+            workspace_id,
+            created,
+        )?;
+    }
+    Ok(tid)
+}
+
+/// The JSON of a node just written on its resolved page.
+fn updated_node_json(
+    web: &TodayWebContext,
+    workspace_id: &WorkspaceId,
+    opened: &OpenedTarget,
+    resolver: &TodayMentionResolver,
+) -> PortResult<Value> {
+    let tree = opened.doc.get_tree(TODAY_OUTLINE_TREE);
+    let node = flatten_tree(&tree, None)
+        .into_iter()
+        .find(|n| n.id == opened.tid)
+        .ok_or_else(|| PortError::new(PortErrorKind::Internal, "Updated node missing"))?;
+    Ok(node_to_json(
+        web,
+        &workspace_id.0,
+        &opened.user_id,
+        &opened.date,
+        &opened.doc_id,
+        &node,
+        resolver,
+    ))
+}
+
+/// Makes a node a structured table holding `table` (its `text` becomes the projection).
+fn write_table_node(meta: &LoroMap, table: TodayTable) -> PortResult<()> {
+    write_node_block(meta, Some(&TodayNodeBlock::Table))?;
+    edit_today_table(meta, &TodayTableEdit::Replace(table))?;
+    Ok(())
+}
+
 fn is_descendant_of(tree: &LoroTree, candidate: TreeID, ancestor: TreeID) -> bool {
     let mut cur = tree.parent(candidate);
     while let Some(TreeParentId::Node(p)) = cur {
@@ -1105,6 +1578,7 @@ pub(crate) fn handle_today_edit(
         Some(time_zone),
     )?);
     let default_user = resolve_member_id(obj.get("member").and_then(Value::as_str), &caller_uid)?;
+    let web = TodayWebContext::load(runtime, workspace_id);
 
     match action {
         "add" => {
@@ -1112,15 +1586,29 @@ pub(crate) fn handle_today_edit(
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "text is required"))?;
+            let is_markdown = obj
+                .get("markdown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let code_lang = requested_code_lang(obj, None)?;
             let top = obj.get("top").and_then(Value::as_bool).unwrap_or(false);
             let is_todo = obj.get("todo").and_then(Value::as_bool).unwrap_or(false);
             let is_outline = obj.get("outline").and_then(Value::as_bool).unwrap_or(false);
 
             let mut user_id = default_user;
             let mut date = default_date;
+            let mut refs = RefResolver::new(runtime, &dp, workspace_id);
+            let mut anchored = false;
             let under_tid = match obj.get("under").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    let t = refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
+                    )?;
+                    if anchored {
+                        require_same_page(&t, &user_id, &date)?;
+                    }
+                    anchored = true;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1129,7 +1617,14 @@ pub(crate) fn handle_today_edit(
             };
             let before_tid = match obj.get("before").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    let t = refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
+                    )?;
+                    if anchored {
+                        require_same_page(&t, &user_id, &date)?;
+                    }
+                    anchored = true;
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1138,7 +1633,13 @@ pub(crate) fn handle_today_edit(
             };
             let after_tid = match obj.get("after").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &user_id, &date)?;
+                    let t = refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &user_id, &date)?,
+                    )?;
+                    if anchored {
+                        require_same_page(&t, &user_id, &date)?;
+                    }
                     user_id = t.user_id;
                     date = t.date;
                     Some(parse_tree_id(&t.node_id)?)
@@ -1155,7 +1656,59 @@ pub(crate) fn handle_today_edit(
             let mut created_ids = Vec::new();
             let mut created_links = Vec::new();
 
-            if is_outline {
+            if is_markdown {
+                let mut fragments = parse_today_markdown(text);
+                if fragments.is_empty() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "Input Markdown is empty.",
+                    ));
+                }
+                if is_todo {
+                    for fragment in &mut fragments {
+                        if fragment.todo.is_none() && fragment.block.is_none() {
+                            fragment.todo = Some(lody_core::today::TodayTodoState::Todo);
+                        }
+                    }
+                }
+                let mut created = Vec::new();
+                for fragment in &fragments {
+                    create_parsed_fragment(
+                        &tree,
+                        base_parent,
+                        base_idx,
+                        fragment,
+                        &workspace_id.0,
+                        &mut created,
+                    )?;
+                    base_idx += 1;
+                }
+                for tid in created {
+                    let id_str = tid.to_string();
+                    created_links.push(build_today_node_link(
+                        &workspace_id.0,
+                        &user_id,
+                        &date,
+                        &id_str,
+                    ));
+                    created_ids.push(id_str);
+                }
+            } else if let Some(lang) = code_lang {
+                let tid =
+                    create_node_with_content(&tree, base_parent, base_idx, &code_text(text), None)?;
+                write_node_block(
+                    &tree.get_meta(tid).map_err(map_loro_err)?,
+                    Some(&TodayNodeBlock::Code { lang }),
+                )?;
+                let id_str = tid.to_string();
+                created_links.push(build_today_node_link(
+                    &workspace_id.0,
+                    &user_id,
+                    &date,
+                    &id_str,
+                ));
+                created_ids.push(id_str);
+            } else if is_outline {
                 let items = parse_outline_lines(text, is_todo);
                 if items.is_empty() {
                     return Err(PortError::new(
@@ -1211,7 +1764,7 @@ pub(crate) fn handle_today_edit(
             }
 
             persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
-            Ok(json!({
+            let mut reply = json!({
                 "workspaceId": workspace_id.0,
                 "userId": user_id,
                 "date": date,
@@ -1220,7 +1773,9 @@ pub(crate) fn handle_today_edit(
                 "createdIds": created_ids,
                 "createdLinks": created_links,
                 "sync": sync,
-            }))
+            });
+            refs.annotate(&mut reply);
+            Ok(reply)
         }
         "edit" => {
             let raw_ref = obj
@@ -1231,31 +1786,35 @@ pub(crate) fn handle_today_edit(
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "text is required"))?;
+            let is_markdown = obj
+                .get("markdown")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let expect_text = obj.get("expectText").and_then(Value::as_str);
             let allow_drop = obj
                 .get("allowDropMentions")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let target = parse_target_ref(raw_ref, &workspace_id.0, &default_user, &default_date)?;
-            let tid = parse_tree_id(&target.node_id)?;
-            let doc_id = today_doc_id(&target.user_id, &target.date);
-            let (doc, _) = open_today_doc(runtime, &dp, workspace_id, &doc_id)?;
-            let tree = doc.get_tree(TODAY_OUTLINE_TREE);
-            if !tree.contains(tid) {
-                return Err(PortError::new(
-                    PortErrorKind::NotFound,
-                    format!(
-                        "Today node '{}' not found on {}",
-                        target.node_id, target.date
-                    ),
-                ));
-            }
+            let target =
+                parse_target_ref(&web, raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let opened = open_target(runtime, &dp, workspace_id, target)?;
+            let tree = opened.doc.get_tree(TODAY_OUTLINE_TREE);
+            let tid = opened.tid;
             let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
             let resolver =
                 TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
             let meta = tree.get_meta(tid).map_err(map_loro_err)?;
-            let existing_rich = read_node_rich_text(&meta);
+            let existing_block = read_node_block(&meta);
+            let existing_rich = match existing_block {
+                Some(TodayNodeBlock::Table) => TodayRichText {
+                    text: read_today_table(&meta)
+                        .map(|table| serialize_today_table(&table))
+                        .unwrap_or_default(),
+                    mentions: Vec::new(),
+                },
+                _ => read_node_rich_text(&meta),
+            };
             if let Some(expected) = expect_text {
                 let rendered_existing = resolver.render_rich_text(&existing_rich);
                 if rendered_existing != expected && existing_rich.text != expected {
@@ -1265,21 +1824,210 @@ pub(crate) fn handle_today_edit(
                     ));
                 }
             }
-            let next_rich = hydrate_today_text(new_text, &workspace_id.0);
+            let requested_kind = obj.get("kind").and_then(Value::as_str);
+            let (next_block, next_rich) = if is_markdown {
+                let fragment = single_markdown_fragment(new_text)?;
+                match fragment.block {
+                    Some(block) => (
+                        Some(block),
+                        TodayRichText {
+                            text: fragment.text,
+                            mentions: Vec::new(),
+                        },
+                    ),
+                    None => (None, hydrate_today_text(&fragment.text, &workspace_id.0)),
+                }
+            } else if matches!(existing_block, Some(TodayNodeBlock::Table))
+                && requested_kind.is_none()
+            {
+                // `edit` of a table node with a GFM table is a replace (ids kept by position).
+                if parse_today_table(new_text).is_none() {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "This node is a table: text must be a GFM table (header, delimiter row, rows), or pass kind \"text\" or \"code\" to convert it; use the cell action for one cell.",
+                    ));
+                }
+                (
+                    Some(TodayNodeBlock::Table),
+                    TodayRichText {
+                        text: new_text.to_string(),
+                        mentions: Vec::new(),
+                    },
+                )
+            } else {
+                let existing_lang = match &existing_block {
+                    Some(TodayNodeBlock::Code { lang }) => Some(lang.as_str()),
+                    _ => None,
+                };
+                match requested_code_lang(obj, existing_lang)? {
+                    Some(lang) => (Some(TodayNodeBlock::Code { lang }), code_text(new_text)),
+                    None => (None, hydrate_today_text(new_text, &workspace_id.0)),
+                }
+            };
             check_mentions_preserved(&existing_rich.mentions, &next_rich.mentions, allow_drop)?;
-            write_node_rich_text(&meta, &next_rich)?;
-            persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
-
-            let updated_flat = flatten_tree(&tree, None)
-                .into_iter()
-                .find(|n| n.id == tid)
-                .ok_or_else(|| {
-                    PortError::new(PortErrorKind::Internal, "Updated node missing after edit")
+            if matches!(next_block, Some(TodayNodeBlock::Table)) {
+                let table = parse_today_table(&next_rich.text).ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "Invalid Markdown table")
                 })?;
-            Ok(json!({
-                "node": node_to_json(&workspace_id.0, &target.user_id, &target.date, &doc_id, &updated_flat, &resolver),
+                write_table_node(&meta, table)?;
+            } else {
+                write_node_block(&meta, next_block.as_ref())?;
+                write_node_rich_text(&meta, &next_rich)?;
+            }
+            persist_today_doc(
+                runtime,
+                &dp,
+                workspace_id,
+                &opened.doc_id,
+                &opened.doc,
+                &mut sync,
+            )?;
+            let mut reply = json!({
+                "node": updated_node_json(&web, workspace_id, &opened, &resolver)?,
                 "sync": sync,
-            }))
+            });
+            opened.mark_moved(&mut reply);
+            Ok(reply)
+        }
+        "cell" => {
+            let raw_ref = obj
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "target is required"))?;
+            let index = |key: &str| {
+                obj.get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| {
+                        PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!("{key} must be a non-negative integer"),
+                        )
+                    })
+            };
+            let (row, col) = (index("row")?, index("col")?);
+            let value = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "text is required"))?;
+            let target =
+                parse_target_ref(&web, raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let opened = open_target(runtime, &dp, workspace_id, target)?;
+            let tree = opened.doc.get_tree(TODAY_OUTLINE_TREE);
+            let meta = tree.get_meta(opened.tid).map_err(map_loro_err)?;
+            let table = matches!(read_node_block(&meta), Some(TodayNodeBlock::Table))
+                .then(|| read_today_table(&meta))
+                .flatten()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("Today node '{}' is not a table", opened.node_id),
+                    )
+                })?;
+            if row > table.rows.len() || col >= table.header.len() {
+                return Err(PortError::new(
+                    PortErrorKind::InvalidInput,
+                    format!(
+                        "Cell ({row}, {col}) is outside the table: rows 0..={} (0 = header), columns 0..{}",
+                        table.rows.len(),
+                        table.header.len()
+                    ),
+                ));
+            }
+            edit_today_table(
+                &meta,
+                &TodayTableEdit::Cell {
+                    row,
+                    col,
+                    value: value.replace("\r\n", "\n").replace('\r', "\n"),
+                },
+            )?;
+            persist_today_doc(
+                runtime,
+                &dp,
+                workspace_id,
+                &opened.doc_id,
+                &opened.doc,
+                &mut sync,
+            )?;
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let mut reply = json!({
+                "node": updated_node_json(&web, workspace_id, &opened, &resolver)?,
+                "sync": sync,
+            });
+            opened.mark_moved(&mut reply);
+            Ok(reply)
+        }
+        "uploadImage" | "removeImage" | "editImage" => {
+            let raw_ref = obj
+                .get("target")
+                .and_then(Value::as_str)
+                .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "target is required"))?;
+            let target =
+                parse_target_ref(&web, raw_ref, &workspace_id.0, &default_user, &default_date)?;
+            let opened = open_target(runtime, &dp, workspace_id, target)?;
+            let tree = opened.doc.get_tree(TODAY_OUTLINE_TREE);
+            let meta = tree.get_meta(opened.tid).map_err(map_loro_err)?;
+            let mut removed = None;
+            if action == "uploadImage" {
+                let image = upload_image(
+                    runtime,
+                    workspace_id,
+                    &web,
+                    &UploadImageArgs {
+                        path: obj.get("path").and_then(Value::as_str),
+                        url: obj.get("url").and_then(Value::as_str),
+                        alt: obj.get("alt").and_then(Value::as_str),
+                        display_width: obj.get("displayWidth").and_then(Value::as_f64),
+                    },
+                )?;
+                write_node_image(&meta, Some(&image))?;
+            } else if action == "editImage" {
+                let mut image = read_node_image(&meta).ok_or_else(|| {
+                    PortError::new(PortErrorKind::InvalidInput, "The node has no image")
+                })?;
+                if let Some(alt) = obj.get("alt").and_then(Value::as_str) {
+                    image.alt = Some(alt.trim().to_string()).filter(|alt| !alt.is_empty());
+                }
+                // Width only, aspect locked, as the editors resize: a free height goes with it.
+                match obj.get("displayWidth") {
+                    Some(Value::Null) => {
+                        image.display_width = None;
+                        image.display_height = None;
+                    }
+                    Some(width) => {
+                        image.display_width = width.as_f64();
+                        image.display_height = None;
+                    }
+                    None => {}
+                }
+                write_node_image(&meta, Some(&image))?;
+            } else {
+                removed = Some(read_node_image(&meta).is_some());
+                write_node_image(&meta, None)?;
+            }
+            persist_today_doc(
+                runtime,
+                &dp,
+                workspace_id,
+                &opened.doc_id,
+                &opened.doc,
+                &mut sync,
+            )?;
+            let now_ms = runtime.deps.clock.now_epoch_ms().as_i64();
+            let resolver =
+                TodayMentionResolver::load(dp.as_ref(), workspace_id, &caller_uid, now_ms)?;
+            let mut result = json!({
+                "node": updated_node_json(&web, workspace_id, &opened, &resolver)?,
+                "sync": sync,
+            });
+            if let (Some(removed), Some(map)) = (removed, result.as_object_mut()) {
+                map.insert("removed".into(), json!(removed));
+            }
+            opened.mark_moved(&mut result);
+            Ok(result)
         }
         "todo" => {
             let refs = obj
@@ -1290,11 +2038,15 @@ pub(crate) fn handle_today_edit(
 
             let mut by_page: BTreeMap<(String, String), Vec<TreeID>> = BTreeMap::new();
             let mut order: Vec<(String, String, TreeID)> = Vec::new();
+            let mut resolver_refs = RefResolver::new(runtime, &dp, workspace_id);
             for entry in refs {
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                let target = parse_target_ref(raw, &workspace_id.0, &default_user, &default_date)?;
+                let target = resolver_refs.resolve(
+                    raw,
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?,
+                )?;
                 let tid = parse_tree_id(&target.node_id)?;
                 by_page
                     .entry((target.user_id.clone(), target.date.clone()))
@@ -1319,6 +2071,14 @@ pub(crate) fn handle_today_edit(
                         ));
                     }
                     let meta = tree.get_meta(tid).map_err(map_loro_err)?;
+                    if read_node_block(&meta).is_some() {
+                        return Err(PortError::new(
+                            PortErrorKind::InvalidInput,
+                            format!(
+                                "Today node '{tid}' is a code or table block and has no to-do state"
+                            ),
+                        ));
+                    }
                     let current = read_node_todo(&meta);
                     let next = match mode {
                         "open" => Some("todo"),
@@ -1345,7 +2105,15 @@ pub(crate) fn handle_today_edit(
                     if let Some(node) = flat.iter().find(|n| n.id == tid) {
                         updated_map.insert(
                             (uid.clone(), date.clone(), tid),
-                            node_to_json(&workspace_id.0, &uid, &date, &doc_id, node, &resolver),
+                            node_to_json(
+                                &web,
+                                &workspace_id.0,
+                                &uid,
+                                &date,
+                                &doc_id,
+                                node,
+                                &resolver,
+                            ),
                         );
                     }
                 }
@@ -1355,10 +2123,12 @@ pub(crate) fn handle_today_edit(
                 .into_iter()
                 .filter_map(|k| updated_map.get(&k).cloned())
                 .collect();
-            Ok(json!({
+            let mut reply = json!({
                 "updated": updated,
                 "sync": sync,
-            }))
+            });
+            resolver_refs.annotate(&mut reply);
+            Ok(reply)
         }
         "move" => {
             let refs = obj
@@ -1366,16 +2136,14 @@ pub(crate) fn handle_today_edit(
                 .and_then(Value::as_array)
                 .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "refs is required"))?;
             let mut targets = Vec::with_capacity(refs.len());
+            let mut resolver_refs = RefResolver::new(runtime, &dp, workspace_id);
             for entry in refs {
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                targets.push(parse_target_ref(
-                    raw,
-                    &workspace_id.0,
-                    &default_user,
-                    &default_date,
-                )?);
+                let target =
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?;
+                targets.push(resolver_refs.resolve(raw, target)?);
             }
             let first = targets.first().ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "refs cannot be empty")
@@ -1425,7 +2193,10 @@ pub(crate) fn handle_today_edit(
             let under_opt = match obj.get("under").and_then(Value::as_str) {
                 Some("root") => Some(TreeParentId::Root),
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = resolver_refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
+                    )?;
                     if t.user_id != page_user || t.date != page_date {
                         return Err(PortError::new(
                             PortErrorKind::InvalidInput,
@@ -1445,14 +2216,22 @@ pub(crate) fn handle_today_edit(
             };
             let before_tid = match obj.get("before").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = resolver_refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
+                    )?;
+                    require_same_page(&t, &page_user, &page_date)?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,
             };
             let after_tid = match obj.get("after").and_then(Value::as_str) {
                 Some(r) => {
-                    let t = parse_target_ref(r, &workspace_id.0, &page_user, &page_date)?;
+                    let t = resolver_refs.resolve(
+                        r,
+                        parse_target_ref(&web, r, &workspace_id.0, &page_user, &page_date)?,
+                    )?;
+                    require_same_page(&t, &page_user, &page_date)?;
                     Some(parse_tree_id(&t.node_id)?)
                 }
                 None => None,
@@ -1467,10 +2246,12 @@ pub(crate) fn handle_today_edit(
                 .collect();
 
             persist_today_doc(runtime, &dp, workspace_id, &doc_id, &doc, &mut sync)?;
-            Ok(json!({
+            let mut reply = json!({
                 "movedLinks": moved_links,
                 "sync": sync,
-            }))
+            });
+            resolver_refs.annotate(&mut reply);
+            Ok(reply)
         }
         "rm" => {
             let refs = obj
@@ -1483,11 +2264,15 @@ pub(crate) fn handle_today_edit(
                 .unwrap_or(false);
 
             let mut by_page: BTreeMap<(String, String), Vec<(String, TreeID)>> = BTreeMap::new();
+            let mut resolver_refs = RefResolver::new(runtime, &dp, workspace_id);
             for entry in refs {
                 let raw = entry.as_str().ok_or_else(|| {
                     PortError::new(PortErrorKind::InvalidInput, "Each ref must be a string")
                 })?;
-                let target = parse_target_ref(raw, &workspace_id.0, &default_user, &default_date)?;
+                let target = resolver_refs.resolve(
+                    raw,
+                    parse_target_ref(&web, raw, &workspace_id.0, &default_user, &default_date)?,
+                )?;
                 let tid = parse_tree_id(&target.node_id)?;
                 by_page
                     .entry((target.user_id, target.date))
@@ -1540,11 +2325,13 @@ pub(crate) fn handle_today_edit(
                 }
             }
 
-            Ok(json!({
+            let mut reply = json!({
                 "removedLinks": removed_links,
                 "alreadyMissing": already_missing,
                 "sync": sync,
-            }))
+            });
+            resolver_refs.annotate(&mut reply);
+            Ok(reply)
         }
         other => Err(PortError::new(
             PortErrorKind::InvalidInput,

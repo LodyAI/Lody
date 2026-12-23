@@ -1575,9 +1575,10 @@ export const openPersonalSession = Effect.fnUntraced(function* (
       /** The verified device of this explicitly approved request and the ledger command
        * admitting it with the exact evidence it must be submitted with, or a null command
        * when the verified ledger already admits it. The relay's package must equal, byte
-       * for byte, the one this session previewed for the request before either is decided.
+       * for byte, the one this session previewed for the request and the one the
+       * administrator reviewed before either is decided.
        * Unattended automatic admission is refused. */
-      admission: (requestId: string, mode: 'automatic' | 'explicit') =>
+      admission: (requestId: string, mode: 'automatic' | 'explicit', keyPackageHex: string) =>
         run(
           Effect.gen(function* () {
             if (mode !== 'explicit') return yield* fail('invalid-input');
@@ -1586,6 +1587,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
             if (
               material.workspaceId !== prepared.binding.workspaceId ||
               material.requestId !== requestId ||
+              material.keyPackageHex !== keyPackageHex ||
               memberPreviews.get(requestId) !== material.keyPackageHex
             )
               return yield* fail('conflict');
@@ -2003,6 +2005,16 @@ export const openPersonalSession = Effect.fnUntraced(function* (
         run(
           Effect.gen(function* () {
             const view = yield* admitted();
+            const state = view.inspectState();
+            const own = state.devices.get(deviceIdHex(ledgerSigner.deviceId));
+            const member = own ? state.members.get(toHex(own.membershipId.toBytes())) : undefined;
+            if (
+              (own?.kind !== 'personal' && own?.kind !== 'machine') ||
+              !member ||
+              member.role === 'guest'
+            ) {
+              return yield* fail('unauthorized');
+            }
             const subject = yield* Effect.try({
               try: () => scheduleDeclarationSubject(document, manualRunKey),
               catch: () => fail('invalid-input'),

@@ -45,6 +45,12 @@ import {
   isAllocatedSessionBranchName,
   resolveAvailableBranchName,
 } from './branch-name-allocation';
+import {
+  reclaimWorktree,
+  recoverInterruptedReclaim,
+  type ReclaimOutcome,
+  type ReclaimOwner,
+} from './worktree-reclaim';
 
 const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const LODY_LOCAL_BRANCH_PREFIX = 'lody/';
@@ -1155,13 +1161,16 @@ export class WorktreeManager {
     return !!trimmed && !this.isCommonBaseBranchName(trimmed);
   }
 
-  private async hasLocalBranch(branchName: string): Promise<boolean> {
+  private async hasLocalBranch(
+    branchName: string,
+    cwd: string = this.getGitAdminCwd()
+  ): Promise<boolean> {
     const sanitized = branchName.trim();
     if (!sanitized) {
       return false;
     }
     try {
-      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], this.getGitAdminCwd());
+      await this.runGit(['show-ref', '--verify', `refs/heads/${sanitized}`], cwd);
       return true;
     } catch (error) {
       rethrowWorktreeGitInfrastructureFailure(error);
@@ -1420,6 +1429,7 @@ export class WorktreeManager {
       let localBase: LocalProjectWorktreeBase | undefined;
       const worktreePath = this.getWorktreeHostPath(sessionId);
       const gitAdminCwd = this.getGitAdminCwd();
+      recoverInterruptedReclaim(worktreePath);
 
       // Check if worktree already exists. Restoring an on-disk worktree only
       // reads local git state, so it must not depend on origin being reachable.
@@ -1651,109 +1661,6 @@ export class WorktreeManager {
     );
   }
 
-  async initializeMissingProjectSubmodules(
-    workdir: string,
-    brokerAuth?: GitCredentialBrokerAuth,
-    selectedSubmodulePaths: readonly string[] = []
-  ): Promise<void> {
-    await withRepoLock(this.repoId, () =>
-      this.initializeProjectSubmodulesLocked(
-        workdir,
-        brokerAuth,
-        this.source.kind === 'local-shared' ? this.source.originalRootPath : undefined,
-        selectedSubmodulePaths
-      )
-    );
-  }
-
-  /** Retain the same mutation lease through descendants; selected Members have their own owner. */
-  private async initializeProjectSubmodulesLocked(
-    workdir: string,
-    brokerAuth: GitCredentialBrokerAuth | undefined,
-    localSource: string | undefined,
-    selectedSubmodulePaths: readonly string[] = []
-  ): Promise<void> {
-    if (!fs.existsSync(path.join(workdir, '.gitmodules'))) return;
-    const entries = await this.runGit(
-      ['config', '--null', '--file', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'],
-      workdir
-    ).catch((error: unknown) => {
-      if (error instanceof WorktreeGitCommandFailed && error.code === 1 && !error.signal) return '';
-      throw error;
-    });
-    if (!entries) return;
-    // Submodule update follows the index, not residual entries in .gitmodules.
-    const index = await this.runGit(['ls-files', '--stage', '-z'], workdir);
-    const gitlinks = new Set(
-      index.split('\0').flatMap((entry) => {
-        const match = /^160000 [0-9a-f]{40,64} 0\t([\s\S]+)$/.exec(entry);
-        return match ? [match[1]] : [];
-      })
-    );
-    const missing: string[] = [];
-    for (const entry of entries.split('\0').filter(Boolean)) {
-      const newline = entry.indexOf('\n');
-      const memberPath = entry.slice(newline + 1);
-      if (!isSafeProjectPath(memberPath)) throw new Error('Invalid project group submodule path');
-      if (!gitlinks.has(memberPath) || selectedSubmodulePaths.includes(memberPath)) continue;
-      const directory = path.join(workdir, memberPath);
-      if (
-        fs.existsSync(directory) &&
-        realpathIfExists(directory) !== path.join(realpathIfExists(workdir), memberPath)
-      )
-        throw new Error('Project group submodule path is a symlink');
-      const candidate = localSource ? path.join(localSource, memberPath) : undefined;
-      if (fs.existsSync(path.join(directory, '.git'))) {
-        // A previous attempt may have finished this parent before a child failed.
-        // Inspect descendants without checking out or resetting this populated parent.
-        const actualRoot = await this.runGit(['rev-parse', '--show-toplevel'], directory);
-        if (realpathIfExists(actualRoot) !== realpathIfExists(directory))
-          throw new Error('Invalid project group submodule checkout');
-        await this.initializeProjectSubmodulesLocked(directory, brokerAuth, candidate);
-        continue;
-      }
-      let reference: string | undefined;
-      if (candidate && fs.existsSync(path.join(candidate, '.git'))) {
-        // Resolve relative URLs with Git, without fetching or changing the source.
-        await this.runGit(['submodule', 'init', '--', memberPath], workdir);
-        const configKey = entry.slice(0, newline).replace(/\.path$/, '.url');
-        const url = await this.runGit(['config', '--get', configKey], workdir);
-        reference = await worktreeGitLegacy.findProjectSubmoduleReference(candidate, url, {
-          logger: this.logger,
-          nodeProcess: this.nodeProcess,
-        });
-      }
-      if (!reference) {
-        missing.push(memberPath);
-        continue;
-      }
-      // Never pass one reference to a recursive update: each descendant has its own objects.
-      // Keep sibling mutations serialized because Git writes their parent's module config.
-      await this.runGit(
-        [
-          'submodule',
-          'update',
-          '--init',
-          '--reference',
-          reference,
-          '--dissociate',
-          '--',
-          memberPath,
-        ],
-        workdir,
-        buildBrokerAuthEnv(brokerAuth)
-      );
-      await this.initializeProjectSubmodulesLocked(directory, brokerAuth, reference);
-    }
-    if (missing.length) {
-      await this.runGit(
-        ['submodule', 'update', '--init', '--recursive', '--jobs', '4', '--', ...missing],
-        workdir,
-        buildBrokerAuthEnv(brokerAuth)
-      );
-    }
-  }
-
   /** Git requires --force even after deinit; allow it only for the clean saved branch. */
   async removeBackedUpProjectWorktree(sessionId: SessionId, branch: string): Promise<void> {
     await withRepoLock(this.repoId, async () => {
@@ -1811,7 +1718,15 @@ export class WorktreeManager {
         const actualRoot = await this.runGit(['rev-parse', '--show-toplevel'], memberPath);
         if (realpathIfExists(actualRoot) !== realpathIfExists(memberPath))
           throw new Error('Invalid project group submodule checkout');
-        const branch = await this.runGit(['branch', '--show-current'], memberPath);
+        const current = await this.runGit(['branch', '--show-current'], memberPath);
+        // The session branch only enters the repository store on archive. A live checkout
+        // that already owns it but sits on a detached HEAD (a parent merge re-pinning the
+        // gitlink) finished materializing; resume it as the agent left it.
+        const branch =
+          current ||
+          (input.restoreBranch && (await this.hasLocalBranch(input.restoreBranch, memberPath))
+            ? input.restoreBranch
+            : '');
         if (
           branch &&
           (input.restoreBranch || isAllocatedSessionBranchName(branch, input.sessionId))
@@ -1867,6 +1782,28 @@ export class WorktreeManager {
           await this.cleanupBranch(resolvedBranchName);
         }
       }
+    });
+  }
+
+  /** Reclaims a settled Session's worktree under this repository's lock (`worktree-reclaim.ts`). */
+  async reclaimDormantWorktree(sessionId: SessionId, owner: ReclaimOwner): Promise<ReclaimOutcome> {
+    assertSafeSessionId(sessionId);
+    if (this.worktreeSubdirectory) throw new Error('Project group worktrees are not reclaimed');
+    const worktreePath = this.getWorktreeHostPath(sessionId);
+    return await reclaimWorktree({
+      worktreePath,
+      owner,
+      withRepoLock: (run) => withRepoLock(this.repoId, run),
+      unregister: async () => {
+        try {
+          await this.runGit(['worktree', 'remove', '--force', worktreePath], this.getGitAdminCwd());
+        } catch (error) {
+          // The directory is gone either way; creation prunes a stale registration.
+          this.logger.warn(
+            `[${this.repoId}] Could not unregister reclaimed worktree ${sessionId}: ${formatErrorMessage(error)}`
+          );
+        }
+      },
     });
   }
 

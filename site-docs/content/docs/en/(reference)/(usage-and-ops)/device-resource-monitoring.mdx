@@ -1,0 +1,124 @@
+---
+title: Device Resource Monitoring
+description: Safely stop runaway or idle resident ACP session processes without losing chat history, and inspect live CLI, ACP session, and machine CPU and memory usage.
+---
+
+# Device Resource Monitoring
+
+Laptop fan spinning up, memory getting tight, or an agent process stuck? Use Device Resource Monitoring to inspect every resident ACP session process on an online machine and release its CPU and memory **without deleting your conversation, branch, or files**.
+
+## 3-Step Safe Stop Guide
+
+<Steps>
+<Step>
+
+### Open Settings → Machines
+
+Navigate to **Settings → Machines** and select the online machine you want to inspect. Live sampling begins automatically—no manual refresh button needed.
+
+</Step>
+<Step>
+
+### Spot the resident ACP session
+
+Sort or scan the **ACP sessions** table for high CPU, high memory, or a stuck status. Click any session title to jump straight into that conversation if you want to check it first.
+
+</Step>
+<Step>
+
+### Click Terminate to release the process
+
+Click **Terminate ACP process** at the end of the session row:
+- **Idle** sessions stop immediately.
+- Active sessions (`running`, `initializing`, `waiting_permission`, `finalizing`) ask for confirmation because stopping interrupts the current turn.
+
+Your **chat history, session metadata, branch, worktree, and files stay intact**. Whenever you send your next message in that session, Lody automatically restarts the ACP process and resumes from saved context.
+
+</Step>
+</Steps>
+
+<Callout type="warn" title="Interrupted writes are not rolled back">
+Stopping an actively running agent terminates its process tree immediately and does **not** automatically undo partial file edits. Review the session's diff if you stop a turn mid-edit. On a shared machine, stopping a session affects everyone viewing that session.
+</Callout>
+
+## Interactive preview
+
+Try stopping an idle session (instant) versus a running session (two-step confirmation):
+
+<DeviceResourceMonitorPreview locale="en" />
+
+## The 3 Resource Scopes
+
+The summary cards separate three scopes so numbers are never double-counted:
+
+| Scope | What it measures |
+| --- | --- |
+| **CLI** | CPU and memory used by the Lody CLI daemon control process itself |
+| **ACP sessions** | Combined CPU and memory across resident ACP session process trees (table lists up to **100 resident sessions**) |
+| **Machine info** | Whole-machine CPU and `used / effective total` memory across Lody, agents, the OS, and all other apps |
+
+**Machine info is not the sum of CLI and ACP sessions**—it includes everything else running on the machine.
+
+## Session Status Reference
+
+| Status | Meaning |
+| --- | --- |
+| `initializing` | Starting or connecting to the ACP process |
+| `running` | Actively handling an agent turn |
+| `waiting_permission` | Paused until a permission request is answered |
+| `finalizing` | Main agent turn finished; Lody is completing wrap-up |
+| `idle` | Process stays resident in memory for fast follow-up turns, not actively running |
+| `stopping` | Termination requested; waiting for the process tree to exit |
+| `failed` | Resident session or ACP process encountered an error |
+
+## Technical Details & OS Accounting
+
+<Accordions>
+<Accordion title="How CPU% works on multi-core machines">
+
+All three scopes use the standard multi-core convention where **one fully utilized logical core = `100%`**:
+
+- Two full cores display `200%`; 1.5 cores display `150%`.
+- On an 8-core machine, the machine-wide maximum is roughly `800%`.
+- Minor differences between machine total, CLI, aggregate ACP, and per-session rows are normal because samples are taken over short windows and OS process-tree attribution varies by platform.
+
+</Accordion>
+<Accordion title="How memory, physical footprint, and cgroup limits are measured">
+
+Memory reflects **current resident footprint**, not cumulative allocation:
+
+- Lody uses cgroup accounting where available and falls back to measuring each session's tracked process tree.
+- On macOS, **physical footprint** reporting can differ from tools that only sum raw RSS.
+- Machine memory appears as `used / effective total`—inside a container or cgroup-constrained host, `effective total` reflects the container limit rather than physical host RAM. Shared pages and OS caches mean individual rows will not add up exactly to the machine total.
+
+</Accordion>
+<Accordion title="Why a metric can show '-'">
+
+CPU percentage is computed from the delta between two consecutive samples, so the very first sample after opening the page or restarting the CLI displays `-`. A session can also show `-` for CPU, memory, or process count when the OS cannot attribute its process tree reliably. Wait one refresh cycle first; if `-` persists, confirm the machine is online and running an up-to-date Lody CLI.
+
+</Accordion>
+<Accordion title="On-demand polling & ephemeral snapshots">
+
+Resource monitoring is intentionally ephemeral:
+
+- An online machine emits snapshots only while someone has its machine page open, and stops polling automatically once nobody is viewing.
+- Snapshots expire and are **not** stored as a historical metrics database.
+- Offline machines cannot report fresh samples or accept stop requests until brought back online.
+- Stopping a resident ACP process frees CPU and memory only—it does not archive/delete the session or reclaim worktree disk space. See [Sessions](/docs/session) for archiving and deleting.
+
+</Accordion>
+</Accordions>
+
+## Next
+
+<Cards>
+  <Card href="/docs/machines" title="Machines & Connections">
+    Manage local desktop daemons, remote servers, and shared workspace machines.
+  </Card>
+  <Card href="/docs/session" title="Sessions & Tabs">
+    Learn how archiving, restoring, and deleting sessions manage visibility and worktree disk space.
+  </Card>
+  <Card href="/docs/usage-and-quota" title="Context, Token Usage & Quotas">
+    Track token consumption, estimated costs, and subscription quota windows.
+  </Card>
+</Cards>

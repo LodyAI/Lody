@@ -3,15 +3,20 @@ import { ExternalMessageAuthorSchema } from './message-author';
 
 export const LOCAL_SESSION_INBOX_DELIVER_PATH = '/session-inbox-deliver';
 
-/** Ryugi custom-host exit code that unsubscribes the Session and stops its worker. */
-export const RYUGI_UNSUBSCRIBE_EXIT_CODE = 10;
+/** External custom-host exit code that unsubscribes the Session and stops its worker. */
+export const SESSION_INBOX_UNSUBSCRIBE_EXIT_CODE = 10;
+/** @deprecated Use SESSION_INBOX_UNSUBSCRIBE_EXIT_CODE. */
+export const RYUGI_UNSUBSCRIBE_EXIT_CODE = SESSION_INBOX_UNSUBSCRIBE_EXIT_CODE;
 
-export const SessionInboxDeliverSourceSchema = z.enum(['ryugi']);
+export const DEFAULT_SESSION_INBOX_DELIVER_SOURCE = 'external';
+
+export const SessionInboxDeliverSourceSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z][a-z0-9_-]*$/, 'Source must be a lowercase slug');
 export type SessionInboxDeliverSource = z.infer<typeof SessionInboxDeliverSourceSchema>;
-
-export const SESSION_INBOX_SOURCE_LABELS: Record<SessionInboxDeliverSource, string> = {
-  ryugi: 'Ryugi',
-};
 
 export const SessionInboxDeliverMetadataSchema = ExternalMessageAuthorSchema.pick({
   label: true,

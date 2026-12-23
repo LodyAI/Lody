@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
@@ -25,6 +25,7 @@ struct GenTrackSyncPort {
     next_gen: AtomicU64,
     begin_calls: AtomicU32,
     generations: Mutex<BTreeMap<(String, DataPlaneRoom), (u64, bool)>>,
+    stream_chunks: Mutex<Option<(String, Vec<Vec<u8>>)>>,
 }
 
 impl GenTrackSyncPort {
@@ -33,11 +34,40 @@ impl GenTrackSyncPort {
             next_gen: AtomicU64::new(1),
             begin_calls: AtomicU32::new(0),
             generations: Mutex::new(BTreeMap::new()),
+            stream_chunks: Mutex::new(None),
         }
     }
 }
 
 impl DataPlaneSyncPort for GenTrackSyncPort {
+    fn stream_room_delta_wire_chunks(
+        &self,
+        _: &WorkspaceId,
+        _: &DataPlaneRoom,
+        have_version: Option<&str>,
+        _: usize,
+        on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+    ) -> PortResult<lody_ports::WireChunkExportOutcome> {
+        let Some((ver, chunks)) = self.stream_chunks.lock().clone() else {
+            return Ok(lody_ports::WireChunkExportOutcome::Unsupported);
+        };
+        if have_version == Some(ver.as_str()) {
+            return Ok(lody_ports::WireChunkExportOutcome::Streamed {
+                server_version: Some(ver),
+                chunk_count: 0,
+            });
+        }
+        let mut count = 0usize;
+        for chunk in chunks {
+            on_chunk(chunk)?;
+            count += 1;
+        }
+        Ok(lody_ports::WireChunkExportOutcome::Streamed {
+            server_version: Some(ver),
+            chunk_count: count,
+        })
+    }
+
     fn export_room_delta(
         &self,
         _: &WorkspaceId,
@@ -190,6 +220,8 @@ fn setup_coordinator(gw_origin: &str) -> TestHarness {
             session_control: None,
             preview_control: None,
             provider_check: None,
+            code_collab_rpc: None,
+            code_collab_streams_auth: None,
             data_dir: PathBuf::from("/nonexistent-synth-dir"),
             machine_id: "m_synth".to_string(),
             default_machine_name: "SynthHost".to_string(),
@@ -675,4 +707,93 @@ async fn auth_revocation_invalidates_active_room_sync_status_without_remove_work
 
     h.root_cancel.cancel();
     gw_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunked_push_partial_failure_preserves_version_watermark_until_all_chunks_succeed() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let post_count = Arc::new(AtomicU32::new(0));
+    let post_count_srv = Arc::clone(&post_count);
+    let srv_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let ctr = Arc::clone(&post_count_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req_no = ctr.fetch_add(1, Ordering::SeqCst) + 1;
+                let resp = if req_no == 2 {
+                    b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .as_slice()
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
+                };
+                drop(sock.write_all(resp).await);
+                drop(sock.flush().await);
+            });
+        }
+    });
+
+    let h = setup_coordinator(&origin);
+    let expected_ver = r#"{"peer-a":{"physicalTime":2000,"logicalCounter":0}}"#.to_string();
+    *h.sync_port.stream_chunks.lock() = Some((
+        expected_ver.clone(),
+        vec![
+            br#"{"version":0,"entries":{"[\"k1\"]":{"c":"1000,0,peer-a","d":1}}}"#.to_vec(),
+            br#"{"version":0,"entries":{"[\"k2\"]":{"c":"1500,0,peer-a","d":2}}}"#.to_vec(),
+            br#"{"version":0,"entries":{"[\"k3\"]":{"c":"2000,0,peer-a","d":3}}}"#.to_vec(),
+        ],
+    ));
+
+    let link = h
+        .coord
+        .get_or_create_workspace_link("ws_chunk", synth_snap(1, &origin));
+    let meta_url = h.coord.meta_url_for_workspace(&origin, "ws_chunk");
+    let entry = h
+        .coord
+        .register_room_entry("ws_chunk", DataPlaneRoom::Meta, meta_url, true, false);
+    entry.dirty.store(true, Ordering::SeqCst);
+
+    // Attempt 1: chunk #1 succeeds, chunk #2 fails with 500 -> watermark must NOT advance.
+    let first_err = h
+        .coord
+        .push_room_delta_locked("ws_chunk", &DataPlaneRoom::Meta, &entry, &link)
+        .await
+        .expect_err("partial chunk failure must return Err");
+    assert!(!first_err.disposition.is_auth_revoked());
+    assert!(
+        entry.dirty.load(Ordering::SeqCst),
+        "partial chunk failure must leave dirty=true for retry"
+    );
+    assert_eq!(
+        *entry.last_pushed_version.lock(),
+        None,
+        "partial chunk failure must never advance last_pushed_version"
+    );
+
+    // Attempt 2 (reconnect/retry): all 3 chunks succeed -> watermark advances cleanly.
+    h.coord
+        .push_room_delta_locked("ws_chunk", &DataPlaneRoom::Meta, &entry, &link)
+        .await
+        .expect("retry after reconnect must succeed");
+    assert!(!entry.dirty.load(Ordering::SeqCst));
+    assert_eq!(
+        *entry.last_pushed_version.lock(),
+        Some(expected_ver),
+        "watermark advances only after all chunks succeed"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        5,
+        "expected 2 posts on failed attempt + 3 posts on retry"
+    );
+
+    h.root_cancel.cancel();
+    srv_task.abort();
 }

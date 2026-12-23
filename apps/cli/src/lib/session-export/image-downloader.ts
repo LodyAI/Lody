@@ -1,10 +1,10 @@
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { buildSessionImageApiUrl, getSessionImageDownloadApiPath } from '@lody/shared';
 import { downloadEncryptedSessionImageBytes } from '../session-image-download';
 import type { SessionId, WorkspaceId } from '@lody/shared';
 import { LODY_SERVER_URL } from '@/utils/const';
 import type { ExportAttachmentRecord, ExportAttachmentSource } from './types';
+import { writeExportFile } from './output-dir';
 import { ensurePathWithinBase } from './path-utils';
 import { formatErrorMessage } from '@/utils/format-error';
 
@@ -89,8 +89,10 @@ export async function downloadSessionAttachment(args: {
         attachmentToken: args.attachmentToken,
         serverBaseUrl: serverUrl,
       });
-      await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-      await fs.writeFile(absolutePath, downloaded.bytes);
+      await writeExportFile(absolutePath, downloaded.bytes, {
+        encrypted: args.contentMode === 'e2ee',
+        rootDir: args.sessionDir,
+      });
       return {
         attachment: {
           ...args.attachment,
@@ -128,8 +130,10 @@ export async function downloadSessionAttachment(args: {
     }
 
     const bytes = await response.arrayBuffer();
-    await fs.mkdir(path.dirname(absolutePath), { recursive: true });
-    await fs.writeFile(absolutePath, Buffer.from(bytes));
+    await writeExportFile(absolutePath, new Uint8Array(bytes), {
+      encrypted: args.contentMode === 'e2ee',
+      rootDir: args.sessionDir,
+    });
     return {
       attachment: {
         ...args.attachment,

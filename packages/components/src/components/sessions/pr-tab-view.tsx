@@ -1,12 +1,13 @@
 'use client';
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
   CheckCircle2,
   ChevronDown,
   CircleDashed,
+  ExternalLink,
   GitMerge,
   GitPullRequestArrow,
   GitPullRequestClosed,
@@ -24,6 +25,7 @@ import { useTranslation } from 'react-i18next';
 import {
   DEFAULT_GITLAB_BASE_URL,
   formatPullRequestUrl,
+  type GitHostEnvironmentDeployment,
   type GitHostKind,
   type GitHubCheckRun,
   type GitHubCheckRunsSummary,
@@ -68,7 +70,12 @@ import { Menu } from '@/ui/menu';
 import { PR_MERGE_METHODS } from './pr-merge-button';
 import { PrChangesView } from './pr-changes-view';
 import type { UseGitHubPrDiffResult } from '@/hooks/use-github-pr-diff';
-import type { PrCommitSelection } from '@/lib/github-pr-diff';
+import {
+  resolvePrLineStats,
+  sumPrFileStats,
+  type PrCommitSelection,
+  type PrLineStats,
+} from '@/lib/github-pr-diff';
 import { useWindowClipboard } from '@/lib/popup-window-context';
 import { usePrLinkInterceptor } from '@/components/ai-gui/pr-link-context';
 
@@ -154,6 +161,19 @@ const styles = stylex.create({
     flexShrink: 0,
     alignItems: 'center',
     gap: space[1],
+    marginInlineStart: 'auto',
+  },
+  tabRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: space[2],
+  },
+  tabRowActions: {
+    display: 'flex',
+    flexShrink: 0,
+    alignItems: 'center',
     marginInlineStart: 'auto',
   },
   embeddedBar: {
@@ -619,6 +639,7 @@ export interface PrTabViewData {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  environments?: GitHostEnvironmentDeployment[];
   changes?: UseGitHubPrDiffResult & {
     selection: PrCommitSelection;
     onSelectionChange: (selection: PrCommitSelection) => void;
@@ -811,7 +832,13 @@ function PrStateLine({
   );
 }
 
-function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
+function PrMetaLine({
+  pr,
+  lineStats,
+}: {
+  pr: GitHubPullRequestDetails;
+  lineStats: PrLineStats | null;
+}) {
   const { t } = useTranslation();
   const dot = (
     <span aria-hidden {...stylex.props(styles.metaDot)}>
@@ -837,9 +864,13 @@ function PrMetaLine({ pr }: { pr: GitHubPullRequestDetails }) {
           count: pr.commits,
         })}
       </span>
-      {dot}
-      <span {...stylex.props(styles.additions)}>+{pr.additions}</span>
-      <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+      {lineStats && (
+        <>
+          {dot}
+          <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>
+          <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
+        </>
+      )}
       {dot}
       <span>
         {t('sessions.prTab.filesChanged', '{{count}} files', {
@@ -1852,6 +1883,70 @@ function assertNever(value: never): never {
   throw new Error(`Unhandled merge state: ${String(value)}`);
 }
 
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function EnvironmentAction({
+  environments,
+  menuContentClassName,
+}: {
+  environments: readonly GitHostEnvironmentDeployment[];
+  menuContentClassName?: string;
+}) {
+  const { t } = useTranslation();
+  if (environments.length === 1) {
+    const env = environments[0]!;
+    return (
+      <Button
+        render={<a href={env.url} target="_blank" rel="noreferrer" />}
+        nativeButton={false}
+        variant="secondary"
+        size="small"
+        title={`${env.name} — ${env.url}`}
+        data-pr-environment-link=""
+      >
+        <ExternalLink aria-hidden {...stylex.props(styles.glyph14)} />
+        {t('sessions.prTab.viewEnvironment', 'View app')}
+      </Button>
+    );
+  }
+  return (
+    <Menu.Root>
+      <Menu.Trigger
+        render={
+          <Button type="button" variant="secondary" size="small" data-pr-environment-menu="" />
+        }
+      >
+        <ExternalLink aria-hidden {...stylex.props(styles.glyph14)} />
+        {t('sessions.prTab.viewEnvironments', 'Environments ({{count}})', {
+          count: environments.length,
+        })}
+        <ChevronDown aria-hidden {...stylex.props(styles.glyph14, styles.muted)} />
+      </Menu.Trigger>
+      <Menu.Content align="end" className={menuContentClassName}>
+        {environments.map((env) => (
+          <Menu.LinkItem
+            key={env.id}
+            href={env.url}
+            target="_blank"
+            rel="noreferrer"
+            icon={ExternalLink}
+            title={env.url}
+          >
+            {env.name}
+          </Menu.LinkItem>
+        ))}
+      </Menu.Content>
+    </Menu.Root>
+  );
+}
+
 /**
  * "Can this merge, and what is left?" answered in one place: the verdict and
  * the checks behind it. It replaces a checks card and a separate conflict /
@@ -2337,6 +2432,44 @@ export const PrTabView = memo(function PrTabView({
       />
     ) : null;
 
+  const statsScopeKey = `${provider}|${repoFullName}|${pr?.number ?? prNumber}|${pr?.headSha ?? ''}`;
+  const [cachedAllStats, setCachedAllStats] = useState<{
+    key: string;
+    stats: PrLineStats;
+  } | null>(null);
+  const changesState = changes?.state;
+  const changesSelectionType = changes?.selection.type;
+  const changesFiles = changes?.files;
+
+  useEffect(() => {
+    if (provider !== 'gitlab' || changesState !== 'ready' || changesSelectionType !== 'all') return;
+    if (!changesFiles) return;
+    const stats = sumPrFileStats(changesFiles);
+    setCachedAllStats((prev) =>
+      prev &&
+      prev.key === statsScopeKey &&
+      prev.stats.additions === stats.additions &&
+      prev.stats.deletions === stats.deletions
+        ? prev
+        : { key: statsScopeKey, stats }
+    );
+  }, [provider, statsScopeKey, changesState, changesSelectionType, changesFiles]);
+
+  const scopedCachedAllStats = cachedAllStats?.key === statsScopeKey ? cachedAllStats.stats : null;
+  const lineStats = useMemo(
+    () =>
+      resolvePrLineStats({
+        provider,
+        pr,
+        changes:
+          changesState && changesSelectionType && changesFiles
+            ? { state: changesState, selectionType: changesSelectionType, files: changesFiles }
+            : null,
+        cachedAllChangesStats: scopedCachedAllStats,
+      }),
+    [provider, pr, changesState, changesSelectionType, changesFiles, scopedCachedAllStats]
+  );
+
   const summaryBody = (
     <div {...stylex.props(styles.gutter, embedded && styles.gutterEmbedded)}>
       <div {...stylex.props(styles.column, styles.body, embedded && styles.bodyEmbedded)}>
@@ -2362,7 +2495,7 @@ export const PrTabView = memo(function PrTabView({
             >
               <h2 {...stylex.props(styles.title, embedded && styles.titleEmbedded)}>{pr.title}</h2>
               <PrStateLine pr={pr} provider={provider} />
-              <PrMetaLine pr={pr} />
+              <PrMetaLine pr={pr} lineStats={lineStats} />
               {pr.stack && (
                 <section
                   aria-label={t('sessions.prTab.stack', 'Pull request stack')}
@@ -2553,6 +2686,11 @@ export const PrTabView = memo(function PrTabView({
     </div>
   ) : null;
 
+  const safeEnvironments = useMemo(
+    () => (data?.environments ?? []).filter((env) => isSafeHttpUrl(env.url)),
+    [data?.environments]
+  );
+
   const body = (
     <Tabs.Root
       value={activeTab}
@@ -2560,20 +2698,28 @@ export const PrTabView = memo(function PrTabView({
       orientation="horizontal"
     >
       <div {...stylex.props(styles.gutter)}>
-        <div {...stylex.props(styles.column)}>
+        <div {...stylex.props(styles.column, styles.tabRow)} data-pr-tab-row="">
           <Tabs.List size="small">
             <Tabs.Tab value="summary">{t('sessions.prTab.summary', 'Summary')}</Tabs.Tab>
             <Tabs.Tab value="changes" disabled={!changes}>
               {t('sessions.prTab.changes', 'Changes')}
-              {pr && (
+              {lineStats && (
                 <>
                   {' '}
-                  <span {...stylex.props(styles.additions)}>+{pr.additions}</span>{' '}
-                  <span {...stylex.props(styles.deletions)}>−{pr.deletions}</span>
+                  <span {...stylex.props(styles.additions)}>+{lineStats.additions}</span>{' '}
+                  <span {...stylex.props(styles.deletions)}>−{lineStats.deletions}</span>
                 </>
               )}
             </Tabs.Tab>
           </Tabs.List>
+          {safeEnvironments.length > 0 && (
+            <div {...stylex.props(styles.tabRowActions)}>
+              <EnvironmentAction
+                environments={safeEnvironments}
+                menuContentClassName={embedded ? 'lody-app-preview-portal-dark' : undefined}
+              />
+            </div>
+          )}
         </div>
       </div>
       <Tabs.Panel value="summary">{summaryBody}</Tabs.Panel>

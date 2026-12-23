@@ -3,7 +3,11 @@
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRoot, type Root } from 'react-dom/client';
-import { SidebarFilterMenu } from '../src/components/sidebar-filter-menu';
+import {
+  SidebarFilterMenu,
+  type SidebarFilterMachine,
+} from '../src/components/sidebar-filter-menu';
+import { SidebarMachineFilterBar } from '../src/components/sidebar-machine-filter';
 import { LoroSidebar } from '../src/components/loro-sidebar';
 import { ForceMobileLayoutProvider } from '../src/hooks/use-mobile';
 import { initI18n } from '../src/i18n';
@@ -298,5 +302,146 @@ describe('SidebarFilterMenu', () => {
       await flushFrame();
     });
     expect(onMarkAllRead).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides the Machine submenu for single-machine workspaces and multi-selects machines when two or more exist', async () => {
+    const machines: SidebarFilterMachine[] = [
+      { machineId: 'm-local', name: 'MacBook Pro', online: true, isCurrentMachine: true },
+      { machineId: 'm-studio', name: 'Mac Studio', online: true },
+      { machineId: 'm-old', name: 'Linux Box', online: false },
+    ];
+    const onToggleMachine = vi.fn();
+    const onClearMachines = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    // Single machine: entry stays hidden.
+    await act(async () => {
+      root?.render(
+        <SidebarFilterMenu
+          organize="status"
+          scope="team"
+          machines={[machines[0]!]}
+          selectedMachineIds={[]}
+          onToggleMachine={onToggleMachine}
+          onClearMachines={onClearMachines}
+          open
+        />
+      );
+      await flushFrame();
+    });
+    expect(
+      menuRows().find((node) => node.textContent?.trim().startsWith('Machine'))
+    ).toBeUndefined();
+
+    // Multiple machines: submenu shows current summary, ticks keep menu open, All Machines clears.
+    await act(async () => {
+      root?.render(
+        <SidebarFilterMenu
+          organize="status"
+          scope="team"
+          machines={machines}
+          selectedMachineIds={['m-studio']}
+          onToggleMachine={onToggleMachine}
+          onClearMachines={onClearMachines}
+          open
+        />
+      );
+      await flushFrame();
+    });
+    const trigger = container.querySelector('button[aria-label="Filter sidebar"]');
+    expect(trigger?.hasAttribute('data-filter-active')).toBe(true);
+    const machineTrigger = menuRows().find((node) =>
+      node.textContent?.trim().startsWith('Machine')
+    );
+    expect(machineTrigger?.textContent).toContain('Mac Studio');
+
+    const submenu = await openSubmenu('Machine');
+    const machineCheckboxes = [
+      ...(submenu?.querySelectorAll<HTMLElement>('[data-sidebar-filter-machine-row]') ?? []),
+    ];
+    expect(machineCheckboxes.map((row) => row.textContent)).toEqual([
+      'MacBook ProThis device',
+      'Mac Studio',
+      'Linux BoxOffline',
+    ]);
+    await act(async () => {
+      machineCheckboxes[2]?.click();
+      await flushFrame();
+    });
+    expect(onToggleMachine).toHaveBeenCalledWith('m-old');
+
+    const allRow = [
+      ...(submenu?.querySelectorAll<HTMLElement>('[role="menuitemradio"]') ?? []),
+    ].find((node) => node.textContent?.includes('All Machines'));
+    await act(async () => {
+      allRow?.click();
+      await flushFrame();
+    });
+    expect(onClearMachines).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders SidebarMachineFilterBar summary, searches options, and clears the filter', async () => {
+    const machines: SidebarFilterMachine[] = [
+      { machineId: 'm-local', name: 'MacBook Pro', online: true, isCurrentMachine: true },
+      { machineId: 'm-studio', name: 'Mac Studio', online: true },
+      { machineId: 'm-old', name: 'Linux Box', online: false },
+    ];
+    const onToggleMachine = vi.fn();
+    const onClear = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <SidebarMachineFilterBar
+          machines={machines}
+          selectedMachineIds={['m-local', 'm-studio', 'm-old']}
+          onToggleMachine={onToggleMachine}
+          onClear={onClear}
+          open
+        />
+      );
+      await flushFrame();
+    });
+    const bar = container.querySelector('[data-sidebar-machine-filter-bar]');
+    expect(bar?.textContent).toContain('MacBook Pro, Mac Studio');
+    expect(bar?.textContent).toContain('+1');
+    const trigger = bar?.querySelector<HTMLButtonElement>('button');
+    expect(trigger?.getAttribute('aria-label')).toContain(
+      'Machine: MacBook Pro, Mac Studio, Linux Box'
+    );
+
+    const search = document.body.querySelector<HTMLInputElement>('[data-sidebar-machine-search]');
+    expect(search).not.toBeNull();
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      'value'
+    )?.set;
+    await act(async () => {
+      nativeInputValueSetter?.call(search, 'linux');
+      search?.dispatchEvent(new Event('input', { bubbles: true }));
+      await flushFrame();
+    });
+    const visibleOptions = [
+      ...document.body.querySelectorAll<HTMLElement>('[data-sidebar-machine-option]'),
+    ];
+    expect(visibleOptions.map((el) => el.getAttribute('data-sidebar-machine-option'))).toEqual([
+      'm-old',
+    ]);
+    await act(async () => {
+      visibleOptions[0]?.click();
+      await flushFrame();
+    });
+    expect(onToggleMachine).toHaveBeenCalledWith('m-old');
+
+    const clearButton = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Clear machine filter"]'
+    );
+    await act(async () => {
+      clearButton?.click();
+    });
+    expect(onClear).toHaveBeenCalledTimes(1);
   });
 });

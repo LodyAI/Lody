@@ -10,7 +10,9 @@ The former independent-backup options A/B are superseded by the user's selected
 retains the protected candidate, original signed record and all post-transition
 recipient envelopes, atomically stages the group and checks exact readback.
 
-A crash before CAS resumes those same originals and the same group. A lost ACK
+A crash before CAS resumes those same originals and the same group, unless the record
+was never handed to submission and the ledger has moved or the draft can't be opened;
+that draft is dropped and the next publication uses a new key. A lost ACK
 uses P09 exact-byte reconciliation. A conflict invalidates the candidate instead
 of installing or re-signing it. Once the record commits, recipients can obtain
 the staged envelopes without the publisher's disk, even if it is permanently lost.

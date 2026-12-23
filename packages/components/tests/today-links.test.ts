@@ -4,6 +4,11 @@ import {
   todayEmbedFor,
   todayEmbedFrameSrc,
 } from '../src/components/today/today-links';
+import {
+  readPastedTodayLink,
+  todayNodeLinkClipboard,
+  todayNodeLinkLabel,
+} from '../src/components/today/today-node-link';
 
 const hrefs = (text: string) => findTodayLinks(text).map((link) => link.href);
 const spans = (text: string) =>
@@ -50,9 +55,9 @@ describe('Today links', () => {
   });
 
   it('ignores schemes it would not open and text that only looks like an address', () => {
-    expect(spans('javascript:alert(1) file:///etc/passwd ftp://a.dev mail@www.a.dev https:// x')).toEqual(
-      []
-    );
+    expect(
+      spans('javascript:alert(1) file:///etc/passwd ftp://a.dev mail@www.a.dev https:// x')
+    ).toEqual([]);
   });
 });
 
@@ -105,7 +110,9 @@ describe('Today embeds', () => {
 
   it('loads YouTube from its no-cookie player and X from its post frame in the app theme', () => {
     const video = todayEmbedFor('https://youtu.be/dQw4w9WgXcQ?t=90')!;
-    expect(new URL(todayEmbedFrameSrc(video, 'dark')).origin).toBe('https://www.youtube-nocookie.com');
+    expect(new URL(todayEmbedFrameSrc(video, 'dark')).origin).toBe(
+      'https://www.youtube-nocookie.com'
+    );
     expect(todayEmbedFrameSrc(video, 'dark')).toContain('/embed/dQw4w9WgXcQ?');
     expect(new URL(todayEmbedFrameSrc(video, 'dark')).searchParams.get('start')).toBe('90');
 
@@ -115,5 +122,60 @@ describe('Today embeds', () => {
     expect(src.searchParams.get('id')).toBe('20');
     expect(src.searchParams.get('theme')).toBe('dark');
     expect(src.searchParams.get('dnt')).toBe('true');
+  });
+});
+
+describe('Today node links', () => {
+  const lody = 'lody://today/u1/2026-12-17?workspace=w1&focus=3%401';
+  const web = 'https://lody.ai/acme/today?member=u1&date=2026-12-17&workspace=w1&focus=3%401';
+
+  it('labels a link with the node text, mentions as their titles, trimmed to 80 characters', () => {
+    const title = (mention: { id: string }) => `@${mention.id.toUpperCase()}`;
+    expect(
+      todayNodeLinkLabel(
+        { text: 'Ship ￼\nnow', mentions: [{ start: 5, kind: 'session', id: 's1' }] },
+        title,
+        '2026-12-17'
+      )
+    ).toBe('Ship @S1 now');
+    expect(todayNodeLinkLabel({ text: '  ', mentions: [] }, title, '2026-12-17')).toBe(
+      '2026-12-17'
+    );
+    expect(todayNodeLinkLabel({ text: 'x'.repeat(90), mentions: [] }, title, '2026-12-17')).toBe(
+      `${'x'.repeat(79)}…`
+    );
+  });
+
+  it('copies the address as text, as an HTML link and as a Markdown link', () => {
+    expect(todayNodeLinkClipboard(web, 'a <b> [c]')).toEqual({
+      plain: web,
+      html: `<a href="${web.replaceAll('&', '&amp;')}">a &lt;b&gt; [c]</a>`,
+      markdown: `[a <b> \\[c\\]](${web})`,
+    });
+  });
+
+  it('reads a pasted Today link of this workspace in either form, bare or as Markdown', () => {
+    const context = { workspaceId: 'w1', trustedOrigins: ['https://app.example.com'] };
+    expect(readPastedTodayLink(lody, context)).toEqual({ link: lody });
+    expect(readPastedTodayLink(web, context)).toEqual({ link: lody });
+    expect(readPastedTodayLink(`[Plan](${web})`, context)).toEqual({ link: lody, label: 'Plan' });
+    expect(
+      readPastedTodayLink(web.replace('https://lody.ai', 'https://app.example.com'), context)
+    ).toEqual({ link: lody });
+  });
+
+  it('leaves other workspaces, untrusted hosts and other links as text', () => {
+    const context = { workspaceId: 'w2', trustedOrigins: [] };
+    expect(readPastedTodayLink(lody, context)).toBeNull();
+    expect(readPastedTodayLink(web, { workspaceId: 'w1', trustedOrigins: [] })).toEqual({
+      link: lody,
+    });
+    expect(
+      readPastedTodayLink(web.replace('lody.ai', 'lody.ai.evil.test'), {
+        workspaceId: 'w1',
+        trustedOrigins: [],
+      })
+    ).toBeNull();
+    expect(readPastedTodayLink('https://lody.ai/acme/sessions/s1', context)).toBeNull();
   });
 });

@@ -105,8 +105,8 @@ rebase 到 main 后重新做了全部消融。
 
 ## 发现的文档缺口
 
-`specs/pr-status-reconciler.md` 被 `apps/cli/AGENTS.md`、`.agents/docs/cli-overview.md`、
-一处 session-execution 注释引为规范，十个 pr-poller 源文件也按章节名引用它，但它从未存在于
+`specs/pr-status-reconciler.md` 被 `apps/cli/AGENTS.md`、
+一处 session-execution 注释引为规范，pr-poller 源文件也按章节名引用它，但它从未存在于
 本仓库——`git log --all` 找不到任何添加它的提交。2026-09-27 rebase 后复查：仍不存在。#958
 把模块 `AGENTS.md` 改指向新的草案 Spec `local-github-pr-observation`，但该 Spec 讨论的是本地
 授权，并明确把"配额、重试与轮询节奏"交给 reconciler，因此它不是唤醒语义的归属。
@@ -121,5 +121,5 @@ reconciler Spec 存在于公开边界之外、需要在那里做这次修订，�
   按 400 ms 归并得 1022 轮唤醒；在包含它们的 70 分钟内平均 14.64 轮/分钟。
 - `apps/cli/src/lib/pr-poller/pr-poll-scheduler.ts`、`pr-poll-quota.ts`、
   `pr-poll-targets.ts`——实现。
-- `apps/cli/src/lib/pr-poller/pr-poll-scheduler.test.ts`、`pr-poll-quota.test.ts`、
+- `apps/cli/src/lib/pr-poller/pr-poll-scheduler.test.ts`、
   `pr-poll-targets.test.ts`——测试与消融。

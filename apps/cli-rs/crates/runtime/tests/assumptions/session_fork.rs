@@ -6,7 +6,8 @@ use super::*;
 use lody_app::ApplicationService as _;
 use lody_engine::{FlockProjectStore, LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpForkRequest, AcpInboundEvent, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
+    AcpForkRequest, AcpInboundEvent, AcpProtocolVersion, AgentHistoryListQuery, AgentHistoryReplay,
+    AgentHistorySession, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
     SessionForkDisposition, SessionForkErrorCode, SessionForkResponse, SessionForkSpec,
 };
 use lody_worktree::GitWorktreeManager;
@@ -14,7 +15,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::process::Command;
 
-const MID: &str = "m-fork";
+pub(super) const MID: &str = "m-fork";
 const SOURCE_ADAPTER_TURN: &str = "adapter-turn-src-1";
 
 struct NoArtifacts;
@@ -46,15 +47,24 @@ impl ArtifactRegistryPort for NoArtifacts {
 }
 
 #[derive(Default)]
-struct ForkAcpState {
+pub(super) struct ForkAcpState {
     /// `(fork request, cwd)` for every native `session/fork` launch.
-    forks: Mutex<Vec<(AcpForkRequest, PathBuf)>>,
-    fresh_launches: AtomicUsize,
+    pub(super) forks: Mutex<Vec<(AcpForkRequest, PathBuf)>>,
+    pub(super) fresh_launches: AtomicUsize,
+    /// Every prompt as `(ACP session id, text)`.
+    pub(super) prompts: Mutex<Vec<(String, String)>>,
+    pub(super) terminated: Mutex<Vec<String>>,
+    /// While set, a prompt is accepted and never finishes.
+    pub(super) hold_prompts: std::sync::atomic::AtomicBool,
+    pub(super) fail_forks: std::sync::atomic::AtomicBool,
+    /// Conversations the agent held before Lody knew it.
+    pub(super) history: Mutex<Vec<(AgentHistorySession, Vec<Value>)>>,
 }
 
 struct ForkAcpSession {
     acp_sid: String,
     sink: Arc<dyn AcpEventSink>,
+    state: Arc<ForkAcpState>,
 }
 
 impl AcpSessionPort for ForkAcpSession {
@@ -62,6 +72,14 @@ impl AcpSessionPort for ForkAcpSession {
         &self.acp_sid
     }
     fn send_prompt(&self, prompt: &str) -> PortResult<()> {
+        self.state
+            .prompts
+            .lock()
+            .expect("prompts")
+            .push((self.acp_sid.clone(), prompt.to_string()));
+        if self.state.hold_prompts.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let sink = Arc::clone(&self.sink);
         let reply = format!("ok:{prompt}");
         tokio::spawn(async move {
@@ -82,6 +100,11 @@ impl AcpSessionPort for ForkAcpSession {
         Ok(())
     }
     fn terminate(&self) -> PortResult<()> {
+        self.state
+            .terminated
+            .lock()
+            .expect("terminated")
+            .push(self.acp_sid.clone());
         Ok(())
     }
     fn last_adapter_turn_id(&self) -> Option<String> {
@@ -109,7 +132,32 @@ impl AcpLauncherPort for ForkAcpLauncher {
                 .clone()
                 .unwrap_or_else(|| format!("acp-src-{n}")),
             sink,
+            state: Arc::clone(&self.state),
         }))
+    }
+    fn list_history_sessions(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        let history = self.state.history.lock().expect("history");
+        Ok(history.iter().map(|(info, _)| info.clone()).collect())
+    }
+    fn read_history_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        let history = self.state.history.lock().expect("history");
+        let (_, updates) = history
+            .iter()
+            .find(|(info, _)| info.session_id == session_id)
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "no such conversation"))?;
+        Ok(AgentHistoryReplay {
+            protocol_version: AcpProtocolVersion::V1,
+            updates: updates.clone(),
+            config_options: None,
+        })
     }
     fn launch_session_fork(
         &self,
@@ -119,9 +167,13 @@ impl AcpLauncherPort for ForkAcpLauncher {
     ) -> PortResult<Box<dyn AcpSessionPort>> {
         let mut forks = self.state.forks.lock().expect("forks");
         forks.push((fork.clone(), spec.cwd.clone()));
+        if self.state.fail_forks.load(Ordering::SeqCst) {
+            return Err(PortError::new(PortErrorKind::Internal, "fork refused"));
+        }
         Ok(Box::new(ForkAcpSession {
             acp_sid: format!("acp-fork-{}", forks.len()),
             sink,
+            state: Arc::clone(&self.state),
         }))
     }
 }
@@ -145,18 +197,18 @@ fn init_repo(dir: &Path) {
     run_git(dir, &["commit", "-m", "init"]);
 }
 
-struct Fixture {
+pub(super) struct Fixture {
     _temp: tempfile::TempDir,
-    hub: Arc<LoroEngineHub>,
-    runtime: DaemonRuntime,
-    acp: Arc<ForkAcpState>,
+    pub(super) hub: Arc<LoroEngineHub>,
+    pub(super) runtime: DaemonRuntime,
+    pub(super) acp: Arc<ForkAcpState>,
     repos_root: PathBuf,
-    project_id: String,
-    ws: WorkspaceId,
+    pub(super) project_id: String,
+    pub(super) ws: WorkspaceId,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let data_dir = temp.path().join("data");
         let repos_root = temp.path().join("repos");
@@ -232,7 +284,7 @@ impl Fixture {
         }
     }
 
-    fn seed_session_meta(&self, sid: &str, backend: &str, extra: Vec<(&str, Value)>) {
+    pub(super) fn seed_session_meta(&self, sid: &str, backend: &str, extra: Vec<(&str, Value)>) {
         let mut meta = BTreeMap::from([
             ("id".to_string(), json!(sid)),
             ("machineId".to_string(), json!(MID)),
@@ -280,7 +332,7 @@ impl Fixture {
             .expect("worktree path")
     }
 
-    fn notify_doc(&self, sid: &str) {
+    pub(super) fn notify_doc(&self, sid: &str) {
         self.runtime.notify_data_plane_room_changed(
             &self.ws,
             &DataPlaneRoom::Doc {
@@ -289,7 +341,7 @@ impl Fixture {
         );
     }
 
-    async fn wait_until(&self, what: &str, mut ready: impl FnMut() -> bool) {
+    pub(super) async fn wait_until(&self, what: &str, mut ready: impl FnMut() -> bool) {
         tokio::time::timeout(Duration::from_secs(15), async {
             while !ready() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -299,7 +351,7 @@ impl Fixture {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
     }
 
-    async fn wait_roost_turn_handled(&self, sid: &str, turn_id: &str) {
+    pub(super) async fn wait_roost_turn_handled(&self, sid: &str, turn_id: &str) {
         let (hub, ws) = (Arc::clone(&self.hub), self.ws.clone());
         self.wait_until(&format!("{sid}/{turn_id} handled"), || {
             hub.read_session_meta_entry(&ws, sid)

@@ -15,19 +15,26 @@ import { toast } from '@/lib/toast';
 const styles = stylex.create({
   toolbarButton: { flexShrink: 0 },
   icon: { width: '16px', height: '16px' },
-  content: { display: 'flex', flexDirection: 'column', gap: space[2] },
+  leadingIcon: { flexShrink: 0 },
+  content: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
+  descriptionText: { display: 'block', minWidth: 0, overflowWrap: 'anywhere' },
   list: {
     display: 'flex',
     flexDirection: 'column',
     gap: '4px',
+    minWidth: 0,
     maxHeight: '220px',
     overflowY: 'auto',
+    overflowX: 'hidden',
   },
   profileButton: {
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
     width: '100%',
+    minWidth: 0,
+    boxSizing: 'border-box',
+    overflow: 'hidden',
     paddingInline: space[2],
     paddingBlock: '7px',
     borderRadius: radius.medium,
@@ -65,13 +72,23 @@ const styles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     gap: space[2],
+    minWidth: 0,
     paddingBlock: space[2],
     fontSize: '12px',
     lineHeight: '16px',
     color: colors.secondaryLabel,
   },
-  note: { margin: 0, fontSize: '11px', lineHeight: '15px', color: colors.secondaryLabel },
+  stateText: { minWidth: 0, overflowWrap: 'anywhere' },
+  note: {
+    margin: 0,
+    minWidth: 0,
+    fontSize: '11px',
+    lineHeight: '15px',
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+  },
   errorBox: {
+    minWidth: 0,
     paddingInline: space[2],
     paddingBlock: '6px',
     borderRadius: radius.medium,
@@ -82,11 +99,31 @@ const styles = stylex.create({
     color: colors.destructive,
     fontSize: '11.5px',
     lineHeight: '16px',
-    overflowWrap: 'break-word',
+    overflowWrap: 'anywhere',
   },
   divider: { height: '1px', backgroundColor: colors.separator, marginBlock: '2px' },
-  clearButton: { width: '100%', justifyContent: 'flex-start' },
+  clearButton: {
+    width: '100%',
+    maxWidth: '100%',
+    minWidth: 0,
+    justifyContent: 'flex-start',
+    overflow: 'hidden',
+  },
+  clearButtonLabel: {
+    flex: '1 1 0%',
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    textAlign: 'start',
+  },
 });
+
+const TOOLTIP_COLLISION_AVOIDANCE = {
+  side: 'shift',
+  align: 'shift',
+  fallbackAxisSide: 'none',
+} as const;
 
 const getDisplayHost = (rawUrl: string): string => {
   try {
@@ -216,6 +253,11 @@ export function PublicBrowserSessionMenu({
   };
 
   const triggerLabel = t('sessions.browser.session.buttonLabel', 'Browser login & cookies');
+  const clearSiteLabel = t(
+    'sessions.browser.session.clearSite',
+    'Clear cookies & data for {{host}}',
+    { host }
+  );
   const busy = Boolean(importingKey) || clearing;
 
   return (
@@ -240,7 +282,9 @@ export function PublicBrowserSessionMenu({
             />
           }
         />
-        <Tooltip.Content>{triggerLabel}</Tooltip.Content>
+        <Tooltip.Content side="top" collisionAvoidance={TOOLTIP_COLLISION_AVOIDANCE}>
+          {triggerLabel}
+        </Tooltip.Content>
       </Tooltip.Root>
       <Popover.Content align="end" width={300}>
         <div {...stylex.props(styles.content)}>
@@ -249,11 +293,13 @@ export function PublicBrowserSessionMenu({
               {t('sessions.browser.session.title', 'Reuse browser login')}
             </Popover.Title>
             <Popover.Description>
-              {t(
-                'sessions.browser.session.description',
-                'Import cookies for {{host}} from a local browser. Logins inside Lody also stay saved across sessions.',
-                { host }
-              )}
+              <span {...stylex.props(styles.descriptionText)}>
+                {t(
+                  'sessions.browser.session.description',
+                  'Import cookies for {{host}} from a local browser. Logins inside Lody also stay saved across sessions.',
+                  { host }
+                )}
+              </span>
             </Popover.Description>
           </Popover.Header>
 
@@ -266,7 +312,7 @@ export function PublicBrowserSessionMenu({
           {loadingProfiles ? (
             <div {...stylex.props(styles.stateRow)}>
               <Spinner label={null} size="small" />
-              <span>
+              <span {...stylex.props(styles.stateText)}>
                 {t('sessions.browser.session.detecting', 'Detecting local browser profiles…')}
               </span>
             </div>
@@ -280,13 +326,14 @@ export function PublicBrowserSessionMenu({
                     key={key}
                     type="button"
                     disabled={busy}
+                    title={`${profile.browserName} (${profile.profileName})`}
                     onClick={() => void handleImport(profile)}
                     {...stylex.props(styles.profileButton)}
                   >
                     {isImporting ? (
                       <Spinner label={null} size="small" />
                     ) : (
-                      <Globe2 size={14} aria-hidden />
+                      <Globe2 size={14} aria-hidden {...stylex.props(styles.leadingIcon)} />
                     )}
                     <span {...stylex.props(styles.profileText)}>
                       <span {...stylex.props(styles.profileBrowser)}>{profile.browserName}</span>
@@ -311,13 +358,16 @@ export function PublicBrowserSessionMenu({
             variant="ghost"
             size="small"
             disabled={busy}
+            title={clearSiteLabel}
             xstyle={styles.clearButton}
             onClick={() => void handleClearSiteData()}
           >
-            {clearing ? <Spinner label={null} size="small" /> : <Trash2 size={14} aria-hidden />}
-            {t('sessions.browser.session.clearSite', 'Clear cookies & data for {{host}}', {
-              host,
-            })}
+            {clearing ? (
+              <Spinner label={null} size="small" />
+            ) : (
+              <Trash2 size={14} aria-hidden {...stylex.props(styles.leadingIcon)} />
+            )}
+            <span {...stylex.props(styles.clearButtonLabel)}>{clearSiteLabel}</span>
           </Button>
         </div>
       </Popover.Content>

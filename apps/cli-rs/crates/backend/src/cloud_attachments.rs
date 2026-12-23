@@ -32,6 +32,9 @@ const DEFAULT_BINARY_MIME: &str = "application/octet-stream";
 
 static BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[path = "cloud_today_assets.rs"]
+mod today_assets;
+
 /// Configuration required to upload plaintext cloud session images and files.
 #[derive(Clone)]
 pub struct CloudAttachmentClient {
@@ -99,7 +102,7 @@ impl CloudAttachmentClient {
         })
     }
 
-    pub(crate) fn with_shared_convex(
+    pub fn with_shared_convex(
         mut self,
         shared_convex: Arc<RwLock<Arc<convex_client::ConvexAsyncClient>>>,
     ) -> Self {
@@ -109,14 +112,7 @@ impl CloudAttachmentClient {
 
     /// Builds a [`CloudAttachmentClient`] from a [`ServerProfile`] and optional bearer token.
     pub fn from_profile(profile: &ServerProfile, bearer_token: Option<String>) -> PortResult<Self> {
-        let base = profile
-            .discovery
-            .site_origin
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(profile.server_origin.as_str());
-        Self::new(base, bearer_token, &profile.network)
+        Self::new(api_origin(profile), bearer_token, &profile.network)
     }
 
     /// Builds a [`CloudAttachmentClient`] from resolved environment and local credentials, if configured.
@@ -589,6 +585,24 @@ impl CloudAttachmentUploadPort for CloudAttachmentClient {
         })
     }
 
+    fn upload_today_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> PortResult<()> {
+        self.today_asset_upload(workspace_id, asset_id, mime_type, bytes)
+    }
+
+    fn download_today_asset(
+        &self,
+        workspace_id: &WorkspaceId,
+        asset_id: &str,
+    ) -> PortResult<Vec<u8>> {
+        self.today_asset_get(workspace_id, asset_id)
+    }
+
     fn download_session_image_bytes(
         &self,
         workspace_id: &WorkspaceId,
@@ -618,6 +632,18 @@ impl CloudAttachmentUploadPort for CloudAttachmentClient {
             })
         })
     }
+}
+
+/// The main API origin (`site_origin`, else the server origin) serving `/api/workspaces/…`,
+/// including every Today asset route (plaintext and encrypted chunks).
+pub(crate) fn api_origin(profile: &ServerProfile) -> &str {
+    profile
+        .discovery
+        .site_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(profile.server_origin.as_str())
 }
 
 #[derive(Debug, Deserialize)]

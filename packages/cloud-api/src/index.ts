@@ -1,6 +1,24 @@
 export type { E2eeAccountPairingMailboxPreview } from './e2ee-account-pairing';
 import type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
 export type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
+export type UserFeedbackSource = 'app' | 'mcp' | 'cli';
+
+export type UserFeedbackStatus = 'open' | 'in_progress' | 'fixed' | 'wontfix';
+
+export interface UserFeedbackItem {
+  id: string;
+  source: UserFeedbackSource;
+  description: string;
+  status: UserFeedbackStatus;
+  publicPrUrl: string | null;
+  publicPrNumber: number | null;
+  fixedInVersion: string | null;
+  note: string | null;
+  hasDiagnostics: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export type WorkspaceDirectoryMember = {
   userId: string;
   name: string | null;
@@ -1164,12 +1182,15 @@ export type CloudApi = {
     >;
   };
   machines: {
-    /** Account-member directory of grants only; this never grants machine execution. */
+    /** Session grants and optional registered read capabilities. Never grants execution. */
     listSessionAccess: Query<
       { workspaceId: string },
       Array<{
         machineId: string;
         readSharedSessionIds: string[];
+        readonly codeCollabV3StreamsContext?:
+          | import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext
+          | null;
         memberReadSharedSessions?: Array<{ sessionId: string; userId: string }>;
         canManage: boolean;
       }>
@@ -1208,7 +1229,13 @@ export type CloudApi = {
       { revokedCredentialCount: number; removedWorkspaceCount: number }
     >;
     upsertMachineRegistrationFromCliToken: Mutation<
-      { machineName?: string; workspaceId: string; machineId: string; cliToken: string },
+      {
+        codeCollabV3StreamsContext?: import('@lody/shared/code-collab-v3').CodeCollabV3TrustedRemoteContext;
+        machineName?: string;
+        workspaceId: string;
+        machineId: string;
+        cliToken: string;
+      },
       { success: true; existing: boolean; sharedWithTeam: boolean }
     >;
     canUseMachineFromCliToken: Query<
@@ -1351,6 +1378,13 @@ export type CloudApi = {
         systemInfo: { cliVersion: string; platform: string; arch: string };
         cliToken: string;
       },
+      { ok: true; feedbackId: string }
+    >;
+  };
+  feedback: {
+    listMine: Query<{ limit?: number }, UserFeedbackItem[]>;
+    submit: Mutation<
+      { description: string; appVersion?: string; platform?: string },
       { ok: true; feedbackId: string }
     >;
   };

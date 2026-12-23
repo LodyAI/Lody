@@ -14,7 +14,9 @@ only tells global dispatch to yield for events originating in its subtree.
 ## Invariants
 
 - `when()` is the sole command-availability predicate. Both palette visibility and
-  dispatch honor it; do not add screen-specific filters elsewhere.
+  dispatch honor it; do not add screen-specific filters elsewhere. Use `paletteVisibility`
+  (`'always' | 'searchOnly' | 'never'`) to keep a command rebindable in Keyboard Shortcuts
+  settings while omitting it from the default or entire Command Palette.
 - `built-ins.ts` registers `when: () => false` placeholders so configurable shortcuts
   remain visible when their real component is unmounted. A mounted implementation
   shadows the placeholder and removal restores it. A command that belongs to an
@@ -53,6 +55,15 @@ only tells global dispatch to yield for events originating in its subtree.
   `exitPreviewFocus` (Esc or the toolbar pill) restores focus to Lody. `managed-iframe`
   leases sync `app.setPreviewShortcutPassthrough`; `native-web-contents` leases never
   re-drive main because `PublicBrowserService` already owns native view focus.
+- `session.openSlashHub` binds bare `/` (`allowInTextInput: false`) and is registered
+  centrally by `ChatLanding` (non-mobile, non-embedded) and `SessionDetail` (routing
+  strictly to `activeTabSessionId`, mirroring `session.focusInput`), never per composer—so
+  side-panel or detached-window composers cannot hijack main-window `/`.
+  `shouldTriggerGlobalSlashComposer` stays on the binding-level `when` so user-rebound keys
+  still run, checks both `event.target` and `document.activeElement`, and yields to editable
+  targets, code/Today editors, open modal/menu layers, IME composition, modifiers, and
+  preview focus leases; `canOpenDesktopSlashHubForElement` also rejects composers in other
+  `ownerDocument`s or hidden/inert subtrees.
 
 ## File responsibilities
 

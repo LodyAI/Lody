@@ -25,7 +25,7 @@ customizations to the displayed path. Magpie's default global DSH scan does not
 automatically discover these private homes. Lody import still configures its
 Provider environment directly.
 
-The Harness 0.2 ACP profile reads legacy `llm-deepseek` and `llm-pi-ai`
+The Harness 0.3 ACP profile reads legacy `llm-deepseek` and `llm-pi-ai`
 sections into the corresponding native provider Config schemas and retains
 `agent-presets.default` plus user preset identities under `.agent-presets`.
 The profile must not invoke upstream's automatic settings migration: renaming the

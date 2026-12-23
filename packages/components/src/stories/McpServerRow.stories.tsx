@@ -72,7 +72,7 @@ export const AuthorizationRequired: Story = {
   args: {
     ...Http.args,
     local: { kind: 'authorization_required' },
-    machines: [{ id: 'laptop', name: 'Laptop', local: true, state: 'authorization_required' }],
+    machines: [{ id: 'laptop', name: 'Laptop', local: true, state: 'needs_sign_in' }],
   },
 };
 export const WithoutConnection: Story = {
@@ -96,8 +96,8 @@ export const Connected: Story = {
   args: {
     local: { kind: 'ready', toolCount: tools.length, tools },
     machines: [
-      { id: 'laptop', name: 'Laptop', local: true, state: 'ready', toolCount: tools.length },
-      { id: 'server', name: 'Build server', state: 'ready', toolCount: tools.length },
+      { id: 'laptop', name: 'Laptop', local: true, state: 'available', toolCount: tools.length },
+      { id: 'server', name: 'Build server', state: 'available', toolCount: tools.length },
     ],
   },
 };

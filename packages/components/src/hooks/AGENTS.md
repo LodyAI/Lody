@@ -5,6 +5,7 @@ Edit `AGENTS.md` only. [Background](README.md).
 ## Cloud Machine wake
 
 - [Wake observations](README.md#cloud-machine-wake-observations) expire with their host and never delay sends.
+- Requests needing the daemon now go through `usePrepareCloudMachineForRequest` ([why](README.md#cloud-machine-request-readiness)).
 
 ## Conversation scrolling
 
@@ -75,6 +76,9 @@ Edit `AGENTS.md` only. [Background](README.md).
   `resolveSessionTreeParentId` before running `validateSetParentConversation`, and persists
   explicit `null` for detach; `markSessionUnread` lifts `unreadMessageAt` on quiet sessions
   without advancing `lastMessageAt`.
+- `archiveSession` guards every target write via `updateSessionMetadata` (including after
+  `cancelSessions`) and flushes `runtime.repo.flush()` in the background after local
+  acceptance.
 - `use-session-doc.ts` publishes the initial mirror snapshot immediately, then coalesces
   history-only mirror bursts to the latest snapshot once per animation frame through
   `lib/latest-frame-subscription.ts`. Control state (`session`, message queue, fork,

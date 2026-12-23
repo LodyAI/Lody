@@ -7,7 +7,7 @@ Translation: current
 
 ## Scenario
 
-An agent in a Lody Session opens a [Ryugi](https://github.com/Innei/ryugi) artifact:
+An agent in a Lody Session opens an [Artideck](https://github.com/Innei/artideck) (formerly Ryugi) artifact:
 an artboard, document, whiteboard, slide deck or verify report. The user — or a
 trusted collaborator with whom the user shared the artifact — picks an option, pins
 a comment or passes the result on that page. The feedback should reach the same
@@ -41,25 +41,33 @@ Ryugi page ── event ──> ryugi-hook (host lody) ──> Lody delivery com
    `RYUGI_HOSTS_CONFIG` to a file it owns under the Lody data directory. Non-owner
    sessions with local owner auth disabled do not receive this override.
 2. **Host file.** That file declares a `lody` host keyed on `LODY_SESSION_ID`, whose
-   command invokes `lody session inbox deliver --source ryugi` bound to the local
+   command invokes `lody session inbox deliver --source artideck` bound to the local
    daemon's control Unix socket (using the Node, SEA, or Electron-embedded
-   `ELECTRON_RUN_AS_NODE=1` runtime path). Lody reads the user's own Ryugi
-   configuration read-only and carries its other hosts over. Lody never writes the
-   user's file. If the user already defines a `lody` host or another custom host
+   `ELECTRON_RUN_AS_NODE=1` runtime path). Lody reads the user's own Artideck/Ryugi
+   configuration read-only (`~/.config/ryugi/config.json`, falling back to
+   `~/.config/artideck/config.json`) and carries its other hosts over. Lody never writes
+   the user's file. If the user already defines a `lody` host or another custom host
    keyed on a variable set in the session environment, Lody injects nothing, so
-   Ryugi never resolves two hosts.
-3. **Subscription.** Ryugi resolves a custom host before its built-in hosts. An
+   Artideck never resolves two hosts.
+3. **Subscription.** Artideck resolves a custom host before its built-in hosts. An
    artifact opened from the Session therefore subscribes as `lody/<sessionId>` under
-   every provider. Ryugi's Claude and Codex watchers stand down for a custom host, and
+   every provider. Artideck's Claude and Codex watchers stand down for a custom host, and
    its Pi and DeepSeek Harness watchers receive no events.
-4. **Delivery.** The command reads Ryugi's stdin payload and forwards Ryugi's wake
-   message unchanged over the local control Unix socket as queued Session input with
-   an external author (`kind: "external"`, `source: "ryugi"`). The daemon inherits
-   the Session's current run configuration, deduplicates at-least-once retries by
-   canonical event identity, signs the queued input with `signMachineInput` in
-   encrypted workspaces, and signals the Session Inbox. The input waits behind a
-   running turn, never steers it, and never starts provider work outside a prompt
-   Lody submits.
+4. **Delivery.** The receiver command (`lody session inbox deliver`) is product-agnostic:
+   it accepts any lowercase `--source` slug (defaulting to `external`), optional
+   `--label` or `payload.label`, and resolves inputs strictly from CLI flags, stdin JSON,
+   and `LODY_SESSION_ID` without reading third-party environment variables. It forwards
+   the wake message unchanged over the local control Unix socket as queued Session input
+   with an external author (`kind: "external"`). Lody does not bind a default product
+   display label when the caller supplies none: unlabeled external messages render
+   generically as "External message" ("外部消息"), while an explicit `--label` or
+   `payload.label` renders as "From <label>". Only host-file injection (`RYUGI_HOSTS_CONFIG`)
+   remains as a transitional compatibility shim until upstream natively supports Lody.
+   The daemon inherits the Session's current run configuration, deduplicates
+   at-least-once retries by canonical event identity, signs the queued input with
+   `signMachineInput` in encrypted workspaces, and signals the Session Inbox. The input
+   waits behind a running turn, never steers it, and never starts provider work outside a
+   prompt Lody submits.
 5. **Receipt.** Accepted input (including deduplicated retries) exits 0 with
    `{"status":"queued",…}`. A transient failure, such as an unreachable daemon,
    startup sync, unconfirmed access, or unavailable encrypted signing, exits 1 with
@@ -77,8 +85,9 @@ Ryugi page ── event ──> ryugi-hook (host lody) ──> Lody delivery com
   Lody human user.
 - Ryugi feedback enters a Session only as Inbox input under normal admission. Lody's
   queue orders it against the user's own messages.
-- History and queued rows label the input as coming from Ryugi (with optional
-  artifact metadata), not as typed by the user. Editing a queued Ryugi row in the
+- History and queued rows mark the input as an external message by default (or as coming
+  from `<label>` when the caller explicitly provides one, with optional artifact
+  metadata), not as typed by the user. Editing a queued external row in the
   composer replaces its author with the editor on save, matching the
   [message queue contract](message-queue.md). Delivery acts as the machine-owner
   principal that the [automation rules](../apps/cli/src/automations/AGENTS.md)

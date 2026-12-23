@@ -233,9 +233,9 @@ export class WorkspacePresenceTransport extends EphemeralRoomTransport<
   }
 
   /**
-   * Publish (or, with `null`, delete) this app instance's focused-desktop entry
-   * for the signed-in user. Callers own the Electron/focus/setting decision and
-   * must debounce focus flapping; repeated calls with the same user are no-ops.
+   * Publish (or, with `null`, delete) this app instance's open-desktop entry
+   * for the signed-in user. Callers own the Electron/power-state/setting decision;
+   * repeated calls with the same user are no-ops.
    * Like session-viewing, the entry is heartbeated while set, re-asserted on room
    * start/join and deleted on teardown.
    */

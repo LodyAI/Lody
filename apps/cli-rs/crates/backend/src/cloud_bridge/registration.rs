@@ -39,6 +39,11 @@ pub(super) struct WorkspacePresenceState {
 
 #[derive(Default)]
 pub(super) struct CloudRegistrationTracker {
+    /// Signed write IDs remain claimed across receiver replacement and link reconnects.
+    pub(super) streams_write_claims: super::code_collab_v3_streams::StreamsReplayWindow,
+    /// A successful legacy registration or canUse probe does not attest a v3 snapshot.
+    pub(super) streams_read_contexts:
+        Mutex<BTreeMap<String, lody_ports::CodeCollabV3StreamsContextSnapshot>>,
     catalog_failure: Mutex<Option<CatalogFailureRecord>>,
     workspaces: Mutex<BTreeMap<String, WorkspaceRegistrationRecord>>,
     presence: Mutex<BTreeMap<String, WorkspacePresenceState>>,
@@ -249,6 +254,7 @@ impl CloudRegistrationTracker {
     }
 
     pub(super) fn on_workspace_removed(&self, workspace_id: &str) {
+        self.streams_read_contexts.lock().remove(workspace_id);
         if let Some(link_id) = self.activated_links.lock().remove(workspace_id) {
             self.spawned_links.lock().remove(&link_id);
         }

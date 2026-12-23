@@ -12,6 +12,23 @@ that carry an invariant — the directory itself is the list of hooks.
   Turn timings belong to the exact session/user-turn pair assigned before dispatch; never guess
   from the latest assistant response. Reporting must not delay wake or send.
 
+## Cloud Machine request readiness
+
+A ready cloud machine counts as online for display even while it is asleep, so
+settings stay usable. Its daemon serves no Machine RPC while asleep, and after a
+long sleep its request stream has expired, so a request sent then fails before it
+reaches the machine. A request that needs the daemon now, such as the Git host
+settings, goes through `usePrepareCloudMachineForRequest`: it wakes a ready cloud
+machine that has no fresh heartbeat, then waits for one (bounded by
+`CLOUD_MACHINE_WAKE_TIMEOUT_MS`) before sending. A refused wake or a machine that
+never comes online is reported instead of sending. Other machines pass through and
+the request reports its own availability.
+
+Callers pass `onWaking` to say so while they wait. The Git host editor shows it and
+lets the user close the dialog: the save keeps running in this client and reports
+its outcome by toast. Nothing is queued for the machine, so the save is lost if the
+app closes first, and the token never leaves the client before the machine answers.
+
 ## Workspace sync diagnostics
 
 `useWorkspaceSyncStuckReport` observes readiness without changing sync or retry
@@ -331,7 +348,7 @@ memos built on it actually hit.
 Catalog `upsert`/`remove` resolve on durability because a dialog that awaited the
 upload sat open for the whole round trip, and the row it had already written showed
 up in the catalog underneath it — so the open create form reported its own name as
-taken (`resolveAgentRoleNameCheckExemption`) moments before closing on success.
+taken moments before closing on success.
 
 Hiding a private Agent Role in the UI is not an access check, and an availability
 rule copied into a component is one that can drift into a silent fallback; both stay
@@ -382,7 +399,7 @@ first paint stays local while later Flock events remain deduplicated.
 
 ## `use-safe-area-insets.ts`
 
-`DropdownMenuContent` and `PopoverContent` run this hook even when closed, so a
+The product menu's `Menu.Content` runs this hook even when closed, so a
 session switch mounts hundreds of subscribers. A per-instance `getComputedStyle`
 would force a full-document style recalculation after the commit dirtied style.
 

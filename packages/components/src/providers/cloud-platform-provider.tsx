@@ -272,8 +272,8 @@ export function CloudPlatformProvider({
               cancelPendingMemberJoin: (workspaceId, expectedRequestId) =>
                 native.cancelPendingMemberJoin(workspaceId, expectedRequestId),
               memberJoinRequests: (workspaceId) => native.memberJoinRequests(workspaceId),
-              approveMemberJoin: (workspaceId, requestId, mode) =>
-                native.approveMemberJoin(workspaceId, requestId, mode),
+              approveMemberJoin: (workspaceId, requestId, mode, keyPackageHex) =>
+                native.approveMemberJoin(workspaceId, requestId, mode, keyPackageHex),
               memberKeyDeliveries: (workspaceId) => native.memberKeyDeliveries(workspaceId),
               retryMemberKeyDelivery: (workspaceId, requestId) =>
                 native.retryMemberKeyDelivery(workspaceId, requestId),
@@ -394,7 +394,15 @@ export function CloudPlatformProvider({
               seal: (workspaceId, input) => native.seal(workspaceId, input),
               openContent: (workspaceId, input) => native.openContent(workspaceId, input),
               account: (options) => native.account(options),
-              resetIdentity: (request) => native.resetIdentity(request),
+              resetIdentity: (request) => {
+                const liveSession = sessionStore.get();
+                const expectedAccountId =
+                  request.expectedAccountId ??
+                  (liveSession.status === 'authenticated' ? liveSession.user.id : undefined);
+                return native.resetIdentity(
+                  expectedAccountId ? { ...request, expectedAccountId } : request
+                );
+              },
               resetLocalAgent: (request) => native.resetLocalAgent(request),
               recordCreated: (request) => native.recordCreated(request),
               open: (workspaceId, observed, expectedAccountId) =>

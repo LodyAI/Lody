@@ -1,3 +1,4 @@
+import { displayItemHints } from '@lody/shared';
 import type { MessageContent } from '@lody/shared';
 
 type AssistantMessageRenderSeed = {
@@ -16,6 +17,10 @@ const isHiddenCompletedActivity = (item: MessageContent): boolean =>
   item.activityKind === 'codex_retry' &&
   item.status !== 'pending' &&
   item.status !== 'in_progress';
+
+const isBlankThoughtItem = (item: MessageContent): boolean =>
+  item.type === 'thought' &&
+  (displayItemHints(item)?.blankThought ?? item.text.trim().length === 0);
 
 const withDisplayIndexes = (
   items: readonly AssistantMessageRenderSeed[]
@@ -44,7 +49,7 @@ export const buildAssistantMessageRenderItems = (
   items: readonly MessageContent[]
 ): AssistantMessageRenderItem[] => {
   const visibleItems = items.flatMap((content, itemIndex) =>
-    isSubagentTaskItem(content) || isHiddenCompletedActivity(content)
+    isSubagentTaskItem(content) || isHiddenCompletedActivity(content) || isBlankThoughtItem(content)
       ? []
       : [{ content, itemIndex }]
   );

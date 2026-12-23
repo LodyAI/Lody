@@ -333,12 +333,69 @@ pub struct E2eePendingJoinRequest {
     pub safety_number: String,
     pub created_at: i64,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_limit_reached: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum E2eePromoName {
+    Plain(String),
+    Localized(std::collections::BTreeMap<String, String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct E2eeBilledSeatInvitePreview {
+    pub interval: String,
+    #[serde(default)]
+    pub unit_amount: Option<i64>,
+    #[serde(default)]
+    pub prorated_amount: Option<i64>,
+    #[serde(default)]
+    pub current_period_end: Option<i64>,
+    pub seat_count: i64,
+    pub next_seat_count: i64,
+    #[serde(default)]
+    pub next_renewal_amount: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_seats: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoice_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promo_discount_percent: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promo_name: Option<E2eePromoName>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promo_ends_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regular_prorated_amount: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_next_change_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum E2eeSeatInvitePreview {
+    #[serde(rename_all = "camelCase")]
+    NotBilled {
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        available_seats: Option<i64>,
+    },
+    Billed(Box<E2eeBilledSeatInvitePreview>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeInviteListPendingResult {
     pub requests: Vec<E2eePendingJoinRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_preview: Option<E2eeSeatInvitePreview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

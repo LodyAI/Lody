@@ -3,8 +3,7 @@
 
 use super::custody::UnsealedWorkspaceCustody;
 use super::lifecycle::{
-    PendingPairingEntry, WorkspaceE2eeSlot, map_runtime_err, parse_key_bundle,
-    parse_optional_membership_id, parse_user_id_or_default,
+    PendingPairingEntry, WorkspaceE2eeSlot, map_runtime_err, parse_user_id_or_default,
 };
 use super::ops::{decode_s5, encode_s5};
 use super::pins::VerifiedPinProof;
@@ -43,13 +42,11 @@ use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{
     EpochEnvelopeContext, seal_epoch_envelope_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
-    DeviceEvidenceFields, MemberEvidenceFields, decode_device_evidence_key_bundle,
-    sign_device_evidence_with_rnd, verify_member_evidence,
+    DeviceEvidenceFields, decode_device_evidence_key_bundle, sign_device_evidence_with_rnd,
 };
-use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{MembershipId, RequestId, UserId};
+use loro_e2ee::loro_e2ee_core::protocol::ledger::types::{MembershipId, UserId};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::{
-    DeviceKind, KeyBundle, LedgerStateSnapshot, MemberAdmission, Operation, Role,
-    possession_digest, sign_ordinary_record_with_rng,
+    DeviceKind, KeyBundle, LedgerStateSnapshot, Operation, sign_ordinary_record_with_rng,
 };
 use loro_e2ee::loro_e2ee_core::protocol::pairing::{
     AdmissionDeviceKind, MemberOfferMode, PairingDirection, PairingKeys, PairingRequestRowV2,
@@ -136,6 +133,8 @@ pub(crate) struct PendingMachineOfferState {
     pub(crate) claim_secret: Zeroizing<[u8; 32]>,
     pub(crate) expires_at: u64,
     pub(crate) lifecycle: MachineOfferLifecycle,
+    /// The relay's claim as last shown to the user, after its MAC verified.
+    pub(crate) claim_reply: Option<Value>,
 }
 
 pub(super) struct PairCompleteOutcome {
@@ -580,188 +579,6 @@ impl LoroE2eeRuntimeEngine {
             "checkpointHash": hex::encode(body.checkpoint_hash),
             "offerCborB64": BASE64_STANDARD.encode(body_bytes),
             "signatureB64": BASE64_STANDARD.encode(sig),
-            "state": state,
-        }))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) async fn admit_member_typed(
-        &self,
-        workspace_id: &WorkspaceId,
-        membership_id: MembershipId,
-        user_id: UserId,
-        request_id: RequestId,
-        key_bundle: KeyBundle,
-        evidence_cbor: &[u8],
-        expires_at: Option<u64>,
-        role: Role,
-        credential_hash_hex: Option<String>,
-    ) -> PortResult<[u8; 32]> {
-        let rt = self.resolve_runtime_for_command(workspace_id, None).await?;
-        let mut rec_hash = if let (Some(cred_hash), Some(cloud)) =
-            (credential_hash_hex, self.cloud_rpc.as_ref())
-        {
-            drop(
-                rt.sync_ledger()
-                    .await
-                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
-            );
-            let custody = self.unseal_workspace_custody(workspace_id).await?;
-            let (head_hash, _) = custody.checkpoint.ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::Conflict,
-                    "missing ledger checkpoint head for member admission",
-                )
-            })?;
-            let profile = ProtocolProfile::LODY_V1;
-            let fields = MemberEvidenceFields {
-                genesis: custody.scope.group_id,
-                request_id,
-                user_id,
-                key_bundle: key_bundle.clone(),
-                expires_at,
-            };
-            let digest = possession_digest(evidence_cbor, &profile);
-            verify_member_evidence(evidence_cbor, &fields, &digest, &profile).map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Forbidden,
-                    format!("verify member evidence: {e}"),
-                )
-            })?;
-            let op = Operation::AdmitMember {
-                membership_id,
-                request: MemberAdmission {
-                    request_id,
-                    user_id,
-                    key_bundle,
-                    expires_at,
-                    possession_digest: digest,
-                },
-            };
-            let signature_seed = custody.signature_seed();
-            let (record_cbor, hash) = sign_ordinary_record_with_rng(
-                &signature_seed,
-                &custody.device_id,
-                &head_hash,
-                &op,
-                &mut OsCryptoRng,
-                &profile,
-            )
-            .map_err(|e| {
-                PortError::new(
-                    PortErrorKind::Internal,
-                    format!("sign AdmitMember record: {e}"),
-                )
-            })?;
-            let reply = cloud
-                .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesAppendRecord {
-                    workspace_id: workspace_id.0.clone(),
-                    request_id: hex::encode(hash),
-                    record_hex: hex::encode(record_cbor),
-                    credential_hash: Some(cred_hash),
-                    machine_pairing_session_id: None,
-                    evidence_hex: Some(hex::encode(evidence_cbor)),
-                })
-                .await?;
-            if reply["status"] != "committed" || reply["recordHash"] != hex::encode(hash) {
-                return Err(PortError::new(
-                    PortErrorKind::Conflict,
-                    "member admission unconfirmed",
-                ));
-            }
-            drop(
-                rt.sync_ledger()
-                    .await
-                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
-            );
-            hash
-        } else {
-            rt.admit_member(
-                membership_id,
-                user_id,
-                request_id,
-                key_bundle,
-                evidence_cbor,
-                expires_at,
-            )
-            .await
-            .map_err(|e| self.handle_runtime_err(workspace_id, e))?
-        };
-
-        if role != Role::Member {
-            let custody = self.unseal_workspace_custody(workspace_id).await?;
-            let (head_hash, expected_head_seq) = custody.checkpoint.unwrap_or((rec_hash, 1));
-            let signature_seed = custody.signature_seed();
-            let profile = ProtocolProfile::LODY_V1;
-            let op = Operation::SetRole {
-                membership_id,
-                role,
-            };
-            let (set_role_cbor, set_role_hash) = sign_ordinary_record_with_rng(
-                &signature_seed,
-                &custody.device_id,
-                &head_hash,
-                &op,
-                &mut OsCryptoRng,
-                &profile,
-            )
-            .map_err(|e| {
-                PortError::new(PortErrorKind::Internal, format!("sign SetRole record: {e}"))
-            })?;
-            let _receipt = self
-                .control_adapter(workspace_id)
-                .append_ledger_event(&custody.scope.group_id, expected_head_seq, set_role_cbor)
-                .await
-                .map_err(|e| map_runtime_err(&RuntimeError::Backend(e)))?;
-            drop(
-                rt.sync_ledger()
-                    .await
-                    .map_err(|e| self.handle_runtime_err(workspace_id, e))?,
-            );
-            rec_hash = set_role_hash;
-        }
-        Ok(rec_hash)
-    }
-
-    pub(super) async fn handle_admit_member(
-        &self,
-        workspace_id: &WorkspaceId,
-        payload: &Value,
-    ) -> PortResult<Value> {
-        let membership_id = parse_optional_membership_id(payload, "membershipId")?;
-        let user_id = parse_user_id_or_default(payload)?;
-        let request_id: RequestId = parse_optional_membership_id(payload, "requestId")?;
-        let key_bundle = parse_key_bundle(payload)?;
-        let evidence_b64 = require_str(payload, "evidenceCborB64")?;
-        let evidence_cbor = BASE64_STANDARD.decode(evidence_b64).map_err(|e| {
-            PortError::new(PortErrorKind::InvalidInput, format!("evidenceCborB64: {e}"))
-        })?;
-        let expires_at = payload.get("expiresAt").and_then(Value::as_u64);
-        let role = match optional_str(payload, "role") {
-            Some("admin") => Role::Admin,
-            Some("guest") => Role::Guest,
-            _ => Role::Member,
-        };
-        let cred_hash = optional_str(payload, "credentialHash").map(ToOwned::to_owned);
-
-        let rec_hash = Box::pin(self.admit_member_typed(
-            workspace_id,
-            membership_id,
-            user_id,
-            request_id,
-            key_bundle,
-            &evidence_cbor,
-            expires_at,
-            role,
-            cred_hash,
-        ))
-        .await?;
-        let state = self.refresh_and_emit_status(workspace_id).await?;
-        Ok(json!({
-            "workspaceId": workspace_id.0,
-            "membershipId": hex::encode(membership_id),
-            "userId": hex::encode(user_id),
-            "recordHash": hex::encode(rec_hash),
             "state": state,
         }))
     }
@@ -1911,18 +1728,24 @@ impl LoroE2eeRuntimeEngine {
                     None => DEFAULT_MACHINE_OFFER_TTL_MS,
                 };
                 let expires_at_ms = now_ms.saturating_add(ttl_ms);
-                let default_origin = self
-                    .control_backend
-                    .profile()
-                    .server_origin_typed()?
-                    .as_str()
-                    .to_string();
+                // The CLI claims on the site, but fetches the ledger and key delivery
+                // through Convex. A split-origin server refuses RPCs at the site.
+                let profile = self.control_backend.profile();
+                let deployment = profile
+                    .control_api_url()?
+                    .to_url()?
+                    .origin()
+                    .ascii_serialization();
+                let ingress = match profile.typed_site_origin()? {
+                    Some(site) => site,
+                    None => profile.server_origin_typed()?,
+                };
                 let deployment_url = p
                     .deployment_url
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&default_origin)
+                    .unwrap_or(&deployment)
                     .trim_end_matches('/')
                     .to_string();
                 let ingress_url = p
@@ -1930,7 +1753,7 @@ impl LoroE2eeRuntimeEngine {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(&deployment_url)
+                    .unwrap_or(ingress.as_str())
                     .trim_end_matches('/')
                     .to_string();
 
@@ -1996,6 +1819,7 @@ impl LoroE2eeRuntimeEngine {
                         claim_secret: claim_secret_bytes,
                         expires_at: expires_at_ms,
                         lifecycle: MachineOfferLifecycle::Offered,
+                        claim_reply: None,
                     },
                 );
 
@@ -2132,6 +1956,7 @@ impl LoroE2eeRuntimeEngine {
                             }
                         }
                     }
+                    current.claim_reply = Some(reply.clone());
                     return encode_s5(
                         "e2eeMachineOffer",
                         E2eeMachineOfferResult {
@@ -2152,13 +1977,7 @@ impl LoroE2eeRuntimeEngine {
 
                 if matches!(
                     status_str.as_str(),
-                    "expired"
-                        | "cancelled"
-                        | "canceled"
-                        | "conflict"
-                        | "admitted"
-                        | "ready"
-                        | "approved"
+                    "expired" | "cancelled" | "canceled" | "conflict" | "ready" | "approved"
                 ) {
                     let mut offers = self.pending_machine_offers.lock().await;
                     if offers.get(&offer_id).is_some_and(|entry| {
@@ -2227,7 +2046,9 @@ impl LoroE2eeRuntimeEngine {
                     })
                     .await?;
                 let status_str = reply["status"].as_str().unwrap_or("pending");
-                if status_str != "claimed" {
+                // An admission that already started may finish after the command ran out.
+                let resuming = matches!(status_str, "admitting" | "admitted" | "ready");
+                if status_str != "claimed" && !resuming {
                     return Err(PortError::new(
                         PortErrorKind::Conflict,
                         format!("machine offer cannot be approved in status '{status_str}'"),
@@ -2306,8 +2127,8 @@ impl LoroE2eeRuntimeEngine {
                         )
                     })?;
                     let now = self.clock.now_epoch_ms().as_u64();
-                    if now >= current.expires_at
-                        || expires_at.is_some_and(|t| now >= t)
+                    let expired = now >= current.expires_at || expires_at.is_some_and(|t| now >= t);
+                    if (expired && !resuming)
                         || target.machine_id != resolved_machine_id
                         || p.machine_id.as_deref() != Some(resolved_machine_id.as_str())
                     {
@@ -2357,21 +2178,18 @@ impl LoroE2eeRuntimeEngine {
                         self.pending_machine_offers.lock().await.remove(&offer_id);
                     }
                     Err(err) => {
+                        // The offer stays, so the user can approve again.
                         let mut offers = self.pending_machine_offers.lock().await;
-                        if is_retryable_machine_admit_error(&err) {
-                            if let Some(entry) = offers.get_mut(&offer_id)
-                                && let MachineOfferLifecycle::Admitting {
-                                    displayed_mac,
-                                    displayed_summary,
-                                } = &entry.lifecycle
-                            {
-                                entry.lifecycle = MachineOfferLifecycle::ClaimVerified {
-                                    displayed_mac: displayed_mac.clone(),
-                                    displayed_summary: displayed_summary.clone(),
-                                };
-                            }
-                        } else {
-                            offers.remove(&offer_id);
+                        if let Some(entry) = offers.get_mut(&offer_id)
+                            && let MachineOfferLifecycle::Admitting {
+                                displayed_mac,
+                                displayed_summary,
+                            } = &entry.lifecycle
+                        {
+                            entry.lifecycle = MachineOfferLifecycle::ClaimVerified {
+                                displayed_mac: displayed_mac.clone(),
+                                displayed_summary: displayed_summary.clone(),
+                            };
                         }
                         return Err(err);
                     }
@@ -2496,8 +2314,14 @@ impl LoroE2eeRuntimeEngine {
         };
         let active = |view: &LedgerStateSnapshot| !view.rotation_required && device_admitted(view);
         if snapshot.devices.contains_key(&target.device_id) {
-            if !active(&snapshot) {
+            if !device_admitted(&snapshot) {
                 return Err(invalid_machine_admission());
+            }
+            // An earlier approval can have stopped before the replaced machine's rotation.
+            if snapshot.rotation_required {
+                let _rotated_epoch = Box::pin(runtime.rotate_epoch(RotationKind::PublishEpoch))
+                    .await
+                    .map_err(|e| map_runtime_err(&e))?;
             }
             let result = cloud
                 .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMachinePairingAuthorizeExisting {
@@ -2606,6 +2430,9 @@ impl LoroE2eeRuntimeEngine {
         id_hasher.update(b"\0");
         id_hasher.update(target.device_id);
         id_hasher.update(view.epoch.to_be_bytes());
+        // Each sealing differs, and the mailbox refuses a different one under a used id,
+        // so approving again after a lost reply needs an id of its own.
+        id_hasher.update(frame_hex.as_bytes());
         let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
         let receipt = cloud
             .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeMailboxPut {
@@ -2625,13 +2452,6 @@ impl LoroE2eeRuntimeEngine {
 
 fn invalid_machine_admission() -> PortError {
     PortError::new(PortErrorKind::Forbidden, "unverified machine admission")
-}
-
-fn is_retryable_machine_admit_error(err: &PortError) -> bool {
-    matches!(
-        err.kind,
-        PortErrorKind::Unavailable | PortErrorKind::Timeout
-    ) || err.disposition.is_retryable()
 }
 
 fn normalize_summary(summary: &str) -> String {
@@ -2668,7 +2488,7 @@ fn extract_claimed_machine_id(reply: &Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn verify_machine_claim_mac(
+pub(super) fn verify_machine_claim_mac(
     claim_secret: &[u8; 32],
     genesis_hash: &GroupId,
     offer_id: &str,

@@ -138,6 +138,25 @@ export interface EvaluateOptions {
   globals?: Record<string, unknown>;
 }
 
+const SAFE_INTL = Object.freeze({
+  NumberFormat: Intl.NumberFormat,
+  DateTimeFormat: Intl.DateTimeFormat,
+  RelativeTimeFormat: Intl.RelativeTimeFormat,
+  Collator: Intl.Collator,
+});
+
+const ALLOWED_CONSTRUCTORS: WeakSet<Function> = new WeakSet([
+  Date,
+  RegExp,
+  Map,
+  Set,
+  URLSearchParams,
+  Intl.NumberFormat,
+  Intl.DateTimeFormat,
+  Intl.RelativeTimeFormat,
+  Intl.Collator,
+]);
+
 /** The safe global surface: pure, ambient values only. */
 const SAFE_GLOBALS: Record<string, unknown> = Object.freeze({
   Math,
@@ -146,6 +165,12 @@ const SAFE_GLOBALS: Record<string, unknown> = Object.freeze({
   String,
   Boolean,
   Array,
+  Date,
+  RegExp,
+  Map,
+  Set,
+  URLSearchParams,
+  Intl: SAFE_INTL,
   Object: Object.freeze({
     keys: Object.keys,
     values: Object.values,
@@ -158,6 +183,8 @@ const SAFE_GLOBALS: Record<string, unknown> = Object.freeze({
   isFinite,
   parseFloat,
   parseInt,
+  encodeURIComponent,
+  decodeURIComponent,
   undefined,
   NaN,
   Infinity,
@@ -356,6 +383,8 @@ function evalNode(node: AstNode, env: Env, budget: Budget): unknown {
       return evalMember(node, env, budget).value;
     case 'CallExpression':
       return evalCall(node, env, budget);
+    case 'NewExpression':
+      return evalNew(node, env, budget);
     case 'ChainExpression':
       return evalNode(field<AstNode>(node, 'expression'), env, budget);
     case 'SequenceExpression': {
@@ -626,6 +655,22 @@ function evalCall(node: AstNode, env: Env, budget: Budget): unknown {
     if (Array.isArray(obj) && ARRAY_CALLBACK_METHODS.has(key)) {
       return runArrayMethod(obj, key, node, env, budget);
     }
+    if (obj === Array && key === 'from') {
+      return runArrayFrom(node, env, budget);
+    }
+    if ((obj instanceof Map || obj instanceof Set) && key === 'forEach') {
+      const args = (field<AstNode[]>(node, 'arguments') ?? []).map((arg) =>
+        evalNode(arg, env, budget)
+      );
+      const cb = args[0];
+      if (isInterpretedFunction(cb)) {
+        (obj as Map<unknown, unknown>).forEach((v, k) => {
+          budget.step(node);
+          callValue(cb, undefined, [v, k, obj]);
+        });
+        return undefined;
+      }
+    }
   } else {
     fn = evalNode(calleeNode, env, budget);
     if (fn == null && field<boolean>(node, 'optional') === true) return undefined;
@@ -644,6 +689,40 @@ function evalCall(node: AstNode, env: Env, budget: Budget): unknown {
     }
   }
   return callValue(fn, thisArg, args);
+}
+
+function evalNew(node: AstNode, env: Env, budget: Budget): unknown {
+  const calleeNode = field<AstNode>(node, 'callee');
+  const ctor = evalNode(calleeNode, env, budget);
+  if (typeof ctor !== 'function' || !ALLOWED_CONSTRUCTORS.has(ctor)) {
+    throw new EvalAbort('constructor is not allowed', calleeNode);
+  }
+  const args: unknown[] = [];
+  for (const arg of field<AstNode[]>(node, 'arguments') ?? []) {
+    if (arg.type === 'SpreadElement') {
+      const spread = evalNode(field<AstNode>(arg, 'argument'), env, budget);
+      if (!isIterable(spread)) throw new EvalAbort('spread argument is not iterable', arg);
+      args.push(...(spread as unknown[]));
+    } else {
+      args.push(evalNode(arg, env, budget));
+    }
+  }
+  if (ctor === RegExp && typeof args[0] === 'string' && args[0].length > 512) {
+    throw new EvalAbort('RegExp pattern exceeds 512 characters', node);
+  }
+  return Reflect.construct(ctor, args);
+}
+
+function runArrayFrom(node: AstNode, env: Env, budget: Budget): unknown[] {
+  const args = (field<AstNode[]>(node, 'arguments') ?? []).map((arg) => evalNode(arg, env, budget));
+  const source = args[0];
+  const mapFn = args[1];
+  const list = Array.from(source as ArrayLike<unknown> | Iterable<unknown>);
+  if (list.length > 0) {
+    for (let i = 0; i < list.length; i += 1) budget.step(node);
+  }
+  if (mapFn === undefined) return list;
+  return list.map((el, i) => callValue(mapFn, undefined, [el, i]));
 }
 
 /**
@@ -769,6 +848,20 @@ function runStatement(node: AstNode, env: Env, budget: Budget): void {
     case 'ExpressionStatement':
       evalNode(field<AstNode>(node, 'expression'), env, budget);
       return;
+    case 'FunctionDeclaration': {
+      const id = field<AstNode | null>(node, 'id');
+      if (id?.type === 'Identifier') {
+        const fn: InterpretedFunction = {
+          kind: 'genui-fn',
+          params: field<AstNode[]>(node, 'params'),
+          body: field<AstNode>(node, 'body'),
+          env,
+          budget,
+        };
+        env.declare(field<string>(id, 'name'), fn, false);
+      }
+      return;
+    }
     case 'VariableDeclaration': {
       const mutable = field<string>(node, 'kind') !== 'const';
       for (const declaration of field<AstNode[]>(node, 'declarations')) {

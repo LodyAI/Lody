@@ -5,6 +5,7 @@ import {
   ACP_ERROR_CODES,
   classifyCapacityFailure,
   extractCapacityResetAt,
+  getACPErrorFailureCode,
   getACPErrorUserMessage,
   isAcpSessionStorageIncompatibleError,
   isAuthenticationRequiredACPError,
@@ -30,6 +31,23 @@ describe('ACP error classification', () => {
       message: 'Internal error',
       data: { details: 'Connection is disposed.' },
     });
+  });
+
+  it('reads only schema-known failure codes from structured ACP error data', () => {
+    const base = { code: ACP_ERROR_CODES.AUTH_REQUIRED, message: 'Verify your account' };
+    expect(
+      getACPErrorFailureCode({
+        ...base,
+        data: { code: 'antigravity_verification_required' },
+      })
+    ).toBe('antigravity_verification_required');
+    expect(getACPErrorFailureCode({ ...base, data: { code: 'git_executable_not_found' } })).toBe(
+      'git_executable_not_found'
+    );
+    expect(
+      getACPErrorFailureCode({ ...base, data: { code: 'untrusted_provider_code' } })
+    ).toBeUndefined();
+    expect(getACPErrorFailureCode(base)).toBeUndefined();
   });
 
   it('keeps startup diagnostics out of generic disconnect classification', () => {

@@ -151,7 +151,7 @@ export const LAYOUT_CASES: LayoutCase[] = [
   {
     name: 'pinned-sections-deleted-section-and-hidden-counts',
     description:
-      'Default section first, then sections by key; keyed rows by key, unkeyed by activity; a row naming a deleted section shows in the default one; an opened row follows its pinned opener; scope-hidden counts fold unknown sections into the default.',
+      'Default section first, then sections by key; keyed rows by key, unkeyed by activity; a deleted section releases its row to Focus; an opened row has its own placement; deleted sections do not count toward the default.',
     input: layoutInput(
       [
         session('pin-keyed', { isPinned: true, orderKey: K2 }),
@@ -203,9 +203,9 @@ export const LAYOUT_CASES: LayoutCase[] = [
     ),
   },
   {
-    name: 'pinned-root-carries-opened-rows-at-any-depth',
+    name: 'pinned-root-leaves-opened-rows-independent',
     description:
-      'A row opened by a row the pinned root opened follows the root into its section and nests under it, like the direct child.',
+      'A child in Focus remains a root there with its own child when its parent is placed elsewhere.',
     input: layoutInput(
       [
         session('root', { isPinned: true, pinSectionId: 'work', orderKey: K1 }),
@@ -288,8 +288,10 @@ export type CommandCase = {
 
 const tree = [
   session('root', { orderKey: K2 }),
-  session('child', { openedById: 'root', snoozedUntil: NOW + HOUR }),
+  session('child', { openedById: 'root' }),
   session('grandchild', { openedById: 'child', lastMessageAt: NOW + 5 * MINUTE }),
+  session('later-child', { openedById: 'root', snoozedUntil: NOW + HOUR }),
+  session('settled-child', { openedById: 'root', settledAt: NOW - HOUR }),
   session('unrelated', { orderKey: K3 }),
 ];
 const treeState = state(tree, {
@@ -333,7 +335,7 @@ export const COMMAND_CASES: CommandCase[] = [
   {
     name: 'snooze-opened-tree',
     description:
-      'Including opened sub-conversations reaches every descendant, also ones the list does not show.',
+      'Including opened sub-conversations reaches only visible descendants in the same Status partition, leaving other tiers and hidden rows alone.',
     state: treeState,
     command: { type: 'snooze', sessionId: 'root', until: NOW + DAY, includeOpened: true },
   },
@@ -351,7 +353,8 @@ export const COMMAND_CASES: CommandCase[] = [
   },
   {
     name: 'settle-tree-tolerates-clock-skew',
-    description: 'settledAt is max(now, lastMessageAt) per target, and clears snoozedUntil.',
+    description:
+      'settledAt is max(now, lastMessageAt) per visible same-partition target, leaving other tiers and hidden rows alone.',
     state: treeState,
     command: { type: 'settle', sessionId: 'root', includeOpened: true },
   },
@@ -359,7 +362,7 @@ export const COMMAND_CASES: CommandCase[] = [
     name: 'move-to-focus-only-this',
     description: 'Move to Focus clears snooze and settle and records focusRestoredAt.',
     state: treeState,
-    command: { type: 'moveToFocus', sessionId: 'child', includeOpened: false },
+    command: { type: 'moveToFocus', sessionId: 'later-child', includeOpened: false },
   },
   {
     name: 'pin-goes-to-top-of-default-section',
@@ -394,9 +397,8 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'move', sessionId: 'f2', to: { area: 'focus' }, beforeId: 'gone' },
   },
   {
-    name: 'move-later-row-into-focus-restores-opened',
-    description:
-      'Dropping a Later row into Focus restores it and its opened sub-conversations; only the dropped row gets a key.',
+    name: 'move-later-row-into-focus-alone',
+    description: 'Dropping a Later row into Focus restores only that row.',
     state: state(focusList),
     command: { type: 'move', sessionId: 'later-row', to: { area: 'focus' }, beforeId: 'f1' },
   },
@@ -489,9 +491,8 @@ export const COMMAND_CASES: CommandCase[] = [
     command: { type: 'move', sessionId: 'f1', to: { area: 'focus' }, beforeId: 'zero' },
   },
   {
-    name: 'pin-lands-above-a-pin-whose-section-was-deleted',
-    description:
-      'A pin naming a deleted section shows in the default section, so a new pin is keyed above it too.',
+    name: 'pin-ignores-rows-from-deleted-sections',
+    description: 'A deleted section no longer affects default pin ordering.',
     state: state(
       [
         session('orphan', { isPinned: true, pinSectionId: 'deleted', orderKey: K1 }),
@@ -654,5 +655,58 @@ export const COMMAND_CASES: CommandCase[] = [
       session('opened', { openedById: 'opener' }),
     ]),
     command: { type: 'newSessionOrder', sessionId: 'opened' },
+  },
+  {
+    name: 'settle-skips-other-tier-and-hidden-children',
+    description:
+      'When a Focus parent has no visible children in Focus (only Later, Settled, hidden, or a Focus grandchild behind a Later parent), settling with includeOpened touches only the parent.',
+    state: state(
+      [
+        session('root', { orderKey: K2 }),
+        session('later-child', { openedById: 'root', snoozedUntil: NOW + HOUR }),
+        session('focus-grandchild-behind-later', { openedById: 'later-child' }),
+        session('settled-child', { openedById: 'root', settledAt: NOW - HOUR }),
+      ],
+      {
+        related: [session('hidden-focus-child', { openedById: 'root' })],
+      }
+    ),
+    command: { type: 'settle', sessionId: 'root', includeOpened: true },
+  },
+  {
+    name: 'snooze-later-parent-only-affects-later-children',
+    description:
+      'Snoozing a Later parent with includeOpened affects only children visible under it in Later, leaving Focus and Settled children alone.',
+    state: state([
+      session('later-root', { snoozedUntil: NOW + HOUR }),
+      session('later-child', { openedById: 'later-root', snoozedUntil: NOW + 2 * HOUR }),
+      session('focus-child', { openedById: 'later-root' }),
+      session('settled-child', { openedById: 'later-root', settledAt: NOW - HOUR }),
+    ]),
+    command: { type: 'snooze', sessionId: 'later-root', until: NOW + DAY, includeOpened: true },
+  },
+  {
+    name: 'settle-pinned-parent-only-affects-same-section-children',
+    description:
+      'Settling a Pinned parent with includeOpened affects only sub-conversations rendered under it in the same pin section.',
+    state: state(
+      [
+        session('pin-work', { isPinned: true, pinSectionId: 'work', orderKey: K1 }),
+        session('focus-child', { openedById: 'pin-work' }),
+        session('same-section-child', {
+          openedById: 'pin-work',
+          isPinned: true,
+          pinSectionId: 'work',
+        }),
+        session('other-section-child', {
+          isPinned: true,
+          pinSectionId: 'home',
+          openedById: 'pin-work',
+          orderKey: K2,
+        }),
+      ],
+      { sections: [section('work', K2, 'Work'), section('home', K3, 'Home')] }
+    ),
+    command: { type: 'settle', sessionId: 'pin-work', includeOpened: true },
   },
 ];

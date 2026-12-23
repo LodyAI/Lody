@@ -84,7 +84,7 @@ const createNotificationPort = (
   ...overrides,
 });
 
-const focusedDesktopPresence = (
+const openDesktopPresence = (
   userId: string,
   updatedAt: number = getServerNow()
 ): LodyPresenceStateMap => ({
@@ -167,8 +167,8 @@ describe('MessageHandler completion push with desktop foreground presence', () =
     return { notify, notifySessionCompleted, syncLiveActivitySummary };
   };
 
-  it('skips the mobile push while the recipient has a focused desktop in any hosted workspace', async () => {
-    const otherWorkspace = focusedDesktopPresence('u-1');
+  it('skips the mobile push while the recipient has the desktop app open in any hosted workspace', async () => {
+    const otherWorkspace = openDesktopPresence('u-1');
     const h = setup({ own: {}, hosted: () => [{}, otherWorkspace] });
     await h.notify();
     expect(h.notifySessionCompleted).not.toHaveBeenCalled();
@@ -177,10 +177,10 @@ describe('MessageHandler completion push with desktop foreground presence', () =
   });
 
   it.each([
-    ['another user is focused', () => focusedDesktopPresence('u-2')],
+    ['another user has the desktop open', () => openDesktopPresence('u-2')],
     [
       'the desktop entry expired',
-      () => focusedDesktopPresence('u-1', getServerNow() - LODY_PRESENCE_TTL_MS),
+      () => openDesktopPresence('u-1', getServerNow() - LODY_PRESENCE_TTL_MS),
     ],
     ['presence is unavailable', () => null],
   ])('sends the mobile push when %s', async (_label, own) => {
@@ -203,7 +203,7 @@ describe('MessageHandler completion push with desktop foreground presence', () =
 });
 
 describe('MessageHandler permission notifications', () => {
-  it('sends ordinary permission push independently of a successful silent Live Activity, even while the recipient desktop is focused', async () => {
+  it('skips the permission push while the recipient desktop app is open, keeping the inbox record and silent Live Activity', async () => {
     const logger = createSilentLogger();
 
     const sessionId = 's-1' as SessionId;
@@ -269,8 +269,8 @@ describe('MessageHandler permission notifications', () => {
       isTransportConnected: vi.fn(() => true),
       publishSessionPresence: vi.fn(),
       clearSessionPresence: vi.fn(),
-      // Desktop focus suppresses only completion pushes, never permission requests.
-      getPresenceStates: vi.fn(() => focusedDesktopPresence('active-user')),
+      // An open desktop app shows the request itself; the phone stays quiet.
+      getPresenceStates: vi.fn(() => openDesktopPresence('active-user')),
     };
 
     const sessionManager = {
@@ -368,14 +368,7 @@ describe('MessageHandler permission notifications', () => {
       expect.objectContaining({ awaitingUserSince: expect.any(Number) })
     );
     expect(sessionDoc.setStatus).toHaveBeenLastCalledWith(SessionStatusFactory.running());
-    expect(notifyPermissionRequested).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionId,
-        userId: 'active-user',
-        requestId: 'req1',
-        toolCallId: 'tc1',
-      })
-    );
+    expect(notifyPermissionRequested).not.toHaveBeenCalled();
     expect(syncLiveActivitySummary).toHaveBeenCalledWith(
       expect.not.objectContaining({
         permissionAlert: expect.anything(),

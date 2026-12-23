@@ -586,7 +586,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             )
           ),
         memberJoinRequests: (id) => run(withSession(id, (session) => session.members.pending())),
-        approveMemberJoin: (id, requestId, mode) =>
+        approveMemberJoin: (id, requestId, mode, keyPackageHex) =>
           run(
             withSession(id, (session) =>
               Effect.gen(function* () {
@@ -601,12 +601,12 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
                   device = resumedMemberAdmission(resumed.record, requestId);
                 }
                 if (device !== undefined && session.members.previewed(requestId)) {
-                  const verified = yield* session.members.admission(requestId, mode);
+                  const verified = yield* session.members.admission(requestId, mode, keyPackageHex);
                   if (verified.command || verified.device !== device)
                     return yield* fail('conflict');
                 }
                 if (device === undefined) {
-                  const verified = yield* session.members.admission(requestId, mode);
+                  const verified = yield* session.members.admission(requestId, mode, keyPackageHex);
                   if (verified.command) {
                     const result = yield* session.execute(verified.command, verified.evidence);
                     yield* session.acknowledge(result);
@@ -1281,6 +1281,7 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
           (cause: unknown) => report('e2ee-rotation-key-delivery', cause)
         );
       }),
+    ownerRemovalRotatesKey: true,
     removeMember: (id, membership) =>
       run(
         withSession(id, (session) =>

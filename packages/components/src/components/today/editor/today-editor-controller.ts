@@ -18,9 +18,17 @@ import {
   type LexicalEditor,
 } from 'lexical';
 import {
+  buildTodayLink,
+  createTodayAssetId,
   createTodayLinkedHistory,
+  followTodayRedirects,
+  TODAY_REDIRECT_MAX_HOPS,
   getTodayDocId,
+  normalizeTodayCodeLang,
   moveTodayNodesBetweenPages,
+  parseTodayTable,
+  diffIntoLoroText,
+  serializeTodayTable,
   sliceTodayRich,
   type FocusIntent,
   type TodayMoveTarget,
@@ -29,7 +37,15 @@ import {
   type TodayNodeView,
   type TodayMentionTarget,
   type TodayNodeId,
+  type TodayTableEdit,
+  type TodayImageRef,
 } from '@lody/shared';
+import {
+  buildSessionLink,
+  buildTodayWebUrl,
+  parseTodayLink,
+  type TodayLink,
+} from '@lody/shared/session-link';
 import type { TodayPageStore } from '@/lib/today/today-page-store';
 import type { TodayPageStoreCache } from '../../../providers/today-page-store-cache';
 import { MentionDecoratorNode } from '@/ui/mention/mention-node';
@@ -55,16 +71,56 @@ import {
   serializeTodayFragments,
   todayRichToPlain,
   topLevelSelection,
+  type BlockIntent,
   type TodayMentionText,
 } from './block-selection';
 import { MENTION_KEYS, resolveMentionKey } from './mention-keys';
 import { writeTextToClipboard } from '@/lib/clipboard';
-import { isPlainLinkPasteShortcut, readPastedWorkspaceSessionLink } from '@/lib/session-app-url';
+import {
+  buildAppSessionUrl,
+  getAppSessionUrlOrigins,
+  isPlainLinkPasteShortcut,
+  readPastedWorkspaceSessionLink,
+} from '@/lib/session-app-url';
+import { getAppShareOrigin } from '@/lib/app-location';
+import {
+  readPastedTodayLink,
+  todayNodeLinkClipboard,
+  todayNodeLinkLabel,
+} from '../today-node-link';
+import { writeRichTextToClipboard } from '@/lib/clipboard';
 import { getInFlightSessionMentionPreviewOffsetX } from '@/lib/session-mention-drag';
 import { projectTodayDrop, type TodayDropRow, type TodayDropTarget } from '../today-dnd';
 import { $readTodayEditorRich, bindLoroText } from './loro-lexical-binding';
 import { isImeKey, resolveOutlineKey, type OutlineIntent } from './outline-keys';
 import { isMac } from '@/lib/commands/platform';
+import { openTodayDeepLink } from '@/lib/session-deep-link';
+import {
+  isTodayImageElsewhere,
+  prepareTodayImage,
+  resolveTodayImage,
+  storeTodayImage,
+  type PreparedTodayImage,
+  type TodayImageEnvironment,
+  type TodayImageStoreOptions,
+} from '../today-image-assets';
+import { TodayImageUploads } from './today-image-uploads';
+import {
+  TODAY_COPY_MAX_BYTES,
+  TODAY_COPY_MAX_IMAGES,
+  createTodayCopyImages,
+  type TodayCopyImages,
+} from '../today-copy-images';
+import {
+  isTodayImageOnlyCopy,
+  readTodayCopyHtmlPayload,
+  serializeTodayCopyHtml,
+  todayCopyImages,
+  todayCopyNodes,
+  type TodayCopyImage,
+  type TodayCopyNode,
+} from './today-clipboard-html';
+
 import {
   paintTodayLinks,
   todayLinkAtPoint,
@@ -72,7 +128,42 @@ import {
   type TodayLinkRange,
 } from './link-highlights';
 
+/** Image files on a clipboard or drop, in order. */
+export function todayImageFiles(data: DataTransfer | null | undefined): File[] {
+  if (!data) return [];
+  return Array.from(data.files ?? []).filter((file) => file.type.startsWith('image/'));
+}
+
 export type TodayActiveNode = { store: TodayPageStore; nodeId: TodayNodeId };
+
+/** The web custom clipboard format carrying the structured payload. */
+export const TODAY_WEB_CLIPBOARD_MIME = 'web application/x-lody-today';
+/** How long a copy waits for its images before writing link lines instead. */
+export const TODAY_COPY_IMAGE_TIMEOUT_MS = 10_000;
+/** A copy says it is adding images only once that takes longer than this. */
+export const TODAY_COPY_PROGRESS_DELAY_MS = 300;
+
+/**
+ * What a block copy reports (.agents/docs/today-rich-nodes.md §5). `preparing`:
+ * the text is on the clipboard and images are still being added. `copied`:
+ * done, with `images` inline and `linked` written as link lines. `skipped`: the
+ * user chose text only. `aborted`: the window lost focus first, so the images
+ * were left out. `superseded`: a later copy replaced this one.
+ */
+export type TodayCopyStatus =
+  | { kind: 'preparing'; images: number }
+  | { kind: 'copied'; images: number; linked: number }
+  | { kind: 'skipped' }
+  | { kind: 'aborted' }
+  | { kind: 'superseded' };
+
+/** The words of a copied image's link line (set by the host for the UI language). */
+export type TodayCopyLabels = {
+  /** `Image: <alt>`; an image without alt text gets the generic word. */
+  image(alt: string | undefined): string;
+  /** `(Open in Lody)`, after the label in HTML. */
+  open: string;
+};
 export type TodayBlockSelection = { store: TodayPageStore; ids: TodayNodeId[] };
 export type TodayDropIndicator =
   | {
@@ -166,6 +257,39 @@ type CaretTarget =
  * The page holding the caret is pinned so scrolling never releases it.
  * Behavior: specs/today-outline.md (Outline editing).
  */
+/** The cells of a typed GFM header row (`| a | b |`, two or more cells), else null. */
+export function todayTypedTableHeader(text: string): string[] | null {
+  const line = text.trim();
+  if (line.includes('\n') || !/^\|.*\|$/u.test(line) || line.length < 3) return null;
+  // Split only unescaped pipes without requiring RegExp lookbehind in Safari.
+  const cells: string[] = [];
+  let start = 1;
+  for (let i = 1; i < line.length; i++) {
+    if (line[i] !== '|' || (i < line.length - 1 && line[i - 1] === '\\')) continue;
+    cells.push(line.slice(start, i).trim().replaceAll('\\|', '|'));
+    start = i + 1;
+  }
+  return cells.length >= 2 && cells.some((cell) => cell) ? cells : null;
+}
+
+/** The table an empty node turns into: a header and one body row, two columns. */
+const TODAY_EMPTY_TABLE = '|  |  |\n| --- | --- |\n|  |  |';
+
+/** A table cell by row (0 = header) and column. */
+export type TodayTableCell = { row: number; col: number };
+
+/** Block-selection keys that write the page; a read-only page ignores them. */
+const READ_ONLY_BLOCKED_KEYS: ReadonlySet<BlockIntent['type']> = new Set<BlockIntent['type']>([
+  'undo',
+  'redo',
+  'delete',
+  'cycle-todo',
+  'indent',
+  'outdent',
+  'move-up',
+  'move-down',
+]);
+
 export class TodayEditorController {
   readonly editor: LexicalEditor;
   private active: TodayActiveNode | null = null;
@@ -197,6 +321,19 @@ export class TodayEditorController {
   private touchDragging = false;
   private selectedMention: { kind: string; id: string; start: number } | null = null;
   mobile = false;
+  private _readOnly = false;
+  get readOnly(): boolean {
+    return this._readOnly;
+  }
+  set readOnly(next: boolean) {
+    if (this._readOnly === next) return;
+    this._readOnly = next;
+    this.editor.setEditable(!next);
+    if (next) {
+      this.deactivate(false);
+    }
+    this.notify();
+  }
   onSessionMentionTap:
     | ((sessionId: string, anchor: HTMLElement, mode: 'browse' | 'edit') => void)
     | null = null;
@@ -213,6 +350,54 @@ export class TodayEditorController {
   private multiSelecting = false;
   /** Plain-text form of a mention in copies and the Convert to task prompt (set by the host). */
   mentionText: TodayMentionText = (mention) => `@${mention.id}`;
+  /** A mention's title in link labels (set by the host). */
+  mentionTitle: (mention: TodayMentionTarget) => string = (mention) =>
+    mention.label ?? `@${mention.id}`;
+  /**
+   * Whether node links are https addresses (cloud workspaces, set by the
+   * host) or `lody://` links (local-only workspaces).
+   */
+  webLinks = false;
+  /** Where images of this surface are stored (set by the host); null disables inserting. */
+  imageEnv: TodayImageEnvironment | null = null;
+  /** Reports an image that could not be inserted (set by the host). */
+  onImageError: ((error: unknown) => void) | null = null;
+  /** Reports how a block copy with images went (set by the host). */
+  onCopyStatus: ((status: TodayCopyStatus) => void) | null = null;
+  copyLabels: TodayCopyLabels = {
+    image: (alt) => `Image: ${alt?.trim() || 'image'}`,
+    open: '(Open in Lody)',
+  };
+  /** Reads an image's bytes for a copy (replaced in stories). */
+  copyImageSource: ((image: TodayImageRef) => Promise<Blob>) | null = null;
+  private copyImageCache: { env: TodayImageEnvironment; images: TodayCopyImages } | null = null;
+  /** Bumped by every copy; an upgrade still running for an older one gives up. */
+  private copyGeneration = 0;
+  /** Ends the running upgrade's listeners and timers. */
+  private endCopyUpgrade: ((reason?: 'skipped' | 'aborted' | 'superseded') => void) | null = null;
+  private prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Compresses a picked image and computes its ThumbHash (replaced in stories and tests). */
+  prepareImage: (file: Blob) => Promise<PreparedTodayImage> = (file) => prepareTodayImage(file);
+  /** Stores prepared bytes under the given asset id, reporting progress (replaced in stories and tests). */
+  storeImage: (
+    env: TodayImageEnvironment,
+    prepared: PreparedTodayImage,
+    options: TodayImageStoreOptions
+  ) => Promise<TodayImageRef> = storeTodayImage;
+  /** How long an upload shows "Uploaded ✓" before the image is written (0 in tests). */
+  uploadStoredHoldMs = 700;
+  /**
+   * Images on their way into a page: shown with their progress where they will
+   * go, and written (one undo step per paste, drop or pick) only once stored.
+   */
+  readonly uploads = new TodayImageUploads({
+    env: () => this.imageEnv,
+    prepare: (file) => this.prepareImage(file),
+    store: (env, prepared, options) => this.storeImage(env, prepared, options),
+    commit: (store, anchor, refs) => this.placeImages(store, anchor, refs),
+    onError: (error) => this.onImageError?.(error),
+    storedHoldMs: () => this.uploadStoredHoldMs,
+  });
   private pendingCaret: CaretTarget = 'end';
   private root: HTMLElement | null = null;
   private binding: { dispose(): void } | null = null;
@@ -432,6 +617,7 @@ export class TodayEditorController {
       | 'zoom-in'
       | 'block-select'
   ) {
+    if (this._readOnly) return;
     const active = this.active;
     if (!active) return;
     if (type === 'toggle-fold') {
@@ -444,10 +630,11 @@ export class TodayEditorController {
     this.notify();
   }
   insertNewline() {
-    if (!this.active) return;
+    if (this._readOnly || !this.active) return;
     this.editor.dispatchCommand(INSERT_LINE_BREAK_COMMAND, false);
   }
   triggerMentionPicker() {
+    if (this._readOnly) return;
     const active = this.active;
     const root = this.root;
     if (!active || !root) return;
@@ -485,6 +672,7 @@ export class TodayEditorController {
     if (ids.length > 0) this.selectBlocks(store, ids);
   }
   runSelectionMove(type: 'indent' | 'outdent' | 'move-up' | 'move-down') {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store } = selection;
@@ -605,6 +793,7 @@ export class TodayEditorController {
     sessionId?: string,
     source: TodayPageStore = store
   ) {
+    if (this._readOnly) return;
     const moving = new Set<string>(source === store ? (ids ?? []) : []);
     const parentId = (target.parentId ?? this.zoomRoot(store)) as TodayNodeId | null;
     const siblings = store.outline.childIds(parentId).filter((id) => !moving.has(id));
@@ -636,10 +825,21 @@ export class TodayEditorController {
     at: TodayMoveTarget,
     expandParent = false
   ): TodayNodeId[] {
+    if (this._readOnly) return [];
     const keepMultiSelect = this.isMultiSelecting();
     this.clearBlockSelection();
     source.undo.setSelection({ blockSelect: [...ids] });
-    const moved = moveTodayNodesBetweenPages(source, ids, target, at, {
+    const workspaceId = this.workspaceId;
+    // The old page records where each moved node went, so its links follow it.
+    const targetPage = workspaceId
+      ? {
+          outline: target.outline,
+          undo: target.undo,
+          nodeLink: (id: TodayNodeId) =>
+            buildTodayLink(workspaceId, target.userId, target.date, id),
+        }
+      : target;
+    const moved = moveTodayNodesBetweenPages(source, ids, targetPage, at, {
       within: this.zoomRoot(source) ?? undefined,
       expandParent,
     });
@@ -653,6 +853,7 @@ export class TodayEditorController {
   }
 
   canMoveToToday(store: TodayPageStore): boolean {
+    if (this._readOnly) return false;
     return this.today !== null && store.date !== this.today;
   }
 
@@ -707,6 +908,7 @@ export class TodayEditorController {
     bullet: HTMLElement,
     start: { clientX: number; clientY: number }
   ) {
+    if (this._readOnly) return;
     const day = bullet.closest('[data-today-date]');
     const view = bullet.ownerDocument.defaultView;
     if (!day || !view) return;
@@ -819,6 +1021,7 @@ export class TodayEditorController {
     rowElement: HTMLElement,
     start: { clientX: number; clientY: number }
   ) {
+    if (this._readOnly) return;
     const day = rowElement.closest('[data-today-date]');
     const view = rowElement.ownerDocument.defaultView;
     if (!day || !view) return;
@@ -1002,6 +1205,19 @@ export class TodayEditorController {
     if (located && target) this.dropAt(located.store, target, null, sessionId);
   }
 
+  /** Image files dropped on a day: into the row under the pointer, else the page's end. */
+  dropImages(files: readonly File[], x: number, y: number) {
+    if (this._readOnly) return;
+    const located = this.dayAt(x, y);
+    if (!located) return;
+    const stack = this.surface?.ownerDocument.elementsFromPoint?.(x, y) ?? [];
+    const row = stack
+      .map((element) => element.closest('[data-today-node]'))
+      .find((element) => element && located.day.contains(element));
+    const nodeId = row?.getAttribute('data-today-node') as TodayNodeId | null | undefined;
+    void this.insertImages(located.store, nodeId ?? null, files);
+  }
+
   private projectExternal(x: number, y: number) {
     const located = this.dayAt(x, y);
     const previewOffsetX = getInFlightSessionMentionPreviewOffsetX();
@@ -1063,6 +1279,7 @@ export class TodayEditorController {
 
   /** Replace the `@query` with a mention; one undo brings `@query` back. */
   acceptPicker(target: TodayMentionTarget) {
+    if (this._readOnly) return;
     const picker = this.picker;
     if (!picker) return;
     this.picker = null;
@@ -1145,7 +1362,14 @@ export class TodayEditorController {
   }
 
   activate(store: TodayPageStore, nodeId: TodayNodeId, caret: CaretTarget) {
-    if (!store.outline.getNode(nodeId)) return;
+    if (this._readOnly) return;
+    const target = store.outline.getNode(nodeId);
+    if (!target) return;
+    // A table is shown, not edited as text: the caret selects the whole node.
+    if (target.block?.kind === 'table') {
+      this.selectBlocks(store, [nodeId]);
+      return;
+    }
     this.selection = null;
     this.multiSelecting = false;
     this.pendingCaret = caret;
@@ -1174,6 +1398,7 @@ export class TodayEditorController {
     store.undo.setSelection({ blockSelect: ids });
     this.surface?.ownerDocument.getSelection()?.removeAllRanges();
     this.surface?.focus({ preventScroll: true });
+    this.schedulePrefetch();
     this.notify();
   }
 
@@ -1240,6 +1465,11 @@ export class TodayEditorController {
   onBlockKey(event: KeyboardEvent): boolean {
     const intent = resolveBlockKey(event, isMac() ? 'mac' : 'other');
     if (!intent) return false;
+    // A read-only page keeps selection and navigation keys; every block write is swallowed.
+    if (this._readOnly && READ_ONLY_BLOCKED_KEYS.has(intent.type)) {
+      event.preventDefault();
+      return true;
+    }
     // Undo works on the surface whether or not blocks are still selected (a
     // deleted selection leaves none, and an emptied page mounts no editor).
     if (intent.type === 'undo' || intent.type === 'redo') {
@@ -1350,18 +1580,282 @@ export class TodayEditorController {
     if (!selection || !event.clipboardData) return false;
     const { store } = selection;
     const roots = topLevelSelection(this.rowsOf(store), selection.ids);
-    const fragments = store.outline.extract(roots);
     event.preventDefault();
-    event.clipboardData.setData('text/plain', serializeTodayFragments(fragments, this.mentionText));
-    event.clipboardData.setData(
-      TODAY_CLIPBOARD_MIME,
-      JSON.stringify({ v: TODAY_CLIPBOARD_VERSION, fragments })
-    );
-    if (cut) this.deleteBlocks(store, roots);
+    this.writeBlockCopy(event.clipboardData, store, roots, true);
+    // Read-only: a cut still copies, but never removes the blocks.
+    if (cut && !this._readOnly) this.deleteBlocks(store, roots);
     return true;
   }
 
+  /** The images a copy can put inline: prepared per workspace, null without an image store. */
+  private copyImages(): TodayCopyImages | null {
+    const env = this.imageEnv;
+    if (!env) return null;
+    if (this.copyImageCache?.env !== env) {
+      const source =
+        this.copyImageSource ??
+        (async (image: TodayImageRef) => {
+          const response = await fetch(await resolveTodayImage(env, image));
+          if (!response.ok) throw new Error('Image unavailable');
+          return response.blob();
+        });
+      this.copyImageCache = {
+        env,
+        images: createTodayCopyImages((image) => {
+          if (isTodayImageElsewhere(env, image)) {
+            return Promise.reject(new Error('Image held by another machine'));
+          }
+          return source(image);
+        }),
+      };
+    }
+    return this.copyImageCache.images;
+  }
+
+  /** Prepare the selection's images shortly after it settles, so a copy finds them ready. */
+  private schedulePrefetch() {
+    if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
+    this.prefetchTimer = setTimeout(() => {
+      this.prefetchTimer = null;
+      void this.prepareSelectionImages();
+    }, 100);
+  }
+
+  /** Prepare the images a copy of the selection would inline; settles when they are done. */
+  async prepareSelectionImages(): Promise<void> {
+    const selection = this.selection;
+    const images = this.copyImages();
+    if (!selection || !images) return;
+    const { outline } = selection.store;
+    const work: Promise<unknown>[] = [];
+    const walk = (ids: readonly TodayNodeId[]) => {
+      for (const id of ids) {
+        if (work.length >= TODAY_COPY_MAX_IMAGES) return;
+        const image = outline.getNode(id)?.image;
+        if (image) work.push(images.prepare(image));
+        walk(outline.childIds(id));
+      }
+    };
+    walk(topLevelSelection(this.rowsOf(selection.store), selection.ids));
+    await Promise.allSettled(work);
+  }
+
+  /** A mention in copied HTML: its label, linked to its address where it has one. */
+  private copyMention = (mention: TodayMentionTarget): { label: string; href: string | null } => {
+    const title = this.mentionTitle(mention).trim();
+    const slug = this.webLinks ? this.workspaceSlug?.trim() : '';
+    if (mention.kind === 'session') {
+      const label = `@${title || mention.id}`;
+      if (slug) return { label, href: buildAppSessionUrl(slug, mention.id) || null };
+      if (!this.workspaceId) return { label, href: null };
+      try {
+        return {
+          label,
+          href: buildSessionLink({ sessionId: mention.id, workspaceId: this.workspaceId }),
+        };
+      } catch {
+        return { label, href: null };
+      }
+    }
+    if (mention.kind === 'today') {
+      const label = title || mention.label || 'Today';
+      const link = parseTodayLink(mention.id);
+      if (!link || !slug) return { label, href: link ? mention.id : null };
+      try {
+        return { label, href: buildTodayWebUrl(getAppShareOrigin(), slug, link) };
+      } catch {
+        return { label, href: mention.id };
+      }
+    }
+    return { label: `@${title || mention.id}`, href: null };
+  };
+
+  /**
+   * Put copied blocks on the clipboard (.agents/docs/today-rich-nodes.md §5):
+   * Markdown text, the structured payload, and HTML with prepared images
+   * inline, all at once. Images still being prepared are link lines for now;
+   * an asynchronous write then replaces the clipboard with them added, unless
+   * the user skips, the window loses focus, or a later copy happens first.
+   */
+  private writeBlockCopy(
+    data: DataTransfer,
+    store: TodayPageStore,
+    roots: TodayNodeId[],
+    withImages: boolean
+  ): { images: number } {
+    this.cancelCopyUpgrade('superseded');
+    const generation = ++this.copyGeneration;
+    const fragments = store.outline.extract(roots);
+    const nodes = todayCopyNodes(store.outline, roots, fragments);
+    const images = todayCopyImages(nodes);
+    const json = JSON.stringify({ v: TODAY_CLIPBOARD_VERSION, fragments });
+    const links = new Map<TodayCopyNode, string | null>();
+    for (const { node } of images) {
+      links.set(node, node.id ? (this.nodeLink(store, node.id)?.url ?? null) : null);
+    }
+    const linkByAsset = new Map(images.map(({ node, image }) => [image.assetId, links.get(node)]));
+    const labels = this.copyLabels;
+    const plain = serializeTodayFragments(fragments, this.mentionText, 0, undefined, (image) => {
+      const label = labels.image(image.alt).replace(/[[\]\\]/g, '\\$&');
+      const href = linkByAsset.get(image.assetId);
+      return href ? `[${label}](${href})` : label;
+    });
+    const prepared = withImages ? this.copyImages() : null;
+    const render = () => {
+      let inlined = 0;
+      let bytes = 0;
+      let linked = 0;
+      const html = serializeTodayCopyHtml(nodes, {
+        mention: this.copyMention,
+        payload: json,
+        image: (node, image): TodayCopyImage => {
+          const ready = prepared?.peek(image.assetId);
+          if (
+            ready &&
+            inlined < TODAY_COPY_MAX_IMAGES &&
+            bytes + ready.bytes <= TODAY_COPY_MAX_BYTES
+          ) {
+            inlined += 1;
+            bytes += ready.bytes;
+            return { kind: 'data', src: ready.dataUrl };
+          }
+          linked += 1;
+          return {
+            kind: 'link',
+            label: `${labels.image(image.alt)} ${labels.open}`,
+            href: links.get(node) ?? null,
+          };
+        },
+      });
+      return { html, inlined, linked };
+    };
+    const now = render();
+    data.setData('text/plain', plain);
+    data.setData(TODAY_CLIPBOARD_MIME, json);
+    data.setData('text/html', now.html);
+    if (images.length === 0) return { images: 0 };
+    if (!prepared) {
+      this.onCopyStatus?.({ kind: 'copied', images: 0, linked: now.linked });
+      return { images: images.length };
+    }
+    const pending = images
+      .slice(0, TODAY_COPY_MAX_IMAGES)
+      .map(({ image }) => image)
+      .filter((image) => !prepared.peek(image.assetId));
+    const imageOnly = isTodayImageOnlyCopy(nodes);
+    const view = this.surface?.ownerDocument.defaultView ?? globalThis.window;
+    const Item = view?.ClipboardItem;
+    const clipboard = view?.navigator.clipboard;
+    if ((pending.length === 0 && !imageOnly) || !Item || !clipboard?.write) {
+      this.onCopyStatus?.({ kind: 'copied', images: now.inlined, linked: now.linked });
+      return { images: images.length };
+    }
+
+    let finished = false;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    let gaveUp: (() => void) | null = null;
+    const stopped = new Promise<never>((_, reject) => {
+      gaveUp = () => reject(new Error('Copy upgrade cancelled'));
+    });
+    stopped.catch(() => {});
+    const live = () => generation === this.copyGeneration && !finished;
+    const settled = Promise.race([
+      Promise.allSettled(pending.map((image) => prepared.prepare(image))),
+      new Promise((resolve) => timers.push(setTimeout(resolve, TODAY_COPY_IMAGE_TIMEOUT_MS))),
+      stopped,
+    ]).then(() => {
+      if (!live()) throw new Error('Copy upgrade cancelled');
+      return render();
+    });
+    settled.catch(() => {});
+    const items: Record<string, Blob | Promise<Blob>> = {
+      'text/plain': new Blob([plain], { type: 'text/plain' }),
+      'text/html': settled.then((result) => new Blob([result.html], { type: 'text/html' })),
+    };
+    if (typeof Item.supports === 'function' && Item.supports(TODAY_WEB_CLIPBOARD_MIME)) {
+      items[TODAY_WEB_CLIPBOARD_MIME] = new Blob([json], { type: TODAY_WEB_CLIPBOARD_MIME });
+    }
+    if (imageOnly) {
+      const first = images[0]!.image;
+      items['image/png'] = Promise.race([prepared.png(first), stopped]).then((blob) => {
+        if (!live()) throw new Error('Copy upgrade cancelled');
+        return blob;
+      });
+    }
+
+    const end = (status: TodayCopyStatus | null) => {
+      if (finished) return;
+      finished = true;
+      for (const timer of timers) clearTimeout(timer);
+      view.removeEventListener('blur', onBlur);
+      view.document.removeEventListener('visibilitychange', onHidden);
+      view.document.removeEventListener('copy', onLaterCopy, true);
+      view.document.removeEventListener('cut', onLaterCopy, true);
+      view.document.removeEventListener('keydown', onKey, true);
+      if (this.endCopyUpgrade === cancel) this.endCopyUpgrade = null;
+      gaveUp?.();
+      if (status) this.onCopyStatus?.(status);
+    };
+    const cancel = (reason?: 'skipped' | 'aborted' | 'superseded') =>
+      end(reason ? { kind: reason } : null);
+    const onBlur = () => cancel('aborted');
+    const onHidden = () => {
+      if (view.document.visibilityState === 'hidden') cancel('aborted');
+    };
+    const onLaterCopy = () => cancel('superseded');
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || this.active) return;
+      cancel('skipped');
+    };
+    this.endCopyUpgrade = cancel;
+    view.addEventListener('blur', onBlur);
+    view.document.addEventListener('visibilitychange', onHidden);
+    view.document.addEventListener('copy', onLaterCopy, true);
+    view.document.addEventListener('cut', onLaterCopy, true);
+    view.document.addEventListener('keydown', onKey, true);
+    timers.push(
+      setTimeout(() => {
+        if (live() && pending.length > 0) {
+          this.onCopyStatus?.({ kind: 'preparing', images: pending.length });
+        }
+      }, TODAY_COPY_PROGRESS_DELAY_MS)
+    );
+    clipboard.write([new Item(items)]).then(
+      () =>
+        settled.then((result) =>
+          end({ kind: 'copied', images: result.inlined, linked: result.linked })
+        ),
+      () => {
+        // The text payload stays on the clipboard; a cancelled upgrade already reported.
+        if (live()) end({ kind: 'aborted' });
+      }
+    );
+    return { images: images.length };
+  }
+
+  /** Whether the selected blocks hold an image (offers "Copy without images"). */
+  selectionHasImages(): boolean {
+    const selection = this.selection;
+    if (!selection) return false;
+    const { outline } = selection.store;
+    const has = (ids: readonly TodayNodeId[]): boolean =>
+      ids.some((id) => Boolean(outline.getNode(id)?.image) || has(outline.childIds(id)));
+    return has(topLevelSelection(this.rowsOf(selection.store), selection.ids));
+  }
+
+  /** Stop a running image upgrade, leaving the text payload on the clipboard. */
+  cancelCopyUpgrade(reason: 'skipped' | 'aborted' | 'superseded' = 'skipped') {
+    this.endCopyUpgrade?.(reason);
+  }
+
+  /** A node menu's to-do toggle (none → to-do → done → none), as one undo step. */
+  cycleNodeTodo(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
+    store.undo.structural(() => store.outline.cycleTodo([nodeId]));
+  }
+
   cycleSelectionTodo() {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store, ids } = selection;
@@ -1369,6 +1863,7 @@ export class TodayEditorController {
   }
 
   toggleDone(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
     const state = store.outline.getNode(nodeId)?.todo;
     if (!state) return;
     store.undo.structural(() =>
@@ -1376,24 +1871,49 @@ export class TodayEditorController {
     );
   }
 
-  copySelection() {
-    if (!this.selection || !this.surface) return;
-    this.surface.focus({ preventScroll: true });
+  /**
+   * Copy the selected blocks from a button. `images: false` writes the text
+   * payload only, with image link lines, and never prepares an image. Resolves
+   * the number of images in the copy.
+   */
+  copySelection(options: { images?: boolean } = {}): number {
+    const selection = this.selection;
+    if (!selection || !this.surface) return 0;
+    const { store } = selection;
+    const roots = topLevelSelection(this.rowsOf(store), selection.ids);
+    let images = 0;
+    const onCopy = (event: ClipboardEvent) => {
+      if (!event.clipboardData) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      images = this.writeBlockCopy(
+        event.clipboardData,
+        store,
+        roots,
+        options.images !== false
+      ).images;
+      copied = true;
+    };
     let copied = false;
+    const doc = this.surface.ownerDocument;
+    this.surface.focus({ preventScroll: true });
+    doc.addEventListener('copy', onCopy, true);
     try {
-      copied = this.surface.ownerDocument.execCommand('copy');
+      doc.execCommand('copy');
     } catch {
       copied = false;
+    } finally {
+      doc.removeEventListener('copy', onCopy, true);
     }
     if (!copied) {
-      const { store } = this.selection;
-      const roots = topLevelSelection(this.rowsOf(store), this.selection.ids);
       const fragments = store.outline.extract(roots);
       void writeTextToClipboard(serializeTodayFragments(fragments, this.mentionText));
     }
+    return images;
   }
 
   deleteSelection() {
+    if (this._readOnly) return;
     const selection = this.selection;
     if (!selection) return;
     const { store } = selection;
@@ -1401,6 +1921,7 @@ export class TodayEditorController {
   }
 
   private deleteBlocks(store: TodayPageStore, roots: TodayNodeId[]) {
+    if (this._readOnly) return;
     this.clearBlockSelection();
     this.apply(
       store,
@@ -1412,7 +1933,21 @@ export class TodayEditorController {
 
   /** Paste after the selected blocks. */
   onBlockPaste(event: ClipboardEvent): boolean {
+    if (this._readOnly) {
+      event.preventDefault();
+      return true;
+    }
     const selection = this.selection;
+    const images =
+      event.clipboardData && todayClipboardJson(event.clipboardData)
+        ? []
+        : todayImageFiles(event.clipboardData);
+    if (selection && images.length > 0 && this.imageEnv) {
+      event.preventDefault();
+      const after = topLevelSelection(this.rowsOf(selection.store), selection.ids).at(-1);
+      void this.insertImages(selection.store, after ?? null, images);
+      return true;
+    }
     const plainLinkPaste = isPlainLinkPasteShortcut(event);
     const fragments =
       event.clipboardData && this.readPastedFragments(event.clipboardData, plainLinkPaste);
@@ -1429,12 +1964,132 @@ export class TodayEditorController {
     return true;
   }
 
-  private resolvePastedSessionId(link: string): string | null {
-    return (
-      readPastedWorkspaceSessionLink(link, {
-        workspaceId: this.workspaceId,
-        workspaceSlug: this.workspaceSlug,
-      })?.sessionId ?? null
+  /**
+   * A pasted link of this workspace as a mention: a conversation, or a Today
+   * node labelled with its current text when its page is open (else the
+   * Markdown link text, else the date).
+   */
+  private resolvePastedLink(link: string, label?: string): string | TodayMentionTarget | null {
+    const session = readPastedWorkspaceSessionLink(link, {
+      workspaceId: this.workspaceId,
+      workspaceSlug: this.workspaceSlug,
+    })?.sessionId;
+    if (session) return session;
+    const today = readPastedTodayLink(link, {
+      workspaceId: this.workspaceId,
+      trustedOrigins: getAppSessionUrlOrigins(),
+    });
+    if (!today) return null;
+    const target = parseTodayLink(today.link);
+    const live = target && this.todayLinkText(target);
+    return {
+      kind: 'today',
+      id: today.link,
+      label: live || label || today.label || target?.date || '',
+    };
+  }
+
+  /** The open page a Today link points into, if any. */
+  todayLinkPage(target: TodayLink): TodayPageStore | null {
+    return this.cache.peek(getTodayDocId(target.userId, target.date)) ?? null;
+  }
+
+  /** A linked node's current label, when its page (or the page it moved to) is open; null otherwise. */
+  todayLinkText(target: TodayLink): string | null {
+    const current = this.followOpenRedirects(target);
+    const page = current && this.todayLinkPage(current);
+    if (!current || !page || !current.focus || current.focus === 'day') return null;
+    const node = page.outline.getNode(current.focus as TodayNodeId);
+    return node ? todayNodeLinkLabel(node, this.mentionTitle, current.date) : null;
+  }
+
+  /** Where a node link points now, following redirects through pages already open. */
+  private followOpenRedirects(target: TodayLink): TodayLink | null {
+    let current = target;
+    for (let hop = 0; hop <= TODAY_REDIRECT_MAX_HOPS; hop += 1) {
+      const page = this.todayLinkPage(current);
+      if (!page || !current.focus || current.focus === 'day') return current;
+      const id = current.focus as TodayNodeId;
+      if (page.outline.getNode(id)) return current;
+      const next = page.outline.redirectOf(id);
+      const parsed = next ? parseTodayLink(next) : null;
+      if (!parsed || parsed.workspaceId !== target.workspaceId) return current;
+      current = parsed;
+    }
+    return current;
+  }
+
+  /** How long a node lookup waits for a page's first sync before calling the node absent. */
+  pageSyncWaitMs = 3000;
+
+  /**
+   * Where a node link's node lives now (.agents/docs/today-rich-nodes.md §2):
+   * itself, the final node of its redirect chain (`moved`), or null when it is gone.
+   */
+  async resolveTodayLink(target: TodayLink): Promise<{ link: TodayLink; moved: boolean } | null> {
+    return followTodayRedirects(target, async (link) => {
+      const docId = getTodayDocId(link.userId, link.date);
+      const store = await this.cache.acquire(docId);
+      try {
+        const id = link.focus as TodayNodeId;
+        const read = () => ({
+          exists: store.outline.getNode(id) !== undefined,
+          redirect: store.outline.redirectOf(id),
+        });
+        const first = read();
+        if (first.exists || first.redirect || this.pageSyncWaitMs <= 0) return first;
+        // A page that has not synced yet may still bring the node or its redirect.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, this.pageSyncWaitMs);
+          void store.synced.then(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+        return read();
+      } finally {
+        this.cache.releaseRef(docId);
+      }
+    });
+  }
+
+  /** Open a node link where its node lives now; `onMovedLink` hears about a followed move. */
+  async openTodayLink(target: TodayLink): Promise<void> {
+    const resolved =
+      target.focus && target.focus !== 'day' ? await this.resolveTodayLink(target) : null;
+    if (resolved?.moved) this.onMovedLink?.(resolved.link);
+    openTodayDeepLink(resolved?.link ?? target);
+  }
+
+  /** Told when a link was followed to a node that moved to another day (set by the host). */
+  onMovedLink: ((link: TodayLink) => void) | null = null;
+
+  /** The address "Copy link" writes for a node: https in cloud workspaces, `lody://` otherwise. */
+  nodeLink(store: TodayPageStore, nodeId: TodayNodeId): { url: string; label: string } | null {
+    const node = store.outline.getNode(nodeId);
+    if (!node || !this.workspaceId) return null;
+    const link: TodayLink = {
+      workspaceId: this.workspaceId,
+      userId: store.userId,
+      date: store.date,
+      focus: nodeId,
+    };
+    const slug = this.workspaceSlug?.trim();
+    const url =
+      this.webLinks && slug
+        ? buildTodayWebUrl(getAppShareOrigin(), slug, link)
+        : buildTodayLink(link.workspaceId, link.userId, link.date, link.focus);
+    return { url, label: todayNodeLinkLabel(node, this.mentionTitle, store.date) };
+  }
+
+  /** "Copy link": the address as text, plus the node's text linked to it as HTML. */
+  async copyNodeLink(store: TodayPageStore, nodeId: TodayNodeId): Promise<boolean> {
+    const link = this.nodeLink(store, nodeId);
+    if (!link) return false;
+    const { plain, html } = todayNodeLinkClipboard(link.url, link.label);
+    return writeRichTextToClipboard(
+      { plain, html },
+      this.surface?.ownerDocument.defaultView ?? undefined
     );
   }
 
@@ -1444,15 +2099,23 @@ export class TodayEditorController {
    */
   private readPastedFragments(data: DataTransfer, plainLinkPaste = false): TodayFragment[] | null {
     const fragments = readClipboard(data);
-    if (!fragments || data.getData(TODAY_CLIPBOARD_MIME) || plainLinkPaste) return fragments;
-    return linkifyTodayFragments(fragments, (link) => this.resolvePastedSessionId(link));
+    if (!fragments || todayClipboardJson(data) || plainLinkPaste) return fragments;
+    return linkifyTodayFragments(fragments, (link, label) => this.resolvePastedLink(link, label));
   }
 
   private onEditorPaste(event: ClipboardEvent | InputEvent | KeyboardEvent | null): boolean {
+    if (this._readOnly) return true;
     const active = this.active;
     if (!active || !event || !('clipboardData' in event) || !event.clipboardData) return false;
     const data = event.clipboardData;
-    const structured = data.getData(TODAY_CLIPBOARD_MIME);
+    const structured = todayClipboardJson(data);
+    // A Today copy pastes as itself, even when it also carries its picture.
+    const images = structured ? [] : todayImageFiles(data);
+    if (images.length > 0 && this.imageEnv) {
+      event.preventDefault();
+      void this.insertImages(active.store, active.nodeId, images);
+      return true;
+    }
     const text = data.getData('text/plain');
     const plainLinkPaste = isPlainLinkPasteShortcut(event);
     let fragments: TodayFragment[] | null;
@@ -1461,7 +2124,7 @@ export class TodayEditorController {
     } else {
       if (plainLinkPaste) return false;
       // One line: keep it verbatim, only turning conversation links into mentions.
-      const rich = linkifyTodayText(text, (link) => this.resolvePastedSessionId(link));
+      const rich = linkifyTodayText(text, (link, label) => this.resolvePastedLink(link, label));
       if (rich.mentions.length === 0 && rich.text === text) return false;
       fragments = [{ ...rich, children: [] }];
     }
@@ -1652,7 +2315,17 @@ export class TodayEditorController {
 
   /** Empty page placeholder clicked or typed into; with `parentId`, a zoomed node's "+". */
   startPage(store: TodayPageStore, parentId?: TodayNodeId) {
+    if (this._readOnly) return;
     const focus = store.undo.structural(() => store.outline.insertFirst('', parentId));
+    this.apply(store, focus);
+  }
+
+  /** The "+" after a day's last node: a new empty top-level node at the page end, editing. */
+  appendNode(store: TodayPageStore) {
+    if (this._readOnly) return;
+    const focus = store.undo.structural(() =>
+      store.outline.paste({ kind: 'page-end' }, [{ text: '', children: [] }])
+    );
     this.apply(store, focus);
   }
 
@@ -1720,6 +2393,8 @@ export class TodayEditorController {
     if (!range || range.start === range.end) return false;
     const rich = sliceTodayRich($readTodayEditorRich(), range.start, range.end);
     event.preventDefault();
+    this.cancelCopyUpgrade('superseded');
+    this.copyGeneration += 1;
     event.clipboardData.setData('text/plain', todayRichToPlain(rich, this.mentionText));
     event.clipboardData.setData(
       TODAY_CLIPBOARD_MIME,
@@ -1737,6 +2412,8 @@ export class TodayEditorController {
     const active = this.active;
     const root = this.root;
     if (!active || !root || this.editor.isComposing()) return false;
+    // A code block takes Enter as a line break.
+    if (active.store.outline.getNode(active.nodeId)?.block?.kind === 'code') return false;
     if (this.picker) {
       const target = this.pickerItems[this.picker.index];
       if (!target) return false;
@@ -1795,6 +2472,10 @@ export class TodayEditorController {
     };
     // Line edges are measured at the selection's moving end (its focus).
     const lines = caretEdgeLines(root);
+    if (active.store.outline.getNode(active.nodeId)?.block?.kind === 'code') {
+      const handled = this.onCodeKey(event, active, state, lines.last);
+      if (handled !== null) return handled;
+    }
     const intent = resolveOutlineKey(
       event,
       {
@@ -1834,6 +2515,334 @@ export class TodayEditorController {
     return true;
   }
 
+  /**
+   * Keys inside a code block (.agents/docs/today-rich-nodes.md §4): Enter
+   * inserts a line, Tab indents; Mod+Enter, a third Enter on two empty
+   * trailing lines, and (on the page's last row) ↓ on the last line or → at
+   * the very end leave for a new sibling; Esc leaves for the node selected;
+   * Backspace in an empty block turns it back into text. Null hands the key to
+   * the outline keys.
+   */
+  private onCodeKey(
+    event: KeyboardEvent,
+    active: TodayActiveNode,
+    state: { anchor: number; focus: number; length: number },
+    onLastLine: boolean
+  ): boolean | null {
+    if (isImeKey(event) || this.editor.isComposing()) return null;
+    const mod = isMac() ? event.metaKey : event.ctrlKey;
+    const collapsed = state.anchor === state.focus;
+    const { store, nodeId } = active;
+    const later = (action: () => void) =>
+      queueMicrotask(() => {
+        if (this.isActive(store, nodeId)) action();
+      });
+    if (event.key === 'Enter' && mod && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      later(() => this.exitCode(store, nodeId));
+      return true;
+    }
+    const insert = (value: string) =>
+      later(() =>
+        this.editor.update(
+          () => {
+            const selection = $getSelection();
+            if ($isRangeSelection(selection)) selection.insertText(value);
+          },
+          { discrete: true }
+        )
+      );
+    if (event.key === 'Enter' && !mod && !event.altKey) {
+      event.preventDefault();
+      const value =
+        collapsed && state.anchor === state.length ? store.outline.getText(nodeId) : null;
+      // A third Enter on two empty trailing lines takes them out and leaves the block.
+      if (value && value.toString().endsWith('\n\n')) {
+        later(() => this.exitCode(store, nodeId, 2));
+        return true;
+      }
+      insert('\n');
+      return true;
+    }
+    if (event.key === 'Tab' && !mod && !event.altKey) {
+      event.preventDefault();
+      if (!event.shiftKey) {
+        insert('  ');
+        return true;
+      }
+      const caret = Math.min(state.anchor, state.focus);
+      later(() => {
+        const text = store.outline.getText(nodeId);
+        if (!text) return;
+        const value = text.toString();
+        const lineStart = value.lastIndexOf('\n', caret - 1) + 1;
+        const spaces = /^ {1,2}/.exec(value.slice(lineStart))?.[0].length ?? 0;
+        if (spaces === 0) return;
+        store.undo.editText(text, (target) => target.delete(lineStart, spaces));
+        this.activate(store, nodeId, Math.max(lineStart, caret - spaces));
+      });
+      return true;
+    }
+    if (
+      ((event.key === 'ArrowDown' && onLastLine) ||
+        (event.key === 'ArrowRight' && state.anchor === state.length)) &&
+      !mod &&
+      !event.altKey &&
+      !event.shiftKey &&
+      collapsed
+    ) {
+      const rows = this.rowsOf(store);
+      if (rows.at(-1)?.id !== nodeId) return null;
+      event.preventDefault();
+      later(() => this.exitCode(store, nodeId));
+      return true;
+    }
+    if (event.key === 'Backspace' && collapsed && state.anchor === 0 && !mod && !event.altKey) {
+      event.preventDefault();
+      if (state.length === 0) {
+        later(() => {
+          store.undo.structural(() => store.outline.setBlock(nodeId, undefined));
+          this.activate(store, nodeId, 0);
+        });
+      }
+      // A non-empty block never merges into the row above.
+      return true;
+    }
+    if (event.key === 'Delete' && collapsed && state.anchor === state.length && !mod) {
+      event.preventDefault();
+      return true;
+    }
+    return null;
+  }
+
+  /**
+   * Leave a code block for a new text node right after it, first taking
+   * `trailing` characters (triple Enter's blank lines) off its end; one undo step.
+   */
+  private exitCode(store: TodayPageStore, nodeId: TodayNodeId, trailing = 0) {
+    if (this._readOnly) return;
+    this.apply(
+      store,
+      store.undo.structural(() => {
+        const text = store.outline.getText(nodeId);
+        if (text && trailing > 0) text.delete(text.length - trailing, trailing);
+        return store.outline.paste({ kind: 'after', nodeId }, [{ text: '', children: [] }]);
+      })
+    );
+  }
+
+  /** A code block's language (`''` = plain text), as one undo step. */
+  setCodeLang(store: TodayPageStore, nodeId: TodayNodeId, lang: string) {
+    if (this._readOnly) return;
+    store.undo.structural(() =>
+      store.outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(lang) })
+    );
+  }
+
+  /**
+   * Upload picked, pasted or dropped images, then place them as one undo step:
+   * the first fills an empty `nodeId`, the rest (or all) become siblings after
+   * it. Until then they are pending uploads, shown at `nodeId` with their
+   * progress; a node is written only once its bytes are stored, nothing inlined.
+   */
+  insertImages(
+    store: TodayPageStore,
+    nodeId: TodayNodeId | null,
+    files: readonly Blob[]
+  ): Promise<void> {
+    if (this._readOnly) return Promise.resolve();
+    if (!this.imageEnv) return Promise.resolve();
+    return this.uploads.start(store, nodeId, files);
+  }
+
+  private placeImages(store: TodayPageStore, nodeId: TodayNodeId | null, refs: TodayImageRef[]) {
+    if (this._readOnly) return;
+    const outline = store.outline;
+    const target = nodeId ? outline.getNode(nodeId) : undefined;
+    // The page may have closed while uploading; the stored assets stay unreferenced.
+    if (this.days.get(store.date) !== store) return;
+    this.apply(
+      store,
+      store.undo.structural(() => {
+        // One commit: the first image fills an empty node, the rest follow it.
+        const fragments = refs.map((image) => ({ text: '', image, children: [] }));
+        return outline.paste(
+          target ? { kind: 'text', nodeId: target.id, offset: 0 } : { kind: 'page-end' },
+          fragments
+        );
+      })
+    );
+  }
+
+  /** Resize or (with `undefined`) remove a node's image as one undo step. */
+  setNodeImageWidth(store: TodayPageStore, nodeId: TodayNodeId, displayWidth: number | undefined) {
+    if (this._readOnly) return;
+    const image = store.outline.getNode(nodeId)?.image;
+    if (!image) return;
+    // Width only, aspect locked: a free height another client wrote goes with it.
+    const { displayWidth: _width, displayHeight: _height, ...rest } = image;
+    store.undo.structural(() =>
+      store.outline.setImage(nodeId, displayWidth === undefined ? rest : { ...rest, displayWidth })
+    );
+  }
+
+  /** Set (or, when empty, remove) an image's alt text as one undo step; unchanged text writes nothing. */
+  setNodeImageAlt(store: TodayPageStore, nodeId: TodayNodeId, alt: string) {
+    if (this._readOnly) return;
+    const image = store.outline.getNode(nodeId)?.image;
+    if (!image) return;
+    const next = alt.trim();
+    if (next === (image.alt ?? '')) return;
+    const { alt: _alt, ...rest } = image;
+    store.undo.structural(() =>
+      store.outline.setImage(nodeId, next ? { ...rest, alt: next } : rest)
+    );
+  }
+
+  /**
+   * Replace a node's picture through the same prepare/upload pipeline, then swap
+   * the ref on the same node as one undo step. Alt text stays; a chosen width
+   * stays only when the new picture's aspect ratio is within 5 % of the old.
+   */
+  async replaceNodeImage(store: TodayPageStore, nodeId: TodayNodeId, file: Blob): Promise<void> {
+    if (this._readOnly) return;
+    const env = this.imageEnv;
+    if (!env) return;
+    let next: TodayImageRef;
+    try {
+      next = await this.storeImage(env, await this.prepareImage(file), {
+        assetId: createTodayAssetId(),
+      });
+    } catch (error) {
+      this.onImageError?.(error);
+      return;
+    }
+    // The page may have closed, turned read-only, or the image been removed, while uploading.
+    if (this._readOnly || this.days.get(store.date) !== store) return;
+    const current = store.outline.getNode(nodeId)?.image;
+    if (!current) return;
+    const ratio = current.width / current.height / (next.width / next.height);
+    const keepWidth = current.displayWidth !== undefined && Math.abs(ratio - 1) <= 0.05;
+    store.undo.structural(() =>
+      store.outline.setImage(nodeId, {
+        ...next,
+        ...(keepWidth ? { displayWidth: current.displayWidth } : {}),
+        ...(current.alt ? { alt: current.alt } : {}),
+      })
+    );
+  }
+
+  removeNodeImage(store: TodayPageStore, nodeId: TodayNodeId) {
+    if (this._readOnly) return;
+    store.undo.structural(() => store.outline.setImage(nodeId, undefined));
+  }
+
+  /** Turn a node into a code block or back into text, keeping its text, as one undo step. */
+  setNodeBlockKind(store: TodayPageStore, nodeId: TodayNodeId, kind: 'code' | 'text') {
+    if (this._readOnly) return;
+    store.undo.structural(() =>
+      store.outline.setBlock(nodeId, kind === 'code' ? { kind: 'code', lang: '' } : undefined)
+    );
+  }
+
+  /** A table cell the next mounted table view of that node starts editing. */
+  private pendingTableCell: {
+    store: TodayPageStore;
+    nodeId: TodayNodeId;
+    cell: TodayTableCell;
+  } | null = null;
+
+  /** The cell a freshly made table should edit first, taken once. */
+  takePendingTableCell(store: TodayPageStore, nodeId: TodayNodeId): TodayTableCell | null {
+    const pending = this.pendingTableCell;
+    if (!pending || pending.store !== store || pending.nodeId !== nodeId) return null;
+    this.pendingTableCell = null;
+    return pending.cell;
+  }
+
+  /**
+   * The node menu's "Turn into" (.agents/docs/today-rich-nodes.md §4). Text
+   * and code keep the node's text; a table takes GFM text as its table, an
+   * empty node as an empty 2×2 table (its first header cell then edits), and
+   * other text as its first header cell. One undo step, except a block turned
+   * into a to-do (block off, then the to-do state).
+   */
+  turnInto(store: TodayPageStore, nodeId: TodayNodeId, kind: 'text' | 'todo' | 'code' | 'table') {
+    if (this._readOnly) return;
+    const node = store.outline.getNode(nodeId);
+    if (!node) return;
+    const outline = store.outline;
+    if (kind === 'text') {
+      store.undo.structural(() =>
+        node.block ? outline.setBlock(nodeId, undefined) : outline.setTodo([nodeId], undefined)
+      );
+    } else if (kind === 'todo') {
+      if (node.block) store.undo.structural(() => outline.setBlock(nodeId, undefined));
+      store.undo.structural(() => outline.setTodo([nodeId], 'todo'));
+    } else if (kind === 'code') {
+      store.undo.structural(() => outline.setBlock(nodeId, { kind: 'code', lang: '' }));
+    } else {
+      const empty = !node.text.trim();
+      // A table is never edited as text: the editor leaves the node first.
+      if (this.isActive(store, nodeId)) this.deactivate(false);
+      store.undo.structural(() => {
+        // Written uncommitted: `setBlock` builds the structure from it and commits once.
+        if (empty) diffIntoLoroText(outline.getText(nodeId)!, TODAY_EMPTY_TABLE);
+        return outline.setBlock(nodeId, { kind: 'table' });
+      });
+      if (empty) this.pendingTableCell = { store, nodeId, cell: { row: 0, col: 0 } };
+    }
+    this.notify();
+  }
+
+  /** One structural table change (`TodayOutline.editTable`), one undo step. */
+  editTable(store: TodayPageStore, nodeId: TodayNodeId, edit: TodayTableEdit): boolean {
+    if (this._readOnly) return false;
+    return store.undo.structural(() => store.outline.editTable(nodeId, edit));
+  }
+
+  /** A table cell starts editing: the text editor and any block selection step aside. */
+  beginTableCell() {
+    if (this._readOnly) return;
+    this.deactivate(false);
+    this.clearBlockSelection();
+    this.notify();
+  }
+
+  /**
+   * Write a table cell being edited (one undo step when it changed) and return
+   * the cell to edit next: `next` is Tab (the last cell adds a body row first),
+   * `previous` Shift+Tab, `none` Enter or leaving the cell.
+   */
+  commitTableCell(
+    store: TodayPageStore,
+    nodeId: TodayNodeId,
+    cell: TodayTableCell,
+    value: string,
+    move: 'next' | 'previous' | 'none'
+  ): TodayTableCell | null {
+    if (this._readOnly) return null;
+    const node = store.outline.getNode(nodeId);
+    const table = node?.block?.kind === 'table' ? parseTodayTable(node.text) : null;
+    if (!table) return null;
+    const current = cell.row === 0 ? table.header : table.rows[cell.row - 1];
+    if (current && (current[cell.col] ?? '') !== value) {
+      this.editTable(store, nodeId, { type: 'cell', row: cell.row, col: cell.col, value });
+    }
+    const cols = table.header.length;
+    const rows = table.rows.length + 1;
+    if (move === 'none') return null;
+    if (move === 'previous') {
+      if (cell.col > 0) return { row: cell.row, col: cell.col - 1 };
+      return cell.row > 0 ? { row: cell.row - 1, col: cols - 1 } : null;
+    }
+    if (cell.col + 1 < cols) return { row: cell.row, col: cell.col + 1 };
+    if (cell.row + 1 < rows) return { row: cell.row + 1, col: 0 };
+    return this.editTable(store, nodeId, { type: 'insertRow', index: rows })
+      ? { row: rows, col: 0 }
+      : null;
+  }
+
   private run(
     active: TodayActiveNode,
     intent: OutlineIntent,
@@ -1841,9 +2850,16 @@ export class TodayEditorController {
     goalX: number,
     end = offset
   ) {
+    if (this._readOnly) return;
     const { store, nodeId } = active;
     const outline = store.outline;
     const keepCaret = () => this.activate(store, nodeId, offset);
+    // Backspace at the start of a to-do (open or done) first makes it plain
+    // text; only the next press merges.
+    if (intent.type === 'merge-previous' && outline.getNode(nodeId)?.todo) {
+      store.undo.structural(() => outline.setTodo([nodeId], undefined));
+      return keepCaret();
+    }
     const root = this.zoomRoot(store);
     if (root && nodeId === root) {
       if (intent.type === 'split' || intent.type === 'enter-empty') {
@@ -1872,7 +2888,38 @@ export class TodayEditorController {
         return this.onZoom?.(store, nodeId);
       case 'zoom-out':
         return this.onZoomOut?.();
-      case 'split':
+      case 'split': {
+        // ``` (with an optional language) + Enter in an otherwise empty node starts a code block.
+        const node = outline.getNode(nodeId);
+        const fence =
+          node && !node.block && !node.hasChildren && /^\s*```([^`\s]*)\s*$/u.exec(node.text);
+        if (fence && end === offset && offset === node.text.length) {
+          store.undo.structural(() => {
+            outline.replaceText(nodeId, { text: '', mentions: [] });
+            outline.setBlock(nodeId, { kind: 'code', lang: normalizeTodayCodeLang(fence[1]) });
+          });
+          return this.activate(store, nodeId, 0);
+        }
+        // A typed GFM header row (`| a | b |`) + Enter becomes a table with one empty
+        // body row, its first body cell editing.
+        const header =
+          node && !node.block && !node.hasChildren && !node.mentions.length
+            ? todayTypedTableHeader(node.text)
+            : null;
+        if (header && end === offset && offset === node!.text.length) {
+          const table = serializeTodayTable({
+            header,
+            align: header.map(() => null),
+            rows: [header.map(() => '')],
+          });
+          this.deactivate(false);
+          store.undo.structural(() => {
+            diffIntoLoroText(outline.getText(nodeId)!, table);
+            return outline.setBlock(nodeId, { kind: 'table' });
+          });
+          this.pendingTableCell = { store, nodeId, cell: { row: 1, col: 0 } };
+          return this.notify();
+        }
         // Enter over a selection replaces it, as typing would: one undo step.
         return this.apply(
           store,
@@ -1881,23 +2928,43 @@ export class TodayEditorController {
             return outline.split(nodeId, offset);
           })
         );
+      }
       case 'enter-empty':
         return this.apply(
           store,
           store.undo.structural(() => outline.enterOnEmpty(nodeId, { within: root ?? undefined }))
         );
-      case 'merge-previous':
+      case 'merge-previous': {
+        // Text never merges into a code block or table above: an empty line
+        // goes away, a written one keeps its text and the caret moves up.
+        const rows = this.rowsOf(store);
+        const index = rows.findIndex((row) => row.id === nodeId);
+        const previous = index > 0 ? rows[index - 1] : undefined;
+        if (previous?.block) {
+          const node = outline.getNode(nodeId);
+          if (node && !node.text && !node.hasChildren) {
+            store.undo.structural(() =>
+              outline.deleteNodes([nodeId], { within: root ?? undefined })
+            );
+          }
+          return this.activate(store, previous.id, 'end');
+        }
         return this.apply(
           store,
           store.undo.structural(() =>
             outline.mergeWithPrevious(nodeId, { within: root ?? undefined })
           )
         );
-      case 'merge-next':
+      }
+      case 'merge-next': {
+        const rows = this.rowsOf(store);
+        const index = rows.findIndex((row) => row.id === nodeId);
+        if (rows[index + 1]?.block) return keepCaret();
         return this.apply(
           store,
           store.undo.structural(() => outline.mergeWithNext(nodeId, { within: root ?? undefined }))
         );
+      }
       case 'indent':
       case 'outdent':
       case 'move-up':
@@ -1961,6 +3028,7 @@ export class TodayEditorController {
   }
 
   private history(direction: 'undo' | 'redo'): boolean {
+    if (this._readOnly) return false;
     const store = this.active?.store ?? this.selection?.store ?? this.pinned?.store;
     if (!store) return false;
     queueMicrotask(() => {
@@ -1997,6 +3065,9 @@ export class TodayEditorController {
   }
 
   dispose() {
+    this.uploads.dispose();
+    this.cancelCopyUpgrade('superseded');
+    if (this.prefetchTimer) clearTimeout(this.prefetchTimer);
     this.stopPointer?.();
     this.cancelSettle?.();
     this.deactivate(false);
@@ -2008,9 +3079,21 @@ export class TodayEditorController {
   }
 }
 
+/**
+ * The structured payload of a Today copy: its own format, or the copy embedded
+ * in the HTML (an image upgrade replaces the clipboard without the format).
+ */
+export function todayClipboardJson(data: DataTransfer): string {
+  return (
+    data.getData(TODAY_CLIPBOARD_MIME) ||
+    readTodayCopyHtmlPayload(data.getData('text/html') || '') ||
+    ''
+  );
+}
+
 function readClipboard(data: DataTransfer) {
   return parseTodayClipboard({
-    json: data.getData(TODAY_CLIPBOARD_MIME) || undefined,
+    json: todayClipboardJson(data) || undefined,
     text: data.getData('text/plain') || undefined,
   });
 }

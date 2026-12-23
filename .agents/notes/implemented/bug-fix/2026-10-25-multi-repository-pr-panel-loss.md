@@ -97,5 +97,5 @@ No production deployment or rebuilt installed-desktop verification is claimed.
 
 The existing poller lifecycle and published Promise Repo boundary are retained;
 no new Effect service, recovery owner, clock loop or migration unit is introduced.
-This extends the [multi-repository design](../../proposed/architecture/2026-10-16-multi-repo-projects.md)
+This extends the [multi-repository design](../architecture/2026-10-16-multi-repo-projects.md)
 without changing its broader project/worktree contract.

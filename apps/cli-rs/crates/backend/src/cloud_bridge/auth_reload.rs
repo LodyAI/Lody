@@ -1,15 +1,62 @@
 use super::CloudCoordinator;
-use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
+use crate::cloud_config::{CloudCredentials, CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::StreamBackoff;
 use crate::convex_client::{
-    ConvexAsyncClient, LoroStreamsAuthToken, discover_cloud_catalog_with_e2ee_blocking,
+    ConvexAsyncClient, LoroStreamsAuthToken, RegistrationCompatibility,
+    discover_cloud_catalog_with_e2ee_blocking,
 };
 use lody_core::ServerProfile;
 use lody_ports::{ErrorDisposition, MachineAccessDecision, PortError, PortErrorKind, PortResult};
 use parking_lot::{Mutex, RwLock};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
+
+pub(super) type RemoteRestartHook = Arc<dyn Fn() + Send + Sync>;
+pub type PrepareManagedUpgradeHook =
+    Arc<dyn Fn(super::daemon_upgrade::PreparedManagedUpgrade) -> Result<(), String> + Send + Sync>;
+pub type ReadDaemonUpdateStatusHook =
+    Arc<dyn Fn(&str, &str) -> Option<Option<serde_json::Value>> + Send + Sync>;
+pub type RecordUpgradePhaseHook =
+    Arc<dyn Fn(&str, &str, &str, Option<String>) -> Result<(), String> + Send + Sync>;
+
+pub(super) struct RemoteLifecycleState {
+    pub launch_mode: String,
+    pub on_restart: Option<RemoteRestartHook>,
+    pub pending_restart: Arc<AtomicBool>,
+    pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
+    pub read_upgrade_status: Option<ReadDaemonUpdateStatusHook>,
+    pub record_upgrade_phase: Option<RecordUpgradePhaseHook>,
+    pub cli_version: Option<String>,
+    pub upgrade_base_url: Option<String>,
+    #[cfg(test)]
+    pub allow_insecure_loopback_upgrade: bool,
+}
+
+impl Default for RemoteLifecycleState {
+    fn default() -> Self {
+        Self {
+            launch_mode: "unknown".to_string(),
+            on_restart: None,
+            pending_restart: Arc::new(AtomicBool::new(false)),
+            prepare_upgrade: None,
+            read_upgrade_status: None,
+            record_upgrade_phase: None,
+            cli_version: None,
+            upgrade_base_url: None,
+            #[cfg(test)]
+            allow_insecure_loopback_upgrade: false,
+        }
+    }
+}
+
+/// Host-supplied credential refresher for DesktopHost-managed in-memory sessions so background
+/// auth reload never reads standalone CLI `credentials.json` from disk.
+#[async_trait::async_trait]
+pub trait InMemoryCredentialReloader: Send + Sync {
+    async fn reload_credentials(&self, force_refresh: bool)
+    -> PortResult<Option<CloudCredentials>>;
+}
 
 pub(super) struct CloudSessionRuntime {
     convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
@@ -18,6 +65,9 @@ pub(super) struct CloudSessionRuntime {
     fixed_profile: Option<ServerProfile>,
     data_dir: PathBuf,
     reload_lock: Arc<Mutex<()>>,
+    in_memory_credentials: bool,
+    in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
 }
 
 impl CloudSessionRuntime {
@@ -36,9 +86,35 @@ impl CloudSessionRuntime {
             fixed_profile,
             data_dir,
             reload_lock: Arc::new(Mutex::new(())),
+            in_memory_credentials: false,
+            in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn new_in_memory(
+        convex: Arc<ConvexAsyncClient>,
+        cfg: CloudSessionConfig,
+        env: Option<CloudEnvConfig>,
+        fixed_profile: Option<ServerProfile>,
+        data_dir: PathBuf,
+        reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    ) -> Self {
+        Self {
+            convex: Arc::new(RwLock::new(convex)),
+            cfg: Arc::new(RwLock::new(cfg)),
+            env,
+            fixed_profile,
+            data_dir,
+            reload_lock: Arc::new(Mutex::new(())),
+            in_memory_credentials: true,
+            in_memory_reloader: reloader,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_shared(
         convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
         cfg: Arc<RwLock<CloudSessionConfig>>,
@@ -46,6 +122,9 @@ impl CloudSessionRuntime {
         env: Option<CloudEnvConfig>,
         fixed_profile: Option<ServerProfile>,
         data_dir: PathBuf,
+        in_memory_credentials: bool,
+        in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+        remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
     ) -> Self {
         Self {
             convex,
@@ -54,7 +133,99 @@ impl CloudSessionRuntime {
             fixed_profile,
             data_dir,
             reload_lock,
+            in_memory_credentials,
+            in_memory_reloader,
+            remote_lifecycle,
         }
+    }
+
+    pub(super) fn remote_lifecycle(&self) -> (String, Option<RemoteRestartHook>, Arc<AtomicBool>) {
+        let guard = self.remote_lifecycle.read();
+        (
+            guard.launch_mode.clone(),
+            guard.on_restart.clone(),
+            Arc::clone(&guard.pending_restart),
+        )
+    }
+
+    pub(super) fn remote_upgrade_config(
+        &self,
+    ) -> (
+        String,
+        Option<PrepareManagedUpgradeHook>,
+        Option<String>,
+        String,
+        Arc<AtomicBool>,
+        bool,
+    ) {
+        let guard = self.remote_lifecycle.read();
+        let base_url = guard.upgrade_base_url.clone().unwrap_or_else(|| {
+            super::daemon_upgrade::DEFAULT_RUNTIME_ARTIFACTS_BASE_URL.to_string()
+        });
+        #[cfg(test)]
+        let allow_insecure = guard.allow_insecure_loopback_upgrade;
+        #[cfg(not(test))]
+        let allow_insecure = false;
+        (
+            guard.launch_mode.clone(),
+            guard.prepare_upgrade.clone(),
+            guard.cli_version.clone(),
+            base_url,
+            Arc::clone(&guard.pending_restart),
+            allow_insecure,
+        )
+    }
+
+    pub(super) fn remote_upgrade_status_hooks(
+        &self,
+    ) -> (
+        Option<ReadDaemonUpdateStatusHook>,
+        Option<RecordUpgradePhaseHook>,
+        Option<String>,
+    ) {
+        let guard = self.remote_lifecycle.read();
+        (
+            guard.read_upgrade_status.clone(),
+            guard.record_upgrade_phase.clone(),
+            guard.cli_version.clone(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_upgrade_status_hooks_for_test(
+        &self,
+        read_status: Option<ReadDaemonUpdateStatusHook>,
+        record_phase: Option<RecordUpgradePhaseHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.read_upgrade_status = read_status;
+        guard.record_upgrade_phase = record_phase;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_upgrade_hook_for_test(
+        &self,
+        hook: Option<PrepareManagedUpgradeHook>,
+        cli_version: Option<String>,
+        base_url: Option<String>,
+        allow_insecure_loopback: bool,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.prepare_upgrade = hook;
+        guard.cli_version = cli_version;
+        guard.upgrade_base_url = base_url;
+        guard.allow_insecure_loopback_upgrade = allow_insecure_loopback;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_remote_lifecycle(
+        &self,
+        launch_mode: impl Into<String>,
+        on_restart: Option<RemoteRestartHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.launch_mode = launch_mode.into();
+        guard.on_restart = on_restart;
     }
 
     pub(super) fn current_convex(&self) -> Arc<ConvexAsyncClient> {
@@ -114,6 +285,10 @@ impl CloudCoordinator {
         &self,
         target_workspace: Option<&str>,
     ) -> CredentialReloadOutcome {
+        if self.session.in_memory_credentials {
+            // DesktopHost-managed sessions never fall back to standalone CLI credentials.json on disk.
+            return CredentialReloadOutcome::Unchanged;
+        }
         let _reload_guard = self.session.reload_lock.lock();
         let active_cfg = self.session.current_config();
         let active_user_id = self.cloud_user_id.lock().clone();
@@ -157,6 +332,52 @@ impl CloudCoordinator {
         }
     }
 
+    pub(super) async fn try_reload_bound_credentials_async(
+        &self,
+        target_workspace: Option<&str>,
+        force_refresh: bool,
+    ) -> CredentialReloadOutcome {
+        if !self.session.in_memory_credentials {
+            return self.try_reload_bound_credentials(target_workspace);
+        }
+        let Some(ref reloader) = self.session.in_memory_reloader else {
+            return CredentialReloadOutcome::Unchanged;
+        };
+        let active_user_id = self.cloud_user_id.lock().clone();
+        match reloader.reload_credentials(force_refresh).await {
+            Ok(Some(next_creds)) => {
+                if let Some(ref next_uid) = next_creds.user_id
+                    && !next_uid.trim().is_empty()
+                    && !active_user_id.trim().is_empty()
+                    && next_uid != &active_user_id
+                {
+                    return CredentialReloadOutcome::Rejected(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "DesktopHost credential reload account mismatch",
+                    ));
+                }
+                let _reload_guard = self.session.reload_lock.lock();
+                let active_cfg = self.session.current_config();
+                if next_creds.token == active_cfg.credentials.token {
+                    return CredentialReloadOutcome::Unchanged;
+                }
+                let mut reloaded_cfg = active_cfg;
+                reloaded_cfg.credentials = next_creds;
+                match ConvexAsyncClient::new(reloaded_cfg.clone()) {
+                    Ok(new_client) => {
+                        let new_arc = Arc::new(new_client);
+                        *self.session.cfg.write() = reloaded_cfg.clone();
+                        *self.session.convex.write() = Arc::clone(&new_arc);
+                        CredentialReloadOutcome::Updated(reloaded_cfg, new_arc)
+                    }
+                    Err(err) => CredentialReloadOutcome::Rejected(err),
+                }
+            }
+            Ok(None) => CredentialReloadOutcome::Unchanged,
+            Err(err) => CredentialReloadOutcome::Rejected(err),
+        }
+    }
+
     pub(super) async fn fetch_workspace_token_with_reload(
         &self,
         workspace_id: &str,
@@ -177,7 +398,10 @@ impl CloudCoordinator {
         {
             Ok(tok) => Ok(tok),
             Err(err) if err.kind == PortErrorKind::Unauthorized => {
-                match self.try_reload_bound_credentials(Some(workspace_id)) {
+                match self
+                    .try_reload_bound_credentials_async(Some(workspace_id), true)
+                    .await
+                {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
                         match new_convex
                             .fetch_loro_streams_token(workspace_id, &self.ctx.machine_id)
@@ -212,7 +436,10 @@ impl CloudCoordinator {
         {
             Ok(decision) => Ok(decision),
             Err(err) if err.kind == PortErrorKind::Unauthorized => {
-                match self.try_reload_bound_credentials(Some(workspace_id)) {
+                match self
+                    .try_reload_bound_credentials_async(Some(workspace_id), true)
+                    .await
+                {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
                         match new_convex
                             .can_use_machine(workspace_id, &self.ctx.machine_id, &requester_user_id)
@@ -235,34 +462,82 @@ impl CloudCoordinator {
         }
     }
 
+    async fn register_machine_with_context(
+        &self,
+        convex: &ConvexAsyncClient,
+        workspace_id: &str,
+    ) -> PortResult<()> {
+        self.registration
+            .streams_read_contexts
+            .lock()
+            .remove(workspace_id);
+        if let Some(snapshot) = self.code_collab_v3_streams_context(workspace_id) {
+            let mut candidate = snapshot.clone();
+            loop {
+                match convex
+                    .register_machine(workspace_id, &self.ctx.machine_id, Some(&candidate))
+                    .await
+                {
+                    Ok(()) => {
+                        if self.code_collab_v3_streams_context(workspace_id).as_ref()
+                            == Some(&snapshot)
+                        {
+                            self.registration
+                                .streams_read_contexts
+                                .lock()
+                                .insert(workspace_id.to_owned(), candidate);
+                        }
+                        return Ok(());
+                    }
+                    // Legacy workspaces have no descriptor and cannot register
+                    // either snapshot. Only an old validator may still accept reads.
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::UnclassifiedWorkspace) =>
+                    {
+                        break;
+                    }
+                    Err(err)
+                        if RegistrationCompatibility::from_error(&err)
+                            == Some(RegistrationCompatibility::OlderValidator) =>
+                    {
+                        if candidate
+                            .capabilities
+                            .code_collab_v3_streams_save
+                            .take()
+                            .is_none()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        convex
+            .register_machine(workspace_id, &self.ctx.machine_id, None)
+            .await
+    }
+
     pub(super) async fn upsert_machine_registration_with_reload(
         &self,
         workspace_id: &str,
     ) -> PortResult<()> {
         let convex = self.current_convex();
-        match convex
-            .upsert_machine_registration(
-                workspace_id,
-                &self.ctx.machine_id,
-                &self.ctx.default_machine_name,
-                &self.ctx.os,
-                &self.ctx.cli_version,
-            )
+        match self
+            .register_machine_with_context(&convex, workspace_id)
             .await
         {
             Ok(()) => Ok(()),
             Err(err) => {
                 let is_unauth = err.kind == PortErrorKind::Unauthorized;
-                match self.try_reload_bound_credentials(Some(workspace_id)) {
+                match self
+                    .try_reload_bound_credentials_async(Some(workspace_id), is_unauth)
+                    .await
+                {
                     CredentialReloadOutcome::Updated(_, new_convex) => {
-                        match new_convex
-                            .upsert_machine_registration(
-                                workspace_id,
-                                &self.ctx.machine_id,
-                                &self.ctx.default_machine_name,
-                                &self.ctx.os,
-                                &self.ctx.cli_version,
-                            )
+                        match self
+                            .register_machine_with_context(&new_convex, workspace_id)
                             .await
                         {
                             Ok(()) => Ok(()),
@@ -322,12 +597,13 @@ impl CloudCoordinator {
         consecutive_unauthorized: &mut u32,
     ) -> CatalogRefreshStep {
         // Pick up rotated bound credentials before querying, while refusing mismatched ones.
-        let (active_cfg, reloaded_before_query) = match self.try_reload_bound_credentials(None) {
-            CredentialReloadOutcome::Updated(cfg, _) => (cfg, true),
-            CredentialReloadOutcome::Unchanged | CredentialReloadOutcome::Rejected(_) => {
-                (self.session.current_config(), false)
-            }
-        };
+        let (active_cfg, reloaded_before_query) =
+            match self.try_reload_bound_credentials_async(None, false).await {
+                CredentialReloadOutcome::Updated(cfg, _) => (cfg, true),
+                CredentialReloadOutcome::Unchanged | CredentialReloadOutcome::Rejected(_) => {
+                    (self.session.current_config(), false)
+                }
+            };
 
         match self.query_catalog_once(active_cfg).await {
             Ok(Ok(bootstrap)) => {
@@ -362,7 +638,7 @@ impl CloudCoordinator {
                 let reload_outcome = if reloaded_before_query {
                     CredentialReloadOutcome::Unchanged
                 } else {
-                    self.try_reload_bound_credentials(None)
+                    self.try_reload_bound_credentials_async(None, true).await
                 };
                 match reload_outcome {
                     CredentialReloadOutcome::Updated(reloaded_cfg, _) => {

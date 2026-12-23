@@ -187,6 +187,27 @@ describe('WorkspaceGitService', () => {
     180_000
   );
 
+  it('resumes a selected submodule the agent left on a detached HEAD without refetching its branch', async () => {
+    await withLocalSubmoduleGroup(true, async ({ options, git }) => {
+      const prepared = await materializeProjectGroup(options);
+      const member = Object.values(prepared.run.members)[1]!;
+      const checkout = join(prepared.workdir, member.path);
+      const branch = member.branch!;
+      await git(checkout, ['commit', '--allow-empty', '-m', 'session work']);
+      const sessionTip = (await git(checkout, ['rev-parse', 'HEAD'])).trim();
+      // A parent merge that re-pins the gitlink checks the submodule out by commit.
+      await git(checkout, ['checkout', '--detach', 'HEAD~1']);
+      const detached = (await git(checkout, ['rev-parse', 'HEAD'])).trim();
+
+      const resumed = await materializeProjectGroup(options);
+
+      expect(Object.values(resumed.run.members)[1]!.branch).toBe(branch);
+      expect((await git(checkout, ['rev-parse', 'HEAD'])).trim()).toBe(detached);
+      expect((await git(checkout, ['branch', '--show-current'])).trim()).toBe('');
+      expect((await git(checkout, ['rev-parse', `refs/heads/${branch}`])).trim()).toBe(sessionTip);
+    });
+  }, 180_000);
+
   it('materializes a local partial-clone member without borrowing or hydrating its missing objects', async () => {
     await withLocalSubmoduleGroup(true, async ({ directory, web, api, roots, options, git }) => {
       let seed = 33;

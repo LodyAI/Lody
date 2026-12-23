@@ -5,7 +5,8 @@ import { getRateLimitEntryKey, type AgentConfigId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SessionUsagePopover } from '../src/components/sessions/session-usage-popover';
-import type { MachineRateLimits } from '../src/lib/session-usage';
+import { measureDesktopComposerFooterControls } from '../src/components/sessions/use-desktop-composer-footer-budget';
+import type { DesktopComposerFooterBudget, MachineRateLimits } from '../src/lib/session-usage';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
@@ -381,7 +382,7 @@ describe('SessionUsagePopover', () => {
     }
   });
 
-  it('renders dual 5h & Weekly remaining rings in desktop-strip mode for new chats and Ctx + 5h + Weekly in sessions', async () => {
+  it('renders dual 5h & Weekly used rings in desktop-strip mode, consistent with Ctx, for new chats and Ctx + 5h + Weekly in sessions', async () => {
     const dualLimits: MachineRateLimits = {
       [getRateLimitEntryKey('claude', 'claude')]: {
         limitId: 'claude',
@@ -394,7 +395,7 @@ describe('SessionUsagePopover', () => {
       },
     };
 
-    // New chat (no context): explicit 5h + Weekly remaining rings.
+    // New chat (no context): explicit 5h + Weekly used rings.
     await renderUsage({
       agentType: 'claude',
       rateLimits: dualLimits,
@@ -402,8 +403,8 @@ describe('SessionUsagePopover', () => {
       displayMode: 'desktop-strip',
     });
     expect(container.querySelector('[data-usage-pill="context"]')).toBeNull();
-    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h64%');
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly78%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h36%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly22%');
 
     // Existing session: Ctx + 5h + Weekly side by side.
     await renderUsage({
@@ -414,8 +415,8 @@ describe('SessionUsagePopover', () => {
       displayMode: 'desktop-strip',
     });
     expect(container.querySelector('[data-usage-pill="context"]')?.textContent).toBe('Ctx34%');
-    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h64%');
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly78%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h36%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly22%');
   });
 
   it('labels Gemini 5-hour and Weekly windows cleanly and omits missing windows in desktop-strip mode', async () => {
@@ -437,8 +438,8 @@ describe('SessionUsagePopover', () => {
       showRateLimitWithoutContext: true,
       displayMode: 'desktop-strip',
     });
-    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h95%');
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly92%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h5%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly8%');
 
     await act(async () => {
       container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
@@ -456,7 +457,9 @@ describe('SessionUsagePopover', () => {
       [getRateLimitEntryKey('kimi', 'kimi')]: {
         limitId: 'kimi',
         scope: { providerId: 'kimi' },
-        windows: [{ usedPercent: 92, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null }],
+        windows: [
+          { usedPercent: 92, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+        ],
       },
     };
     await renderUsage({
@@ -466,7 +469,273 @@ describe('SessionUsagePopover', () => {
       displayMode: 'desktop-strip',
     });
     expect(container.querySelector('[data-usage-pill="five-hour"]')).toBeNull();
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly8%');
-    expect(container.querySelector('[data-usage-pill="weekly"]')?.getAttribute('data-usage-tone')).toBe('critical');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly92%');
+    expect(
+      container.querySelector('[data-usage-pill="weekly"]')?.getAttribute('data-usage-tone')
+    ).toBe('critical');
+
+    const criticalPopover = document.body.querySelector('[aria-label="Usage"]');
+    expect(criticalPopover?.querySelector('[data-usage-tone="critical"]')).not.toBeNull();
+    expect(criticalPopover?.querySelector('[role="progressbar"]')?.getAttribute('aria-label')).toBe(
+      'Weekly: 92% used'
+    );
+  });
+
+  it('adapts desktop-strip pills to footer budget and urgent quotas while keeping full popover details', async () => {
+    const budget = (
+      containerWidth: number,
+      leftNaturalWidth = 220,
+      leftUnshrinkableWidth = 140,
+      hasTruncatingLeftLabel = true
+    ): DesktopComposerFooterBudget => ({
+      containerWidth,
+      leftNaturalWidth,
+      leftUnshrinkableWidth,
+      hasTruncatingLeftLabel,
+    });
+    const healthyLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('claude', 'claude')]: {
+        limitId: 'claude',
+        scope: { providerId: 'claude' },
+        windows: [
+          { usedPercent: 52, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+          { usedPercent: 40, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+        ],
+      },
+    };
+    const urgentWeeklyLimits: MachineRateLimits = {
+      [getRateLimitEntryKey('claude', 'claude')]: {
+        limitId: 'claude',
+        scope: { providerId: 'claude' },
+        windows: [
+          { usedPercent: 52, windowDurationSeconds: 5 * 60 * 60, resetsAtEpochSeconds: null },
+          { usedPercent: 89, windowDurationSeconds: 7 * 24 * 60 * 60, resetsAtEpochSeconds: null },
+        ],
+      },
+    };
+
+    // Tight non-urgent: only Context is shown, and clicking still opens all meters.
+    await renderUsage({
+      agentType: 'claude',
+      contextWindowUsage: { used: 68_000, size: 100_000 },
+      rateLimits: healthyLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(420),
+    });
+    expect(container.querySelector('[data-usage-pill="context"]')?.textContent).toBe('Ctx68%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')).toBeNull();
+    expect(container.querySelector('[data-usage-pill="weekly"]')).toBeNull();
+    expect(container.querySelector('button')?.getAttribute('data-usage-display')).toBe(
+      'desktop-strip'
+    );
+    await act(async () => {
+      container.querySelector('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const popoverMeters = document.body
+      .querySelector('[aria-label="Usage"]')
+      ?.querySelectorAll('[role="progressbar"]');
+    expect(
+      Array.from(popoverMeters ?? []).map((meter) => meter.getAttribute('aria-label'))
+    ).toEqual(['Context: 68% used', 'Weekly: 40% used', '5 hours: 52% used']);
+
+    // Tight with urgent weekly (>85% used / <15% remaining): shows Context + urgent Weekly only.
+    await renderUsage({
+      agentType: 'claude',
+      contextWindowUsage: { used: 68_000, size: 100_000 },
+      rateLimits: urgentWeeklyLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(420),
+    });
+    expect(container.querySelector('[data-usage-pill="context"]')?.textContent).toBe('Ctx68%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')).toBeNull();
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly89%');
+
+    // Plentiful width: shows all 3 pills.
+    await renderUsage({
+      agentType: 'claude',
+      contextWindowUsage: { used: 68_000, size: 100_000 },
+      rateLimits: healthyLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(680),
+    });
+    expect(container.querySelector('[data-usage-pill="context"]')?.textContent).toBe('Ctx68%');
+    expect(container.querySelector('[data-usage-pill="five-hour"]')?.textContent).toBe('5h52%');
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly40%');
+
+    // Tight new chat: non-urgent hides trigger; urgent shows urgent pill.
+    await renderUsage({
+      agentType: 'claude',
+      rateLimits: healthyLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(420),
+    });
+    expect(container.querySelector('button')).toBeNull();
+
+    await renderUsage({
+      agentType: 'claude',
+      rateLimits: urgentWeeklyLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(420),
+    });
+    expect(container.querySelector('[data-usage-pill="context"]')).toBeNull();
+    expect(container.querySelector('[data-usage-pill="five-hour"]')).toBeNull();
+    expect(container.querySelector('[data-usage-pill="weekly"]')?.textContent).toBe('Weekly89%');
+
+    // Ultra-narrow row falls back to compact percentage button.
+    await renderUsage({
+      agentType: 'claude',
+      contextWindowUsage: { used: 68_000, size: 100_000 },
+      rateLimits: urgentWeeklyLimits,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(150, 120, 110, false),
+    });
+    expect(container.querySelector('button')?.getAttribute('data-usage-display')).toBe('compact');
+    expect(container.querySelector('button')?.textContent).toBe('68%');
+
+    // Compacting stays visible regardless of tight budget.
+    await renderUsage({
+      agentType: 'claude',
+      contextWindowUsage: { used: 68_000, size: 100_000 },
+      rateLimits: healthyLimits,
+      isContextCompacting: true,
+      showRateLimitWithoutContext: true,
+      displayMode: 'desktop-strip',
+      stripLayoutBudget: budget(100, 120, 110, false),
+    });
+    expect(container.querySelector('button')?.textContent).toBe('Compacting');
+  });
+
+  it('keeps measured footer control widths invariant across truncation, maxWidth caps, and trigger clipping', () => {
+    const mockRect = (el: HTMLElement, width: number, height = 28) => {
+      Object.defineProperty(el, 'getBoundingClientRect', {
+        configurable: true,
+        value: () => ({
+          width,
+          height,
+          top: 0,
+          left: 0,
+          right: width,
+          bottom: height,
+          x: 0,
+          y: 0,
+          toJSON: () => ({}),
+        }),
+      });
+    };
+    const mockBox = (el: HTMLElement, rendered: number, client: number, scroll: number) => {
+      mockRect(el, rendered);
+      Object.defineProperty(el, 'clientWidth', { configurable: true, value: client });
+      Object.defineProperty(el, 'scrollWidth', { configurable: true, value: scroll });
+    };
+
+    const buildControls = ({
+      triggerWidth,
+      triggerScrollWidth,
+      labelRendered,
+      labelScroll,
+      labelDisplay = 'block',
+      labelMaxWidth = 'none',
+    }: {
+      triggerWidth: number;
+      triggerScrollWidth: number;
+      labelRendered: number;
+      labelScroll: number;
+      labelDisplay?: string;
+      labelMaxWidth?: string;
+    }) => {
+      const controls = document.createElement('div');
+      controls.style.columnGap = '6px';
+      const trigger = document.createElement('button');
+      mockBox(trigger, triggerWidth, triggerWidth, triggerScrollWidth);
+      const label = document.createElement('span');
+      label.setAttribute('data-run-config-truncate', '');
+      label.style.display = labelDisplay;
+      label.style.maxWidth = labelMaxWidth;
+      mockBox(label, labelRendered, labelRendered, labelScroll);
+      trigger.appendChild(label);
+      const perm = document.createElement('button');
+      mockBox(perm, 28, 28, 28);
+      controls.append(trigger, perm);
+      return controls;
+    };
+
+    const untruncated = measureDesktopComposerFooterControls(
+      buildControls({
+        triggerWidth: 280,
+        triggerScrollWidth: 280,
+        labelRendered: 160,
+        labelScroll: 160,
+      })
+    );
+    const partial = measureDesktopComposerFooterControls(
+      buildControls({
+        triggerWidth: 180,
+        triggerScrollWidth: 180,
+        labelRendered: 60,
+        labelScroll: 160,
+      })
+    );
+    const collapsed = measureDesktopComposerFooterControls(
+      buildControls({
+        triggerWidth: 120,
+        triggerScrollWidth: 120,
+        labelRendered: 0,
+        labelScroll: 160,
+      })
+    );
+    const clippedTrigger = measureDesktopComposerFooterControls(
+      buildControls({
+        triggerWidth: 80,
+        triggerScrollWidth: 120,
+        labelRendered: 0,
+        labelScroll: 160,
+      })
+    );
+
+    const expected = {
+      leftNaturalWidth: 280 + 28 + 6,
+      leftUnshrinkableWidth: 120 + 28 + 6,
+      hasTruncatingLeftLabel: true,
+    };
+    expect(untruncated).toEqual(expected);
+    expect(partial).toEqual(expected);
+    expect(collapsed).toEqual(expected);
+    expect(clippedTrigger).toEqual(expected);
+
+    const maxWidthCapped = measureDesktopComposerFooterControls(
+      buildControls({
+        triggerWidth: 180,
+        triggerScrollWidth: 180,
+        labelRendered: 60,
+        labelScroll: 300,
+        labelMaxWidth: '144px',
+      })
+    );
+    expect(maxWidthCapped).toEqual({
+      leftNaturalWidth: 120 + 144 + 28 + 6,
+      leftUnshrinkableWidth: 120 + 28 + 6,
+      hasTruncatingLeftLabel: true,
+    });
+
+    const hiddenLabel = measureDesktopComposerFooterControls(
+      buildControls({
+        triggerWidth: 28,
+        triggerScrollWidth: 28,
+        labelRendered: 0,
+        labelScroll: 160,
+        labelDisplay: 'none',
+      })
+    );
+    expect(hiddenLabel).toEqual({
+      leftNaturalWidth: 28 + 28 + 6,
+      leftUnshrinkableWidth: 28 + 28 + 6,
+      hasTruncatingLeftLabel: false,
+    });
   });
 });

@@ -4,8 +4,7 @@ import { Button as AuthButton } from '@lody/ui/button';
  * settings shows them as pages. Same components, so what you chose during
  * setup is exactly what you find later.
  *
- * Every panel takes a `scope`: the shared profile, or one device. In device
- * scope a value that differs from the profile is marked and can be reset.
+ * Every panel targets the device selected in the header's device switcher.
  */
 import { ProviderBootstrap, useProviderBootstrap } from './bootstrap';
 import { useLayoutEffect, useRef, useMemo, useState, type ReactNode } from 'react';
@@ -15,6 +14,7 @@ import * as stylex from '@stylexjs/stylex';
 import { AnimatePresence, motion } from 'framer-motion';
 import { useAtomValue } from 'jotai';
 import {
+  BookOpen,
   Globe,
   HardDrive,
   Lock,
@@ -23,6 +23,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   ShieldCheck,
   Trash2,
   X,
@@ -35,6 +36,10 @@ import {
   type MachineId,
   type WorkspaceMcpServerMeta,
 } from '@lody/shared';
+import type {
+  SorbetHostSettingsUpdate,
+  SorbetScannedPluginEntry,
+} from '@lody/shared/local-machine-rpc';
 
 import { localMachineIdAtom } from '@/atoms/local-probe';
 import { SearchableSelect } from '@/components/shared/searchable-select';
@@ -71,36 +76,36 @@ import {
 } from './primitives';
 import { useDeviceCapabilities, type HarnessModel } from './device-capabilities';
 import { useHostSettings } from './host-settings';
+import { useActiveDevice } from './machines';
 import {
   useSessionDefaults,
-  type SessionDefaultKey,
   type SessionDefaults,
+  type SessionDefaultsWriteFailure,
   type SessionDefaultsWriteFailureCode,
-  type SessionDefaultsWriteFailureReport,
 } from './session-defaults';
 import { parts } from './parts';
 import { panelStyles as ps } from './panels.styles';
 import { settingsStyles as page } from './settings.styles';
 import {
-  sorbet,
-  captureSorbetActions,
   supportsSorbetEndpointEdit,
   useHarnessMachine,
-  useSorbetTarget,
+  useSorbetActions,
   useSorbetManagementTarget,
+  useSorbetPlugins,
+  useSorbetState,
+  useSorbetTarget,
+  type SorbetActions,
+  type SorbetState,
 } from './sorbet';
 import {
   storeLocked,
   storeMirrored,
   storeUnreadable,
-  useHarness,
-  getHarness,
-  type HarnessState,
-  type Scope,
   type CustomProvider,
   type EndpointProtocol,
 } from './store';
 import { ENDPOINT_PROTOCOLS, PROTOCOL_LABEL } from './endpoint-models';
+import { useHarnessSavingToast } from './toast';
 
 /** A titled section: its name, what it is for, and the block under it. */
 export function Section({
@@ -181,7 +186,7 @@ function formatLocalizedMirrorAge(mirroredAt: number, t: TFunction, nowMs = Date
  * was published from, and a machine's own read that this client can see but not
  * write back to.
  */
-function lockedReason(state: HarnessState, t: TFunction): string {
+function lockedReason(state: Pick<SorbetState, 'status'>, t: TFunction): string {
   return storeMirrored(state)
     ? t(
         'harness.providers.lockedMirrored',
@@ -275,7 +280,7 @@ function ProviderSetupNotice({
       <NoticeBanner tone="info" title={title}>
         {t(
           'harness.bootstrap.needsSetup',
-          'Adding a key first sets up Lody Agent on {{name}}: it downloads its runtime and checks it on that machine, then the key field opens here.',
+          'Adding a key first sets up Lody Agent on {{name}}: it prepares and checks the built-in runtime on that machine, then the key field opens here.',
           { name: machineName }
         )}
       </NoticeBanner>
@@ -300,7 +305,11 @@ function ProviderSetupNotice({
     case 'preparing-runtime':
       body = runtimeProgress
         ? formatRuntimeProgress(t, runtimeProgress)
-        : t('settings.agent.setup.preparingRuntime', 'Downloading the agent runtime…');
+        : t(
+            'harness.bootstrap.preparingRuntime',
+            'Preparing the built-in Lody Agent runtime on {{name}}…',
+            { name: machineName }
+          );
       break;
     case 'verifying':
       body = t(
@@ -335,7 +344,7 @@ function ProviderSetupNotice({
             : setup.failureCode === 'runtime-install-failed'
               ? t(
                   'harness.bootstrap.runtimeInstallFailedOnMachine',
-                  "The Lody Agent runtime couldn't be downloaded on {{name}}. Check that machine's connection, then try again.",
+                  "The built-in Lody Agent runtime couldn't be prepared on {{name}}. Check or reinstall Lody on that machine, then try again.",
                   { name: machineName }
                 )
               : t(
@@ -401,7 +410,8 @@ export function ProvidersPanel() {
 
 function ProvidersContent() {
   const { t } = useTranslation();
-  const state = useHarness();
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
   const [adding, setAdding] = useState(false);
   const bootstrap = useProviderBootstrap();
   const managementTarget = useSorbetManagementTarget();
@@ -443,7 +453,7 @@ function ProvidersContent() {
               size="sm"
               variant="secondary"
               onClick={() => {
-                void sorbet.refresh().catch(() => undefined);
+                void sorbetActions.syncStore().catch(() => undefined);
               }}
             >
               <RefreshCw size={13} /> {t('common.retry', 'Retry')}
@@ -591,6 +601,7 @@ function SignInAction({
 }) {
   const { t } = useTranslation();
   const target = useSorbetTarget();
+  const sorbetActions = useSorbetActions();
   const bootstrap = useProviderBootstrap();
   const { machine } = useHarnessMachine();
   const setup = bootstrap?.setup;
@@ -673,8 +684,8 @@ function SignInAction({
         bootstrap?.selectedProvider === provider.id && bootstrap.selectedMethod === method.id
       }
       onAutoStart={bootstrap?.consumeAuthentication}
-      onAuthenticated={sorbet.refresh}
-      onAuthenticatedWithoutCapabilities={sorbet.refresh}
+      onAuthenticated={sorbetActions.syncStore}
+      onAuthenticatedWithoutCapabilities={() => sorbetActions.refresh(provider.id)}
     />
   );
 }
@@ -695,7 +706,8 @@ function providerSubtitle(provider: Provider, t: TFunction): string {
 }
 
 function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }) {
-  const state = useHarness();
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
   const { t } = useTranslation();
   const credential = state.credentials[provider.id];
   const [pending, setPending] = useState(false);
@@ -763,7 +775,7 @@ function ProviderRow({ provider, ruled }: { provider: Provider; ruled: boolean }
                 disabled={pending || locked}
                 onClick={() => {
                   setPending(true);
-                  sorbet.disconnect(provider.id).finally(() => {
+                  sorbetActions.disconnect(provider.id).finally(() => {
                     setPending(false);
                     setConfirmDisconnect(false);
                   });
@@ -837,7 +849,10 @@ const ENDPOINT_MODEL_PREVIEW = 12;
  */
 function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }) {
   const bootstrap = useProviderBootstrap();
-  const state = useHarness();
+  const state = useSorbetState();
+  const sorbetActions = useSorbetActions();
+  const actionsRef = useRef(sorbetActions);
+  actionsRef.current = sorbetActions;
   const { t } = useTranslation();
   const credential = state.credentials[custom.id];
   const { machine } = useHarnessMachine();
@@ -859,12 +874,12 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
   const models = discovered.length ? discovered : custom.models;
   const shown = showAll ? models : models.slice(0, ENDPOINT_MODEL_PREVIEW);
 
-  const refresh = async (actions = captureSorbetActions()) => {
+  const refresh = async (actions: SorbetActions = actionsRef.current) => {
     setRefreshing(true);
     setError('');
     try {
       await actions.refresh(custom.id);
-      if (bootstrap?.setup?.status === 'failed' && captureSorbetActions() === actions) {
+      if (bootstrap?.setup?.status === 'failed' && actionsRef.current === actions) {
         await bootstrap.prepare(null, null);
       }
     } catch {
@@ -884,7 +899,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
           hint={t('harness.endpoint.editHint')}
           onCancel={() => setEditing(false)}
           onSubmit={async (endpoint) => {
-            const actions = captureSorbetActions();
+            const actions = actionsRef.current;
             await actions.updateEndpoint(custom.id, endpoint);
             setEditing(false);
             void refresh(actions);
@@ -984,7 +999,7 @@ function CustomRow({ custom, ruled }: { custom: CustomProvider; ruled: boolean }
               disabled={deleting || locked}
               onClick={() => {
                 setDeleting(true);
-                void sorbet.deleteEndpoint(custom.id).finally(() => {
+                void sorbetActions.deleteEndpoint(custom.id).finally(() => {
                   setDeleting(false);
                   setConfirmDelete(false);
                 });
@@ -1070,6 +1085,9 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
   const { t } = useTranslation();
   const bootstrap = useProviderBootstrap();
   const target = useSorbetManagementTarget();
+  const sorbetActions = useSorbetActions();
+  const actionsRef = useRef(sorbetActions);
+  actionsRef.current = sorbetActions;
   const mounted = useRef(false);
   useLayoutEffect(() => {
     mounted.current = true;
@@ -1081,7 +1099,7 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
     'edit' | 'checking' | 'unknown' | 'checkFailed' | 'absent' | 'loading' | 'saved'
   >('edit');
   const operation = useRef<{
-    actions: ReturnType<typeof captureSorbetActions>;
+    actions: SorbetActions;
     providerId?: string;
     endpoint: {
       name: string;
@@ -1187,7 +1205,7 @@ function AddEndpointForm({ onDone }: { onDone: () => void }) {
       onSubmit={async (endpoint) => {
         // Sorbet assigns the endpoint's id and can discover its models; the key
         // is the sign-in the row then offers on its own.
-        const actions = captureSorbetActions();
+        const actions = actionsRef.current;
         operation.current = { actions, endpoint };
         try {
           operation.current.providerId = await actions.createEndpoint(endpoint);
@@ -1410,42 +1428,7 @@ function Unsupported() {
   );
 }
 
-/** Marks a real setting this device runs differently from the profile. */
-function DefaultsOverride({
-  defaults,
-  keys,
-}: {
-  defaults: SessionDefaults;
-  keys: SessionDefaultKey[];
-}) {
-  const { t } = useTranslation();
-  const hit = keys.filter((key) => defaults.overridden.has(key));
-  return (
-    <AnimatePresence initial={false}>
-      {hit.length > 0 ? (
-        <motion.span
-          {...stylex.props(parts.override)}
-          initial={{ opacity: 0, scale: 0.9 }}
-          animate={{ opacity: 1, scale: 1 }}
-          exit={{ opacity: 0, scale: 0.9 }}
-          transition={spring}
-        >
-          {t('harness.defaults.thisDevice', 'This device')}
-          <button
-            type="button"
-            {...stylex.props(parts.overrideReset)}
-            onClick={() => void defaults.reset(hit)}
-            aria-label={t('harness.defaults.resetToProfile', 'Reset to profile')}
-          >
-            {t('harness.defaults.reset', 'Reset')}
-          </button>
-        </motion.span>
-      ) : null}
-    </AnimatePresence>
-  );
-}
-
-/** Why one device did not take a write, in the words the Agent editor already uses. */
+/** Why the selected device did not take a write, in the words the Agent editor already uses. */
 function writeFailureReason(code: SessionDefaultsWriteFailureCode | undefined, t: TFunction) {
   switch (code) {
     case 'conflict':
@@ -1470,68 +1453,36 @@ function writeFailureReason(code: SessionDefaultsWriteFailureCode | undefined, t
   }
 }
 
-/**
- * A write that some machines took and others did not. Which devices missed it and
- * why is the whole message: a device count alone leaves the reader with no machine
- * to look at and nothing to fix.
- */
 function WriteFailureNotice({
   failure,
   onRetry,
 }: {
-  failure: SessionDefaultsWriteFailureReport;
+  failure: SessionDefaultsWriteFailure;
   onRetry: () => void;
 }) {
   const { t } = useTranslation();
-  const count = failure.devices.length;
-  const names = failure.devices.map((entry) => entry.device).join(', ');
-  const title = failure.savedAnywhere
-    ? count === 1
-      ? t('harness.defaults.savePartialOne', 'Saved everywhere except {{device}}.', {
-          device: names,
-        })
-      : t(
-          'harness.defaults.savePartialMany',
-          'Saved everywhere except {{count}} devices: {{devices}}.',
-          { count, devices: names }
-        )
-    : count === 1
-      ? t('harness.defaults.saveFailedOne', 'Could not save this setting on {{device}}.', {
-          device: names,
-        })
-      : t(
-          'harness.defaults.saveFailedMany',
-          'Could not save this setting on {{count}} devices: {{devices}}.',
-          { count, devices: names }
-        );
   return (
     <NoticeBanner
-      tone={failure.savedAnywhere ? 'warning' : 'danger'}
+      tone="danger"
       role="alert"
-      title={title}
+      title={t('harness.defaults.saveFailedOne', 'Could not save this setting on {{device}}.', {
+        device: failure.device,
+      })}
       action={
         <Button size="sm" variant="secondary" onClick={onRetry}>
           {t('common.retry', 'Retry')}
         </Button>
       }
     >
-      {failure.devices.map((entry) => (
-        <div key={entry.machineId}>
-          {count === 1
-            ? writeFailureReason(entry.code, t)
-            : t('harness.defaults.writeFailureOn', '{{device}}: {{reason}}', {
-                device: entry.device,
-                reason: writeFailureReason(entry.code, t),
-              })}
-        </div>
-      ))}
+      {writeFailureReason(failure.code, t)}
     </NoticeBanner>
   );
 }
 
-/** Where a write stands: nothing to say once it landed. */
+/** Where a write stands: transient saves ride the bottom-right harness toast. */
 function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; loading?: boolean }) {
   const { t } = useTranslation();
+  useHarnessSavingToast(defaults.saving, Boolean(defaults.writeFailure));
   if (!defaults.available && loading) return null;
   if (!defaults.available) {
     return (
@@ -1546,22 +1497,15 @@ function DefaultsStatus({ defaults, loading }: { defaults: SessionDefaults; load
   if (defaults.writeFailure) {
     return <WriteFailureNotice failure={defaults.writeFailure} onRetry={defaults.retry} />;
   }
-  if (defaults.saving) {
-    return (
-      <NoticeBanner tone="neutral" icon={<Spinner size={12} />}>
-        {t('harness.defaults.saving', 'Saving…')}
-      </NoticeBanner>
-    );
-  }
   return null;
 }
 
-export function ModelsPanel({ scope }: { scope: Scope }) {
+export function ModelsPanel() {
   const { t } = useTranslation();
-  const { status } = useHarness();
+  const { status } = useSorbetState();
   const { machine } = useHarnessMachine();
   const capabilities = useDeviceCapabilities();
-  const defaults = useSessionDefaults(scope);
+  const defaults = useSessionDefaults();
   const host = useHostSettings();
   const machineName =
     machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
@@ -1578,10 +1522,9 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
   const childModelId = storedChild
     ? (childPoolEntry?.id ?? `${storedChild.providerId}/${storedChild.modelId}`)
     : '';
-  const [hostSaving, setHostSaving] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
   const setChildModel = (id: string | null) => {
-    setHostSaving(true);
     setHostError(null);
     const entry = id === null ? undefined : capabilities.models.find((model) => model.id === id);
     const patch =
@@ -1593,14 +1536,9 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
                 ? { providerId: entry.providerId, modelId: entry.modelId }
                 : { providerId: id, modelId: id },
           };
-    void host
-      .update(patch)
-      .catch(() => {
-        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
-      })
-      .finally(() => {
-        setHostSaving(false);
-      });
+    void host.update(patch).catch(() => {
+      setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+    });
   };
   const effortOption =
     capabilities.effortOption?.type === 'select' && capabilities.effortOption.options.length
@@ -1664,7 +1602,6 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
             'harness.models.mainHint',
             'New conversations start on this model. You can still switch in the composer.'
           )}
-          badge={<DefaultsOverride defaults={defaults} keys={['mainModel']} />}
         >
           <ModelSelect
             label={mainLabel}
@@ -1690,7 +1627,7 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
               placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
               clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
               clearDisabled={!host.clearSupported}
-              disabled={!host.supported || !host.settings || hostSaving}
+              disabled={!host.supported || !host.settings}
               onChange={setChildModel}
             />
           </Row>
@@ -1706,7 +1643,6 @@ export function ModelsPanel({ scope }: { scope: Scope }) {
                   )
                 : t('harness.models.effortNotAdvertised', 'Not advertised by this agent.')
             }
-            badge={<DefaultsOverride defaults={defaults} keys={['effort']} />}
           >
             <Segmented
               label={effortLabel}
@@ -1759,10 +1695,11 @@ function ModelSelect({
 }) {
   const { t } = useTranslation();
   const { models } = useDeviceCapabilities();
+  const { authenticationMethods, customs } = useSorbetState();
   const fallbackGroupLabel = t('harness.nav.models', 'Models');
   const groups = useMemo(
     () =>
-      modelGroups(models, fallbackGroupLabel).map((group) => ({
+      modelGroups(models, fallbackGroupLabel, authenticationMethods, customs).map((group) => ({
         key: group.key,
         label: group.label,
         options: group.models.map((model) => ({
@@ -1772,7 +1709,7 @@ function ModelSelect({
           group,
         })),
       })),
-    [fallbackGroupLabel, models]
+    [authenticationMethods, customs, fallbackGroupLabel, models]
   );
   const mark = ({ group }: ModelOption, size: number) =>
     group.provider ? <ProviderMark provider={group.provider} size={size} /> : null;
@@ -1824,14 +1761,16 @@ const modelOptionSearchText = ({ group }: ModelOption) => [group.label, group.ve
  * the selector's prefix. Custom endpoints never join `providerRows`, so they
  * resolve from the harness store with their own name.
  */
-const modelProvider = (model: HarnessModel): Provider | undefined => {
+const modelProvider = (
+  model: HarnessModel,
+  authenticationMethods: AuthenticationMethod[],
+  customs: CustomProvider[]
+): Provider | undefined => {
   const owner = model.providerId ?? (model.id.includes('/') ? model.id.split('/')[0] : undefined);
   if (!owner) return undefined;
-  const row = providerRows(getHarness().authenticationMethods).find(
-    (provider) => provider.id === owner
-  );
+  const row = providerRows(authenticationMethods).find((provider) => provider.id === owner);
   if (row) return row;
-  const custom = getHarness().customs.find((endpoint) => endpoint.id === owner);
+  const custom = customs.find((endpoint) => endpoint.id === owner);
   return custom
     ? { ...providerAppearance(owner, custom.name), kind: 'custom' as const, methods: [] }
     : undefined;
@@ -1858,13 +1797,18 @@ interface ModelGroup {
 }
 
 /** The select's groups, in pool order: real group names first, catalogue providers, then the rest. */
-function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[] {
+function modelGroups(
+  models: HarnessModel[],
+  fallbackLabel: string,
+  authenticationMethods: AuthenticationMethod[],
+  customs: CustomProvider[]
+): ModelGroup[] {
   // Whether each provider's pool mixes vendors decides if the vendor earns a
   // sub-group of its own; counting first keeps single-vendor endpoints simple.
   const providerVendors = new Map<string, Set<string>>();
   for (const model of models) {
     if (model.group) continue;
-    const provider = modelProvider(model);
+    const provider = modelProvider(model, authenticationMethods, customs);
     const vendor = modelVendor(model);
     if (!provider || !vendor) continue;
     const vendors = providerVendors.get(provider.id) ?? new Set<string>();
@@ -1873,7 +1817,7 @@ function modelGroups(models: HarnessModel[], fallbackLabel: string): ModelGroup[
   }
   const groups = new Map<string, ModelGroup>();
   for (const model of models) {
-    const provider = model.group ? undefined : modelProvider(model);
+    const provider = model.group ? undefined : modelProvider(model, authenticationMethods, customs);
     const vendor =
       provider && (providerVendors.get(provider.id)?.size ?? 0) > 1
         ? modelVendor(model)
@@ -1943,16 +1887,17 @@ function builtinPlugins(t: TFunction) {
 
 /**
  * What a new conversation starts with besides the model: the workspace's MCP
- * servers it attaches by default, and the plugins Lody Agent brings itself.
- * In device scope, switches update that machine's own default list; in profile
- * scope, they update the workspace-wide fallback.
+ * servers attached by default on the selected device, and the plugins Lody
+ * Agent brings itself.
  */
-export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
+export function PluginsPanel() {
   const { t } = useTranslation();
   const { servers, synced } = useWorkspaceMcpCatalog();
-  const deviceMachineId = scope !== 'profile' && scope.device ? (scope.device as MachineId) : null;
+  const { device } = useActiveDevice();
+  const deviceMachineId = device ? (device.id as MachineId) : null;
   const defaults = useScopedMcpDefaults(servers, deviceMachineId);
   const [error, setError] = useState('');
+  useHarnessSavingToast(defaults.saving, Boolean(error));
 
   const toggle = async (server: WorkspaceMcpServerMeta, enabledByDefault: boolean) => {
     setError('');
@@ -1977,7 +1922,7 @@ export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
           <span {...stylex.props(ps.plugroupHint)}>
             {deviceMachineId
               ? t('harness.plugins.mcpHintDevice', 'Attached to new conversations · {{device}}', {
-                  device: defaults.machine?.name || deviceMachineId,
+                  device: defaults.machine?.name || device?.name || deviceMachineId,
                 })
               : t(
                   'harness.plugins.mcpHintWorkspace',
@@ -2042,6 +1987,8 @@ export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
         )}
       </section>
 
+      <ExternalPluginsSection />
+
       <section {...stylex.props(ps.plugroup)}>
         <header {...stylex.props(ps.plugroupHead)}>
           <h4 {...stylex.props(ps.plugroupTitle)}>
@@ -2073,6 +2020,328 @@ export function PluginsPanel({ scope = 'profile' }: { scope?: Scope } = {}) {
         </div>
       </section>
     </div>
+  );
+}
+
+function pluginSourceLabel(sourceId: string, t: TFunction): string {
+  switch (sourceId) {
+    case 'pi-user':
+      return t('harness.plugins.sourcePiUser', 'Pi user');
+    case 'pi-workspace':
+      return t('harness.plugins.sourcePiWorkspace', 'Pi workspace');
+    case 'primary':
+      return t('harness.plugins.sourcePrimary', 'Sorbet dir');
+    default:
+      return sourceId;
+  }
+}
+
+function pluginFormatDescription(format: SorbetScannedPluginEntry['format'], t: TFunction): string {
+  switch (format) {
+    case 'sorbet-directory':
+      return t('harness.plugins.formatSorbetDir', 'Sorbet directory plugin');
+    case 'pi-package':
+      return t('harness.plugins.formatPiPackage', 'Pi extension package');
+    case 'pi-bare-directory':
+      return t('harness.plugins.formatPiBareDir', 'Pi directory extension');
+    case 'pi-single-file':
+      return t('harness.plugins.formatPiSingleFile', 'Pi single-file extension');
+    case 'pi-skills':
+      return t('harness.plugins.formatPiSkills', 'Pi skills package');
+  }
+}
+
+function ExternalPluginsSection() {
+  const { t } = useTranslation();
+  const { machine } = useHarnessMachine();
+  const plugins = useSorbetPlugins();
+  const [actionError, setActionError] = useState('');
+  const machineName =
+    machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
+
+  const scan = plugins.scan;
+  const piUserEnabled =
+    scan?.sources.find((source) => source.kind === 'pi-user')?.enabled ??
+    scan?.config.discovery?.piUser ??
+    true;
+  const piWorkspaceEnabled =
+    scan?.sources.find((source) => source.kind === 'pi-workspace')?.enabled ??
+    scan?.config.discovery?.piWorkspace ??
+    true;
+
+  const entryIds = useMemo(
+    () => new Set((scan?.entries ?? []).map((entry) => entry.entryId)),
+    [scan?.entries]
+  );
+  const sourceDiagnostics = useMemo(
+    () =>
+      (scan?.diagnostics ?? []).filter(
+        (diagnostic) => !diagnostic.entryId || !entryIds.has(diagnostic.entryId)
+      ),
+    [entryIds, scan?.diagnostics]
+  );
+
+  const toggleDiscovery = async (key: 'piUser' | 'piWorkspace', next: boolean) => {
+    setActionError('');
+    try {
+      await plugins.updateConfig({
+        discovery: {
+          piUser: key === 'piUser' ? next : piUserEnabled,
+          piWorkspace: key === 'piWorkspace' ? next : piWorkspaceEnabled,
+        },
+      });
+    } catch {
+      setActionError(
+        t('harness.plugins.discoveryUpdateFailed', 'Could not update plugin discovery settings.')
+      );
+    }
+  };
+
+  const toggleEntry = async (entry: SorbetScannedPluginEntry, next: boolean) => {
+    setActionError('');
+    try {
+      await plugins.configureEntry({ entryId: entry.entryId, enabled: next });
+    } catch {
+      setActionError(
+        t('harness.plugins.updateFailed', 'Could not update {{name}}.', { name: entry.name })
+      );
+    }
+  };
+
+  return (
+    <section {...stylex.props(ps.plugroup)}>
+      <header {...stylex.props(ps.plugroupHead)}>
+        <h4 {...stylex.props(ps.plugroupTitle)}>
+          {t('harness.plugins.externalTitle', 'External & Pi plugins')}
+        </h4>
+        <span {...stylex.props(ps.plugroupHint)}>
+          {t('harness.plugins.externalHint', 'Scanned on {{device}}', { device: machineName })}
+        </span>
+        {plugins.supported ? (
+          <div {...stylex.props(ps.plugroupActions)}>
+            <Button
+              size="sm"
+              variant="secondary"
+              disabled={plugins.rescanning || plugins.status === 'loading'}
+              onClick={plugins.rescan}
+            >
+              {plugins.rescanning ? <Spinner size={12} /> : <RefreshCw size={12} />}{' '}
+              {t('harness.plugins.scanAction', 'Scan')}
+            </Button>
+          </div>
+        ) : null}
+      </header>
+
+      {actionError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {actionError}
+        </NoticeBanner>
+      ) : null}
+
+      {plugins.status === 'loading' ? (
+        <SkeletonRows
+          count={2}
+          label={t(
+            'harness.plugins.scanningExternal',
+            'Scanning Sorbet and Pi plugins on {{device}}…',
+            {
+              device: machineName,
+            }
+          )}
+        />
+      ) : !plugins.supported ? (
+        <NoticeBanner tone="neutral">
+          {machine?.name
+            ? t(
+                'harness.plugins.externalUpdateRequired',
+                'Update Lody on {{name}} to scan and configure external Sorbet and Pi plugins.',
+                { name: machine.name }
+              )
+            : t(
+                'harness.plugins.externalUnavailable',
+                'External plugin scanning is unavailable on this device.'
+              )}
+        </NoticeBanner>
+      ) : plugins.status === 'error' && !scan ? (
+        <NoticeBanner
+          tone="danger"
+          action={
+            <Button size="sm" variant="secondary" onClick={plugins.rescan}>
+              <RefreshCw size={12} /> {t('common.retry', 'Retry')}
+            </Button>
+          }
+        >
+          {t('harness.plugins.scanFailed', 'Could not scan external plugins on this device.')}
+        </NoticeBanner>
+      ) : scan ? (
+        <>
+          <div {...stylex.props(parts.rows)}>
+            <Row
+              title={t('harness.plugins.discoverPiUser', 'Discover Pi user extensions')}
+              hint={t(
+                'harness.plugins.discoverPiUserHint',
+                'Scan ~/.pi/agent/extensions for opt-in Pi plugins.'
+              )}
+            >
+              <Switch
+                label={t('harness.plugins.discoverPiUser', 'Discover Pi user extensions')}
+                checked={piUserEnabled}
+                disabled={plugins.saving}
+                onChange={(next) => void toggleDiscovery('piUser', next)}
+              />
+            </Row>
+            <div {...stylex.props(parts.listRuled)}>
+              <Row
+                title={t('harness.plugins.discoverPiWorkspace', 'Discover Pi workspace extensions')}
+                hint={t(
+                  'harness.plugins.discoverPiWorkspaceHint',
+                  'Allow sessions to scan .pi/extensions inside their workspace.'
+                )}
+              >
+                <Switch
+                  label={t(
+                    'harness.plugins.discoverPiWorkspace',
+                    'Discover Pi workspace extensions'
+                  )}
+                  checked={piWorkspaceEnabled}
+                  disabled={plugins.saving}
+                  onChange={(next) => void toggleDiscovery('piWorkspace', next)}
+                />
+              </Row>
+            </div>
+          </div>
+
+          {sourceDiagnostics.length > 0 ? (
+            <NoticeBanner
+              tone={sourceDiagnostics.some((d) => d.severity === 'error') ? 'danger' : 'warning'}
+              title={t('harness.plugins.sourceDiagnosticsTitle', 'Plugin directory diagnostics')}
+            >
+              <div {...stylex.props(ps.plugList)}>
+                {sourceDiagnostics.map((diagnostic, index) => (
+                  <div
+                    key={`${diagnostic.code}-${diagnostic.path ?? index}`}
+                    {...stylex.props(
+                      ps.plugDiagRow,
+                      diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
+                    )}
+                  >
+                    <span {...stylex.props(ps.plugDiagCode)}>{diagnostic.code}</span>
+                    <span>{diagnostic.message}</span>
+                  </div>
+                ))}
+              </div>
+            </NoticeBanner>
+          ) : null}
+
+          {scan.entries.length > 0 ? (
+            <div {...stylex.props(ps.plugList)}>
+              {scan.entries.map((entry) => {
+                const errors = entry.diagnostics.filter((d) => d.severity === 'error');
+                const warnings = entry.diagnostics.filter((d) => d.severity === 'warning');
+                const isInvalid = entry.status === 'invalid' || errors.length > 0;
+                const checked = entry.configuredEnabled ?? entry.effectiveEnabled;
+                const canToggleEntry = !plugins.saving && (!isInvalid || checked);
+                return (
+                  <div
+                    key={entry.entryId}
+                    {...stylex.props(
+                      ps.plug,
+                      !canToggleEntry && ps.plugStatic,
+                      entry.effectiveEnabled && ps.plugOn,
+                      isInvalid && ps.plugInvalid
+                    )}
+                    onClick={() => {
+                      if (canToggleEntry) void toggleEntry(entry, !checked);
+                    }}
+                  >
+                    <div {...stylex.props(ps.plugText)}>
+                      <b {...stylex.props(ps.plugName)}>
+                        <span>{entry.name}</span>
+                        {entry.version && entry.version !== '0.0.0' ? (
+                          <span {...stylex.props(parts.tag)}>v{entry.version}</span>
+                        ) : null}
+                        <span {...stylex.props(parts.tag)}>
+                          {entry.ecosystem === 'pi' ? 'Pi' : 'Sorbet'}
+                        </span>
+                        <span {...stylex.props(parts.tag)}>
+                          {pluginSourceLabel(entry.sourceId, t)}
+                        </span>
+                        {isInvalid ? (
+                          <span {...stylex.props(parts.tag, parts.tagErr)}>
+                            {t('harness.plugins.statusBlocked', 'Blocked')}
+                          </span>
+                        ) : warnings.length > 0 ? (
+                          <span {...stylex.props(parts.tag, parts.tagWarn)}>
+                            {t('harness.plugins.statusWarning', 'Warning')}
+                          </span>
+                        ) : (
+                          <span {...stylex.props(parts.tag, parts.tagOk)}>
+                            {t('harness.plugins.statusReady', 'Ready')}
+                          </span>
+                        )}
+                      </b>
+                      <span {...stylex.props(ps.plugBody)}>
+                        {entry.description || pluginFormatDescription(entry.format, t)}
+                      </span>
+                      <div {...stylex.props(ps.plugMeta)}>
+                        <span {...stylex.props(ps.plugPath)} title={entry.path}>
+                          {entry.path}
+                        </span>
+                      </div>
+                      {entry.diagnostics.length > 0 ? (
+                        <div {...stylex.props(ps.plugDiags)}>
+                          {entry.diagnostics.map((diagnostic, index) => (
+                            <div
+                              key={`${entry.entryId}-${diagnostic.code}-${index}`}
+                              {...stylex.props(
+                                ps.plugDiagRow,
+                                diagnostic.severity === 'error' ? ps.plugDiagError : ps.plugDiagWarn
+                              )}
+                            >
+                              <span {...stylex.props(ps.plugDiagCode)}>
+                                {diagnostic.severity === 'error'
+                                  ? t('harness.plugins.diagBlocking', 'Blocking')
+                                  : t('harness.plugins.diagWarning', 'Warning')}{' '}
+                                ({diagnostic.code})
+                              </span>
+                              <span>{diagnostic.message}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                    <div {...stylex.props(ps.plugSide)}>
+                      <Switch
+                        label={t('harness.plugins.toggleExternalAria', 'Enable {{name}}', {
+                          name: entry.name,
+                        })}
+                        checked={checked}
+                        disabled={!canToggleEntry}
+                        onChange={(next) => void toggleEntry(entry, next)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div {...stylex.props(parts.emptyInline)}>
+              {t(
+                'harness.plugins.emptyExternal',
+                'No external Sorbet or Pi plugins found on this device.'
+              )}
+            </div>
+          )}
+
+          <p {...stylex.props(parts.footnote)}>
+            {t(
+              'harness.plugins.externalReloadNote',
+              'Plugin changes take effect when starting or reloading a conversation.'
+            )}
+          </p>
+        </>
+      ) : null}
+    </section>
   );
 }
 
@@ -2151,18 +2420,17 @@ function AutonomyGlyph({ level, active }: { level: Autonomy; active: boolean }) 
   );
 }
 
-export function PermissionsPanel({ scope }: { scope: Scope }) {
+export function PermissionsPanel() {
   const { t } = useTranslation();
-  const { status } = useHarness();
+  const { status } = useSorbetState();
   const { machine } = useHarnessMachine();
   const capabilities = useDeviceCapabilities();
-  const defaults = useSessionDefaults(scope);
+  const defaults = useSessionDefaults();
   const host = useHostSettings();
-  const [hostSaving, setHostSaving] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
   const [addingDomain, setAddingDomain] = useState(false);
   const [domainInput, setDomainInput] = useState('');
-  const hostWriteInFlight = useRef(false);
   const machineName =
     machine?.name || machine?.id || t('harness.device.thisMachine', 'this machine');
   const sandboxUnavailable =
@@ -2171,22 +2439,10 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
     !defaults.autonomyOffered.has('smart');
 
   const runHostUpdate = (patch: Parameters<typeof host.update>[0]) => {
-    // One patch at a time: a second click before the machine answers would race
-    // the first. Dropping it is what the disabled controls used to do, without
-    // flashing the whole panel disabled for the length of the write.
-    if (hostWriteInFlight.current) return;
-    hostWriteInFlight.current = true;
-    setHostSaving(true);
     setHostError(null);
-    void host
-      .update(patch)
-      .catch(() => {
-        setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
-      })
-      .finally(() => {
-        hostWriteInFlight.current = false;
-        setHostSaving(false);
-      });
+    void host.update(patch).catch(() => {
+      setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+    });
   };
 
   const current = defaults.values.autonomy;
@@ -2278,7 +2534,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
       ) : null}
       <div {...stylex.props(ps.sub)}>
         <span>{autonomyLabel}</span>
-        <DefaultsOverride defaults={defaults} keys={['autonomy']} />
       </div>
       <div {...stylex.props(ps.auto)} role="radiogroup" aria-label={autonomyLabel}>
         {AUTONOMY.map((level) => {
@@ -2335,7 +2590,7 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                 placeholder={t('harness.models.subagentPlaceholder', 'Same as the main model')}
                 clearLabel={t('harness.models.subagentPlaceholder', 'Same as the main model')}
                 clearDisabled={!host.clearSupported}
-                disabled={!host.supported || !host.settings || hostSaving}
+                disabled={!host.supported || !host.settings}
                 onChange={setReviewerModel}
               />
             </Row>
@@ -2437,7 +2692,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                     <button
                       type="button"
                       {...stylex.props(ps.modelChipRemove)}
-                      disabled={hostSaving}
                       aria-label={t('harness.permissions.removeDomainAria', 'Remove {{domain}}', {
                         domain,
                       })}
@@ -2451,7 +2705,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                   <input
                     {...stylex.props(ps.modelInput)}
                     autoFocus
-                    disabled={hostSaving}
                     value={domainInput}
                     placeholder="api.example.com"
                     aria-label={allowedDomainsLabel}
@@ -2471,7 +2724,6 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
                   <button
                     type="button"
                     {...stylex.props(ps.modelAdd)}
-                    disabled={hostSaving}
                     onClick={() => setAddingDomain(true)}
                   >
                     <Plus size={11} /> {t('harness.permissions.addDomain', 'Add domain')}
@@ -2503,6 +2755,341 @@ export function PermissionsPanel({ scope }: { scope: Scope }) {
         ))}
       </div>
       */}
+    </div>
+  );
+}
+
+/* ── tools ──────────────────────────────────────────────────────────────── */
+
+type ToolPolicy = NonNullable<SorbetHostSettingsUpdate['tools']>;
+
+/** Control replaces the whole `tools` object, so every edit carries the rest of it. */
+function mergePlainObjects(
+  current: unknown,
+  patch: Record<string, unknown>
+): Record<string, unknown> {
+  const next: Record<string, unknown> =
+    current && typeof current === 'object' && !Array.isArray(current)
+      ? { ...(current as Record<string, unknown>) }
+      : {};
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    next[key] =
+      value !== null && typeof value === 'object' && !Array.isArray(value)
+        ? mergePlainObjects(next[key], value as Record<string, unknown>)
+        : value;
+  }
+  return next;
+}
+
+export function ToolsPanel() {
+  const { t } = useTranslation();
+  const host = useHostSettings();
+  const [hostError, setHostError] = useState<string | null>(null);
+  useHarnessSavingToast(host.saving, Boolean(hostError));
+
+  const runHostUpdate = (patch: SorbetHostSettingsUpdate) => {
+    setHostError(null);
+    void host.update(patch).catch(() => {
+      setHostError(t('harness.defaults.saveFailed', 'Could not save this setting.'));
+    });
+  };
+
+  const tools = host.settings?.tools;
+  const updateTools = (patch: ToolPolicy) => {
+    runHostUpdate({
+      tools: mergePlainObjects(
+        tools,
+        patch as unknown as Record<string, unknown>
+      ) as unknown as ToolPolicy,
+    });
+  };
+  const toolsUnavailable = !host.toolsSupported;
+  const disabled = toolsUnavailable || !host.settings;
+  const unsupportedBadge =
+    toolsUnavailable && host.status !== 'loading' ? <Unsupported /> : undefined;
+
+  const read = tools?.read;
+  const search = tools?.search;
+  const edit = tools?.edit;
+
+  return (
+    <div {...stylex.props(parts.panel)}>
+      {hostError ? (
+        <NoticeBanner tone="danger" role="alert">
+          {hostError}
+        </NoticeBanner>
+      ) : null}
+
+      <div {...stylex.props(ps.sub)}>
+        <span>{t('harness.tools.readTitle', 'Reading')}</span>
+      </div>
+      <div {...stylex.props(parts.rows)}>
+        <Row
+          title={
+            <>
+              <BookOpen size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+              {t('harness.tools.summarizeTitle', 'Summarize large files')}
+            </>
+          }
+          hint={t(
+            'harness.tools.summarizeHint',
+            'Send a structural outline instead of the whole file when a source file is very large.'
+          )}
+          badge={unsupportedBadge}
+        >
+          <Switch
+            label={t('harness.tools.summarizeTitle', 'Summarize large files')}
+            checked={read?.summarize?.enabled ?? true}
+            disabled={disabled}
+            onChange={(enabled) => updateTools({ read: { summarize: { enabled } } })}
+          />
+        </Row>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <BookOpen size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.stripAnsiTitle', 'Strip terminal formatting')}
+              </>
+            }
+            hint={t(
+              'harness.tools.stripAnsiHint',
+              'Remove ANSI color and escape sequences from file reads.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.stripAnsiTitle', 'Strip terminal formatting')}
+              checked={read?.stripAnsi ?? true}
+              disabled={disabled}
+              onChange={(stripAnsi) => updateTools({ read: { stripAnsi } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <BookOpen size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.selectorGrammarTitle', 'Strict range selectors')}
+              </>
+            }
+            hint={t(
+              'harness.tools.selectorGrammarHint',
+              'Reject malformed line-range selectors instead of reading the whole file.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.selectorGrammarTitle', 'Strict range selectors')}
+              checked={read?.selectorGrammar ?? true}
+              disabled={disabled}
+              onChange={(selectorGrammar) => updateTools({ read: { selectorGrammar } })}
+            />
+          </Row>
+        </div>
+      </div>
+
+      <div {...stylex.props(ps.sub)}>
+        <span>{t('harness.tools.searchTitle', 'Search')}</span>
+      </div>
+      <div {...stylex.props(parts.rows)}>
+        <Row
+          title={
+            <>
+              <Search size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+              {t('harness.tools.backendTitle', 'Search backend')}
+            </>
+          }
+          hint={t(
+            'harness.tools.backendHint',
+            'Auto uses ripgrep when the workspace allows it and falls back to the built-in walker.'
+          )}
+          badge={unsupportedBadge}
+        >
+          <Segmented
+            label={t('harness.tools.backendTitle', 'Search backend')}
+            value={search?.backend ?? 'auto'}
+            disabled={disabled}
+            onChange={(backend) =>
+              updateTools({ search: { backend: backend as 'auto' | 'walk' | 'ripgrep' } })
+            }
+            options={[
+              { id: 'auto', label: t('harness.tools.backendAuto', 'Auto') },
+              { id: 'walk', label: t('harness.tools.backendWalk', 'Built-in') },
+              { id: 'ripgrep', label: t('harness.tools.backendRipgrep', 'ripgrep') },
+            ]}
+          />
+        </Row>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Search size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.gitignoreTitle', 'Respect .gitignore')}
+              </>
+            }
+            hint={t(
+              'harness.tools.gitignoreHint',
+              'Hide ignored and dot files from search results.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.gitignoreTitle', 'Respect .gitignore')}
+              checked={search?.respectGitignore ?? true}
+              disabled={disabled}
+              onChange={(respectGitignore) => updateTools({ search: { respectGitignore } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Search size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.directoryCacheTitle', 'Directory cache')}
+              </>
+            }
+            hint={t(
+              'harness.tools.directoryCacheHint',
+              'Reuse recent directory listings between searches for faster results.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.directoryCacheTitle', 'Directory cache')}
+              checked={search?.directoryCache?.enabled ?? true}
+              disabled={disabled}
+              onChange={(enabled) => updateTools({ search: { directoryCache: { enabled } } })}
+            />
+          </Row>
+        </div>
+      </div>
+
+      <div {...stylex.props(ps.sub)}>
+        <span>{t('harness.tools.editTitle', 'Editing')}</span>
+      </div>
+      <div {...stylex.props(parts.rows)}>
+        <Row
+          title={
+            <>
+              <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+              {t('harness.tools.editModeTitle', 'Edit mode')}
+            </>
+          }
+          hint={t(
+            'harness.tools.editModeHint',
+            'Anchored edits use snapshot tags to verify the file has not changed since it was read.'
+          )}
+          badge={unsupportedBadge}
+        >
+          <Segmented
+            label={t('harness.tools.editModeTitle', 'Edit mode')}
+            value={edit?.mode ?? 'exact'}
+            disabled={disabled}
+            onChange={(mode) => updateTools({ edit: { mode: mode as 'exact' | 'anchored' } })}
+            options={[
+              { id: 'exact', label: t('harness.tools.editModeExact', 'Exact text') },
+              { id: 'anchored', label: t('harness.tools.editModeAnchored', 'Anchored') },
+            ]}
+          />
+        </Row>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.seenLinesTitle', 'Seen-lines guard')}
+              </>
+            }
+            hint={t(
+              'harness.tools.seenLinesHint',
+              'Require the agent to read lines before editing them.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.seenLinesTitle', 'Seen-lines guard')}
+              checked={edit?.seenLines?.enabled ?? true}
+              disabled={disabled}
+              onChange={(enabled) => updateTools({ edit: { seenLines: { enabled } } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.recoveryTitle', 'Recover stale edits')}
+              </>
+            }
+            hint={t(
+              'harness.tools.recoveryHint',
+              'When a read is out of date, try to map the edit onto the changed file.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.recoveryTitle', 'Recover stale edits')}
+              checked={edit?.recovery?.enabled ?? true}
+              disabled={disabled}
+              onChange={(enabled) => updateTools({ edit: { recovery: { enabled } } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.syntaxCheckTitle', 'Syntax check')}
+              </>
+            }
+            hint={t(
+              'harness.tools.syntaxCheckHint',
+              'Check edited source files parse before committing the change.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t('harness.tools.syntaxCheckTitle', 'Syntax check')}
+              checked={edit?.recovery?.syntaxCheck ?? true}
+              disabled={disabled || edit?.recovery?.enabled === false}
+              onChange={(syntaxCheck) => updateTools({ edit: { recovery: { syntaxCheck } } })}
+            />
+          </Row>
+        </div>
+        <div {...stylex.props(parts.listRuled)}>
+          <Row
+            title={
+              <>
+                <Pencil size={13} {...stylex.props(parts.rowTitleGlyph)} />{' '}
+                {t('harness.tools.rejectTruncatedWriteBackTitle', 'Reject truncated write-back')}
+              </>
+            }
+            hint={t(
+              'harness.tools.rejectTruncatedWriteBackHint',
+              'Refuse to write back a file whose read output was truncated.'
+            )}
+            badge={unsupportedBadge}
+          >
+            <Switch
+              label={t(
+                'harness.tools.rejectTruncatedWriteBackTitle',
+                'Reject truncated write-back'
+              )}
+              checked={edit?.rejectTruncatedWriteBack ?? true}
+              disabled={disabled}
+              onChange={(rejectTruncatedWriteBack) =>
+                updateTools({ edit: { rejectTruncatedWriteBack } })
+              }
+            />
+          </Row>
+        </div>
+      </div>
     </div>
   );
 }

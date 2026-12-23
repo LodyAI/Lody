@@ -10,7 +10,7 @@ use crate::session_history_sink::{
 use lody_kernel::KernelAction;
 use lody_ports::{
     AcpSessionPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, LoroMetaSessionInfo,
-    PortResult, SessionId, WorkspaceId,
+    MachineSessionLifecycleScan, PortResult, SessionId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
@@ -101,11 +101,19 @@ pub(crate) fn collect_busy_or_draining_session_ids(
     busy
 }
 
-/// Serializes Meta-room reconciliation per workspace and tracks once-per-workspace
-/// cleanup of legacy `archiveSession` / `deleteSession` machine flock commands.
+#[derive(Default)]
+struct MetaNotifyGate {
+    running: bool,
+    pending: bool,
+}
+
+/// Serializes Meta-room reconciliation per workspace, coalesces bursty `Meta` change
+/// notifications into a single-flight loop, and tracks once-per-workspace cleanup of
+/// legacy `archiveSession` / `deleteSession` machine flock commands.
 #[derive(Default)]
 pub(crate) struct WorkspaceMetaLifecycleState {
     meta_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    meta_gates: Mutex<BTreeMap<String, MetaNotifyGate>>,
     legacy_commands_discarded: Mutex<BTreeSet<String>>,
 }
 
@@ -117,6 +125,39 @@ impl WorkspaceMetaLifecycleState {
                 .entry(workspace_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    pub(crate) fn try_begin_meta_scan(&self, workspace_id: &str) -> bool {
+        let mut gates = self.meta_gates.lock();
+        let gate = gates.entry(workspace_id.to_string()).or_default();
+        if gate.running {
+            gate.pending = true;
+            return false;
+        }
+        gate.running = true;
+        gate.pending = false;
+        true
+    }
+
+    pub(crate) fn finish_or_continue_meta_scan(&self, workspace_id: &str) -> bool {
+        let mut gates = self.meta_gates.lock();
+        let Some(gate) = gates.get_mut(workspace_id) else {
+            return false;
+        };
+        if gate.pending {
+            gate.pending = false;
+            return true;
+        }
+        gate.running = false;
+        false
+    }
+
+    pub(crate) fn abort_meta_scan(&self, workspace_id: &str) {
+        let mut gates = self.meta_gates.lock();
+        if let Some(gate) = gates.get_mut(workspace_id) {
+            gate.running = false;
+            gate.pending = false;
+        }
     }
 
     pub(crate) fn take_legacy_discard_token(&self, workspace_id: &str) -> bool {
@@ -276,6 +317,13 @@ pub(crate) async fn promote_first_queued_loro(
             let mut guard = slot.lock();
             guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
         }
+        if let Ok(Some(entry)) =
+            data_plane.read_loro_session_history_entry(workspace_id, session_id, &promoted_id)
+            && crate::loro_cancel::is_human_history_entry(&entry)
+        {
+            slot.lock().state.inbox.paused = false;
+            crate::loro_cancel::clear_pause_inbox_and_mq(deps, workspace_id, session_id);
+        }
         if is_roost && let Some(cb) = roost_mutated.read().clone() {
             cb(workspace_id, session_id);
         }
@@ -397,6 +445,20 @@ pub(crate) async fn dp_list_machine_sessions_checked(
     match tokio::task::spawn_blocking(move || dp.list_machine_sessions_needing_dispatch(&ws, &mid))
         .await
     {
+        Ok(res) => res,
+        Err(err) => Err(lody_ports::PortError::new(
+            lody_ports::PortErrorKind::Internal,
+            err.to_string(),
+        )),
+    }
+}
+
+pub(crate) async fn dp_scan_machine_session_lifecycle(
+    dp: Arc<dyn DataPlaneSyncPort>,
+    ws: WorkspaceId,
+    mid: String,
+) -> PortResult<Option<MachineSessionLifecycleScan>> {
+    match tokio::task::spawn_blocking(move || dp.scan_machine_session_lifecycle(&ws, &mid)).await {
         Ok(res) => res,
         Err(err) => Err(lody_ports::PortError::new(
             lody_ports::PortErrorKind::Internal,

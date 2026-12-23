@@ -28,7 +28,7 @@ Translation: current
 
 ## 验证
 
-- iOS runtime 与 Outbox：`apps/mobile/ios/apps/ios/tests/native/mentions.test.mjs`、`apps/mobile/ios/apps/ios/tests/native/agent-roles.test.mjs`、`apps/mobile/ios/apps/ios/verification/kit/outbox/main.swift`。
+- iOS runtime：`apps/mobile/ios/apps/ios/tests/native/mentions.test.mjs`、`apps/mobile/ios/apps/ios/tests/native/agent-roles.test.mjs`。
 - Android 镜像 runtime 与单测：`apps/mobile/android/runtime/test/catalog-budget.test.mjs` 及 `:app:testDebugUnitTest`。
 - 局限：通过确定性合成 Streams 传输与宿主单测验证，未在真实登录云端与真机多端并发负载下复测。
 - 关联 PR：[LodyAI/lody-ios#189](https://github.com/LodyAI/lody-ios/pull/189)、[LodyAI/lody-android#63](https://github.com/LodyAI/lody-android/pull/63)。

@@ -19,9 +19,18 @@ import {
   getCodeCollabFileIndexFlockDocId,
   codeCollabFileIndexToSharedState,
   machineSupportsCodeCollabOnDemandQueries,
+  machineSupportsProtocolCapability,
+  MACHINE_PROTOCOL_CAPABILITIES,
+  machineSupportsCodeCollabV3Feature,
+  machineSupportsCodeCollabV3LocalBrowse,
+  machineSupportsCodeCollabV3LocalDiffList,
+  machineSupportsCodeCollabV3LocalFiles,
+  machineSupportsCodeCollabV3LocalDiff,
+  machineSupportsCodeCollabV3LocalSave,
   type CodeCollabAllChangesScope,
   type CodeCollabFileSourceState,
   type CodeCollabRole,
+  type CodeCollabV3Plane,
   type CodeCollabV2AllChangesState,
   type CodeCollabV2Error,
   type CodeCollabV2FileIndexSnapshot,
@@ -41,6 +50,7 @@ import {
   toSessionFileDisplayPath,
   type SessionFileRootMounts,
 } from '@/lib/session-file-root-mounts';
+import { jsonValueEqual } from '@/lib/json-value-equal';
 import {
   checkMultiRootSessionPaths,
   listMultiRootSessionDir,
@@ -61,6 +71,8 @@ import {
   type CodeCollabSessionFileProviderRuntime,
   type CodeCollabSessionFileProviderTextState,
 } from '@/lib/code-collab-session-file-provider';
+import { CodeCollabV3ContextClient, type CodeCollabV3ContextOk } from '@/lib/code-collab-v3';
+import { parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta } from '@lody/shared/e2ee-rpc';
 import type { SessionFileProvider, SessionFileProviderEntry } from '@/lib/session-file-provider';
 
 export type CodeCollabSessionFileProviderStatus =
@@ -77,11 +89,17 @@ export type UseCodeCollabSessionFileProviderOptions = {
   readonly sessionId: SessionId | string;
   readonly enabled?: boolean;
   /**
-   * When false and the machine supports `codeCollabOnDemandQueries`, skips
-   * subscribing to the `:fi:` Flock and `code-collab/get-file-index` RPC,
-   * serving searches, directory listings, path checks, and file opens on demand.
+   * When false and the machine supports `codeCollabOnDemandQueries` or local v3
+   * Browse, skips subscribing to the `:fi:` Flock and `code-collab/get-file-index`
+   * RPC, serving searches, directory listings, path checks, and file opens on demand.
    */
   readonly acquireFileIndex?: boolean;
+  /**
+   * Optional fine-grained flags for whether the caller needs Files/Browse vs
+   * Changes/Diff from FI when the host only supports one v3 capability.
+   */
+  readonly acquireBrowseIndex?: boolean;
+  readonly acquireDiffIndex?: boolean;
   readonly requestedRole?: CodeCollabRole;
   readonly httpBaseUrl?: string;
   readonly serverBaseUrl?: string;
@@ -96,6 +114,7 @@ export type UseCodeCollabSessionFileProviderResult = {
   readonly status: CodeCollabSessionFileProviderStatus;
   readonly space: null;
   readonly role?: CodeCollabRole;
+  readonly handshakePending?: boolean;
   readonly message?: string;
   readonly error?: unknown;
 };
@@ -179,6 +198,7 @@ export function materializeCodeCollabV2FileIndexForFileProvider(args: {
 }
 
 type ProviderTextStateRef = {
+  readonly runtime: object | null;
   readonly key: string;
   readonly state: CodeCollabSessionFileProviderTextState;
 };
@@ -385,6 +405,18 @@ export function useMachineOnDemandQueriesSupported(
   );
 }
 
+type V3HandshakeState =
+  | { readonly status: 'idle'; readonly key: object }
+  | { readonly status: 'checking'; readonly key: object }
+  | {
+      readonly status: 'settled';
+      readonly key: object;
+      readonly targetPlane: FileIndexTargetPlane;
+      readonly v3Plane: CodeCollabV3Plane;
+      readonly context: CodeCollabV3ContextOk | null;
+    }
+  | { readonly status: 'error'; readonly key: object; readonly error: unknown };
+
 export function useCodeCollabSessionFileProvider(
   options: UseCodeCollabSessionFileProviderOptions
 ): UseCodeCollabSessionFileProviderResult {
@@ -411,10 +443,10 @@ export function useCodeCollabSessionFileProvider(
             a?.id === b?.id &&
             a?.machineId === b?.machineId &&
             a?.parentSessionId === b?.parentSessionId &&
-            a?.project === b?.project &&
+            jsonValueEqual(a?.project, b?.project) &&
             a?.isWorktree === b?.isWorktree &&
             a?.repoFullName === b?.repoFullName &&
-            a?.projectRun === b?.projectRun
+            jsonValueEqual(a?.projectRun, b?.projectRun)
         ),
       [ownerSessionId]
     )
@@ -423,7 +455,16 @@ export function useCodeCollabSessionFileProvider(
   // link) are separate roots; they are shown, searched and opened at their
   // directory name and split back into `rootId` at the transport.
   const ownerProjectRun = ownerMeta?.projectRun;
-  const mounts = useMemo(() => buildSessionFileRootMounts(ownerProjectRun), [ownerProjectRun]);
+  const mountsRef = useRef<{
+    readonly key: string;
+    readonly mounts: SessionFileRootMounts;
+  }>({ key: '', mounts: EMPTY_SESSION_FILE_ROOT_MOUNTS });
+  const nextMounts = useMemo(() => buildSessionFileRootMounts(ownerProjectRun), [ownerProjectRun]);
+  const nextMountsKey = getSessionFileRootMountsKey(nextMounts);
+  if (mountsRef.current.key !== nextMountsKey) {
+    mountsRef.current = { key: nextMountsKey, mounts: nextMounts };
+  }
+  const mounts = mountsRef.current.mounts;
   const desktopPreview = typeof window !== 'undefined' && window.__LODY_ELECTRON__ === true;
   const workspaceRoot = useSessionWorkspacePath(desktopPreview ? ownerMeta : null);
   const workspaceId = options.workspaceId ?? runtime?.workspaceId ?? null;
@@ -435,18 +476,53 @@ export function useCodeCollabSessionFileProvider(
     runtime?.requestCodeCollabListDir &&
     runtime?.requestCodeCollabCheckPaths
   );
-  const shouldAcquireFileIndex = options.acquireFileIndex !== false || !onDemandQueriesReady;
+  const machineHasDiffBlobs = useAtomValue(
+    useMemo(
+      () =>
+        selectAtom(
+          machineMetaAtomFamily(machineId ? getMachineRoomId(machineId as MachineId) : '__none__'),
+          (meta) =>
+            machineSupportsProtocolCapability(
+              meta,
+              MACHINE_PROTOCOL_CAPABILITIES.codeCollabDiffBlobs
+            )
+        ),
+      [machineId]
+    )
+  );
+  const v2RpcListsReady = onDemandQueriesReady && machineHasDiffBlobs;
   const textStateRef = useRef<ProviderTextStateRef | null>(null);
   const sharedStateRef = useRef<ProviderSharedStateRef | null>(null);
   const providerInstanceRef = useRef<{
     readonly key: object;
     readonly provider: CodeCollabSessionFileProvider;
   } | null>(null);
-  const textStateKey = [workspaceId ?? '', machineId ?? '', ownerSessionId, sessionId].join(
-    '\u0000'
+  const streamsAccess =
+    runtime?.streamsContent?.mode === 'plaintext' && workspaceId === runtime.workspaceId
+      ? runtime.streamsCodeCollabAccess
+      : undefined;
+  const streamsEpoch = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => streamsAccess?.subscribe(listener) ?? (() => undefined),
+      [streamsAccess]
+    ),
+    useCallback(
+      () => (machineId ? (streamsAccess?.getEpoch(machineId) ?? 0) : 0),
+      [streamsAccess, machineId]
+    ),
+    () => 0
   );
-  if (textStateRef.current?.key !== textStateKey) {
+  const textStateKey = [
+    runtime?.accountId ?? '',
+    streamsEpoch,
+    workspaceId ?? '',
+    machineId ?? '',
+    ownerSessionId,
+    sessionId,
+  ].join('\u0000');
+  if (textStateRef.current?.key !== textStateKey || textStateRef.current.runtime !== runtime) {
     textStateRef.current = {
+      runtime,
       key: textStateKey,
       state: createCodeCollabSessionFileProviderTextState(),
     };
@@ -463,14 +539,412 @@ export function useCodeCollabSessionFileProvider(
       providerTextState.diffBlobCache.clear();
     }
   }, [providerTextState, options.enabled, indexAllowed]);
-  const role = options.requestedRole ?? 'write';
+
+  const subscribeProtectedMemberRole = useCallback(
+    (listener: () => void) =>
+      runtime?.protectedMemberRole?.subscribe(listener) ?? (() => undefined),
+    [runtime]
+  );
+  const getProtectedMemberRole = useCallback(
+    () => runtime?.protectedMemberRole?.get() ?? null,
+    [runtime]
+  );
+  const protectedMemberRole = useSyncExternalStore(
+    subscribeProtectedMemberRole,
+    getProtectedMemberRole,
+    getProtectedMemberRole
+  );
+  const e2eeV3ReadMetaKey = useAtomValue(
+    useMemo(
+      () =>
+        selectAtom(
+          machineMetaAtomFamily(machineId ? getMachineRoomId(machineId as MachineId) : '__none__'),
+          (meta) => {
+            const snap = parseTrustedE2eeCodeCollabV3SnapshotFromMachineMeta(meta, {
+              saveExecutionReady: true,
+            });
+            if (!snap) return '';
+            return `${snap.hostInstance}:${snap.capabilityGeneration}:${snap.capabilities.codeCollabV3E2eeBrowse ?? 0}:${snap.capabilities.codeCollabV3E2eeFiles ?? 0}:${snap.capabilities.codeCollabV3E2eeDiffList ?? 0}:${snap.capabilities.codeCollabV3E2eeDiff ?? 0}:${snap.capabilities.codeCollabV3E2eeSave ?? 0}`;
+          }
+        ),
+      [machineId]
+    )
+  );
+  const supportsE2eeV3ReadProbe = Boolean(
+    runtime &&
+    runtime.streamsContent?.mode === 'protected' &&
+    runtime.protectedRpcAvailable &&
+    (protectedMemberRole === 'owner' ||
+      protectedMemberRole === 'admin' ||
+      protectedMemberRole === 'member' ||
+      protectedMemberRole === 'guest') &&
+    typeof runtime.requestCodeCollabV3Context === 'function' &&
+    typeof runtime.requestCodeCollabV3Query === 'function' &&
+    typeof runtime.requestCodeCollabV3Diff === 'function'
+  );
+  const supportsStreamsV3ReadProbe = Boolean(
+    streamsAccess &&
+    runtime?.requestCodeCollabV3Context &&
+    runtime.requestCodeCollabV3Query &&
+    runtime.requestCodeCollabV3Diff
+  );
+  const supportsV3ContextProbe = Boolean(
+    runtime &&
+    (typeof runtime.requestLocalCodeCollabV3Context === 'function' ||
+      supportsE2eeV3ReadProbe ||
+      supportsStreamsV3ReadProbe)
+  );
+  const probeEnabled = options.enabled !== false && indexAllowed && supportsV3ContextProbe;
+  const handshakeKey = useMemo(
+    () => ({
+      runtime,
+      textStateKey,
+      probeEnabled,
+      protectedMemberRole,
+      supportsE2eeV3ReadProbe,
+      e2eeV3ReadMetaKey: supportsE2eeV3ReadProbe ? e2eeV3ReadMetaKey : '',
+    }),
+    [
+      runtime,
+      textStateKey,
+      probeEnabled,
+      protectedMemberRole,
+      supportsE2eeV3ReadProbe,
+      e2eeV3ReadMetaKey,
+    ]
+  );
+  const [v3HandshakeState, setV3HandshakeState] = useState<V3HandshakeState>(() => ({
+    status: 'idle',
+    key: handshakeKey,
+  }));
+  const v3HandshakeRef = useRef<{
+    readonly key: object;
+    readonly planePromise?: Promise<FileIndexTargetPlane>;
+    v3Plane: CodeCollabV3Plane;
+    context: CodeCollabV3ContextOk | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (
+      options.enabled === false ||
+      !indexAllowed ||
+      !machineId ||
+      !runtime ||
+      !supportsV3ContextProbe
+    ) {
+      v3HandshakeRef.current = null;
+      setV3HandshakeState({ status: 'idle', key: handshakeKey });
+      return undefined;
+    }
+
+    let cancelled = false;
+    setV3HandshakeState({ status: 'checking', key: handshakeKey });
+
+    const planePromise = runtime.prepareSessionTarget(ownerSessionId, machineId);
+    const contextPromise = (async (): Promise<{
+      readonly v3Plane: CodeCollabV3Plane;
+      readonly context: CodeCollabV3ContextOk | null;
+    } | null> => {
+      const targetPlane = await planePromise;
+      if (cancelled) return { v3Plane: 'local', context: null };
+      if (targetPlane === 'local') {
+        if (typeof runtime.requestLocalCodeCollabV3Context !== 'function') {
+          return { v3Plane: 'local', context: null };
+        }
+        const res = await runtime.requestLocalCodeCollabV3Context(
+          machineId,
+          { sessionId },
+          { ownerSessionId }
+        );
+        if (res?.status === 'error') throw new Error(res.code);
+        return { v3Plane: 'local', context: res };
+      }
+      if (
+        targetPlane === 'cloud' &&
+        supportsStreamsV3ReadProbe &&
+        runtime.requestCodeCollabV3Context
+      ) {
+        const res = await runtime.requestCodeCollabV3Context(
+          'streams',
+          machineId,
+          { sessionId },
+          { ownerSessionId }
+        );
+        if (res?.status === 'error') throw new Error(res.code);
+        if (res) return { v3Plane: 'streams', context: res };
+        // Only a completed authenticated snapshot can select the old Host.
+        // The shared subscription re-arms this handshake when the list arrives.
+        if (streamsAccess?.isPending?.()) return null;
+      }
+      if (supportsE2eeV3ReadProbe && typeof runtime.requestCodeCollabV3Context === 'function') {
+        const res = await runtime.requestCodeCollabV3Context(
+          'e2ee',
+          machineId,
+          { sessionId },
+          { ownerSessionId }
+        );
+        if (res?.status === 'error') throw new Error(res.code);
+        return { v3Plane: 'e2ee', context: res };
+      }
+      return { v3Plane: 'local', context: null };
+    })();
+
+    v3HandshakeRef.current = {
+      key: handshakeKey,
+      planePromise,
+      v3Plane: 'local',
+      context: null,
+    };
+
+    void (async () => {
+      const [targetPlane, resolved] = await Promise.all([planePromise, contextPromise]);
+      if (cancelled || !resolved) return;
+      if (v3HandshakeRef.current?.key === handshakeKey) {
+        v3HandshakeRef.current.v3Plane = resolved.v3Plane;
+        v3HandshakeRef.current.context = resolved.context;
+      }
+      setV3HandshakeState({
+        status: 'settled',
+        key: handshakeKey,
+        targetPlane,
+        v3Plane: resolved.v3Plane,
+        context: resolved.context,
+      });
+    })().catch((error: unknown) => {
+      if (cancelled) return;
+      setV3HandshakeState({
+        status: 'error',
+        key: handshakeKey,
+        error,
+      });
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    handshakeKey,
+    indexAllowed,
+    machineId,
+    options.enabled,
+    ownerSessionId,
+    runtime,
+    sessionId,
+    supportsE2eeV3ReadProbe,
+    supportsStreamsV3ReadProbe,
+    streamsAccess,
+    supportsV3ContextProbe,
+  ]);
+
+  const activeHandshake =
+    v3HandshakeState.key === handshakeKey ? v3HandshakeState : { status: 'idle' as const };
+  const v3HandshakeSettled = !supportsV3ContextProbe || activeHandshake.status === 'settled';
+  const v3HandshakeChecking =
+    supportsV3ContextProbe &&
+    options.enabled !== false &&
+    indexAllowed &&
+    Boolean(machineId) &&
+    (activeHandshake.status === 'idle' || activeHandshake.status === 'checking');
+  const v3Plane: CodeCollabV3Plane =
+    activeHandshake.status === 'settled' ? activeHandshake.v3Plane : 'local';
+  const ordinaryStreams = v3Plane === 'streams';
+  const v3Context = activeHandshake.status === 'settled' ? activeHandshake.context : null;
+  const v3CapCarrier = v3Context ? { protocolCapabilities: v3Context.capabilities } : null;
+  const v3BrowseReady = Boolean(
+    v3CapCarrier &&
+    (v3Plane !== 'local'
+      ? (v3Plane === 'streams' || protectedMemberRole === 'owner') &&
+        machineSupportsCodeCollabV3Feature(v3CapCarrier, v3Plane, 'browse') &&
+        runtime?.requestCodeCollabV3Query
+      : machineSupportsCodeCollabV3LocalBrowse(v3CapCarrier) &&
+        runtime?.requestLocalCodeCollabV3Query)
+  );
+  const v3DiffListReady = Boolean(
+    v3CapCarrier &&
+    (v3Plane !== 'local'
+      ? machineSupportsCodeCollabV3Feature(v3CapCarrier, v3Plane, 'diffList') &&
+        runtime?.requestCodeCollabV3Diff
+      : machineSupportsCodeCollabV3LocalDiffList(v3CapCarrier) &&
+        runtime?.requestLocalCodeCollabV3Diff)
+  );
+  // Ordinary Streams reads use Session access. Encrypted Files still require owner access.
+  const v3FilesReady = Boolean(
+    v3CapCarrier &&
+    (v3Plane !== 'local'
+      ? (v3Plane === 'streams' || protectedMemberRole === 'owner') &&
+        machineSupportsCodeCollabV3Feature(v3CapCarrier, v3Plane, 'files') &&
+        runtime?.requestCodeCollabV3Query &&
+        runtime?.requestCodeCollabV3Read
+      : machineSupportsCodeCollabV3LocalFiles(v3CapCarrier) &&
+        runtime?.requestLocalCodeCollabV3Query &&
+        runtime?.requestLocalCodeCollabV3Read)
+  );
+  const v3DiffReady = Boolean(
+    v3CapCarrier &&
+    (v3Plane !== 'local'
+      ? machineSupportsCodeCollabV3Feature(v3CapCarrier, v3Plane, 'diff') &&
+        runtime?.requestCodeCollabV3Diff &&
+        runtime?.requestCodeCollabV3DiffRead
+      : machineSupportsCodeCollabV3LocalDiff(v3CapCarrier) &&
+        runtime?.requestLocalCodeCollabV3Diff &&
+        runtime?.requestLocalCodeCollabV3DiffRead)
+  );
+  const v3SaveReady = Boolean(
+    v3CapCarrier &&
+    v3FilesReady &&
+    (v3Plane === 'local'
+      ? machineSupportsCodeCollabV3LocalSave(v3CapCarrier) && runtime?.requestLocalCodeCollabV3Save
+      : (ordinaryStreams || protectedMemberRole === 'owner') &&
+        (options.requestedRole === 'write' || options.requestedRole === 'host') &&
+        machineSupportsCodeCollabV3Feature(v3CapCarrier, v3Plane, 'save') &&
+        runtime?.requestCodeCollabV3Save)
+  );
+  const role = ordinaryStreams && !v3SaveReady ? 'read' : (options.requestedRole ?? 'write');
   const sourceState = resolveCodeCollabSessionFileProviderSourceState(role);
+  const v3Ready = v3BrowseReady || v3DiffListReady || v3FilesReady || v3DiffReady || v3SaveReady;
+
+  const needsFileIndexForBrowse =
+    !v3BrowseReady &&
+    (options.acquireFileIndex === false
+      ? !onDemandQueriesReady
+      : options.acquireBrowseIndex !== false);
+  const needsFileIndexForDiff =
+    (options.acquireDiffIndex ?? options.acquireFileIndex !== false) && !v3DiffListReady;
+  const shouldAcquireFileIndex =
+    !v2RpcListsReady && (needsFileIndexForBrowse || needsFileIndexForDiff);
+
+  const v3ClientRef = useRef<{
+    readonly key: object;
+    readonly runtime: typeof runtime;
+    readonly plane: CodeCollabV3Plane;
+    readonly client: CodeCollabV3ContextClient;
+    readonly remoteSave: boolean;
+  } | null>(null);
+  if (
+    runtime &&
+    machineId &&
+    supportsV3ContextProbe &&
+    (v3ClientRef.current?.key !== handshakeKey ||
+      v3ClientRef.current.runtime !== runtime ||
+      v3ClientRef.current.remoteSave !== (v3Plane !== 'local' && v3SaveReady) ||
+      v3ClientRef.current.plane !== v3Plane)
+  ) {
+    v3ClientRef.current = {
+      key: handshakeKey,
+      runtime,
+      plane: v3Plane,
+      remoteSave: v3Plane !== 'local' && v3SaveReady,
+      client: new CodeCollabV3ContextClient({
+        plane: v3Plane,
+        sessionId,
+        initialContext: v3Context,
+        transport:
+          v3Plane !== 'local'
+            ? {
+                requestContext: async (params) =>
+                  (await runtime.requestCodeCollabV3Context?.(v3Plane, machineId, params, {
+                    ownerSessionId,
+                  })) ?? null,
+                query: async (params) =>
+                  (await runtime.requestCodeCollabV3Query?.(v3Plane, machineId, params, {
+                    ownerSessionId,
+                  })) ?? null,
+                read: runtime.requestCodeCollabV3Read
+                  ? async (params) =>
+                      (await runtime.requestCodeCollabV3Read?.(v3Plane, machineId, params, {
+                        ownerSessionId,
+                      })) ?? null
+                  : undefined,
+                diff: async (params) =>
+                  (await runtime.requestCodeCollabV3Diff?.(v3Plane, machineId, params, {
+                    ownerSessionId,
+                  })) ?? null,
+                save: v3SaveReady
+                  ? async (params) => {
+                      const accessCurrent = () =>
+                        !ordinaryStreams || streamsAccess?.getEpoch(machineId) === streamsEpoch;
+                      if (!accessCurrent()) return { status: 'error', code: 'permission_denied' };
+                      const result = await runtime.requestCodeCollabV3Save?.(
+                        v3Plane,
+                        machineId,
+                        params,
+                        { ownerSessionId }
+                      );
+                      return accessCurrent()
+                        ? (result ?? null)
+                        : { status: 'error', code: 'permission_denied' };
+                    }
+                  : undefined,
+                diffRead: runtime.requestCodeCollabV3DiffRead
+                  ? async (params) =>
+                      (await runtime.requestCodeCollabV3DiffRead?.(v3Plane, machineId, params, {
+                        ownerSessionId,
+                      })) ?? null
+                  : undefined,
+              }
+            : {
+                requestContext: async (params) =>
+                  (await runtime.requestLocalCodeCollabV3Context?.(machineId, params, {
+                    ownerSessionId,
+                  })) ?? null,
+                query: async (params) =>
+                  (await runtime.requestLocalCodeCollabV3Query?.(machineId, params, {
+                    ownerSessionId,
+                  })) ?? null,
+                read: runtime.requestLocalCodeCollabV3Read
+                  ? async (params) =>
+                      (await runtime.requestLocalCodeCollabV3Read?.(machineId, params, {
+                        ownerSessionId,
+                      })) ?? null
+                  : undefined,
+                diff: async (params) =>
+                  (await runtime.requestLocalCodeCollabV3Diff?.(machineId, params, {
+                    ownerSessionId,
+                  })) ?? null,
+                diffRead: runtime.requestLocalCodeCollabV3DiffRead
+                  ? async (params) =>
+                      (await runtime.requestLocalCodeCollabV3DiffRead?.(machineId, params, {
+                        ownerSessionId,
+                      })) ?? null
+                  : undefined,
+                save: runtime.requestLocalCodeCollabV3Save
+                  ? async (params) =>
+                      (await runtime.requestLocalCodeCollabV3Save?.(machineId, params, {
+                        ownerSessionId,
+                      })) ?? null
+                  : undefined,
+              },
+        onContextChanged: (next) => {
+          if (v3HandshakeRef.current?.key !== handshakeKey) return;
+          v3HandshakeRef.current.context = next;
+          setV3HandshakeState((previous) => {
+            if (previous.key !== handshakeKey || previous.status !== 'settled') return previous;
+            return next
+              ? { ...previous, context: next }
+              : { status: 'error', key: handshakeKey, error: new Error('context_mismatch') };
+          });
+          providerInstanceRef.current?.provider.resetV3Caches();
+        },
+      }),
+    };
+  }
+  const v3Client =
+    runtime && machineId && supportsV3ContextProbe ? v3ClientRef.current?.client : undefined;
+
   const prepareFileIndexTarget = useMemo(
     () =>
       runtime && machineId
-        ? async () => await runtime.prepareSessionTarget(ownerSessionId, machineId)
+        ? async () => {
+            if (
+              v3HandshakeRef.current?.key === handshakeKey &&
+              v3HandshakeRef.current.planePromise
+            ) {
+              return await v3HandshakeRef.current.planePromise;
+            }
+            return await runtime.prepareSessionTarget(ownerSessionId, machineId);
+          }
         : undefined,
-    [machineId, ownerSessionId, runtime]
+    [handshakeKey, machineId, ownerSessionId, runtime]
   );
   const loadLocalFileIndexSnapshot = useMemo(
     () =>
@@ -485,7 +959,12 @@ export function useCodeCollabSessionFileProvider(
     [machineId, ownerSessionId, runtime, sessionId]
   );
   const fileIndexLoadState = useCodeCollabFileIndexLoadState({
-    enabled: indexAllowed && options.enabled !== false && shouldAcquireFileIndex && !!machineId,
+    enabled:
+      indexAllowed &&
+      options.enabled !== false &&
+      v3HandshakeSettled &&
+      shouldAcquireFileIndex &&
+      !!machineId,
     cache: runtime?.codeCollabFileIndexCache ?? null,
     workspaceId,
     ownerSessionId,
@@ -519,7 +998,7 @@ export function useCodeCollabSessionFileProvider(
 
   const rpcRuntime = useMemo<CodeCollabSessionFileProviderRuntime | undefined>(() => {
     if (options.enabled === false || !runtime || !machineId) return undefined;
-    const requestedByUserId = options.requestedByUserId?.trim();
+    const requestedByUserId = ordinaryStreams ? undefined : options.requestedByUserId?.trim();
     const at = (path: string) => {
       const request = toSessionFileRequestPath(path, mounts);
       return request.rootId === undefined
@@ -531,7 +1010,7 @@ export function useCodeCollabSessionFileProvider(
     const activateDiffIndex = async () => {
       // Index publication is an existing writer action, separate from pure blob reads.
       // Repeated diff activity renews its ten-minute watch without scanning per file.
-      if (role === 'read' || Date.now() < nextIndexActivation) return;
+      if (ordinaryStreams || role === 'read' || Date.now() < nextIndexActivation) return;
       if (!indexActivation) {
         nextIndexActivation = Date.now() + 5_000;
         indexActivation = (async () => {
@@ -565,18 +1044,27 @@ export function useCodeCollabSessionFileProvider(
     };
     return {
       sessionId,
-      diffBlobTransportOptions: async () => {
-        const config = await runtime.getDiffBlobTransportOptions(machineId);
-        if (config.supported)
+      diffBlobTransportOptions: () => runtime.getDiffBlobTransportOptions(machineId),
+      openDiffManifest: async (request) => {
+        if (
+          !v2RpcListsReady &&
+          request.turnId === undefined &&
+          !request.cursor &&
+          !(
+            v3HandshakeRef.current?.context &&
+            machineSupportsCodeCollabV3Feature(
+              { protocolCapabilities: v3HandshakeRef.current.context.capabilities },
+              v3HandshakeRef.current.v3Plane,
+              'diffList'
+            )
+          )
+        )
           void activateDiffIndex().catch((error: unknown) =>
             warnCodeCollab('diff-index-activation', {
               sessionId,
               ...describeCodeCollabError(error),
             })
           );
-        return config;
-      },
-      openDiffManifest: async (request) => {
         const selected = request.path ?? request.focusPath;
         const target = selected === undefined ? undefined : at(selected);
         const result = await runtime.requestCodeCollabOpenDiffManifest(
@@ -813,8 +1301,10 @@ export function useCodeCollabSessionFileProvider(
     machineId,
     mounts,
     onDemandQueriesReady,
+    v2RpcListsReady,
     options.enabled,
     options.requestedByUserId,
+    ordinaryStreams,
     role,
     ownerSessionId,
     runtime,
@@ -839,7 +1329,7 @@ export function useCodeCollabSessionFileProvider(
   const canCreateProvider = Boolean(
     (indexAllowed || (desktopPreview && machineId && machineId === localMachineId)) &&
     rpcRuntime &&
-    (materializedSharedState || desktopPreview || onDemandQueriesReady)
+    (materializedSharedState || desktopPreview || onDemandQueriesReady || v3Ready)
   );
 
   const provider = useMemo<CodeCollabSessionFileProvider | null>(() => {
@@ -851,7 +1341,8 @@ export function useCodeCollabSessionFileProvider(
       return providerInstanceRef.current.provider;
     }
     const nextProvider = new CodeCollabSessionFileProvider({
-      runtime: rpcRuntime,
+      runtime:
+        v3Client && v3Ready ? { ...rpcRuntime, v3: { client: v3Client, mounts } } : rpcRuntime,
       role,
       sourceState,
       files: materializedSharedState?.files ?? [],
@@ -863,10 +1354,27 @@ export function useCodeCollabSessionFileProvider(
     });
     providerInstanceRef.current = { key: providerInstanceKey, provider: nextProvider };
     return nextProvider;
-    // `materializedSharedState` is intentionally synced in place by the effect below
-    // so Flock updates never replace the provider instance or reset downstream caches.
+    // `materializedSharedState` and `v3` are intentionally synced in place by the
+    // effects below so Flock or handshake updates never replace the provider instance.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [canCreateProvider, providerInstanceKey, providerTextState, role, rpcRuntime, sourceState]);
+
+  useIsomorphicLayoutEffect(() => {
+    if (!provider) return undefined;
+    if (v3Client && v3Context && v3Ready) {
+      v3Client.setContext(v3Context);
+      provider.updateV3Runtime({ client: v3Client, mounts });
+    } else {
+      provider.updateV3Runtime(undefined);
+    }
+    return () => {
+      if (v3Client?.getPlane() === 'streams') {
+        v3Client.setContext(null);
+        provider.resetV3Caches({ clearOpenContent: true });
+      }
+      provider.updateV3Runtime(undefined);
+    };
+  }, [mounts, provider, v3Client, v3Context, v3Ready]);
 
   useIsomorphicLayoutEffect(() => {
     if (!provider || !materializedSharedState) return;
@@ -900,6 +1408,24 @@ export function useCodeCollabSessionFileProvider(
         message: CODE_COLLAB_NO_OWNING_MACHINE_MESSAGE,
       };
     }
+    if (activeHandshake.status === 'error') {
+      return {
+        provider: null,
+        status: 'error',
+        space: null,
+        error: activeHandshake.error,
+        message: codeCollabFileIndexErrorMessage(activeHandshake.error),
+      };
+    }
+    if (v3HandshakeChecking) {
+      return {
+        provider: null,
+        status: 'checking',
+        space: null,
+        handshakePending: true,
+        message: CODE_COLLAB_CHECKING_MESSAGE,
+      };
+    }
     const sharedState = materializedSharedState;
     if (sharedState && provider) {
       const fileCount = sharedState.files.length;
@@ -910,7 +1436,7 @@ export function useCodeCollabSessionFileProvider(
         role,
       };
     }
-    if (!shouldAcquireFileIndex && onDemandQueriesReady && provider) {
+    if (!shouldAcquireFileIndex && (onDemandQueriesReady || v3Ready) && provider) {
       return {
         provider,
         status: 'ready',
@@ -935,6 +1461,7 @@ export function useCodeCollabSessionFileProvider(
       message: CODE_COLLAB_SHARED_STATE_LOADING_MESSAGE,
     };
   }, [
+    activeHandshake,
     indexReason,
     fileIndexLoadState,
     machineId,
@@ -945,5 +1472,7 @@ export function useCodeCollabSessionFileProvider(
     role,
     runtime,
     shouldAcquireFileIndex,
+    v3HandshakeChecking,
+    v3Ready,
   ]);
 }

@@ -9,6 +9,7 @@ import { Input } from '@lody/ui/input';
 import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text as type } from '@lody/ui/tokens/scales.stylex';
+import { E2eeDiagnosticCode } from '@/components/e2ee-diagnostic-code';
 import { E2eeLostAllRecovery, type E2eeLostAllRecoveryProps } from './e2ee-lost-all-recovery';
 import type { E2eeWorkspaceRemoval } from './e2ee-workspace-removal';
 
@@ -57,10 +58,10 @@ export function workspaceRemovalRefusal(
   const message = typeof value.message === 'string' ? value.message : '';
   if (status === undefined) return null;
   if (/billing|subscription/i.test(`${code} ${message}`))
-    return { reason: 'billing', ...(message ? { detail: message } : {}) };
+    return { reason: 'billing', ...(code || message ? { detail: code || message } : {}) };
   if (status === 403) return { reason: 'not-owner' };
   if (status >= 400 && status < 500 && status !== 408 && status !== 429)
-    return { reason: 'other', ...(message ? { detail: message } : {}) };
+    return { reason: 'other', ...(code || message ? { detail: code || message } : {}) };
   return null;
 }
 
@@ -134,7 +135,24 @@ export function E2eeLostAccess(props: E2eeLostAccessProps) {
       </Alert.Root>
       {!props.recovery && <p {...stylex.props(styles.lead)}>{t('e2ee.lostAccess.noRestore')}</p>}
       {owner === undefined ? (
-        <p {...stylex.props(styles.lead)}>{t('e2ee.lostAccess.roleUnknown')}</p>
+        <div {...stylex.props(styles.root)}>
+          <p {...stylex.props(styles.lead)}>{t('e2ee.lostAccess.roleUnknown')}</p>
+          {(props.removal || props.recovery?.onCheck) && (
+            <div>
+              <Button
+                variant="secondary"
+                size="small"
+                data-testid="e2ee-lost-access-check-again"
+                onClick={() => {
+                  props.removal?.refresh();
+                  props.recovery?.onCheck?.();
+                }}
+              >
+                {t('e2ee.failure.action.refresh')}
+              </Button>
+            </div>
+          )}
+        </div>
       ) : (
         <>
           <h4
@@ -352,7 +370,7 @@ function RemovalConfirm({
                   : 'e2ee.lostAccess.refused.other'
             )}
           </Alert.Description>
-          {phase.detail && <Alert.Description>{phase.detail}</Alert.Description>}
+          {phase.detail && <E2eeDiagnosticCode code={phase.detail} />}
         </Alert.Root>
       )}
       {submitting && phase.slow && (

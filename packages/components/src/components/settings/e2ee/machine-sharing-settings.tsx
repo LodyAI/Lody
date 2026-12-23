@@ -17,7 +17,11 @@ import {
 import { useResolvedWorkspaceScope } from '@/hooks/use-resolved-workspace-scope';
 import { useOpenSettings } from '@/hooks/use-open-settings';
 import { getLocalProjectVisibilityKey } from '@/lib/visible-local-project-index';
-import { subscribeE2eeLedgerChanges } from '../../../providers/e2ee-runtime-notifications';
+import { useTranslation } from 'react-i18next';
+import {
+  notifyE2eeMachineSharingChanged,
+  subscribeE2eeLedgerChanges,
+} from '../../../providers/e2ee-runtime-notifications';
 import {
   MachineSharingPanel,
   sharingIssue,
@@ -39,6 +43,8 @@ export function MachineSharingController({
   runtime,
   projects,
   onOpenProject,
+  onAddFolder,
+  onRemoveProject,
 }: {
   accountId: string;
   workspaceId: string;
@@ -46,6 +52,8 @@ export function MachineSharingController({
   runtime?: E2eeWorkspaceRuntime;
   projects: readonly SharingProject[];
   onOpenProject?: (localProjectId: string) => void;
+  onAddFolder?: () => void;
+  onRemoveProject?: (project: SharingProject) => void;
 }) {
   const [view, setView] = useState<E2eeMachineSharingView>();
   const [issue, setIssue] = useState<SharingIssue>();
@@ -138,6 +146,7 @@ export function MachineSharingController({
       if (reply.status === 'saved') {
         intent.current = undefined;
         await load(true);
+        notifyE2eeMachineSharingChanged(accountId, workspaceId);
       } else if (reply.status === 'conflict') {
         intent.current = { ...selected, conflict: true };
         setIssue('conflict');
@@ -177,6 +186,8 @@ export function MachineSharingController({
       view={view}
       projects={projects}
       onOpenProject={onOpenProject}
+      onAddFolder={onAddFolder}
+      onRemoveProject={onRemoveProject}
       busy={busy}
       loading={loading}
       issue={issue}
@@ -252,6 +263,7 @@ export function MachineForkConflictBanner({
     'requestMachineListForkConflicts' | 'resolveMachinePendingForkConflicts'
   > | null;
 }) {
+  const { t } = useTranslation();
   const [targetMachineDeviceId, setTargetMachineDeviceId] = useState<string>('');
   const [conflicts, setConflicts] = useState<readonly ForkConflictItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -280,7 +292,7 @@ export function MachineForkConflictBanner({
         setLoadError(
           ('error' in response && typeof response.error === 'string' && response.error) ||
             ('code' in response && typeof response.code === 'string' && response.code) ||
-            'Failed to load fork conflicts'
+            t('e2ee.machineSharing.forkConflict.loadFailed', 'Failed to load fork conflicts')
         );
       }
     } catch (cause) {
@@ -299,7 +311,12 @@ export function MachineForkConflictBanner({
   if (conflicts.length === 0 && loadError) {
     return (
       <Alert.Root tone="warning" data-testid="e2ee-machine-fork-conflict-error">
-        <Alert.Title>Unable to check machine fork conflicts</Alert.Title>
+        <Alert.Title>
+          {t(
+            'e2ee.machineSharing.forkConflict.checkFailedTitle',
+            'Unable to check machine fork conflicts'
+          )}
+        </Alert.Title>
         <Alert.Description>
           <div>{loadError}</div>
           <Button
@@ -310,7 +327,9 @@ export function MachineForkConflictBanner({
               void loadConflicts();
             }}
           >
-            {loading ? 'Retrying...' : 'Retry'}
+            {loading
+              ? t('e2ee.machineSharing.forkConflict.retrying', 'Retrying...')
+              : t('e2ee.machineSharing.forkConflict.retry', 'Retry')}
           </Button>
         </Alert.Description>
       </Alert.Root>
@@ -347,14 +366,26 @@ export function MachineForkConflictBanner({
 
   return (
     <Alert.Root tone="danger" data-testid="e2ee-machine-fork-conflict">
-      <Alert.Title>Machine execution halted by ledger fork conflict</Alert.Title>
+      <Alert.Title>
+        {t(
+          'e2ee.machineSharing.forkConflict.title',
+          'Machine execution halted by ledger fork conflict'
+        )}
+      </Alert.Title>
       <Alert.Description>
         {conflicts.map((conflict) => (
           <div
             key={`${conflict.conflictSignerDeviceId}:${conflict.conflictPosition}:${conflict.claimedHead}`}
           >
-            Position {conflict.conflictPosition} · local {conflict.localHead} · claimed{' '}
-            {conflict.claimedHead}
+            {t(
+              'e2ee.machineSharing.forkConflict.detail',
+              'Position {{position}} · local {{local}} · claimed {{claimed}}',
+              {
+                position: conflict.conflictPosition,
+                local: conflict.localHead,
+                claimed: conflict.claimedHead,
+              }
+            )}
           </div>
         ))}
         {error ? <div>{error}</div> : null}
@@ -367,7 +398,12 @@ export function MachineForkConflictBanner({
               void handleResolve();
             }}
           >
-            {resolving ? 'Resolving...' : 'Resolve conflict and resume machine'}
+            {resolving
+              ? t('e2ee.machineSharing.forkConflict.resolving', 'Resolving...')
+              : t(
+                  'e2ee.machineSharing.forkConflict.resolve',
+                  'Resolve conflict and resume machine'
+                )}
           </Button>
         ) : null}
       </Alert.Description>
@@ -380,11 +416,15 @@ function ScopedMachineSharing({
   machineId,
   projects,
   onOpenProject,
+  onAddFolder,
+  onRemoveProject,
 }: {
   mode: NonNullable<WorkspaceContentMode>;
   machineId: string;
   projects: readonly SharingProject[];
   onOpenProject?: (localProjectId: string) => void;
+  onAddFolder?: () => void;
+  onRemoveProject?: (project: SharingProject) => void;
 }) {
   const platform = usePlatform(),
     session = usePlatformSession();
@@ -409,6 +449,8 @@ function ScopedMachineSharing({
         runtime={platform.e2eeWorkspaces?.runtime}
         projects={projects}
         onOpenProject={onOpenProject}
+        onAddFolder={onAddFolder}
+        onRemoveProject={onRemoveProject}
       />
     </>
   );
@@ -416,9 +458,13 @@ function ScopedMachineSharing({
 export function E2eeMachineSharingSettings({
   machineId,
   projects,
+  onAddFolder,
+  onRemoveProject,
 }: {
   machineId: string;
   projects: readonly SharingProject[];
+  onAddFolder?: () => void;
+  onRemoveProject?: (project: SharingProject) => void;
 }) {
   const mode = useAtomValue(workspaceContentModeAtom);
   const { openSettings } = useOpenSettings();
@@ -435,6 +481,8 @@ export function E2eeMachineSharingSettings({
       machineId={machineId}
       projects={projects}
       onOpenProject={openProject}
+      onAddFolder={onAddFolder}
+      onRemoveProject={onRemoveProject}
     />
   ) : null;
 }

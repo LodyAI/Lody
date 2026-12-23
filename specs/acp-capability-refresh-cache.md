@@ -33,6 +33,13 @@ these hold:
   provider test, agent config verification) from reporting a usable provider, and makes the model
   selector fall back to the currently selected model instead of rendering an empty picker.
 
+A degraded result also never replaces a usable entry of the same `capabilitySourceVersion`.
+A network blip or an auth lag can make an agent answer with no model, mode or config option at
+all, or with an empty model select (`isEmptyAcpCapabilityCatalog`). The capability write keeps
+the usable entry and writes nothing, and a refresh that got such an answer reports failure. An
+empty answer under a different source version is recorded, because it describes a different
+launch.
+
 Changing any launch input — binary, override, command, or any environment value — is a miss.
 
 The launch-input record is deliberately kept only in the answering machine's memory. The entry

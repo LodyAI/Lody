@@ -454,18 +454,35 @@ describe('phone: scan to join', () => {
   it.each([
     ['declined', 'e2ee.scanJoin.declined.title'],
     ['expired', 'e2ee.scanJoin.expired.title'],
-    ['upgrade-required', 'e2ee.scanJoin.upgrade.help'],
-  ] as const)('says when the request is %s and can scan again', async (status, copy) => {
+    ['upgrade-required', 'e2ee.accountPair.upgrade.web'],
+  ] as const)(
+    'says when the request is %s and offers the right next action',
+    async (status, copy) => {
+      const host = phoneHost();
+      await show(host);
+      await scan();
+      host.set({ status });
+      await tick();
+      expect(phase()).toBe('ended');
+      expect(body()).toContain(copy);
+      if (status === 'upgrade-required') {
+        expect(body()).toContain('common.refresh');
+        expect(find('e2ee-scan-join-again')).toBeNull();
+        return;
+      }
+      await click('e2ee-scan-join-again');
+      expect(phase()).toBe('scan');
+      expect(qr.scan).not.toBeNull();
+    }
+  );
+
+  it('offers cancel while scan-to-join is submitting', async () => {
     const host = phoneHost();
+    host.runtime.requestAccountPairing = () => new Promise(() => {});
     await show(host);
     await scan();
-    host.set({ status });
-    await tick();
-    expect(phase()).toBe('ended');
-    expect(body()).toContain(copy);
-    await click('e2ee-scan-join-again');
-    expect(phase()).toBe('scan');
-    expect(qr.scan).not.toBeNull();
+    expect(phase()).toBe('submitting');
+    expect(find('e2ee-scan-join-cancel')).not.toBeNull();
   });
 
   it('sends nothing for another QR code or a mistyped one', async () => {
@@ -918,5 +935,21 @@ describe('prompt inside the workspace', () => {
     expect(find('e2ee-add-phone-dialog')!.dataset.phase).toBe('done');
     await render(notice(host, 1));
     expect(find('e2ee-add-phone-notice')).toBeNull();
+  });
+
+  it('escapes an unanswered creating spinner in add-phone with cancel or timeout', async () => {
+    vi.useRealTimers();
+    vi.useFakeTimers({
+      toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout', 'Date'],
+    });
+    vi.setSystemTime(NOW);
+    const host = approverHost();
+    host.runtime.accountPairingCode = () => new Promise(() => {});
+    await render(<E2eeAddPhoneDialog open onOpenChange={() => {}} runtime={host.runtime} />);
+    expect(find('e2ee-add-phone-dialog')!.dataset.phase).toBe('creating');
+    expect(find('e2ee-add-phone-cancel')).not.toBeNull();
+    await tick(15_000);
+    expect(find('e2ee-add-phone-dialog')!.dataset.phase).toBe('ended');
+    expect(find('e2ee-add-phone-new-code')).not.toBeNull();
   });
 });

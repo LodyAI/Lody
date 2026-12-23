@@ -1,10 +1,17 @@
 import {
+  buildSnoozePresets,
   flattenStatusViewRows,
+  getServerNow,
   isStatusTierCollapsedByDefault,
   statusViewActivityAt,
   statusViewIdle,
+  statusViewTier,
+  type SessionMeta,
+  type SnoozePreset,
+  type SnoozePresetId,
   type StatusViewLayout,
   type StatusViewSession,
+  type StatusViewTier,
 } from '@lody/shared';
 
 /**
@@ -59,4 +66,72 @@ export function sidebarIdleSessionIds(
     if (idle) ids.add(session.id);
   }
   return ids;
+}
+
+type SimpleTranslator = (key: string, defaultValue: string) => string;
+
+export function formatSnoozePresetLabel(id: SnoozePresetId, t: SimpleTranslator): string {
+  switch (id) {
+    case 'oneHour':
+      return t('sessions.contextMenu.snoozeOneHour', 'In 1 hour');
+    case 'laterToday':
+      return t('sessions.contextMenu.snoozeLaterToday', 'In 3 hours');
+    case 'tomorrowMorning':
+      return t('sessions.contextMenu.snoozeTomorrowMorning', 'Tomorrow morning');
+    case 'nextWeek':
+      return t('sessions.contextMenu.snoozeNextWeek', 'Next week');
+  }
+}
+
+export function buildLocalizedSnoozePresets(
+  now: Date | number,
+  t: SimpleTranslator
+): Array<SnoozePreset & { label: string }> {
+  return buildSnoozePresets(now).map((preset) => ({
+    ...preset,
+    label: formatSnoozePresetLabel(preset.id, t),
+  }));
+}
+
+export function isDefaultSessionPin(session: Pick<SessionMeta, 'isPinned' | 'pinSectionId'>) {
+  return session.isPinned === true && !session.pinSectionId;
+}
+
+export function resolveSessionStatusGroup(
+  session: Pick<
+    SessionMeta,
+    | 'lastMessageAt'
+    | 'createdAt'
+    | 'status'
+    | 'snoozedUntil'
+    | 'settledAt'
+    | 'focusRestoredAt'
+    | 'isPinned'
+    | 'pinSectionId'
+  >,
+  nowMs: number = getServerNow()
+): StatusViewTier | 'named' {
+  const tier = statusViewTier(
+    {
+      activityAt: session.lastMessageAt ?? (Date.parse(session.createdAt ?? '') || 0),
+      isWorking: session.status?.type === 'running' || session.status?.type === 'initializing',
+      isWaitingPermission: session.status?.type === 'requestPermission',
+      snoozedUntil: session.snoozedUntil,
+      settledAt: session.settledAt,
+      focusRestoredAt: session.focusRestoredAt,
+    },
+    nowMs
+  );
+  return tier === 'focus' && session.isPinned && session.pinSectionId ? 'named' : tier;
+}
+
+export function formatStatusGroupLabel(group: StatusViewTier, t: SimpleTranslator): string {
+  switch (group) {
+    case 'focus':
+      return t('sidebar.status.focus', 'Focus');
+    case 'later':
+      return t('sidebar.status.later', 'Later');
+    case 'settled':
+      return t('sidebar.status.settled', 'Settled');
+  }
 }

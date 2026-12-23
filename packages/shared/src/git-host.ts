@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { createRpcSecretEnvelopeV2Schema } from './rpc-secret';
+import type { RemotePullRequestSummary } from './pr-overview/types';
 import type {
+  GitHostEnvironmentDeployment,
   GitHubCheckRunsSummary,
   GitHubIssueComment,
   GitHubMergeMethod,
@@ -70,8 +72,8 @@ export const DEFAULT_GITHUB_BASE_URL = 'https://github.com';
 export const DEFAULT_GITLAB_BASE_URL = 'https://gitlab.com';
 
 const MAX_BASE_URL_LEN = 512;
-const MAX_REPO_PATH_LEN = 512;
-const REPO_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]*$/;
+const MAX_REPO_PATH_LEN = 1024;
+const REPO_SEGMENT_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*$/;
 const SCP_REMOTE_RE = /^(?:([^@/\s]+)@)?([^:/\s]+):(.+)$/;
 
 export function normalizeGitHostBaseUrl(raw: string): string | null {
@@ -289,10 +291,8 @@ function matchRemoteAgainstInstance(
       parsed.hostname === base.hostname ||
       (instance.sshHosts?.some((entry) => matchesSshHostEntry(parsed, entry)) ?? false);
     if (!sshMatch) return null;
-    candidatePath =
-      base.basePath && parsed.path.toLowerCase().startsWith(`${base.basePath.toLowerCase()}/`)
-        ? parsed.path.slice(base.basePath.length + 1)
-        : parsed.path;
+    // GitLab SSH remotes never carry the HTTP relative_url_root (`base.basePath`).
+    candidatePath = parsed.path;
   }
 
   if (!candidatePath) return null;
@@ -509,7 +509,7 @@ export const GitLabRepoRefSchema = z
       .string()
       .trim()
       .min(1)
-      .max(512)
+      .max(1024)
       .refine((value) => normalizeRepoPathSegments(value) !== null, {
         message: 'Invalid GitLab repository path',
       }),
@@ -595,6 +595,7 @@ export type GitHostMrDetailsPayload = {
   reviews: GitHubReview[];
   issueComments: GitHubIssueComment[];
   checkRuns: GitHubCheckRunsSummary;
+  environments?: GitHostEnvironmentDeployment[];
   approvedByViewer?: boolean;
   approvalsCount?: number;
   branchExists?: boolean | null;
@@ -630,11 +631,73 @@ const GitHostMrActionResultSchema = z
   .object({
     ok: z.literal(true),
     merged: z.boolean().optional(),
+    queued: z.boolean().optional(),
     sha: z.string().optional(),
     message: z.string().optional(),
   })
   .strict();
 export type GitHostMrActionResult = z.infer<typeof GitHostMrActionResultSchema>;
+
+export const GitHostPullRequestListStateSchema = z.enum(['open', 'merged', 'closed', 'all']);
+export type GitHostPullRequestListState = z.infer<typeof GitHostPullRequestListStateSchema>;
+
+export const GitHostPullRequestsUnavailableReasonSchema = z.enum([
+  'gh_missing',
+  'gh_not_authenticated',
+  'gitlab_unconfigured',
+  'gitlab_unauthenticated',
+  'permission_denied',
+]);
+export type GitHostPullRequestsUnavailableReason = z.infer<
+  typeof GitHostPullRequestsUnavailableReasonSchema
+>;
+
+function isHttpOrHttpsUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export const RemotePullRequestSummarySchema: z.ZodType<RemotePullRequestSummary> = z
+  .object({
+    key: z.string().trim().min(1).max(1024),
+    provider: z.enum(['github', 'gitlab']),
+    baseUrl: NormalizedGitHostBaseUrlSchema,
+    repoFullName: z.string().trim().min(1).max(256),
+    repoKey: z.string().trim().min(1).max(512),
+    number: z.number().int().positive(),
+    url: z.string().trim().min(1).max(1024).refine(isHttpOrHttpsUrl, {
+      message: 'Pull request URL must use http or https',
+    }),
+    title: z.string().max(1024),
+    status: z.enum(['open', 'draft', 'merged', 'closed']),
+    displayStatus: z.enum(['open', 'draft', 'queued', 'merged', 'closed']),
+    authorLogin: z.string().max(256).optional(),
+    authorAvatarUrl: z
+      .string()
+      .max(1024)
+      .refine(isHttpOrHttpsUrl, {
+        message: 'Avatar URL must use http or https',
+      })
+      .optional(),
+    headRefName: z.string().max(512).optional(),
+    baseRefName: z.string().max(512).optional(),
+    updatedAtMs: z.number().finite().nonnegative(),
+    createdAtMs: z.number().finite().nonnegative().optional(),
+    ci: z.enum(['s', 'f', 'p', 'e', 'x']).nullable(),
+    merge: z.enum(['c', 'b', 'd', 'h', 'u', 'q']).nullable(),
+    reviewDecision: z
+      .enum(['APPROVED', 'CHANGES_REQUESTED', 'REVIEW_REQUIRED'])
+      .nullable()
+      .optional(),
+    commentCount: z.number().int().nonnegative().optional(),
+    additions: z.number().int().nonnegative().optional(),
+    deletions: z.number().int().nonnegative().optional(),
+  })
+  .strict();
 
 export const MachineGitHostControlOperationSchema = z.union([
   z
@@ -726,12 +789,46 @@ export const MachineGitHostControlOperationSchema = z.union([
       mrAction: GitHostMrActionInputSchema,
     })
     .strict(),
+  z
+    .object({
+      action: z.literal('list-github-prs'),
+      repoFullName: z
+        .string()
+        .trim()
+        .min(3)
+        .max(256)
+        .regex(/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/)
+        .refine(
+          (value) => {
+            const parts = value.split('/');
+            return (
+              parts.length === 2 &&
+              parts[0] !== '.' &&
+              parts[0] !== '..' &&
+              parts[1] !== '.' &&
+              parts[1] !== '..'
+            );
+          },
+          { message: 'Invalid GitHub repository path' }
+        ),
+      states: GitHostPullRequestListStateSchema.optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.literal('list-gitlab-mrs'),
+      remoteRepo: GitLabRepoRefSchema,
+      states: GitHostPullRequestListStateSchema.optional(),
+      limit: z.number().int().min(1).max(50).optional(),
+    })
+    .strict(),
 ]);
 export type MachineGitHostControlOperation = z.infer<typeof MachineGitHostControlOperationSchema>;
 
 export function requiredGitHostControlVersion(
   action: MachineGitHostControlOperation['action']
-): 1 | 2 {
+): 1 | 2 | 3 {
   switch (action) {
     case 'list':
     case 'discover':
@@ -739,6 +836,9 @@ export function requiredGitHostControlVersion(
     case 'remove':
     case 'test':
       return 1;
+    case 'list-github-prs':
+    case 'list-gitlab-mrs':
+      return 3;
     default:
       return 2;
   }
@@ -778,6 +878,8 @@ export const MachineGitHostControlResultSchema = z.discriminatedUnion('ok', [
         .optional(),
       mrFileContent: GitHostMrFileContentPayloadSchema.optional(),
       mrAction: GitHostMrActionResultSchema.optional(),
+      pullRequests: z.array(RemotePullRequestSummarySchema).max(50).optional(),
+      pullRequestsUnavailableReason: GitHostPullRequestsUnavailableReasonSchema.optional(),
     })
     .strict(),
   z

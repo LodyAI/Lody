@@ -1,0 +1,64 @@
+---
+title: Context, Token Usage & Quotas
+description: Monitor in-session context windows and inline /compact progress, inspect token usage and estimated costs, and track subscription rate-limit quotas across providers.
+---
+
+# Context, Token Usage & Quotas
+
+Lody tracks three complementary usage dimensions across your sessions, machines, and workspace: **in-session context window capacity**, **historical token & estimated cost analytics**, and **provider subscription quotas**.
+
+## 1. In-Session Context Window & Dual-Ring Indicator
+
+Inside every active session, the composer's **dual-ring indicator** shows two live gauges side by side whenever your provider reports them:
+
+- **Context ring**: how much of the active model's context window has been consumed so far. Click or hover the indicator to open the **in-session usage popover** with exact token counts and quota details.
+- **Quota ring**: current utilization against your active provider's subscription window (for example, 5-hour or 7-day rolling limits).
+
+### Inline `/compact` progress
+
+When context gets tight in a long-running session, run `/compact` (or let the runtime trigger automatic compaction). On providers that declare context compaction—including Claude Code, Codex, Kimi Code, Devin, Pi, DeepSeek Harness, Dimcode, and MiniMax Code—Lody renders **live inline compaction progress and completion status** directly in the conversation timeline so you know when compaction starts and finishes.
+
+## 2. Token Usage & Estimated Cost
+
+Open **Settings → Usage & billing → AI Usage** to inspect token consumption and estimated spend across your workspace:
+
+- Switch between **24 hours**, **7 days**, **30 days**, and **All history**.
+- Explore the **interactive calendar heatmap**, generate a **shareable usage card**, and break down consumption **by model** and **by member** (click any legend item to isolate that series).
+
+<UsagePreview locale="en" />
+
+### How `Partial cost (USD)` works
+
+Tokens from models with no known price still count toward your total token numbers:
+
+- If some models in the selected range have known pricing and others do not, Lody displays the known subtotal labeled **Partial cost (USD)**.
+- If no priced tokens exist in that range (subtotal is zero), the estimate displays `-` because the true total is unknown.
+
+## 3. Subscription Quotas
+
+Lody displays remaining subscription quota windows (such as 5-hour and 7-day windows) and reset countdowns dynamically for any provider that advertises rate-limit telemetry—including **Claude Code**, **Codex**, **Antigravity**, **Grok**, **Kimi Code**, **Dimcode**, and compatible custom ACP adapters.
+
+You can check subscription quotas in three places:
+
+1. **Settings → Machines**: see per-machine quota bars for your own and shared team machines.
+2. **Settings → AI Providers**: inspect provider-level quota windows and click **Refresh** to fetch a fresh snapshot on demand.
+3. **In-session usage popover**: click the composer's dual-ring indicator without leaving your conversation.
+
+<QuotaPreview locale="en" />
+
+## Next
+
+<Cards>
+  <Card href="/docs/acp-feature-support" title="ACP Feature Support Matrix">
+    Check which providers advertise token usage, rate-limit quotas, and context compaction.
+  </Card>
+  <Card href="/docs/device-resource-monitoring" title="Device Resource Monitoring">
+    Inspect live CPU and memory usage for resident agent processes on any machine.
+  </Card>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Manage provider accounts, isolated profiles, and manual capability refreshes.
+  </Card>
+  <Card href="/docs/slash-commands" title="Slash Command Hub">
+    Run `/compact` and switch models inline from the composer.
+  </Card>
+</Cards>

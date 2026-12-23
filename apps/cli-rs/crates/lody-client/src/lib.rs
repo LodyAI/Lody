@@ -19,9 +19,13 @@ mod event_bus;
 pub mod host_bridge;
 pub mod port;
 pub mod rooms;
+pub(crate) mod roost_index_client;
 mod rpc;
 pub mod runtime;
+mod runtime_rpc_method;
 mod session_sync;
+mod session_sync_recovery;
+mod session_sync_roost;
 pub mod streams_remote_rpc;
 pub use streams_remote_rpc::StreamsRemoteMachineRpc;
 pub mod today;
@@ -42,12 +46,13 @@ pub use e2ee_attachment::{
 };
 pub use e2ee_endpoints::{ConvexMethodKind, E2eeConvexEndpoint};
 pub use e2ee_runtime::{
-    AtRestKeyRing, BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, VerifiedPinProof,
-    WorkspaceModePins, encode_key_bundle_cbor,
+    AtRestKeyRing, BlindE2eeBackendFactory, LocalAgentE2eeControlPort, LoroE2eeRuntimeEngine,
+    VerifiedPinProof, WorkspaceModePins, encode_key_bundle_cbor,
 };
 pub use host_bridge::{
     ClientHostBridge, KekCustodyPort, PasskeyAssertionOutcome, PasskeyAssertionPort,
-    PasskeyRegistrationOutcome, RemoteFeatureRpcReply, RemoteMachineRpcPort,
+    PasskeyRegistrationOutcome, RecoveryFileDialogPort, RemoteFeatureRpcReply,
+    RemoteMachineRpcPort,
 };
 pub use lody_mobile_projection::{
     RUNTIME_ENGINE_NAME, RUNTIME_ERROR_CODE_INVALID_PARAMS, RUNTIME_ERROR_CODE_NOT_READY,
@@ -60,6 +65,10 @@ pub use lody_mobile_projection::{
 pub use port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, SessionEvent, WorkspaceRolePolicy,
+};
+pub use rpc::roost_access::{
+    check_e2ee_read_pregate_for_engine, check_e2ee_write_pregate_for_policy,
+    check_workspace_e2ee_read_pregate, pregate_workspace_write,
 };
 pub use runtime::{LodyClientRuntime, RuntimeRpcAccessClass, RuntimeRpcMethod};
 pub use today::{MetaSessionTitleResolver, RepoTodayMetaStore};

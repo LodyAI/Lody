@@ -5,6 +5,7 @@ import type {
   SessionId,
   SessionTurnInputConfig,
   SessionContextWindowUsage,
+  SessionPromptCacheObservation,
 } from '@lody/shared';
 
 /** A same-named skill takes precedence when the client expands slash commands. */
@@ -73,6 +74,8 @@ export type SessionAutomationObservation = {
   finalized: boolean;
   capacity?: RateLimitsSnapshot;
   context?: SessionContextWindowUsage;
+  /** Agent-reported prompt-cache facts (Sorbet usage metadata); absent when the agent does not publish them. */
+  promptCache?: SessionPromptCacheObservation;
   observedAt: number;
 };
 export type AutomationObservationSink = {

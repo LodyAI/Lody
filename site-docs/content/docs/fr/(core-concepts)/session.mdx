@@ -1,104 +1,172 @@
 ---
-title: "Sessions"
-description: "Découvrez les sessions Lody : configuration, fork, discussions parallèles (Side Chat), sélection du dépôt et du modèle, liste des sessions, onglets, archivage, restauration et suppression."
+title: Sessions et onglets
+description: Maîtrisez tout le cycle de vie des sessions Lody — valeurs par défaut du compositeur, fork, onglets, panneaux latéraux, fenêtres détachées, changement d'agent en cours de session, vues de statut, recherche dans la session, export Markdown et archivage.
 ---
 
-# Sessions
+# Sessions et onglets
 
-Une session est le concept le plus fondamental dans Lody. Vous démarrez une nouvelle session depuis l'éditeur de la page d'accueil. Cela équivaut à une conversation dans la CLI Claude Code / Codex.
+Une **Session** est une unité de travail dédiée dans Lody — une conversation en direct synchronisée entre l'application de bureau, le web et le mobile, accompagnée de ses onglets, diffs par tour, aperçus et d'un éventuel [worktree Git](/fr/docs/worktrees) isolé.
 
-Avant de commencer, vous pouvez configurer la session via les menus autour de l'éditeur :
+## Démarrer une session et mémoriser les réglages par défaut
 
-- dépôt et branche
-- configuration de l'agent
-- modèle
-- portée des permissions
+Démarrez une nouvelle session depuis le compositeur d'accueil en choisissant quatre réglages autour de la zone de saisie :
 
-Lody lance la session en fonction de ces choix.
+- **Machine et Projet / Dépôt :** machine cible, dossier local ou dépôt Git, branche de base et isolation éventuelle dans un [Worktree](/fr/docs/worktrees)
+- **Fournisseur d'IA ou Rôle d'agent :** configuration de runtime ou préréglage [`@role` enregistré](/fr/docs/agent-roles)
+- **Modèle :** modèle actif pour le fournisseur sélectionné
+- **Portée des permissions :** degré d'autonomie de l'agent (`Ask`, `Plan` ou `Agent (accès complet)`)
 
-Une session peut également contenir plusieurs onglets : la discussion principale, les discussions enfants, les aperçus de fichiers et les vues de diff peuvent tous rester au sein de la même session. Si vous souhaitez continuer à discuter tout en lisant du code, ou diviser une tâche en plusieurs fils de révision, consultez [Onglets de session](/fr/docs/session-tabs).
+Chaque nouvelle session mémorise automatiquement le modèle et le niveau de permission utilisés en dernier avec ce fournisseur — y compris les changements effectués dans une autre conversation. Si vous préférez figer un niveau de permission de départ identique pour chaque nouvelle session, ouvrez le menu des permissions et choisissez **Utiliser pour les nouvelles conversations** (ou configurez **Permission par défaut** dans **Paramètres → Fournisseurs d'IA**). Cette préférence se synchronise entre vos appareils.
 
-Pour inviter un coéquipier dans une session existante afin qu'il poursuive la même conversation, les mêmes diffs et le même worktree, consultez [Partager une session d'agent de code](/fr/docs/session-handoff). Le fork, décrit ci-dessous, démarre une nouvelle session pour vous — il n'ajoute personne à la session d'origine.
+## Choisir le bon mode de branchement ou de multi-surfaces
+
+Lody propose plusieurs façons de créer une branche de travail, d'ajouter des vues parallèles ou de faire intervenir un collègue. Choisissez celle qui correspond à votre besoin :
+
+| Mode | Conserve l'historique ? | Partage les fichiers / worktree ? | Idéal pour |
+| --- | --- | --- | --- |
+| **Forker dans un nouvel onglet** | Oui (jusqu'à cette réponse) | Oui (mêmes modifications non commitées) | Tester un autre prompt ou suivi sur les modifications en cours |
+| **Forker dans un nouveau worktree** | Oui (jusqu'à cette réponse) | Non (nouveau worktree depuis `HEAD`) | Explorer une implémentation divergente sans toucher aux fichiers actuels |
+| **Modifier dans un nouvel onglet** | Oui (jusqu'à la réponse précédente) | Oui (mêmes fichiers actuels) | Réécrire un prompt antérieur en gardant le fil d'origine intact |
+| **Side Chat** | Oui (dernière réponse éligible) | Oui (même répertoire) | Poser rapidement une question de revue ou d'explication à côté du chat principal |
+| **Onglet de discussion enfant (`+`)** | Nouvelle conversation | Oui (même worktree et mêmes fichiers) | Exécuter un second Rôle d'agent (par exemple un relecteur) sur les mêmes modifications en direct |
+| **Changer d'agent sur place** | Rejeu borné dans le même fil | Oui (même session et mêmes fichiers) | Poursuivre un fil sur un autre fournisseur lorsque le quota est épuisé |
+| **[Passage de relais en direct](/fr/docs/session-handoff)** | Même session en direct | Même worktree et mêmes diffs en direct | Faire entrer un coéquipier dans exactement la même session sans la copier |
 
 ## Forker une session
 
-Lorsque votre agent prend en charge le fork natif de session, la dernière réponse terminée de l'agent affiche un bouton **Fork session** sous la réponse. Le fork crée une nouvelle session contenant l'historique de la conversation jusqu'à cette réponse, puis vous permet de poursuivre dans une autre direction sans modifier la session d'origine.
+Lorsque l'agent actif prend en charge le fork natif de session, la dernière réponse terminée affiche une action **Forker la session**. Le fork crée une branche de la conversation jusqu'à cette réponse afin d'explorer une autre direction sans modifier le fil d'origine.
 
-Codex et Claude Code peuvent également effectuer un fork à partir d'une réponse terminée antérieure de l'agent.
+- **Forker depuis un tour antérieur :** **Claude Code** et **Codex** permettent aussi de forker à partir de n'importe quelle réponse terminée antérieure, pas uniquement la dernière.
+- **Espace de travail actuel vs Nouveau worktree :** Sur les sessions adossées à Git qui prennent en charge le fork de worktree, **Forker la session** propose deux destinations :
+  - **Forker dans un nouvel onglet :** ouvre un nouvel onglet partageant le même répertoire et les modifications non commitées que la session source.
+  - **Forker dans un nouveau worktree :** crée une session indépendante dans un nouveau worktree extrait du dernier `HEAD` commité (les fichiers non commitées et non suivis restent sur la source).
+  - Si **Forker dans un nouveau worktree** n'est pas proposé, le fork reste sur l'espace de travail actuel. Side Chat utilise toujours l'espace de travail partagé.
+- **Modifier dans un nouvel onglet :** Sur l'un de vos anciens prompts en texte brut, ouvrez le menu de fork et choisissez **Modifier dans un nouvel onglet** lorsque cette option est disponible. Le nouvel onglet conserve l'historique jusqu'à la réponse précédente et précharge votre prompt en brouillon modifiable ; son envoi laisse le fil d'origine intact tandis que les deux onglets partagent les fichiers actuels.
 
-Sur une session adossée à Git qui propose le fork de worktree, **Fork session** offre deux destinations :
+## Onglets de session, panneaux latéraux et fenêtres détachées
 
-- **Current workspace** — un nouvel onglet qui partage les fichiers et les modifications non validées avec la source
-- **New worktree** — une nouvelle session indépendante à partir du dernier `HEAD` validé ; les fichiers non validés et non suivis restent sur la source
+Une même session peut regrouper plusieurs surfaces collaboratives autour d'un unique répertoire de travail partagé.
 
-Si **New worktree** n'est pas proposé, le fork reste sur l'espace de travail actuel. Side Chat utilise toujours le chemin du répertoire partagé.
+### Onglets de discussion enfant
 
-Le fork n'est disponible que lorsque l'agent actif signale une prise en charge native de cette fonctionnalité.
+Cliquez sur `+` dans la barre d'onglets de la session pour ouvrir un nouvel **onglet de discussion enfant** :
 
-Sur l’un de vos anciens messages en texte brut, ouvrez le menu de fork et choisissez **Modifier dans un nouvel onglet** si cette option est disponible. L’onglet reprend la conversation jusqu’à la dernière réponse terminée avant ce message et place votre message dans un brouillon. Modifiez-le avant de l’envoyer. La conversation d’origine conserve la suite des échanges. Les deux onglets partagent les mêmes fichiers. Ouvrir le nouvel onglet conserve les modifications déjà apportées aux fichiers.
+1. Le brouillon hérite par défaut de la machine, du projet/dépôt, de la branche, du fournisseur, du modèle et des permissions de la session parente.
+2. Avant l'envoi, vous pouvez basculer vers n'importe quel [Rôle d'agent](/fr/docs/agent-roles) lié à cette machine — ce qui permet à **différents agents de partager le même espace de travail** (par exemple Codex implémentant dans l'onglet principal tandis que Claude relit le diff non commité dans un onglet enfant).
+3. L'envoi crée une session enfant dotée de son propre historique de conversation indépendant. Double-cliquez sur le titre d'un onglet pour le renommer, ou faites glisser les onglets pour les réordonner.
 
-## Barre latérale droite : Navigateur et Side Chat
+Fermer un onglet principal ou enfant est synchronisé sur l'espace de travail et **n'arrête pas** l'agent actif, n'archive pas la session et ne supprime pas son worktree. Utilisez le bouton **Historique** de la barre d'onglets pour rouvrir à tout moment des onglets fermés (ou archivés) ; rouvrir un onglet archivé le restaure également depuis les archives.
 
-La barre latérale droite permet de garder des outils à côté de la conversation principale. Ouvrez **Browser** depuis la barre d'outils de la session pour consulter une page, ou utilisez le menu `+` dans la barre latérale pour ajouter des panneaux.
+### Onglets de fichiers et de diffs
 
-**Side Chat** crée un fork de la dernière réponse éligible de l'agent et l'ouvre dans une discussion distincte dans la barre latérale droite. C'est pratique pour poser une question complémentaire ou de révision tout en conservant la session principale intacte. Vous pouvez créer plusieurs Side Chats, basculer entre eux dans la barre latérale et en fermer un avec son bouton `X` lorsqu'il n'est plus nécessaire. Side Chat est disponible lorsque l'agent actif prend en charge le fork natif de session.
+Cliquer sur un chemin de fichier dans le chat, sur un fichier dans un diff de tour ou sur une entrée de la barre latérale **Fichiers** / **Modifications** ouvre un onglet de visualisation. Sur ordinateur, les onglets de visualisation s'affichent en vue scindée (chat à gauche, code/diff à droite) ; sur mobile, ils s'ouvrent en plein écran pour faciliter la lecture.
 
-Consultez [Lody Preview](/fr/docs/preview) pour plus de détails sur l'accès aux URL et aux ports distants.
+### Panneaux latéraux droits : Side Chat, Navigateur et Simulateur
 
-## Liste des sessions
+Gardez des outils auxiliaires ancrés à côté de votre conversation via la barre d'outils de session ou le bouton `+` du panneau droit :
 
-Dans la barre latérale gauche, Lody affiche les conversations issues des discussions, des worktrees GitHub et des projets locaux. Vous pouvez utiliser l'organisation par projet par défaut ou passer en mode **Updated** pour tout regrouper par récence : Aujourd'hui, Cette semaine et Plus ancien.
+- **Side Chat :** forke la dernière réponse éligible de l'agent dans le panneau droit pour des questions de suivi ou une revue rapide sans quitter le fil principal. Vous pouvez garder plusieurs Side Chats ouverts et fermer n'importe quel onglet avec `×`.
+- **Navigateur et Simulateur (multi-instances et vue scindée) :** ouvrez plusieurs instances de **Navigateur** ou de **Simulateur** côte à côte dans le panneau droit, faites glisser le séparateur pour afficher deux onglets de panneau latéral en même temps, ou **détachez** un panneau latéral dans sa propre fenêtre flottante sur ordinateur. Consultez [Lody Preview](/fr/docs/preview) pour les URL et l'accès aux ports distants.
 
-Chaque session comporte un titre sémantique généré par l'IA ainsi que son statut actuel. Survolez une session pour afficher son dépôt, sa branche, le statut de la pull request et les modifications de lignes par rapport à la branche de base dans la fiche d'information de la session.
+### Fenêtres détachées
+
+Sur ordinateur, faites **`Cmd/Ctrl+Clic`** sur n'importe quelle session de la barre latérale — ou un clic droit puis **Ouvrir dans une nouvelle fenêtre** — pour détacher cette conversation dans une fenêtre indépendante. Vous pouvez ainsi garder plusieurs sessions, diffs ou panneaux latéraux détachés visibles sur plusieurs écrans. Sur le web, la même action ouvre la session dans un nouvel onglet du navigateur.
+
+## Changer d'agent en cours de session
+
+Sur les machines prises en charge, vous pouvez basculer vers un autre agent directement depuis le menu de configuration du compositeur dans une session existante — utile lorsque le quota d'un fournisseur est atteint ou pour demander un second avis dans le même fil.
+
+Sélectionner un autre agent prépare le changement dans le compositeur ; il prend effet dès l'envoi du message suivant. Revenir en arrière ou cliquer sur **Annuler** avant l'envoi laisse la session active inchangée. Sur iOS et Android, touchez l'icône d'agent dans le compositeur pour choisir un autre agent sur le même ordinateur, et touchez l'icône d'avertissement pour inspecter ou annuler le changement en attente.
+
+<Callout type="warn" title="Compromis d'un changement d'agent sur place">
+  Changer d'agent en cours de session démarre un nouveau runtime natif sur l'agent cible :
+
+  - **Réinitialisation du cache de prompt :** Le nouveau fournisseur ne peut pas réutiliser le cache de prompt précédent ; le premier tour après le changement peut donc être plus lent ou consommer davantage de tokens en entrée.
+  - **Rejeu d'historique borné :** Lody rejoue le contexte antérieur de la conversation dans la limite d'un budget donné (les fils très longs peuvent omettre les premiers tours, et les blocs de réflexion étendue sont omis).
+  - **État de runtime neuf :** La sélection de modèle, les commandes slash propres à l'agent et les permissions d'exécution reviennent aux valeurs par défaut de l'agent cible.
+
+  Pour préserver la cohérence de l'historique de part et d'autre de la transition, la modification/ré-envoi et le fork natif depuis des tours antérieurs au changement d'agent sont désactivés.
+</Callout>
+
+## Vues de la barre latérale et organisation par statut
+
+La barre latérale gauche regroupe les sessions issues des discussions libres, des projets locaux, de GitHub et de GitLab. Survolez n'importe quelle ligne pour afficher dans l'infobulle son dépôt, sa branche, son badge PR/MR, son statut CI et son volume de diff ; faites un clic droit pour accéder aux actions rapides (renommer, épingler, déplacer vers une section, mettre en attente, archiver, copier l'URL, copier la branche ou ouvrir dans une nouvelle fenêtre).
 
 <SessionListPreview locale="fr" />
 
-Survolez une ligne de dépôt et utilisez la poignée de glissement à droite pour réorganiser les groupes de dépôts.
+Alternez entre trois organisations de barre latérale :
 
-## Actions de session
+- **Par projet :** regroupe les sessions par dépôt ou dossier local. Survolez l'en-tête d'un groupe de dépôt et faites glisser sa poignée pour réordonner les groupes.
+- **Par mise à jour :** flux chronologique plat trié selon la dernière activité.
+- **Par statut :** triage orienté action découpé en quatre sections :
+  - **Épinglées et sections épinglées personnalisées :** épinglez vos fils prioritaires en haut et créez des groupes nommés personnalisés (**Nouvelle section…**) pour organiser vos chantiers (par exemple `Release`, `Revues` ou `En attente CI`). Faites glisser des sessions d'une section à l'autre ou masquez les sections dont vous n'avez pas besoin pour l'instant.
+  - **Focus :** toutes les conversations que vous n'avez ni épinglées, ni mises en attente, ni marquées comme terminées, ni archivées. L'inactivité seule n'en retire jamais une.
+  - **Plus tard :** sessions mises en attente et masquées de **Focus** jusqu'à leur échéance. Faites un clic droit sur une session → **Plus tard** et choisissez un délai — **1h**, **3h**, **Demain matin**, **La semaine prochaine** ou **Personnalisé** — la session revient automatiquement dans **Focus** à l'expiration du délai.
+  - **Terminées :** conversations clôturées. Survolez l'en-tête de section et ouvrez **…** pour **Tout marquer comme lu** (en respectant les filtres courants, y compris les éléments repliés) ou **Archiver** en lot les sessions terminées depuis plus de 30 jours, plus de 7 jours, ou toute la section.
 
-Faites un clic droit sur une session dans la barre latérale pour ouvrir son menu contextuel. Vous pouvez alors la renommer, l'épingler, l'archiver, copier l'URL de la session ou copier le nom de la branche actuelle.
+## Rechercher dans la session et copier / partager
 
-Les sessions épinglées restent en haut de leur liste afin que les tâches importantes ou de longue durée restent faciles à retrouver. Dans l'application web, effectuez un clic du milieu ou Cmd/Ctrl-clic sur une tâche de la barre latérale pour l'ouvrir dans un nouvel onglet du navigateur.
+### Rechercher dans la session
 
-La barre d'actions de la conversation et les contrôles d'information de la session regroupent les actions pertinentes pour la tâche en cours, notamment les actions liées au projet, à la branche, à l'aperçu, à la pull request et aux modifications de code lorsqu'elles sont disponibles. Les actions courantes de GitHub et du projet restent ainsi directement à côté de la conversation, sans nécessiter de vue séparée.
+Retrouvez un texte dans de longues conversations sans quitter le compositeur :
 
-Pour partager des messages sous forme d’image, choisissez la mise en page **Discussion** ou **Publication**. Dans **Largeur PNG**, saisissez un nombre entier de pixels pour redimensionner l’image à copier ou à télécharger sans modifier les retours à la ligne. Laissez le champ vide pour un dimensionnement automatique.
+- **Bureau :** appuyez sur `Cmd+F` (macOS) ou `Ctrl+F` (Windows/Linux).
+- **Web :** appuyez sur `Cmd+Alt+F` (macOS) ou `Ctrl+Alt+F` (Windows/Linux) afin de préserver la recherche native du navigateur.
+- **Tout client :** ouvrez la Palette de commandes (`Cmd/Ctrl+K`) et exécutez **Rechercher dans la session**, choisissez **Rechercher dans la session** dans le menu `…` de la session ou lancez-la depuis le [Hub de commandes slash `/`](/fr/docs/slash-commands).
 
-## Session rapide sur ordinateur
+Utilisez `Entrée` / `Maj+Entrée` pour naviguer d'une occurrence à l'autre (Lody déplie automatiquement les groupes de travail ou cartes de réflexion contenant l'occurrence active), et appuyez une fois sur `Échap` pour effacer ou deux fois pour fermer.
 
-Appuyez sur `Cmd/Ctrl+Shift+N` pour ouvrir la fenêtre autonome de session rapide. Il s'agit d'un raccourci système sur ordinateur, qui fonctionne donc même lorsque Lody n'a pas le focus. Utilisez l'éditeur compact pour choisir un projet, un agent et un modèle, puis démarrez la session sans ouvrir d'abord la fenêtre principale.
+Contrairement à la recherche globale de navigation (`Cmd/Ctrl+K`, qui filtre les titres de sessions, projets et branches), **Rechercher dans la session** parcourt le texte de la conversation dans le fil ouvert :
 
-Ce raccourci peut être modifié sous **Settings** -> **Preferences** -> **Keyboard shortcuts**. Consultez [Palette de commandes et raccourcis clavier](/fr/docs/keyboard-shortcuts).
+| Statut | Contenu dans la session |
+| --- | --- |
+| ✅ Indexé | Vos messages, les réponses de l'agent, les blocs de réflexion, les plans proposés (y compris le texte dans les groupes de travail repliés) et les chemins de fichiers ou extraits de code écrits directement dans le texte |
+| ❌ Exclu | Titres/chemins/charges JSON des appels d'outils, commandes et sorties de terminal, diffs de code, listes de contrôle de plans structurés, objectifs (goals) et sorties des scripts de worktree |
 
-## Ouvrir l'espace de travail dans un éditeur
+Pour rechercher des fichiers ou du code source dans le dépôt lui-même, utilisez [Arborescence de fichiers et recherche dans le code](/fr/docs/file-list).
 
-Dans l'en-tête de session de l'application de bureau, utilisez **Open in** pour ouvrir le worktree actuel ou le répertoire du projet. Les lanceurs intégrés incluent les éditeurs pris en charge tels que VS Code, Xcode et Sublime Text.
+### Copier et partager
 
-Sous **Settings** -> **Preferences** -> **This computer** -> **Open with**, vous pouvez choisir le lanceur par défaut ou ajouter une commande shell personnalisée. Les modèles personnalisés doivent utiliser `{path}` comme argument pour le dossier de session et ne sont stockés que sur l'ordinateur actuel.
+- **Copier (un seul message) :** cliquez sur l'icône **Copier** sous n'importe quelle bulle pour copier ce message précis.
+- **Copier le contexte en Markdown :** ouvrez le menu fork/contexte d'une réponse terminée et choisissez **Copier le contexte en Markdown** pour copier l'historique de conversation jusqu'à ce point.
+- **Copier en Markdown (session complète) :** ouvrez le menu `…` de la session → **Copier** → **Copier en Markdown** (ou exécutez `/copy-markdown`). Sur les longs fils, Lody élague automatiquement les détails verbeux d'appels d'outils, blocs de réflexion, sorties de terminal ou longs résultats d'outils afin de respecter un budget de tokens raisonnable et affiche une notification précisant exactement ce qui a été réduit.
+- **Copier l'URL / Copier la branche / Copier le chemin de l'espace de travail :** accessible depuis le menu `…` de la session ou le menu contextuel de la barre latérale pour un partage rapide ou une reprise en terminal.
+- **Partager en image :** choisissez **Partager en image…** dans le menu de la session, sélectionnez les messages à inclure, choisissez la mise en page **Discussion** ou **Publication**, sélectionnez un arrière-plan et définissez éventuellement une **largeur PNG** entière (ajuste la résolution d'export/copie sans modifier les retours à la ligne ; laissez vide pour le mode automatique).
 
-L'ouverture d'un projet déjà ouvert dans l'éditeur place la fenêtre existante au premier plan au lieu d'en ouvrir une nouvelle (par exemple dans Zed).
+<Callout type="info" title="Instantané statique vs collaboration en direct">
+  Copier du Markdown, exporter un PNG ou coller l'URL d'une session partage un instantané ou un lien — cela n'accorde **pas** d'accès à l'espace de travail et n'invite personne dans le tour actif de l'agent. Pour collaborer dans le même fil et le même worktree, consultez [Partager et passer le relais sur une session](/fr/docs/session-handoff) et [Lien de partage vs passage de relais en direct](/fr/docs/compare/share-link-vs-live-handoff).
+</Callout>
 
-## Archiver des sessions
+## Ouvrir dans l'éditeur
 
-Survolez une session dans la liste (ou appuyez dessus sur mobile) pour faire apparaître le bouton d'archivage en bas à droite. Cliquez dessus pour archiver la session.
+<SessionActionSpotlightPreview locale="fr" target="open-in" />
 
-Les sessions archivées sont déplacées dans la liste des archives et conservent leur historique de conversation. La machine propriétaire peut récupérer un répertoire de worktree géré par Lody avant sa suppression définitive, en conservant la branche locale et en committant d'abord les modifications non ignorées en attente. Les fichiers ignorés peuvent être supprimés, et un script de nettoyage peut modifier des fichiers avant la sauvegarde. Enregistrez les fichiers nécessaires en dehors du worktree avant d'archiver. Consultez [Rétention et récupération des worktrees](/fr/docs/worktrees#nettoyage-automatique) pour connaître les délais, les conditions de récupération et les limites de protection. Les sessions exécutées directement dans un répertoire de projet local ne voient pas ce répertoire supprimé par le nettoyage des worktrees gérés.
+Dans l'en-tête de session de l'application de bureau, cliquez sur **Ouvrir dans** pour ouvrir le worktree courant ou le dossier de projet local dans votre éditeur. Les lanceurs intégrés prennent en charge **VS Code**, **Zed**, **Xcode**, **Sublime Text** et d'autres éditeurs détectés sur le poste — en mettant au premier plan une fenêtre déjà ouverte sur ce dossier lorsqu'elle existe (par exemple dans Zed).
 
-## Désarchiver des sessions
+Configurez votre lanceur par défaut ou ajoutez un modèle de commande shell personnalisé dans **Paramètres → Préférences → Cet ordinateur**. Les modèles personnalisés doivent inclure `{path}` comme espace réservé au dossier et sont enregistrés localement sur cet ordinateur.
 
-En bas à droite de la barre latérale gauche, cliquez sur le bouton de la liste des archives pour ouvrir les sessions archivées. Utilisez la recherche et le tri pour retrouver une session, puis cliquez sur son bouton de restauration pour la replacer dans la liste active et reprendre la conversation à tout moment.
+## Archiver, restaurer et supprimer
 
-<img src="/_docs-assets/cancel-archive.png" alt="" />
+Une fois une tâche terminée, allégez votre barre latérale tout en gardant un contrôle total sur la récupération :
 
-## Supprimer des sessions
+- **Archiver :** survolez une session dans la barre latérale (ou touchez sur mobile) et cliquez sur le bouton d'archivage. Les sessions archivées quittent la liste active tout en conservant l'historique complet de la conversation. La machine propriétaire peut ensuite récupérer le [répertoire worktree géré par Lody](/fr/docs/worktrees#nettoyage-automatique) après avoir commité localement les modifications non ignorées (les répertoires de projets locaux d'origine ne sont jamais supprimés).
+- **Restaurer (désarchiver) :** cliquez sur le bouton Archives en bas à droite de la barre latérale gauche, recherchez ou triez les sessions archivées, puis cliquez sur **Restaurer** pour replacer une session dans la liste active. Poursuivre une session restaurée recrée son worktree à partir de la branche locale conservée et relance le script de configuration.
+- **Supprimer définitivement :** dans la vue Archives, cliquez sur l'icône de suppression à côté d'une session pour effacer définitivement la conversation et son historique (action irréversible). La branche Git locale et ses commits restent préservés selon les [règles de nettoyage des worktrees](/fr/docs/worktrees#nettoyage-automatique). Pour les discussions sans projet, la suppression efface définitivement le dossier de discussion géré par Lody et tous les fichiers qu'il contient, sans sauvegarde.
+- **Restauration et suppression par lot :** survolez une ligne archivée et cochez sa case pour passer en mode multi-sélection, sélectionnez d'autres lignes et utilisez les contrôles en haut à droite pour les restaurer ou les supprimer ensemble.
 
-En bas à droite de la barre latérale gauche, cliquez sur le bouton de la liste des archives pour ouvrir les sessions archivées. Cliquez sur le bouton de suppression à côté d'une session pour la supprimer définitivement ainsi que son historique de conversation. Cette action est irréversible. Tout worktree géré restant demeure éligible au nettoyage selon la [même règle de sauvegarde](/fr/docs/worktrees#nettoyage-automatique) ; la branche Git locale et les commits sont conservés.
+## Pour continuer
 
-Pour les sessions sans projet sélectionné, la suppression supprime également le répertoire de travail de discussion géré par Lody et tous les fichiers qu'il contient, sans sauvegarde ni récupération possible ; l'archivage ne récupère que les répertoires vides.
-
-<img src="/_docs-assets/delete-archive.png" alt="" />
-
-## Restauration et suppression en masse
-
-Survolez une conversation et cochez la case au début de la ligne pour passer en mode sélection multiple. Cliquez ensuite sur plus d'actions pour la sélection par lot, puis choisissez la restauration ou la suppression en masse depuis les contrôles en haut à droite.
+<Cards>
+  <Card href="/fr/docs/worktrees" title="Worktrees">
+    Comprenez les checkouts de session isolés, les scripts de configuration et les règles de nettoyage automatique.
+  </Card>
+  <Card href="/fr/docs/session-handoff" title="Partager et passer le relais sur une session">
+    Invitez un coéquipier dans la même conversation en direct, la même vue diff et le même worktree.
+  </Card>
+  <Card href="/fr/docs/slash-commands" title="Hub de commandes slash">
+    Changez de modèle, de rôle, de serveur MCP et lancez des actions de session directement depuis le compositeur.
+  </Card>
+  <Card href="/fr/docs/preview" title="Aperçu Navigateur et Simulateur">
+    Prévisualisez des applications web locales ou distantes et des simulateurs mobiles juste à côté de votre discussion.
+  </Card>
+</Cards>

@@ -10,9 +10,10 @@ use lody_ports::{
     AcpConfigOptionSummary, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     DataPlaneSyncResult, LocalMachineRegistration, LoroSessionDocMutation, PortError,
     PortErrorKind, PortResult, RemoteRoomConnectionSyncStatus, RoostExportFramesBatch,
-    RoostImportFramesOutcome, SessionDocReadSnapshot, WorkspaceBundleApplyRoomRequest,
-    WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest, WorkspaceBundleImportPlanResult,
-    WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode, encode_uri_component,
+    RoostImportFramesOutcome, SessionDocReadSnapshot, WireChunkExportOutcome,
+    WorkspaceBundleApplyRoomRequest, WorkspaceBundleEngineExport, WorkspaceBundleImportPlanRequest,
+    WorkspaceBundleImportPlanResult, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    WorkspaceSecurityMode, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroValue, VersionVector as LoroVersionVector};
@@ -21,6 +22,7 @@ use loro_repo_types::{FlockOp, FlockScanQuery, TxId, WritePrecondition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 const ACP_CAPABILITY: &str = "acpCapability";
 const ACP_OPTION_POINTER: &str = "acpModelConfigOptions";
@@ -70,6 +72,94 @@ fn acp_flock_put(key: &[&str], value: &Value) -> PortResult<FlockOp> {
 }
 
 impl LoroEngineHub {
+    /// Hold the returned context for the RPC worker's lifetime. Replicated Meta
+    /// cannot establish whether this process has an active worker.
+    pub fn publish_e2ee_code_collab_v3_context(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot,
+        remote_control: bool,
+    ) -> PortResult<Arc<(lody_ports::E2eeCodeCollabV3ContextSnapshot, bool)>> {
+        if (snapshot.capabilities != lody_ports::CodeCollabV3Capabilities::e2ee_list_plane()
+            && snapshot.capabilities
+                != lody_ports::CodeCollabV3Capabilities::e2ee_body_read_plane()
+            && snapshot.capabilities != lody_ports::CodeCollabV3Capabilities::e2ee_save_plane())
+            || !matches!(
+                self.workspace_security_mode(workspace_id),
+                WorkspaceSecurityMode::Encrypted { .. }
+            )
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "E2EE Code Collab v3 context snapshot requires an encrypted workspace",
+            ));
+        }
+        let meta_room = RoomKey::meta();
+        self.ensure_room(workspace_id, &meta_room, BTreeMap::new())?;
+        let machine_room_id = format!("machine-{machine_id}");
+        let snapshot_value = serde_json::to_value(snapshot)
+            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+
+        let mut active = self.active_v3_contexts.lock();
+        active.retain(|_, value| value.strong_count() > 0);
+        let protocol_caps = e2ee_capabilities(snapshot, remote_control);
+        let ops = vec![
+            FlockOp::Put {
+                key: flock_key(&["m", &machine_room_id, "codeCollabV3E2eeContext"]),
+                value: value_to_wire(&snapshot_value)?,
+            },
+            FlockOp::Put {
+                key: flock_key(&["m", &machine_room_id, "protocolCapabilities"]),
+                value: value_to_wire(&protocol_caps)?,
+            },
+        ];
+
+        drop(self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room: meta_room,
+            ops,
+            precondition: None,
+            writer: None,
+        })?);
+        let lease = Arc::new((snapshot.clone(), remote_control));
+        active.insert(
+            (workspace_id.clone(), machine_id.to_owned()),
+            Arc::downgrade(&lease),
+        );
+        self.notify_push_sink(&workspace_id.0, DataPlaneRoom::Meta);
+        Ok(lease)
+    }
+
+    /// Reads the published E2EE Code Collab v3 target context snapshot and
+    /// `protocolCapabilities` for `machine_id` from Workspace Meta.
+    pub fn read_e2ee_code_collab_v3_context(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<(
+        Option<lody_ports::E2eeCodeCollabV3ContextSnapshot>,
+        Option<Value>,
+    )> {
+        let meta_room = RoomKey::meta();
+        let machine_room_id = format!("machine-{machine_id}");
+        let snapshot = self
+            .flock_get_optional(
+                workspace_id,
+                &meta_room,
+                &["m", &machine_room_id, "codeCollabV3E2eeContext"],
+            )?
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?;
+        let protocol_caps = self.flock_get_optional(
+            workspace_id,
+            &meta_room,
+            &["m", &machine_room_id, "protocolCapabilities"],
+        )?;
+        Ok((snapshot, protocol_caps))
+    }
+
     fn read_acp_capability_row(
         &self,
         workspace_id: &WorkspaceId,
@@ -250,14 +340,48 @@ fn plan_acp_option_writes(
 
 const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 
+/// Matches `E2EE_REMOTE_CONTROL_PROTOCOL_VERSION` in `packages/shared/src/machine-protocol-capabilities.ts`.
+pub const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION: u32 = 1;
+
+fn encrypted_machine_protocol_capabilities() -> Value {
+    let mut caps = default_machine_protocol_capabilities();
+    if let Some(map) = caps.as_object_mut() {
+        map.remove("providerSetup");
+        map.remove("magpieImport");
+    }
+    caps["e2eeSessionEditAndResend"] = json!(1);
+    caps["e2eeSessionFork"] = json!(1);
+    crate::sorbet_capabilities::withdraw_streams_control(&mut caps);
+    caps
+}
+
+fn e2ee_capabilities(
+    snapshot: &lody_ports::E2eeCodeCollabV3ContextSnapshot,
+    remote_control: bool,
+) -> Value {
+    let mut caps = encrypted_machine_protocol_capabilities();
+    caps["codeCollabV3E2eeBrowse"] = json!(1);
+    caps["codeCollabV3E2eeDiffList"] = json!(1);
+    if remote_control {
+        caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        crate::sorbet_capabilities::advertise_encrypted_control(&mut caps);
+    }
+    if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
+        caps["codeCollabV3E2eeSave"] = json!(1);
+    }
+    if snapshot.capabilities.code_collab_v3_e2ee_files == Some(1) {
+        caps["codeCollabV3E2eeFiles"] = json!(1);
+        caps["codeCollabV3E2eeDiff"] = json!(1);
+    }
+    caps
+}
+
 fn default_machine_protocol_capabilities() -> Value {
-    json!({
-        "machineIdentityRestore": 1,
+    let mut caps = json!({
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
         "machineDiskStatus": 1,
-        "managedDaemonUpdates": 1,
         "sessionInputWithdraw": 1,
         "verifiedSessionControl": 1,
         "sessionInputAcceptance": 1,
@@ -268,234 +392,74 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionCancelPolicy": 1,
         "projectFolderSelection": 1,
         "projectFileRoots": 1,
+        "projectRepositoryMembers": 1,
         "localProjectBranchListing": 1,
         "localProjectCreateDirectory": 1,
         "localProjectRemoval": 1,
         "localProjectFileSearch": 1,
         "localProjectSkillsFingerprint": 1,
         "localFileResources": 1,
+        "localAttachmentDownload": 1,
+        "fileDownload": 1,
         "sessionDirectoryListing": 1,
-        "schedules": 3,
+        "markdownFileLinks": 1,
+        "schedules": 5,
         "managedCloudSchedules": 1,
         "terminalNotifications": 1,
         "sessionCollaborationControl": 1,
         "acpCapabilityRefreshCache": 1,
         "acpModelOptionsRead": 1,
         "acpProtocolAuthentication": 2,
-        "acpAuthenticationInteractions": 2,
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
+        "gitHostControl": 3,
+        "memoryProviders": 4,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
-        "mcpToolDiscovery": 1,
-        "mcpLocalAuthentication": 1,
-    })
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WireFlockHlc {
-    physical_time: i64,
-    logical_counter: i64,
-}
-
-fn encode_flock_vv(vv: &FlockVersionVector) -> PortResult<String> {
-    let mut wire = BTreeMap::new();
-    for (peer, hlc) in vv {
-        wire.insert(
-            peer.clone(),
-            WireFlockHlc {
-                physical_time: hlc.physical_time,
-                logical_counter: hlc.logical_counter,
-            },
-        );
-    }
-    serde_json::to_string(&wire).map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
-}
-
-fn decode_flock_vv(raw: Option<&str>) -> Option<FlockVersionVector> {
-    let text = raw?.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let parsed: BTreeMap<String, WireFlockHlc> = serde_json::from_str(text).ok()?;
-    let mut out = FlockVersionVector::new();
-    for (peer, hlc) in parsed {
-        out.insert(
-            peer,
-            Hlc {
-                physical_time: hlc.physical_time,
-                logical_counter: hlc.logical_counter,
-            },
-        );
-    }
-    Some(out)
-}
-
-#[derive(Deserialize)]
-struct FlockBundleClockEntry {
-    c: String,
-}
-
-#[derive(Deserialize)]
-struct FlockBundleHeader {
-    version: u32,
-    entries: BTreeMap<String, FlockBundleClockEntry>,
-}
-
-fn parse_flock_clock(clock: &str) -> PortResult<(String, Hlc)> {
-    let invalid = |msg: &str| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("flock import_json failed: {msg}"),
-        )
-    };
-    let first = clock.find(',').ok_or_else(|| invalid("invalid clock"))?;
-    let second_rel = clock[first + 1..]
-        .find(',')
-        .ok_or_else(|| invalid("invalid clock"))?;
-    let second = first + 1 + second_rel;
-    let physical = clock[..first]
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v >= 0)
-        .ok_or_else(|| invalid("invalid clock physical_time"))?;
-    let logical = clock[first + 1..second]
-        .parse::<i64>()
-        .ok()
-        .filter(|&v| v >= 0)
-        .ok_or_else(|| invalid("invalid clock logical_counter"))?;
-    let peer = &clock[second + 1..];
-    if peer.len() >= 128 {
-        return Err(invalid("invalid peer_id length"));
-    }
-    Ok((
-        peer.to_string(),
-        Hlc {
-            physical_time: physical,
-            logical_counter: logical,
-        },
+        "iosSimulator": 1,
+        "iosSimulatorControls": 2,
+        "iosSimulatorExterior": 1,
+        "iosSimulatorShutdown": 1,
+        "bugReportClientLog": 1,
+        "machineIdentityRestore": 1,
+    });
+    caps["antigravitySkipPermissions"] = json!(1);
+    caps["dshProviderIsolation"] = json!(1);
+    caps["inlineAttachments"] = json!(1);
+    caps["messageQuotes"] = json!(1);
+    caps["preparedSessionInput"] = json!(1);
+    caps["sessionInputAttachments"] = json!(1);
+    caps["subagentCancellation"] = json!(1);
+    caps["sessionAutomations"] = json!(1);
+    caps["androidEmulator"] = json!(1);
+    caps["androidEmulatorQuality"] = json!(1);
+    caps["androidEmulatorShutdown"] = json!(1);
+    caps["localProjectHistoryProvider"] = json!(1);
+    caps["providerSetup"] = json!(1);
+    caps["magpieImport"] = json!(1);
+    caps["codeCollabOnDemandQueries"] = json!(1);
+    caps["magpieCodexSkills"] = json!(1);
+    caps["subagentEvents"] = json!(1);
+    caps["acpAuthenticationInteractions"] = json!(2);
+    crate::sorbet_capabilities::advertise(&mut caps);
+    caps["managedRuntimeUpdates"] = json!(1);
+    caps["agentAccountProfiles"] = json!(1);
+    if serde_json::from_str::<Value>(include_str!(
+        "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
-}
-
-fn merge_hlc_into_vv(acc: &mut FlockVersionVector, peer: String, hlc: Hlc) {
-    acc.entry(peer)
-        .and_modify(|cur| {
-            if (hlc.physical_time, hlc.logical_counter) > (cur.physical_time, cur.logical_counter) {
-                *cur = hlc;
-            }
-        })
-        .or_insert(hlc);
-}
-
-fn merge_export_bundle_versions(
-    acc: &mut FlockVersionVector,
-    bundle: &ExportBundle,
-) -> PortResult<()> {
-    for record in bundle.entries.values() {
-        let (peer, hlc) = parse_flock_clock(&record.c)?;
-        merge_hlc_into_vv(acc, peer, hlc);
-    }
-    Ok(())
-}
-
-fn merge_flock_bundle_value_versions(
-    acc: &mut FlockVersionVector,
-    bundle: &Value,
-) -> PortResult<bool> {
-    let Ok(header) = FlockBundleHeader::deserialize(bundle) else {
-        return Ok(false);
-    };
-    if header.entries.is_empty() {
-        return Ok(false);
-    }
-    if header.version != 0 {
-        return Err(PortError::new(
-            PortErrorKind::InvalidInput,
-            format!(
-                "flock import_json failed: unsupported bundle version {}",
-                header.version
-            ),
-        ));
-    }
-    for (raw_key, entry) in header.entries {
-        if !matches!(serde_json::from_str::<Value>(&raw_key), Ok(Value::Array(_))) {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "flock import_json failed: key is not an array json",
-            ));
-        }
-        let (peer, hlc) = parse_flock_clock(&entry.c)?;
-        merge_hlc_into_vv(acc, peer, hlc);
-    }
-    Ok(true)
-}
-
-fn merge_flock_binary_versions(acc: &mut FlockVersionVector, bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
-        if let Ok(mut flock) =
-            Flock::strict_from_file(bytes.to_vec().into(), "merge-vv".to_string())
-        {
-            for (peer, hlc) in flock.version() {
-                merge_hlc_into_vv(acc, peer, hlc);
-            }
-            return true;
-        }
-        return false;
-    }
-    if bytes.starts_with(b"FLKD")
-        && let Ok(report) = ChangeReport::from_compact_delta(bytes)
+    .ok()
+    .and_then(|v| v["piExtensionsProtocolVersion"].as_u64())
+        == Some(1)
     {
-        if report.entries.is_empty() {
-            return false;
-        }
-        for entry in report.entries {
-            merge_hlc_into_vv(acc, entry.value.clock.peer_id, entry.value.clock.hlc);
-        }
-        return true;
+        caps["piExtensions"] = json!(1);
     }
-    false
+    caps
 }
 
-pub(crate) fn build_flock_import_request(
-    namespace: &str,
-    room: &RoomKey,
-    parsed: ExportBundle,
-) -> PortResult<(ClientRequest, FlockVersionVector, usize)> {
-    let mut delta_vv = FlockVersionVector::new();
-    merge_export_bundle_versions(&mut delta_vv, &parsed)?;
-    let report = ChangeReport::from_export_bundle(parsed).map_err(|e| {
-        PortError::new(
-            PortErrorKind::InvalidInput,
-            format!("flock import_json failed: {e}"),
-        )
-    })?;
-    let compact_delta = report
-        .to_compact_delta()
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-    let compact_len = compact_delta.len();
-    let req = ClientRequest::ImportRoomState {
-        namespace: namespace.to_string(),
-        room: room.clone(),
-        snapshot_b64: None,
-        updates_b64: vec![STANDARD.encode(&compact_delta)],
-        enqueue_outbox: true,
-        writer: None,
-    };
-    Ok((req, delta_vv, compact_len))
-}
-
-fn room_key_for(room: &DataPlaneRoom) -> RoomKey {
-    match room {
-        DataPlaneRoom::Meta => RoomKey::meta(),
-        DataPlaneRoom::Doc { doc_id } => RoomKey::doc(doc_id.clone()),
-        DataPlaneRoom::FlockDoc { flock_doc_id } => RoomKey::flock(flock_doc_id.clone()),
-        DataPlaneRoom::RoostStream { session_id } => RoomKey::new(
-            loro_repo_engine::RoomKind::RoostStream,
-            format!("session-{session_id}"),
-        ),
-    }
-}
+#[path = "data_plane_flock.rs"]
+mod data_plane_flock;
+use data_plane_flock::*;
+pub(crate) use data_plane_flock::{build_flock_import_request, encode_flock_vv, merge_hlc_into_vv};
 
 impl LoroEngineHub {
     /// Read the engine's authoritative version without exporting a snapshot.
@@ -623,8 +587,44 @@ impl LoroEngineHub {
         Ok(doc)
     }
 
-    fn load_flock_replica(&self, workspace_id: &WorkspaceId, room: &RoomKey) -> PortResult<Flock> {
+    pub(crate) fn probe_flock_room_tx(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<(TxId, TxId)> {
+        let RpcResult::FlockValue {
+            tx_id, room_tx_id, ..
+        } = self
+            .engine()
+            .execute(ClientRequest::FlockGet {
+                namespace: workspace_id.0.clone(),
+                room: room.clone(),
+                key: flock_key(&["\0"]),
+            })
+            .map_err(map_v2_err)?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected rpc result for flock_get tx probe",
+            ));
+        };
+        Ok((tx_id, room_tx_id))
+    }
+
+    fn load_flock_replica(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<(TxId, Flock)> {
         self.ensure_room(workspace_id, room, BTreeMap::new())?;
+        self.read_flock_replica(workspace_id, room)
+    }
+
+    fn read_flock_replica(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> PortResult<(TxId, Flock)> {
         let res = self
             .engine()
             .execute(ClientRequest::FlockExportRaw {
@@ -632,31 +632,473 @@ impl LoroEngineHub {
                 room: room.clone(),
             })
             .map_err(map_v2_err)?;
-        let RpcResult::RawBytes { bytes_b64, .. } = res else {
+        let RpcResult::RawBytes {
+            room_tx_id,
+            bytes_b64,
+            ..
+        } = res
+        else {
             return Err(PortError::new(
                 PortErrorKind::Internal,
                 "unexpected rpc result for flock_export_raw",
             ));
         };
         if bytes_b64.is_empty() {
-            return Flock::create(FormatConfig::v1(), self.machine_id().0.clone())
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()));
+            let flock = Flock::create(FormatConfig::v1(), self.machine_id().0.clone())
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            return Ok((room_tx_id, flock));
         }
         let bytes = STANDARD
             .decode(&bytes_b64)
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        drop(bytes_b64);
         if bytes.is_empty() {
-            return Flock::create(FormatConfig::v1(), self.machine_id().0.clone())
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()));
+            let flock = Flock::create(FormatConfig::v1(), self.machine_id().0.clone())
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            return Ok((room_tx_id, flock));
         }
-        Flock::strict_from_file(bytes.into(), self.machine_id().0.clone())
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
+        // Local RepoEngine exports canonical FLK2 bytes; `from_file` opens the V2
+        // container in O(1) without decoding all entries into a temporary Vec, and
+        // disabling the 32 MiB read cache avoids caching pages on a one-shot scan.
+        let mut flock = Flock::from_file(bytes.into(), self.machine_id().0.clone())
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        flock.set_read_cache_budget_bytes(0);
+        Ok((room_tx_id, flock))
+    }
+
+    // Reconnecting to an almost identical Meta snapshot should cost O(changes)
+    // in decoded records. A version vector alone cannot prove key coverage.
+    fn reduce_meta_snapshot(
+        &self,
+        workspace: &WorkspaceId,
+        remote: &mut Flock,
+    ) -> PortResult<Option<(TxId, ExportBundle)>> {
+        let room = RoomKey::meta();
+        let (tx, mut local) = {
+            let _guard = self.cold_export_lock.lock();
+            self.load_flock_replica(workspace, &room)?
+        };
+        local.set_read_cache_budget_bytes(2 * 1024 * 1024);
+        let seen = local
+            .try_version()
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+        let mut changes = BTreeMap::new();
+        let mut complete = true;
+        let mut overflow = false;
+        let mut size = 0;
+        let scan = remote.visit_export_json(None, None, None, |key, raw| {
+            if overflow || !complete {
+                return;
+            }
+            let (current, report) = local.get_entry_with_report(key.clone());
+            if !report.is_empty() {
+                complete = false;
+                return;
+            }
+            let c = &raw.clock;
+            if let Some(old) = current.map(|entry| entry.clock)
+                && seen.get(&c.peer_id).is_some_and(|hlc| {
+                    (hlc.physical_time, hlc.logical_counter)
+                        >= (c.hlc.physical_time, c.hlc.logical_counter)
+                })
+                && (
+                    old.physical_time,
+                    old.logical_counter,
+                    old.peer_id.as_bytes(),
+                ) >= (
+                    c.hlc.physical_time,
+                    c.hlc.logical_counter,
+                    c.peer_id.as_bytes(),
+                )
+            {
+                return;
+            }
+            let Ok(k) = serde_json::to_string(&key) else {
+                complete = false;
+                return;
+            };
+            let rec = flock::ExportRecord {
+                c: format!(
+                    "{},{},{}",
+                    c.hlc.physical_time, c.hlc.logical_counter, c.peer_id
+                ),
+                d: raw.data.clone(),
+                m: raw.metadata.clone(),
+            };
+            let Ok(encoded) = serde_json::to_vec(&rec) else {
+                complete = false;
+                return;
+            };
+            size += k.len() + encoded.len();
+            if size > 512 * 1024 || changes.len() >= 1024 {
+                overflow = true;
+                return;
+            }
+            changes.insert(k, rec);
+        });
+        if !complete || !matches!(scan,Ok(r) if r.is_empty()) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "incomplete Meta snapshot comparison",
+            ));
+        }
+        Ok((!overflow).then_some((
+            tx,
+            ExportBundle {
+                version: 0,
+                entries: changes,
+            },
+        )))
+    }
+
+    fn import_room_delta_inner(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        merge_with_have: bool,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        if matches!(room, DataPlaneRoom::RoostStream { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "import_room_delta does not support roost-stream rooms",
+            ));
+        }
+        let key = room_key_for(room);
+        self.ensure_room(workspace_id, &key, BTreeMap::new())?;
+        match (room, payload) {
+            (DataPlaneRoom::Doc { .. }, DataPlaneDelta::DocUpdate { data_base64 }) => {
+                let merged_have = if merge_with_have {
+                    let mut acc = have_version
+                        .and_then(|s| STANDARD.decode(s).ok())
+                        .and_then(|b| LoroVersionVector::decode(&b).ok())
+                        .unwrap_or_default();
+                    let mut merged = have_version.is_some();
+                    if let Ok(bytes) = STANDARD.decode(&data_base64)
+                        && !bytes.is_empty()
+                        && let Ok(meta) = LoroDoc::decode_import_blob_meta(&bytes, false)
+                    {
+                        acc.merge(&meta.partial_end_vv);
+                        merged = true;
+                    }
+                    merged.then(|| STANDARD.encode(acc.encode()))
+                } else {
+                    None
+                };
+                drop(
+                    self.engine()
+                        .execute(ClientRequest::LoroImportRaw {
+                            namespace: workspace_id.0.clone(),
+                            room: key.clone(),
+                            bytes_b64: data_base64,
+                            writer: None,
+                        })
+                        .map_err(map_v2_err)?,
+                );
+                if merge_with_have {
+                    Ok(merged_have)
+                } else {
+                    let (_, version) = self.doc_version(workspace_id, &key)?;
+                    Ok(Some(STANDARD.encode(version.encode())))
+                }
+            }
+            (
+                DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. },
+                DataPlaneDelta::FlockJson { bundle },
+            ) => {
+                let parsed: ExportBundle = serde_json::from_value(bundle).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid flock-json bundle: {e}"),
+                    )
+                })?;
+                if parsed.entries.is_empty() {
+                    return if merge_with_have {
+                        Ok(have_version.map(str::to_string))
+                    } else {
+                        Ok(Some(encode_flock_vv(&FlockVersionVector::new())?))
+                    };
+                }
+                let entry_count = parsed.entries.len();
+                let cached_entries = if entry_count <= 2048 {
+                    let mut out = Vec::with_capacity(entry_count);
+                    for (k, rec) in &parsed.entries {
+                        let (peer, hlc) = parse_flock_clock(&rec.c)?;
+                        out.push((
+                            k.clone(),
+                            crate::flock_sync_cache::CachedFlockRegister::from_record(
+                                rec.clone(),
+                                peer,
+                                hlc,
+                            ),
+                        ));
+                    }
+                    Some(out)
+                } else {
+                    None
+                };
+                let (ns_tx_before, room_tx_before) =
+                    self.probe_flock_room_tx(workspace_id, &key)?;
+                let (req, delta_vv, compact_len) =
+                    build_flock_import_request(&workspace_id.0, &key, parsed)?;
+                let should_compact = entry_count >= 32 || compact_len >= 128 * 1024;
+                let res = self.engine().execute(req).map_err(map_v2_err)?;
+                if let RpcResult::Ack {
+                    tx_id: ns_tx_after,
+                    room_tx_id: room_tx_after,
+                    ..
+                } = res
+                {
+                    self.flock_sync_cache.record_import(
+                        &workspace_id.0,
+                        &key,
+                        ns_tx_before,
+                        room_tx_before,
+                        ns_tx_after,
+                        room_tx_after,
+                        &delta_vv,
+                        cached_entries,
+                    );
+                }
+                if should_compact {
+                    lody_telemetry::ResultObserveExt::log_warn_if_err(
+                        self.engine().execute(ClientRequest::CompactRoom {
+                            namespace: workspace_id.0.clone(),
+                            room: key.clone(),
+                            writer: None,
+                        }),
+                        "engine.compact_large_flock_import",
+                    );
+                }
+                if merge_with_have {
+                    let mut acc = decode_flock_vv(have_version).unwrap_or_default();
+                    for (peer, hlc) in delta_vv {
+                        merge_hlc_into_vv(&mut acc, peer, hlc);
+                    }
+                    Ok(Some(encode_flock_vv(&acc)?))
+                } else {
+                    Ok(Some(encode_flock_vv(&delta_vv)?))
+                }
+            }
+            (
+                DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. },
+                DataPlaneDelta::FlockBinary { data_base64 },
+            ) => {
+                let bytes = STANDARD.decode(&data_base64).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::InvalidInput,
+                        format!("invalid flock-binary base64: {e}"),
+                    )
+                })?;
+                let is_snapshot = bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK");
+                let is_delta = bytes.starts_with(b"FLKD");
+                if !is_snapshot && !is_delta {
+                    return Err(PortError::new(
+                        PortErrorKind::InvalidInput,
+                        "invalid flock-binary payload header",
+                    ));
+                }
+
+                // Extract delta version vector (and small delta entries) before dropping `bytes`
+                // so `bytes` and `ImportRoomState` do not coexist in RAM and we never call
+                // `load_flock_replica` after import.
+                let mut delta_vv = FlockVersionVector::new();
+                let mut has_vv = false;
+                let mut cached_entries = None;
+                let mut reduced = None;
+                if is_snapshot {
+                    self.flock_sync_cache.detach_watcher(&workspace_id.0, &key);
+                    let compare = matches!(room, DataPlaneRoom::Meta)
+                        && bytes.starts_with(b"FLK2")
+                        && bytes.len() >= 256 * 1024
+                        && self.probe_flock_room_tx(workspace_id, &key)?.1 != TxId::ZERO;
+                    if let Ok(mut flock) = Flock::from_file(bytes.into(), "import-vv".to_string()) {
+                        flock.set_read_cache_budget_bytes(0);
+                        for (peer, hlc) in flock.version() {
+                            merge_hlc_into_vv(&mut delta_vv, peer, hlc);
+                        }
+                        has_vv = true;
+                        if compare {
+                            reduced = self.reduce_meta_snapshot(workspace_id, &mut flock)?;
+                        }
+                    }
+                } else {
+                    if let Ok(report) = ChangeReport::from_compact_delta(&bytes)
+                        && !report.entries.is_empty()
+                    {
+                        has_vv = true;
+                        for entry in &report.entries {
+                            merge_hlc_into_vv(
+                                &mut delta_vv,
+                                entry.value.clock.peer_id.clone(),
+                                entry.value.clock.hlc,
+                            );
+                        }
+                        if report.entries.len() <= 2048 {
+                            let bundle = report.to_export_bundle();
+                            let mut out = Vec::with_capacity(bundle.entries.len());
+                            let mut all_ok = true;
+                            for (k, rec) in bundle.entries {
+                                if let Ok((peer, hlc)) = parse_flock_clock(&rec.c) {
+                                    out.push((
+                                        k,
+                                        crate::flock_sync_cache::CachedFlockRegister::from_record(
+                                            rec, peer, hlc,
+                                        ),
+                                    ));
+                                } else {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                            if all_ok {
+                                cached_entries = Some(out);
+                            }
+                        }
+                    }
+                    drop(bytes);
+                }
+
+                let (ns_tx_before, room_tx_before) =
+                    self.probe_flock_room_tx(workspace_id, &key)?;
+                let req = if let Some((_, bundle)) = reduced.filter(|(tx, _)| *tx == room_tx_before)
+                {
+                    if bundle.entries.is_empty() {
+                        if merge_with_have {
+                            let mut acc = decode_flock_vv(have_version).unwrap_or_default();
+                            for (peer, hlc) in delta_vv {
+                                merge_hlc_into_vv(&mut acc, peer, hlc);
+                            }
+                            return Ok(Some(encode_flock_vv(&acc)?));
+                        }
+                        return Ok(Some(encode_flock_vv(&delta_vv)?));
+                    }
+                    build_flock_import_request(&workspace_id.0, &key, bundle)?.0
+                } else {
+                    let (snapshot_b64, updates_b64) = if is_snapshot {
+                        (Some(data_base64), Vec::new())
+                    } else {
+                        (None, vec![data_base64])
+                    };
+                    ClientRequest::ImportRoomState {
+                        namespace: workspace_id.0.clone(),
+                        room: key.clone(),
+                        snapshot_b64,
+                        updates_b64,
+                        enqueue_outbox: true,
+                        writer: None,
+                    }
+                };
+                let res = self.engine().execute(req).map_err(map_v2_err)?;
+                if has_vv
+                    && let RpcResult::Ack {
+                        tx_id: ns_tx_after,
+                        room_tx_id: room_tx_after,
+                        ..
+                    } = res
+                {
+                    self.flock_sync_cache.record_import(
+                        &workspace_id.0,
+                        &key,
+                        ns_tx_before,
+                        room_tx_before,
+                        ns_tx_after,
+                        room_tx_after,
+                        &delta_vv,
+                        cached_entries,
+                    );
+                }
+                if merge_with_have {
+                    if !has_vv {
+                        return Ok(have_version.map(str::to_string));
+                    }
+                    let mut acc = decode_flock_vv(have_version).unwrap_or_default();
+                    for (peer, hlc) in delta_vv {
+                        merge_hlc_into_vv(&mut acc, peer, hlc);
+                    }
+                    Ok(Some(encode_flock_vv(&acc)?))
+                } else {
+                    Ok(Some(encode_flock_vv(&delta_vv)?))
+                }
+            }
+            _ => Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "data-plane payload kind does not match room scope",
+            )),
+        }
     }
 }
 
 impl DataPlaneSyncPort for LoroEngineHub {
     fn set_push_sink(&self, sink: std::sync::Arc<dyn DataPlanePushSink>) {
         LoroEngineHub::set_push_sink(self, sink);
+    }
+
+    fn clear_push_sink(&self) {
+        LoroEngineHub::clear_push_sink(self);
+    }
+
+    fn stream_room_delta_wire_chunks(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        max_chunk_bytes: usize,
+        on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
+    ) -> PortResult<WireChunkExportOutcome> {
+        match room {
+            DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. } => {
+                let key = room_key_for(room);
+                self.ensure_room(workspace_id, &key, BTreeMap::new())?;
+                let have_vv = decode_flock_vv(have_version);
+                let (_, current_tx) = self.probe_flock_room_tx(workspace_id, &key)?;
+                if let Some(hit) = self.flock_sync_cache.try_stream_wire_chunks(
+                    &workspace_id.0,
+                    &key,
+                    current_tx,
+                    have_vv.as_ref(),
+                    max_chunk_bytes,
+                    on_chunk,
+                ) {
+                    self.flock_sync_cache
+                        .ensure_watcher(self.engine(), &workspace_id.0, &key);
+                    return hit;
+                }
+                // Serialize only the transient `FlockExportRaw` + Base64 decode phase;
+                // never hold `cold_export_lock` across `on_chunk` network backpressure so
+                // a slow or offline workspace cannot block another workspace's cold export.
+                let (snap_tx, mut replica) = {
+                    let _cold_guard = self.cold_export_lock.lock();
+                    self.load_flock_replica(workspace_id, &key)?
+                };
+                let server_vv = replica.version();
+                let server_version = encode_flock_vv(&server_vv)?;
+                let chunk_count = stream_flock_replica_to_json_chunks(
+                    &mut replica,
+                    have_vv.as_ref(),
+                    max_chunk_bytes,
+                    on_chunk,
+                )?;
+                drop(replica);
+                self.flock_sync_cache.seed_room(
+                    &workspace_id.0,
+                    &key,
+                    snap_tx,
+                    server_vv,
+                    server_version.clone(),
+                );
+                self.flock_sync_cache
+                    .ensure_watcher(self.engine(), &workspace_id.0, &key);
+                Ok(WireChunkExportOutcome::Streamed {
+                    server_version: Some(server_version),
+                    chunk_count,
+                })
+            }
+            DataPlaneRoom::Doc { .. } | DataPlaneRoom::RoostStream { .. } => {
+                Ok(WireChunkExportOutcome::Unsupported)
+            }
+        }
     }
 
     fn export_room_delta(
@@ -673,20 +1115,55 @@ impl DataPlaneSyncPort for LoroEngineHub {
                 "export_room_delta does not support roost-stream rooms",
             )),
             DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. } => {
-                let mut replica = self.load_flock_replica(workspace_id, &key)?;
-                let server_vv = replica.version();
-                let server_version = Some(encode_flock_vv(&server_vv)?);
+                self.ensure_room(workspace_id, &key, BTreeMap::new())?;
                 let have_vv = decode_flock_vv(have_version);
-                let bundle = replica.export_json(have_vv.as_ref(), None, None);
+                let (_, current_tx) = self.probe_flock_room_tx(workspace_id, &key)?;
+                if let Some(hit) = self.flock_sync_cache.try_export_delta(
+                    &workspace_id.0,
+                    &key,
+                    current_tx,
+                    have_vv.as_ref(),
+                ) {
+                    self.flock_sync_cache
+                        .ensure_watcher(self.engine(), &workspace_id.0, &key);
+                    return hit;
+                }
+                let (snap_tx, mut replica) = {
+                    let _cold_guard = self.cold_export_lock.lock();
+                    self.load_flock_replica(workspace_id, &key)?
+                };
+                let server_vv = replica.version();
+                let server_version = encode_flock_vv(&server_vv)?;
+                let exported = replica.export_json_with_report(have_vv.as_ref(), None, None);
+                drop(replica);
+                if !exported.report.is_empty() {
+                    return Err(PortError::new(
+                        PortErrorKind::Internal,
+                        format!(
+                            "flock export_json skipped {} entries during export",
+                            exported.report.skipped.len()
+                        ),
+                    ));
+                }
+                let bundle = exported.bundle;
+                self.flock_sync_cache.seed_room(
+                    &workspace_id.0,
+                    &key,
+                    snap_tx,
+                    server_vv,
+                    server_version.clone(),
+                );
+                self.flock_sync_cache
+                    .ensure_watcher(self.engine(), &workspace_id.0, &key);
                 let payload = if bundle.entries.is_empty() {
                     None
                 } else {
-                    let value = serde_json::to_value(&bundle)
+                    let value = serde_json::to_value(bundle)
                         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
                     Some(DataPlaneDelta::FlockJson { bundle: value })
                 };
                 Ok(DataPlaneSyncResult {
-                    server_version,
+                    server_version: Some(server_version),
                     payload,
                 })
             }
@@ -699,100 +1176,17 @@ impl DataPlaneSyncPort for LoroEngineHub {
         room: &DataPlaneRoom,
         payload: DataPlaneDelta,
     ) -> PortResult<Option<String>> {
-        if matches!(room, DataPlaneRoom::RoostStream { .. }) {
-            return Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "import_room_delta does not support roost-stream rooms",
-            ));
-        }
-        let key = room_key_for(room);
-        self.ensure_room(workspace_id, &key, BTreeMap::new())?;
-        match (room, payload) {
-            (DataPlaneRoom::Doc { .. }, DataPlaneDelta::DocUpdate { data_base64 }) => {
-                drop(
-                    self.engine()
-                        .execute(ClientRequest::LoroImportRaw {
-                            namespace: workspace_id.0.clone(),
-                            room: key.clone(),
-                            bytes_b64: data_base64,
-                            writer: None,
-                        })
-                        .map_err(map_v2_err)?,
-                );
-                let (_, version) = self.doc_version(workspace_id, &key)?;
-                Ok(Some(STANDARD.encode(version.encode())))
-            }
-            (
-                DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. },
-                DataPlaneDelta::FlockJson { bundle },
-            ) => {
-                let parsed: ExportBundle = serde_json::from_value(bundle).map_err(|e| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        format!("invalid flock-json bundle: {e}"),
-                    )
-                })?;
-                if parsed.entries.is_empty() {
-                    return Ok(Some(encode_flock_vv(&FlockVersionVector::new())?));
-                }
-                let entry_count = parsed.entries.len();
-                let (req, delta_vv, compact_len) =
-                    build_flock_import_request(&workspace_id.0, &key, parsed)?;
-                let should_compact = entry_count >= 32 || compact_len >= 128 * 1024;
-                drop(self.engine().execute(req).map_err(map_v2_err)?);
-                if should_compact {
-                    lody_telemetry::ResultObserveExt::log_warn_if_err(
-                        self.engine().execute(ClientRequest::CompactRoom {
-                            namespace: workspace_id.0.clone(),
-                            room: key.clone(),
-                            writer: None,
-                        }),
-                        "engine.compact_large_flock_import",
-                    );
-                }
-                Ok(Some(encode_flock_vv(&delta_vv)?))
-            }
-            (
-                DataPlaneRoom::Meta | DataPlaneRoom::FlockDoc { .. },
-                DataPlaneDelta::FlockBinary { data_base64 },
-            ) => {
-                let bytes = STANDARD.decode(&data_base64).map_err(|e| {
-                    PortError::new(
-                        PortErrorKind::InvalidInput,
-                        format!("invalid flock-binary base64: {e}"),
-                    )
-                })?;
-                let (snapshot_b64, updates_b64) =
-                    if bytes.starts_with(b"FLK2") || bytes.starts_with(b"FLOK") {
-                        (Some(data_base64), Vec::new())
-                    } else if bytes.starts_with(b"FLKD") {
-                        (None, vec![data_base64])
-                    } else {
-                        return Err(PortError::new(
-                            PortErrorKind::InvalidInput,
-                            "invalid flock-binary payload header",
-                        ));
-                    };
-                drop(
-                    self.engine()
-                        .execute(ClientRequest::ImportRoomState {
-                            namespace: workspace_id.0.clone(),
-                            room: key.clone(),
-                            snapshot_b64,
-                            updates_b64,
-                            enqueue_outbox: true,
-                            writer: None,
-                        })
-                        .map_err(map_v2_err)?,
-                );
-                let mut replica = self.load_flock_replica(workspace_id, &key)?;
-                Ok(Some(encode_flock_vv(&replica.version())?))
-            }
-            _ => Err(PortError::new(
-                PortErrorKind::InvalidInput,
-                "data-plane payload kind does not match room scope",
-            )),
-        }
+        self.import_room_delta_inner(workspace_id, room, None, false, payload)
+    }
+
+    fn import_room_delta_and_merge_version(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &DataPlaneRoom,
+        have_version: Option<&str>,
+        payload: DataPlaneDelta,
+    ) -> PortResult<Option<String>> {
+        self.import_room_delta_inner(workspace_id, room, have_version, true, payload)
     }
 
     fn merge_imported_delta_versions(
@@ -1042,6 +1436,29 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .filter(Value::is_array)
             .unwrap_or_else(|| json!([]));
 
+        let encrypted = matches!(
+            self.workspace_security_mode(workspace_id),
+            WorkspaceSecurityMode::Encrypted { .. }
+        );
+        let active = self.active_v3_contexts.lock();
+        let snapshot = active
+            .get(&(workspace_id.clone(), registration.machine_id.clone()))
+            .and_then(std::sync::Weak::upgrade)
+            .filter(|_| encrypted);
+        let mut protocol_capabilities = match snapshot.as_ref() {
+            Some(ctx) => e2ee_capabilities(&ctx.0, ctx.1),
+            None if encrypted => encrypted_machine_protocol_capabilities(),
+            None => default_machine_protocol_capabilities(),
+        };
+        if !encrypted
+            && self
+                .managed_daemon_updates
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.hosts_any_encrypted_workspace()
+        {
+            protocol_capabilities["managedDaemonUpdates"] = json!(1);
+        }
+
         let mut fields: Vec<(&str, Value)> = vec![
             ("id", json!(registration.machine_id)),
             ("ownerUserId", json!(registration.owner_user_id)),
@@ -1049,11 +1466,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
             ("cliVersion", json!(registration.cli_version)),
             ("os", json!(registration.os)),
             ("sessions", existing_sessions),
-            (
-                "protocolCapabilities",
-                default_machine_protocol_capabilities(),
-            ),
+            ("protocolCapabilities", protocol_capabilities),
         ];
+        if let Some(context) = snapshot {
+            fields.push(("codeCollabV3E2eeContext", json!(&context.0)));
+        }
         if existing_name.is_none() {
             fields.push(("name", json!(registration.machine_name)));
         }
@@ -1078,6 +1495,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
             writer: None,
         })?);
 
+        drop(active);
         self.ensure_room(
             workspace_id,
             &RoomKey::doc(machine_room_id),
@@ -1150,13 +1568,17 @@ impl DataPlaneSyncPort for LoroEngineHub {
         self.control_agents_with_capabilities(workspace_id, operation, published_capabilities)
     }
 
+    fn ensure_machine_agent_store_migrated(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
+        self.ensure_encrypted_agent_store_migrated(workspace_id)
+    }
+
     fn read_provider_config(
         &self,
         ws: &WorkspaceId,
         mid: &str,
         id: &str,
     ) -> PortResult<Option<Value>> {
-        if mid != self.machine_id().0 || !self.is_ordinary_workspace(ws) {
+        if mid != self.machine_id().0 || !self.can_use_agent_store(ws) {
             return Ok(None);
         }
         Ok(self.owner_read(ws, id, true)?.flatten())
@@ -1169,11 +1591,25 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Option<Vec<Value>>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.can_use_agent_store(workspace_id)
         {
             return self.owner_list_agent_configs(workspace_id);
         }
         Ok(None)
+    }
+
+    fn read_private_machine_provider_setup_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.is_ordinary_workspace(workspace_id)
+        {
+            return self.owner_list_provider_setup_configs(workspace_id);
+        }
+        Ok(Vec::new())
     }
 
     fn read_unmigrated_private_machine_agent_configs(
@@ -1199,6 +1635,9 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let is_ordinary = self.is_ordinary_workspace(workspace_id);
         if !is_ordinary && self.workspace_e2ee_state(workspace_id).is_none() {
             return Ok(None);
+        }
+        if !is_ordinary && machine_id == self.machine_id().0 {
+            return self.read_encrypted_own_agent_config(workspace_id, config_id);
         }
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
@@ -1269,6 +1708,15 @@ impl DataPlaneSyncPort for LoroEngineHub {
         let room = RoomKey::flock(format!("{}:mf:{machine_id}", workspace_id.0));
         self.update_acp_rows(workspace_id, &room, || {
             let (tx, previous) = self.read_acp_capability_row(workspace_id, &room, config_id)?;
+            // An empty catalog from the same launch is a failed read (network blip, auth
+            // lag), not the agent's real catalog: keep the usable row and write nothing.
+            if let Some(previous) = &previous
+                && previous.get("sourceVersion") == entry.get("sourceVersion")
+                && lody_ports::is_empty_acp_capability_catalog(entry)
+                && !lody_ports::is_empty_acp_capability_catalog(previous)
+            {
+                return Ok((tx, Vec::new()));
+            }
             let mut next = entry.clone();
             if let Some(previous) = previous
                 && next.get("authMethods").is_none()
@@ -1424,12 +1872,96 @@ impl DataPlaneSyncPort for LoroEngineHub {
         crate::session_loro::rpc_turn_state(self, workspace_id, session_id, turn_id)
     }
 
+    fn interrupt_queued_turn(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_turn_id: &str,
+        assistant_turn_id: &str,
+        previous_request_id: Option<&str>,
+        request_id: &str,
+    ) -> PortResult<bool> {
+        crate::session_loro::interrupt_queued_turn(
+            self,
+            workspace_id,
+            session_id,
+            user_turn_id,
+            assistant_turn_id,
+            previous_request_id,
+            request_id,
+        )
+    }
+
     fn read_loro_session_control(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
     ) -> PortResult<lody_ports::LoroSessionControlSnapshot> {
         crate::session_loro::read_loro_session_control(self, workspace_id, session_id)
+    }
+
+    fn read_external_history_cursor(&self, ws: &WorkspaceId, sid: &str) -> PortResult<Value> {
+        crate::session_loro::external_history::read_cursor(self, ws, sid)
+    }
+
+    fn compare_and_update_diff_stats(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        expected: &serde_json::Map<String, Value>,
+        fields: &BTreeMap<String, Value>,
+    ) -> PortResult<bool> {
+        if fields.is_empty()
+            || fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "projectRun" | "diffStats"))
+        {
+            return Ok(false);
+        }
+        let room = RoomKey::meta();
+        let room_id = format!("session-{session_id}");
+        // Capture a version before re-reading existence and all owner fields. Any
+        // interleaving mutation invalidates the whole batch, including member diffs.
+        let RpcResult::FlockValue { room_tx_id, .. } = self.execute(ClientRequest::FlockGet {
+            namespace: workspace_id.0.clone(),
+            room: room.clone(),
+            key: flock_key(&["e", &room_id]),
+        })?
+        else {
+            return Err(PortError::new(
+                PortErrorKind::Internal,
+                "unexpected Meta Flock read result",
+            ));
+        };
+        if self
+            .read_session_meta_fields_map(workspace_id, session_id)?
+            .as_ref()
+            != Some(expected)
+        {
+            return Ok(false);
+        }
+        let ops = fields
+            .iter()
+            .map(|(key, value)| {
+                Ok(FlockOp::Put {
+                    key: flock_key(&["m", &room_id, key]),
+                    value: value_to_wire(value)?,
+                })
+            })
+            .collect::<PortResult<Vec<_>>>()?;
+        match self.execute(ClientRequest::FlockBatch {
+            namespace: workspace_id.0.clone(),
+            room,
+            ops,
+            precondition: Some(WritePrecondition::Cas {
+                expected_room_tx_id: room_tx_id,
+            }),
+            writer: None,
+        }) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind == PortErrorKind::Conflict => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     fn update_loro_session_meta_fields(
@@ -1570,6 +2102,41 @@ impl DataPlaneSyncPort for LoroEngineHub {
             session_id,
             turn_id,
         )
+    }
+
+    /// Try a single live scan. False means the caller must discard every
+    /// provisional row and switch to an immutable snapshot.
+    fn try_visit_live_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<bool> {
+        match crate::session_loro::visit_active_sessions_once(self, workspace_id, visit) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind == PortErrorKind::Unavailable => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn visit_workspace_session_meta_fields(
+        &self,
+        workspace_id: &WorkspaceId,
+        visit: &mut dyn FnMut(&str, &serde_json::Map<String, Value>),
+    ) -> PortResult<()> {
+        if !self.has_namespace_loaded_or_on_disk(workspace_id) {
+            return Ok(());
+        }
+        let snapshot = {
+            let _guard = self.cold_export_lock.lock();
+            self.read_flock_replica(workspace_id, &RoomKey::meta())
+        };
+        match snapshot {
+            Ok((_, mut flock)) => {
+                crate::session_read::visit_session_meta_snapshot(&mut flock, visit)
+            }
+            Err(e) if e.kind == PortErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn list_workspace_session_meta_fields(
@@ -1939,12 +2506,120 @@ impl DataPlaneSyncPort for LoroEngineHub {
             request,
         )
     }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+        crate::session_loro::scan_machine_session_lifecycle(self, workspace_id, machine_id)
+            .map(Some)
+    }
+
+    fn list_diff_children(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        owner: &str,
+    ) -> PortResult<Option<Vec<lody_ports::SessionId>>> {
+        crate::session_loro::list_diff_children(self, workspace_id, machine_id, owner).map(Some)
+    }
+
+    fn list_machine_pr_poll_sessions(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Option<Vec<lody_ports::MachinePrPollSessionMeta>>> {
+        crate::session_loro::list_machine_pr_poll_sessions(self, workspace_id, machine_id).map(Some)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lody_ports::MachineId;
+
+    #[test]
+    fn meta_snapshot_replay_checks_each_key_and_preserves_tombstones_and_local_writes() {
+        let hub = LoroEngineHub::in_memory(MachineId("writer".into()));
+        let ws = WorkspaceId("replay".into());
+        let room = RoomKey::meta();
+        let mut remote = Flock::create(FormatConfig::v1(), "server").unwrap();
+        let mut rng = 83u64;
+        for i in 0..1024 {
+            let payload: String = (0..512)
+                .map(|_| {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (b'a' + ((rng >> 32) % 26) as u8) as char
+                })
+                .collect();
+            remote
+                .put(
+                    vec![json!("m"), json!(format!("session-{i}")), json!("title")],
+                    json!(payload),
+                    Some(10_000 + i),
+                )
+                .unwrap();
+        }
+        let apply = |remote: &mut Flock| {
+            let bytes = remote.export_file_v2_bytes().unwrap();
+            assert!(bytes.len() > 256 * 1024);
+            hub.import_room_delta_and_merge_version(
+                &ws,
+                &DataPlaneRoom::Meta,
+                None,
+                DataPlaneDelta::FlockBinary {
+                    data_base64: STANDARD.encode(bytes),
+                },
+            )
+            .unwrap()
+        };
+        apply(&mut remote);
+        let before = hub.probe_flock_room_tx(&ws, &room).unwrap();
+        assert!(
+            hub.reduce_meta_snapshot(&ws, &mut remote)
+                .unwrap()
+                .unwrap()
+                .1
+                .entries
+                .is_empty()
+        );
+        apply(&mut remote);
+        assert_eq!(before, hub.probe_flock_room_tx(&ws, &room).unwrap());
+        hub.flock_put(&ws, &room, &["m", "session-5", "title"], &json!("local"))
+            .unwrap();
+        remote
+            .delete(
+                vec![json!("m"), json!("session-7"), json!("title")],
+                Some(30000),
+            )
+            .unwrap();
+        remote
+            .put(
+                vec![json!("m"), json!("session-8"), json!("title")],
+                json!("remote"),
+                Some(30001),
+            )
+            .unwrap();
+        assert_eq!(
+            hub.reduce_meta_snapshot(&ws, &mut remote)
+                .unwrap()
+                .unwrap()
+                .1
+                .entries
+                .len(),
+            2
+        );
+        let version = apply(&mut remote);
+        let read = |id: &str| {
+            hub.flock_get_optional(&ws, &room, &["m", id, "title"])
+                .unwrap()
+        };
+        assert_eq!(read("session-5"), Some(json!("local")));
+        assert_eq!(read("session-7"), None);
+        assert_eq!(read("session-8"), Some(json!("remote")));
+        assert_eq!(version, apply(&mut remote));
+    }
 
     #[test]
     fn build_flock_import_request_uses_compact_delta_without_snapshot() {
@@ -2029,38 +2704,32 @@ mod tests {
             .expect("some version");
         let merged = decode_flock_vv(Some(&merged_str)).expect("decode merged");
         assert_eq!(merged.len(), 3);
-        assert_eq!(
-            merged
-                .get("peer-a")
-                .map(|h| (h.physical_time, h.logical_counter)),
-            Some((1_000, 1))
-        );
-        assert_eq!(
-            merged
-                .get("peer-b")
-                .map(|h| (h.physical_time, h.logical_counter)),
-            Some((2_000, 0))
-        );
-        assert_eq!(
-            merged
-                .get("peer-existing")
-                .map(|h| (h.physical_time, h.logical_counter)),
-            Some((5_000, 2))
-        );
+        let hlc_pair = |k: &str| merged.get(k).map(|h| (h.physical_time, h.logical_counter));
+        assert_eq!(hlc_pair("peer-a"), Some((1_000, 1)));
+        assert_eq!(hlc_pair("peer-b"), Some((2_000, 0)));
+        assert_eq!(hlc_pair("peer-existing"), Some((5_000, 2)));
         let _ = room;
     }
 
     #[test]
     fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
+        assert_eq!(caps["sessionAgentSwitch"], 1);
+        // Settings disables every key and form sign-in without this.
+        assert_eq!(caps["acpAuthenticationInteractions"], 2);
+        assert_eq!(caps["sessionTitleRegeneration"], 1);
+        assert_eq!(caps["codeCollabOnDemandQueries"], 1);
+        assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
         assert_eq!(
-            caps.get("sessionAgentSwitch").and_then(Value::as_i64),
-            Some(1)
+            encrypted_machine_protocol_capabilities()["e2eeSessionEditAndResend"],
+            1
         );
-        // Desktop offers on-demand title regeneration only when this is >= 1.
-        assert_eq!(
-            caps.get("sessionTitleRegeneration").and_then(Value::as_i64),
-            Some(1)
-        );
+        // Never advertise capabilities that the Rust daemon does not serve.
+        assert_eq!(caps["machineIdentityRestore"], 1);
+        assert_eq!(caps.get("managedDaemonUpdates"), None);
+        assert_eq!(caps["projectRepositoryMembers"], 1);
+        assert_eq!(caps["bugReportClientLog"], 1);
+        assert_eq!(caps["piExtensions"], 1);
+        assert_eq!(caps["localProjectHistoryProvider"], 1);
     }
 }

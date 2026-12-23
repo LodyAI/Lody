@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next';
-import { Link2 } from 'lucide-react';
+import { GitCommitHorizontal, Link2, Lock, Tag } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
-import type { ProjectSkillScope } from '@lody/shared';
+import type { ProjectSkillLockfileMeta, ProjectSkillScope } from '@lody/shared';
 import { Badge } from '@lody/ui/badge';
 
 /* Shared skill badges used by the desktop Skills tab, the mobile sheet, the `$`
@@ -74,6 +74,47 @@ export function SkillSymlinkBadge({
   return (
     <Badge className={className} title={title} icon={<Link2 size="100%" />}>
       {t('workspace.projects.skills.symlink', 'Symlink')}
+    </Badge>
+  );
+}
+
+export function SkillLockfileBadge({ className }: { size?: SkillBadgeSize; className?: string }) {
+  const { t } = useTranslation();
+  return (
+    <Badge
+      className={className}
+      title={t('workspace.projects.skills.lockfileBadgeTitle', 'Declared in skills-lock.json')}
+      icon={<Lock size="100%" />}
+    >
+      {t('workspace.projects.skills.lockfileBadge', 'Lockfile')}
+    </Badge>
+  );
+}
+
+export function SkillLockRefBadge({
+  lockfile,
+  className,
+}: {
+  lockfile: ProjectSkillLockfileMeta;
+  size?: SkillBadgeSize;
+  className?: string;
+}) {
+  const shortCommit = lockfile.commit ? lockfile.commit.slice(0, 7) : undefined;
+  const label = lockfile.ref ?? shortCommit;
+  if (!label) {
+    return null;
+  }
+  const title =
+    lockfile.ref && shortCommit
+      ? `${lockfile.ref} (${shortCommit})`
+      : (lockfile.commit ?? lockfile.ref);
+  return (
+    <Badge
+      className={className}
+      title={title}
+      icon={lockfile.ref ? <Tag size="100%" /> : <GitCommitHorizontal size="100%" />}
+    >
+      <span {...stylex.props(styles.version)}>{label}</span>
     </Badge>
   );
 }

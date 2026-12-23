@@ -1,3 +1,5 @@
+import { cliStreamsHost } from '@/utils/streams-attribution';
+import { createStreamsAttribution } from '@lody/shared/streams-attribution';
 import {
   PromptSuggestionStore,
   toPromptSuggestionStreamUrl,
@@ -52,18 +54,23 @@ export class CliPromptSuggestions {
     }
     if (this.transport) return;
     const adaptor = EphemeralStoreAdaptor(this.state.store);
+    const presenceUrl = getLoroStreamsPresenceBaseUrl(
+      options.streamsBaseUrl,
+      undefined,
+      options.shardHostSuffix
+    );
     const transport = new EphemeralStreamCrdt({
       streamUrl: toPromptSuggestionStreamUrl(
         createLoroStreamUrl({
           bucketId: LORO_STREAMS_BUCKET_ID,
           streamId: getLoroMetaStreamId(this.workspaceId),
-          baseUrl: getLoroStreamsPresenceBaseUrl(
-            options.streamsBaseUrl,
-            undefined,
-            options.shardHostSuffix
-          ),
+          baseUrl: presenceUrl,
         })
       ),
+      fetch: createStreamsAttribution(cliStreamsHost, {
+        target: presenceUrl,
+        wsTarget: options.streamsBaseUrl,
+      }).fetch,
       auth: options.auth,
       ...loroStreamsWebSocketOptions(
         resolveCliLoroStreamsWebSocketEnabled(

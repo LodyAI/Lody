@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildAssistantTurnTimingRows,
+  formatAssistantTurnOutputTpsNumber,
   LIVE_SYNC_SETTLE_MS,
+  MIN_TURN_TPS_DURATION_MS,
+  resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
   TURN_SILENCE_NOTICE_MS,
@@ -114,5 +117,33 @@ describe('resolveTurnSilenceMs', () => {
     expect(resolveTurnSilenceMs({ kind: 'awaitingUser' })).toBeNull();
     expect(resolveTurnSilenceMs({ kind: 'offline' })).toBeNull();
     expect(resolveTurnSilenceMs({ kind: 'noUpdateYet' })).toBeNull();
+  });
+});
+
+describe('assistant turn output TPS', () => {
+  it('computes average output + reasoning tokens per second and rejects zero-output or sub-second turns', () => {
+    expect(
+      resolveAssistantTurnOutputTps({ outputTokens: 8_640, reasoningOutputTokens: 2_112 }, 72_000)
+    ).toBeCloseTo(149.3333, 3);
+    expect(
+      resolveAssistantTurnOutputTps(
+        { outputTokens: 500, reasoningOutputTokens: 0 },
+        MIN_TURN_TPS_DURATION_MS - 1
+      )
+    ).toBeNull();
+    expect(
+      resolveAssistantTurnOutputTps({ outputTokens: 0, reasoningOutputTokens: 0 }, 10_000)
+    ).toBeNull();
+    expect(
+      resolveAssistantTurnOutputTps({ outputTokens: 500, reasoningOutputTokens: 0 }, null)
+    ).toBeNull();
+  });
+
+  it('formats locale-aware rates with a <0.1 floor and no decimals at 1,000+', () => {
+    expect(formatAssistantTurnOutputTpsNumber(0.04, 'en')).toBe('<0.1');
+    expect(formatAssistantTurnOutputTpsNumber(0.04, 'fr')).toBe('<0,1');
+    expect(formatAssistantTurnOutputTpsNumber(149.33, 'en')).toBe('149.3');
+    expect(formatAssistantTurnOutputTpsNumber(50, 'zh-CN')).toBe('50');
+    expect(formatAssistantTurnOutputTpsNumber(1250.4, 'en')).toBe('1,250');
   });
 });

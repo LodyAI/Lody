@@ -323,7 +323,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                     },
                 })
             }
-            SorbetControlCommand::HostSettingsUpdate { patch } => {
+            SorbetControlCommand::HostSettingsUpdate { patch, .. } => {
                 Ok(SorbetControlResult::HostSettingsUpdate {
                     settings: SorbetHostSettings {
                         sandbox_mode: patch.sandbox_mode,
@@ -332,6 +332,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                         approval_reviewer: patch.approval_reviewer.flatten(),
                         default_child_model: patch.default_child_model.flatten(),
                         harness_feedback: patch.harness_feedback,
+                        ..Default::default()
                     },
                 })
             }
@@ -924,9 +925,9 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
     }
     collect_bytes_recursive(&h.data_dir, b"sk-sim-unsealed-secret-42");
 
-    // 4. All 10 E2EE_LOCAL_ONLY_METHODS fail closed with Forbidden without touching SorbetControlPort!
+    // 4. All E2EE_LOCAL_ONLY_METHODS fail closed with Forbidden without touching SorbetControlPort!
     let count_before_neg = h.sorbet.recorded_commands().len();
-    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 10);
+    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
     for local_method in E2EE_LOCAL_ONLY_METHODS {
         let m = local_method.as_str();
         let params = json!({ "sessionId": "s-1" });
@@ -1187,7 +1188,7 @@ async fn lody_client_session_mq_declares_movable_list_interoperably() {
             server_profile: common::test_profile(),
             base_data_dir: data_dir.to_path_buf(),
             initial_workspace_id: None,
-            read_only_offline: true,
+            read_only_offline: false,
         };
         (runtime, cfg)
     };
@@ -1677,7 +1678,7 @@ async fn lody_client_ts_write_then_rust_repeat_create_and_first_send_preserve_mq
             server_profile: common::test_profile(),
             base_data_dir: data_dir.to_path_buf(),
             initial_workspace_id: None,
-            read_only_offline: true,
+            read_only_offline: false,
         };
         (runtime, cfg)
     };
@@ -2112,7 +2113,7 @@ async fn lody_client_send_message_idempotency_preserves_order_latest_and_rejects
             server_profile: common::test_profile(),
             base_data_dir: data_dir.to_path_buf(),
             initial_workspace_id: None,
-            read_only_offline: true,
+            read_only_offline: false,
         };
         (runtime, cfg)
     };
@@ -2404,7 +2405,7 @@ async fn lody_client_ts_enqueued_mq_item_cross_end_idempotency_and_conflicts() {
         server_profile: common::test_profile(),
         base_data_dir: tmp.path().to_path_buf(),
         initial_workspace_id: None,
-        read_only_offline: true,
+        read_only_offline: false,
     };
     rt.start(cfg).await.expect("start runtime");
     let mut event_rx = rt.subscribe_events().await.expect("subscribe events");

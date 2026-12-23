@@ -1,5 +1,9 @@
 // @vitest-environment jsdom
 import { atom, createStore, Provider } from 'jotai';
+import { createHash, webcrypto } from 'node:crypto';
+import { LoroStreamsMachineRpcClient } from '@lody/loro-streams-rpc';
+import type { SessionAccessPort, SessionAccessView } from '@lody/platform';
+import type { MachineId, SessionId, WorkspaceId } from '@lody/shared';
 import { unexpectedE2eeWorkspaceOperation } from './fixtures/e2ee-workspaces';
 import {
   authorizePlaintextAttachmentUpload,
@@ -58,6 +62,7 @@ const environment = vi.hoisted(() => ({
   workspace: { id: 'local:workspace', slug: 'local' } as { id: string; slug: string } | null,
   session: undefined as unknown as MutableStore<PlatformSessionState>,
   workspaces: undefined as unknown as MutableStore<WorkspacesState>,
+  sessionAccess: undefined as SessionAccessPort | undefined,
   transportFailure: undefined as Error | undefined,
 }));
 // Only the remote I/O is replaced below. The login regression mounts the real
@@ -98,6 +103,7 @@ vi.mock('../src/providers/workspace-prompt-suggestions', () => ({
 vi.mock('@lody/loro-streams-rpc', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@lody/loro-streams-rpc')>()),
   LoroStreamsRpcResponseDispatcher: class {
+    cancelPendingForOwner() {}
     async start() {}
     async stop() {}
   },
@@ -135,14 +141,20 @@ vi.mock('@/atoms', () => ({
   currentWorkspaceSlugAtom: atom<string | null>(null),
   currentWorkspaceIdAtom: atom<string | null>(null),
 }));
-vi.mock('@/atoms/runtime', () => ({
-  authTokenAtom: atom(null),
-  runtimeAtom: atom(null),
-  workspaceRuntimeInitFailureAtom: atom(null),
-  workspaceModeAdmissionRetryAtom: atom(0),
-}));
+vi.mock('@/atoms/runtime', () => {
+  const runtimeAtom = atom(null);
+  return {
+    activeWorkspaceRuntimeAtom: runtimeAtom,
+    authTokenAtom: atom(null),
+    runtimeAtom,
+    workspaceRuntimeInitFailureAtom: atom(null),
+    workspaceModeAdmissionRetryAtom: atom(0),
+  };
+});
 vi.mock('@/atoms/doc-meta', () => ({
   sessionMetaCacheAtom: atom({}),
+  machineMetaAtomFamily: () => atom(null),
+  sessionMetaAtomFamily: () => atom(null),
   docMetaCacheReadyAtom: atom(false),
   clearDocMetaCacheAtom: atom(null, () => {}),
   docMetaSubscriptionAtom: atom(null),
@@ -154,6 +166,7 @@ vi.mock('@/atoms/presence', () => ({
   setLodyPresenceSyncStateAtom: atom(null, () => {}),
 }));
 vi.mock('@/atoms/local-probe', () => ({
+  localMachineIdAtom: atom(null),
   localAgentEnabledAtom: atom(false),
   localProbeAttemptedAtom: atom(false),
   localProbeEffectAtom: atom(null),
@@ -186,7 +199,8 @@ vi.mock('@lody/platform/react', () => ({
   usePlatform: () => ({
     identity: { session: environment.session },
     sync: { mode: environment.mode },
-    capabilities: new Set(),
+    capabilities: new Set(environment.sessionAccess ? ['teamSharing'] : []),
+    sessionAccess: environment.sessionAccess,
     e2eeWorkspaces: environment.e2eeWorkspaces,
     workspaces: { state: environment.workspaces },
   }),
@@ -205,6 +219,7 @@ vi.mock('../src/components/blocking-wait-placeholder', () => ({
 vi.mock('../src/components/chat/session-pending-sends-host', () => ({
   SessionPendingSendsHost: () => null,
 }));
+vi.mock('@/hooks/use-session-workspace-path', () => ({ useSessionWorkspacePath: () => null }));
 vi.mock('@/providers/create-workspace-runtime', () => ({ createWorkspaceRuntime: vi.fn() }));
 
 import { RuntimeProvider } from '../src/providers/runtime-provider';
@@ -271,12 +286,13 @@ describe('RuntimeProvider warm workspace preparation', () => {
     }, [owner]);
     return null;
   }
-  const render = () =>
+  const render = (children?: React.ReactNode) =>
     act(async () => {
       root.render(
         <Provider store={store}>
           <RuntimeProvider>
             <PluginOwnerProbe />
+            {children}
           </RuntimeProvider>
         </Provider>
       );
@@ -289,6 +305,7 @@ describe('RuntimeProvider warm workspace preparation', () => {
     environment.warm = true;
     environment.electron = true;
     environment.transportFailure = undefined;
+    environment.sessionAccess = undefined;
     actualRuntime = undefined;
     realRuntimeSelected = false;
     environment.mode = 'local';
@@ -395,6 +412,280 @@ describe('RuntimeProvider warm workspace preparation', () => {
     expect(prior.installations()).toEqual([]);
     expect(store.get(internalExtensionsBetaEnabledAtom)).toBe(true);
     expect(store.get(runtimeAtom)).toBe(prepared);
+  });
+
+  it('waits for the authenticated machine list before browsing, paging and reading the ordinary remote tree', async () => {
+    realRuntimeSelected = true;
+    ordinaryCloud();
+    environment.electron = false;
+    environment.cachedWorkspaceId = 'cloud-workspace';
+    store.set(currentWorkspaceIdAtom, 'cloud-workspace' as WorkspaceId);
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    vi.stubGlobal('IDBKeyRange', IDBKeyRange);
+    vi.stubGlobal('crypto', webcrypto);
+    vi.stubEnv('VITE_CONVEX_SITE_URL', 'https://api.example.test');
+    vi.stubGlobal('fetch', async () =>
+      Response.json({
+        token: 'streams-token',
+        expiresIn: 3600,
+        gatewayBaseUrl: 'https://streams.example.test',
+      })
+    );
+    const machineId = 'remote-machine' as MachineId;
+    const sessionId = 'remote-session' as SessionId;
+    const view = (generation: number): SessionAccessView => ({
+      machineId,
+      canManage: true,
+      readSharedSessionIds: [],
+      codeCollabV3StreamsContext: {
+        hostInstance: 'a'.repeat(32),
+        capabilityGeneration: generation,
+        capabilities: { codeCollabV3StreamsFiles: 1, codeCollabV3StreamsDiff: 1 },
+      },
+    });
+    const firstList = Promise.withResolvers<SessionAccessView[]>();
+    let rows = firstList.promise;
+    let changed = () => {};
+    environment.sessionAccess = {
+      list: () => rows,
+      subscribe: (_id, invalidate) => {
+        changed = invalidate;
+        return () => {
+          changed = () => {};
+        };
+      },
+      read: async () => {
+        throw new Error('no per-machine lookup');
+      },
+      set: async () => {
+        throw new Error('unexpected write');
+      },
+    };
+    const created = Promise.withResolvers<WorkspaceRuntime>();
+    vi.mocked(createWorkspaceRuntime).mockImplementation(async (deps) => {
+      actualRuntime = await actualRuntimeFactory.createWorkspaceRuntime(deps);
+      created.resolve(actualRuntime);
+      return actualRuntime;
+    });
+    const { useCodeCollabSessionFileProvider } =
+      await import('../src/hooks/use-code-collab-session-file-provider');
+    const { useFileWorkspaceTree } = await import('../src/hooks/use-code-session');
+    let provider: ReturnType<typeof useCodeCollabSessionFileProvider>['provider'] = null;
+    const states: string[] = [];
+    function Files() {
+      const result = useCodeCollabSessionFileProvider({
+        sessionId,
+        machineId,
+        workspaceId: 'cloud-workspace',
+        requestedRole: 'write',
+        acquireFileIndex: true,
+        acquireBrowseIndex: true,
+        acquireDiffIndex: false,
+      });
+      const tree = useFileWorkspaceTree(result.provider);
+      React.useLayoutEffect(() => {
+        provider = result.provider;
+        states.push(result.status);
+      });
+      return (
+        <div>
+          {result.status} {result.role} {tree.state.map((item) => item.path).join(',')}
+        </div>
+      );
+    }
+    const client = LoroStreamsMachineRpcClient.prototype;
+    const bytes = Buffer.from('page body');
+    const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}` as const;
+    const start = vi.spyOn(client, 'start').mockResolvedValue(undefined);
+    const query = vi
+      .spyOn(client, 'requestCodeCollabV3Query')
+      .mockImplementation(async ({ params }) => {
+        if (params.kind === 'dir' && params.path === '' && params.rootId === 'main') {
+          const more = params.cursor === 'page2';
+          return {
+            status: 'ok',
+            revision: 'rev',
+            nextCursor: more ? null : 'page2',
+            consistency: 'live',
+            coverage: more ? 'complete' : 'partial',
+            entries: [
+              { name: more ? 'z.txt' : 'a' + params.capabilityGeneration + '.ts', kind: 'file' },
+            ],
+          };
+        }
+        if (params.kind !== 'file' || params.path !== 'z.txt') return null;
+        return {
+          status: 'ok',
+          file: {
+            kind: 'text',
+            handle: 'body',
+            version: 'ver',
+            blockBytes: 65536,
+            rawBytes: bytes.length,
+            digest,
+            format: { encoding: 'utf8', eol: 'lf', bom: false },
+          },
+        };
+      });
+    const readStarted = Promise.withResolvers<void>();
+    const finishRead = Promise.withResolvers<void>();
+    let holdRead = false;
+    const read = vi
+      .spyOn(client, 'requestCodeCollabV3Read')
+      .mockImplementation(async ({ params }) => {
+        if (params.handle !== 'body' || params.offset !== 0) return null;
+        if (holdRead) {
+          readStarted.resolve();
+          await finishRead.promise;
+        }
+        return {
+          status: 'ok',
+          blocks: [
+            {
+              version: 'ver',
+              offset: 0,
+              rawLength: bytes.length,
+              totalBytes: bytes.length,
+              encoding: 'raw',
+              encodedLength: bytes.length,
+              blockDigest: digest,
+              data: bytes.toString('base64'),
+            },
+          ],
+          nextOffset: null,
+        };
+      });
+    try {
+      await render();
+      await act(async () => {
+        await created.promise;
+      });
+      await act(async () => {
+        store.set(authTokenAtom, 'login-token');
+      });
+      await act(async () => {
+        environment.session.set({ status: 'loading', localAccountId: 'local:user' });
+      });
+      await render(<Files />);
+      expect(container.textContent).toContain('checking');
+      const resume = () =>
+        act(async () => {
+          environment.session.set({ status: 'authenticated', user: { id: 'local:user' } });
+        });
+      await resume();
+      expect(states.every((status) => status === 'checking')).toBe(true);
+      const latestList = Promise.withResolvers<SessionAccessView[]>();
+      await act(async () => {
+        rows = latestList.promise;
+        changed();
+        firstList.resolve([view(4)]);
+      });
+      expect(states.every((status) => status === 'checking')).toBe(true);
+      await act(async () => {
+        latestList.resolve([view(1)]);
+      });
+      const current = () => provider!;
+      // Access can be ready while the root directory query is still in flight.
+      async function expectRootPage(path: string) {
+        const loaded = Promise.withResolvers<void>();
+        const unsubscribe = current().subscribeFiles!((files) => {
+          if (files.length > 0) loaded.resolve();
+        });
+        try {
+          await act(async () => loaded.promise);
+          expect(container.textContent).toContain(`ready read ${path}`);
+        } finally {
+          unsubscribe();
+        }
+      }
+      await expectRootPage('a1.ts');
+      const first = current();
+      expect(first.getDirectoryPagingState?.('.')).toMatchObject({ hasMore: true });
+      await act(async () => {
+        await first.loadMoreDirectory?.('.');
+      });
+      expect(container.textContent).toContain('a1.ts,z.txt');
+      expect(first.getDirectoryPagingState?.('.')).toMatchObject({ hasMore: false });
+      expect(
+        await first.openFile('z.txt', {
+          fullEdit: true,
+          previewSignal: new AbortController().signal,
+        })
+      ).toMatchObject({
+        status: 'ready',
+        snapshot: { kind: 'text', text: 'page body' },
+        entry: { readonly: true },
+      });
+      holdRead = true;
+      const obsolete = first.openFile('z.txt', {
+        fullEdit: true,
+        previewSignal: new AbortController().signal,
+      });
+      await readStarted.promise;
+      await act(async () => {
+        rows = Promise.resolve([view(2)]);
+        changed();
+      });
+      finishRead.resolve();
+      expect(await obsolete).toMatchObject({ status: 'unavailable' });
+      await expectRootPage('a2.ts');
+      expect(container.textContent).not.toContain('z.txt');
+      expect(await first.listFiles()).toEqual([]);
+      expect(await first.openFile('z.txt')).toMatchObject({
+        status: 'unavailable',
+        reason: 'metadata-only',
+      });
+      await act(async () => {
+        rows = Promise.reject(new Error('access unavailable'));
+        changed();
+      });
+      expect(container.textContent).toContain('error');
+      expect(provider).toBeNull();
+      await act(async () => {
+        rows = Promise.resolve([view(2)]);
+        changed();
+      });
+      await expectRootPage('a2.ts');
+      await act(async () => {
+        rows = Promise.resolve([]);
+        changed();
+      });
+      expect(container.textContent).toContain('error');
+      expect(provider).toBeNull();
+      await act(async () => {
+        rows = Promise.resolve([view(3)]);
+        changed();
+      });
+      await expectRootPage('a3.ts');
+      for (const revoked of [
+        { ...view(3), canManage: false },
+        { ...view(3), codeCollabV3StreamsContext: undefined },
+        { ...view(3), codeCollabV3StreamsContext: null },
+      ]) {
+        await act(async () => {
+          rows = Promise.resolve([revoked]);
+          changed();
+        });
+        expect(container.textContent).toContain('error');
+        expect(provider).toBeNull();
+        await act(async () => {
+          rows = Promise.resolve([view(3)]);
+          changed();
+        });
+        await expectRootPage('a3.ts');
+      }
+      await act(async () => {
+        environment.session.set({ status: 'loading' });
+      });
+      expect(provider).toBeNull();
+      await resume();
+      await expectRootPage('a3.ts');
+    } finally {
+      finishRead.resolve();
+      start.mockRestore();
+      query.mockRestore();
+      read.mockRestore();
+    }
   });
 
   it.each(['success', 'transport failure', 'other AbortError', 'same-message Error'] as const)(

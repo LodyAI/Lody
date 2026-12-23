@@ -137,6 +137,81 @@ export function parseTodayLink(raw: string): TodayLink | null {
   return { userId, date: parsedDate, workspaceId, focus };
 }
 
+/** Origins whose https Today addresses are trusted without configuration. */
+export const TODAY_WEB_DEFAULT_ORIGINS = Object.freeze(['https://lody.ai']);
+
+function isTrustedTodayWebOrigin(origin: string, trusted: readonly string[]): boolean {
+  if (trusted.some((entry) => entry.replace(/\/$/u, '') === origin)) return true;
+  return /^https:\/\/(?:[a-z0-9-]+\.)*lody\.ai$/u.test(origin);
+}
+
+/**
+ * `https://<origin>/<workspaceSlug>/today?member=<enc userId>&date=<date>&workspace=<id>[&focus=<enc focus>]`:
+ * the Web address of a Today page or node (.agents/docs/today-rich-nodes.md §2).
+ * The slug routes the Web app; the workspace id identifies the page for agents
+ * and survives a slug rename.
+ */
+export function buildTodayWebUrl(origin: string, workspaceSlug: string, link: TodayLink): string {
+  const base = origin.replace(/\/+$/u, '');
+  const slug = workspaceSlug.trim().replace(/^\/+|\/+$/gu, '');
+  if (!base || !slug) throw new Error('Today Web URL requires an origin and a workspace slug');
+  if (link.focus !== undefined && !parseTodayFocus(link.focus)) {
+    throw new Error(`Invalid Today focus target: ${link.focus}`);
+  }
+  const query = [
+    `member=${encodeTodayUserId(link.userId)}`,
+    `date=${link.date}`,
+    `workspace=${encodeURIComponent(link.workspaceId)}`,
+    ...(link.focus === undefined ? [] : [`focus=${encodeURIComponent(link.focus)}`]),
+  ].join('&');
+  return `${base}/${encodeURIComponent(slug)}/today?${query}`;
+}
+
+/**
+ * A Today Web address from a trusted origin (`lody.ai`, its subdomains, or one
+ * of `trustedOrigins`, such as the app's own origin), or null.
+ */
+export function parseTodayWebUrl(
+  raw: string,
+  trustedOrigins: readonly string[] = TODAY_WEB_DEFAULT_ORIGINS
+): (TodayLink & { workspaceSlug: string }) | null {
+  if (raw.length > 8192 || /[\s\\]/u.test(raw)) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (
+    url.protocol !== 'https:' &&
+    !(url.protocol === 'http:' && trustedOrigins.includes(url.origin))
+  ) {
+    return null;
+  }
+  if (url.username || url.password || url.hash) return null;
+  if (!isTrustedTodayWebOrigin(url.origin, trustedOrigins)) return null;
+  const path = /^\/([^/]+)\/today\/?$/u.exec(url.pathname);
+  if (!path) return null;
+  const params = url.searchParams;
+  const keys = [...params.keys()];
+  if (new Set(keys).size !== keys.length) return null;
+  if (keys.some((key) => !['member', 'date', 'workspace', 'focus'].includes(key))) return null;
+  const userId = params.get('member');
+  const date = parseTodayDate(params.get('date') ?? '');
+  const workspaceId = params.get('workspace');
+  if (!userId || !date || !workspaceId || !/^[A-Za-z0-9_-]+$/u.test(workspaceId)) return null;
+  const focusRaw = params.get('focus');
+  const focus = focusRaw === null ? undefined : parseTodayFocus(focusRaw);
+  if (focus === null) return null;
+  let workspaceSlug: string;
+  try {
+    workspaceSlug = decodeURIComponent(path[1]!);
+  } catch {
+    return null;
+  }
+  return { userId, date, workspaceId, workspaceSlug, ...(focus ? { focus } : {}) };
+}
+
 export const APP_SETTINGS_LINK_TABS = [
   'account',
   'preferences',

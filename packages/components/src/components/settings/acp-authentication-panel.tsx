@@ -31,7 +31,10 @@ import {
   useMachineAcpAuthentication,
   type MachineAcpAuthenticationArgs,
 } from '@/hooks/use-machine-acp-authentication';
-import { resyncMachineFlockRows } from '@/hooks/use-machine-flock-rows';
+import {
+  hasActiveJoinedMachineFlockRoom,
+  resyncMachineFlockRows,
+} from '@/hooks/use-machine-flock-rows';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
@@ -780,7 +783,9 @@ export function AcpAuthenticationPanel({
             setFormValues({});
             setAuthorizationCode('');
             setPhase(response.authRequired ? 'error' : 'authenticated');
-            await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+            if (!hasActiveJoinedMachineFlockRoom(runtime, machineId)) {
+              void resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+            }
             if (activeAuthenticationRef.current?.requestId === operation.requestId) {
               try {
                 await onAuthenticatedWithoutCapabilities?.();
@@ -798,7 +803,9 @@ export function AcpAuthenticationPanel({
           setAuthorizationCode('');
           setError(null);
           setPhase('authenticated');
-          await resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+          if (!hasActiveJoinedMachineFlockRoom(runtime, machineId)) {
+            void resyncMachineFlockRows(runtime, machineId).catch(() => undefined);
+          }
           if (activeAuthenticationRef.current?.requestId === operation.requestId) {
             await onAuthenticated?.();
           }

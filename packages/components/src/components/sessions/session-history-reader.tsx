@@ -19,6 +19,7 @@ import * as stylex from '@stylexjs/stylex';
 import { ArrowLeft, AtSign, Eye, Layers } from 'lucide-react';
 import { Button } from '@lody/ui/button';
 import { Menu } from '@lody/ui/menu';
+import { ScrollArea } from '@lody/ui/scroll-area';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
@@ -40,8 +41,9 @@ import {
   childSessionsAtomFamily,
   sessionMetaAtomFamily,
 } from '@/atoms/doc-meta';
+import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { useSessionDoc } from '@/hooks/use-session-doc';
-import { useConversationVersion } from '@/hooks/use-conversation-view';
+import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
 import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
 import { readConversationCopySource } from '@/lib/conversation-copy-source';
@@ -70,6 +72,13 @@ import {
 } from '@/components/chat/composer-surface';
 import { ConversationColumn } from '@/components/shared/conversation-column';
 import { SidebarHistoryControls } from '../sidebar-history-controls';
+import { AskUserQuestionCard } from './ask-user-question-card';
+import {
+  findPendingAskUserQuestions,
+  isSessionAwaitingPendingQuestions,
+  RequestQueueStrip,
+  usePendingRequestQueue,
+} from './pending-permission-queue';
 import { SessionHeaderMenu } from './session-chat-interface';
 import { SessionInfoBar } from './session-info-bar';
 import { SessionTabBar } from './session-tab-bar';
@@ -166,6 +175,15 @@ const styles = stylex.create({
   },
   readonlyComposerIcon: { width: 15, height: 15, flexShrink: 0, color: colors.secondaryLabel },
   buttonGlyph: { width: 14, height: 14, flexShrink: 0 },
+  pendingQuestionScroll: {
+    flexShrink: 0,
+    marginInline: space[3],
+    marginBottom: space[2],
+    maxHeight: 'min(50dvh, 420px)',
+  },
+  pendingQuestionViewport: {
+    overscrollBehavior: 'contain',
+  },
 });
 
 const attachments = {
@@ -178,6 +196,43 @@ const attachments = {
   ) => <WorkspaceSessionFileGroup files={files} sessionId={sessionId} />,
 };
 
+function ReadonlyPendingAskUserQuestions({
+  sessionId,
+  history,
+}: {
+  sessionId: SessionId;
+  history: NonNullable<ComponentProps<typeof SessionChatStream>['view']>;
+}) {
+  // Mounted only while awaiting user input so idle read-only sessions hold no
+  // tail hydration lease and scan nothing.
+  const { availableTurns } = useConversationTail(history, { extendToLastUserTurn: true });
+  const pendingQuestions = useMemo(
+    () => findPendingAskUserQuestions(availableTurns),
+    [availableTurns]
+  );
+  const { current, position } = usePendingRequestQueue(
+    pendingQuestions,
+    (entry) => entry.permission.requestId
+  );
+  if (!current) return null;
+
+  return (
+    <ScrollArea
+      className={stylex.props(styles.pendingQuestionScroll).className}
+      viewportClassName={stylex.props(styles.pendingQuestionViewport).className}
+    >
+      <ConversationColumn>
+        <RequestQueueStrip position={position} />
+        <AskUserQuestionCard
+          key={`${sessionId}:${current.permission.requestId}`}
+          meta={current.askQuestionMeta}
+          mode={{ kind: 'readonly_pending' }}
+        />
+      </ConversationColumn>
+    </ScrollArea>
+  );
+}
+
 /** Existing document/attachment readers only; no composer, machine catalogs or RPC hooks. */
 export function SessionHistoryView({
   sessionId,
@@ -189,6 +244,7 @@ export function SessionHistoryView({
   childSessions,
   closedConversations,
   history,
+  awaitingUser = false,
   ready,
   onCopy,
   onCopyUrl,
@@ -219,6 +275,7 @@ export function SessionHistoryView({
   childSessions?: readonly SessionMeta[];
   closedConversations?: readonly SessionMeta[];
   history: ComponentProps<typeof SessionChatStream>['view'];
+  awaitingUser?: boolean;
   ready: boolean;
   onCopy?: () => void;
   onCopyUrl?: () => void;
@@ -498,6 +555,9 @@ export function SessionHistoryView({
           />
         </SessionReadonlyContext.Provider>
       )}
+      {!requiresMachine && !historyOpenFailed && awaitingUser && history ? (
+        <ReadonlyPendingAskUserQuestions key={sessionId} sessionId={sessionId} history={history} />
+      ) : null}
       <SessionInfoBar
         status={null}
         machine={infoBarMachine}
@@ -627,6 +687,11 @@ export function SessionHistoryReader({
   const historyReady =
     ready && ownedHistory !== null && (backend === 'roost' || ownedHistory.turnCount > 0 || synced);
   useConversationVersion(ownedHistory);
+  const liveSessionStatus = useAtomValue(sessionLiveStatusAtomFamily(sessionId));
+  const awaitingUser = isSessionAwaitingPendingQuestions(
+    liveSessionStatus,
+    meta?.awaitingUserSince
+  );
   const exportAllowed = useWorkspaceFeature('export');
   const { run, confirmation } = usePlaintextCopy(runtime, sessionId, exportAllowed);
   useEffect(() => {
@@ -831,6 +896,7 @@ export function SessionHistoryReader({
         childSessions={tabChildSessions}
         closedConversations={closedConversations}
         history={ownedHistory}
+        awaitingUser={awaitingUser}
         historySync={ownedHistory ? historySync : undefined}
         ready={historyReady}
         onCopy={exportAllowed && historyReady && ownedHistory?.turnCount ? copy : undefined}

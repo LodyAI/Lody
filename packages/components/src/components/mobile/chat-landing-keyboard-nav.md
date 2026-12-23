@@ -15,8 +15,8 @@ picker ignores arrows so they bubble to the roving controller below.
 
 Searchable pickers auto-focus the search input on open only with
 `pointer: fine`, never on touch where it would raise the soft keyboard. The
-options list uses the `scroll-pro scrollbar-pro [scrollbar-gutter:auto]`
-overlay scrollbar so it does not reserve width.
+options list uses the `scroll-pro scrollbar-pro` overlay scrollbar
+(`scrollbarGutter: 'auto'`) so it does not reserve width.
 
 ## `hooks/use-chat-landing-keyboard-nav.ts` - roving controller
 

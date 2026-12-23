@@ -120,22 +120,21 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
         json!(1),
         "{meta_bundle}"
     );
-    assert!(
-        initial_caps_entry["d"].get("providerSetup").is_none(),
-        "local daemon must not advertise providerSetup: {initial_caps_entry}"
+    assert_eq!(
+        initial_caps_entry["d"]["providerSetup"],
+        json!(1),
+        "local daemon must advertise providerSetup: {initial_caps_entry}"
+    );
+    assert_eq!(
+        initial_caps_entry["d"]["magpieImport"],
+        json!(1),
+        "local daemon must advertise magpieImport: {initial_caps_entry}"
     );
     assert!(
         initial_caps_entry["d"].get("rpcSecretV2").is_none(),
         "local HTTP RPC must not advertise rpcSecretV2 via store: {initial_caps_entry}"
     );
     let initial_caps_clock = initial_caps_entry["c"].clone();
-    for capability in ["mcpLocalAuthentication", "mcpToolDiscovery"] {
-        assert_eq!(
-            initial_caps_entry["d"][capability],
-            json!(1),
-            "{initial_caps_entry}"
-        );
-    }
 
     // Initial HTTP list must keep providerSetup/rpcSecretV2 absent and avoid rewriting Meta.
     let (boot_list_code, boot_list_body) = send_unix_http(
@@ -240,45 +239,6 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     .unwrap();
     assert_eq!(unknown_ws_code, 404);
 
-    // Local MCP credentials: same-machine RPC that fails closed without a verified account.
-    let mcp_server = json!({
-        "id": "docs-mcp", "name": "docs-mcp", "transport": "http", "createdAt": 1, "updatedAt": 1,
-        "connection": {"transport": "http", "url": "http://127.0.0.1:9/mcp", "authentication": "local"},
-    });
-    let mcp_rpc = |method: &str, extra: Value, params: Value| {
-        let mut body = json!({
-            "method": method,
-            "machineId": fixed_machine_id,
-            "workspaceId": lw_ws,
-            "params": params,
-        });
-        body.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        send_unix_http(control_sock, "POST", "/machine-rpc", tok, Some(&body)).unwrap()
-    };
-    let configure = json!({
-        "server": mcp_server,
-        "requesterUserId": "local:owner",
-        "action": "configure",
-        "authentication": {"mode": "manual", "bearerToken": "unverified-canary"},
-    });
-    let (code, body) = mcp_rpc("mcp/authentication", json!({}), configure.clone());
-    assert_eq!(code, 403, "{body}");
-    assert!(!body.contains("unverified-canary"));
-    let (code, body) = mcp_rpc(
-        "mcp/authentication",
-        json!({"ownerSessionId": "sess-agent-1"}),
-        configure,
-    );
-    assert_eq!(code, 403, "{body}");
-    let (code, body) = mcp_rpc(
-        "mcp/list-tools",
-        json!({}),
-        json!({"server": mcp_server, "requesterUserId": "local:owner"}),
-    );
-    assert_eq!(code, 403, "{body}");
-
     for bad_req in [
         json!({
             "method": "machine/agent-config",
@@ -352,54 +312,65 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     assert_eq!(prep_json["ok"], false);
     assert_eq!(prep_json["error"], "e2ee_feature_unavailable");
 
-    // 2. Setup capabilities explicitly report unsupported without queuing providerSetup.
-    for setup_params in [
-        json!({
-            "action": "save",
-            "setup": true,
-            "operationId": "00000000-0000-4000-8000-000000000061",
-            "expectedRevision": null,
-            "config": {
-                "id": "cfg-setup-unsupported",
-                "machineId": fixed_machine_id,
-                "name": "Setup Unsupported",
-                "cliType": "builtin",
-                "agentType": "claude",
-                "env": { "ANTHROPIC_API_KEY": "SYNTHETIC_KEY_SETUP" }
+    // 2. Setup actions (save with setup=true + setup-cancel) are supported on local machine RPC.
+    let (setup_code, setup_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": fixed_machine_id,
+            "workspaceId": lw_ws,
+            "params": {
+                "action": "save",
+                "setup": true,
+                "operationId": "00000000-0000-4000-8000-000000000061",
+                "expectedRevision": null,
+                "config": {
+                    "id": "cfg-setup-local",
+                    "machineId": fixed_machine_id,
+                    "name": "Setup Local",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": { "ANTHROPIC_API_KEY": "SYNTHETIC_KEY_SETUP" }
+                }
             }
-        }),
-        json!({
-            "action": "setup-retry",
-            "operationId": "00000000-0000-4000-8000-000000000062",
-            "id": "cfg-setup-unsupported"
-        }),
-        json!({
-            "action": "setup-cancel",
-            "operationId": "00000000-0000-4000-8000-000000000063",
-            "id": "cfg-setup-unsupported"
-        }),
-    ] {
-        let (code, body) = send_unix_http(
-            control_sock,
-            "POST",
-            "/machine-rpc",
-            tok,
-            Some(&json!({
-                "method": "machine/agent-config",
-                "machineId": fixed_machine_id,
-                "workspaceId": lw_ws,
-                "params": setup_params
-            })),
-        )
-        .unwrap();
-        assert_eq!(code, 200, "{body}");
-        let parsed: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["ok"], true, "{body}");
-        assert_eq!(parsed["result"]["type"], "machine/agent-config");
-        assert_eq!(parsed["result"]["action"], "operation");
-        assert_eq!(parsed["result"]["outcome"]["ok"], false);
-        assert_eq!(parsed["result"]["outcome"]["code"], "unavailable");
-    }
+        })),
+    )
+    .unwrap();
+    assert_eq!(setup_code, 200, "{setup_body}");
+    let setup_parsed: Value = serde_json::from_str(&setup_body).unwrap();
+    assert_eq!(setup_parsed["ok"], true, "{setup_body}");
+    assert_eq!(
+        setup_parsed["result"]["outcome"]["ok"], true,
+        "{setup_body}"
+    );
+
+    let (cancel_code, cancel_body) = send_unix_http(
+        control_sock,
+        "POST",
+        "/machine-rpc",
+        tok,
+        Some(&json!({
+            "method": "machine/agent-config",
+            "machineId": fixed_machine_id,
+            "workspaceId": lw_ws,
+            "params": {
+                "action": "setup-cancel",
+                "operationId": "00000000-0000-4000-8000-000000000063",
+                "id": "cfg-setup-local"
+            }
+        })),
+    )
+    .unwrap();
+    assert_eq!(cancel_code, 200, "{cancel_body}");
+    let cancel_parsed: Value = serde_json::from_str(&cancel_body).unwrap();
+    assert_eq!(cancel_parsed["ok"], true, "{cancel_body}");
+    assert_eq!(
+        cancel_parsed["result"]["outcome"]["ok"], true,
+        "{cancel_body}"
+    );
 
     // 3. Save custom agent, verify private file, redacted list view, and sanitized Flock projection.
     let secret = "SYNTHETIC_KEY_DO_NOT_LEAK_123";
@@ -506,14 +477,12 @@ fn live_daemon_machine_agent_config_rpc_persists_restarts_projects_and_prevents_
     assert_eq!(cfg_view["env"]["CUSTOM_BASE_URL"], json!({ "set": true }));
     assert_eq!(cfg_view["env"]["UNSAFE_BASE_URL"], json!({ "set": true }));
 
-    // Save + list read-back must still leave providerSetup/rpcSecretV2 absent and Meta caps clock unchanged.
+    // Save + list read-back must keep providerSetup/magpieImport=1, rpcSecretV2 absent, and Meta caps clock unchanged.
     let meta_after_save_list = dp_join_bundle(&meta1, &lw_ws, json!({ "scope": "meta" }));
     let caps_after_save = &meta_after_save_list["bundle"]["entries"][&meta_caps_key];
     assert_eq!(caps_after_save["d"]["machineAgentConfig"], json!(1));
-    assert!(
-        caps_after_save["d"].get("providerSetup").is_none(),
-        "{caps_after_save}"
-    );
+    assert_eq!(caps_after_save["d"]["providerSetup"], json!(1));
+    assert_eq!(caps_after_save["d"]["magpieImport"], json!(1));
     assert!(
         caps_after_save["d"].get("rpcSecretV2").is_none(),
         "{caps_after_save}"

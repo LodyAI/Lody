@@ -50,6 +50,23 @@ impl HostMachineMonitorSampler {
     }
 }
 
+/// Returns the effective host/cgroup memory limit in bytes, or `0` when unavailable.
+pub fn effective_host_memory_bytes() -> u64 {
+    let mut sys = System::new();
+    sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+    let total = sys.total_memory();
+    if let Some(cgroup) = sys.cgroup_limits()
+        && cgroup.total_memory > 0
+    {
+        return if total > 0 {
+            total.min(cgroup.total_memory)
+        } else {
+            cgroup.total_memory
+        };
+    }
+    total
+}
+
 fn host_platform_name() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
@@ -307,7 +324,7 @@ mod tests {
         assert!(res.cpu_usage_percent >= 0.0 && res.cpu_usage_percent <= 100.0);
         assert!(without_disk.disk.is_none());
         assert_eq!(without_disk.lifecycle.launch_mode, "daemon");
-        assert!(!without_disk.lifecycle.can_remote_restart);
+        assert!(without_disk.lifecycle.can_remote_restart);
         assert!(!without_disk.lifecycle.can_remote_upgrade);
         assert_eq!(
             without_disk.lifecycle.reason.as_deref(),

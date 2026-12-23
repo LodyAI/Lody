@@ -69,7 +69,13 @@ const s = stylex.create({
   },
   div: { marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopStyle: 'solid' },
   divC: { borderTopColor: colors.separator },
-  facts: { margin: 0, padding: 0, listStyle: 'none', color: colors.secondaryLabel },
+  facts: {
+    margin: 0,
+    padding: 0,
+    listStyle: 'none',
+    color: colors.secondaryLabel,
+    overflowWrap: 'anywhere',
+  },
   fRow: { marginBottom: space[1] },
   acts: { display: 'flex', gap: 6, justifyContent: 'flex-end' },
   actsC: { justifyContent: 'center' },
@@ -143,10 +149,15 @@ const glyph = (kind: Kind, fill = false) => {
     <Spinner label={null} diameter={fill ? '100%' : 'calc(var(--spacing) * 3.5)'} />
   );
 };
+const TOOLTIP_COLLISION_AVOIDANCE = {
+  side: 'shift',
+  align: 'shift',
+  fallbackAxisSide: 'none',
+} as const;
 const Tip = ({
   label,
   render,
-  side = 'bottom',
+  side = 'top',
 }: {
   label: string;
   render: ReactElement;
@@ -154,7 +165,9 @@ const Tip = ({
 }) => (
   <Tooltip.Root>
     <Tooltip.Trigger render={render} />
-    <Tooltip.Content side={side}>{label}</Tooltip.Content>
+    <Tooltip.Content side={side} collisionAvoidance={TOOLTIP_COLLISION_AVOIDANCE}>
+      {label}
+    </Tooltip.Content>
   </Tooltip.Root>
 );
 const isRebuild = (k: Kind) =>

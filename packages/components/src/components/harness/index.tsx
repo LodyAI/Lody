@@ -4,8 +4,8 @@
  * It has three lives, chosen by state rather than by route:
  *   1. no device   → nothing else is possible yet; machines join from their
  *     own side (the CLI install or encrypted pairing command), never here
- *   2. paired      → the setup wizard, which writes the shared profile
- *   3. configured  → overview and pages, scoped to the profile or one device
+ *   2. paired      → the setup wizard, for the selected device
+ *   3. configured  → pages, scoped to the selected device
  *
  * The settings pane owns the frame, the page title and the close affordance, so
  * this surface draws no chrome of its own: its navigation sits inside the pane,
@@ -24,17 +24,26 @@ import { DeviceGlyph, NoticeBanner, StatusDot, spring } from './primitives';
 import { parts } from './parts';
 import { Settings, type HarnessPage, type HarnessStage } from './settings';
 import { Setup, type SetupProps } from './setup';
-import { SorbetBridge, useHarnessMachine } from './sorbet';
+import { SorbetBridge, useHarnessMachine, useSorbetState } from './sorbet';
 import { useAtomValue } from 'jotai';
 import { getAllAgentConfigAtom, getAllProviderSetupsAtom } from '@/atoms/agents';
-import { useSessionDefaults } from './session-defaults';
 import { deviceSetupStep, harness, isDeviceSetupDone, useHarness } from './store';
+import { HarnessToastHost } from './toast';
 import { shell } from './shell.styles';
 
 export type { HarnessPage } from './settings';
 
 export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
+  return (
+    <SorbetBridge>
+      <HarnessSurface onFinish={onFinish} />
+    </SorbetBridge>
+  );
+}
+
+function HarnessSurface({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   const state = useHarness();
+  const sorbetState = useSorbetState();
   const { devices, isLoading: devicesLoading } = useHarnessDevices();
   const [page, setPage] = useState<HarnessPage>('providers');
   const [setupOpen, setSetupOpen] = useState(false);
@@ -54,7 +63,7 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
       setup.config.cliType === 'builtin' &&
       setup.config.agentType === 'sorbet'
   );
-  const hasCredentials = Object.keys(state.credentials).length > 0;
+  const hasCredentials = Object.keys(sorbetState.credentials).length > 0;
   const setupDone = isDeviceSetupDone(state, machineId);
   const setupStep = deviceSetupStep(state, machineId);
 
@@ -62,33 +71,33 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   // Step 1 keeps the wizard open through Steps 2–5, while opening a fresh
   // browser / Web session against an already-configured machine enters Settings
   // directly once its connected credentials arrive.
-  const wizardSessionRef = useRef<{ machineId: string | null; active: boolean }>({
-    machineId: null,
-    active: false,
-  });
-  if (wizardSessionRef.current.machineId !== (machineId ?? null)) {
-    wizardSessionRef.current = {
-      machineId: machineId ?? null,
-      active: false,
-    };
-  }
-  if (
+  const [latchedWizardMachineId, setLatchedWizardMachineId] = useState<string | null>(null);
+  const shouldStartWizard =
     !setupDone &&
     (setupStep > 0 ||
       hasPendingSetup ||
       !configured ||
-      (configured && state.status !== 'loading' && state.status !== 'no-agent' && !hasCredentials))
-  ) {
-    wizardSessionRef.current.active = true;
-  }
+      (configured &&
+        sorbetState.status !== 'loading' &&
+        sorbetState.status !== 'no-agent' &&
+        !hasCredentials));
 
-  const wizardActive = wizardSessionRef.current.active;
+  useEffect(() => {
+    if (shouldStartWizard && machineId && latchedWizardMachineId !== machineId) {
+      setLatchedWizardMachineId(machineId);
+    } else if (setupDone && machineId && latchedWizardMachineId === machineId) {
+      setLatchedWizardMachineId(null);
+    }
+  }, [latchedWizardMachineId, machineId, setupDone, shouldStartWizard]);
+
+  const wizardActive =
+    shouldStartWizard || (Boolean(machineId) && latchedWizardMachineId === machineId);
   const checkingExistingMachine =
     !setupDone &&
     !wizardActive &&
     configured &&
     !hasCredentials &&
-    (state.status === 'loading' || state.status === 'no-agent');
+    (sorbetState.status === 'loading' || sorbetState.status === 'no-agent');
   const alreadyReadyOnMachine = !setupDone && !wizardActive && configured && hasCredentials;
 
   useEffect(() => {
@@ -114,7 +123,7 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
   }, [stage, machineId]);
 
   return (
-    <SorbetBridge>
+    <HarnessToastHost>
       <div {...stylex.props(shell.surface)}>
         {/*
          * Which device the surface is scoped to is a page-level target, so it
@@ -149,13 +158,12 @@ export function Harness({ onFinish }: Pick<SetupProps, 'onFinish'> = {}) {
           )}
         </div>
       </div>
-    </SorbetBridge>
+    </HarnessToastHost>
   );
 }
 
 function DeviceSwitcher({ onManage }: { onManage: () => void }) {
   const { t } = useTranslation();
-  const defaults = useSessionDefaults('profile');
   const { devices, activeDevice, select } = useHarnessDevices();
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -219,44 +227,33 @@ function DeviceSwitcher({ onManage }: { onManage: () => void }) {
             <div {...stylex.props(parts.popLabel)}>
               {t('harness.switcher.runOn', 'Run agents on')}
             </div>
-            {devices.map((device) => {
-              const overrides = defaults.overridesFor(device.id);
-              const overrideText = overrides
-                ? overrides > 1
-                  ? t('harness.switcher.overrideMany', '{{count}} overrides', { count: overrides })
-                  : t('harness.switcher.overrideOne', '{{count}} override', { count: overrides })
-                : t('harness.switcher.profile', 'Default profile');
-              return (
-                <button
-                  key={device.id}
-                  type="button"
-                  role="menuitemradio"
-                  aria-checked={device.id === active.id}
-                  {...stylex.props(parts.popItem, parts.popItemDevice)}
-                  onClick={() => {
-                    select(device.id as Parameters<typeof select>[0]);
-                    setOpen(false);
-                  }}
-                >
-                  <span {...stylex.props(parts.popGlyph)}>
-                    <DeviceGlyph kind={device.kind} size={18} />
-                    <span {...stylex.props(shell.dotOnGlyph)}>
-                      <StatusDot status={device.status} />
-                    </span>
+            {devices.map((device) => (
+              <button
+                key={device.id}
+                type="button"
+                role="menuitemradio"
+                aria-checked={device.id === active.id}
+                {...stylex.props(parts.popItem, parts.popItemDevice)}
+                onClick={() => {
+                  select(device.id as Parameters<typeof select>[0]);
+                  setOpen(false);
+                }}
+              >
+                <span {...stylex.props(parts.popGlyph)}>
+                  <DeviceGlyph kind={device.kind} size={18} />
+                  <span {...stylex.props(shell.dotOnGlyph)}>
+                    <StatusDot status={device.status} />
                   </span>
-                  <span {...stylex.props(parts.popTwo)}>
-                    <span {...stylex.props(parts.popTwoName)}>{device.name}</span>
-                    <span {...stylex.props(parts.popTwoMeta)}>
-                      {device.os ? `${device.os} · ` : ''}
-                      {overrideText}
-                    </span>
-                  </span>
-                  <span {...stylex.props(parts.popCheck)}>
-                    {device.id === active.id ? <Check size={13} strokeWidth={2.4} /> : null}
-                  </span>
-                </button>
-              );
-            })}
+                </span>
+                <span {...stylex.props(parts.popTwo)}>
+                  <span {...stylex.props(parts.popTwoName)}>{device.name}</span>
+                  {device.os ? <span {...stylex.props(parts.popTwoMeta)}>{device.os}</span> : null}
+                </span>
+                <span {...stylex.props(parts.popCheck)}>
+                  {device.id === active.id ? <Check size={13} strokeWidth={2.4} /> : null}
+                </span>
+              </button>
+            ))}
             <div {...stylex.props(parts.popSep)} />
             <button
               type="button"

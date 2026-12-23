@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 
 pub mod acp_failure;
+pub mod agent_history;
 pub mod attachments;
 pub mod backend;
 pub mod code_collab;
+pub mod code_collab_v3;
+pub mod code_collab_v3_diff;
+pub mod code_collab_v3_files;
 pub mod data_plane;
 pub mod effects;
 pub mod error;
@@ -13,6 +17,7 @@ pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod operations;
+pub mod project_history;
 pub mod session_fork;
 pub mod session_history;
 pub mod session_title_goal;
@@ -21,6 +26,7 @@ pub mod workspace_bundle;
 pub mod workspace_catalog;
 
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
+pub use agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 pub use attachments::{
     CloudAttachmentUploadPort, LocalImageSource, PrepareAttachmentRequest,
     PrepareLocalImageRequest, PreparedAttachmentResult, PreparedSessionImage,
@@ -53,29 +59,92 @@ pub use code_collab::{
     CodeCollabReadBlobOk, CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest,
     CodeCollabRefreshTextResponse, CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult,
     CodeCollabSaveConflictReason, CodeCollabSaveTextRequest, CodeCollabSaveTextResponse,
-    CodeCollabSearchFilesOk, CodeCollabTextFormat,
+    CodeCollabSearchFilesOk, CodeCollabTextFormat, CodeCollabV3GitBase,
+    CodeCollabV3GitChangeCandidate, CodeCollabV3GitChangeList, CodeCollabV3GitDiffError,
+    is_valid_v3_root_id, parse_v3_diff_request, validate_v3_diff_request,
+};
+pub use code_collab_v3::{
+    CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_DEFAULT_LIMIT,
+    CODE_COLLAB_V3_LOCAL_ENVELOPE_OVERHEAD_BYTES, CODE_COLLAB_V3_MAX_CANDIDATES_PER_STEP,
+    CODE_COLLAB_V3_MAX_CHECK_PATHS, CODE_COLLAB_V3_MAX_LIMIT, CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+    CODE_COLLAB_V3_MAX_PATH_BYTES, CODE_COLLAB_V3_MAX_QUERY_BYTES, CODE_COLLAB_V3_MAX_TOKEN_LEN,
+    CodeCollabV3Capabilities, CodeCollabV3CheckEntry, CodeCollabV3CheckEntryKind,
+    CodeCollabV3CheckPage, CodeCollabV3CommonParams, CodeCollabV3Consistency,
+    CodeCollabV3ContextOk, CodeCollabV3ContextRequest, CodeCollabV3ContextResponse,
+    CodeCollabV3Coverage, CodeCollabV3DiffEntry, CodeCollabV3DiffEntryStatus, CodeCollabV3DiffPage,
+    CodeCollabV3DiffRequest, CodeCollabV3DiffResponse, CodeCollabV3DiffSource,
+    CodeCollabV3DirEntry, CodeCollabV3DirPage, CodeCollabV3DirScanBatch, CodeCollabV3DirScanner,
+    CodeCollabV3EntryOrTooLarge, CodeCollabV3ErrorCode, CodeCollabV3ErrorResponse,
+    CodeCollabV3ErrorStatus, CodeCollabV3ItemTooLarge, CodeCollabV3MessageBudget,
+    CodeCollabV3MessageEncoding, CodeCollabV3OkStatus, CodeCollabV3QueryKind,
+    CodeCollabV3QueryRequest, CodeCollabV3QueryResponse, CodeCollabV3ScanError,
+    CodeCollabV3SearchEntry, CodeCollabV3SearchOrder, CodeCollabV3SearchPage,
+    CodeCollabV3SearchScanBatch, CodeCollabV3SearchScanner, CodeCollabV3StreamsAuthKind,
+    CodeCollabV3StreamsAuthPort, CodeCollabV3StreamsAuthRequest,
+    CodeCollabV3StreamsContextSnapshot, CodeCollabV3StreamsVerifiedGrant,
+    CodeCollabV3UnchangedResponse, CodeCollabV3UnchangedStatus, CodeCollabV3VerifiedStreamsCaller,
+    E2eeCodeCollabV3ContextSnapshot, validate_v3_query_request,
+    validate_v3_query_request_with_file,
+};
+pub use code_collab_v3_diff::{
+    CODE_COLLAB_V3_MAX_ACCEPT_ENCODINGS, CODE_COLLAB_V3_MAX_DIFF_PATHS,
+    CODE_COLLAB_V3_MAX_DIFF_READS, CodeCollabV3DiffBlobDescriptor, CodeCollabV3DiffDetail,
+    CodeCollabV3DiffDetailStatus, CodeCollabV3DiffDetailsOk, CodeCollabV3DiffInlineBlocks,
+    CodeCollabV3DiffInlinePatch, CodeCollabV3DiffPatchDescriptor, CodeCollabV3DiffReadItem,
+    CodeCollabV3DiffReadItemErr, CodeCollabV3DiffReadItemError, CodeCollabV3DiffReadItemOk,
+    CodeCollabV3DiffReadItemResult, CodeCollabV3DiffReadOk, CodeCollabV3DiffReadRequest,
+    CodeCollabV3DiffReadResponse, CodeCollabV3DiffSide, CodeCollabV3PatchSegmentDescriptor,
+    CodeCollabV3PatchStatus, CodeCollabV3ReadBlock, CodeCollabV3VerifiedFileRead,
+    is_valid_v3_diff_rel_path, parse_v3_diff_read_request, validate_accept_encodings,
+    validate_v3_diff_read_request, validate_v3_diff_request_extended,
+};
+pub use code_collab_v3_files::{
+    CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
+    CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE, CODE_COLLAB_V3_MAX_KNOWN_KEYS,
+    CODE_COLLAB_V3_MAX_READ_RAW_BYTES, CODE_COLLAB_V3_MAX_SAFE_JS_INT,
+    CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CODE_COLLAB_V3_MAX_TEXT_BYTES,
+    CODE_COLLAB_V3_SAVE_BITMAP_MAX_BYTES, CodeCollabV3AbortedStatus, CodeCollabV3BlockEncoding,
+    CodeCollabV3CommittingStatus, CodeCollabV3ConflictStatus, CodeCollabV3ContentMatchesStatus,
+    CodeCollabV3DataBlock, CodeCollabV3DiskState, CodeCollabV3EncodedBlock,
+    CodeCollabV3FileDescriptor, CodeCollabV3FileIdentity, CodeCollabV3FileInspection,
+    CodeCollabV3FileKind, CodeCollabV3FileOk, CodeCollabV3FileUnchanged, CodeCollabV3InlineRange,
+    CodeCollabV3LocateLineFound, CodeCollabV3LocateLineSeeking, CodeCollabV3LocateStepResult,
+    CodeCollabV3QueryFileParams, CodeCollabV3ReadOk, CodeCollabV3ReadRequest,
+    CodeCollabV3ReadResponse, CodeCollabV3RichErrorResponse, CodeCollabV3SaveAborted,
+    CodeCollabV3SaveBeginOk, CodeCollabV3SaveClaimOutcome, CodeCollabV3SaveCommitting,
+    CodeCollabV3SaveConflict, CodeCollabV3SaveContentMatches, CodeCollabV3SaveFaultMode,
+    CodeCollabV3SaveLedgerRecord, CodeCollabV3SaveLedgerState, CodeCollabV3SaveOk,
+    CodeCollabV3SavePutOk, CodeCollabV3SaveRequest, CodeCollabV3SaveResponse,
+    CodeCollabV3SaveUnknown, CodeCollabV3SaveUploadExpired, CodeCollabV3SaveUploading,
+    CodeCollabV3SaveWriteOutcome, CodeCollabV3UnknownStatus, CodeCollabV3UploadExpiredStatus,
+    CodeCollabV3UploadingStatus, is_valid_v3_accept_encodings, is_valid_v3_content_key,
+    is_valid_v3_rel_file_path, is_valid_v3_save_id, is_valid_v3_sha256_digest,
+    is_valid_v3_text_format, validate_v3_query_file_params, validate_v3_read_request,
+    validate_v3_save_request,
 };
 pub use data_plane::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     EnginePort, EpochKeyMaterial, HistoryBlock, HistoryPort, HistoryTurnRecord,
     LocalMachineRegistration, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot,
     LoroSessionDocMutation, LoroSessionWriter, LoroUserTurnRepairOutcome, LoroUserTurnStatusRepair,
-    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineHostType, MachineSignTurnRequest,
+    MAX_SCHEDULE_PROMPT_BYTES, MachineFlockSessionCommand, MachineHostType,
+    MachinePrPollSessionMeta, MachineSessionLifecycleScan, MachineSignTurnRequest,
     MachineSignedTurnIntent, QueuedDraftItem, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
-    RemoteCloudDiagnostics, RemoteMachinePresence, RemoteRegistrationState,
-    RemoteRoomConnectionSyncStatus, RemoteSyncBridge, RemoteSyncContext, RemoteSyncHandle,
-    RemoteWorkspaceDiagnostic, RoomChangedNotifier, RoomObserverGeneration, RoostExportFramesBatch,
-    RoostImportFramesOutcome, RoostRawEntryRecord, RpcTurnState, ScheduleDestination,
-    ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy, ScheduleOverlapPolicy,
-    ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord, ScheduleRepoPort,
-    ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation, ScheduleSummary,
-    SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,
+    RemoteCloudDiagnostics, RemoteMachinePresence, RemoteMachineRpcProxyInput,
+    RemoteRegistrationState, RemoteRoomConnectionSyncStatus, RemoteSyncBridge, RemoteSyncContext,
+    RemoteSyncHandle, RemoteWorkspaceDiagnostic, RoomChangedNotifier, RoomObserverGeneration,
+    RoostExportFramesBatch, RoostImportFramesOutcome, RoostRawEntryRecord, RpcTurnState,
+    ScheduleDestination, ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy,
+    ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord,
+    ScheduleRepoPort, ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation,
+    ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,
     SessionPullRequestLink, SessionRunStatus, TsExecutableSchedule, TsManualRunRequest,
-    TsScheduleAuthSnapshot, TurnTerminalOutcome, UnavailableScheduleRepo,
+    TsScheduleAuthSnapshot, TurnTerminalOutcome, UnavailableScheduleRepo, WireChunkExportOutcome,
     WorkspaceCatalogBaselineStatus, WorkspaceRemoteSyncConfig, WorkspaceRemoteSyncHealth,
-    WorkspaceRemoteSyncOutcome, is_meta_map_excluding_turn, is_user_turn_repair_candidate_entry,
-    read_turn_agent_config_id, read_turn_mcp_server_ids, validate_schedule_identifier,
-    validate_schedule_prompt, validate_schedule_rule, validate_schedule_title,
+    WorkspaceRemoteSyncOutcome, classify_provider_setup_outcome, is_empty_acp_capability_catalog,
+    is_meta_map_excluding_turn, is_user_turn_repair_candidate_entry, read_turn_agent_config_id,
+    read_turn_mcp_server_ids, validate_schedule_identifier, validate_schedule_prompt,
+    validate_schedule_rule, validate_schedule_title,
 };
 pub use effects::{
     ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
@@ -84,28 +153,33 @@ pub use effects::{
 pub use error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult};
 pub use error_map::ErrorClass;
 pub use execution::{
-    AcpAuthMethodSummary, AcpAuthenticateAction, AcpAuthenticateOutcome, AcpAuthenticateRequest,
-    AcpAuthenticationProgress, AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus,
-    AcpCapabilityRefreshOutcome, AcpCapabilityRefreshRequest, AcpCommandSummary,
-    AcpConfigOptionChoice, AcpConfigOptionSummary, AcpEventSink, AcpForkRequest, AcpInboundEvent,
-    AcpLauncherPort, AcpModeSummary, AcpModelSummary, AcpNativeActivity,
-    AcpObservedSessionCapabilities, AcpPromptBlock, AcpProtocolVersion, AcpSessionArchiveMode,
-    AcpSessionArchiveOutcome, AcpSessionPort, AcpSessionStartupConfig, AcpSpawnSpec,
-    ActiveInvocationContext, AgentConfigRecord, ArtifactRegistryPort, AutomationHostOps,
-    AutomationProgramContext, AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage,
-    BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery,
-    BrowseEntryHints, BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST, CheckoutBranchOutcome,
-    CustomCommandSpec, DirectoryChildEntry, DirectoryListPage, FileSearchResult, GithubPollError,
+    AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD, AcpAuthMethodSummary, AcpAuthenticateAction,
+    AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
+    AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
+    AcpCapabilityRefreshRequest, AcpCommandSummary, AcpConfigOptionChoice, AcpConfigOptionSummary,
+    AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpModeSummary,
+    AcpModelSummary, AcpNativeActivity, AcpObservedSessionCapabilities, AcpPromptBlock,
+    AcpProtocolVersion, AcpRuntimeUpdate, AcpSessionArchiveMode, AcpSessionArchiveOutcome,
+    AcpSessionPort, AcpSessionStartupConfig, AcpSpawnSpec, ActiveInvocationContext,
+    AgentConfigRecord, ArtifactRegistryPort, AutomationHostOps, AutomationProgramContext,
+    AutomationProgramEvaluation, AutomationSandboxPort, BranchListPage, BranchListQuery,
+    BrowseDirectoryEntry, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseEntryHints,
+    BrowseRootsInfo, CHILD_CREDENTIAL_ENV_BLOCKLIST, CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
+    CheckoutBranchOutcome, CustomCommandSpec, DirectoryChildEntry, DirectoryListPage,
+    FileSearchResult, GitHostInstanceDescriptor, GithubMergeQueueFailure, GithubPollError,
     GithubPollerClientPort, GithubPullRequestSnapshot, GithubWorkflowRunItem,
     GithubWorkflowRunsSnapshot, InstalledArtifact, LocalProjectGitSummary,
     LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem, ManagedArtifactSource,
     McpEnvVar, McpHttpHeader, McpServerMount, McpServerTransport, PermissionDecision,
-    PreparedProjectAdd, PreviewCandidateRecord, ProjectFileReadResult, ProjectLocalMemberProbe,
-    ProjectSkillEntry, ProjectSkillGroupEntry, ProjectSkillsListing, ProjectSubmoduleProbe,
-    PtyPort, ScannedFileEntry, ScannedFileIndex, SteerVerdict, TERMINAL_MAX_PER_SESSION,
-    TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec,
-    TerminalOutboundEvent, TerminalSnapshot, UnavailableAutomationSandbox,
-    UnavailableGithubPollerClient, UnavailablePtyPort, WorktreeLease, WorktreePort,
+    PiExtensionDiscovery, PiExtensionEntry, PreparedProjectAdd, PreviewCandidateRecord,
+    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
+    ProjectSkillsListing, ProjectSubmoduleProbe, PtyPort, RemoteRepoRef, ScannedFileEntry,
+    ScannedFileIndex, SteerVerdict, TERMINAL_MAX_PER_SESSION, TerminalAttachReplay,
+    TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec, TerminalOutboundEvent,
+    TerminalSnapshot, UnavailableAutomationSandbox, UnavailableGithubPollerClient,
+    UnavailablePtyPort, WorkspaceDiffGitResult, WorkspaceDiffLineCounts, WorkspaceDiffSummary,
+    WorkspaceDiffSummaryScope, WorktreeLease, WorktreePort, encode_managed_profile_legacy_guards,
+    strip_managed_profile_legacy_guards,
 };
 pub use identity::{
     AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,
@@ -130,6 +204,9 @@ pub use operations::{
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
 };
+pub use project_history::{
+    ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider, ProjectHistoryRequest,
+};
 pub use session_fork::{
     SessionForkDisposition, SessionForkError, SessionForkErrorCode, SessionForkPort,
     SessionForkResponse, SessionForkSpec, SessionForkTargetContext, SessionForkWarning,
@@ -151,11 +228,13 @@ pub use storage::{
     AutomationReceiptState, AutomationRegistrationInput, AutomationRunExit, AutomationRunInput,
     AutomationRunOutcome, AutomationStorePort, AutomationWaitCompletion, AutomationWaitRecord,
     AutomationWaitState, AutomationWorkspaceScope, DelegatedResultRecord, DiffCaptureScope,
-    DiffFileEntry, DiffStorePort, InboxCategory, InboxInputPresence, InboxStorePort,
-    LocalProjectRecord, PendingInboxInputSummary, PrPollerRepoCooldown, PrPollerScopeBucket,
-    PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord, ScheduleLedgerPort,
-    ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode, StorageLeasePort, SubmissionStage,
-    TurnDiffCompression, TurnDiffEventInput, TurnDiffSummary, TurnFileTexts,
+    DiffDescriptorList, DiffFileEntry, DiffStoreOldRawBytes, DiffStoreOldSnapshot, DiffStorePort,
+    InboxCategory, InboxInputPresence, InboxStorePort, LocalProjectRecord,
+    NonGitCurrentDiffDescriptor, PendingInboxInputSummary, PrPollerRepoCooldown,
+    PrPollerScopeBucket, PrPollerStorePort, ProjectStorePort, ScheduleCursorRecord,
+    ScheduleLedgerPort, ScheduleLedgerRunRecord, ScheduleRunState, StorageLeaseMode,
+    StorageLeasePort, SubmissionStage, TurnDiffCompression, TurnDiffEventInput,
+    TurnDiffFileDescriptor, TurnDiffSummary, TurnFileRawBytes, TurnFileTexts,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
     UnreadCompletedItemSummary,
 };

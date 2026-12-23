@@ -13,7 +13,7 @@ pipeline and returns the full bearer URL to the agent. A recipient-encrypted
 mailbox supports approval from another device without putting plaintext credentials
 in the control plane. Each request creates an independent share so it neither
 requires another device's old secret nor changes what existing readers can access.
-A [2026-12-03 proposal](../../proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+A [2026-12-03 proposal](../architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
 would add X-Wing HPKE delivery as `version: 2` beside the RSA-OAEP key, with the same
 request and origin binding, and drop RSA once version 1 clients have aged out.
 
@@ -51,7 +51,7 @@ Interrupted uploads retain the existing abandon/retry rules; no resumable upload
 credential is added. Canonical capability fragments are omitted from future exports,
 including opaque tool output, while the agent and live conversation retain full URLs.
 
-This extends the [static-publication decision](../../proposed/architecture/2026-09-12-static-session-sharing.md)
+This extends the [static-publication decision](../architecture/2026-09-12-static-session-sharing.md)
 and updates the [sharing Spec](../../../../specs/session-sharing.md), still draft.
 
 ## Verification

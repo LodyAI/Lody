@@ -2,7 +2,12 @@ import { desktopInstallationProfile } from './platform'
 import { getDesktopCallbackProtocol } from './desktop-channel'
 import { parseDeepLinkArg, resolveDesktopDeepLink } from './deep-link-url'
 import { app, dialog, shell } from 'electron'
-import { consumePendingDeepLink, getMainWindow, setPendingDeepLink } from './window-state'
+import { prepareAppLanguage, translateAppText } from './app-language'
+import {
+  consumePendingDeepLink,
+  getPreferredConversationWindow,
+  setPendingDeepLink
+} from './window-state'
 import { readDesktopLoginCallback } from './services/desktop-login'
 import { focusMainWindow } from './window'
 import { describeDeepLinkForAuthDebug, describeUrlForAuthDebug, logAuthDebug } from './auth-debug'
@@ -57,13 +62,15 @@ export function handleDeepLink(url: string): void {
         } catch {
           /* Report a redacted failure below. */
         }
+        // A link can arrive before any renderer has stated the language.
+        await prepareAppLanguage()
         await dialog.showMessageBox({
           type: 'error',
-          title: 'Unable to open Lody link',
+          title: translateAppText('desktop.deepLink.unableTitle'),
           message:
             route.kind === 'forward'
-              ? 'This link requires Lody Stable. Install or open the latest Stable version and try again.'
-              : 'This version of Lody does not support this link. Update Lody and try again.'
+              ? translateAppText('desktop.deepLink.requiresStable')
+              : translateAppText('desktop.deepLink.unsupported')
         })
       })
       .catch(() => {})
@@ -80,7 +87,7 @@ export function handleDeepLink(url: string): void {
   if (authToken !== null && authCallbackHandler) {
     // Authentication belongs to main even if there is no mounted product page.
     void authCallbackHandler(authToken)
-    const window = getMainWindow()
+    const window = getPreferredConversationWindow()
     if (window && !window.isDestroyed()) focusMainWindow(window)
     return
   }
@@ -96,7 +103,7 @@ export function handleDeepLink(url: string): void {
   })
   setPendingDeepLink(parsedDeepLink)
 
-  const window = getMainWindow()
+  const window = getPreferredConversationWindow()
   if (!window || window.isDestroyed()) {
     logAuthDebug('handleDeepLink deferred because main window is unavailable')
     return

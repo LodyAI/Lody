@@ -70,6 +70,7 @@ import {
   ClipboardList,
   ListTodo,
   Github,
+  GitPullRequest,
   Link2,
   ListFilter,
   MessageSquareMore,
@@ -100,6 +101,7 @@ import {
   type SidebarPinnedSection,
 } from './sidebar-pinned-sections';
 import { SidebarFilterMenu, type SidebarFilterLabels } from './sidebar-filter-menu';
+import type { ArchiveSettled, MarkSectionRead } from './sidebar-section-menu';
 import { WorkspaceAvatar } from './workspace-avatar';
 import { AuthRecoveryEntrySlot } from './auth-recovery-entry';
 import type { SidebarOrganizeMode } from '@/atoms/sidebar-state';
@@ -567,7 +569,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today';
+export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today' | 'prs';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -686,7 +688,7 @@ export interface LoroSidebarProps {
   /**
    * In-flow content rendered after {@link sessionListProps} inside the scroll
    * viewport (workspace mode only). LoroAppSidebar uses this to place the Chats
-   * section below the GitHub Worktrees list so Chats reads as the last section.
+   * section below the Repositories list so Chats reads as the last section.
    * When present without top or pinned content, that section owns the desktop
    * filter action; the preceding list must not mount a second fallback action.
    */
@@ -699,7 +701,7 @@ export interface LoroSidebarProps {
 
   /**
    * How sidebar contents are grouped. 'workspace' (default) keeps the existing Chats /
-   * Local Projects / GitHub Worktrees layout. 'updated' renders {@link updatedItems} as
+   * Local Projects / Repositories layout. 'updated' renders {@link updatedItems} as
    * a single flat recency-sorted "Chats" list; 'status' renders the same items split
    * into status groups. In either, {@link topContent} and {@link sessionListProps}
    * are not rendered.
@@ -707,8 +709,10 @@ export interface LoroSidebarProps {
   organizeMode?: LoroSidebarOrganizeMode;
   /** Current chat scope (My Tasks / All Tasks). Surfaced in the footer filter popover. */
   chatScope?: LoroSidebarChatScope;
-  /** All Tasks narrowed to chosen people; the empty state then offers to show every task. */
+  /** All Tasks narrowed to chosen people or machines; the empty state then offers to show every task. */
   chatScopeNarrowed?: boolean;
+  /** Clears every active task filter (owner and machine) from the empty-state action. */
+  onClearNarrowedFilters?: () => void;
   /**
    * Items rendered when {@link organizeMode} is 'updated' or 'status', and the
    * source of the Settled section every organize mode ends with.
@@ -769,6 +773,8 @@ export interface LoroSidebarProps {
   onHideEmptyProjectsChange?: (next: boolean) => void;
   /** Sweep every unread row in the current task scope into a read receipt. */
   onMarkAllRead?: () => void;
+  onMarkSectionRead?: MarkSectionRead;
+  onArchiveSettled?: ArchiveSettled;
   hasUnreadItems?: boolean;
   onOrganizeModeChange?: (mode: LoroSidebarOrganizeMode) => void;
   onChatScopeChange?: (scope: LoroSidebarChatScope) => void;
@@ -826,6 +832,8 @@ export interface LoroSidebarProps {
   onSchedulesClicked?: () => void;
   /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
+  /** Shows the Pull Requests overview entry. */
+  onPullRequestsClicked?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -975,6 +983,10 @@ const defaultLabels: LoroSidebarLabels = {
     showMyTasks: 'My Tasks',
     showAllTasks: 'All Tasks',
     memberYou: 'You',
+    machinesLabel: 'Machine',
+    allMachines: 'All Machines',
+    machineOffline: 'Offline',
+    machineThisDevice: 'This device',
     emptyMyTasks: 'No tasks match this view',
     emptyMyTasksHint: 'Try showing every task in this workspace.',
     emptyAllTasks: 'No tasks yet',
@@ -1207,7 +1219,6 @@ export function NavButton({
   label,
   icon,
   onClick,
-  badge,
   action,
   shortcut,
 }: {
@@ -1222,8 +1233,6 @@ export function NavButton({
    * Follows the live binding, so a rebound key is what it teaches.
    */
   shortcut?: string | null;
-  /** Optional trailing count. Omitted (not zero-rendered) when there is nothing to report. */
-  badge?: number;
   /**
    * Trailing control (e.g. Tasks' quick-add `+`). A sibling of the row button,
    * never a child: a button inside a button is invalid markup, and the browser
@@ -1275,16 +1284,6 @@ export function NavButton({
           {icon}
         </span>
         <span {...stylex.props(shellStyles.navLabel)}>{label}</span>
-        {badge !== undefined && badge > 0 ? (
-          <span
-            className={cn(
-              SIDEBAR_CAPTION_TEXT_CLASS,
-              stylex.props(shellStyles.switcherMeta).className
-            )}
-          >
-            {badge > 99 ? '99+' : badge}
-          </span>
-        ) : null}
         {shortcut && !isMobile ? <NavShortcut binding={shortcut} selected={active} /> : null}
       </button>
       {action ? <span {...stylex.props(shellStyles.navAction)}>{action}</span> : null}
@@ -1342,6 +1341,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   organizeMode = 'workspace',
   chatScope = 'my',
   chatScopeNarrowed = false,
+  onClearNarrowedFilters,
   updatedItems,
   statusTiers,
   pinnedItems,
@@ -1364,6 +1364,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   hideEmptyProjects = true,
   onHideEmptyProjectsChange,
   onMarkAllRead,
+  onMarkSectionRead,
+  onArchiveSettled,
   hasUnreadItems = false,
   onOrganizeModeChange,
   onChatScopeChange,
@@ -1395,6 +1397,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onArchiveClicked,
   onSchedulesClicked,
   onTodayClicked,
+  onPullRequestsClicked,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -1432,12 +1435,21 @@ export const LoroSidebar = memo(function LoroSidebar({
   const newChatBinding = useCommandBinding('session.new');
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
+  const prsBinding = useCommandBinding('prs.open');
   const { canGoBack } = useNavigationAvailability();
+  const mergedFilterLabels = useMemo(
+    () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
+    [labels?.filter]
+  );
+  const mergedUpdatedLabels = useMemo(
+    () => ({ ...defaultLabels.updated, ...(labels?.updated ?? {}) }),
+    [labels?.updated]
+  );
   const mergedLabels: LoroSidebarLabels = {
     ...defaultLabels,
     ...labels,
-    filter: { ...defaultLabels.filter, ...(labels?.filter ?? {}) },
-    updated: { ...defaultLabels.updated, ...(labels?.updated ?? {}) },
+    filter: mergedFilterLabels,
+    updated: mergedUpdatedLabels,
   };
   const localNow = useStableNow();
   const now = statusNow ?? localNow;
@@ -1568,11 +1580,14 @@ export const LoroSidebar = memo(function LoroSidebar({
       showProjectContext: organizeMode !== 'workspace' && showUpdatedProjectNames,
       selectedItemId: updatedSelectedItemId ?? null,
       onSelectItem: onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveItem: onArchiveUpdatedItem,
       onMarkItemUnread: onMarkUpdatedItemUnread,
       onRenameItem: onRenameUpdatedItem,
       onSetItemParentConversation: onSetUpdatedItemParentConversation,
       onTogglePinItem: onToggleUpdatedItemPinned,
+      onMoveItemToFocus: onMoveUpdatedItemToFocus,
+      onSnoozeItem: onSnoozeUpdatedItem,
       onCopyItemUrl: onCopyUpdatedItemUrl,
       onShareItemWithTeam: onShareUpdatedItemWithTeam,
       onOpenPullRequest: onOpenUpdatedItemPullRequest,
@@ -1585,11 +1600,14 @@ export const LoroSidebar = memo(function LoroSidebar({
       showUpdatedProjectNames,
       updatedSelectedItemId,
       onSelectUpdatedItem,
+      onMarkSectionRead,
       onArchiveUpdatedItem,
       onMarkUpdatedItemUnread,
       onRenameUpdatedItem,
       onSetUpdatedItemParentConversation,
       onToggleUpdatedItemPinned,
+      onMoveUpdatedItemToFocus,
+      onSnoozeUpdatedItem,
       onCopyUpdatedItemUrl,
       onShareUpdatedItemWithTeam,
       onOpenUpdatedItemPullRequest,
@@ -1636,6 +1654,7 @@ export const LoroSidebar = memo(function LoroSidebar({
     !topContent &&
     !hasPinnedItems &&
     !afterSessionListContent &&
+    !statusTiers?.settled.length &&
     !sessionListProps?.isLoading;
   const chatScopeIsFiltered = chatScope === 'my' || chatScopeNarrowed;
   const workspaceEmptyState = isWorkspaceEmpty ? (
@@ -1668,7 +1687,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           ? mergedLabels.filter.emptyMyTasksHint
           : mergedLabels.filter.emptyAllTasksHint}
       </p>
-      {chatScopeIsFiltered && onChatScopeChange ? (
+      {chatScopeIsFiltered && (onClearNarrowedFilters || onChatScopeChange) ? (
         <Button
           type="button"
           variant="secondary"
@@ -1677,7 +1696,10 @@ export const LoroSidebar = memo(function LoroSidebar({
           fontWeight="var(--font-weight-medium)"
           xstyle={shellStyles.recovery}
           className={SIDEBAR_HELPER_TEXT_CLASS}
-          onClick={() => onChatScopeChange('team')}
+          onClick={() => {
+            if (onClearNarrowedFilters) onClearNarrowedFilters();
+            else onChatScopeChange?.('team');
+          }}
         >
           <Users
             {...stylex.props(shellStyles.glyph14Spaced)}
@@ -2128,6 +2150,16 @@ export const LoroSidebar = memo(function LoroSidebar({
               shortcut={todayBinding}
             />
           ) : null}
+          {onPullRequestsClicked ? (
+            <NavButton
+              active={activeNav === 'prs'}
+              isMobile={isMobile}
+              label={t('prs.nav', 'Pull Requests')}
+              icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+              onClick={onPullRequestsClicked}
+              shortcut={prsBinding}
+            />
+          ) : null}
           {onSchedulesClicked && schedulesAllowed ? (
             <NavButton
               active={activeNav === 'schedules'}
@@ -2197,9 +2229,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     headerAction={sectionHeaderFilterAction ?? undefined}
                     actions={pinSectionActions}
                     onDropIntoFocus={organizeMode === 'status' ? onDropFocusItem : undefined}
-                    onSettleSectionItem={
-                      organizeMode === 'status' ? onSettleUpdatedItem : undefined
-                    }
+                    onSettleSectionItem={onSettleUpdatedItem}
                     emptyTitle={mergedLabels.updated.emptyTitle}
                     emptyDescription={mergedLabels.updated.emptyDescription}
                     listProps={pinnedListProps}
@@ -2208,7 +2238,10 @@ export const LoroSidebar = memo(function LoroSidebar({
               ) : null}
               {organizeMode !== 'workspace' ? (
                 // Organize-mode structure and action parity: README.md#sidebar-and-session-rows.
-                !hasPinnedItems || updatedIsLoading || Boolean(updatedItems?.length) ? (
+                statusTiers ||
+                !hasPinnedItems ||
+                updatedIsLoading ||
+                Boolean(updatedItems?.length) ? (
                   <div
                     className={
                       hasPinnedItems ? undefined : stylex.props(shellStyles.pinnedStack).className
@@ -2230,6 +2263,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}
@@ -2252,7 +2287,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                 ) : null
               ) : (
                 <>
-                  {/* pb-1 (not pb-3): the GitHub Worktrees section, header and
+                  {/* pb-1 (not pb-3): the Repositories section, header and
                   repo list, renders just below as the sibling SessionList. */}
                   {topContent ? (
                     <div
@@ -2268,6 +2303,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   {sessionListProps ? (
                     <SessionList
                       {...sessionListProps}
+                      onMarkSectionRead={onMarkSectionRead}
                       className={sessionListClassName}
                       emptyState={workspaceEmptyState}
                       headerAction={
@@ -2280,7 +2316,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                     />
                   ) : null}
                   {afterSessionListContent}
-                  {statusTiers?.settled.length ? (
+                  {statusTiers ? (
                     // Settled conversations leave their groups for one section at the end.
                     <SidebarUpdatedSessionList
                       items={updatedItems ?? []}
@@ -2296,6 +2332,8 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onToggleBucket={onToggleUpdatedBucket}
                       onShowMore={onShowMoreUpdatedRows}
                       onShowLess={onShowLessUpdatedRows}
+                      onMarkSectionRead={onMarkSectionRead}
+                      onArchiveSettled={onArchiveSettled}
                       onArchiveItem={onArchiveUpdatedItem}
                       onMarkItemUnread={onMarkUpdatedItemUnread}
                       onRenameItem={onRenameUpdatedItem}

@@ -1,3 +1,4 @@
+import * as stylex from '@stylexjs/stylex';
 import { createRef } from 'react';
 
 import { Button } from '../src/button/button';
@@ -10,6 +11,7 @@ import { PopupContainerProvider } from '../src/popup/portal-container';
 import { ThemeRoot, forcedThemeClassNames } from '../src/theme/theme';
 import {
   all,
+  classesFor,
   classesOf,
   click,
   mount,
@@ -30,6 +32,10 @@ afterEach(async () => {
 const trigger = () => one('button[aria-haspopup="dialog"]');
 const panels = () => all('[role="dialog"]');
 const panel = () => panels()[0];
+
+const reference = stylex.create({
+  pressShift: { transform: { ':active': 'translateY(1px)' } },
+});
 
 describe('Popover', () => {
   test('Escape closes it and the trigger says so again', async () => {
@@ -233,5 +239,30 @@ describe('Popover', () => {
     assertNamed();
     await press('Escape');
     expect(trigger().getAttribute('aria-expanded')).toBe('false');
+  });
+
+  test('a rendered Button trigger carries data-popup-trigger while closed and skips the 1px press shift', async () => {
+    mounted = await mount(
+      <>
+        <Button variant="secondary" data-plain-button="">
+          Plain
+        </Button>
+        <Popover.Root>
+          <Popover.Trigger render={<Button variant="secondary" data-popover-trigger="" />}>
+            Filter
+          </Popover.Trigger>
+          <Popover.Content>
+            <Popover.Title>Filter sessions</Popover.Title>
+          </Popover.Content>
+        </Popover.Root>
+      </>
+    );
+    const plain = one('[data-plain-button]');
+    const popoverTrigger = one('[data-popover-trigger]');
+    const shift = classesFor(reference.pressShift);
+    expect(plain.hasAttribute('data-popup-trigger')).toBe(false);
+    expect(popoverTrigger.hasAttribute('data-popup-trigger')).toBe(true);
+    expect(classesOf(plain)).toEqual(expect.arrayContaining(shift));
+    expect(classesOf(popoverTrigger)).not.toEqual(expect.arrayContaining(shift));
   });
 });

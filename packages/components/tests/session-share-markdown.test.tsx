@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore } from 'jotai';
-import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MarkdownRenderer } from '../src/components/ai-gui/markdown-renderer';
 import { SessionReadonlyContext } from '../src/components/ai-gui/session-readonly-context';
 import { SessionLinkProvider } from '../src/components/ai-gui/session-link-context';
@@ -24,11 +24,6 @@ const testI18n = createTestI18n();
 (
   globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }
 ).IS_REACT_ACT_ENVIRONMENT = true;
-
-afterAll(async () => {
-  // Copy-tex installs a document listener; finish the renderer's lazy import before jsdom closes.
-  await vi.dynamicImportSettled();
-});
 
 describe('PR remote images', () => {
   let root: Root, container: HTMLDivElement;
@@ -232,7 +227,9 @@ describe('conversation Markdown images across row remounts', () => {
         )
       )
     );
-    const anchor = container.querySelector<HTMLAnchorElement>('a[href="https://example.com/build"]');
+    const anchor = container.querySelector<HTMLAnchorElement>(
+      'a[href="https://example.com/build"]'
+    );
     expect(anchor).not.toBeNull();
     expect(anchor!.querySelector('button')).toBeNull();
     const img = anchor!.querySelector('img')!;
@@ -393,7 +390,7 @@ describe('file Markdown images', () => {
             }),
     });
     await click();
-    expect(container.textContent).toContain('Machine offline');
+    expect(container.textContent).toContain('File is temporarily unavailable');
     expect(container.textContent).toContain('Retry');
     available = true;
     await click();
@@ -785,5 +782,27 @@ describe('Markdown session links', () => {
     );
     expect(container.querySelector('button[data-today-link]')).toBeNull();
     expect(container.querySelector('[data-today-link]')?.textContent).toBe('Today note');
+  });
+
+  it('renders a Today node https address as the same chip, opening its lody link', async () => {
+    const web =
+      'https://lody.ai/acme/today?member=user-1&date=2026-12-07&workspace=ws_1&focus=12%40987';
+    await act(async () =>
+      root.render(
+        withTestI18n(
+          <SessionLinkProvider enabled>
+            <MarkdownRenderer
+              text={`Check [Plan](${web}) or [x](https://lody.ai.evil.test/acme/today?member=user-1&date=2026-12-07&workspace=ws_1).`}
+            />
+          </SessionLinkProvider>,
+          testI18n
+        )
+      )
+    );
+    const chips = container.querySelectorAll<HTMLButtonElement>('button[data-today-link]');
+    expect(chips).toHaveLength(1);
+    expect(chips[0]!.textContent).toBe('Plan');
+    await act(async () => chips[0]!.click());
+    expect(opened).toEqual(['lody://today/user-1/2026-12-07?workspace=ws_1&focus=12%40987']);
   });
 });

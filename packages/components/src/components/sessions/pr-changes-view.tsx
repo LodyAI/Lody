@@ -206,7 +206,7 @@ export function PrChangesView({
   useEffect(() => {
     setOpenPaths(new Set());
   }, [selection]);
-  const stats = useMemo(() => sumPrFileStats(files), [files]);
+  const stats = useMemo(() => (state === 'ready' ? sumPrFileStats(files) : null), [state, files]);
   const visibleFiles = useMemo(() => {
     const query = filter.trim().toLowerCase();
     return query
@@ -363,13 +363,15 @@ export function PrChangesView({
             aria-label={t('sessions.prTab.filterFiles', 'Filter files')}
           />
         </div>
-        <span {...stylex.props(styles.stats)}>
-          <span {...stylex.props(styles.additions)}>+{stats.additions}</span>
-          <span {...stylex.props(styles.deletions)}>−{stats.deletions}</span>
-          <span {...stylex.props(styles.muted)}>
-            {files.length} {t('sessions.prTab.files', 'files')}
+        {stats && (
+          <span {...stylex.props(styles.stats)}>
+            <span {...stylex.props(styles.additions)}>+{stats.additions}</span>
+            <span {...stylex.props(styles.deletions)}>−{stats.deletions}</span>
+            <span {...stylex.props(styles.muted)}>
+              {files.length} {t('sessions.prTab.files', 'files')}
+            </span>
           </span>
-        </span>
+        )}
       </div>
 
       {historical && (

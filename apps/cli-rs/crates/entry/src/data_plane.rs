@@ -6,8 +6,7 @@ use crate::socket_paths::{
 use lody_app::{
     ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
     IdGeneratorPort, LocalMachineRegistration, MachineMonitorSampler, PortError, PortErrorKind,
-    PortResult, RemoteCatalogBootstrap, RoomObserverGeneration, SequentialIdGenerator,
-    VirtualClock, WorkspaceId,
+    PortResult, RemoteCatalogBootstrap, SequentialIdGenerator, VirtualClock, WorkspaceId,
 };
 use lody_telemetry::{ParityTraceEvent, ResultObserveExt as _, data_plane_span, emit_parity_event};
 use parking_lot::Mutex;
@@ -453,11 +452,14 @@ type RoomPushLockMap = BTreeMap<(String, DataPlaneRoom), Arc<tokio::sync::Mutex<
 
 struct DataPlaneHub {
     sync_port: Arc<dyn DataPlaneSyncPort>,
-    local_machine: Option<LocalMachineDataPlaneConfig>,
+    local_machine: Mutex<Option<LocalMachineDataPlaneConfig>>,
     limits: DataPlaneLimits,
     clock: Arc<dyn ClockPort>,
     presence_instance_id: Option<String>,
     registered_workspaces: Mutex<BTreeSet<String>>,
+    known_workspaces: Mutex<BTreeSet<String>>,
+    identity_generation: AtomicU64,
+    registration_lock: tokio::sync::Mutex<()>,
     presence_receivers: Mutex<BTreeMap<(u64, String), ConnectionSender>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
     on_room_changed: Mutex<Option<RoomChangedCallback>>,
@@ -493,11 +495,14 @@ impl DataPlaneHub {
         });
         let hub = Arc::new(Self {
             sync_port,
-            local_machine,
+            local_machine: Mutex::new(local_machine),
             limits,
             clock: Arc::clone(&clock),
             presence_instance_id,
             registered_workspaces: Mutex::new(BTreeSet::new()),
+            known_workspaces: Mutex::new(BTreeSet::new()),
+            identity_generation: AtomicU64::new(0),
+            registration_lock: tokio::sync::Mutex::new(()),
             presence_receivers: Mutex::new(BTreeMap::new()),
             active_session_presence: Mutex::new(BTreeMap::new()),
             on_room_changed: Mutex::new(None),
@@ -557,8 +562,12 @@ impl DataPlaneHub {
     }
 
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         {
@@ -574,7 +583,7 @@ impl DataPlaneHub {
             }
         }
         let Ok(Some(data_b64)) = self.sync_port.encode_session_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             session_id,
             status.as_ref(),
@@ -607,7 +616,8 @@ impl DataPlaneHub {
     }
 
     fn registration_for_workspace(&self, workspace_id: &str) -> Option<LocalMachineRegistration> {
-        let cfg = self.local_machine.as_ref()?;
+        let guard = self.local_machine.lock();
+        let cfg = guard.as_ref()?;
         let mut reg = cfg.registration.clone();
         if let Some(owner) = cfg.workspace_owners.get(workspace_id) {
             reg.owner_user_id = owner.clone();
@@ -616,10 +626,14 @@ impl DataPlaneHub {
     }
 
     async fn ensure_workspace_registered(&self, workspace_id: &str) {
-        let already = self.registered_workspaces.lock().contains(workspace_id);
-        if already {
+        self.known_workspaces
+            .lock()
+            .insert(workspace_id.to_string());
+        let _reg_guard = self.registration_lock.lock().await;
+        if self.registered_workspaces.lock().contains(workspace_id) {
             return;
         }
+        let identity_gen = self.identity_generation.load(Ordering::SeqCst);
         let Some(reg) = self.registration_for_workspace(workspace_id) else {
             return;
         };
@@ -631,7 +645,7 @@ impl DataPlaneHub {
             .await
             .map(|r| r.is_ok())
             .unwrap_or(false);
-        if ok {
+        if ok && self.identity_generation.load(Ordering::SeqCst) == identity_gen {
             self.registered_workspaces
                 .lock()
                 .insert(workspace_id.to_string());
@@ -646,12 +660,16 @@ impl DataPlaneHub {
     }
 
     fn send_presence_now(&self, workspace_id: &str, tx: &ConnectionSender) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         if let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             self.clock.now_epoch_ms().as_u64(),
         ) {
@@ -668,7 +686,7 @@ impl DataPlaneHub {
             if outcome == SendOutcome::Enqueued {
                 emit_parity_event(&ParityTraceEvent::PresencePublished {
                     workspace_id: workspace_id.to_string(),
-                    machine_id: cfg.registration.machine_id.clone(),
+                    machine_id,
                     online: true,
                 });
             }
@@ -682,7 +700,7 @@ impl DataPlaneHub {
         tx: &ConnectionSender,
         force_push: bool,
     ) {
-        if self.local_machine.is_none() || self.presence_instance_id.is_none() {
+        if self.local_machine.lock().is_none() || self.presence_instance_id.is_none() {
             return;
         }
         let key = (conn_id, workspace_id.to_string());
@@ -701,8 +719,12 @@ impl DataPlaneHub {
     }
 
     fn broadcast_presence_heartbeat(&self) {
-        let (Some(cfg), Some(instance_id)) = (&self.local_machine, &self.presence_instance_id)
-        else {
+        let machine_id = self
+            .local_machine
+            .lock()
+            .as_ref()
+            .map(|cfg| cfg.registration.machine_id.clone());
+        let (Some(machine_id), Some(instance_id)) = (machine_id, &self.presence_instance_id) else {
             return;
         };
         let targets: Vec<(u64, String, ConnectionSender)> = {
@@ -715,7 +737,7 @@ impl DataPlaneHub {
             return;
         }
         let Ok(Some(data_b64)) = self.sync_port.encode_local_machine_presence(
-            &cfg.registration.machine_id,
+            &machine_id,
             instance_id,
             self.clock.now_epoch_ms().as_u64(),
         ) else {
@@ -747,7 +769,7 @@ impl DataPlaneHub {
         let now_ms = self.clock.now_epoch_ms().as_u64();
         for (ws_id, sid, st) in active_sessions {
             if let Ok(Some(sess_b64)) = self.sync_port.encode_session_presence(
-                &cfg.registration.machine_id,
+                &machine_id,
                 instance_id,
                 &sid,
                 Some(&st),
@@ -977,6 +999,72 @@ impl DataPlaneBroadcaster {
         *self.hub.on_observer_changed.lock() = Some(cb);
     }
 
+    pub fn clear_callbacks(&self) {
+        *self.hub.on_room_changed.lock() = None;
+        *self.hub.on_observer_changed.lock() = None;
+    }
+
+    pub async fn update_local_machine_identity(
+        &self,
+        owner_user_id: String,
+        machine_name: String,
+        workspace_owners: BTreeMap<String, String>,
+    ) {
+        let reregistered_workspaces = {
+            let _reg_guard = self.hub.registration_lock.lock().await;
+            let identity_gen = self.hub.identity_generation.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+                cfg.registration.owner_user_id = owner_user_id;
+                cfg.registration.machine_name = machine_name;
+                cfg.workspace_owners = workspace_owners;
+            }
+            let mut targets: BTreeSet<String> = self.hub.registered_workspaces.lock().clone();
+            targets.extend(self.hub.known_workspaces.lock().iter().cloned());
+            targets.extend(self.hub.rooms.lock().keys().map(|(ws, _)| ws.clone()));
+            targets.extend(
+                self.hub
+                    .presence_receivers
+                    .lock()
+                    .keys()
+                    .map(|(_, ws)| ws.clone()),
+            );
+            self.hub.registered_workspaces.lock().clear();
+
+            let mut updated = Vec::new();
+            for ws_id in targets {
+                let Some(reg) = self.hub.registration_for_workspace(&ws_id) else {
+                    continue;
+                };
+                let reg_mid = reg.machine_id.clone();
+                let reg_name = reg.machine_name.clone();
+                let sync_port = Arc::clone(&self.hub.sync_port);
+                let ws = WorkspaceId(ws_id.clone());
+                let ok = tokio::task::spawn_blocking(move || {
+                    sync_port.register_local_machine(&ws, &reg)
+                })
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false);
+                if ok && self.hub.identity_generation.load(Ordering::SeqCst) == identity_gen {
+                    self.hub.registered_workspaces.lock().insert(ws_id.clone());
+                    data_plane_span("register_local_machine", &ws_id, "meta").in_scope(|| {
+                        emit_parity_event(&ParityTraceEvent::MachineRegistered {
+                            workspace_id: ws_id.clone(),
+                            machine_id: reg_mid,
+                            machine_name: reg_name,
+                        });
+                    });
+                    updated.push(ws_id);
+                }
+            }
+            updated
+        };
+        for ws_id in reregistered_workspaces {
+            self.hub.fire_room_changed(&ws_id, &DataPlaneRoom::Meta);
+            self.notify_room_updated(&ws_id, DataPlaneRoom::Meta).await;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn active_connection_count(&self) -> usize {
         self.hub.connections.lock().len()
@@ -1021,21 +1109,30 @@ impl DataPlaneBroadcaster {
                     res.server_version.clone(),
                 );
                 if let Some(delta) = res.payload {
-                    match encode_delta_payloads(&self.hub, delta) {
+                    let upd_envelope = build_data_plane_envelope(
+                        "update",
+                        workspace_id,
+                        &sub.peer_id,
+                        &room_val,
+                        None,
+                        res.server_version.as_deref(),
+                    );
+                    let payload_budget = compute_payload_budget(&self.hub.limits, &upd_envelope);
+                    match encode_delta_payloads(&self.hub, delta, payload_budget) {
                         Ok(payloads) => {
-                            for pl in payloads {
-                                let mut upd = Map::new();
-                                upd.insert("type".to_string(), json!("update"));
-                                upd.insert(
-                                    "protocolVersion".to_string(),
-                                    json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                            for (idx, pl) in payloads.into_iter().enumerate() {
+                                let mut upd = build_data_plane_envelope(
+                                    "update",
+                                    workspace_id,
+                                    &sub.peer_id,
+                                    &room_val,
+                                    None,
+                                    if idx == 0 {
+                                        res.server_version.as_deref()
+                                    } else {
+                                        None
+                                    },
                                 );
-                                upd.insert("workspaceId".to_string(), json!(workspace_id));
-                                upd.insert("peerId".to_string(), json!(sub.peer_id));
-                                upd.insert("room".to_string(), room_val.clone());
-                                if let Some(sv) = &res.server_version {
-                                    upd.insert("serverVersion".to_string(), json!(sv));
-                                }
                                 upd.insert("payload".to_string(), pl);
                                 match send_json_with_class(
                                     &sub.tx,
@@ -1127,60 +1224,9 @@ impl DataPlanePushSink for DataPlaneBroadcaster {
     }
 }
 
-pub(crate) struct CompositePushSink {
-    local: Arc<dyn DataPlanePushSink>,
-    remote: Arc<dyn DataPlanePushSink>,
-}
-
-impl CompositePushSink {
-    pub(crate) fn new(
-        local: Arc<dyn DataPlanePushSink>,
-        remote: Arc<dyn DataPlanePushSink>,
-    ) -> Self {
-        Self { local, remote }
-    }
-}
-
-impl DataPlanePushSink for CompositePushSink {
-    fn notify_room_updated(&self, workspace_id: &str, room: DataPlaneRoom) {
-        self.local.notify_room_updated(workspace_id, room.clone());
-        self.remote.notify_room_updated(workspace_id, room);
-    }
-
-    fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        self.local
-            .push_session_presence(workspace_id, session_id, status.clone());
-        self.remote
-            .push_session_presence(workspace_id, session_id, status);
-    }
-
-    fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        self.remote.retain_room_observer(workspace_id, room);
-    }
-
-    fn release_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {
-        self.remote.release_room_observer(workspace_id, room);
-    }
-
-    fn room_observer_generation(
-        &self,
-        workspace_id: &str,
-        room: &DataPlaneRoom,
-    ) -> RoomObserverGeneration {
-        self.remote.room_observer_generation(workspace_id, room)
-    }
-
-    fn sync_room_for_read_blocking(
-        &self,
-        workspace_id: &str,
-        room: DataPlaneRoom,
-        timeout_ms: u64,
-        retain_ms: u64,
-    ) -> PortResult<()> {
-        self.remote
-            .sync_room_for_read_blocking(workspace_id, room, timeout_ms, retain_ms)
-    }
-}
+#[path = "data_plane_composite.rs"]
+mod data_plane_composite;
+pub(crate) use data_plane_composite::CompositePushSink;
 
 pub(crate) fn write_remote_workspace_catalog(
     catalog_path: &Path,
@@ -1495,21 +1541,108 @@ pub(crate) fn ensure_local_identity_and_catalog(
     uid
 }
 
+const DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES: usize = 256;
+
+fn build_data_plane_envelope(
+    msg_type: &str,
+    workspace_id: &str,
+    peer_id: &str,
+    room_val: &Value,
+    request_id: Option<&str>,
+    server_version: Option<&str>,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("type".to_string(), Value::String(msg_type.to_string()));
+    map.insert(
+        "protocolVersion".to_string(),
+        Value::from(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+    );
+    map.insert(
+        "workspaceId".to_string(),
+        Value::String(workspace_id.to_string()),
+    );
+    map.insert("peerId".to_string(), Value::String(peer_id.to_string()));
+    if let Some(rid) = request_id {
+        map.insert("requestId".to_string(), Value::String(rid.to_string()));
+    }
+    map.insert("room".to_string(), room_val.clone());
+    if let Some(sv) = server_version {
+        map.insert("serverVersion".to_string(), Value::String(sv.to_string()));
+    }
+    map
+}
+
+fn compute_payload_budget(limits: &DataPlaneLimits, envelope: &Map<String, Value>) -> usize {
+    let Ok(serialized) = serde_json::to_string(&Value::Object(envelope.clone())) else {
+        return 0;
+    };
+    let envelope_bytes = serialized.len().saturating_add(1);
+    let remaining = limits
+        .max_frame_bytes
+        .saturating_sub(envelope_bytes)
+        .saturating_sub(DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES);
+    limits.max_payload_bytes.min(remaining)
+}
+
+fn parse_flock_record_clock(record: &Value) -> Option<(u64, u64, &str)> {
+    let clock = record.as_object()?.get("c")?.as_str()?;
+    let first_comma = clock.find(',')?;
+    if first_comma == 0 {
+        return None;
+    }
+    let rest = &clock[first_comma + 1..];
+    let second_rel = rest.find(',')?;
+    if second_rel == 0 || second_rel + 1 >= rest.len() {
+        return None;
+    }
+    let physical_time = clock[..first_comma].parse::<u64>().ok()?;
+    let logical_counter = rest[..second_rel].parse::<u64>().ok()?;
+    let peer_id = &rest[second_rel + 1..];
+    Some((physical_time, logical_counter, peer_id))
+}
+
 fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
+    if max_bytes == 0 {
+        return None;
+    }
     let serialized = serde_json::to_string(bundle).ok()?;
     if serialized.len() <= max_bytes {
         return Some(vec![bundle.clone()]);
     }
     let obj = bundle.as_object()?;
-    let version = obj.get("version").cloned().unwrap_or_else(|| json!(0));
+    let version = obj
+        .get("version")
+        .cloned()
+        .unwrap_or_else(|| Value::from(0));
     let entries = obj.get("entries")?.as_object()?;
+    let mut base_obj = Map::new();
+    base_obj.insert("version".to_string(), version.clone());
+    base_obj.insert("entries".to_string(), Value::Object(Map::new()));
+    let base_bytes = serde_json::to_string(&Value::Object(base_obj)).ok()?.len();
+    if base_bytes > max_bytes {
+        return None;
+    }
+    // Sort entries by HLC clock ascending before chunking, matching TS
+    // `chunkFlockBundle`: if a connection drops mid-catch-up after chunk 0 is
+    // imported, the client's version vector stays strictly behind every entry
+    // in later chunks so reconnect re-exports them without data loss.
+    let mut ordered_entries: Vec<_> = entries
+        .iter()
+        .map(|(k, v)| (k, v, parse_flock_record_clock(v)))
+        .collect();
+    ordered_entries.sort_by(|a, b| match (a.2, b.2) {
+        (Some(ca), Some(cb)) => ca.cmp(&cb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
     let mut chunks = Vec::new();
     let mut current = Map::new();
-    let mut current_bytes = 32usize;
-    for (k, v) in entries {
+    let mut current_bytes = base_bytes;
+    for (k, v, _) in ordered_entries {
         let entry_size =
-            serde_json::to_string(k).ok()?.len() + serde_json::to_string(v).ok()?.len() + 4;
-        if 32 + entry_size > max_bytes {
+            serde_json::to_string(k).ok()?.len() + serde_json::to_string(v).ok()?.len() + 2;
+        if base_bytes + entry_size > max_bytes {
             return None;
         }
         if !current.is_empty() && current_bytes + entry_size > max_bytes {
@@ -1517,7 +1650,7 @@ fn chunk_flock_bundle(bundle: &Value, max_bytes: usize) -> Option<Vec<Value>> {
                 "version": version,
                 "entries": Value::Object(std::mem::take(&mut current)),
             }));
-            current_bytes = 32;
+            current_bytes = base_bytes;
         }
         current.insert(k.clone(), v.clone());
         current_bytes += entry_size;
@@ -1558,21 +1691,25 @@ fn chunk_doc_base64(data_base64: &str, max_bytes: usize, transfer_id: &str) -> V
 fn encode_delta_payloads(
     hub: &DataPlaneHub,
     delta: DataPlaneDelta,
+    max_payload_bytes: usize,
 ) -> Result<Vec<Value>, &'static str> {
+    if max_payload_bytes == 0 {
+        return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
+    }
     match delta {
         DataPlaneDelta::DocUpdate { data_base64 } => {
             if data_base64.len() > hub.limits.max_assembled_bytes {
                 return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
             }
             let xfer = hub.next_transfer_id();
-            let chunks = chunk_doc_base64(&data_base64, hub.limits.max_payload_bytes, &xfer);
+            let chunks = chunk_doc_base64(&data_base64, max_payload_bytes, &xfer);
             if chunks.len() > hub.limits.max_chunk_count {
                 return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
             }
             Ok(chunks)
         }
         DataPlaneDelta::FlockJson { bundle } => {
-            let Some(chunks) = chunk_flock_bundle(&bundle, hub.limits.max_payload_bytes) else {
+            let Some(chunks) = chunk_flock_bundle(&bundle, max_payload_bytes) else {
                 return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
             };
             let mut out = Vec::with_capacity(chunks.len());
@@ -1584,7 +1721,7 @@ fn encode_delta_payloads(
             Ok(out)
         }
         DataPlaneDelta::FlockBinary { data_base64 } => {
-            if data_base64.len() > hub.limits.max_payload_bytes {
+            if data_base64.len() > max_payload_bytes {
                 return Err(LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE);
             }
             let encoded = serde_json::to_value(DataPlaneDelta::FlockBinary { data_base64 })
@@ -1743,18 +1880,108 @@ async fn handle_client_line(
             match export_res {
                 Ok(Ok(sync_res)) => {
                     let room_val = serde_json::to_value(&room).unwrap_or(Value::Null);
+                    let mut joined = build_data_plane_envelope(
+                        "joined",
+                        workspace_id,
+                        peer_id,
+                        &room_val,
+                        Some(request_id),
+                        sync_res.server_version.as_deref(),
+                    );
+                    let bare_joined_too_large =
+                        serde_json::to_string(&Value::Object(joined.clone()))
+                            .map(|s| s.len() + 1 > hub.limits.max_frame_bytes)
+                            .unwrap_or(true);
+                    if bare_joined_too_large {
+                        send_room_error(
+                            tx,
+                            workspace_id,
+                            peer_id,
+                            Some(request_id),
+                            &room_val,
+                            LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
+                            "Room join reply exceeds local data-plane frame budget",
+                            true,
+                        );
+                        send_room_status(
+                            tx,
+                            workspace_id,
+                            peer_id,
+                            &room_val,
+                            "error",
+                            OutboundClass::Control,
+                        );
+                        return;
+                    }
+                    let is_doc_room = matches!(room, DataPlaneRoom::Doc { .. });
+                    let upd_envelope = build_data_plane_envelope(
+                        "update",
+                        workspace_id,
+                        peer_id,
+                        &room_val,
+                        if is_doc_room { None } else { Some(request_id) },
+                        if is_doc_room {
+                            sync_res.server_version.as_deref()
+                        } else {
+                            None
+                        },
+                    );
+                    let joined_payload_budget = compute_payload_budget(&hub.limits, &joined);
+                    let update_payload_budget = compute_payload_budget(&hub.limits, &upd_envelope);
                     let payloads = match sync_res.payload {
-                        Some(delta) => match encode_delta_payloads(hub, delta) {
-                            Ok(list) => list,
-                            Err(code) => {
+                        Some(delta) => {
+                            match encode_delta_payloads(hub, delta, update_payload_budget) {
+                                Ok(list) => list,
+                                Err(code) => {
+                                    send_room_error(
+                                        tx,
+                                        workspace_id,
+                                        peer_id,
+                                        Some(request_id),
+                                        &room_val,
+                                        code,
+                                        "Room payload exceeds local data-plane frame budget",
+                                        true,
+                                    );
+                                    send_room_status(
+                                        tx,
+                                        workspace_id,
+                                        peer_id,
+                                        &room_val,
+                                        "error",
+                                        OutboundClass::Control,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        None => Vec::new(),
+                    };
+                    let mut extra_updates = Vec::new();
+                    let fits_in_joined = payloads.len() == 1
+                        && payloads[0].get("kind").and_then(Value::as_str)
+                            != Some("doc-update-chunk")
+                        && serde_json::to_string(&payloads[0])
+                            .map(|s| s.len() <= joined_payload_budget)
+                            .unwrap_or(false);
+                    if fits_in_joined {
+                        joined.insert("payload".to_string(), payloads[0].clone());
+                    } else if !payloads.is_empty() {
+                        if !is_doc_room {
+                            joined.insert("catchUpChunks".to_string(), Value::from(payloads.len()));
+                            let joined_too_large =
+                                serde_json::to_string(&Value::Object(joined.clone()))
+                                    .map(|s| s.len() + 1 > hub.limits.max_frame_bytes)
+                                    .unwrap_or(true);
+                            if joined_too_large {
                                 send_room_error(
                                     tx,
                                     workspace_id,
                                     peer_id,
                                     Some(request_id),
                                     &room_val,
-                                    code,
-                                    "Room payload exceeds local data-plane frame budget",
+                                    LOCAL_LORO_DATA_PLANE_PAYLOAD_TOO_LARGE,
+                                    "Room join reply exceeds local data-plane frame budget",
                                     true,
                                 );
                                 send_room_status(
@@ -1767,9 +1994,9 @@ async fn handle_client_line(
                                 );
                                 return;
                             }
-                        },
-                        None => Vec::new(),
-                    };
+                        }
+                        extra_updates = payloads;
+                    }
                     let became_observed = hub.subscribe(
                         conn_id,
                         workspace_id,
@@ -1778,47 +2005,26 @@ async fn handle_client_line(
                         sync_res.server_version.clone(),
                         tx.clone(),
                     );
-                    let mut joined = Map::new();
-                    joined.insert("type".to_string(), json!("joined"));
-                    joined.insert(
-                        "protocolVersion".to_string(),
-                        json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
-                    );
-                    joined.insert("workspaceId".to_string(), json!(workspace_id));
-                    joined.insert("peerId".to_string(), json!(peer_id));
-                    joined.insert("requestId".to_string(), json!(request_id));
-                    joined.insert("room".to_string(), room_val.clone());
-                    if let Some(sv) = &sync_res.server_version {
-                        joined.insert("serverVersion".to_string(), json!(sv));
-                    }
-                    let mut extra_updates = Vec::new();
-                    if payloads.len() == 1
-                        && payloads[0].get("kind").and_then(Value::as_str)
-                            != Some("doc-update-chunk")
-                    {
-                        joined.insert("payload".to_string(), payloads[0].clone());
-                    } else if !payloads.is_empty() {
-                        extra_updates = payloads;
-                    }
                     if send_json_with_class(tx, &Value::Object(joined), OutboundClass::OrderedRoom)
                         .is_disconnected()
                     {
                         hub.unregister_connection(conn_id);
                         return;
                     }
-                    for extra in extra_updates {
-                        let mut upd = Map::new();
-                        upd.insert("type".to_string(), json!("update"));
-                        upd.insert(
-                            "protocolVersion".to_string(),
-                            json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                    let last_extra_idx = extra_updates.len().saturating_sub(1);
+                    for (idx, extra) in extra_updates.into_iter().enumerate() {
+                        let mut upd = build_data_plane_envelope(
+                            "update",
+                            workspace_id,
+                            peer_id,
+                            &room_val,
+                            if is_doc_room { None } else { Some(request_id) },
+                            if is_doc_room && idx == last_extra_idx {
+                                sync_res.server_version.as_deref()
+                            } else {
+                                None
+                            },
                         );
-                        upd.insert("workspaceId".to_string(), json!(workspace_id));
-                        upd.insert("peerId".to_string(), json!(peer_id));
-                        upd.insert("room".to_string(), room_val.clone());
-                        if let Some(sv) = &sync_res.server_version {
-                            upd.insert("serverVersion".to_string(), json!(sv));
-                        }
                         upd.insert("payload".to_string(), extra);
                         match send_json_with_class(
                             tx,
@@ -2199,21 +2405,30 @@ async fn handle_client_line(
                         res.server_version.clone(),
                     );
                     if let Some(delta) = res.payload {
-                        match encode_delta_payloads(hub, delta) {
+                        let upd_envelope = build_data_plane_envelope(
+                            "update",
+                            workspace_id,
+                            &sub.peer_id,
+                            &room_val,
+                            None,
+                            res.server_version.as_deref(),
+                        );
+                        let payload_budget = compute_payload_budget(&hub.limits, &upd_envelope);
+                        match encode_delta_payloads(hub, delta, payload_budget) {
                             Ok(payloads) => {
-                                for pl in payloads {
-                                    let mut upd = Map::new();
-                                    upd.insert("type".to_string(), json!("update"));
-                                    upd.insert(
-                                        "protocolVersion".to_string(),
-                                        json!(LOCAL_LORO_DATA_PLANE_PROTOCOL_VERSION),
+                                for (idx, pl) in payloads.into_iter().enumerate() {
+                                    let mut upd = build_data_plane_envelope(
+                                        "update",
+                                        workspace_id,
+                                        &sub.peer_id,
+                                        &room_val,
+                                        None,
+                                        if idx == 0 {
+                                            res.server_version.as_deref()
+                                        } else {
+                                            None
+                                        },
                                     );
-                                    upd.insert("workspaceId".to_string(), json!(workspace_id));
-                                    upd.insert("peerId".to_string(), json!(sub.peer_id));
-                                    upd.insert("room".to_string(), room_val.clone());
-                                    if let Some(sv) = &res.server_version {
-                                        upd.insert("serverVersion".to_string(), json!(sv));
-                                    }
                                     upd.insert("payload".to_string(), pl);
                                     match send_json_with_class(
                                         &sub.tx,

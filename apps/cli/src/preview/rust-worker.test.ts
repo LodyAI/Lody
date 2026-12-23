@@ -656,14 +656,7 @@ describe('createRustPreviewWorker', () => {
     });
   });
 
-  it('keeps endpoint acquire and unconfirmed workspace RPC create unblocked during slow background cloudflared preparation', async () => {
-    const dlEntered = Promise.withResolvers<AbortSignal | undefined>();
-    vi.mocked(ensureCloudflaredBinary).mockImplementationOnce(async ({ signal }) => {
-      dlEntered.resolve(signal);
-      return new Promise<string>((_resolve, reject) =>
-        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
-      );
-    });
+  it('keeps legacy owner reports candidate-only and requires approval for a tunnel', async () => {
     const h = startWorkerHarness({
       hostHandler: (method) => {
         if (method === 'upsert-preview-state') return { ok: true };
@@ -686,9 +679,6 @@ describe('createRustPreviewWorker', () => {
       },
     });
     expect((rep.result as S.PreviewCandidateReportResponse).success).toBe(true);
-    const dlSignal = await dlEntered.promise;
-    expect(dlSignal?.aborted).toBe(false);
-
     const acq = await h.call({
       method: 'session/preview-endpoint-acquire',
       owner: ownerId,
@@ -717,7 +707,8 @@ describe('createRustPreviewWorker', () => {
         requestedByUserId: ownerId,
       },
     });
-    expect((status.result as S.SessionPreviewStatusResponse).success).toBe(true);
+    expect(status.result).toMatchObject({ success: true });
+    expect((status.result as S.SessionPreviewStatusResponse).connection).toBeUndefined();
 
     const createNoApproval = await h.call({
       method: 'session/preview-create',
@@ -737,20 +728,7 @@ describe('createRustPreviewWorker', () => {
       error: 'user_confirmation_required',
     });
 
-    const rev = await h.call({
-      method: 'session/preview-revoke',
-      owner: ownerId,
-      runtimeBaseUrl: 'https://runtime.example.test',
-      params: {
-        type: 'session/preview-revoke',
-        machineId,
-        workspaceId,
-        sessionId,
-        requestedByUserId: ownerId,
-      },
-    });
-    expect((rev.result as S.SessionPreviewRevokeResponse).success).toBe(true);
-    expect(dlSignal?.aborted).toBe(true);
+    expect((await fetch(viewerUrl!)).ok).toBe(true);
   });
 
   it('cleans up tunnels and endpoints across mismatched runtimeBaseUrl/empty owner and on stopProcess revoke', async () => {

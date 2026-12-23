@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CodeCollabV3TrustedRemoteContextSchema } from '@lody/shared/code-collab-v3';
 import {
   decodeExternalList,
   decodeExternalObject,
@@ -124,6 +125,7 @@ function capabilityForOperation(name: string): PlatformCapability {
   if (name.startsWith('workspaceMembers:')) return 'teamSharing';
   if (name.startsWith('e2eeMachineSharing:')) return 'teamSharing';
   if (name.startsWith('promptShortcuts:')) return 'cloudAccount';
+  if (name.startsWith('feedback:')) return 'bugReport';
   if (name.startsWith('billing:') || name.startsWith('referrals:')) return 'billing';
   if (name.startsWith('usage:')) return 'usageAnalytics';
   if (name.startsWith('github:') || name.startsWith('githubPersonalAuthorization:'))
@@ -170,6 +172,20 @@ function objectDecoder<T>(boundary: string, schema: z.ZodType<T>): CloudOperatio
       onDiagnostic: reportCloudBoundaryDiagnostic,
     });
 }
+
+const UserFeedbackItemSchema = z.object({
+  id: z.string().min(1),
+  source: z.enum(['app', 'mcp', 'cli']),
+  description: z.string(),
+  status: z.enum(['open', 'in_progress', 'fixed', 'wontfix']),
+  publicPrUrl: z.string().nullable(),
+  publicPrNumber: z.number().nullable(),
+  fixedInVersion: z.string().nullable(),
+  note: z.string().nullable(),
+  hasDiagnostics: z.boolean(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+});
 
 const E2eeMemberWorkspaceSchema = z
   .object({
@@ -304,6 +320,10 @@ const MachineSessionAccessSchema = z
   .object({
     machineId: z.string().min(1),
     readSharedSessionIds: z.array(z.string()),
+    // Keep malformed advertisements distinct from an older Host that omitted the field.
+    codeCollabV3StreamsContext: CodeCollabV3TrustedRemoteContextSchema.nullable()
+      .optional()
+      .catch(null),
     canManage: z.boolean(),
   })
   .passthrough();
@@ -832,6 +852,13 @@ export const cloudOperations = {
     deleteScheduleAlarm: mutation<ConvexApi['cloudMachines']['deleteScheduleAlarm']>(
       'cloudMachines:deleteScheduleAlarm'
     ),
+  },
+  feedback: {
+    listMine: query<ConvexApi['feedback']['listMine']>(
+      'feedback:listMine',
+      listDecoder('convex.feedback.listMine', UserFeedbackItemSchema)
+    ),
+    submit: mutation<ConvexApi['feedback']['submit']>('feedback:submit'),
   },
   usage: {
     getWorkspaceUsageCalendar: query<ConvexApi['usage']['getWorkspaceUsageCalendar']>(

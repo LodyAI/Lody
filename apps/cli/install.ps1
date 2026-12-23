@@ -1,5 +1,6 @@
 param(
   [ValidateSet('stable','next','nightly')][string]$Channel='stable',
+  [ValidateSet('node','rust')][string]$Runtime='node',
   [string]$Auth='',
   [string]$E2eeOffer='',
   [switch]$NoStart,
@@ -12,6 +13,7 @@ param(
   [switch]$Yes
 )
 $ErrorActionPreference='Stop'
+if($Runtime -eq 'rust'){throw 'The Rust daemon (-Runtime rust) is not supported on Windows yet; omit -Runtime to install the standard daemon.'}
 if($PSBoundParameters.ContainsKey('E2eeOffer')){
   if(-not $E2eeOffer){throw 'Missing encrypted pairing command'}
   if($Auth){throw '-E2eeOffer cannot be combined with -Auth.'}
@@ -39,11 +41,26 @@ if($Uninstall){
 $base=if($env:LODY_INSTALL_BASE_URL){$env:LODY_INSTALL_BASE_URL.TrimEnd('/')}else{'__LODY_INSTALL_ORIGIN__'}
 $origin=[Uri]$base
 if($origin.Scheme -ne 'https' -and -not($origin.Scheme -eq 'http' -and $origin.IsLoopback)){throw 'Installer origin must use HTTPS'}
-$architecture=[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
-$platform=switch($architecture){'x64'{'win32-x64'} 'arm64'{'win32-arm64'} default{throw 'Unsupported Windows architecture'}}
+# RuntimeInformation is the most precise probe (it reports the OS architecture even from an
+# emulated process), but Windows PowerShell 5.1 cannot resolve the type when .NET Framework
+# predates 4.7.1 or its facade assembly is not loaded, where probing it yields null. The
+# PROCESSOR_ARCHITEW6432/PROCESSOR_ARCHITECTURE variables predate .NET entirely, so they are
+# always available on Windows; PROCESSOR_ARCHITEW6432 reveals the real OS architecture to a
+# 32-bit process on a 64-bit OS.
+$architecture=''
+try{$architecture=[System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()}catch{}
+if(-not $architecture){
+  $archEnv=if($env:PROCESSOR_ARCHITEW6432){$env:PROCESSOR_ARCHITEW6432}else{$env:PROCESSOR_ARCHITECTURE}
+  if($archEnv){$architecture=$archEnv.ToLowerInvariant()}
+}
+$platform=switch($architecture){'x64'{'win32-x64'} 'amd64'{'win32-x64'} 'arm64'{'win32-arm64'} default{throw 'Unsupported Windows architecture'}}
 $tmp=Join-Path ([IO.Path]::GetTempPath()) ('lody-install-'+[Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($tmp) | Out-Null
 try {
+  # Windows PowerShell 5.1 negotiates TLS through ServicePointManager, where old .NET
+  # Framework defaults may exclude TLS 1.2 while the release service requires it; additive
+  # so newer protocols stay enabled. .NET Core (PowerShell 7+) ignores this API.
+  try{[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12}catch{}
   $response=Invoke-WebRequest -UseBasicParsing -Uri "$base/api/install/daemon/$Channel/$platform" -TimeoutSec 120
   if($response.Content.Length -gt 131072){throw 'Oversized release metadata'}
   $lines=([string]$response.Content).TrimEnd("`n").Split("`n")

@@ -1,13 +1,6 @@
-//! R19 local at-rest keys for encrypted workspace namespace databases.
-//!
-//! An encrypted workspace's `ns_<hex>.sqlite3` is sealed by `loro-repo-storage` with a 32-byte
-//! key the host supplies per namespace. The key is never persisted: it is derived on unlock from
-//! the device secrets inside the workspace custody container, which only opens through the host
-//! `KekCustody` (OS keystore). The custody DEK is not used because `rewrap_kek` rotates it, while
-//! the device secrets stay fixed for the device's lifetime in the workspace.
-//!
-//! Plaintext and locked workspaces have no key, so their namespaces open unchanged (or, once
-//! sealed, fail closed with `at_rest` `key_required`).
+//! Legacy schema 2 namespace decryption for mobile and app-server upgrades.
+//! Derive the original key from the stable device seed on unlock. The custody DEK
+//! rotates during KEK rewrap and cannot identify the original storage key.
 
 use super::LoroE2eeRuntimeEngine;
 use super::custody::unseal_custody_blob;
@@ -51,6 +44,11 @@ impl AtRestKeyRing {
 
     pub(super) fn forget(&self, namespace: &str) {
         self.keys.write().remove(namespace);
+    }
+
+    /// Clears all cached namespace at-rest keys (e.g. on client teardown or stop).
+    pub fn forget_all(&self) {
+        self.keys.write().clear();
     }
 }
 

@@ -106,6 +106,39 @@ export const taskOwnerSelectionAtom = atom<
   }
 );
 
+/**
+ * Machines chosen in the sidebar filter, per workspace (`{ [workspaceId]: machineId[] }`).
+ * Empty means every machine.
+ */
+const chatScopeMachineIdsByWorkspaceAtom = atomWithStorage<Record<string, string[]>>(
+  'lody-sidebar-chat-scope-machines-by-workspace',
+  {},
+  createRendererIsolatedJSONStorage<Record<string, string[]>>()
+);
+
+const EMPTY_MACHINE_IDS: readonly string[] = Object.freeze([]);
+
+/**
+ * The sidebar machine filter for the current workspace. Reading outside a
+ * workspace returns an empty array; writing outside a workspace is a no-op.
+ */
+export const taskMachineSelectionAtom = atom<readonly string[], [readonly string[]], void>(
+  (get) => {
+    const workspaceId = get(currentWorkspaceIdAtom);
+    if (!workspaceId) return EMPTY_MACHINE_IDS;
+    return get(chatScopeMachineIdsByWorkspaceAtom)[workspaceId] ?? EMPTY_MACHINE_IDS;
+  },
+  (get, set, next) => {
+    const workspaceId = get(currentWorkspaceIdAtom);
+    if (!workspaceId) return;
+    const { [workspaceId]: _previous, ...rest } = get(chatScopeMachineIdsByWorkspaceAtom);
+    set(
+      chatScopeMachineIdsByWorkspaceAtom,
+      next.length > 0 ? { ...rest, [workspaceId]: [...next] } : rest
+    );
+  }
+);
+
 export type RepoCollapseState = Record<string, boolean>;
 
 /**
@@ -344,7 +377,7 @@ export const localProjectsSectionCollapseStateAtom = atomWithStorage<Record<stri
 );
 
 /**
- * Whether the "GitHub Worktrees" section header is collapsed - persisted.
+ * Whether the "Repositories" section header is collapsed - persisted.
  */
 export const githubWorktreesSectionCollapsedAtom = atomWithStorage<boolean>(
   'lody-sidebar-github-worktrees-section-collapsed',
@@ -424,7 +457,7 @@ export type SidebarOrganizeMode = 'workspace' | 'updated' | 'status';
 
 /**
  * How the sidebar groups items.
- * - 'workspace' = group by Chats / Local Projects / GitHub Worktrees (default)
+ * - 'workspace' = group by Chats / Local Projects / Repositories (default)
  * - 'updated'   = single flat list sorted by latest-update recency
  * - 'status'    = the Status view: Pinned, then Focus / Later / Settled
  *                 (`specs/sidebar-status-view.md`)

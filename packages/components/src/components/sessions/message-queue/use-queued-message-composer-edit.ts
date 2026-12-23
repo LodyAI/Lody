@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { useAtom, useStore } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import {
@@ -168,6 +168,26 @@ export function useQueuedMessageComposerEdit({
     });
   }, [edit, onEvent, releaseLock, retire]);
 
+  // The local queue snapshot can drop the row before the writer resolves.
+  const [deleting, setDeleting] = useState(false);
+  const remove = useCallback(
+    async (removeRow: (cid: string) => Promise<boolean>) => {
+      if (!edit || !editingItem || deleting) return;
+      setDeleting(true);
+      try {
+        if (!(await removeRow(edit.cid))) return;
+        if (store.get(queuedMessageEditAtomFamily(sessionId)) !== edit) return;
+        retire(edit);
+        const composer = composerRef.current;
+        if (composer) composer.finishQueueEdit('restore');
+        else finishDraftWithoutComposer(sessionId, 'restore');
+      } finally {
+        setDeleting(false);
+      }
+    },
+    [composerRef, deleting, edit, editingItem, finishDraftWithoutComposer, retire, sessionId, store]
+  );
+
   const removeKeptBlock = useCallback(
     (index: number) => {
       setEdit((current) =>
@@ -255,7 +275,7 @@ export function useQueuedMessageComposerEdit({
   }, [cid, renewing, updateMessageQueueItem]);
 
   // The row ran or was removed meanwhile: the edit becomes an ordinary draft.
-  const gone = ready && edit !== undefined && editingItem === undefined;
+  const gone = !deleting && ready && edit !== undefined && editingItem === undefined;
   useEffect(() => {
     if (!gone || !edit) return;
     retire(edit);
@@ -325,6 +345,7 @@ export function useQueuedMessageComposerEdit({
     position,
     start,
     cancel,
+    remove,
     save,
     removeKeptBlock,
     discardPendingSave,

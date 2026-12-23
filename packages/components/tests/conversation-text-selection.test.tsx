@@ -19,7 +19,6 @@ import {
 import { QuoteSourceNavigatorProvider } from '../src/components/ai-gui/quote-source-context';
 import { MessageTextWithChips } from '../src/components/mentions/message-text-chips';
 import { ChatShareCard } from '../src/components/share-card/chat-share-card';
-import 'katex/contrib/copy-tex';
 import { useConversationStreamItems } from '../src/hooks/use-conversation-stream-items';
 import type { ConversationView } from '../src/lib/conversation-view';
 import {
@@ -163,30 +162,6 @@ it('copies and retains local input without inventing history, and releases it on
   await act(async () => root.render(<Probe rows={[]} view={view} />));
   expect(state.keepMounted).toEqual([]);
   expect(document.getSelection()!.isCollapsed).toBe(true);
-});
-
-it('blocks formula clipboard conversion until every selected row is ready', async () => {
-  const rows = [row('a', 0), row('loading', 1, false), row('c', 2)];
-  await act(async () => root.render(<Probe rows={rows} />));
-  viewport.querySelector('span')!.insertAdjacentHTML('beforeend', renderToString('x^2'));
-  await act(async () => select(0, 2));
-  const contents = new Map<string, string>();
-  const copy = () => {
-    const event = new Event('copy', { bubbles: true, cancelable: true });
-    Object.defineProperty(event, 'clipboardData', {
-      value: { setData: (format: string, value: string) => contents.set(format, value) },
-    });
-    viewport.dispatchEvent(event);
-  };
-
-  await act(async () => copy());
-  expect(contents.size).toBe(0);
-  expect(viewport.querySelector('output')!.textContent).toBe('copy incomplete');
-
-  await act(async () => root.render(<Probe rows={rows.map((r) => ({ ...r, ready: true }))} />));
-  await act(async () => copy());
-  expect(contents.get('text/plain')).toContain('$x^2$');
-  expect(contents.get('text/plain')).toContain('loading original prose');
 });
 
 it('releases a cancelled touch candidate when scrolling produces no native selection', async () => {
@@ -737,6 +712,78 @@ it('prevents an inactive or unmounting MessageQuoteAction instance from clearing
   }
 });
 
+it('accepts a continuous selection across process chrome rows within one turn', async () => {
+  const area = document.createElement('div');
+  area.innerHTML = [
+    '<div data-conversation-row-key="r0" data-conversation-turn-id="t1" data-virtual-index="0"><div data-message-quote-text><p>First narration passage</p></div></div>',
+    '<div data-conversation-row-key="r1" data-conversation-turn-id="t1" data-virtual-index="1"><div><span>Ran 67 commands · read 3 files</span></div></div>',
+    '<div data-conversation-row-key="r2" data-conversation-turn-id="t1" data-virtual-index="2"><div data-message-quote-text><p>Second narration passage</p></div></div>',
+  ].join('');
+  host.append(area);
+  area.getBoundingClientRect = () =>
+    ({
+      left: 0,
+      right: 400,
+      top: 0,
+      bottom: 600,
+      width: 400,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  const rangeRect = {
+    left: 40,
+    right: 220,
+    top: 120,
+    bottom: 140,
+    width: 180,
+    height: 20,
+    x: 40,
+    y: 120,
+    toJSON: () => ({}),
+  } as DOMRect;
+  const getClientRectsSpy = vi.spyOn(Range.prototype, 'getClientRects').mockReturnValue({
+    0: rangeRect,
+    length: 1,
+    item: (index: number) => (index === 0 ? rangeRect : null),
+    [Symbol.iterator]: function* () {
+      yield rangeRect;
+    },
+  } as unknown as DOMRectList);
+  const quoted: string[] = [];
+  try {
+    await act(async () =>
+      root.render(
+        <MessageQuoteAction
+          root={area}
+          enabled
+          onQuote={(text) => {
+            quoted.push(text);
+            return true;
+          }}
+        />
+      )
+    );
+    const start = area.querySelectorAll('p')[0]!.firstChild!;
+    const end = area.querySelectorAll('p')[1]!.firstChild!;
+    await act(async () => {
+      document.getSelection()!.setBaseAndExtent(start, 0, end, end.textContent!.length);
+      document.dispatchEvent(new Event('selectionchange'));
+      vi.advanceTimersByTime(32);
+    });
+    // Same turn with all rows mounted: the action is a plain Quote, not "Quote passages separately".
+    const action = document.body.querySelector<HTMLElement>('[data-message-quote-action] button');
+    expect(action?.textContent).not.toContain('separately');
+    await act(async () => {
+      action!.click();
+    });
+    expect(quoted).toEqual(['First narration passage\n\nSecond narration passage']);
+  } finally {
+    getClientRectsSpy.mockRestore();
+    area.remove();
+  }
+});
 it('locates quote sources in reverse order, handles multi-row turns, and skips earlier user quote spans', () => {
   const repeatedQuote = formatMessageQuote('Keep the reading position stable.');
   const messages = [

@@ -21,15 +21,59 @@ pub use lody_ports::{
     AutomationRegistrationInput, AutomationRunInput, AutomationWaitRecord, BackendProfile,
     BranchListPage, BranchListQuery, BrowseDirectoryEntry, BrowseDirectoryPage,
     BrowseDirectoryQuery, BrowseEntryHints, BrowseRootsInfo, CODE_COLLAB_MAX_CHECK_PATHS,
-    CapabilitySet, CheckoutBranchOutcome, ClockPort, CloudAttachmentUploadPort,
-    CodeCollabCallContext, CodeCollabCheckPathsOk, CodeCollabCheckPathsRequest,
-    CodeCollabDirEntryKind, CodeCollabEncodedTextPayload, CodeCollabErrorCode,
-    CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk, CodeCollabInitDirectoryRequest,
-    CodeCollabListDirEntry, CodeCollabListDirOk, CodeCollabOpenDiffManifestRequest,
-    CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk, CodeCollabReadBlobOk,
-    CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest, CodeCollabRefreshTextResponse,
-    CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult, CodeCollabSaveTextRequest,
-    CodeCollabSaveTextResponse, CodeCollabSearchFilesOk, CodeCollabTextFormat, CustomCommandSpec,
+    CODE_COLLAB_V3_CAPABILITY_GENERATION, CODE_COLLAB_V3_DEFAULT_LIMIT,
+    CODE_COLLAB_V3_LOCAL_ENVELOPE_OVERHEAD_BYTES, CODE_COLLAB_V3_MAX_ACCEPT_ENCODINGS,
+    CODE_COLLAB_V3_MAX_BINARY_PREVIEW_BYTES, CODE_COLLAB_V3_MAX_BLOCK_RAW_BYTES,
+    CODE_COLLAB_V3_MAX_BLOCKS_PER_RESPONSE, CODE_COLLAB_V3_MAX_CANDIDATES_PER_STEP,
+    CODE_COLLAB_V3_MAX_CHECK_PATHS, CODE_COLLAB_V3_MAX_DIFF_PATHS, CODE_COLLAB_V3_MAX_DIFF_READS,
+    CODE_COLLAB_V3_MAX_KNOWN_KEYS, CODE_COLLAB_V3_MAX_LIMIT, CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
+    CODE_COLLAB_V3_MAX_PATH_BYTES, CODE_COLLAB_V3_MAX_QUERY_BYTES,
+    CODE_COLLAB_V3_MAX_READ_RAW_BYTES, CODE_COLLAB_V3_MAX_SAFE_JS_INT,
+    CODE_COLLAB_V3_MAX_SAVE_BLOCKS, CODE_COLLAB_V3_MAX_TEXT_BYTES, CODE_COLLAB_V3_MAX_TOKEN_LEN,
+    CODE_COLLAB_V3_SAVE_BITMAP_MAX_BYTES, CapabilitySet, CheckoutBranchOutcome, ClockPort,
+    CloudAttachmentUploadPort, CodeCollabCallContext, CodeCollabCheckPathsOk,
+    CodeCollabCheckPathsRequest, CodeCollabDirEntryKind, CodeCollabEncodedTextPayload,
+    CodeCollabErrorCode, CodeCollabFileIndexSnapshot, CodeCollabInitDirectoryOk,
+    CodeCollabInitDirectoryRequest, CodeCollabListDirEntry, CodeCollabListDirOk,
+    CodeCollabOpenDiffManifestRequest, CodeCollabOpenDiffManifestResponse, CodeCollabOpenTextOk,
+    CodeCollabReadBlobOk, CodeCollabReadBlobRequest, CodeCollabRefreshTextRequest,
+    CodeCollabRefreshTextResponse, CodeCollabRpcError, CodeCollabRpcPort, CodeCollabRpcResult,
+    CodeCollabSaveTextRequest, CodeCollabSaveTextResponse, CodeCollabSearchFilesOk,
+    CodeCollabTextFormat, CodeCollabV3AbortedStatus, CodeCollabV3BlockEncoding,
+    CodeCollabV3Capabilities, CodeCollabV3CheckEntry, CodeCollabV3CheckEntryKind,
+    CodeCollabV3CheckPage, CodeCollabV3CommittingStatus, CodeCollabV3CommonParams,
+    CodeCollabV3ConflictStatus, CodeCollabV3Consistency, CodeCollabV3ContentMatchesStatus,
+    CodeCollabV3ContextOk, CodeCollabV3ContextRequest, CodeCollabV3ContextResponse,
+    CodeCollabV3Coverage, CodeCollabV3DataBlock, CodeCollabV3DiffBlobDescriptor,
+    CodeCollabV3DiffDetail, CodeCollabV3DiffDetailStatus, CodeCollabV3DiffDetailsOk,
+    CodeCollabV3DiffEntry, CodeCollabV3DiffEntryStatus, CodeCollabV3DiffInlineBlocks,
+    CodeCollabV3DiffInlinePatch, CodeCollabV3DiffPage, CodeCollabV3DiffPatchDescriptor,
+    CodeCollabV3DiffReadItem, CodeCollabV3DiffReadItemErr, CodeCollabV3DiffReadItemError,
+    CodeCollabV3DiffReadItemOk, CodeCollabV3DiffReadItemResult, CodeCollabV3DiffReadOk,
+    CodeCollabV3DiffReadRequest, CodeCollabV3DiffReadResponse, CodeCollabV3DiffRequest,
+    CodeCollabV3DiffResponse, CodeCollabV3DiffSide, CodeCollabV3DiffSource, CodeCollabV3DirEntry,
+    CodeCollabV3DirPage, CodeCollabV3DiskState, CodeCollabV3EncodedBlock,
+    CodeCollabV3EntryOrTooLarge, CodeCollabV3ErrorCode, CodeCollabV3ErrorResponse,
+    CodeCollabV3ErrorStatus, CodeCollabV3FileDescriptor, CodeCollabV3FileIdentity,
+    CodeCollabV3FileInspection, CodeCollabV3FileKind, CodeCollabV3FileOk,
+    CodeCollabV3FileUnchanged, CodeCollabV3InlineRange, CodeCollabV3ItemTooLarge,
+    CodeCollabV3LocateLineFound, CodeCollabV3LocateLineSeeking, CodeCollabV3LocateStepResult,
+    CodeCollabV3MessageBudget, CodeCollabV3MessageEncoding, CodeCollabV3OkStatus,
+    CodeCollabV3PatchSegmentDescriptor, CodeCollabV3PatchStatus, CodeCollabV3QueryFileParams,
+    CodeCollabV3QueryKind, CodeCollabV3QueryRequest, CodeCollabV3QueryResponse,
+    CodeCollabV3ReadBlock, CodeCollabV3ReadOk, CodeCollabV3ReadRequest, CodeCollabV3ReadResponse,
+    CodeCollabV3RichErrorResponse, CodeCollabV3SaveAborted, CodeCollabV3SaveBeginOk,
+    CodeCollabV3SaveClaimOutcome, CodeCollabV3SaveCommitting, CodeCollabV3SaveConflict,
+    CodeCollabV3SaveContentMatches, CodeCollabV3SaveFaultMode, CodeCollabV3SaveLedgerRecord,
+    CodeCollabV3SaveLedgerState, CodeCollabV3SaveOk, CodeCollabV3SavePutOk,
+    CodeCollabV3SaveRequest, CodeCollabV3SaveResponse, CodeCollabV3SaveUnknown,
+    CodeCollabV3SaveUploadExpired, CodeCollabV3SaveUploading, CodeCollabV3SaveWriteOutcome,
+    CodeCollabV3ScanError, CodeCollabV3SearchEntry, CodeCollabV3SearchOrder,
+    CodeCollabV3SearchPage, CodeCollabV3StreamsAuthKind, CodeCollabV3StreamsAuthPort,
+    CodeCollabV3StreamsAuthRequest, CodeCollabV3StreamsContextSnapshot,
+    CodeCollabV3StreamsVerifiedGrant, CodeCollabV3UnchangedResponse, CodeCollabV3UnchangedStatus,
+    CodeCollabV3UnknownStatus, CodeCollabV3UploadExpiredStatus, CodeCollabV3UploadingStatus,
+    CodeCollabV3VerifiedFileRead, CodeCollabV3VerifiedStreamsCaller, CustomCommandSpec,
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
     DelegatedResultRecord, DiffCaptureScope, DiffFileEntry, DirectoryChildEntry, DirectoryListPage,
     EntitlementStatus, EpochMs, ErrorCode, ErrorDisposition, FileSearchResult, HistoryBlock,
@@ -45,7 +89,8 @@ pub use lody_ports::{
     PendingInboxInputSummary, PermissionDecision, PlatformCapability, PortError, PortErrorKind,
     PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedProjectAdd, PreparedSessionImage, PreviewCandidateRecord, ProfileId,
-    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
+    ProjectFileReadResult, ProjectHistoryAction, ProjectHistoryPort, ProjectHistoryProvider,
+    ProjectHistoryRequest, ProjectLocalMemberProbe, ProjectSkillEntry, ProjectSkillGroupEntry,
     ProjectSkillsListing, ProjectSubmoduleProbe, RemoteCatalogBootstrap, RemoteCatalogWorkspace,
     RemoteCloudDiagnostics, RemoteMachinePresence, RemoteRegistrationState, RemoteSyncBridge,
     RemoteSyncContext, RemoteSyncHandle, RemoteWorkspaceDiagnostic, ResolveLocalAttachmentRequest,
@@ -68,7 +113,12 @@ pub use lody_ports::{
     WorkspaceBundleImportOutcome, WorkspaceBundlePlan, WorkspaceBundlePlanRoom,
     WorkspaceBundlePort, WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
     encode_uri_component, get_machine_monitor_observer_key, get_machine_monitor_snapshot_key,
-    platform_machine_monitor_sample_ms,
+    is_valid_v3_accept_encodings, is_valid_v3_content_key, is_valid_v3_diff_rel_path,
+    is_valid_v3_rel_file_path, is_valid_v3_root_id, is_valid_v3_save_id, is_valid_v3_sha256_digest,
+    is_valid_v3_text_format, parse_v3_diff_read_request, parse_v3_diff_request,
+    platform_machine_monitor_sample_ms, validate_v3_diff_read_request, validate_v3_diff_request,
+    validate_v3_query_file_params, validate_v3_query_request, validate_v3_read_request,
+    validate_v3_save_request,
 };
 pub use machine_agent_config::{
     ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
@@ -533,6 +583,10 @@ pub enum AppQuery {
         local_project_id: Option<LocalProjectId>,
         root_path: Option<PathBuf>,
     },
+    ProbeLocalProjectMember {
+        workspace_id: WorkspaceId,
+        local_project_id: LocalProjectId,
+    },
     ListProjectBranches {
         workspace_id: WorkspaceId,
         local_project_id: Option<LocalProjectId>,
@@ -576,6 +630,8 @@ pub enum AppQuery {
     ListGlobalSkills {
         home_dir: PathBuf,
         known_fingerprint: Option<String>,
+        data_dir: Option<PathBuf>,
+        magpie_gateway_url: Option<String>,
     },
     ListWorktreeFiles {
         workspace_id: WorkspaceId,
@@ -689,6 +745,7 @@ impl AppQuery {
     pub fn target_workspace(&self) -> Option<&WorkspaceId> {
         match self {
             Self::InspectProjectGitSummary { workspace_id, .. }
+            | Self::ProbeLocalProjectMember { workspace_id, .. }
             | Self::PreflightProjectRemoval { workspace_id, .. }
             | Self::ListWorkspaceProjects { workspace_id }
             | Self::ListProjectBranches { workspace_id, .. }
@@ -806,6 +863,7 @@ pub enum AppResponse {
         projects: Vec<LocalProjectRecord>,
     },
     ProjectGitSummary(LocalProjectGitSummary),
+    ProjectLocalMemberProbe(lody_ports::ProjectLocalMemberProbe),
     ProjectBranchesListed(BranchListPage),
     ProjectBranchCheckedOut(CheckoutBranchOutcome),
     ProjectFilesSearched(FileSearchResult),
@@ -1277,12 +1335,40 @@ pub trait LocalE2eeControlPort: Send + Sync {
             "e2ee_attachment_unavailable",
         ))
     }
+
+    /// Uploads one opaque encrypted Today image chunk (`today-assets/:assetId/chunks/:n`).
+    fn put_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+        _ciphertext: &[u8],
+    ) -> PortResult<()> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
+
+    /// Downloads one opaque encrypted Today image chunk.
+    fn get_today_asset_chunk(
+        &self,
+        _workspace_id: &str,
+        _asset_id: &str,
+        _index: u32,
+    ) -> PortResult<Vec<u8>> {
+        Err(PortError::with_code(
+            ErrorCode::CapabilityUnavailable,
+            "e2ee_attachment_unavailable",
+        ))
+    }
 }
 
 pub trait ApplicationService: Send + Sync {
     fn execute(&self, caller: &VerifiedPrincipal, cmd: AppCommand) -> PortResult<AppResponse>;
     fn query(&self, caller: &VerifiedPrincipal, query: AppQuery) -> PortResult<AppResponse>;
     fn set_mcp_http_endpoint(&self, _endpoint: McpHttpEndpointConfig) {}
+    fn clear_mcp_http_endpoint(&self, _expected_url: &str) {}
     fn register_terminal_sink(&self, _sink_id: u64, _sink: Arc<dyn TerminalEventSink>) {}
     fn unregister_terminal_sink(&self, _sink_id: u64) {}
     fn drain_for_shutdown(&self) {}
@@ -1298,6 +1384,7 @@ pub trait ApplicationService: Send + Sync {
             install_path: None,
             platform_arch: None,
             version: None,
+            runtime_update: None,
             current: None,
             required: None,
             error: Some("managed runtime artifacts unavailable".to_string()),
@@ -1318,6 +1405,21 @@ pub trait ApplicationService: Send + Sync {
             error: Some("managed runtime artifacts unavailable".to_string()),
         })
     }
+    fn list_machine_pi_extensions(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _config_id: Option<&str>,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("piExtensions"))
+    }
+    fn proxy_remote_machine_rpc(
+        &self,
+        _input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("machineRpcProxy"))
+    }
+    fn refresh_local_project_git_metadata(&self) {}
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
@@ -1329,6 +1431,16 @@ pub trait ApplicationService: Send + Sync {
         _auth: &(dyn Fn(AcpAuthenticationProgress) + Send + Sync),
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("cloudProviderCheck"))
+    }
+    /// Handles `machine/memory` RPCs (local, E2EE, or relayed over plaintext Streams).
+    fn memory_provider_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _relayed: bool,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("memoryProviders"))
     }
     fn refresh_acp_capabilities(
         &self,
@@ -1405,6 +1517,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<String> {
         Ok("not-owned".to_string())
     }
+    fn dispatch_session_turn_with_origin(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn: LoroPendingUserTurn,
+        _input_origin: Option<&str>,
+    ) -> PortResult<String> {
+        self.dispatch_session_turn(caller, workspace_id, session_id, turn)
+    }
     /// Handles a daemon `session/steer` RPC with optional Roost recovery ownership.
     fn steer_session_rpc(
         &self,
@@ -1439,6 +1561,9 @@ pub trait ApplicationService: Send + Sync {
     }
     /// `session/fork` service; `None` answers every fork with `FORK_UNAVAILABLE`.
     fn session_fork(&self) -> Option<Arc<dyn SessionForkPort>> {
+        None
+    }
+    fn project_history(&self) -> Option<Arc<dyn ProjectHistoryPort>> {
         None
     }
     fn code_collab_rpc(&self) -> Option<Arc<dyn CodeCollabRpcPort>> {
@@ -1567,7 +1692,19 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
-    /// Ordinary cloud control after request-bound authorization by the sync bridge.
+    /// Verifies whether `requester_user_id` may access `session_id` on this machine, passing
+    /// the session's `local_project_id` when present (matching TS `verifySessionMachineAccess`).
+    fn verify_session_machine_access(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _requester_user_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
+    /// JSON session controls (cancel, steer, withdraw, terminate, edit-and-resend) for a
+    /// caller the transport already authorized.
     fn verified_session_control(
         &self,
         _caller: &VerifiedPrincipal,
@@ -1626,21 +1763,25 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
-    /// Same-machine `mcp/authentication` (`status`, `configure`, `signout`, ...). Local IPC
-    /// only: never reachable from the encrypted feature channel. Credentials stay in the OS
-    /// vault; `requesterUserId` must be this machine's authenticated account.
-    fn mcp_local_authentication(
+    /// Runs one `sorbet/*` machine RPC against this machine's Sorbet store.
+    fn control_sorbet(
         &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("sorbetControl"))
+    }
+
+    /// Executes machine-scoped Git host control operations (`machine/git-host-control`).
+    fn control_machine_git_host(
+        &self,
+        _caller: &VerifiedPrincipal,
         _workspace_id: &WorkspaceId,
         _params: Value,
     ) -> PortResult<Value> {
-        Err(PortError::capability_unavailable("mcpLocalAuthentication"))
-    }
-
-    /// Same-machine `mcp/list-tools` for one server definition, with this machine's local
-    /// credentials when `requesterUserId` is its authenticated account.
-    fn mcp_list_tools(&self, _workspace_id: &WorkspaceId, _params: Value) -> PortResult<Value> {
-        Err(PortError::capability_unavailable("mcpToolDiscovery"))
+        Err(PortError::capability_unavailable("gitHostControl"))
     }
 
     /// Reads, lists, or searches workspace Today outline notes for MCP `lody_today`.
@@ -1665,6 +1806,40 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("lody_today_edit"))
     }
 
+    /// Dispatches a `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+
+    /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _machine_owner: bool,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+    /// Dispatches a local CLI `POST /plugin/control` request through the lazy plugin worker.
+    fn plugin_control_http(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _body: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+
     /// Submits concise product feedback from an MCP agent session (`lody_feedback`).
     fn submit_agent_feedback(
         &self,
@@ -1687,6 +1862,28 @@ pub trait ApplicationService: Send + Sync {
         _command: Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("lody_simulator_preview"))
+    }
+
+    /// Handles `ios-simulator/control` and `ios-simulator/agent-control` RPCs.
+    fn ios_simulator_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+        _path: DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("iosSimulator"))
+    }
+
+    /// Handles `android-emulator/control` and `android-emulator/agent-control` RPCs.
+    fn android_emulator_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+        _path: DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("androidEmulator"))
     }
 
     /// Proposes a schedule with optional `destination` and `target` routing fields.
@@ -1722,4 +1919,39 @@ pub trait ApplicationService: Send + Sync {
             )),
         }
     }
+
+    /// Lists local builtin DeepSeek Harness (`deepseek`) agent configs across mounted workspaces
+    /// for `machine/dsh-providers`, returning `(id, name)` sorted by name then id.
+    fn list_dsh_providers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
+
+    /// Handles extended Code Collab and File Preview v3 RPCs (`file/list-dir`, `file/preview`,
+    /// `file/download-chunk`, `code-collab/open-{current,all-changes,turn}-diff`).
+    fn code_collab_extended_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _owner_session_id_hint: Option<&str>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("codeCollabRpc"))
+    }
+}
+
+/// Explicit caller transport path for device preview RPCs (`ios-simulator/*`, `android-emulator/*`).
+/// Callers must pass this explicitly rather than inferring authority from request payload fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePreviewCallerPath {
+    /// Local host (`/machine-rpc` or MCP tool).
+    Local { from_agent: bool },
+    /// Plaintext remote Streams RPC; requires a verified `proof` from the control plane.
+    PlaintextRemote,
+    /// Encrypted E2EE gateway RPC; already authorized by the E2EE gateway.
+    EncryptedRemote,
 }

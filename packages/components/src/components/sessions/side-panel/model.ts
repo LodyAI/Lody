@@ -1,4 +1,5 @@
-import type { SessionId } from '@lody/shared';
+import type { SessionFilePayload, SessionId } from '@lody/shared';
+import type { DiffCommentFocusTarget } from '../session-conversation-diff-types';
 import {
   isSplittableSidePanelKind,
   isSplittableSidePanelTabId,
@@ -7,6 +8,37 @@ import {
   type SidePanelKind,
   type SplittableSidePanelTabId,
 } from './registry';
+
+export type ViewerTab =
+  | {
+      readonly id: string;
+      readonly type: 'file';
+      readonly filePath: string;
+      readonly fileId?: string;
+      readonly label: string;
+      readonly startLine?: number;
+      readonly endLine?: number;
+      readonly focusRequestSeq?: number;
+      readonly htmlPreviewRequestSeq?: number;
+    }
+  | {
+      readonly id: string;
+      readonly type: 'diff';
+      readonly turnId: string;
+      readonly filePaths: string[];
+      readonly focusFilePath: string | null;
+      readonly focusComment?: DiffCommentFocusTarget | null;
+      readonly focusRequestSeq: number;
+      readonly mode?: 'conversation' | 'base';
+      readonly label: string;
+    }
+  | {
+      readonly id: string;
+      readonly type: 'attachment';
+      readonly file: SessionFilePayload;
+      readonly sessionId: SessionId;
+      readonly label: string;
+    };
 
 export type SidePanelTabSplit = readonly [SplittableSidePanelTabId, SplittableSidePanelTabId];
 
@@ -409,4 +441,14 @@ export function formatDetachedPanelWindowTitle(params: {
   const primary = primaryParts.join(' · ');
   if (contextParts.length === 0) return primary;
   return `${primary} — ${contextParts.join(' · ')}`;
+}
+
+export function formatPrTabDisplayTitle(
+  prTab: { readonly provider?: 'github' | 'gitlab'; readonly prNumber: number },
+  prTitle?: string | null
+): string {
+  const prefix = prTab.provider === 'gitlab' ? '!' : '#';
+  const base = `${prefix}${prTab.prNumber}`;
+  const trimmed = prTitle?.trim();
+  return trimmed ? `${base} ${trimmed}` : base;
 }

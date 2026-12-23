@@ -45,6 +45,26 @@ pub struct AttachmentContext {
     pub session_id: String,
 }
 
+/// What a chunk's associated data binds the ciphertext to: a session attachment, or a
+/// Today image asset (`.agents/docs/today-rich-nodes.md` §3), which belongs to the
+/// workspace and asset rather than to a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentAadContext {
+    /// `[…, workspaceId, sessionId, …]`.
+    Session(AttachmentContext),
+    /// `[…, 'today-asset', workspaceId, assetId, …]`.
+    TodayAsset {
+        workspace_id: String,
+        asset_id: String,
+    },
+}
+
+impl From<AttachmentContext> for AttachmentAadContext {
+    fn from(context: AttachmentContext) -> Self {
+        Self::Session(context)
+    }
+}
+
 /// Media category of an encrypted attachment manifest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -233,19 +253,58 @@ pub fn attachment_chunk_aad(
     mime_type: &str,
     index: u32,
 ) -> PortResult<Vec<u8>> {
-    serde_json::to_vec(&(
-        ENCRYPTED_ATTACHMENT_AAD_DOMAIN,
-        &context.workspace_id,
-        &context.session_id,
+    attachment_chunk_aad_for(
+        &AttachmentAadContext::Session(context.clone()),
         resource_id,
         kind,
         size_bytes,
         file_name,
         mime_type,
-        ENCRYPTED_ATTACHMENT_CHUNK_BYTES,
         index,
-    ))
-    .map_err(|err| {
+    )
+}
+
+/// [`attachment_chunk_aad`] for any [`AttachmentAadContext`].
+pub fn attachment_chunk_aad_for(
+    context: &AttachmentAadContext,
+    resource_id: &str,
+    kind: EncryptedAttachmentKind,
+    size_bytes: u64,
+    file_name: &str,
+    mime_type: &str,
+    index: u32,
+) -> PortResult<Vec<u8>> {
+    let serialized = match context {
+        AttachmentAadContext::Session(context) => serde_json::to_vec(&(
+            ENCRYPTED_ATTACHMENT_AAD_DOMAIN,
+            &context.workspace_id,
+            &context.session_id,
+            resource_id,
+            kind,
+            size_bytes,
+            file_name,
+            mime_type,
+            ENCRYPTED_ATTACHMENT_CHUNK_BYTES,
+            index,
+        )),
+        AttachmentAadContext::TodayAsset {
+            workspace_id,
+            asset_id,
+        } => serde_json::to_vec(&(
+            ENCRYPTED_ATTACHMENT_AAD_DOMAIN,
+            "today-asset",
+            workspace_id,
+            asset_id,
+            resource_id,
+            kind,
+            size_bytes,
+            file_name,
+            mime_type,
+            ENCRYPTED_ATTACHMENT_CHUNK_BYTES,
+            index,
+        )),
+    };
+    serialized.map_err(|err| {
         PortError::new(
             PortErrorKind::Internal,
             format!("failed to serialize attachment chunk AAD: {err}"),
@@ -274,7 +333,7 @@ pub fn strip_encrypted_attachment_metadata(value: &mut serde_json::Value) {
 /// Bounded streaming encryptor that processes one `<= 4 MiB` chunk at a time with zero
 /// full-file memory allocation.
 pub struct EncryptedAttachmentEncryptor {
-    context: AttachmentContext,
+    context: AttachmentAadContext,
     key_hex: String,
     resource_id: String,
     kind: EncryptedAttachmentKind,
@@ -290,7 +349,7 @@ pub struct EncryptedAttachmentEncryptor {
 impl EncryptedAttachmentEncryptor {
     /// Creates an encryptor with fresh OS CSPRNG 256-bit AES key and 128-bit `resourceId`.
     pub fn new(
-        context: AttachmentContext,
+        context: impl Into<AttachmentAadContext>,
         kind: EncryptedAttachmentKind,
         file_name: impl Into<String>,
         mime_type: impl Into<String>,
@@ -323,7 +382,7 @@ impl EncryptedAttachmentEncryptor {
 
     /// Creates an encryptor from explicit key & resource material (for deterministic test vectors).
     pub fn new_with_material(
-        context: AttachmentContext,
+        context: impl Into<AttachmentAadContext>,
         kind: EncryptedAttachmentKind,
         file_name: impl Into<String>,
         mime_type: impl Into<String>,
@@ -339,7 +398,7 @@ impl EncryptedAttachmentEncryptor {
         let key_hex = hex::encode(*key);
         let resource_id = hex::encode(resource_id_bytes);
         Ok(Self {
-            context,
+            context: context.into(),
             key_hex,
             resource_id,
             kind,
@@ -380,7 +439,7 @@ impl EncryptedAttachmentEncryptor {
         let index = self.next_index;
         let iv_bytes = attachment_chunk_iv(index);
         let nonce = Nonce::from_slice(&iv_bytes);
-        let aad = attachment_chunk_aad(
+        let aad = attachment_chunk_aad_for(
             &self.context,
             &self.resource_id,
             self.kind,
@@ -492,7 +551,7 @@ impl EncryptedAttachmentEncryptor {
 /// Bounded streaming decryptor verifying manifest invariants, chunk order, exact ciphertext
 /// lengths, and AES-GCM-256 authentication tags with AAD binding.
 pub struct EncryptedAttachmentDecryptor {
-    context: AttachmentContext,
+    context: AttachmentAadContext,
     manifest: EncryptedAttachmentManifest,
     cipher: Aes256Gcm,
     next_index: u32,
@@ -502,13 +561,13 @@ pub struct EncryptedAttachmentDecryptor {
 impl EncryptedAttachmentDecryptor {
     /// Initializes a decryptor after validating `manifest` and expanding its AES-256 key.
     pub fn new(
-        context: AttachmentContext,
+        context: impl Into<AttachmentAadContext>,
         manifest: EncryptedAttachmentManifest,
     ) -> PortResult<Self> {
         let key = Zeroizing::new(manifest.validate()?);
         let cipher = Aes256Gcm::new(key.as_ref().into());
         Ok(Self {
-            context,
+            context: context.into(),
             manifest,
             cipher,
             next_index: 0,
@@ -550,7 +609,7 @@ impl EncryptedAttachmentDecryptor {
 
         let iv_bytes = attachment_chunk_iv(index);
         let nonce = Nonce::from_slice(&iv_bytes);
-        let aad = attachment_chunk_aad(
+        let aad = attachment_chunk_aad_for(
             &self.context,
             &self.manifest.resource_id,
             self.manifest.kind,

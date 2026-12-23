@@ -1,23 +1,30 @@
 #![forbid(unsafe_code)]
 
+mod bounded_git;
 pub mod code_collab;
+pub mod diff_stats;
 pub mod git_meta;
 mod github;
+pub use github::is_valid_gitlab_repo_id;
+mod magpie_skills;
 pub mod project_fs;
 pub mod scan;
 pub mod turn_diff;
 
 pub use git_meta::{
-    inspect_git_summary, list_branches, parse_github_repo_full_name, probe_local_project_member,
-    rank_project_file_paths, score_local_project_file_path, search_project_files,
+    extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,
+    list_branches, parse_github_repo_full_name, probe_local_project_member,
+    rank_project_file_paths, resolve_remote_repo_from_url, score_local_project_file_path,
+    search_project_files,
 };
 use lody_ports::{
     BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
-    CheckoutBranchOutcome, CodeCollabFileIndexSnapshot, CodeCollabFilesPort, CodeCollabListDirOk,
-    CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk, DirectoryListPage,
-    FileSearchResult, LocalProjectGitSummary, LocalProjectId, PortError, PortErrorKind, PortResult,
-    ProjectFileReadResult, ProjectLocalMemberProbe, ProjectSkillsListing, ScannedFileIndex,
-    SessionId, WorktreeLease, WorktreePort,
+    CheckoutBranchOutcome, ClockPort, CodeCollabFileIndexSnapshot, CodeCollabFilesPort,
+    CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk,
+    DiffStorePort, DirectoryListPage, FileSearchResult, LocalProjectGitSummary, LocalProjectId,
+    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectLocalMemberProbe,
+    ProjectSkillsListing, ScannedFileIndex, SessionId, WorkspaceDiffGitResult,
+    WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorkspaceId, WorktreeLease, WorktreePort,
 };
 pub use project_fs::{
     DEFAULT_BROWSE_DIR_LIMIT, DEFAULT_LIST_DIR_LIMIT, DEFAULT_PROJECT_MAX_FILES,
@@ -35,6 +42,7 @@ pub use scan::{
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
 pub use turn_diff::{
     CODEC_GZIP, CODEC_RAW, CODEC_ZSTD, LocalTurnDiffStore, ReconstructedSnapshotPair,
     SqliteTurnDiffStore, TURN_DIFF_APPLICATION_ID, TURN_DIFF_SCHEMA_VERSION, TrackedLatestText,
@@ -451,6 +459,16 @@ impl WorktreePort for GitWorktreeManager {
         self.prepare_private_github_worktree(checkout, session, base, restore)
     }
 
+    fn checkout_gitlab(
+        &self,
+        checkout: lody_ports::execution::GitLabCheckout,
+        session: &SessionId,
+        base: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.prepare_gitlab_worktree(checkout, session, base, restore)
+    }
+
     fn acquire_or_restore_worktree(
         &self,
         project_id: &LocalProjectId,
@@ -517,6 +535,13 @@ impl WorktreePort for GitWorktreeManager {
 
     fn inspect_git_summary(&self, root: &Path) -> LocalProjectGitSummary {
         inspect_git_summary(root)
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        git_hosts: &[lody_ports::GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        inspect_git_summary_with_hosts(root, git_hosts)
     }
 
     fn probe_local_project_member(&self, root: &Path) -> ProjectLocalMemberProbe {
@@ -604,8 +629,10 @@ impl WorktreePort for GitWorktreeManager {
         &self,
         home_dir: &Path,
         known_fingerprint: Option<&str>,
+        data_dir: Option<&Path>,
+        magpie_gateway_url: Option<&str>,
     ) -> PortResult<ProjectSkillsListing> {
-        list_global_skills(home_dir, known_fingerprint)
+        list_global_skills(home_dir, known_fingerprint, data_dir, magpie_gateway_url)
     }
 
     fn resolve_session_worktree_path(
@@ -654,5 +681,35 @@ impl WorktreePort for GitWorktreeManager {
 
     fn code_collab_files(&self) -> Option<&dyn CodeCollabFilesPort> {
         Some(&code_collab::LocalCodeCollabFiles)
+    }
+
+    fn compute_git_diff_summary(
+        &self,
+        workdir: &Path,
+        scope: WorkspaceDiffSummaryScope,
+        base_branch: Option<&str>,
+        clock: Option<&dyn ClockPort>,
+        cancel: Option<&AtomicBool>,
+    ) -> WorkspaceDiffGitResult {
+        diff_stats::compute_git_diff_summary(workdir, scope, base_branch, clock, cancel)
+    }
+
+    fn compute_diff_store_summary(
+        &self,
+        diff_store: &dyn DiffStorePort,
+        workspace_id: &WorkspaceId,
+        session_ids: &[SessionId],
+        workdir: &Path,
+        now_ms: i64,
+        cancel: Option<&AtomicBool>,
+    ) -> Option<WorkspaceDiffSummary> {
+        diff_stats::compute_diff_store_summary(
+            diff_store,
+            workspace_id,
+            session_ids,
+            workdir,
+            now_ms,
+            cancel,
+        )
     }
 }

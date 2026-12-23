@@ -174,12 +174,14 @@ impl LedgerE2eeWorkspaceTrust {
             ));
         }
 
-        let mut local_device_id = None;
+        let mut local_device = None;
         for device in snapshot.devices.values() {
             if device.kind == DeviceKind::Machine
                 && device.machine_id.as_deref() == Some(self.local_machine_id.0.as_str())
                 && snapshot.members.contains_key(&device.membership_id)
-                && local_device_id.replace(device.device_id).is_some()
+                && local_device
+                    .replace((device.device_id, device.membership_id))
+                    .is_some()
             {
                 return Err(PortError::new(
                     PortErrorKind::Conflict,
@@ -187,7 +189,7 @@ impl LedgerE2eeWorkspaceTrust {
                 ));
             }
         }
-        let Some(local_device_id) = local_device_id else {
+        let Some((local_device_id, machine_membership_id)) = local_device else {
             return Err(PortError::auth_revoked(format!(
                 "e2ee_device_revoked: local machine '{}' is not active in the verified ledger",
                 self.local_machine_id.0
@@ -203,6 +205,7 @@ impl LedgerE2eeWorkspaceTrust {
             ledger: verified.ledger,
             snapshot,
             local_device_id,
+            machine_membership_id,
             generation: hex::encode(generation),
         }))
     }
@@ -226,7 +229,7 @@ impl LedgerE2eeWorkspaceTrust {
         }
         let context = self.require_context(&scope.workspace_id)?;
         if hex::encode(context.ledger.genesis()) != scope.genesis_hash
-            || hex::encode(context.snapshot.owner) != scope.owner_membership_id
+            || hex::encode(context.machine_membership_id) != scope.owner_membership_id
             || context.generation != scope.generation
         {
             return Err(PortError::new(
@@ -271,6 +274,8 @@ struct CurrentMachineContext {
     ledger: LedgerView,
     snapshot: LedgerStateSnapshot,
     local_device_id: [u8; 32],
+    /// The member who admitted this machine, and so owns it whoever owns the workspace.
+    machine_membership_id: [u8; 16],
     generation: String,
 }
 
@@ -286,7 +291,7 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         Ok(Some(E2eeWorkspaceTrustState {
             workspace_id: workspace_id.clone(),
             genesis: context.ledger.genesis(),
-            owner_membership_id: hex::encode(context.snapshot.owner),
+            owner_membership_id: hex::encode(context.machine_membership_id),
             generation: context.generation,
             protocol_profile: *context.ledger.profile(),
         }))
@@ -325,6 +330,12 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
             head: *ledger_head,
             length,
         }))
+    }
+
+    fn local_machine_device_id(&self, workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
+        Ok(self
+            .current_context(workspace_id)?
+            .map(|context| context.local_device_id))
     }
 
     fn rpc_secret_seed_for_key(
@@ -706,8 +717,8 @@ fn resolve_device_from_context(
                         .unwrap_or_else(|| hex::encode(member.user_id)),
                 ),
                 is_owner: device.kind == DeviceKind::Personal
-                    && device.membership_id == context.snapshot.owner
-                    && member.role == Role::Owner,
+                    && device.membership_id == context.machine_membership_id
+                    && member.role != Role::Guest,
                 is_recovery: device.kind == DeviceKind::Recovery,
                 revoked: false,
                 signing_public_key: device.key_bundle.signing_public_key().to_vec(),
@@ -918,6 +929,51 @@ impl MemberDerivationQuota {
             store,
             provenance,
         }
+    }
+
+    /// Resolves and verifies a caller-supplied `rootTurnId` through [`ContinuationProvenancePort`].
+    ///
+    /// Returns `Forbidden` if the turn cannot be resolved to a verified human execution root
+    /// matching `workspace_id`, `genesis`, `requester`, and `local_machine_id`.
+    pub fn resolve_verified_root(
+        &self,
+        workspace_id: &WorkspaceId,
+        genesis: [u8; 32],
+        requester: &UserId,
+        session_id: &str,
+        turn_id: &str,
+        local_project_id: Option<&str>,
+    ) -> PortResult<HumanExecutionRoot> {
+        let source = ContinuationSourceTurn {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.to_string(),
+        };
+        let Some(root) = self.provenance.resolve_human_root(workspace_id, &source)? else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified: caller-supplied rootTurnId is not a verified human execution root",
+            ));
+        };
+        if root.workspace_id != *workspace_id
+            || root.genesis != genesis
+            || root.requester != *requester
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_mismatch: resolved human execution root does not match requester or workspace",
+            ));
+        }
+        self.validate_root_target(&root, &self.local_machine_id)?;
+        if !self
+            .provenance
+            .authorize_local_project(&root, local_project_id)?
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_project_denied: resolved root does not authorize the local project",
+            ));
+        }
+        Ok(root)
     }
 
     /// Reserves one same-machine derived input; Owners remain unbounded.

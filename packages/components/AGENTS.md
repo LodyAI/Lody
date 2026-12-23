@@ -13,9 +13,9 @@ Migration rationale: [Tailwind to StyleX](../../.agents/notes/implemented/archit
 
 Internal extension UI and discovery require Developer mode and the Internal extensions Beta opt-in; this gate neither authorizes daemon execution nor erases persisted resources.
 
-- Native shells do not emit `$pageview` or `$pageleave`; browser page tracking remains enabled. Mention file-fetch failures stay visible to consumers but are not analytics events. Authenticated account readiness is represented by `app/active`, not a second `onboarding/account_ready` event.
+- No host emits `$pageview` or `$pageleave`. Mention file-fetch failures stay visible to consumers but are not analytics events. Authenticated account readiness is represented by `app/active`, not a second `onboarding/account_ready` event.
 - Text is unselectable by default on every host. A reading surface marks its container
-  `data-text-selectable`, not a `select-text` utility, which skips descendants; see
+  `data-text-selectable`, not StyleX `userSelect: 'text'`, which skips descendants; see
   [text selection](../../.agents/docs/components-package.md#text-selection).
 - Regenerate TanStack routes after changing route files.
 - Use `pnpm --filter @lody/components dev` to generate and format the route tree
@@ -49,7 +49,7 @@ Internal extension UI and discovery require Developer mode and the Internal exte
 - Encrypted visible indexes add other members' machines only from the host's verified
   sharing view (`useEncryptedSharedMachines`), never server machine tables. Keep them out
   of Convex-authorized probes; automatic writers and machine-RPC surfaces use
-  `withoutEncryptedSharedMachines`. [Decision](../../.agents/notes/proposed/architecture/2026-10-28-e2ee-machine-sharing.md#member-visibility-a4).
+  `withoutEncryptedSharedMachines`. [Decision](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-machine-sharing.md#member-visibility-a4).
 - Session read grants never expand execution indexes. Both modes default to
   private; E2EE hides only the interface, retaining content keys.
 - A descriptor marked `public` can run before authentication and must expose only an
@@ -76,10 +76,7 @@ Internal extension UI and discovery require Developer mode and the Internal exte
   `window.__LODY_STARTUP_THEME__.persist` (type here, like `LodyLiveActivityBridge`;
   the shell implements it from its own storage). The renderer's own first frame
   needs no help: `lib/boot-shell-script.ts` applies the class before parse.
-- Never `@source`-scan a third-party component library in `src/style/index.css`:
-  it emits that library's utilities globally. Konsta's `last-child-hairline-b-none`
-  (unanchored `:last-child … ::after`) made every portal open/close restyle the whole
-  app. Keep `#root` off `<body>`'s tail (`lib/body-tail-sentinel.ts`, mounted by
+- Keep `#root` off `<body>`'s tail (`lib/body-tail-sentinel.ts`, mounted by
   `routes/__root.tsx`). Rationale:
   [portal restyle note](../../.agents/notes/implemented/bug-fix/2026-09-23-portal-full-restyle.md).
 - Sidebar session-row lists use `SIDEBAR_ROW_LIST_CLASS` (`content-visibility: auto`,
@@ -96,9 +93,9 @@ Internal extension UI and discovery require Developer mode and the Internal exte
   `AnimatePresence` around such a subtree sets `presenceAffectsLayout={false}` unless it
   drives `layout` animations; otherwise its context changes on every parent render.
 - Dark-theme brightness ceiling (`vscode-theme-css.ts`): every text foreground token is
-  held at the interface ceiling (13:1 on the canvas); only prose (`text-reading`,
-  14.6:1), `text-foreground-strong` (headings, bold), the selected sidebar row and the
-  active tab go above it. Unselected sidebar text uses `text-sidebar-row-foreground`. Never hard-code
+  held at the interface ceiling (13:1 on the canvas); only prose (`--reading-foreground`,
+  14.6:1), `--foreground-strong` (headings, bold), the selected sidebar row and the
+  active tab go above it. Unselected sidebar text uses `--sidebar-row-foreground`. Never hard-code
   white text on theme surfaces. Hover changes a row's fill, never its text color.
 - Before changing sidebar group labels or project, repo and conversation row typography,
   read [sidebar rules](src/components/AGENTS.md#sidebar-and-session-rows).
@@ -111,8 +108,7 @@ Internal extension UI and discovery require Developer mode and the Internal exte
   owner-opened overlay still mounts, focus that arms a row is handed back to the same
   trigger, and arming never commits inside a press (Chromium drops the click).
 - Markdown code blocks tokenize in `lib/markdown-highlight.worker.ts`; the main thread
-  keeps only cache hits and the no-worker fallback. Builds without an `es` worker format
-  alias `@/lib/markdown-highlight-worker` to a null shim (see site-docs).
+  keeps only cache hits and the no-worker fallback.
 
 ## Rules shared by callers
 
@@ -131,7 +127,7 @@ at cache-clear level; local file routes must never silently fall back to cloud.
   [src/components/AGENTS.md](src/components/AGENTS.md).
 - Shared primitives, emoji picker, field colors, diff viewer:
   [src/ui/AGENTS.md](src/ui/AGENTS.md).
-- Hooks: [src/hooks/AGENTS.md](src/hooks/AGENTS.md). Workspace runtime, transports, and
+- Hooks: [src/hooks/AGENTS.md](src/hooks/AGENTS.md). Queries: [src/queries/AGENTS.md](src/queries/AGENTS.md). Workspace runtime, transports, and
   presence: [src/providers/AGENTS.md](src/providers/AGENTS.md).
 - Sessions, mobile, chat, mentions, onboarding, and settings each own an
   `AGENTS.md` under `src/components/`. Commands and shortcuts:

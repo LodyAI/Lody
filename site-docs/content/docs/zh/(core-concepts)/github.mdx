@@ -1,76 +1,125 @@
 ---
 title: GitHub 集成
-description: 将 GitHub 仓库连接到 Lody，以支持项目克隆、Issue 和 PR 上下文、worktree 会话、CI 状态和评论同步。
+description: 将 GitHub 仓库接入 Lody，获得隔离工作树会话、@Issue / @PR 上下文注入、个人与 Git 提交身份、应用内 PR 评审、Merge Queue、自动交付与双向评论同步。
 ---
 
 # GitHub 集成
 
-为了移动端体验和工作流的流畅性，Lody 当前将 GitHub 集成作为工作流的一部分。通过为你的仓库安装 Lody GitHub App，Lody 可以帮你在任意设备上克隆你的项目随时开始工作，可以获取到 Issue 和 PR 信息，为你提供更便捷的工作流。
+接入 GitHub 后，Lody 可以在任意已连接机器（桌面端、远程服务器或共享构建机）上自动克隆授权仓库、为每个会话创建独立[工作树](/zh/docs/worktrees)、在对话中直接引用 Issue 和 PR 上下文，并实时同步 PR、CI 与评审评论。
 
 <Callout type="info" title="使用 GitLab 或自部署 GitLab？">
-  请参阅 [GitLab 与自部署 Git 集成](/zh/docs/gitlab)，在 **设置 → Git 集成 → GitLab** 中按机器自动探测并接入 gitlab.com 或内网自部署 GitLab。
+  请参阅 [GitLab 集成](/zh/docs/gitlab)，在 **设置 → Git 集成 → GitLab** 中按机器自动发现并接入 `gitlab.com` 或内网自部署实例。
 </Callout>
 
-## 设置
+## 配置步骤
 
-你可以通过 **设置 → Git 集成 → GitHub → 管理** 按钮来跳转到 GitHub App 的安装管理界面，此界面你可以选中需要 Lody 使用的仓库，确认后会跳转回到 Lody。你选中的仓库将会显示在 **可添加到工作区的仓库** 的列表中。选择必要的仓库添加到当前工作区。
+<SettingsSpotlightPreview locale="zh" target="git-github" />
 
-Lody 支持单个仓库被多个工作区共享，对于其他工作区，已安装过 GitHub App 的仓库可以直接被选中添加到当前工作区。
+<Steps>
+<Step>
+
+### 1. 通过 Lody GitHub App 授权仓库
+
+打开 **设置 → Git 集成 → GitHub → 管理**，跳转到 GitHub App 安装管理页面，勾选需要授权给 Lody 访问的仓库并保存。
+
+</Step>
+<Step>
+
+### 2. 将仓库添加到当前工作区
+
+返回 Lody，在 **已授权仓库** 列表中选择需要加入本工作区的仓库即可。
+
+同一个仓库可以同时被多个 Lody 工作区共享；已安装过 GitHub App 的仓库在其他工作区可直接勾选添加，无需重复安装。
+
+</Step>
+</Steps>
 
 ### 在已授权列表中找不到某个仓库？
 
-如果你已经授权过的仓库没有出现在 **已授权仓库** 列表里，通常是 GitHub App 安装时没有勾选到它（例如安装时漏选了对应仓库，或仓库所在的组织需要管理员审批）。
+如果某个仓库没有出现在列表中（例如初次配置时漏选，或所属组织需要管理员审批）：
 
-最简单的修复方式是重新走一遍授权：
+1. 先打开 [github.com/settings/installations](https://github.com/settings/installations)（个人账号）或所属组织的 **Settings → GitHub Apps → Lody → Configure**。
+2. 在 **Repository access** 中勾选漏掉的仓库并保存（如属组织仓库，请确认组织管理员已批准授权请求）。
+3. 回到 Lody 的 **设置 → Git 集成 → GitHub** 刷新列表即可。
 
-1. 打开 [github.com/settings/installations](https://github.com/settings/installations)（个人仓库），或在所属组织的 **Settings → GitHub Apps → Lody → Configure** 页面。
-2. 卸载 **Lody** GitHub App。
-3. 回到 Lody，打开 **设置 → Git 集成 → GitHub → 管理** 重新安装应用，这次记得勾选所有需要 Lody 访问的仓库。
+<Callout type="warn" title="卸载 GitHub App 前请注意影响范围">
+  仅在上述修改仓库权限仍无效时再考虑卸载重装。卸载 Lody GitHub App 会**同时移除共享该安装的所有 Lody 工作区**的仓库授权，需要逐一重新授权。
+</Callout>
 
-重新安装完成后，回到 Git 集成的 GitHub 标签页就可以看到对应仓库出现在列表中，并可以添加到工作区。
+## 个人 GitHub 身份与 Git 提交身份
 
-## 个人 GitHub 身份
+Lody 将「仓库访问授权」「GitHub 交互身份」与「Git 提交作者」清晰解耦，便于多人团队安全协作：
 
-GitHub App 安装用于授权仓库访问。个人 GitHub 身份是独立且可选的能力：只有当你希望 PR 评论、Review 操作和合并等动作显示为你自己的 GitHub 用户时，才需要开启。你可以在 **设置 → Git 集成 → GitHub** 中开启 **Act as you for PRs, comments, and merges**，然后完成 GitHub 账号授权。
+- **个人 GitHub 身份（以个人身份操作）**：GitHub App 决定 Lody 可访问哪些仓库；如果你想让 **创建 PR**、评审评论、批准与合并操作显示为你自己的 GitHub 账号，可在 **设置 → Git 集成 → GitHub** 开启 **以个人身份操作** 并完成 OAuth 授权。其他工作区成员绝不会继承你的个人凭据。
+- **成员级 Git 提交身份（`lody git-identity`）**：控制会话中 Git commit 使用的作者名与邮箱（尤其在团队共享机器上）。在终端执行 `lody git-identity` 即可查看或配置工作区偏好：
 
-授权后，GitHub 标签页会显示已连接的 GitHub 账号。该选项不会改变 Lody 可访问哪些仓库；仓库访问仍由 GitHub App 安装决定。如果之后希望只使用 workspace 的 GitHub App 身份执行操作，也可以关闭该选项。
+```bash
+# 查看你在个人机器与共享机器上实际生效的 Git 提交身份
+lody git-identity show
 
-## 选择仓库进行对话
+# 选择 auto（默认）、account、github-noreply 或 custom
+lody git-identity set --mode github-noreply
+lody git-identity set --mode custom --name "Jane Doe" --email "jane@example.com"
 
-点击主页，在对话框的左上角可以选择已经被添加到工作区的仓库，选中后旁边会列出对应仓库的所有分支，选择你所需要开始进行开发的分支。
+# 重置为工作区默认策略
+lody git-identity reset
+```
+
+## 从仓库、Issue 或 PR 开始会话
+
+在主页输入框左上角选择已加入工作区的仓库与基线分支。发起会话后，Lody 会在目标机器上克隆或更新仓库，并为该会话创建独立分支与[工作树](/zh/docs/worktrees)。
 
 <GithubRepoPickerPreview locale="zh" />
 
-创建对话后，Lody 会在对应的 CLI 机器上对对应的仓库进行克隆初始化，并且以你选择的分支来创建新的 [worktree](/zh/docs/worktrees)，所有的对话都会在对应的分支上指挥 AI 进行开发，而不会影响到其他对话。
-
-## 从 Issue 和 Pull Request 开始
-
-在主页选中仓库之后，输入 `@` 打开提及菜单，然后选择 **Issues** 或 **Pull Requests**，即可提及当前仓库中的 Issue 或 PR。
+选中仓库后，在输入框输入 `@` 选择 **Issues** 或 **Pull Requests**，即可把条目以 `#编号` 插入输入框并注入完整上下文，例如 `修复 #12 的问题` 或 `审查 #56 的实现`。
 
 <MentionPreview locale="zh" kind="issue" />
 
-可以使用 ↑ ↓ 方向键进行选择，使用回车选中。Lody 会把选中的条目以 `#编号` 写入输入框，并把对应的 Issue 或 PR 上下文加入 Prompt，Agent 可以自行读取对应信息，完成类似 `修复 #12 的问题`、`review #56 PR 的功能实现` 的工作。
+## 创建 PR、PR 评审、CI 同步与提交推送
 
-## PR 状态和 CI 同步
+<SessionActionSpotlightPreview locale="zh" target="create-pr" />
 
-当 session 关联到 GitHub PR 后，Lody 会在会话界面显示 PR 编号、打开/关闭/已合并状态，以及 CI 检查结果。CI 运行中、通过或失败时，状态会同步更新到 session UI，不需要频繁切回 GitHub 页面确认构建结果。
+- **创建 PR**：分支有提交后，在会话操作栏点击 **创建 PR**。若你在已有 PR 的分支上继续开发，Lody 也会自动识别并关联该 PR。
+- **应用内 PR 评审面板**：点击会话顶部的 PR 徽标，或点击消息、PR 描述、评论与 Markdown 文件预览中的任意 GitHub PR 链接，即可在 Lody 内查看标题、描述、提交记录、代码差异、实时 CI 检查与评审意见。打开其他仓库的 PR 链接仅做查看，不会错误绑定到当前会话。
+- **PR 生命周期操作**：草稿 PR 可直接点击 **标记为可审阅**；就绪且满足合并条件后可在应用内直接合并，并在分支仍存在时一并删除远端分支。
+- **提交并推送与处理评论**：关联 PR 的会话每完成一轮，Lody 会检测未提交改动与未推送提交，方便你一键触发 **提交并推送**；收到 Review 意见时可点击 **处理 PR 评论** 让 Agent 逐条跟进修复。
 
-如果你在 Lody 中基于某个分支继续开发，Lody 也会尝试识别该分支对应的 PR，并把它绑定到当前 session。
+## GitHub Merge Queue 与自动交付
 
-## 在 Lody 中操作 PR
+- **GitHub Merge Queue**：当仓库启用了 GitHub Merge Queue 时，Lody 会在侧边栏与会话顶栏同步显示排队状态，并按仓库配置的合并队列方式入队，遵守分支保护策略。
+- **自动交付（Auto Delivery）**：为会话开启 **自动交付** 后，Lody 可自动将草稿 PR 标记为可审阅、排查并修复失败的 CI 或 Merge Queue 检查、解决合并冲突并推进合并。完整触发规则与保护边界见 [Automations](/zh/docs/automations)。
 
-点击已关联会话顶部的 PR 徽标，或点击会话消息、PR 描述/评论以及 Markdown 文件预览中的任意 GitHub PR 链接，都可以打开 PR 面板。你可以在 Lody 中查看 PR 标题、描述、分支、CI、评论和 Review，不必频繁切回 GitHub 页面。即使链接指向其他仓库，或当前会话未绑定仓库，也会直接打开该链接对应的 PR 面板，而不会把它关联为当前会话的工作 PR。
+## 评审评论双向同步
 
-Draft PR 会在 PR 面板中显示 **Ready for review** 操作。PR 就绪且可合并后，也可以直接在 Lody 中合并，并在 GitHub 分支仍存在时删除合并后的分支。
+在[代码差异与行评论](/zh/docs/diff-viewer)中，已关联 GitHub PR 的会话新增行评论时可开启 **同步到 GitHub**，将评审意见直接发布为 GitHub PR Review 评论；GitHub 上已有的行级评论也会同步呈现在 Lody Diff 中，并支持直接回复回 GitHub。
 
-## PR 关联后的提交和推送
+## 常见问题
 
-对于已经关联 PR 的 GitHub 仓库 session，Agent 完成一轮工作后，如果工作区还有未提交改动或本地提交尚未推送，Lody 会尝试让 Agent 自动提交并推送到对应分支。
+### 开启「以个人身份操作」会让 Lody 获得更多仓库的访问权限吗？
 
-你仍然可以在会话界面手动触发 **Commit & Push**，或在 PR 有 review 评论时使用 **Fix PR Comments** 继续处理。
+不会。仓库访问范围始终由 Lody GitHub App 的安装授权决定；**以个人身份操作** 仅控制你的 PR、评论、评审和合并以个人账号名义执行。
 
-## Review 评论同步
+### 团队共用机器时，同事会用到我的个人 GitHub 身份吗？
 
-在 Lody 的 [Diff 行评论](/zh/docs/diff-comments) 中，如果当前 session 已关联 GitHub PR，新增评论时可以勾选 **Sync to GitHub**。勾选后，评论会同步为 GitHub PR Review 的行评论。
+不会。个人 GitHub 授权严格按发起人隔离，其他成员无法继承你的个人身份或令牌。
 
-GitHub 上已有的 PR Review 行评论也会显示在 Lody 的 diff 中，并可以直接回复回 GitHub。这样你可以在同一个会话里看改动、处理评论、继续让 Agent 修复问题。
+### 在 GitHub 授权后回到 Lody 还是看不到某个仓库怎么办？
+
+请先在 GitHub 的 Lody App 配置页检查 **Repository access** 是否已勾选该仓库；如果仓库位于 GitHub Organization 下，还需确认组织管理员已批准安装申请。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh/docs/automations" title="Automations 与自动交付">
+    自动修复失败的 CI、Merge Queue 检查并推动 PR 完成合并。
+  </Card>
+  <Card href="/zh/docs/diff-viewer" title="代码差异与行评论">
+    按轮次审阅 Diff，并将行级评审意见双向同步到 GitHub PR。
+  </Card>
+  <Card href="/zh/docs/worktrees" title="工作树">
+    为 GitHub 仓库配置跨平台的 Worktree 初始化与清理脚本。
+  </Card>
+  <Card href="/zh/docs/gitlab" title="GitLab 集成">
+    按机器接入 gitlab.com 或内网自部署 GitLab 实例。
+  </Card>
+</Cards>

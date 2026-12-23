@@ -758,15 +758,32 @@ describe('Today move between days', () => {
     expect(stepOne?.todo).toBe('done');
   });
 
+  it('records where each moved node went, and undo takes the record back', () => {
+    const yesterday = page('wish\n  detail');
+    const wish = yesterday.id('wish');
+    const detail = yesterday.id('detail');
+    const today = {
+      ...page('first'),
+      nodeLink: (id: string) =>
+        `lody://today/u/2026-12-17?workspace=w&focus=${encodeURIComponent(id)}`,
+    };
+    const history = createTodayLinkedHistory<ReturnType<typeof page>>();
+    moveTodayNodesBetweenPages(yesterday, [wish], today, { parentId: null, index: 1 });
+    history.record(yesterday, today);
+
+    expect(yesterday.outline.redirectOf(wish)).toBe(today.nodeLink(today.id('wish')));
+    expect(yesterday.outline.redirectOf(detail)).toBe(today.nodeLink(today.id('detail')));
+    history.step(today, 'undo');
+    expect(yesterday.outline.redirectOf(wish)).toBeUndefined();
+  });
+
   it('lands as the first child of a node, and moves several roots in order', () => {
     const yesterday = page('a\nb\nc');
     const today = page('parent');
-    moveTodayNodesBetweenPages(
-      yesterday,
-      [yesterday.id('a'), yesterday.id('c')],
-      today,
-      { parentId: today.id('parent'), index: 0 }
-    );
+    moveTodayNodesBetweenPages(yesterday, [yesterday.id('a'), yesterday.id('c')], today, {
+      parentId: today.id('parent'),
+      index: 0,
+    });
     expect(render(yesterday.outline)).toBe('b');
     expect(render(today.outline)).toBe('parent\n  a\n  c');
   });

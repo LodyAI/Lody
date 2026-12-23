@@ -14,8 +14,8 @@ use loro_repo_engine::{
     RpcResult, SuspendOptions,
 };
 use loro_repo_types::{
-    AtRestErrorKind, FlockKey, FlockOp, FlockScanQuery, RemoteHealthState, RoostErrorKind,
-    WireValue,
+    AtRestErrorKind, FlockBound, FlockKey, FlockOp, FlockPageCursor, FlockReadBudget,
+    FlockScanQuery, FlockStateEntry, RemoteHealthState, RoostErrorKind, TxId, WireValue,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -121,6 +121,27 @@ pub(crate) fn flock_key_strings(key: &FlockKey) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn flock_key_str(key: &FlockKey, index: usize) -> Option<&str> {
+    match key.get(index).map(|w| &w.0) {
+        Some(JsonValue::String(s)) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// Bounded Flock range covering all `["<section>", "session-<id>", ...]` keys.
+pub(crate) fn session_meta_range_query(section: &str) -> FlockScanQuery {
+    FlockScanQuery {
+        prefix: None,
+        start: Some(FlockBound::Inclusive {
+            key: flock_key(&[section, "session-"]),
+        }),
+        end: Some(FlockBound::Exclusive {
+            key: flock_key(&[section, "session."]),
+        }),
+        limit: None,
+    }
+}
+
 #[derive(Clone)]
 pub struct WorkspaceE2eeState {
     pub genesis: [u8; 32],
@@ -155,7 +176,14 @@ type SessionDocLockMap = Mutex<BTreeMap<(String, String), Arc<Mutex<()>>>>;
 type RemoteRoomGenerationKey = (String, RoomKind, String);
 type RemoteRoomGenerationMap = RwLock<BTreeMap<RemoteRoomGenerationKey, (u64, bool)>>;
 
+type ActiveV3Contexts = Mutex<
+    BTreeMap<
+        (WorkspaceId, String),
+        std::sync::Weak<(lody_ports::E2eeCodeCollabV3ContextSnapshot, bool)>,
+    >,
+>;
 pub struct LoroEngineHub {
+    pub(crate) active_v3_contexts: ActiveV3Contexts,
     engine: Arc<RepoEngine>,
     keyring: Arc<LodyKeyringProtector>,
     at_rest_keys: Arc<AtRestKeyRegistry>,
@@ -173,6 +201,13 @@ pub struct LoroEngineHub {
     pub(crate) agents: Mutex<BTreeMap<WorkspaceId, crate::agent_store::AgentStore>>,
     session_doc_locks: SessionDocLockMap,
     push_sink_slot: RwLock<Option<Arc<dyn DataPlanePushSink>>>,
+    pub(crate) lifecycle_scans: crate::session_loro::LifecycleScans,
+    pub(crate) flock_sync_cache: crate::flock_sync_cache::FlockSyncCache,
+    /// Serializes cold full-room Flock exports across workspaces/rooms so two
+    /// `FlockExportRaw` + `Flock::from_file` buffers never stack in RAM concurrently.
+    pub(crate) cold_export_lock: Mutex<()>,
+    /// True only when this host is a standalone supervised Rust daemon on a supported platform.
+    pub(crate) managed_daemon_updates: std::sync::atomic::AtomicBool,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -245,11 +280,10 @@ fn read_catalog_workspace_hints(loro_dir: &Path) -> (Option<String>, Vec<String>
     (active_ws, active_rows)
 }
 
-/// R19 key types accepted by [`LoroEngineHub::open_dir_with_at_rest_provider`].
+/// Legacy migration key types accepted by [`LoroEngineHub::open_dir_with_migration_provider`].
 pub use loro_repo_engine::{AtRestKey, AtRestKeyProvider};
 
-/// Answers from the hub's own registry first, then from the composition root's provider (for
-/// example the E2EE engine's unlocked-workspace key ring), so both install paths seal namespaces.
+/// Prefer the daemon's migration key, then consult the composition root's external ring.
 struct ChainedAtRestKeys {
     registry: Arc<AtRestKeyRegistry>,
     external: Arc<dyn AtRestKeyProvider>,
@@ -269,9 +303,8 @@ impl LoroEngineHub {
         Self::open_dir_inner(data_dir.as_ref(), machine_id, None)
     }
 
-    /// Opens like [`Self::open_dir`], additionally asking `provider` for the R19 at-rest key of
-    /// any namespace without a key installed through [`Self::install_workspace_at_rest_key`].
-    pub fn open_dir_with_at_rest_provider(
+    /// Consults the external provider for legacy schema 2 files without a hub-installed key.
+    pub fn open_dir_with_migration_provider(
         data_dir: impl AsRef<Path>,
         machine_id: MachineId,
         provider: Arc<dyn AtRestKeyProvider>,
@@ -304,7 +337,7 @@ impl LoroEngineHub {
             }),
             None => Arc::clone(&at_rest_keys) as Arc<dyn AtRestKeyProvider>,
         };
-        let engine = RepoEngine::open_dir_with_at_rest_keys(
+        let engine = RepoEngine::open_dir_with_at_rest_migration_keys(
             &root,
             OpenDirOptions {
                 lock_directory: true,
@@ -314,6 +347,10 @@ impl LoroEngineHub {
             provider,
         )
         .map_err(map_v2_err)?;
+        // Keep per-namespace resident room budgets bounded so multi-workspace
+        // daemons stay well within the <100 MB process RSS budget.
+        engine.set_max_idle_loaded_bytes(8 << 20);
+        engine.set_max_loaded_bytes(16 << 20);
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_writer_seed_b64 = derive_roost_writer_seed_b64(&machine_id);
         Ok(Arc::new(Self {
@@ -331,9 +368,14 @@ impl LoroEngineHub {
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
+            lifecycle_scans: Default::default(),
+            flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
+            cold_export_lock: Mutex::new(()),
+            managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -358,14 +400,32 @@ impl LoroEngineHub {
             next_sync_generation: AtomicU64::new(1),
             workspace_e2ee: RwLock::new(BTreeMap::new()),
             workspace_e2ee_lifecycle: RwLock::new(BTreeMap::new()),
+            active_v3_contexts: Mutex::default(),
             agents: Mutex::new(BTreeMap::new()),
             session_doc_locks: Mutex::new(BTreeMap::new()),
             push_sink_slot: RwLock::new(None),
+            lifecycle_scans: Default::default(),
+            flock_sync_cache: crate::flock_sync_cache::FlockSyncCache::new(),
+            cold_export_lock: Mutex::new(()),
+            managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    pub fn set_managed_daemon_updates(&self, enabled: bool) {
+        self.managed_daemon_updates
+            .store(enabled, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn hosts_any_encrypted_workspace(&self) -> bool {
+        !self.workspace_e2ee.read().is_empty()
     }
 
     pub fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
         *self.push_sink_slot.write() = Some(sink);
+    }
+
+    pub fn clear_push_sink(&self) {
+        *self.push_sink_slot.write() = None;
     }
 
     pub(crate) fn notify_push_sink(&self, workspace_id: &str, room: DataPlaneRoom) {
@@ -508,21 +568,85 @@ impl LoroEngineHub {
         &self.keyring
     }
 
-    /// Installs the R19 at-rest key of an encrypted workspace. Call it before the workspace's
-    /// namespace is first opened in this process (including `configure_workspace_e2ee`, which
-    /// writes the mode pin): a namespace already open keeps its current storage until reopened.
-    pub fn install_workspace_at_rest_key(&self, workspace_id: &WorkspaceId, key: [u8; 32]) {
-        self.at_rest_keys
-            .install(&workspace_id.0, AtRestKey::from_bytes(key));
+    /// Keyring updates alone need not open storage. Probe an existing namespace locally so
+    /// migration completes during unlock, without creating a database or starting sync.
+    pub fn install_workspace_at_rest_key(
+        &self,
+        workspace_id: &WorkspaceId,
+        key: AtRestKey,
+    ) -> PortResult<()> {
+        self.at_rest_keys.install(&workspace_id.0, key);
+        if self.has_namespace_loaded_or_on_disk(workspace_id)
+            && let Err(error) = self.execute(ClientRequest::GetRemoteStatus {
+                namespace: workspace_id.0.clone(),
+                remote_id: None,
+            })
+        {
+            self.forget_workspace_at_rest_key(workspace_id);
+            return Err(error);
+        }
+        Ok(())
     }
 
-    /// Forgets a workspace's at-rest key so later opens of its sealed namespace fail closed.
+    /// Discards the in-memory migration key on lock or removal.
     pub fn forget_workspace_at_rest_key(&self, workspace_id: &WorkspaceId) {
         self.at_rest_keys.forget(&workspace_id.0);
     }
 
     pub fn execute(&self, request: ClientRequest) -> PortResult<RpcResult> {
         self.engine.execute(request).map_err(map_v2_err)
+    }
+
+    /// Looks up a raw user turn or queued message entry by `(workspace_id, session_id, turn_id)`
+    /// across Roost session history, Loro session history, and the session message queue.
+    pub fn find_session_turn_provenance_entry(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<Option<Value>> {
+        let matches_turn = |entry: &Value| -> bool {
+            let role_ok = entry
+                .get("role")
+                .and_then(Value::as_str)
+                .is_none_or(|role| role == "user");
+            if !role_ok {
+                return false;
+            }
+            [
+                entry.get("id"),
+                entry.get("turnId"),
+                entry.get("userTurnId"),
+                entry.get("messageId"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|candidate| candidate == turn_id)
+        };
+
+        if let Ok(entries) =
+            crate::session_loro::roost_read_raw_entries(self, workspace_id, session_id)
+            && let Some(found) = entries.into_iter().find(matches_turn)
+        {
+            return Ok(Some(found));
+        }
+        if let Ok(Some(found)) = crate::session_loro::read_loro_session_history_entry(
+            self,
+            workspace_id,
+            session_id,
+            turn_id,
+        ) && matches_turn(&found)
+        {
+            return Ok(Some(found));
+        }
+        if let Ok(Some(rows)) =
+            crate::session_loro::read_session_doc_mq_rows(self, workspace_id, session_id)
+            && let Some(found) = rows.into_iter().find(matches_turn)
+        {
+            return Ok(Some(found));
+        }
+        Ok(None)
     }
 
     pub fn encryption_policy(&self, workspace_id: &WorkspaceId) -> EncryptionPolicy {
@@ -1117,36 +1241,144 @@ impl LoroEngineHub {
         }
     }
 
+    pub(crate) const FLOCK_PAGE_ATTEMPTS: usize = 16;
+    pub(crate) const DEFAULT_FLOCK_PAGE_BUDGET: FlockReadBudget = FlockReadBudget {
+        max_rows: 1024,
+        max_bytes: 512 * 1024,
+    };
+
+    /// Streams live Flock entries across `query` via bounded `FlockScanPage` calls, restarting
+    /// cleanly on concurrent-write snapshot conflicts (`PreconditionFailed`) without falling back
+    /// to an unbounded full-room `FlockScan`.
+    pub(crate) fn flock_scan_range_raw_paged<S>(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        query: FlockScanQuery,
+        state: &mut S,
+        on_reset: impl FnMut(&mut S),
+        on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+    ) -> PortResult<Option<TxId>> {
+        self.flock_scan_range_raw_paged_with_budget(
+            workspace_id,
+            room,
+            query,
+            Self::DEFAULT_FLOCK_PAGE_BUDGET,
+            Self::FLOCK_PAGE_ATTEMPTS,
+            state,
+            on_reset,
+            on_entry,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flock_scan_range_raw_paged_with_budget<S>(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        query: FlockScanQuery,
+        budget: FlockReadBudget,
+        max_conflict_retries: usize,
+        state: &mut S,
+        mut on_reset: impl FnMut(&mut S),
+        mut on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+        mut after_page: impl FnMut(),
+    ) -> PortResult<Option<TxId>> {
+        if query.limit == Some(0) {
+            return Ok(None);
+        }
+        for _attempt in 0..max_conflict_retries.max(1) {
+            let mut cursor: Option<FlockPageCursor> = None;
+            loop {
+                match self.engine.execute(ClientRequest::FlockScanPage {
+                    namespace: workspace_id.0.clone(),
+                    room: room.clone(),
+                    query: query.clone(),
+                    budget: budget.clone(),
+                    cursor: cursor.clone(),
+                }) {
+                    Ok(RpcResult::FlockPage {
+                        room_tx_id, page, ..
+                    }) => {
+                        for entry in page.entries {
+                            if entry.deleted {
+                                continue;
+                            }
+                            on_entry(state, entry)?;
+                        }
+                        if page.eof || page.cursor.is_none() {
+                            return Ok(Some(room_tx_id));
+                        }
+                        after_page();
+                        cursor = page.cursor;
+                    }
+                    Ok(_) => {
+                        return Err(PortError::new(
+                            PortErrorKind::Internal,
+                            "unexpected rpc result for flock_scan_page",
+                        ));
+                    }
+                    Err(RepoError::RoomNotFound(_)) => return Ok(None),
+                    Err(RepoError::PreconditionFailed { .. }) => {
+                        on_reset(state);
+                        std::thread::yield_now();
+                        break;
+                    }
+                    Err(err) => return Err(map_v2_err(err)),
+                }
+            }
+        }
+        on_reset(state);
+        Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "flock scan exceeded bounded page retry budget under concurrent writes",
+        ))
+    }
+
+    pub(crate) fn flock_scan_prefix_raw_paged<S>(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+        prefix: &[&str],
+        state: &mut S,
+        on_reset: impl FnMut(&mut S),
+        on_entry: impl FnMut(&mut S, FlockStateEntry) -> PortResult<()>,
+    ) -> PortResult<Option<TxId>> {
+        self.flock_scan_range_raw_paged(
+            workspace_id,
+            room,
+            FlockScanQuery {
+                prefix: Some(flock_key(prefix)),
+                start: None,
+                end: None,
+                limit: None,
+            },
+            state,
+            on_reset,
+            on_entry,
+        )
+    }
+
     pub fn flock_scan_prefix(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
         prefix: &[&str],
     ) -> PortResult<Vec<(Vec<String>, Value)>> {
-        match self.engine.execute(ClientRequest::FlockScan {
-            namespace: workspace_id.0.clone(),
-            room: room.clone(),
-            query: FlockScanQuery {
-                prefix: Some(flock_key(prefix)),
-                start: None,
-                end: None,
-                limit: None,
+        let mut out = Vec::new();
+        let _scan_tx = self.flock_scan_prefix_raw_paged(
+            workspace_id,
+            room,
+            prefix,
+            &mut out,
+            |rows| rows.clear(),
+            |rows, entry| {
+                rows.push((flock_key_strings(&entry.key), wire_to_value(&entry.value)?));
+                Ok(())
             },
-        }) {
-            Ok(RpcResult::FlockEntries { entries, .. }) => {
-                let mut out = Vec::with_capacity(entries.len());
-                for entry in entries {
-                    out.push((flock_key_strings(&entry.key), wire_to_value(&entry.value)?));
-                }
-                Ok(out)
-            }
-            Ok(_) => Err(PortError::new(
-                PortErrorKind::Internal,
-                "unexpected rpc result for flock_scan",
-            )),
-            Err(RepoError::RoomNotFound(_)) => Ok(Vec::new()),
-            Err(err) => Err(map_v2_err(err)),
-        }
+        )?;
+        Ok(out)
     }
 
     pub fn flock_put(
@@ -1202,6 +1434,15 @@ impl LoroEngineHub {
         let key = (workspace_id.0.clone(), room.kind, room.id.clone());
         self.remote_sync_pending_rooms.write().remove(&key);
         self.remote_bootstrapped_rooms.write().insert(key);
+    }
+
+    pub(crate) fn is_remote_room_bootstrapped(
+        &self,
+        workspace_id: &WorkspaceId,
+        room: &RoomKey,
+    ) -> bool {
+        let key = (workspace_id.0.clone(), room.kind, room.id.clone());
+        self.remote_bootstrapped_rooms.read().contains(&key)
     }
 
     pub(crate) fn clear_remote_workspace_bootstrap(&self, workspace_id: &WorkspaceId) {
@@ -1389,5 +1630,68 @@ impl LoroEngineHub {
 
     pub fn drop_workspace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         self.drop_workspace_fail_closed(workspace_id)
+    }
+}
+
+#[cfg(test)]
+mod managed_daemon_updates_tests {
+    use super::*;
+    use lody_ports::DataPlaneSyncPort;
+
+    #[test]
+    fn managed_daemon_updates_capability_requires_opt_in_and_no_encrypted_workspace() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-upd".to_string()));
+        let ws_plain = WorkspaceId("ws-plain".to_string());
+        let ws_enc = WorkspaceId("ws-enc".to_string());
+        let reg = lody_ports::LocalMachineRegistration {
+            machine_id: "m-upd".to_string(),
+            owner_user_id: "u-owner".to_string(),
+            host_type: lody_ports::MachineHostType::User,
+            cli_version: "0.125.0-nightly.1".to_string(),
+            os: "linux".to_string(),
+            machine_name: "Test".to_string(),
+        };
+
+        // Default (desktop / unsupervised) omits managedDaemonUpdates.
+        hub.register_local_machine(&ws_plain, &reg)
+            .expect("reg default");
+        let caps_default = hub
+            .flock_get_optional(
+                &ws_plain,
+                &RoomKey::meta(),
+                &["m", "machine-m-upd", "protocolCapabilities"],
+            )
+            .expect("read caps")
+            .expect("caps exist");
+        assert!(caps_default.get("managedDaemonUpdates").is_none());
+
+        // Opted-in standalone supervised daemon with only plaintext workspaces advertises it.
+        hub.set_managed_daemon_updates(true);
+        hub.register_local_machine(&ws_plain, &reg)
+            .expect("reg opted in");
+        let caps_on = hub
+            .flock_get_optional(
+                &ws_plain,
+                &RoomKey::meta(),
+                &["m", "machine-m-upd", "protocolCapabilities"],
+            )
+            .expect("read caps")
+            .expect("caps exist");
+        assert_eq!(caps_on["managedDaemonUpdates"], 1);
+
+        // Once any encrypted workspace is mounted on the hub, managedDaemonUpdates is withdrawn.
+        hub.configure_workspace_e2ee(&ws_enc, [7u8; 32], [9u8; 32], &[])
+            .expect("configure e2ee");
+        hub.register_local_machine(&ws_plain, &reg)
+            .expect("reg with encrypted workspace");
+        let caps_enc = hub
+            .flock_get_optional(
+                &ws_plain,
+                &RoomKey::meta(),
+                &["m", "machine-m-upd", "protocolCapabilities"],
+            )
+            .expect("read caps")
+            .expect("caps exist");
+        assert!(caps_enc.get("managedDaemonUpdates").is_none());
     }
 }

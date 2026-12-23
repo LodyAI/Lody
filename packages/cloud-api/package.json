@@ -22,13 +22,17 @@
       "types": "./src/e2ee-epoch-staging.ts",
       "import": "./src/e2ee-epoch-staging.ts"
     },
+    "./today-assets": {
+      "types": "./src/today-assets.ts",
+      "import": "./src/today-assets.ts"
+    },
     "./e2ee-recovery-vault": {
       "types": "./src/e2ee-recovery-vault.ts",
       "import": "./src/e2ee-recovery-vault.ts"
     }
   },
   "scripts": {
-    "typecheck": "tsgo --noEmit",
+    "typecheck": "tsrs --noEmit --fast",
     "format": "oxfmt 'src/**/*.ts'",
     "format:check": "oxfmt --check 'src/**/*.ts'"
   },

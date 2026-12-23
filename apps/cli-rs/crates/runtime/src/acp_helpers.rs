@@ -73,6 +73,9 @@ pub(crate) fn merge_agent_spawn_env(
         }
     }
     host_env.extend(resolved_env);
+    if let Some(home) = lody_env::home_dir() {
+        crate::memory_providers::everme_node::append_everme_node_to_path(&mut host_env, &home);
+    }
     host_env
 }
 
@@ -262,6 +265,8 @@ fn normalize_cli_and_agent_type(
 }
 
 pub(crate) fn parse_agent_config_record(config_id: &str, raw: &Value) -> AgentConfigRecord {
+    let raw = lody_ports::strip_managed_profile_legacy_guards(raw);
+    let raw = &raw;
     let (cli_type, agent_type) = normalize_cli_and_agent_type(
         raw.get("cliType").and_then(Value::as_str),
         raw.get("agentType").and_then(Value::as_str),
@@ -574,22 +579,60 @@ pub(crate) fn run_authenticate_acp(
             "agent session principal cannot authenticate host ACP providers",
         ));
     }
-    let cfg = match &request.action {
+    let (cfg, profile, setup_attempt) = match &request.action {
         lody_ports::AcpAuthenticateAction::Start { config_id, .. } => {
-            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?)
+            let (cfg, profile) = runtime.resolve_agent_config_with_profile(
+                &request.workspace_id,
+                config_id,
+                true,
+            )?;
+            let setup_attempt = crate::machine_agent_config::pending_provider_setup_attempt(
+                runtime,
+                &request.workspace_id,
+                config_id,
+            );
+            (Some(cfg), profile, setup_attempt)
         }
         lody_ports::AcpAuthenticateAction::Cancel { .. }
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
-        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => None,
+        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None, None),
+    };
+    let auth_lease = if let Some(ref resolved) = profile {
+        Some(
+            crate::managed_profile::process_lease::register_profile_process(
+                &resolved.profile_dir,
+                true,
+                false,
+                "agent account",
+            )?,
+        )
+    } else {
+        None
     };
     let mut outcome =
         runtime
             .deps
             .artifacts
             .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+    if let Some(mut lease) = auth_lease {
+        lease.abandon_before_spawn();
+    }
     if outcome.disposition == "authenticated"
-        && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
+        && let lody_ports::AcpAuthenticateAction::Start {
+            config_id,
+            method_id,
+        } = &request.action
     {
+        if let Some(ref resolved) = profile {
+            runtime.mark_agent_profile_ready(resolved)?;
+        }
+        if outcome.agent_type == "sorbet" {
+            crate::sorbet_rpc::after_sorbet_sign_in(
+                runtime,
+                &request.workspace_id,
+                method_id.as_deref(),
+            );
+        }
         let refresh_req = lody_ports::AcpCapabilityRefreshRequest {
             workspace_id: request.workspace_id.clone(),
             config_id: config_id.clone(),
@@ -629,6 +672,22 @@ pub(crate) fn run_authenticate_acp(
                 outcome.capabilities_refreshed = Some(false);
                 outcome.error = Some(err.message().to_string());
             }
+        }
+        if let Some(attempt) = setup_attempt {
+            let status = if outcome.capabilities_refreshed == Some(true) {
+                "verified"
+            } else if outcome.auth_required == Some(true) {
+                "awaiting-auth"
+            } else {
+                "failed"
+            };
+            crate::machine_agent_config::settle_provider_setup_after_auth(
+                runtime,
+                &request.workspace_id,
+                config_id,
+                attempt,
+                status,
+            );
         }
     }
     Ok(outcome)

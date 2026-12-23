@@ -93,6 +93,33 @@ void test('mobile serves and builds the bundled emoji picker dataset', async () 
   }
 });
 
+void test('mobile worker pipeline resolves shared @/ aliases from @lody/components', async () => {
+  delete process.env.VITE_LODY_PLATFORM;
+
+  const config = await loadMobileConfig('prod');
+  const workerPlugins = config.worker?.plugins?.() ?? [];
+  const server = await createServer({
+    configFile: false,
+    root: fileURLToPath(new URL('./src', import.meta.url)),
+    resolve: config.resolve,
+    plugins: workerPlugins,
+    server: { middlewareMode: true, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const importer = fileURLToPath(
+      new URL('../../packages/components/src/providers/eager-sync-worker-task.ts', import.meta.url)
+    );
+    const resolved = await server.pluginContainer.resolveId('@/lib/streams-host', importer);
+    assert.equal(
+      resolved?.id,
+      fileURLToPath(new URL('../../packages/components/src/lib/streams-host.ts', import.meta.url))
+    );
+  } finally {
+    await server.close();
+  }
+});
+
 void test('the mobile cloud composition rejects an explicit local platform', async () => {
   process.env.VITE_LODY_PLATFORM = 'local';
 

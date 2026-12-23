@@ -5,8 +5,8 @@
  * against `mobile-selfhost-server.mts --split-origins` (HTTPS loopback CA via `SSL_CERT_FILE`).
  *
  * Proves: `phase`/`canSealWrites`/`installedEpochs` after creation, encrypted Today sync with
- * zero canary hits on the wire, in Riverrun and in every `data_dir/loro` file (R19,
- * `schema_version = 2`), clean `server/shutdown`, cold-restart readback, and wrong-KEK fail-closed.
+ * zero canary hits on the wire and in Riverrun, standard local SQLite, clean shutdown,
+ * cold-restart readback and wrong-KEK rejection.
  */
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -273,7 +273,7 @@ async function launchAppServer(args: {
   return { pid: proc.pid!, host, ui, calls, exec, shutdown };
 }
 
-test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest', async (t) => {
+test('lody-app-server runs a live encrypted workspace over UDS with standard local SQLite', async (t) => {
   const binary = await resolveAppServerBinary();
   const server = await startMobileSelfhostServer({
     splitOrigins: true,
@@ -450,18 +450,14 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.equal(plainSync.blockedRooms, 0, JSON.stringify(plainSync));
     await streamBytes('lody', `${pws}:td:${userId}:${TODAY_DATE}`);
 
-    const liveCopy = join(root, 'loro-live');
-    let liveWalBytes = 0;
-    for (const file of await filesBelow(join(dataDir, 'loro'))) {
-      const target = join(liveCopy, relative(join(dataDir, 'loro'), file));
-      await mkdir(dirname(target), { recursive: true });
-      await copyFile(file, target);
-      if (file.endsWith('-wal')) liveWalBytes += (await stat(file)).size;
-    }
-    const liveHits = await countHits(liveCopy, canaries);
-    t.diagnostic(`live loro scan: walBytes=${liveWalBytes} encrypted hits=${liveHits.length}`);
-    assert.ok(liveWalBytes > 0, 'live scan missed the WAL');
-    assert.deepEqual(liveHits, []);
+    const loroDir = join(dataDir, 'loro');
+    const nsFile = (ws: string) =>
+      join(loroDir, 'namespaces', `ns_${Buffer.from(ws).toString('hex')}.sqlite3`);
+    const encryptedDb = nsFile(ews);
+    const scratch = join(root, 'scratch');
+    await mkdir(scratch);
+    assert.ok((await stat(encryptedDb + '-wal')).size > 0, 'missing live namespace WAL');
+    assert.equal(await namespaceSchemaVersion(encryptedDb, scratch), 1);
 
     await first.shutdown();
 
@@ -493,27 +489,8 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.deepEqual(serverHits, []);
     assert.ok(serverControl.length > 0, 'Riverrun scan found no plaintext control');
 
-    const loroDir = join(dataDir, 'loro');
-    const loroFiles = await filesBelow(loroDir);
-    const nsFile = (ws: string) =>
-      loroFiles.find((f) => f.endsWith(`ns_${Buffer.from(ws).toString('hex')}.sqlite3`));
-    const encryptedDb = nsFile(ews);
-    const plainDb = nsFile(pws);
-    assert.ok(encryptedDb && plainDb, `namespace files missing: ${loroFiles.join(', ')}`);
-    const scratch = join(root, 'scratch');
-    await mkdir(scratch);
-    assert.equal(await namespaceSchemaVersion(encryptedDb, scratch), 2);
-    assert.equal(await namespaceSchemaVersion(plainDb, scratch), 1);
-    const localHits = await countHits(loroDir, canaries);
-    const localControl = await countHits(loroDir, { control });
-    t.diagnostic(
-      `loro files=${loroFiles.length} encrypted hits=${localHits.length} control hits=${localControl.length}`
-    );
-    assert.deepEqual(localHits, []);
-    assert.ok(
-      localControl.some((h) => h.path.includes(Buffer.from(pws).toString('hex'))),
-      'plaintext control absent from its namespace: the scanner would be blind'
-    );
+    assert.equal(await namespaceSchemaVersion(encryptedDb, scratch), 1);
+    assert.equal(await namespaceSchemaVersion(nsFile(pws), scratch), 1);
 
     const second = await launch(hostKey);
     await second.exec({ domain: 'e2ee', action: 'unlock', workspace_id: ews, payload: {} });
@@ -522,8 +499,9 @@ test('lody-app-server runs a live encrypted workspace over UDS with R19 at rest'
     assert.ok(second.calls.unwrap > 0, 'unlock must unwrap through DesktopHost');
     await second.exec({ domain: 'workspace', action: 'attach', workspace_id: ews });
     const readBack = await todayPage(second, ews);
-    assert.ok(JSON.stringify(readBack).includes(canaries.today), 'canary lost across restart');
+    assert.deepEqual(readBack.visible.map((row: Json) => row.text), [canaries.today]);
     await second.shutdown();
+    assert.equal(await namespaceSchemaVersion(encryptedDb, scratch), 1);
 
     const third = await launch(randomBytes(32));
     await assert.rejects(

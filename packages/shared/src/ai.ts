@@ -657,6 +657,20 @@ export const hasEmptyModelSelectOption = (
       option.type === 'select' && option.category === 'model' && option.options.length === 0
   );
 
+/**
+ * Whether a capability reports no usable catalog: no model, mode or config option at
+ * all, or a model select with no choices. Agents report this when a network blip or an
+ * auth lag prevented them from reading their catalog, so such a result must never
+ * replace a usable entry of the same launch (`MachineDocument.updateAcpCapabilities`).
+ */
+export const isEmptyAcpCapabilityCatalog = (entry: {
+  modes: readonly unknown[];
+  models: readonly unknown[];
+  configOptions?: AcpConfigOptionSummary[];
+}): boolean =>
+  hasEmptyModelSelectOption(entry.configOptions) ||
+  (entry.modes.length === 0 && entry.models.length === 0 && !entry.configOptions?.length);
+
 export type AcpCapabilityCacheStaleReason =
   | 'missing'
   | 'cache-version-mismatch'
@@ -1604,7 +1618,7 @@ export type ChatFailedReason =
   | 'acp_parse_error' // -32700: Parse error (invalid JSON)
   | 'acp_unknown_error'; // Other ACP errors not in the predefined list
 
-export type ChatFailedCode = 'git_executable_not_found';
+export type ChatFailedCode = 'git_executable_not_found' | 'antigravity_verification_required';
 
 /**
  * Metadata for the chat_failed system notice
@@ -1633,6 +1647,9 @@ export type AgentWarningMeta = {
   /** For local-worktree base notices: the Git ref the worktree started from. */
   branch?: string;
 };
+
+/** `agent_warning` source: a resumed conversation continued although its workspace could not be fully prepared. */
+export const SESSION_WORKSPACE_RESUME_WARNING_SOURCE = 'sessionWorkspaceResumeDegraded';
 
 /** `agent_warning` sources for a fresh local worktree whose base differs from its remote. */
 export const LOCAL_WORKTREE_BASE_WARNING_SOURCES = {
@@ -2274,5 +2291,7 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   _lodyDeliveryKind?: import('./message-schemas').SessionHistoryDeliveryKind;
   /** Standalone fire-and-forget creation: no completion receipt returns to the creator, so completion alerts the human. */
   _lodyStandaloneCreate?: true;
+  /** Source of a conversation forked as text. Display only and unsigned; never an execution input. */
+  forkContext?: import('./forked-conversation').ForkedConversationContext;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';
