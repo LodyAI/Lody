@@ -324,6 +324,35 @@ impl LoroSessionRunner {
                 );
                 true
             }
+            AcpInboundEvent::SubagentEvent { event } => {
+                let is_roost = self
+                    .existing_targets(workspace_id, session_id)
+                    .into_iter()
+                    .next()
+                    .is_some_and(|(_, slot)| slot.lock().is_roost);
+                if self
+                    .data_plane
+                    .mutate_loro_session_doc(
+                        workspace_id,
+                        session_id,
+                        is_roost,
+                        &lody_ports::LoroSessionDocMutation::ApplySubagentEvent {
+                            assistant_id: None,
+                            event: event.clone(),
+                        },
+                    )
+                    .warn_on_err("loro_runner.apply_subagent_event")
+                    .is_some()
+                {
+                    self.notify_room(
+                        &workspace_id.0,
+                        DataPlaneRoom::Doc {
+                            doc_id: format!("session-{session_id}"),
+                        },
+                    );
+                }
+                true
+            }
             _ => false,
         }
     }

@@ -1145,6 +1145,10 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         entries: Vec<Value>,
     },
+    ApplySubagentEvent {
+        assistant_id: Option<String>,
+        event: Value,
+    },
     FinishAssistantTurn {
         assistant_id: String,
         ended_at: u64,

@@ -108,6 +108,8 @@ pub(crate) trait SessionHistorySink: Send + Sync {
 
     async fn upsert_plan(&self, turn_id: &str, assistant_id: &str, entries: Vec<Value>);
 
+    async fn apply_subagent_event(&self, _assistant_id: Option<&str>, _event: Value) {}
+
     async fn publish_permission_prompt(
         &self,
         turn_id: &str,
@@ -654,6 +656,21 @@ impl SessionHistorySink for LoroHistorySink {
                 LoroSessionDocMutation::UpsertAssistantPlan {
                     assistant_id: assistant_id.to_string(),
                     entries,
+                },
+            )
+            .await
+        {
+            self.notify_doc_room();
+        }
+    }
+
+    async fn apply_subagent_event(&self, assistant_id: Option<&str>, event: Value) {
+        if self
+            .mutate_output_doc(
+                "apply_subagent_event",
+                LoroSessionDocMutation::ApplySubagentEvent {
+                    assistant_id: assistant_id.map(ToOwned::to_owned),
+                    event,
                 },
             )
             .await

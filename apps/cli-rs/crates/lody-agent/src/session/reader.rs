@@ -254,6 +254,20 @@ fn run_liveness_watchdog(rpc: Arc<RpcChannel>) {
             } else {
                 rpc.supervisor.finish_stderr_and_summary()
             };
+            let disconnected_events = {
+                let mut st = rpc.state.lock();
+                if st.advertises_subagent_events
+                    && let Some(sid) = st.acp_session_id().map(ToOwned::to_owned)
+                {
+                    st.subagent_tracker.mark_disconnected(&sid)
+                } else {
+                    Vec::new()
+                }
+            };
+            for event in disconnected_events {
+                rpc.sink
+                    .on_acp_event(AcpInboundEvent::SubagentEvent { event });
+            }
             finalize_leader_exit(&rpc, exit_code, stderr_tail);
             return;
         }
@@ -1036,6 +1050,22 @@ fn run_stdout_reader_with_limit<R: BufRead>(
                         .on_acp_event(AcpInboundEvent::SessionActivity { activity });
                 }
             }
+            "lody/subagents/event" => {
+                let maybe_event = {
+                    let mut st = rpc.state.lock();
+                    if st.advertises_subagent_events
+                        && let Some(expected_sid) = st.acp_session_id().map(ToOwned::to_owned)
+                    {
+                        st.subagent_tracker.accept(&params, &expected_sid)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(event) = maybe_event {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::SubagentEvent { event });
+                }
+            }
             "mcp/message" => {
                 if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
                     handle_mcp_message(rpc, pool, raw_id, params);
@@ -1104,6 +1134,20 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
             rpc.supervisor.finish_stderr_and_summary(),
         )
     };
+    let disconnected_events = {
+        let mut st = rpc.state.lock();
+        if st.advertises_subagent_events
+            && let Some(sid) = st.acp_session_id().map(ToOwned::to_owned)
+        {
+            st.subagent_tracker.mark_disconnected(&sid)
+        } else {
+            Vec::new()
+        }
+    };
+    for event in disconnected_events {
+        rpc.sink
+            .on_acp_event(AcpInboundEvent::SubagentEvent { event });
+    }
     finalize_leader_exit(&rpc, exit_code, stderr_tail);
 }
 
@@ -1474,6 +1518,79 @@ rl.on("line", (line) => {
 
         drop(pool);
         rpc_cap.shutdown();
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn subagents_event_notifications_emit_inbound_events_and_enforce_terminal_monotonicity() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::Ready {
+                version: AcpProtocolVersion::V1,
+                session_id: "sess-sub-1".to_string(),
+            };
+            st.advertises_subagent_events = true;
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-sub-1",
+                    "runId": "run-1",
+                    "type": "snapshot",
+                    "snapshot": { "state": "running", "name": "worker" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-sub-1",
+                    "runId": "run-1",
+                    "type": "snapshot",
+                    "snapshot": { "state": "cancelled", "name": "worker", "reason": { "code": "user_cancelled", "message": "Cancelled by user" } }
+                }
+            }),
+            // Regression after terminal cancelled must be ignored.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-sub-1",
+                    "runId": "run-1",
+                    "type": "snapshot",
+                    "snapshot": { "state": "running", "name": "worker" }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+        let events = sink.events.lock();
+        assert_eq!(events.len(), 2);
+        match &events[1] {
+            AcpInboundEvent::SubagentEvent { event } => {
+                assert_eq!(event["runId"], "run-1");
+                assert_eq!(event["snapshot"]["state"], "cancelled");
+            }
+            other => panic!("expected SubagentEvent, got {other:?}"),
+        }
         rpc.shutdown();
     }
 }

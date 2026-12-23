@@ -107,6 +107,9 @@ enum ActorEvent {
         message: String,
         failure: Option<lody_ports::AcpFailure>,
     },
+    SubagentEvent {
+        event: Value,
+    },
     PrepareCompleted {
         generation: Generation,
         adapter_id: String,
@@ -432,6 +435,30 @@ impl AcpEventSink for ActorAcpSink {
             }
             AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {
                 None
+            }
+            AcpInboundEvent::SubagentEvent { event } => {
+                let ev = ActorEvent::SubagentEvent { event };
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    match self.event_tx.try_send(ev) {
+                        Ok(()) => {}
+                        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                            let tx = self.event_tx.clone();
+                            self.spawner.spawn(async move {
+                                tx.send(msg)
+                                    .await
+                                    .log_debug_if_err("actor.subagent_event_send_async");
+                            });
+                        }
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                            lody_telemetry::tracing::debug!("actor.subagent_event_send_closed");
+                        }
+                    }
+                } else {
+                    self.event_tx
+                        .blocking_send(ev)
+                        .log_debug_if_err("actor.subagent_event_send_blocking");
+                }
+                return;
             }
             AcpInboundEvent::PromptFinished { .. } => {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
@@ -1050,6 +1077,9 @@ impl SessionActor {
                     self.process_event_loop(ev).await;
                 }
                 self.maybe_claim_from_durable_inbox().await;
+            }
+            ActorEvent::SubagentEvent { event } => {
+                self.history_sink.apply_subagent_event(None, event).await;
             }
             ActorEvent::PrepareCompleted {
                 generation,
