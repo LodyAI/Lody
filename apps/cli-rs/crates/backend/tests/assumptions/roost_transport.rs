@@ -3134,3 +3134,6 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
     link.shutdown();
     srv.abort();
 }
+
+#[path = "roost_transport/wire_v2_upgrade.rs"]
+mod wire_v2_upgrade;

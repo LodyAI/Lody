@@ -966,6 +966,15 @@ fn display_projection_publishes_account_kind_and_uses_managed_runtime_without_se
     let mid = MachineId("agent-host".into());
     let mf_room = RoomKey::flock(format!("{}:mf:{}", ws.0, mid.0));
     let hub = LoroEngineHub::open_dir(temp.path(), mid.clone()).unwrap();
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
 
     let save = |op_id: &str, cfg: Value| {
         let res = hub
