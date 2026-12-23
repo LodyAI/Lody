@@ -335,6 +335,31 @@ pub fn record_upgrade_wait_outcome(
     save_runner_state(data_dir, &state)
 }
 
+/// Marks a leftover `waiting` upgrade outcome as `failed` after a daemon restart when no
+/// `pending_upgrade` was queued, since the in-memory idle wait is not resumed.
+pub fn clear_stale_waiting_upgrade_outcome(
+    data_dir: &Path,
+    recorded_at_ms: i64,
+) -> PortResult<bool> {
+    let Some(mut state) = load_runner_state(data_dir)? else {
+        return Ok(false);
+    };
+    if state.pending_upgrade.is_some() {
+        return Ok(false);
+    }
+    let Some(last) = state.last_outcome.as_mut() else {
+        return Ok(false);
+    };
+    if last.outcome != UpgradeOutcomeKind::Waiting {
+        return Ok(false);
+    }
+    last.outcome = UpgradeOutcomeKind::PreparationFailed;
+    last.reason = Some("Daemon restarted before the update could switch.".to_string());
+    last.recorded_at_ms = recorded_at_ms;
+    save_runner_state(data_dir, &state)?;
+    Ok(true)
+}
+
 fn atomically_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let parent = dst.parent().ok_or_else(|| {
         std::io::Error::new(
@@ -1546,6 +1571,54 @@ mod tests {
         assert_eq!(
             spawns, 2,
             "two exit-44 retries must not trip crash_threshold=1"
+        );
+    }
+
+    #[test]
+    fn stale_waiting_outcome_without_pending_upgrade_becomes_failed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut state = dummy_state();
+        state.last_outcome = Some(UpgradeOutcomeRecord {
+            operation_id: "u_wait".to_string(),
+            outcome: UpgradeOutcomeKind::Waiting,
+            running_version: "0.125.0-nightly.1".to_string(),
+            reason: None,
+            recorded_at_ms: 1_000,
+        });
+        save_runner_state(tmp.path(), &state).expect("save waiting state");
+
+        let cleared = clear_stale_waiting_upgrade_outcome(tmp.path(), 2_000).expect("clear");
+        assert!(
+            cleared,
+            "leftover Waiting with no pending_upgrade must flip"
+        );
+        let updated = load_runner_state(tmp.path()).expect("load").expect("state");
+        let last = updated.last_outcome.as_ref().expect("last_outcome");
+        assert_eq!(last.outcome, UpgradeOutcomeKind::PreparationFailed);
+        assert_eq!(last.operation_id, "u_wait");
+        assert_eq!(last.recorded_at_ms, 2_000);
+        assert!(last.reason.is_some());
+
+        // Pending upgrade in flight must not be clobbered.
+        let mut with_pending = updated.clone();
+        with_pending.last_outcome = Some(UpgradeOutcomeRecord {
+            operation_id: "u_queued".to_string(),
+            outcome: UpgradeOutcomeKind::Waiting,
+            running_version: "0.125.0-nightly.1".to_string(),
+            reason: None,
+            recorded_at_ms: 3_000,
+        });
+        with_pending.pending_upgrade = Some(PendingUpgradeOp {
+            operation_id: "u_queued".to_string(),
+            candidate: state.current_release.clone(),
+            switch_policy: SwitchPolicy::WhenIdle,
+        });
+        save_runner_state(tmp.path(), &with_pending).expect("save pending state");
+        assert!(!clear_stale_waiting_upgrade_outcome(tmp.path(), 4_000).expect("skip pending"));
+        let still_waiting = load_runner_state(tmp.path()).expect("load").expect("state");
+        assert_eq!(
+            still_waiting.last_outcome.expect("outcome").outcome,
+            UpgradeOutcomeKind::Waiting
         );
     }
 }

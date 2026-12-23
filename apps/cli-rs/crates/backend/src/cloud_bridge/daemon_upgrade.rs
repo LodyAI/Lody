@@ -13,7 +13,7 @@ const MAX_MANIFEST_BYTES: usize = 131_072;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_CONTENT_BYTES: u64 = 1024 * 1024 * 1024;
 const MANIFEST_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(8 * 60);
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PROBE_MAX_POLLS: usize = 500; // 10s hard limit
 

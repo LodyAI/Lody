@@ -880,9 +880,11 @@ impl CloudCoordinator {
                             response["result"] = result;
                             owner.send_provider_result(&scope, &target, &response).await;
                             if let Some(trigger) = trigger {
+                                // Tie the wait task to coordinator shutdown, not this workspace link,
+                                // so link teardown during a long `when-idle` wait does not cancel it.
                                 let waiter_owner = owner.clone();
-                                let waiter_cancel = scope.cancel.clone();
-                                scope.spawn(async move {
+                                let waiter_cancel = owner.root_cancel.clone();
+                                drop(tokio::spawn(async move {
                                     waiter_owner
                                         .execute_prepared_upgrade_trigger(
                                             &waiter_cancel,
@@ -890,7 +892,7 @@ impl CloudCoordinator {
                                             Duration::from_secs(1),
                                         )
                                         .await;
-                                });
+                                }));
                             }
                         });
                         continue;

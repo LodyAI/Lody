@@ -1274,6 +1274,13 @@ fn main() -> ExitCode {
                         let status_data_dir = effective_data_dir.clone();
                         let phase_data_dir = effective_data_dir.clone();
                         let phase_clock = Arc::clone(&clock);
+                        lody_telemetry::ResultObserveExt::log_debug_if_err(
+                            lody_entry::clear_stale_waiting_upgrade_outcome(
+                                &effective_data_dir,
+                                clock.now_epoch_ms().as_i64(),
+                            ),
+                            "daemon_upgrade.clear_stale_waiting",
+                        );
                         engine_hub.set_managed_daemon_updates(true);
                         bridge.set_remote_upgrade_hook(
                             Some(Arc::new(

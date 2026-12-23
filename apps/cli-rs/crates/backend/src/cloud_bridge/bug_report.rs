@@ -58,6 +58,9 @@ pub(super) struct PreparedUpgradeTrigger {
     pub prepare_upgrade: super::auth_reload::PrepareManagedUpgradeHook,
     pub pending_restart: Arc<std::sync::atomic::AtomicBool>,
     pub expires_at_ms: u64,
+    pub verify_url: String,
+    pub verify_body: Value,
+    pub expected_requester_user_id: String,
 }
 
 impl CloudCoordinator {
@@ -156,6 +159,25 @@ impl CloudCoordinator {
                     () = tokio::time::sleep(poll_interval) => {}
                 }
             }
+        }
+        if let Err(err) = self
+            .revalidate_upgrade_authorization(
+                &trigger.verify_url,
+                &trigger.verify_body,
+                &trigger.expected_requester_user_id,
+            )
+            .await
+        {
+            lody_telemetry::tracing::warn!(
+                operation_id = %op_id,
+                error = %err,
+                "upgrade authorization expired or was revoked before switching; old daemon remains running"
+            );
+            record("failed", Some(err));
+            trigger
+                .pending_restart
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            return;
         }
         if let Err(err) = (trigger.prepare_upgrade)(trigger.upgrade) {
             record(
@@ -722,6 +744,12 @@ impl CloudCoordinator {
             }
         };
         let resolved_version = staged.version.clone();
+        let execution_token = parsed["executionToken"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(request_token);
+        let mut recheck_body = verify_body;
+        recheck_body["requestToken"] = json!(execution_token);
         let expires_at_ms = parsed["executionExpiresAtMs"]
             .as_u64()
             .filter(|&v| v > 0)
@@ -743,6 +771,12 @@ impl CloudCoordinator {
             prepare_upgrade,
             pending_restart,
             expires_at_ms,
+            verify_url: format!(
+                "{}/api/machine-lifecycle/verify",
+                cfg.auth_base_url.trim_end_matches('/')
+            ),
+            verify_body: recheck_body,
+            expected_requester_user_id: machine_user_id,
         };
         let mut ok_body = json!({
             "type": "machine/upgrade_response",
@@ -757,6 +791,41 @@ impl CloudCoordinator {
             ok_body["currentVersion"] = json!(cv);
         }
         (ok_body, Some(trigger))
+    }
+
+    async fn revalidate_upgrade_authorization(
+        self: &Arc<Self>,
+        url: &str,
+        verify_body: &Value,
+        expected_requester_user_id: &str,
+    ) -> Result<(), String> {
+        let cfg = self.session.current_config();
+        let resp = self
+            .current_convex()
+            .http_client()
+            .post(url)
+            .bearer_auth(&cfg.credentials.token)
+            .json(verify_body)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("Update authorization re-check failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Update authorization expired or was revoked (status {}).",
+                resp.status().as_u16()
+            ));
+        }
+        let parsed = resp
+            .json::<Value>()
+            .await
+            .map_err(|_| "Update authorization re-check returned invalid JSON.".to_string())?;
+        if parsed["valid"] != true
+            || parsed["requesterUserId"].as_str() != Some(expected_requester_user_id)
+        {
+            return Err("Update authorization expired or was revoked.".to_string());
+        }
+        Ok(())
     }
 }
 
@@ -1263,6 +1332,8 @@ mod tests {
 
         let verify_status = Arc::new(Mutex::new(StatusCode::FORBIDDEN));
         let verify_srv = Arc::clone(&verify_status);
+        let verify_tokens = Arc::new(Mutex::new(Vec::<String>::new()));
+        let verify_tokens_srv = Arc::clone(&verify_tokens);
         let gz_srv = gz.clone();
         let manifest_path =
             format!("/api/runtimes/lody-rs-daemon/channels/{platform}/nightly.json");
@@ -1273,6 +1344,9 @@ mod tests {
                 "/api/machine-lifecycle/verify",
                 post(move |Json(body): Json<Value>| {
                     let st = *verify_srv.lock();
+                    if let Some(tok) = body["requestToken"].as_str() {
+                        verify_tokens_srv.lock().push(tok.to_string());
+                    }
                     async move {
                         if st == StatusCode::OK {
                             (
@@ -1280,6 +1354,7 @@ mod tests {
                                 Json(json!({
                                     "valid": true,
                                     "requesterUserId": body["requesterUserId"],
+                                    "executionToken": "exec_tok_recheck",
                                 })),
                             )
                         } else {
@@ -1657,6 +1732,62 @@ mod tests {
                 .await;
             assert_eq!(st["daemonUpdate"]["phase"], phase);
         }
+
+        // 5. Refused re-check before switch (using executionToken) keeps old daemon, clears
+        //    pending_restart, and records `failed`.
+        coord
+            .session
+            .remote_upgrade_config()
+            .4
+            .store(false, Ordering::SeqCst);
+        verify_tokens.lock().clear();
+        let (recheck_res, recheck_trigger) = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_recheck_denied",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_initial",
+                    "targetVersion": "latest",
+                    "upgrade": { "switchPolicy": "immediate", "channel": "nightly" }
+                }),
+            )
+            .await;
+        assert_eq!(recheck_res["disposition"], "accepted");
+        *verify_status.lock() = StatusCode::FORBIDDEN;
+        coord
+            .execute_prepared_upgrade_trigger(
+                &root_cancel,
+                recheck_trigger.expect("recheck trigger"),
+                Duration::from_millis(10),
+            )
+            .await;
+        assert_eq!(
+            queued.lock().len(),
+            2,
+            "refused re-check must not queue upgrade"
+        );
+        assert!(
+            !coord
+                .session
+                .remote_upgrade_config()
+                .4
+                .load(Ordering::SeqCst),
+            "refused re-check must clear pending_restart"
+        );
+        assert_eq!(
+            *verify_tokens.lock(),
+            vec!["rt_initial".to_string(), "exec_tok_recheck".to_string()],
+            "re-check must send executionToken from initial verify response"
+        );
+        let recheck_status = coord
+            .handle_machine_status(&link, &json!({ "includeDaemonUpdate": true }))
+            .await;
+        assert_eq!(recheck_status["daemonUpdate"]["phase"], "failed");
+        assert_eq!(
+            recheck_status["daemonUpdate"]["requestId"],
+            "u_recheck_denied"
+        );
 
         root_cancel.cancel();
         server.abort();
