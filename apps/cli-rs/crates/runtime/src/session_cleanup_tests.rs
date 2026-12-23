@@ -383,6 +383,7 @@ async fn install_warm_slot(
             active_generation: Arc::new(AtomicU64::new(1)),
             events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
             exited: Arc::new(AtomicBool::new(false)),
+            is_builtin_grok: false,
         });
     }
     if let Some(turn_id) = running_turn_id {

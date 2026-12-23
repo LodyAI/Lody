@@ -2745,6 +2745,7 @@ impl LoroSessionRunner {
                 item.selected_option_id,
                 item.cancelled,
                 None,
+                None,
                 now_ms,
             )
             .await;

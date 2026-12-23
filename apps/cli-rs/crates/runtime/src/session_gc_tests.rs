@@ -245,6 +245,7 @@ fn attach_warm_agent(
         active_generation: Arc::new(AtomicU64::new(1)),
         events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
         exited: Arc::new(AtomicBool::new(false)),
+        is_builtin_grok: false,
     });
     guard.last_activity_ms = Some(last_activity_ms);
     guard.state.native_activity = native_activity;
@@ -746,6 +747,7 @@ async fn idle_eviction_keeps_slot_in_map_when_turn_arms_drain_active_during_term
             active_generation: Arc::new(AtomicU64::new(1)),
             events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
             exited: Arc::new(AtomicBool::new(false)),
+            is_builtin_grok: false,
         });
         guard.last_activity_ms = Some(now - 25 * 60 * 1_000);
         guard.state.native_activity = NativeSessionActivity::Idle;
