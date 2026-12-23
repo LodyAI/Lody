@@ -9780,5 +9780,8 @@
   "settings.agentRoles.errors.nameRequired": "Укажите название роли.",
   "settings.mcp.errors.nameRequired": "Укажите название сервера.",
   "settings.projectGroups.wizard.details.membersRequired": "Добавьте хотя бы одну папку или репозиторий.",
-  "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта."
+  "settings.projectGroups.wizard.details.nameRequired": "Укажите название проекта.",
+  "sessions.fileDiff.viewModeLabel": "Режим просмотра",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "Файл"
 }

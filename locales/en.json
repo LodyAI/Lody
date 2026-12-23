@@ -9631,5 +9631,8 @@
   "settings.agentRoles.errors.nameRequired": "Give this role a name.",
   "settings.mcp.errors.nameRequired": "Give this server a name.",
   "settings.projectGroups.wizard.details.membersRequired": "Add at least one folder or repository.",
-  "settings.projectGroups.wizard.details.nameRequired": "Give this project a name."
+  "settings.projectGroups.wizard.details.nameRequired": "Give this project a name.",
+  "sessions.fileDiff.viewModeLabel": "View mode",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "File"
 }

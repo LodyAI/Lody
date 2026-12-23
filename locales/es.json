@@ -9634,5 +9634,8 @@
   "settings.agentRoles.errors.nameRequired": "Asigna un nombre a este rol.",
   "settings.mcp.errors.nameRequired": "Asigna un nombre a este servidor.",
   "settings.projectGroups.wizard.details.membersRequired": "Añade al menos una carpeta o repositorio.",
-  "settings.projectGroups.wizard.details.nameRequired": "Asigna un nombre a este proyecto."
+  "settings.projectGroups.wizard.details.nameRequired": "Asigna un nombre a este proyecto.",
+  "sessions.fileDiff.viewModeLabel": "Modo de vista",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "Archivo"
 }
