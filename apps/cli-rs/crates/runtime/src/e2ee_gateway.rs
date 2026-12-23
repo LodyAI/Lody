@@ -445,6 +445,7 @@ pub struct AuthorizedRemoteE2eeRequest {
     pub caller_is_owner: bool,
     pub sharing_reason: MachineExecutionAllowReason,
     pub sorbet_config_id: Option<String>,
+    pub plugin_scope_grant: Option<Value>,
 }
 
 /// Executes a business RPC after the gateway has authenticated the device and applied policy.
@@ -1342,12 +1343,21 @@ impl E2eeRemoteRpcGateway {
             None
         };
 
-        let target = if let Some((ref session_id, _)) = dispatch_turn_id {
-            E2eeFeatureTarget::Session {
-                session_id: session_id.clone(),
-            }
+        let (target, plugin_scope_grant) = if let Some((ref session_id, _)) = dispatch_turn_id {
+            (
+                E2eeFeatureTarget::Session {
+                    session_id: session_id.clone(),
+                },
+                None,
+            )
+        } else if let Some((plugin_target, grant)) = self.resolve_plugin_target_and_scope_grant(
+            &request.workspace_id,
+            &request.method,
+            &request.params,
+        )? {
+            (plugin_target, grant)
         } else {
-            e2ee_feature_target(&request.method, &request.params)
+            (e2ee_feature_target(&request.method, &request.params), None)
         };
 
         // Feature writes still claim the realtime journal. Sorbet administration and
@@ -1475,9 +1485,20 @@ impl E2eeRemoteRpcGateway {
 
         // TS routes machine writes through authorizeOwnedExecution. A team grant
         // for session/project work cannot authorize a machine-wide write, whether
-        // admitted via direct or feature framing.
+        // admitted via direct or feature framing. Scoped plugin methods (project/session)
+        // and `plugin/catalog` follow TS `feature-rpc.ts:243-275` sharing authorization.
+        let plugin_allows_shared_member = matches!(
+            request.method.as_str(),
+            "plugin/catalog"
+                | "plugin/query"
+                | "plugin/mutate"
+                | "plugin/attachment-search"
+                | "plugin/attachment-resolve"
+        ) && request.params.get("scope").and_then(Value::as_str)
+            != Some("machine");
         if policy.lane == E2eeRpcLane::Write
             && policy.scope == E2eeRpcScope::Machine
+            && !plugin_allows_shared_member
             && (!caller_is_owner || sharing_reason != MachineExecutionAllowReason::Owner)
         {
             return Err(PortError::new(
@@ -1547,7 +1568,101 @@ impl E2eeRemoteRpcGateway {
             caller_is_owner,
             sharing_reason,
             sorbet_config_id,
+            plugin_scope_grant,
         })
+    }
+
+    fn resolve_plugin_target_and_scope_grant(
+        &self,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Option<(E2eeFeatureTarget, Option<Value>)>> {
+        match method {
+            "plugin/catalog" | "plugin/control" | "plugin/session-create" => {
+                Ok(Some((E2eeFeatureTarget::Machine, None)))
+            }
+            "plugin/query"
+            | "plugin/mutate"
+            | "plugin/attachment-search"
+            | "plugin/attachment-resolve" => match params.get("scope").and_then(Value::as_str) {
+                Some("machine") => Ok(Some((E2eeFeatureTarget::Machine, None))),
+                Some("project") => {
+                    let pid = params
+                        .get("target")
+                        .and_then(|t| t.get("projectId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::Forbidden, "Unknown plugin target")
+                        })?;
+                    if params
+                        .get("target")
+                        .and_then(|t| t.get("sessionId"))
+                        .is_some_and(|v| !v.is_null())
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Unknown plugin target",
+                        ));
+                    }
+                    Ok(Some((
+                        E2eeFeatureTarget::Project {
+                            local_project_id: pid.to_string(),
+                        },
+                        Some(json!({ "projectId": pid })),
+                    )))
+                }
+                Some("session") => {
+                    let sid = params
+                        .get("target")
+                        .and_then(|t| t.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::Forbidden, "Unknown plugin target")
+                        })?;
+                    let requested_pid = params
+                        .get("target")
+                        .and_then(|t| t.get("projectId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let actual_pid = self
+                        .engine
+                        .read_session_meta(workspace_id, &SessionId(sid.to_string()))
+                        .ok()
+                        .flatten()
+                        .and_then(|meta| meta.local_project_id);
+                    if let Some(req_pid) = requested_pid
+                        && actual_pid.as_ref().map(|p| p.0.as_str()) != Some(req_pid)
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Plugin session project mismatch",
+                        ));
+                    }
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
+                    if let Some(pid) = requested_pid {
+                        obj.insert("projectId".to_string(), Value::String(pid.to_string()));
+                    }
+                    Ok(Some((
+                        E2eeFeatureTarget::Session {
+                            session_id: sid.to_string(),
+                        },
+                        Some(Value::Object(obj)),
+                    )))
+                }
+                _ => Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Unknown plugin scope",
+                )),
+            },
+            _ => Ok(None),
+        }
     }
 
     /// Authorizes a request, then executes its opaque encrypted frame through the

@@ -25,8 +25,50 @@ use std::time::Duration;
 
 const MACHINE_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 const PLUGIN_CONTROL_TIMEOUT: Duration = Duration::from_secs(120);
+const PLUGIN_REQUEST_MAX_BYTES: usize = 262_144;
 const SHUTDOWN_DRAIN_POLLS: usize = 40;
 const SHUTDOWN_DRAIN_STEP: Duration = Duration::from_millis(50);
+
+fn validate_plugin_machine_rpc_request(
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    machine_owner: bool,
+    method: &str,
+    params: &Value,
+) -> PortResult<Value> {
+    let request = json!({
+        "method": method,
+        "workspaceId": workspace_id.0,
+        "machineId": machine_id,
+        "params": params,
+    });
+    if serde_json::to_vec(&request).is_ok_and(|bytes| bytes.len() > PLUGIN_REQUEST_MAX_BYTES) {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "Plugin request exceeds 256 KiB",
+        ));
+    }
+    if let Some(scope) = params.get("scope") {
+        let target_machine = params
+            .get("target")
+            .and_then(|t| t.get("machineId"))
+            .and_then(Value::as_str);
+        let target_workspace = params
+            .get("target")
+            .and_then(|t| t.get("workspaceId"))
+            .and_then(Value::as_str);
+        if target_machine != Some(machine_id)
+            || target_workspace != Some(workspace_id.0.as_str())
+            || (!machine_owner && scope.as_str() == Some("machine"))
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Plugin target forbidden",
+            ));
+        }
+    }
+    Ok(request)
+}
 
 enum WorkerOutcome {
     Ok(Value),
@@ -535,15 +577,13 @@ impl PluginWorkerSupervisor {
                 "Signed owner grant required",
             ));
         }
-        let mut request = json!({
-            "method": method,
-            "workspaceId": workspace_id.0,
-            "machineId": machine_id,
-            "params": params,
-        });
-        if let Some(obj) = request.as_object_mut() {
-            obj.insert("method".to_string(), json!(method));
-        }
+        let request = validate_plugin_machine_rpc_request(
+            workspace_id,
+            machine_id,
+            machine_owner,
+            method,
+            params,
+        )?;
         let mut frame = json!({
             "kind": "machine-rpc",
             "workspaceId": workspace_id.0,
@@ -611,12 +651,13 @@ impl PluginWorkerSupervisor {
         }
         let host = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())?;
         let valid_root = validate_encrypted_plugin_root(&host.data_dir, encrypted_root)?;
-        let request = json!({
-            "method": method,
-            "workspaceId": workspace_id.0,
-            "machineId": machine_id,
-            "params": params,
-        });
+        let request = validate_plugin_machine_rpc_request(
+            workspace_id,
+            machine_id,
+            machine_owner,
+            method,
+            params,
+        )?;
         let mut frame = json!({
             "kind": "machine-rpc",
             "workspaceId": workspace_id.0,

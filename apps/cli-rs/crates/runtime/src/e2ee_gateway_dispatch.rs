@@ -102,6 +102,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             principal,
             CodeCollabAccess::Member,
+            None,
             workspace_id,
             method,
             params,
@@ -130,8 +131,15 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         } else {
             CodeCollabAccess::Owner
         };
-        self.execute_inner(&authorized.principal, access, workspace_id, method, params)
-            .await
+        self.execute_inner(
+            &authorized.principal,
+            access,
+            authorized.plugin_scope_grant.clone(),
+            workspace_id,
+            method,
+            params,
+        )
+        .await
     }
 }
 
@@ -140,6 +148,7 @@ impl DaemonE2eeBusinessRpcExecutor {
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        plugin_scope_grant: Option<Value>,
         workspace_id: &WorkspaceId,
         method: &str,
         params: &Value,
@@ -166,6 +175,7 @@ impl DaemonE2eeBusinessRpcExecutor {
                 },
                 &principal,
                 access,
+                plugin_scope_grant,
                 &workspace_id,
                 &method,
                 &params,
@@ -186,6 +196,7 @@ fn dispatch(
     context: DispatchContext,
     principal: &VerifiedPrincipal,
     access: CodeCollabAccess,
+    plugin_scope_grant: Option<Value>,
     workspace_id: &WorkspaceId,
     method: &str,
     params: &Value,
@@ -404,59 +415,11 @@ fn dispatch(
                     "Verified machine owner required",
                 ));
             }
-            let scope_grant = match params.get("scope").and_then(Value::as_str) {
-                Some("project") => {
-                    let pid = params
-                        .get("target")
-                        .and_then(|t| t.get("projectId"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            PortError::new(PortErrorKind::Forbidden, "Unknown plugin target")
-                        })?;
-                    if params
-                        .get("target")
-                        .and_then(|t| t.get("sessionId"))
-                        .is_some_and(|v| !v.is_null())
-                    {
-                        return Err(PortError::new(
-                            PortErrorKind::Forbidden,
-                            "Unknown plugin target",
-                        ));
-                    }
-                    Some(json!({ "projectId": pid }))
-                }
-                Some("session") => {
-                    let sid = params
-                        .get("target")
-                        .and_then(|t| t.get("sessionId"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| {
-                            PortError::new(PortErrorKind::Forbidden, "Unknown plugin target")
-                        })?;
-                    let mut obj = Map::new();
-                    obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
-                    if let Some(pid) = params
-                        .get("target")
-                        .and_then(|t| t.get("projectId"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        obj.insert("projectId".to_string(), Value::String(pid.to_string()));
-                    }
-                    Some(Value::Object(obj))
-                }
-                _ => None,
-            };
             context.service.plugin_machine_rpc_encrypted(
                 principal,
                 workspace_id,
                 is_owner,
-                scope_grant,
+                plugin_scope_grant,
                 method,
                 params,
             )
@@ -1632,6 +1595,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Member,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
@@ -1643,6 +1607,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
@@ -1705,6 +1670,7 @@ mod tests {
                 ctx(),
                 &principal,
                 CodeCollabAccess::Owner,
+                None,
                 &ws,
                 "machine/memory",
                 &json!({ "action": action, "providerId": provider_id }),
@@ -1718,6 +1684,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "machine/memory",
             &json!({ "action": "list", "providerId": "nowledge-mem" }),
@@ -1750,6 +1717,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Member,
+            None,
             &ws,
             "plugin/control",
             &json!({ "action": "enable", "pluginId": "instabox" }),
@@ -1762,6 +1730,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "plugin/control",
             &json!({ "action": "manage-workflow-grant", "grant": {} }),

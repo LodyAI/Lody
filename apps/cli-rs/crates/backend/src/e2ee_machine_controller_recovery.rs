@@ -1405,18 +1405,20 @@ impl E2eeMachineLifecycleController {
         ))
     }
 
-    pub(super) fn notify_plugin_workspace_stopped(&self, workspace_id: &str) {
-        if let Some(hook) = self.plugin_custody_hook.read().clone() {
-            hook.on_workspace_stopped(workspace_id);
+    pub(super) async fn notify_plugin_workspace_stopped(&self, workspace_id: &str) {
+        let hook = self.plugin_custody_hook.read().clone();
+        if let Some(hook) = hook {
+            let ws_id = workspace_id.to_string();
+            drop(tokio::task::spawn_blocking(move || hook.on_workspace_stopped(&ws_id)).await);
         }
     }
 
-    pub(super) fn erase_identity_plugins_in_dir(
+    pub(super) async fn erase_identity_plugins_in_dir(
         &self,
         workspace_id: &str,
         id_dir: &std::path::Path,
     ) {
-        self.notify_plugin_workspace_stopped(workspace_id);
+        self.notify_plugin_workspace_stopped(workspace_id).await;
         let content_dir = id_dir.join("content");
         let Ok(genesis_entries) = fs::read_dir(&content_dir) else {
             return;
@@ -1432,7 +1434,13 @@ impl E2eeMachineLifecycleController {
                     continue;
                 }
                 if let Some(ref h) = hook {
-                    h.on_workspace_erased(workspace_id, &plugins_dir);
+                    let h = Arc::clone(h);
+                    let ws_id = workspace_id.to_string();
+                    let root = plugins_dir.clone();
+                    drop(
+                        tokio::task::spawn_blocking(move || h.on_workspace_erased(&ws_id, &root))
+                            .await,
+                    );
                 }
                 if plugins_dir.exists() {
                     fs::remove_dir_all(&plugins_dir)
