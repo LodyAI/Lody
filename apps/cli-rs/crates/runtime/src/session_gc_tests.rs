@@ -933,6 +933,7 @@ async fn idle_sweep_spares_busy_child_processes_up_to_two_hour_cap_and_batches_p
             active_generation: Arc::new(AtomicU64::new(1)),
             events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
             exited: Arc::new(AtomicBool::new(false)),
+            is_builtin_grok: false,
             github_credential_lease: None,
             credential_owner_user_id: None,
             _mcp_relay_leases: Vec::new(),
