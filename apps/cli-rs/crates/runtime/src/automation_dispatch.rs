@@ -1168,6 +1168,36 @@ async fn dispatch_single_receipt(
         return Ok(());
     }
 
+    if matches!(
+        receipt.state,
+        AutomationReceiptState::Accepted
+            | AutomationReceiptState::Waiting
+            | AutomationReceiptState::Blocked
+            | AutomationReceiptState::Resolved
+    ) && let Some(reset_at) = crate::automation_capacity::check_capacity_recovery_guard(
+        &runtime.deps,
+        scope,
+        receipt,
+        now_ms,
+    ) {
+        update_receipt_if_state_async(
+            runtime,
+            scope,
+            &receipt.id,
+            receipt.state,
+            AutomationReceiptPatch {
+                state: AutomationReceiptState::Waiting,
+                reason: Some("capacity_exhausted".to_string()),
+                turn_id: receipt.turn_id.clone(),
+                attempts: receipt.attempts,
+                retry_at: Some(reset_at),
+                now_ms,
+            },
+        )
+        .await?;
+        return Ok(());
+    }
+
     let rt_rec = runtime.clone();
     let scope_rec = scope.clone();
     let target_sid_rec = target_sid.clone();

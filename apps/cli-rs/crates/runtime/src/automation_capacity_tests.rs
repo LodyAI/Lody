@@ -293,3 +293,179 @@ fn capacity_snapshots_isolate_models_and_defer_schedule_runs() {
         None
     );
 }
+
+#[test]
+fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() {
+    use crate::automation_capacity::{
+        check_capacity_recovery_guard, maybe_record_capacity_failure_from_settlement,
+    };
+    use crate::loro_session_runner::LoroTurnSettlement;
+    use lody_ports::{
+        DataPlaneSyncPort, EnginePort, SessionId, SessionMetaSnapshot, SessionRunStatus, UserId,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mid = MachineId("m_cap_rec".to_string());
+    let ws = WorkspaceId("ws_cap_rec".to_string());
+    let sid = SessionId("s-cap-rec".to_string());
+    let uid = UserId("u_cap_rec".to_string());
+    let hub = LoroEngineHub::in_memory(mid.clone());
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("cfg-1".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: Some(lody_app::TurnId("turn-1".to_string())),
+            last_handled_user_msg_id: None,
+            linked_pull_requests: Vec::new(),
+        })
+        .unwrap();
+    let mut patch = BTreeMap::new();
+    patch.insert("agentType".to_string(), json!("claude"));
+    patch.insert("cliType".to_string(), json!("claude"));
+    patch.insert("acpSessionId".to_string(), json!("acp-native-1"));
+    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &patch).unwrap();
+
+    let store = Arc::new(SqliteAutomationStore::new(
+        SqliteDataLayout::with_machine_id(temp.path(), mid.0.clone()),
+    ));
+    let ledger = Arc::new(MemScheduleLedger {
+        runs: Mutex::new(BTreeMap::new()),
+    });
+    let mut deps = make_deps(&temp, &mid, Arc::clone(&store), Arc::clone(&ledger));
+    deps.engine = Arc::clone(&engine) as Arc<dyn EnginePort>;
+
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    store
+        .configure_session_settings(
+            &scope,
+            &sid,
+            &uid,
+            &json!({ "recoverCapacity": true }),
+            900_000,
+        )
+        .unwrap();
+
+    let now_ms = 1_000_000i64;
+    let reset_sec = (now_ms + 300_000) / 1_000;
+    let exhausted = vec![json!({
+        "limitId": "five_hour",
+        "fetchedAtEpochSeconds": now_ms / 1_000,
+        "scope": { "providerId": "anthropic" },
+        "windows": [{
+            "label": "5h",
+            "windowDurationSeconds": 18000,
+            "usedPercent": 100.0,
+            "resetsAtEpochSeconds": reset_sec
+        }]
+    })];
+    assert!(!observe_rate_limits_into_capacity(
+        &deps, &ws, "cfg-1", &exhausted, "push", now_ms
+    ));
+
+    let quota_fail = LoroTurnSettlement::failed(
+        &ws,
+        &sid.0,
+        vec!["turn-1".to_string()],
+        "asst-q1",
+        "quota exhausted for this usage window",
+    );
+    assert!(maybe_record_capacity_failure_from_settlement(
+        &deps,
+        &*hub,
+        &quota_fail
+    ));
+    let receipts = store.actionable_receipts(&scope, i64::MAX, 16).unwrap();
+    assert_eq!(receipts.len(), 1);
+    let q_rcpt = &receipts[0];
+    assert_eq!(
+        q_rcpt.event.get("type").and_then(Value::as_str),
+        Some("provider.quota.exhausted")
+    );
+    assert_eq!(q_rcpt.retry_at, Some(reset_sec * 1_000));
+    assert_eq!(
+        check_capacity_recovery_guard(&deps, &scope, q_rcpt, now_ms),
+        Some(reset_sec * 1_000)
+    );
+
+    // Live rate-limit push showing recovery wakes the blocked receipt immediately.
+    let available = vec![json!({
+        "limitId": "five_hour",
+        "fetchedAtEpochSeconds": now_ms / 1_000 + 1,
+        "scope": { "providerId": "anthropic" },
+        "windows": [{
+            "label": "5h",
+            "windowDurationSeconds": 18000,
+            "usedPercent": 10.0,
+            "resetsAtEpochSeconds": reset_sec
+        }]
+    })];
+    assert!(observe_rate_limits_into_capacity(
+        &deps,
+        &ws,
+        "cfg-1",
+        &available,
+        "push",
+        now_ms + 1_000
+    ));
+    let woken = store.get_receipt(&scope, &q_rcpt.id).unwrap().unwrap();
+    assert_eq!(woken.reason.as_deref(), Some("capacity_recovered"));
+    assert_eq!(woken.retry_at, Some(now_ms + 1_000));
+    assert_eq!(
+        check_capacity_recovery_guard(&deps, &scope, &woken, now_ms + 1_000),
+        None
+    );
+
+    // Overload retries up to 3 attempts on a fresh turn, then stops emitting receipts.
+    let mut turn2_patch = BTreeMap::new();
+    turn2_patch.insert("latestUserMsgId".to_string(), json!("turn-2"));
+    DataPlaneSyncPort::update_loro_session_meta_fields(&*hub, &ws, &sid.0, &turn2_patch).unwrap();
+    let expected_delays = [5_000i64, 10_000i64, 20_000i64];
+    for (idx, delay) in expected_delays.iter().enumerate() {
+        let ov = LoroTurnSettlement::failed(
+            &ws,
+            &sid.0,
+            vec!["turn-2".to_string()],
+            &format!("asst-ov-{idx}"),
+            "upstream provider overloaded",
+        );
+        assert!(maybe_record_capacity_failure_from_settlement(
+            &deps, &*hub, &ov
+        ));
+        let all = store.actionable_receipts(&scope, i64::MAX, 16).unwrap();
+        let ov_rcpt = all
+            .iter()
+            .find(|r| {
+                r.event.get("type").and_then(Value::as_str) == Some("provider.model.overloaded")
+                    && r.event.pointer("/data/retryAt").and_then(Value::as_i64)
+                        == Some(now_ms + delay)
+            })
+            .expect("overload receipt with exponential backoff");
+        assert_eq!(ov_rcpt.retry_at, Some(now_ms + delay));
+    }
+    let ov_fourth = LoroTurnSettlement::failed(
+        &ws,
+        &sid.0,
+        vec!["turn-2".to_string()],
+        "asst-ov-3",
+        "upstream provider overloaded",
+    );
+    assert!(!maybe_record_capacity_failure_from_settlement(
+        &deps, &*hub, &ov_fourth
+    ));
+}

@@ -664,7 +664,10 @@ fn read_wait_tx(tx: &Transaction<'_>, wait_id: &str) -> PortResult<Option<Automa
     .transpose()
 }
 
-fn write_receipt_tx(tx: &Transaction<'_>, receipt: &AutomationReceiptRecord) -> PortResult<()> {
+pub(super) fn write_receipt_tx(
+    tx: &Transaction<'_>,
+    receipt: &AutomationReceiptRecord,
+) -> PortResult<()> {
     let payload = serde_json::to_string(receipt)
         .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
     let scope_session_id = receipt
@@ -2738,6 +2741,37 @@ impl AutomationStorePort for SqliteAutomationStore {
     ) -> PortResult<()> {
         automation_capacity::write_capacity_snapshot_impl(
             self, scope, binding_id, model_id, snapshot,
+        )
+    }
+
+    fn count_capacity_work_attempts(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<u32> {
+        automation_capacity::count_capacity_work_attempts_impl(self, scope, session_id, turn_id)
+    }
+
+    fn record_pending_work_and_receipt(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        work: &Value,
+        rule: &Value,
+        event: &Value,
+        prompt: &str,
+        not_before_ms: i64,
+        now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        automation_capacity::record_pending_work_and_receipt_impl(
+            self,
+            scope,
+            work,
+            rule,
+            event,
+            prompt,
+            not_before_ms,
+            now_ms,
         )
     }
 

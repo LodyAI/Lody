@@ -5,15 +5,20 @@
 //! is definitively exhausted (audit rows 12 and 32).
 
 use crate::DaemonDependencies;
+use crate::loro_session_runner::LoroTurnSettlement;
+use lody_kernel::automation_identity;
 use lody_ports::{
-    AutomationReceiptPatch, AutomationReceiptState, AutomationWorkspaceScope, ScheduleRunState,
-    WorkspaceId, WorkspaceSecurityMode,
+    AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
+    AutomationWorkspaceScope, DataPlaneSyncPort, ScheduleRunState, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
 const CAPACITY_TTL_MS: i64 = 5 * 60_000;
+const OVERLOAD_MAX_ATTEMPTS: u32 = 3;
+const RECOVER_CAPACITY_PROMPT: &str = "Model capacity is available again. Continue the unfinished task in this session’s history; the tool results recorded there show what was already completed.";
 pub(crate) const CAPACITY_EXHAUSTED_CODE: &str = "CAPACITY_EXHAUSTED";
 
 fn build_capacity_observation(
@@ -113,6 +118,7 @@ fn snapshot_is_exhausted(snapshot: &Value, now_ms: i64) -> Option<Option<i64>> {
 /// Persists rate-limit observations into the automation capacity table using TS's hashed
 /// `(bindingId, modelId ?? "")` key, and wakes blocked `recover-capacity` receipts when
 /// capacity transitions from exhausted to available.
+/// Returns `true` if any blocked recovery receipt was woken.
 pub(crate) fn observe_rate_limits_into_capacity(
     deps: &DaemonDependencies,
     workspace_id: &WorkspaceId,
@@ -120,15 +126,15 @@ pub(crate) fn observe_rate_limits_into_capacity(
     limits: &[Value],
     source: &str,
     now_ms: i64,
-) {
+) -> bool {
     if binding_id.trim().is_empty() || limits.is_empty() {
-        return;
+        return false;
     }
     if !matches!(
         deps.engine.read_workspace_security_mode(workspace_id),
         Ok(WorkspaceSecurityMode::Plaintext)
     ) {
-        return;
+        return false;
     }
     let scope = AutomationWorkspaceScope {
         machine_id: deps.machine_id.clone(),
@@ -168,8 +174,9 @@ pub(crate) fn observe_rate_limits_into_capacity(
     }
 
     if recovered_any {
-        wake_blocked_quota_recovery_receipts(deps, &scope, binding_id, now_ms);
+        return wake_blocked_quota_recovery_receipts(deps, &scope, binding_id, now_ms) > 0;
     }
+    false
 }
 
 fn wake_blocked_quota_recovery_receipts(
@@ -177,13 +184,14 @@ fn wake_blocked_quota_recovery_receipts(
     scope: &AutomationWorkspaceScope,
     binding_id: &str,
     now_ms: i64,
-) {
+) -> usize {
     let Ok(receipts) = deps
         .automation_store
         .actionable_receipts(scope, i64::MAX, 256)
     else {
-        return;
+        return 0;
     };
+    let mut woken = 0usize;
     for rcpt in receipts {
         if rcpt.rule.pointer("/handler/policy").and_then(Value::as_str) != Some("recover-capacity")
             || rcpt.event.get("type").and_then(Value::as_str) != Some("provider.quota.exhausted")
@@ -202,7 +210,8 @@ fn wake_blocked_quota_recovery_receipts(
         {
             continue;
         }
-        deps.automation_store
+        let updated = deps
+            .automation_store
             .update_receipt_if_state(
                 scope,
                 &rcpt.id,
@@ -216,8 +225,196 @@ fn wake_blocked_quota_recovery_receipts(
                     now_ms,
                 },
             )
-            .log_warn_if_err("automation.wake_quota_recovery_receipt");
+            .warn_on_err("automation.wake_quota_recovery_receipt");
+        if updated == Some(true) {
+            woken += 1;
+        }
     }
+    woken
+}
+
+/// Records `pending_work` and emits a `recover-capacity` receipt when a turn fails with
+/// `acp_quota_exhausted` or `acp_provider_overloaded` in a plaintext workspace.
+/// Returns `true` if a new actionable recovery receipt was published.
+pub(crate) fn maybe_record_capacity_failure_from_settlement(
+    deps: &DaemonDependencies,
+    dp: &dyn DataPlaneSyncPort,
+    settlement: &LoroTurnSettlement,
+) -> bool {
+    if settlement.succeeded || settlement.cancelled || settlement.user_stop {
+        return false;
+    }
+    let Some(error_message) = settlement
+        .error_message
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let reason = crate::conversation_parity::classify_chat_failed_notice("", error_message).reason;
+    let overloaded = match reason.as_str() {
+        "acp_provider_overloaded" => true,
+        "acp_quota_exhausted" => false,
+        _ => return false,
+    };
+    if !matches!(
+        deps.engine
+            .read_workspace_security_mode(&settlement.workspace_id),
+        Ok(WorkspaceSecurityMode::Plaintext)
+    ) {
+        return false;
+    }
+    let Some(turn_id) = settlement.turn_ids.first().map(String::as_str) else {
+        return false;
+    };
+    let scope = AutomationWorkspaceScope {
+        machine_id: deps.machine_id.clone(),
+        workspace_id: settlement.workspace_id.clone(),
+    };
+    let Ok(rules) = deps
+        .automation_store
+        .list_enabled_policy_rules(&scope, "recover-capacity")
+    else {
+        return false;
+    };
+    let Some(rule) = rules.into_iter().find(|r| {
+        r.pointer("/scope/sessionId").and_then(Value::as_str)
+            == Some(settlement.session_id.as_str())
+    }) else {
+        return false;
+    };
+    let Ok(Some(meta)) =
+        dp.read_session_meta_entry(&settlement.workspace_id, &settlement.session_id)
+    else {
+        return false;
+    };
+    let Some(binding_id) = meta.agent_config_id.as_deref().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let now_ms = deps.clock.now_epoch_ms().as_i64();
+    let attempts = deps
+        .automation_store
+        .count_capacity_work_attempts(&scope, &settlement.session_id, turn_id)
+        .unwrap_or(0);
+    let current_input = meta.latest_user_msg_id.as_deref() == Some(turn_id);
+    let state = if !current_input {
+        "cancelled"
+    } else if overloaded && attempts >= OVERLOAD_MAX_ATTEMPTS {
+        "failed"
+    } else {
+        "blocked_on_capacity"
+    };
+    let not_before_ms = if overloaded {
+        let shift = attempts.min(2);
+        now_ms.saturating_add(5_000_i64.saturating_mul(1_i64 << shift))
+    } else {
+        let shift = attempts.min(9);
+        let backoff = (60_000_i64.saturating_mul(1_i64 << shift)).min(6 * 60 * 60_000);
+        let mut retry_at = now_ms.saturating_add(backoff);
+        if let Some(reset_at) =
+            capacity_retry_at_for_binding(deps, &settlement.workspace_id, binding_id, None, now_ms)
+        {
+            retry_at = retry_at.max(reset_at);
+        }
+        retry_at
+    };
+    let work_id = automation_identity(&[
+        &settlement.session_id,
+        turn_id,
+        &settlement.assistant_id,
+        "pending-work",
+    ]);
+    let owner_uid = meta
+        .owner_user_id
+        .as_deref()
+        .or_else(|| rule.get("ownerUserId").and_then(Value::as_str))
+        .unwrap_or("");
+    let work = json!({
+        "id": work_id,
+        "ownerUserId": owner_uid,
+        "updatedAt": now_ms,
+        "sessionId": settlement.session_id,
+        "turnId": turn_id,
+        "nativeSessionId": meta.acp_session_id,
+        "bindingId": binding_id,
+        "inputRef": turn_id,
+        "confirmedBoundary": settlement.assistant_id,
+        "unresolvedEffects": true,
+        "release": "unknown",
+        "state": state,
+        "notBefore": not_before_ms,
+        "attempts": attempts,
+    });
+    let event_type = if overloaded {
+        "provider.model.overloaded"
+    } else {
+        "provider.quota.exhausted"
+    };
+    let event = json!({
+        "id": work_id,
+        "source": format!("session/{}", settlement.session_id),
+        "type": event_type,
+        "version": 1,
+        "subject": work_id,
+        "observedAt": now_ms,
+        "scope": {
+            "workspaceId": settlement.workspace_id.0,
+            "sessionId": settlement.session_id,
+        },
+        "data": {
+            "workId": work_id,
+            "bindingId": binding_id,
+            "retryAt": not_before_ms,
+            "unresolvedEffects": true,
+            "release": "unknown",
+        },
+        "provenance": "callback",
+        "completeness": "observed",
+        "depth": 0,
+    });
+    matches!(
+        deps.automation_store
+            .record_pending_work_and_receipt(
+                &scope,
+                &work,
+                &rule,
+                &event,
+                RECOVER_CAPACITY_PROMPT,
+                not_before_ms,
+                now_ms,
+            )
+            .warn_on_err("automation.record_capacity_work"),
+        Some(Some(_))
+    )
+}
+
+/// If `receipt` is a `recover-capacity` `provider.quota.exhausted` receipt whose binding
+/// is still definitively exhausted with a future `resetsAt`, returns `Some(reset_at)` so
+/// dispatch defers without burning an attempt.
+pub(crate) fn check_capacity_recovery_guard(
+    deps: &DaemonDependencies,
+    scope: &AutomationWorkspaceScope,
+    receipt: &AutomationReceiptRecord,
+    now_ms: i64,
+) -> Option<i64> {
+    if receipt
+        .rule
+        .pointer("/handler/policy")
+        .and_then(Value::as_str)
+        != Some("recover-capacity")
+        || receipt.event.get("type").and_then(Value::as_str) != Some("provider.quota.exhausted")
+    {
+        return None;
+    }
+    let binding_id = receipt
+        .event
+        .pointer("/data/bindingId")
+        .and_then(Value::as_str)?;
+    let model_id = receipt
+        .event
+        .pointer("/data/modelId")
+        .and_then(Value::as_str);
+    capacity_retry_at_for_binding(deps, &scope.workspace_id, binding_id, model_id, now_ms)
 }
 
 /// Returns the future reset deadline (`Some(ms)`) when the binding's fresh capacity

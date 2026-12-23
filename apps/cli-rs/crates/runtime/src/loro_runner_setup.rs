@@ -86,7 +86,7 @@ impl DaemonRuntime {
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,
-            wake,
+            Arc::clone(&wake),
             Arc::clone(&self.remote_sync_handle),
         );
         // Never capture `self` (`DaemonRuntime`) inside the settlement hook: `roost_history`
@@ -97,6 +97,7 @@ impl DaemonRuntime {
         let backfill_for_settlement = Arc::downgrade(&self.attachment_backfill);
         let plugin_worker_weak = Arc::downgrade(&self.plugin_worker);
         let plugin_deps = Arc::clone(&self.deps);
+        let wake_for_settlement = Arc::clone(&wake);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
             if let Some(worker) = plugin_worker_weak.upgrade()
                 && let Some(backend) = plugin_deps.backend.as_ref()
@@ -109,6 +110,13 @@ impl DaemonRuntime {
                     &uid.0,
                     &settlement,
                 );
+            }
+            if crate::automation_capacity::maybe_record_capacity_failure_from_settlement(
+                &plugin_deps,
+                dp_for_plugin.as_ref(),
+                &settlement,
+            ) {
+                wake_for_settlement(&settlement.workspace_id);
             }
             crate::title_generator::maybe_spawn_auto_title_with_ctx(&auto_title_ctx, &settlement);
             if let Some(bf) = backfill_for_settlement.upgrade() {

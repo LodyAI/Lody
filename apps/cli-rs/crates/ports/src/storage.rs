@@ -1479,6 +1479,27 @@ pub trait AutomationStorePort: Send + Sync {
     ) -> PortResult<Option<AutomationReceiptRecord>> {
         Ok(None)
     }
+    fn count_capacity_work_attempts(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _session_id: &str,
+        _turn_id: &str,
+    ) -> PortResult<u32> {
+        Ok(0)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_pending_work_and_receipt(
+        &self,
+        _scope: &AutomationWorkspaceScope,
+        _work: &Value,
+        _rule: &Value,
+        _event: &Value,
+        _prompt: &str,
+        _not_before_ms: i64,
+        _now_ms: i64,
+    ) -> PortResult<Option<AutomationReceiptRecord>> {
+        Ok(None)
+    }
     fn has_pending_supervisor_work(
         &self,
         _scope: &AutomationWorkspaceScope,
