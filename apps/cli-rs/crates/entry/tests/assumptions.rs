@@ -19,6 +19,10 @@ mod machine_agent_config;
 #[path = "assumptions/machine_memory.rs"]
 mod machine_memory;
 
+#[cfg(unix)]
+#[path = "assumptions/plugin_worker.rs"]
+mod plugin_worker;
+
 fn binary_is_fresh(bin_path: &Path, stamp_path: &Path) -> bool {
     let Ok(bin_mtime) = fs::metadata(bin_path).and_then(|m| m.modified()) else {
         return false;
@@ -774,6 +778,7 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
             switch_policy: SwitchPolicy::Immediate,
         }),
         last_outcome: None,
+        supervisor_pid: None,
     };
     save_runner_state(&data_dir, &state).unwrap();
 
@@ -1257,6 +1262,7 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
                 reason: None,
                 recorded_at_ms: 1_760_000_000_000,
             }),
+            supervisor_pid: None,
         },
     )
     .unwrap();

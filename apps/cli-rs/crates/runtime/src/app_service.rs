@@ -1,3 +1,5 @@
+#[path = "git_hosts/mod.rs"]
+pub mod git_hosts;
 #[path = "mcp_feedback_runtime.rs"]
 mod mcp_feedback_runtime;
 #[path = "mcp_simulator_runtime.rs"]
@@ -612,6 +614,61 @@ impl ApplicationService for DaemonRuntime {
         self.request_preview(caller, ws, method, params)
     }
 
+    fn plugin_machine_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot invoke plugin RPCs",
+            ));
+        }
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_machine_rpc(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            !caller.is_remote(),
+            scope_grant,
+            method,
+            params,
+        )
+    }
+
+    fn plugin_control_http(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        body: &Value,
+    ) -> PortResult<Value> {
+        if caller.is_remote() || matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "only local host may call /plugin/control",
+            ));
+        }
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_plugin_control(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            body,
+        )
+    }
+
     fn revoke_preview_candidate(
         &self,
         _caller: &VerifiedPrincipal,
@@ -787,6 +844,62 @@ impl ApplicationService for DaemonRuntime {
             params,
         )
     }
+
+    fn control_machine_git_host(
+        &self,
+        caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        let data_dir = match self.project_catalog_data_dir.clone() {
+            Some(dir) => dir,
+            None => lody_env::HostEnv::from_process()
+                .map(|env| env.data_dir)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("Lody data directory is not configured: {err}"),
+                    )
+                })?,
+        };
+        let service = git_host_service_for_dir(data_dir, Arc::clone(&self.deps.clock));
+        let local_projects = match self.query(caller, AppQuery::ListProjects {}) {
+            Ok(AppResponse::ProjectsListed { projects }) => projects
+                .into_iter()
+                .map(|p| git_hosts::types::LocalProjectDiscoveryHint {
+                    name: p.name,
+                    root_path: p.root_path.display().to_string(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.block_on_sync(
+            "tokio runtime unavailable for git-host-control",
+            async move {
+                Ok(service
+                    .execute_control_operation(params, &local_projects)
+                    .await)
+            },
+        )
+    }
+}
+
+fn git_host_service_for_dir(
+    data_dir: std::path::PathBuf,
+    clock: Arc<dyn ClockPort>,
+) -> Arc<git_hosts::GitHostService> {
+    static SERVICES: std::sync::OnceLock<
+        parking_lot::Mutex<
+            std::collections::HashMap<std::path::PathBuf, Arc<git_hosts::GitHostService>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let map = SERVICES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock();
+    Arc::clone(
+        guard
+            .entry(data_dir.clone())
+            .or_insert_with(|| Arc::new(git_hosts::GitHostService::new(data_dir, clock))),
+    )
 }
 
 impl DaemonRuntime {

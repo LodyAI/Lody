@@ -3,6 +3,7 @@
 mod authentication;
 mod capabilities_probe;
 pub mod extensions;
+mod history_replay;
 pub mod launch;
 mod managed_runtime;
 pub mod node_runtime;
@@ -36,9 +37,9 @@ use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
     AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpSessionArchiveOutcome,
-    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort,
-    IdGeneratorPort, InstalledArtifact, ManagedArtifactSource, McpServerMount, PortError,
-    PortErrorKind, PortResult,
+    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, AgentHistoryListQuery, AgentHistoryReplay,
+    AgentHistorySession, ArtifactRegistryPort, ClockPort, IdGeneratorPort, InstalledArtifact,
+    ManagedArtifactSource, McpServerMount, PortError, PortErrorKind, PortResult,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -571,6 +572,22 @@ impl AcpLauncherPort for StdioAcpLauncher {
         );
         rpc.shutdown();
         outcome.map_err(PortError::from)
+    }
+
+    fn list_history_sessions(
+        &self,
+        spec: &AcpSpawnSpec,
+        query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        history_replay::list_sessions(spec, query).map_err(PortError::from)
+    }
+
+    fn read_history_session(
+        &self,
+        spec: &AcpSpawnSpec,
+        session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        history_replay::read_session(spec, session_id).map_err(PortError::from)
     }
 }
 

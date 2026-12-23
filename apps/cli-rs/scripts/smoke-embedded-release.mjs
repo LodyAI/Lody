@@ -68,6 +68,7 @@ const EXPECTED_EMBEDDED_FILES = [
   'package.json',
   '.lody-ready',
   'lody-preview-worker.mjs',
+  'lody-plugin-worker.mjs',
   'cloudflared-worker.js',
   'codex-acp.js',
   'claude-acp.js',
@@ -988,6 +989,7 @@ export async function runSmoke({
     };
 
     writeFileSync(path.join(bundleDir, 'lody-preview-worker.mjs'), '');
+    writeFileSync(path.join(bundleDir, 'lody-plugin-worker.mjs'), '');
     writeFileSync(path.join(bundleDir, 'minimax-acp.js'), '');
     rmSync(path.join(bundleDir, '.lody-ready'), { force: true });
 

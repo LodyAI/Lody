@@ -11,6 +11,7 @@ const DEFAULT_ROOT = fileURLToPath(new URL('../', import.meta.url));
 export const DEEPSEEK_PRESET_IDS = ['standard', 'ptc', 'minimal', 'cordis'];
 export const RUST_ASSET_ENTRIES = {
   'lody-preview-worker.mjs': 'src/preview/rust-worker.ts',
+  'lody-plugin-worker.mjs': 'src/plugins/rust-worker.ts',
   'cloudflared-worker.js': 'src/preview/cloudflared-worker.ts',
   'sorbet-control.js': 'src/sorbet-control-entry.ts',
   ...Object.fromEntries(

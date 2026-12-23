@@ -70,12 +70,22 @@ pub mod keys {
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
     pub const GH_TOKEN: &str = "GH_TOKEN";
     pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
+    pub const GLAB_CONFIG_DIR: &str = "GLAB_CONFIG_DIR";
+    pub const XDG_CONFIG_HOME: &str = "XDG_CONFIG_HOME";
+    pub const APPDATA: &str = "APPDATA";
+    pub const GITLAB_HOST: &str = "GITLAB_HOST";
+    pub const GITLAB_API_HOST: &str = "GITLAB_API_HOST";
+    pub const GITLAB_TOKEN: &str = "GITLAB_TOKEN";
+    pub const GITLAB_ACCESS_TOKEN: &str = "GITLAB_ACCESS_TOKEN";
+    pub const OAUTH_TOKEN: &str = "OAUTH_TOKEN";
+    pub const GL_TOKEN: &str = "GL_TOKEN";
     pub const NODEJS_ORG_MIRROR: &str = "NODEJS_ORG_MIRROR";
     pub const NVM_NODEJS_ORG_MIRROR: &str = "NVM_NODEJS_ORG_MIRROR";
     pub const NMEM_AGENT_ID: &str = "NMEM_AGENT_ID";
@@ -1084,6 +1094,11 @@ pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
+/// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
+pub fn plugin_safe_mode_from_process() -> bool {
+    std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
+}
+
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
 pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -1118,6 +1133,15 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
     );
     env.insert("GIT_CONFIG_VALUE_0".into(), header);
     env
+}
+
+/// Reads an arbitrary environment variable by name, trimming whitespace and returning `None`
+/// when unset or blank. Intended for user-configured `envVar` names on Git host instances.
+pub fn env_var_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]
