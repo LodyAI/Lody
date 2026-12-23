@@ -36,7 +36,6 @@ import { createRoostMessageState } from './roost-message-state';
 import {
   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   pendingRoostHandleRelease,
-  ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   RoostSyncDrainIncompleteError,
   roostStreamsSyncRemoteId,
 } from './roost-streams-sync';
