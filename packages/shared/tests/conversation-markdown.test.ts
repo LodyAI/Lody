@@ -352,6 +352,44 @@ describe('buildConversationMarkdown', () => {
     }
   });
 
+  it('keeps the history a conversation was forked from when it is forked again', () => {
+    const forkFile = {
+      type: 'file',
+      fileId: 'fork-file',
+      fileName: 'Earlier.md',
+      mimeType: 'text/vnd.lody.forked-conversation+markdown',
+      sizeBytes: 20,
+      sha256: 'a'.repeat(64),
+      textPreview: true,
+      transport: 'r2',
+      uploadedAt: 1,
+    } as MessageContent;
+    const history = [entry('user', [forkFile, textItem('Continue from here')])];
+
+    const { markdown } = buildConversationMarkdown({
+      history,
+      title: 'Second',
+      forkedHistory: '# Earlier\n\nFirst decision',
+    });
+    expect(markdown.indexOf('First decision')).toBeGreaterThan(-1);
+    expect(markdown.indexOf('First decision')).toBeLessThan(markdown.indexOf('# Second'));
+    expect(markdown).toContain('Continue from here');
+    expect(markdown).not.toContain('File contents not included');
+
+    // Without the text, the export has to say that it is missing.
+    expect(buildConversationMarkdown({ history }).markdown).toContain('File contents not included');
+  });
+
+  it('counts the earlier history against the budget of the later turns', () => {
+    const { markdown, stats } = buildConversationMarkdown({
+      history: heavyHistory(12, 8_000),
+      forkedHistory: 'x'.repeat(100_000),
+    });
+    expect(markdown).toContain('x'.repeat(100_000));
+    expect(markdown.length).toBeLessThanOrEqual(CONVERSATION_MARKDOWN_MAX_CHARS);
+    expect(stats.overBudget).toBe(false);
+  });
+
   it('degrades older turns before recent ones', () => {
     const result = buildConversationMarkdown({
       history: heavyHistory(12, 8_000),
