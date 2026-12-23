@@ -140,6 +140,7 @@ pub(crate) trait SessionHistorySink: Send + Sync {
         notice_id: &str,
         reason: &str,
         message: &str,
+        failure: Option<&lody_ports::AcpFailure>,
     ) -> bool;
 
     async fn end_assistant_turn(
@@ -837,6 +838,7 @@ impl SessionHistorySink for LoroHistorySink {
         notice_id: &str,
         reason: &str,
         message: &str,
+        failure: Option<&lody_ports::AcpFailure>,
     ) -> bool {
         if self.is_roost {
             let dp = Arc::clone(&self.data_plane);
@@ -851,7 +853,7 @@ impl SessionHistorySink for LoroHistorySink {
                 "items": [{
                     "type": "system_notice",
                     "name": "chat_failed",
-                    "meta": crate::turn_robustness::build_chat_failed_meta_with_quota_reset(reason, message, None)
+                    "meta": crate::turn_robustness::build_chat_failed_meta_with_quota_reset(reason, message, failure)
                 }]
             });
             match tokio::task::spawn_blocking(move || dp.roost_upsert_raw_entry(&ws, &sid, &entry))
@@ -898,7 +900,7 @@ impl SessionHistorySink for LoroHistorySink {
                     timestamp: self.clock.now_iso_utc(),
                     name: "chat_failed".to_string(),
                     meta: crate::turn_robustness::build_chat_failed_meta_with_quota_reset(
-                        reason, message, None,
+                        reason, message, failure,
                     ),
                 },
             )
@@ -1463,6 +1465,7 @@ impl SessionHistorySink for PortHistorySink {
         _notice_id: &str,
         reason: &str,
         message: &str,
+        _failure: Option<&lody_ports::AcpFailure>,
     ) -> bool {
         {
             let mut guard = self.active_turn.lock();
@@ -1818,6 +1821,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
                     &notice_id,
                     reason_code,
                     &message,
+                    None,
                 )
                 .await;
             if outcome_ok {
@@ -2100,6 +2104,7 @@ pub(crate) async fn fail_loro_agent_config_resolution(
             &format!("agent-config-resolution-failed-{turn_id}"),
             "turn_pre_prompt_failed",
             &message,
+            None,
         )
         .await;
     let _finished = finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
@@ -2120,6 +2125,7 @@ pub(crate) async fn execute_native_completion_sink(
                 &format!("native-work-interrupted-{turn_id}"),
                 "native_work_interrupted",
                 "Background agent work ended before returning to idle; result is unknown.",
+                None,
             )
             .await;
     } else {
@@ -2202,95 +2208,6 @@ pub(crate) fn session_startup_config_from_turn(
         mode_id,
         config_option_values,
     })
-}
-
-#[cfg(test)]
-pub(crate) async fn apply_turn_config_options(
-    port: &Arc<dyn AcpSessionPort>,
-    turn: &LoroPendingUserTurn,
-) -> lody_ports::PortResult<()> {
-    let port_for_cfg = Arc::clone(port);
-    let model_opt = turn.model_id.clone();
-    let mode_opt = turn.mode_id.clone();
-    let extra_opts = turn.config_option_values.clone();
-    match tokio::task::spawn_blocking(move || -> lody_ports::PortResult<()> {
-        let mut applied_preset = false;
-        if let Some(preset) = extra_opts.get("agent_preset")
-            && preset.as_str().is_some_and(|s| !s.trim().is_empty())
-        {
-            applied_preset = true;
-            port_for_cfg.set_config_option("agent_preset", preset)?;
-        }
-
-        let mut applied_model = false;
-        if let Some(model_id) = model_opt
-            && !model_id.trim().is_empty()
-        {
-            applied_model = true;
-            port_for_cfg.set_config_option("model", &json!(model_id))?;
-        } else if let Some(model_val) = extra_opts.get("model")
-            && model_val.as_str().is_some_and(|s| !s.trim().is_empty())
-        {
-            applied_model = true;
-            port_for_cfg.set_config_option("model", model_val)?;
-        }
-
-        let mut applied_mode = false;
-        let mut applied_perm_mode = false;
-        if let Some(mode_id) = mode_opt
-            && !mode_id.trim().is_empty()
-        {
-            applied_mode = true;
-            applied_perm_mode = true;
-            port_for_cfg.set_config_option("mode", &json!(mode_id))?;
-        } else if let Some(mode_val) = extra_opts.get("mode")
-            && mode_val.as_str().is_some_and(|s| !s.trim().is_empty())
-        {
-            applied_mode = true;
-            applied_perm_mode = true;
-            port_for_cfg.set_config_option("mode", mode_val)?;
-        } else if let Some(perm_val) = extra_opts.get("permission_mode")
-            && perm_val.as_str().is_some_and(|s| !s.trim().is_empty())
-        {
-            applied_perm_mode = true;
-            port_for_cfg.set_config_option("permission_mode", perm_val)?;
-        }
-
-        for priority_key in ["ultracode", "fast_mode"] {
-            if let Some(val) = extra_opts.get(priority_key) {
-                let valid = val.is_boolean() || val.as_str().is_some_and(|s| !s.trim().is_empty());
-                if valid {
-                    port_for_cfg.set_config_option(priority_key, val)?;
-                }
-            }
-        }
-
-        for (k, v) in extra_opts {
-            if (k == "agent_preset" && applied_preset)
-                || (k == "model" && applied_model)
-                || (k == "mode" && applied_mode)
-                || (k == "permission_mode" && applied_perm_mode)
-                || k == "ultracode"
-                || k == "fast_mode"
-            {
-                continue;
-            }
-            let valid = v.is_boolean() || v.as_str().is_some_and(|s| !s.trim().is_empty());
-            if !valid {
-                continue;
-            }
-            port_for_cfg.set_config_option(&k, &v)?;
-        }
-        Ok(())
-    })
-    .await
-    {
-        Ok(res) => res,
-        Err(join_err) => Err(lody_ports::PortError::new(
-            lody_ports::PortErrorKind::Internal,
-            format!("apply_turn_config_options join failed: {join_err}"),
-        )),
-    }
 }
 
 pub(crate) fn map_native_activity(activity: AcpNativeActivity) -> NativeSessionActivity {

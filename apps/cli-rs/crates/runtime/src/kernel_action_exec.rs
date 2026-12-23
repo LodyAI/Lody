@@ -122,6 +122,7 @@ pub(crate) struct SessionSlot {
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
     pub pre_submit_canceled_turn_id: Option<String>,
@@ -169,6 +170,7 @@ impl SessionSlot {
             pending_perm_meta: BTreeMap::new(),
             native_watch_tx,
             turn_generation_active: None,
+            last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
             pre_submit_canceled_turn_id: None,
@@ -642,7 +644,8 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         return DispatchPromptOutcome::Started;
     };
     let (can_retry, already_cancelling) = {
-        let guard = slot.lock();
+        let mut guard = slot.lock();
+        guard.last_acp_failure = err.acp_failure().cloned();
         let retry = matches!(
             &guard.state.phase,
             SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
@@ -834,7 +837,8 @@ pub(crate) fn translate_running_acp_event(
             flush_text = true;
             flush_thought = true;
             let (can_retry, already_cancelling) = {
-                let guard = slot.lock();
+                let mut guard = slot.lock();
+                guard.last_acp_failure = failure.clone();
                 let retry = matches!(
                     &guard.state.phase,
                     SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)

@@ -707,6 +707,7 @@ pub(crate) async fn fail_loro_workdir_resolution(
         &format!("workdir-resolution-failed-{turn_id}"),
         "workdir_resolution_failed",
         &message,
+        None,
     )
     .await;
     finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;

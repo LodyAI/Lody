@@ -168,6 +168,12 @@ impl LoroSessionRunner {
         };
 
         let settled_error_text = error_text.clone();
+        let error_failure = if matches!(reason, TurnTerminalReason::AgentFailed { .. }) {
+            slot.lock().last_acp_failure.take()
+        } else {
+            slot.lock().last_acp_failure = None;
+            None
+        };
         let report = run_finalization_pipeline(
             FinalizationRunnerInput {
                 workspace_id,
@@ -178,6 +184,7 @@ impl LoroSessionRunner {
                 reason: &reason,
                 finalization_ctx,
                 error_text,
+                error_failure,
                 workdir,
                 diff_scope: DiffCaptureScopeFallback::default_scope(),
                 diff_store: &self.deps.diff_store,
