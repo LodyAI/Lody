@@ -966,7 +966,7 @@ pub(crate) fn collect_terminal_candidate_workspaces(
     ordered
 }
 
-pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
+pub(crate) async fn resolve_loro_terminal_target_from_data_plane(
     deps: &Arc<DaemonDependencies>,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     data_dir: Option<&Path>,
@@ -974,7 +974,7 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
     session_id: &SessionId,
     is_loro_archived: impl Fn(&WorkspaceId) -> bool,
     is_runtime_archived: impl Fn(&WorkspaceId) -> bool,
-) -> Option<PortResult<PathBuf>> {
+) -> Option<PortResult<(WorkspaceId, LoroMetaSessionInfo, PathBuf)>> {
     let dp = Arc::clone(data_plane);
     let candidate_vec = candidates.to_vec();
     let sid = session_id.0.clone();
@@ -1011,7 +1011,30 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
         )));
     }
     let res = resolve_loro_session_workdir(deps, data_plane, data_dir, &ws, &meta, false).await;
-    Some(res.map(|resolved| resolved.cwd))
+    Some(res.map(|resolved| (ws, meta, resolved.cwd)))
+}
+
+#[allow(dead_code)]
+pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
+    deps: &Arc<DaemonDependencies>,
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    data_dir: Option<&Path>,
+    candidates: &[WorkspaceId],
+    session_id: &SessionId,
+    is_loro_archived: impl Fn(&WorkspaceId) -> bool,
+    is_runtime_archived: impl Fn(&WorkspaceId) -> bool,
+) -> Option<PortResult<PathBuf>> {
+    resolve_loro_terminal_target_from_data_plane(
+        deps,
+        data_plane,
+        data_dir,
+        candidates,
+        session_id,
+        is_loro_archived,
+        is_runtime_archived,
+    )
+    .await
+    .map(|res| res.map(|(_, _, cwd)| cwd))
 }
 
 pub(crate) async fn resolve_engine_terminal_cwd(

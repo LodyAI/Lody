@@ -916,6 +916,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         Arc::clone(&sink),
         false,
         Vec::new(),
+        crate::git_identity::GitIdentityEnvPatch::PreserveProcessEnv,
     )
     .await
     .expect("start launches");
@@ -989,6 +990,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         Arc::clone(&sink),
         true,
         Vec::new(),
+        crate::git_identity::GitIdentityEnvPatch::PreserveProcessEnv,
     )
     .await
     .expect("resume launches");
@@ -1008,6 +1010,7 @@ async fn synced_start_resume_and_fork_isolate_env_and_hold_live_lease_until_exit
         None,
         Arc::clone(&sink),
         Vec::new(),
+        crate::git_identity::GitIdentityEnvPatch::PreserveProcessEnv,
     )
     .await
     .expect("fork launches");

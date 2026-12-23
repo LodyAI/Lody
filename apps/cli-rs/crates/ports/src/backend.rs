@@ -204,6 +204,20 @@ pub struct CloudScheduleAlarmDeleteRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceUserProfile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudScheduleAlarmDeleteResult {
     pub deleted: bool,
 }
@@ -248,6 +262,14 @@ pub trait ControlPlanePort: Send + Sync {
         machine_id: &MachineId,
     ) -> PortResult<()>;
     fn mint_streams_sync_token(&self, workspace_id: &WorkspaceId) -> PortResult<StreamsSyncToken>;
+    /// Resolves a workspace member's profile (name, email, GitHub login/account ID) for commit identity.
+    fn resolve_workspace_user_profile(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _user_id: &UserId,
+    ) -> PortResult<Option<WorkspaceUserProfile>> {
+        Ok(None)
+    }
     fn verify_session_history_read(
         &self,
         workspace_id: &WorkspaceId,

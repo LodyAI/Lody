@@ -89,6 +89,11 @@ pub mod keys {
     pub const NODEJS_ORG_MIRROR: &str = "NODEJS_ORG_MIRROR";
     pub const NVM_NODEJS_ORG_MIRROR: &str = "NVM_NODEJS_ORG_MIRROR";
     pub const NMEM_AGENT_ID: &str = "NMEM_AGENT_ID";
+    pub const GIT_AUTHOR_NAME: &str = "GIT_AUTHOR_NAME";
+    pub const GIT_AUTHOR_EMAIL: &str = "GIT_AUTHOR_EMAIL";
+    pub const GIT_COMMITTER_NAME: &str = "GIT_COMMITTER_NAME";
+    pub const GIT_COMMITTER_EMAIL: &str = "GIT_COMMITTER_EMAIL";
+    pub const GIT_CONFIG_GLOBAL: &str = "GIT_CONFIG_GLOBAL";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
@@ -1208,6 +1213,41 @@ pub fn env_var_trimmed(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+/// Snapshot of Git author/committer and global config location environment variables.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitIdentityEnv {
+    pub author_name: Option<String>,
+    pub author_email: Option<String>,
+    pub committer_name: Option<String>,
+    pub committer_email: Option<String>,
+    pub git_config_global: Option<String>,
+    pub xdg_config_home: Option<String>,
+    pub home: Option<String>,
+}
+
+impl GitIdentityEnv {
+    pub fn from_process() -> Self {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    pub fn from_lookup<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+        let trim = |k: &str| {
+            lookup(k)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        Self {
+            author_name: trim(keys::GIT_AUTHOR_NAME),
+            author_email: trim(keys::GIT_AUTHOR_EMAIL),
+            committer_name: trim(keys::GIT_COMMITTER_NAME),
+            committer_email: trim(keys::GIT_COMMITTER_EMAIL),
+            git_config_global: lookup(keys::GIT_CONFIG_GLOBAL),
+            xdg_config_home: trim(keys::XDG_CONFIG_HOME),
+            home: trim(keys::HOME).or_else(|| trim(keys::USERPROFILE)),
+        }
+    }
 }
 
 #[cfg(test)]

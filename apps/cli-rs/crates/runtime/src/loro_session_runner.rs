@@ -126,6 +126,7 @@ pub(crate) struct LoroSessionRunner {
     background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     next_background_task_id: Arc<AtomicU64>,
     pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
+    pub(crate) git_identity_cache: Arc<crate::git_identity::GitIdentityCache>,
     shutdown_token: CancellationToken,
 }
 
@@ -190,6 +191,7 @@ impl LoroSessionRunner {
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             next_background_task_id: Arc::new(AtomicU64::new(1)),
             diff_stats,
+            git_identity_cache: Arc::new(crate::git_identity::GitIdentityCache::default()),
             shutdown_token,
         }
     }
@@ -202,6 +204,14 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_history_sync_timeout(&self, timeout: Duration) {
         *self.history_sync_timeout.write() = timeout;
+    }
+
+    pub(crate) fn with_git_identity_cache(
+        mut self,
+        cache: Arc<crate::git_identity::GitIdentityCache>,
+    ) -> Self {
+        self.git_identity_cache = cache;
+        self
     }
 
     pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
@@ -1717,6 +1727,19 @@ impl LoroSessionRunner {
         sink: &LoroHistorySink,
         mut actions: VecDeque<KernelAction>,
     ) {
+        let git_identity_patch = crate::git_identity::resolve_session_git_identity_patch(
+            &self.git_identity_cache,
+            &self.deps.clock,
+            &self.data_plane,
+            self.deps.backend.as_ref(),
+            self.data_dir.as_deref(),
+            workspace_id,
+            turn.user_id.as_deref().or(meta.owner_user_id.as_deref()),
+            Some(cwd),
+        )
+        .await;
+        self.git_identity_cache
+            .record_session_patch(session_id, git_identity_patch.clone());
         let mut active_resume_handover: Option<ResumeHandoverPlan> = None;
         'turn_exec: loop {
             let mut active_gen: Option<Generation> = None;
@@ -1764,6 +1787,7 @@ impl LoroSessionRunner {
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
                                 gitlab_config_entries: gitlab_config_entries.to_vec(),
+                                git_identity_patch: git_identity_patch.clone(),
                                 session_config:
                                     crate::session_history_sink::session_startup_config_from_turn(
                                         turn,

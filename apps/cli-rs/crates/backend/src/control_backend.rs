@@ -1230,6 +1230,41 @@ impl NotificationPort for ConvexControlBackend {
 }
 
 impl ConvexControlBackend {
+    pub async fn resolve_workspace_user_profile(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> PortResult<Option<lody_ports::WorkspaceUserProfile>> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Ok(None);
+        }
+        let Some(token) = self.optional_token() else {
+            return Ok(None);
+        };
+        let val = self
+            .current_convex()
+            .call_convex(
+                "query",
+                "auth:getWorkspaceUserProfileForCliToken",
+                json!({
+                    "cliToken": token,
+                    "workspaceId": workspace_id.0,
+                    "userId": user_id.0,
+                }),
+            )
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(val).map(Some).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("getWorkspaceUserProfileForCliToken decode: {e}"),
+                e,
+            )
+        })
+    }
+
     async fn query_entitlement_reply(
         &self,
         workspace_id: &WorkspaceId,
@@ -1476,6 +1511,17 @@ impl ControlPlanePort for ControlBackendPortAdapter {
                 .streams_tokens()
                 .mint_streams_sync_token(workspace_id),
         )
+    }
+
+    fn resolve_workspace_user_profile(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> PortResult<Option<lody_ports::WorkspaceUserProfile>> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Ok(None);
+        };
+        Self::run_sync(convex_backend.resolve_workspace_user_profile(workspace_id, user_id))
     }
 
     fn verify_session_history_read(
@@ -1830,6 +1876,20 @@ mod tests {
                         "token": "ghs_write_secret",
                         "tokenSource": "app"
                     })
+                }
+            }
+            "auth:getWorkspaceUserProfileForCliToken" => {
+                let uid = args.get("userId").and_then(Value::as_str).unwrap_or("");
+                if uid == "user_alice" {
+                    json!({
+                        "id": "user_alice",
+                        "name": "Alice",
+                        "email": "alice@example.com",
+                        "githubLogin": "alice-gh",
+                        "githubAccountId": "12345"
+                    })
+                } else {
+                    Value::Null
                 }
             }
             "deviceAuth:getWorkspaceBillingEntitlementForCliToken" => {
@@ -2675,6 +2735,56 @@ mod tests {
         );
         assert!(sent[1]["args"].get("requesterUserId").is_none());
         assert!(sent[1]["args"].get("localProjectId").is_none());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolves_workspace_user_profile_and_returns_none_for_unknown_user() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let st = Arc::new(MockConvexState {
+            origin: origin.clone(),
+            expected_token: "cli_tok_profile".to_string(),
+        });
+        let app = Router::new()
+            .route("/.well-known/lody-configuration", get(mock_well_known))
+            .route("/api/query", post(mock_convex_rpc))
+            .with_state(st);
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+            .await
+            .expect("discover profile");
+        let backend = Arc::new(
+            ConvexControlBackend::from_profile(profile, Some("cli_tok_profile".to_string()), clock)
+                .expect("construct backend"),
+        );
+        let found = backend
+            .resolve_workspace_user_profile(
+                &WorkspaceId("ws_1".to_string()),
+                &UserId("user_alice".to_string()),
+            )
+            .await
+            .unwrap()
+            .expect("alice profile");
+        assert_eq!(found.id, "user_alice");
+        assert_eq!(found.name.as_deref(), Some("Alice"));
+        assert_eq!(found.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(found.github_login.as_deref(), Some("alice-gh"));
+        assert_eq!(found.github_account_id.as_deref(), Some("12345"));
+
+        let missing = backend
+            .resolve_workspace_user_profile(
+                &WorkspaceId("ws_1".to_string()),
+                &UserId("user_missing".to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(missing.is_none());
 
         server.abort();
     }

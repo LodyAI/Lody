@@ -11,6 +11,52 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 impl DaemonRuntime {
+    pub(crate) async fn resolve_terminal_target(
+        &self,
+        session_id: &SessionId,
+    ) -> PortResult<(
+        PathBuf,
+        Option<(WorkspaceId, lody_ports::LoroMetaSessionInfo)>,
+    )> {
+        let attached_views = self.workspaces.read().list_views();
+        let loro_workspaces = self
+            .loro_runner
+            .as_ref()
+            .map(loro_session_runner::LoroSessionRunner::known_workspace_ids)
+            .unwrap_or_default();
+        let candidates = loro_workdir::collect_terminal_candidate_workspaces(
+            self.project_catalog_data_dir.as_deref(),
+            attached_views,
+            loro_workspaces,
+        );
+        if let Some(dp) = &self.data_plane
+            && let Some(res) = loro_workdir::resolve_loro_terminal_target_from_data_plane(
+                &self.deps,
+                dp,
+                self.project_catalog_data_dir.as_deref(),
+                &candidates,
+                session_id,
+                |ws| {
+                    self.loro_runner
+                        .as_ref()
+                        .is_some_and(|r| r.is_session_archived(ws, &session_id.0))
+                },
+                |ws| {
+                    self.archived_sessions
+                        .read()
+                        .get(&(ws.clone(), session_id.clone()))
+                        == Some(&false)
+                },
+            )
+            .await
+        {
+            return res.map(|(ws, meta, cwd)| (cwd, Some((ws, meta))));
+        }
+        self.resolve_terminal_cwd(session_id)
+            .await
+            .map(|cwd| (cwd, None))
+    }
+
     pub(crate) async fn resolve_terminal_cwd(&self, session_id: &SessionId) -> PortResult<PathBuf> {
         let attached_views = self.workspaces.read().list_views();
         let loro_workspaces = self

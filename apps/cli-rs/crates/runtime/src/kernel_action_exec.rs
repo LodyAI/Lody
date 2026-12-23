@@ -1313,6 +1313,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     sink_for_spawn: Arc<dyn AcpEventSink>,
     strict_resume: bool,
     gitlab_config_entries: Vec<(String, String)>,
+    git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -1322,6 +1323,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
             mcp_mounts,
             managed_profile.as_ref(),
             |spec| {
+                git_identity_patch.apply_to_map(&mut spec.env);
                 if !gitlab_config_entries.is_empty() {
                     let overlay =
                         lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
@@ -1509,6 +1511,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub external_mcp_mounts: &'a [McpServerMount],
     pub mcp_selection_digest: &'a str,
     pub gitlab_config_entries: &'a [(String, String)],
+    pub git_identity_patch: &'a crate::git_identity::GitIdentityEnvPatch,
     pub resume_session_id: Option<&'a str>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
