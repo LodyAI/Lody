@@ -403,13 +403,17 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
         "gitHostControl": 1,
-        "managedRuntimeUpdates": 1,
         "memoryProviders": 4,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
+        "iosSimulator": 1,
+        "iosSimulatorControls": 2,
+        "iosSimulatorExterior": 1,
+        "iosSimulatorShutdown": 1,
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
+    caps["managedRuntimeUpdates"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

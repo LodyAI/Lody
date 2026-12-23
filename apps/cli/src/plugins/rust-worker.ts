@@ -10,6 +10,7 @@ import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { formatErrorMessage } from '@/utils/format-error';
 import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { rootLogger, routeLoggerToStderr } from '@/utils/logger';
+import { eraseIdentityPluginCustody, identityPluginVault } from './identity-plugin-vault';
 import {
   makePluginApproval,
   pluginControlEnvelope,
@@ -24,6 +25,8 @@ type MachineRpcFrame = {
   machineId: string;
   userId: string;
   machineOwner: boolean;
+  encrypted?: boolean;
+  encryptedRoot?: string;
   scopeGrant?: { projectId?: string; sessionId?: string };
   request: PluginMachineRequest;
 };
@@ -33,7 +36,23 @@ type PluginControlFrame = {
   kind: 'plugin-control';
   workspaceId: string;
   machineId: string;
+  encrypted?: boolean;
+  encryptedRoot?: string;
   body: unknown;
+};
+
+type StopWorkspaceFrame = {
+  id: number;
+  kind: 'stop-workspace';
+  workspaceId: string;
+  root?: string;
+};
+
+type EraseIdentityPluginsFrame = {
+  id: number;
+  kind: 'erase-identity-plugins';
+  workspaceId: string;
+  root: string;
 };
 
 type ShutdownFrame = {
@@ -48,7 +67,12 @@ type HostRpcResponse = {
   error?: string;
 };
 
-type WorkerFrame = MachineRpcFrame | PluginControlFrame | ShutdownFrame;
+type WorkerFrame =
+  | MachineRpcFrame
+  | PluginControlFrame
+  | StopWorkspaceFrame
+  | EraseIdentityPluginsFrame
+  | ShutdownFrame;
 
 export type RustPluginWorkerOptions = {
   input?: NodeJS.ReadableStream;
@@ -102,13 +126,26 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     });
   };
 
-  const getRuntime = (workspaceId: string, machineId: string): Promise<PluginRuntime> => {
-    const key = `${workspaceId}\0${machineId}`;
+  const validateEncryptedRoot = (candidate: string | undefined): string | null => {
+    if (!candidate || !path.isAbsolute(candidate)) return null;
+    const resolved = path.resolve(candidate);
+    const plaintextBase = path.resolve(resolveDataDir(), 'plugins');
+    if (resolved === plaintextBase || resolved.startsWith(plaintextBase + path.sep)) return null;
+    return resolved;
+  };
+
+  const getRuntime = (
+    workspaceId: string,
+    machineId: string,
+    encryptedRoot?: string
+  ): Promise<PluginRuntime> => {
+    const root =
+      encryptedRoot ?? path.join(resolveDataDir(), 'plugins', encodeURIComponent(workspaceId));
+    const key = `${workspaceId}\0${machineId}\0${root}`;
     const existing = runtimes.get(key);
     if (existing) return existing;
 
     const creating = (async () => {
-      const root = path.join(resolveDataDir(), 'plugins', encodeURIComponent(workspaceId));
       const projectStore = async (
         manifest: PluginManifest,
         projectId: string,
@@ -134,7 +171,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
         workspaceId,
         machineId,
         (message) => rootLogger.warn(message),
-        undefined,
+        encryptedRoot ? identityPluginVault(root) : undefined,
         undefined,
         undefined,
         projectStore
@@ -174,6 +211,24 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     );
   };
 
+  const disposeMatching = async (workspaceId: string, root?: string) => {
+    const targetRoot = root ? path.resolve(root) : undefined;
+    const matched: Promise<PluginRuntime>[] = [];
+    for (const [key, promise] of runtimes.entries()) {
+      const [ws, , rtRoot] = key.split('\0');
+      if (ws === workspaceId && (!targetRoot || rtRoot === targetRoot)) {
+        runtimes.delete(key);
+        matched.push(promise);
+      }
+    }
+    await Promise.allSettled(
+      matched.map(async (promise) => {
+        const rt = await promise.catch(() => undefined);
+        if (rt) await rt.dispose().catch(() => undefined);
+      })
+    );
+  };
+
   const handleMachineRpc = async (frame: MachineRpcFrame) => {
     if (isSafeMode()) {
       send({
@@ -183,6 +238,20 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
         error: 'plugin_host_unavailable',
       });
       return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
     }
     if (frame.request.method === 'plugin/session-create') {
       send({
@@ -205,7 +274,11 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       });
       return;
     }
-    if (frame.request.method === 'plugin/control' && frame.request.params.action !== 'inspect') {
+    if (
+      !frame.encrypted &&
+      frame.request.method === 'plugin/control' &&
+      frame.request.params.action !== 'inspect'
+    ) {
       const approved = await approve(frame.request).catch(() => false);
       if (!approved) {
         send({
@@ -218,7 +291,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       }
     }
     try {
-      const runtime = await getRuntime(frame.workspaceId, frame.machineId);
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
       const result = await runtime.runPromise(
         Effect.flatMap(Registry, (registry) =>
           registry.machineRpc(frame.request, {
@@ -261,14 +334,21 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       return;
     }
     const body: PluginControlEnvelope = parsed.data;
-    if (body.encryptedWorkspaceId) {
-      send({
-        id: frame.id,
-        ok: false,
-        code: 'capability_unavailable',
-        error: 'encrypted_plugin_control_unavailable',
-      });
-      return;
+    let encRoot: string | undefined;
+    let targetWorkspaceId = frame.workspaceId;
+    if (body.encryptedWorkspaceId || frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!frame.encrypted || !validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+      targetWorkspaceId = body.encryptedWorkspaceId ?? frame.workspaceId;
     }
     if (body.command.action !== 'logs' && body.command.action !== 'inspect') {
       const approved = await approve({ machineId: frame.machineId, ...body }).catch(() => false);
@@ -283,7 +363,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       }
     }
     try {
-      const runtime = await getRuntime(frame.workspaceId, frame.machineId);
+      const runtime = await getRuntime(targetWorkspaceId, frame.machineId, encRoot);
       const result = await runtime.runPromise(
         Effect.flatMap(Registry, (registry) => registry.dispatch(body.command))
       );
@@ -338,6 +418,40 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
     if (frame.kind === 'plugin-control') {
       track(handlePluginControl(frame));
+      return;
+    }
+    if (frame.kind === 'stop-workspace') {
+      track(
+        disposeMatching(frame.workspaceId, frame.root)
+          .then(() => {
+            send({ id: frame.id, ok: true, result: { stopped: true } });
+          })
+          .catch((err) => {
+            send({ id: frame.id, ok: false, code: 'internal', error: formatErrorMessage(err) });
+          })
+      );
+      return;
+    }
+    if (frame.kind === 'erase-identity-plugins') {
+      track(
+        (async () => {
+          const validated = validateEncryptedRoot(frame.root);
+          if (!validated) {
+            send({
+              id: frame.id,
+              ok: false,
+              code: 'forbidden',
+              error: 'Encrypted plugin root required',
+            });
+            return;
+          }
+          await disposeMatching(frame.workspaceId, validated);
+          await eraseIdentityPluginCustody(validated);
+          send({ id: frame.id, ok: true, result: { erased: true } });
+        })().catch((err) => {
+          send({ id: frame.id, ok: false, code: 'internal', error: formatErrorMessage(err) });
+        })
+      );
     }
   });
 

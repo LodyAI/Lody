@@ -142,6 +142,8 @@ impl ApplicationService for RecordingService {
                         current_branch: Some("feature-a".to_string()),
                         default_branch: Some("main".to_string()),
                         github_repo_full_name: None,
+                        remote_repo: None,
+                        unmatched_remote_host: None,
                     }))
                 }
             }

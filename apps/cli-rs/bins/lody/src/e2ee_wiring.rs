@@ -9,10 +9,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_app::{ApplicationService, LocalE2eeControlPort, RemoteE2eeRpcEnvelope};
 use lody_backend::{
     CloudSyncBridge, ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeRpcEnvelope,
-    E2eeRpcLiveMode, E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport,
-    E2eeWipeFencePort, E2eeWorkspaceAccessProvider, LocalFsE2eeWipeFence, ServerProfile,
-    WorkspaceAccessRpcTokenSource, load_server_bearer_token, load_server_profile,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
+    E2eeRemovedTombstone, E2eeRpcEnvelope, E2eeRpcLiveMode, E2eeRpcRequestHandler,
+    E2eeRpcTokenSource, E2eeStreamsRpcTransport, E2eeWipeFencePort, E2eeWorkspaceAccessProvider,
+    LocalFsE2eeWipeFence, ServerProfile, WorkspaceAccessRpcTokenSource, load_server_bearer_token,
+    load_server_profile,
 };
 use lody_core::e2ee::rpc_secret::{
     E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
@@ -83,6 +84,38 @@ pub struct WiredE2eeBundle {
     home_dir: String,
     business_rpc_executor: Mutex<Option<Arc<dyn E2eeBusinessRpcExecutor>>>,
     clock: Arc<dyn ClockPort>,
+}
+
+struct ControllerEncryptedPluginRootResolver {
+    controller: Arc<E2eeMachineLifecycleController>,
+}
+
+impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRootResolver {
+    fn encrypted_plugin_root(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Option<std::path::PathBuf>> {
+        self.controller
+            .active_encrypted_plugin_root(&workspace_id.0)
+    }
+}
+
+struct RuntimePluginCustodyHook {
+    runtime: DaemonRuntime,
+}
+
+impl E2eePluginCustodyHook for RuntimePluginCustodyHook {
+    fn on_workspace_stopped(&self, workspace_id: &str) {
+        self.runtime
+            .stop_encrypted_workspace_plugins(&WorkspaceId(workspace_id.to_string()));
+    }
+
+    fn on_workspace_erased(&self, workspace_id: &str, plugin_root: &std::path::Path) {
+        drop(self.runtime.erase_encrypted_workspace_plugins(
+            &WorkspaceId(workspace_id.to_string()),
+            plugin_root,
+        ));
+    }
 }
 
 struct EntryLocalProjectControlAdapter {
@@ -266,6 +299,15 @@ impl WiredE2eeBundle {
             .e2ee_gateway()
             .set_business_rpc_executor(Arc::clone(&executor));
         *self.business_rpc_executor.lock() = Some(executor);
+        runtime.set_encrypted_plugin_root_resolver(Arc::new(
+            ControllerEncryptedPluginRootResolver {
+                controller: Arc::clone(&self.controller),
+            },
+        ));
+        self.controller
+            .set_plugin_custody_hook(Arc::new(RuntimePluginCustodyHook {
+                runtime: runtime.clone(),
+            }));
         runtime.set_local_e2ee_control(Arc::clone(&self.local_control));
         runtime.set_realtime_journal(Arc::clone(&self.realtime_journal));
         runtime.set_member_derivation_quota(Arc::clone(&self.quota));

@@ -356,6 +356,18 @@ pub enum LocalProjectGitStatePayloadWire {
         default_branch: Option<String>,
         #[serde(rename = "githubRepoFullName")]
         github_repo_full_name: Option<String>,
+        #[serde(
+            rename = "remoteRepo",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        remote_repo: Option<lody_ports::RemoteRepoRef>,
+        #[serde(
+            rename = "unmatchedRemoteHost",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        unmatched_remote_host: Option<String>,
     },
     NonGit {
         git: bool,
