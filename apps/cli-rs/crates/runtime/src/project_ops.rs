@@ -32,6 +32,36 @@ pub(crate) fn git_host_descriptors(
 
 /// One-time startup pass mirroring TS `upsertMachineLocalProject`: refreshes synced git
 /// metadata on existing project rows for this machine, skipping unchanged rows.
+pub(crate) fn refresh_workspace_project_git_metadata(
+    runtime: &crate::DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    descriptors: &[lody_ports::GitHostInstanceDescriptor],
+) {
+    let Ok(projects) =
+        with_project_store(&runtime.deps, workspace_id, |store| store.list_projects())
+    else {
+        return;
+    };
+    let mut changed_any = false;
+    for project in projects {
+        if !project.root_path.exists() {
+            continue;
+        }
+        let summary = runtime
+            .deps
+            .worktree
+            .inspect_git_summary_with_hosts(&project.root_path, descriptors);
+        if let Ok(true) = with_project_store(&runtime.deps, workspace_id, |store| {
+            store.sync_project_git_summary(&project.project_id, &summary)
+        }) {
+            changed_any = true;
+        }
+    }
+    if changed_any {
+        runtime.notify_project_catalog_changed(workspace_id);
+    }
+}
+
 pub(crate) fn refresh_local_project_git_metadata(runtime: &crate::DaemonRuntime) {
     let descriptors = git_host_descriptors(runtime);
     let mut workspace_ids = vec![WorkspaceId(LOCAL_PROJECT_WORKSPACE.to_owned())];
@@ -41,30 +71,35 @@ pub(crate) fn refresh_local_project_git_metadata(runtime: &crate::DaemonRuntime)
         }
     }
     for workspace_id in workspace_ids {
-        let Ok(projects) =
-            with_project_store(&runtime.deps, &workspace_id, |store| store.list_projects())
-        else {
-            continue;
-        };
-        let mut changed_any = false;
-        for project in projects {
-            if !project.root_path.exists() {
-                continue;
-            }
-            let summary = runtime
-                .deps
-                .worktree
-                .inspect_git_summary_with_hosts(&project.root_path, &descriptors);
-            if let Ok(true) = with_project_store(&runtime.deps, &workspace_id, |store| {
-                store.sync_project_git_summary(&project.project_id, &summary)
-            }) {
-                changed_any = true;
-            }
-        }
-        if changed_any {
-            runtime.notify_project_catalog_changed(&workspace_id);
-        }
+        runtime
+            .refreshed_project_git_workspaces
+            .lock()
+            .insert(workspace_id.clone());
+        refresh_workspace_project_git_metadata(runtime, &workspace_id, &descriptors);
     }
+}
+
+/// Refreshes local project git metadata for a workspace once in the background when mounted.
+pub(crate) fn schedule_workspace_project_git_refresh(
+    runtime: &crate::DaemonRuntime,
+    workspace_id: &WorkspaceId,
+) {
+    if runtime.root_cancel.is_cancelled() || tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    if !runtime
+        .refreshed_project_git_workspaces
+        .lock()
+        .insert(workspace_id.clone())
+    {
+        return;
+    }
+    let rt = runtime.clone();
+    let ws = workspace_id.clone();
+    drop(tokio::task::spawn_blocking(move || {
+        let descriptors = git_host_descriptors(&rt);
+        refresh_workspace_project_git_metadata(&rt, &ws, &descriptors);
+    }));
 }
 
 const LOCAL_PROJECT_WORKSPACE: &str = "local";

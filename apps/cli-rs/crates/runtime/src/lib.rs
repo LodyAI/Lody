@@ -18,6 +18,7 @@ mod delivery_runner_tests;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
+pub mod gitlab_mr_poller;
 pub mod history_import;
 mod invocation_context;
 mod kernel_action_exec;
@@ -226,6 +227,9 @@ pub struct DaemonRuntime {
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
     gh_token_cache: AmbientGhTokenCache,
+    pub(crate) gitlab_mr_poller: Arc<gitlab_mr_poller::GitLabMrPollerClient>,
+    pub(crate) refreshed_project_git_workspaces:
+        Arc<parking_lot::Mutex<std::collections::HashSet<WorkspaceId>>>,
     settling_timeout: Duration,
     permission_timeout: Duration,
     cancel_drain_timeout: Duration,
@@ -353,6 +357,10 @@ impl DaemonRuntime {
             )),
             fallback_dispatch_locks: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             gh_token_cache: Arc::new(parking_lot::Mutex::new(None)),
+            gitlab_mr_poller: Arc::new(gitlab_mr_poller::GitLabMrPollerClient::default()),
+            refreshed_project_git_workspaces: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             settling_timeout,
             permission_timeout: permission_timeout_from_env(),
             cancel_drain_timeout: Duration::from_millis(
@@ -676,6 +684,7 @@ impl DaemonRuntime {
             .write()
             .attach(workspace_id, mode, &self.root_cancel)?;
         self.ensure_workspace_supervisor(workspace_id);
+        project_ops::schedule_workspace_project_git_refresh(self, workspace_id);
         Ok(view)
     }
 

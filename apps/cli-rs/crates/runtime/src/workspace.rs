@@ -597,15 +597,39 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let pr_targets = collect_workspace_pr_poll_targets(&rt_clone, &ws_clone).await;
-                let pr_next = if pr_targets.is_empty() {
-                    None
-                } else {
-                    poll_github_targets(&rt_clone, &pr_targets, now_ms)
-                        .await
-                        .ok()
-                        .and_then(|s| s.next_due_at_ms)
-                };
+                let (pr_targets, mr_targets) = tokio::join!(
+                    collect_workspace_pr_poll_targets(&rt_clone, &ws_clone),
+                    crate::gitlab_mr_poller::collect_workspace_gitlab_mr_poll_targets(
+                        &rt_clone, &ws_clone
+                    ),
+                );
+                let (gh_next, gl_next) = tokio::join!(
+                    async {
+                        if pr_targets.is_empty() {
+                            None
+                        } else {
+                            poll_github_targets(&rt_clone, &pr_targets, now_ms)
+                                .await
+                                .ok()
+                                .and_then(|s| s.next_due_at_ms)
+                        }
+                    },
+                    async {
+                        if mr_targets.is_empty() {
+                            None
+                        } else {
+                            crate::gitlab_mr_poller::poll_gitlab_targets(
+                                &rt_clone,
+                                &mr_targets,
+                                now_ms,
+                            )
+                            .await
+                            .ok()
+                            .and_then(|s| s.next_due_at_ms)
+                        }
+                    },
+                );
+                let pr_next = [gh_next, gl_next].into_iter().flatten().min();
                 if cancel.is_cancelled() {
                     break;
                 }
