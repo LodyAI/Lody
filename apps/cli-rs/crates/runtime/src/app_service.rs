@@ -47,6 +47,7 @@ impl ApplicationService for DaemonRuntime {
     ) -> PortResult<Value> {
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
+            "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
             "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),

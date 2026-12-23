@@ -26,6 +26,7 @@ mod mcp_session_read;
 pub mod mcp_skills;
 mod named_pipe;
 mod pair_cli;
+mod plaintext_streams_parity;
 mod preview_ipc;
 mod project_ipc;
 pub mod runner;

@@ -640,6 +640,8 @@ struct SessionDispatchTurnParams {
     timestamp: String,
     input_config: Value,
     #[serde(default)]
+    input_origin: Option<String>,
+    #[serde(default)]
     #[allow(dead_code)]
     e2ee_intent: Option<Value>,
 }
@@ -703,7 +705,7 @@ fn build_pending_user_turn(
     })
 }
 
-fn session_dispatch_turn(
+pub(crate) fn session_dispatch_turn(
     service: &dyn ApplicationService,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -714,6 +716,13 @@ fn session_dispatch_turn(
     let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
     require_non_empty(params.user_id, "userId")?;
     require_non_empty(params.timestamp, "timestamp")?;
+    if let Some(origin) = params.input_origin.as_deref()
+        && !matches!(origin, "human" | "agent")
+    {
+        return Err(invalid_input(
+            "params.inputOrigin must be 'human' or 'agent'",
+        ));
+    }
     let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
     let disposition = service.dispatch_session_turn(principal, workspace_id, &session_id, turn)?;
     let accepted = matches!(

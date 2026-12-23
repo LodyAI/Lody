@@ -373,6 +373,7 @@ fn default_machine_protocol_capabilities() -> Value {
     let mut caps = json!({
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
+        "codeCollabOnDemandQueries": 1,
         "sessionLiveActivity": 1,
         "machineDiskStatus": 1,
         "sessionInputWithdraw": 1,
@@ -2971,6 +2972,7 @@ mod tests {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(caps["sessionAgentSwitch"], 1);
         assert_eq!(caps["sessionTitleRegeneration"], 1);
+        assert_eq!(caps["codeCollabOnDemandQueries"], 1);
         assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
         assert_eq!(
             encrypted_machine_protocol_capabilities()["e2eeSessionEditAndResend"],

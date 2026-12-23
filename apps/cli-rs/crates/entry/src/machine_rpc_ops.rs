@@ -838,23 +838,24 @@ pub(crate) async fn handle_rpc_machine_pi_extensions(
 }
 
 pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
-    matches!(
-        method,
-        "local-project/control"
-            | "local-project/git-state"
-            | "local-project/list-branches"
-            | "project/probe-local-member"
-            | "machine/pi-extensions"
-            | "session/live-status"
-            | "machine/memory"
-            | "machine/provider-rate-limits-refresh"
-            | "file/list-dir"
-            | "file/preview"
-            | "file/download-chunk"
-            | "code-collab/open-current-diff"
-            | "code-collab/open-all-changes-diff"
-            | "code-collab/open-turn-diff"
-    )
+    crate::plaintext_streams_parity::is_plaintext_streams_parity_method(method)
+        || matches!(
+            method,
+            "local-project/control"
+                | "local-project/git-state"
+                | "local-project/list-branches"
+                | "project/probe-local-member"
+                | "machine/pi-extensions"
+                | "session/live-status"
+                | "machine/memory"
+                | "machine/provider-rate-limits-refresh"
+                | "file/list-dir"
+                | "file/preview"
+                | "file/download-chunk"
+                | "code-collab/open-current-diff"
+                | "code-collab/open-all-changes-diff"
+                | "code-collab/open-turn-diff"
+        )
 }
 
 fn verify_optional_requested_by_user_id(params: &Value, local_user_id: &str) -> PortResult<()> {
@@ -896,6 +897,17 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
         profile_id: lody_app::ProfileId("cloud".into()),
         user_id: lody_app::UserId(rpc_host.local_user_id.clone()),
     };
+    if crate::plaintext_streams_parity::is_plaintext_streams_parity_method(method) {
+        return crate::plaintext_streams_parity::dispatch_plaintext_streams_parity_rpc(
+            rt_handle,
+            rpc_host.service,
+            caller,
+            &rpc_host.local_user_id,
+            ws,
+            method,
+            params,
+        );
+    }
     match method {
         "local-project/control" => {
             rt_handle.block_on(crate::project_ipc::execute_remote_project_control(
