@@ -85,6 +85,8 @@ mod turn_execution_content;
 mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
+mod worktree_script;
+mod worktree_setup;
 
 pub use e2ee_gateway::{
     AuthorizedRemoteE2eeRequest, ContinuationProvenancePort, E2eeLedgerDeviceRecord,

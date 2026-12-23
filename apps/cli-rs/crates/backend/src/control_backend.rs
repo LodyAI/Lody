@@ -1595,6 +1595,24 @@ impl BackendPort for ControlBackendPortAdapter {
         ))
     }
 
+    fn github_worktree_script(
+        &self,
+        workspace: &WorkspaceId,
+        requester: &UserId,
+        repo: &str,
+        phase: &str,
+    ) -> PortResult<Option<serde_json::Value>> {
+        let control = self
+            .github
+            .as_ref()
+            .ok_or_else(|| PortError::capability_unavailable("githubRepositoryCatalog"))?;
+        let convex = control.current_convex();
+        let token = control.require_token()?;
+        Self::run_sync(crate::github_catalog::worktree_script(
+            &convex, &token, workspace, requester, repo, phase,
+        ))
+    }
+
     fn list_github_repositories(
         &self,
         workspace_id: &WorkspaceId,

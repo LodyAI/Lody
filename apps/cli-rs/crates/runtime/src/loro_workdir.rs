@@ -4,6 +4,9 @@ use crate::session_history_sink::{
     LoroHistorySink, SessionHistorySink, build_loro_adapter_fingerprint,
     finish_loro_simple_failure, resolve_loro_turn_config_for_start,
 };
+use crate::worktree_setup::{
+    SessionWorktree, SetupOutcome, fail_worktree_setup, set_up_session_worktree,
+};
 use lody_ports::{
     AgentConfigRecord, ClockPort, DataPlaneSyncPort, ErrorCode, LocalProjectId,
     LoroMetaSessionInfo, LoroPendingUserTurn, PortError, PortResult, SessionId, WorkspaceId,
@@ -26,6 +29,7 @@ pub(crate) struct ResolvedLoroWorkdir {
     pub persist_branch_name: Option<String>,
     pub persist_base_branch: Option<String>,
     pub gitlab_config_entries: Vec<(String, String)>,
+    pub session_worktree: Option<SessionWorktree>,
 }
 
 fn sanitize_safe_id_segment(raw: &str, label: &str) -> PortResult<String> {
@@ -118,7 +122,11 @@ async fn resolve_local_project_root_for_meta(
     Ok(None)
 }
 
-fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedLoroWorkdir {
+fn resolved_lease(
+    meta: &LoroMetaSessionInfo,
+    lease: WorktreeLease,
+    existed: bool,
+) -> ResolvedLoroWorkdir {
     let persist_is_worktree = !meta.is_worktree;
     let persist_branch_name = meta
         .branch_name
@@ -130,6 +138,11 @@ fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedL
         .then(|| lease.base_branch.clone())
         .flatten();
     let cwd = lease.worktree_path.clone();
+    let session_worktree = Some(SessionWorktree {
+        owner: meta.clone(),
+        branch: lease.branch_name.clone(),
+        existed,
+    });
     ResolvedLoroWorkdir {
         cwd,
         worktree_lease: Some(lease),
@@ -137,6 +150,7 @@ fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedL
         persist_branch_name,
         persist_base_branch,
         gitlab_config_entries: Vec::new(),
+        session_worktree,
     }
 }
 
@@ -404,6 +418,7 @@ async fn resolve_loro_session_workdir_inner(
                 persist_branch_name: None,
                 persist_base_branch: None,
                 gitlab_config_entries: Vec::new(),
+                session_worktree: None,
             });
         }
         for ts_key in ts_local_repo_keys(&project_root) {
@@ -417,6 +432,11 @@ async fn resolve_loro_session_workdir_inner(
                     persist_branch_name: None,
                     persist_base_branch: None,
                     gitlab_config_entries: Vec::new(),
+                    session_worktree: Some(SessionWorktree {
+                        owner: meta.clone(),
+                        branch: meta.branch_name.clone().unwrap_or_default(),
+                        existed: true,
+                    }),
                 });
             }
         }
@@ -459,6 +479,7 @@ async fn resolve_loro_session_workdir_inner(
                     persist_branch_name: None,
                     persist_base_branch: None,
                     gitlab_config_entries: Vec::new(),
+                    session_worktree: None,
                 });
             }
             return Err(PortError::with_code(
@@ -469,6 +490,10 @@ async fn resolve_loro_session_workdir_inner(
                 ),
             ));
         }
+        let existed = deps
+            .worktree
+            .resolve_session_worktree_path(&pid_for_wt.0, &sid)
+            .is_ok_and(|path| path.is_dir());
         let wt_port = Arc::clone(&deps.worktree);
         let requested_base = meta
             .project_branch
@@ -496,7 +521,7 @@ async fn resolve_loro_session_workdir_inner(
         })?
         .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
 
-        return Ok(resolved_lease(meta, lease));
+        return Ok(resolved_lease(meta, lease, existed));
     }
 
     if let Some(repo) = &meta.repo_full_name {
@@ -506,7 +531,8 @@ async fn resolve_loro_session_workdir_inner(
             .resolve_session_worktree_path(&repo_key, &sid)
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
         if create_worktree_if_missing {
-            let credential = if wt.is_dir() {
+            let existed = wt.is_dir();
+            let credential = if existed {
                 None
             } else {
                 authorize_github_checkout(deps, workspace_id, meta, repo).await?
@@ -523,7 +549,7 @@ async fn resolve_loro_session_workdir_inner(
             )
             .await
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
-            return Ok(resolved_lease(meta, lease));
+            return Ok(resolved_lease(meta, lease, existed));
         }
         if wt.is_dir() {
             return Ok(ResolvedLoroWorkdir {
@@ -533,6 +559,7 @@ async fn resolve_loro_session_workdir_inner(
                 persist_branch_name: None,
                 persist_base_branch: None,
                 gitlab_config_entries: Vec::new(),
+                session_worktree: None,
             });
         }
         return Err(PortError::with_code(
@@ -597,7 +624,7 @@ async fn resolve_loro_session_workdir_inner(
                 PortError::with_code(ErrorCode::WorkdirUnavailable, "GitLab worktree task failed")
             })?
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
-            let mut out = resolved_lease(meta, lease);
+            let mut out = resolved_lease(meta, lease, true);
             out.gitlab_config_entries = transport.config_entries;
             return Ok(out);
         }
@@ -609,6 +636,7 @@ async fn resolve_loro_session_workdir_inner(
                 persist_branch_name: None,
                 persist_base_branch: None,
                 gitlab_config_entries: transport.config_entries,
+                session_worktree: None,
             });
         }
         return Err(PortError::with_code(
@@ -658,6 +686,7 @@ async fn resolve_loro_session_workdir_inner(
             persist_branch_name: None,
             persist_base_branch: None,
             gitlab_config_entries: Vec::new(),
+            session_worktree: None,
         });
     }
 
@@ -677,6 +706,7 @@ async fn resolve_loro_session_workdir_inner(
         persist_branch_name: None,
         persist_base_branch: None,
         gitlab_config_entries: Vec::new(),
+        session_worktree: None,
     })
 }
 
@@ -735,6 +765,7 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
         assistant_id,
         sink,
         slot,
+        &CancellationToken::new(),
     )
     .await
     .map(|(cwd, _)| cwd)
@@ -752,6 +783,7 @@ async fn prepare_loro_session_workdir_for_start_result(
     assistant_id: &str,
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
+    shutdown: &CancellationToken,
 ) -> Result<(PathBuf, Vec<(String, String)>), String> {
     let resolved =
         match resolve_loro_session_workdir(deps, data_plane, data_dir, workspace_id, meta, true)
@@ -817,7 +849,47 @@ async fn prepare_loro_session_workdir_for_start_result(
     if archived_during_prepare {
         return Err("Session archived while preparing working directory".to_string());
     }
+    if let Some(worktree) = &resolved.session_worktree {
+        let cancel = arm_setup_cancel(slot, shutdown);
+        let outcome = set_up_session_worktree(
+            deps,
+            data_dir,
+            meta,
+            worktree,
+            &resolved.cwd,
+            turn_id,
+            sink,
+            &cancel,
+        )
+        .await;
+        match outcome {
+            SetupOutcome::Ready | SetupOutcome::Cancelled => {}
+            SetupOutcome::Failed(message) => {
+                return Err(
+                    fail_worktree_setup(sink, deps, slot, turn_id, assistant_id, &message).await,
+                );
+            }
+        }
+    }
     Ok((resolved.cwd, resolved.gitlab_config_entries))
+}
+
+/// The token a stop, an archive or a shutdown cancels while the turn has no Agent yet. The caller
+/// settles a stopped turn from the slot itself.
+fn arm_setup_cancel(
+    slot: &Arc<Mutex<SessionSlot>>,
+    shutdown: &CancellationToken,
+) -> CancellationToken {
+    let cancel = shutdown.child_token();
+    let mut guard = slot.lock();
+    guard.turn_cancel = cancel.clone();
+    if guard.pre_submit_canceled_turn_id.is_some()
+        || guard.ownership_lost
+        || guard.state.is_archived()
+    {
+        cancel.cancel();
+    }
+    cancel
 }
 
 pub(crate) struct PreparedLoroTurnStart {
@@ -841,6 +913,7 @@ pub(crate) async fn prepare_loro_turn_start(
     is_roost: bool,
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
+    shutdown: &CancellationToken,
 ) -> Result<PreparedLoroTurnStart, String> {
     if matches!(turn.status.as_str(), "pending" | "") {
         sink.mark_turn_seen(turn_id).await;
@@ -867,6 +940,7 @@ pub(crate) async fn prepare_loro_turn_start(
         assistant_id,
         sink,
         slot,
+        shutdown,
     )
     .await?;
     let fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);

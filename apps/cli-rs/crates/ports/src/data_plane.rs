@@ -1193,6 +1193,11 @@ pub enum LoroSessionDocMutation {
         entry: Value,
         before_turn_id: Option<String>,
     },
+    /// Replaces the `worktree_script` entry with the same id, or inserts it.
+    UpsertWorktreeScript {
+        entry: Value,
+        before_turn_id: Option<String>,
+    },
     UpsertTurnSystemNotice {
         notice_id: String,
         #[serde(default)]
