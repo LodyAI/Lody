@@ -372,6 +372,8 @@ fn e2ee_capabilities(
 fn default_machine_protocol_capabilities() -> Value {
     json!({
         "machineIdentityRestore": 1,
+        "mcpToolDiscovery": 1,
+        "mcpLocalAuthentication": 2,
         "codeCollabAllChangesScope": 1,
         "codeCollabDiffBlobs": 1,
         "sessionLiveActivity": 1,
@@ -2986,5 +2988,7 @@ mod tests {
             encrypted_machine_protocol_capabilities()["e2eeSessionEditAndResend"],
             1
         );
+        assert_eq!(caps["mcpToolDiscovery"], 1);
+        assert_eq!(caps["mcpLocalAuthentication"], 2);
     }
 }

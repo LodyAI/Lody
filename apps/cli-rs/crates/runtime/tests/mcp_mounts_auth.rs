@@ -760,6 +760,7 @@ async fn turn_launch_reads_mcp_auth_only_from_the_scoped_self_hosted_data_dir() 
             backend: Arc::clone(&backend),
             clock: Arc::clone(&clock),
             data_dir,
+            refresh_oauth: None,
         }),
     };
 

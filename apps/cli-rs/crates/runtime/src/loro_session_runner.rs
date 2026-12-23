@@ -33,9 +33,7 @@ use crate::loro_session_lifecycle::{
     promote_first_queued_loro,
 };
 use crate::loro_workdir::prepare_loro_turn_start;
-use crate::mcp_mounts::{
-    McpTurnContext, McpWorkspaceTrust, external_mcp_digest, resolve_external_mcp_for_turn,
-};
+use crate::mcp_mounts::{McpWorkspaceTrust, external_mcp_digest, resolve_external_mcp_for_turn};
 use crate::session_history_sink::{
     DiffCaptureScopeFallback, DrainAllPermMeta as _, LoroHistorySink, PendingPermMeta,
     PermissionOwner, PermissionPromptInput, RoostMutatedCallback, SessionHistorySink,
@@ -1125,8 +1123,10 @@ impl LoroSessionRunner {
             .await;
 
             let mut selected_pending = None;
+            let mut selected_verified_rpc = false;
             for turn in pending {
-                self.remove_rpc_pending_turn(&workspace_id.0, &session_id, &turn.turn_id);
+                let matched_offer =
+                    self.remove_rpc_pending_turn(&workspace_id.0, &session_id, &turn.turn_id);
                 if let Some((status, _)) =
                     self.settled_turn_outcome(&workspace_id, &session_id, &turn.turn_id)
                 {
@@ -1174,18 +1174,21 @@ impl LoroSessionRunner {
                     ));
                     continue;
                 }
+                selected_verified_rpc = matched_offer.is_some_and(|offer| {
+                    offer.user_id == turn.user_id && offer.mcp_server_ids == turn.mcp_server_ids
+                });
                 selected_pending = Some(turn);
                 break;
             }
 
-            let next_turn = if selected_pending.is_some() {
-                selected_pending
+            let (next_turn, from_verified_rpc) = if selected_pending.is_some() {
+                (selected_pending, selected_verified_rpc)
             } else {
                 match self
                     .take_next_rpc_pending_turn(&workspace_id, &session_id)
                     .await
                 {
-                    Ok(turn) => turn,
+                    Ok(turn) => (turn, true),
                     Err(err) => {
                         lody_telemetry::tracing::warn!(error = %err, "RPC history check failed");
                         break;
@@ -1198,8 +1201,15 @@ impl LoroSessionRunner {
                     break;
                 }
                 wake_guard.ran_any_turn = true;
-                self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)
-                    .await;
+                self.execute_turn(
+                    &workspace_id,
+                    &session_id,
+                    &meta,
+                    turn,
+                    from_verified_rpc,
+                    &slot,
+                )
+                .await;
                 let (was_cancelled, was_interrupt) = {
                     let mut guard = slot.lock();
                     let cancelled =
@@ -1359,6 +1369,7 @@ impl LoroSessionRunner {
         session_id: &str,
         meta: &LoroMetaSessionInfo,
         turn: LoroPendingUserTurn,
+        from_verified_rpc: bool,
         slot: &Arc<Mutex<SessionSlot>>,
     ) {
         SessionSlot::stop_idle_pump(slot).await;
@@ -1486,17 +1497,14 @@ impl LoroSessionRunner {
             }
         };
 
-        // A synced turn row contains neither a verified requester nor a proof for its MCP IDs.
+        let mcp_turn_context =
+            self.build_mcp_turn_context(workspace_encrypted, meta, &turn, from_verified_rpc);
         let external_mcp_mounts = resolve_external_mcp_for_turn(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
             &SessionId(session_id.to_owned()),
             turn.mcp_server_ids.clone(),
-            McpTurnContext::for_synced_turn(
-                Arc::clone(&self.deps.engine),
-                workspace_encrypted,
-                self.mcp_workspace_trust.clone(),
-            ),
+            mcp_turn_context,
         )
         .await;
         let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);

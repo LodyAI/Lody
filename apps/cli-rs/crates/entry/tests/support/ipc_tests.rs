@@ -2289,4 +2289,183 @@ mod moved_tests {
             "no background catalog polls may run after shutdown"
         );
     }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_machine_rpc_serves_mcp_list_tools_and_mcp_authentication_lifecycle() {
+        use lody_app::{ClockPort, IdGeneratorPort, SequentialIdGenerator, VirtualClock};
+        use std::os::unix::fs::MetadataExt;
+
+        struct McpStubService {
+            ids: Arc<SequentialIdGenerator>,
+            clock: Arc<VirtualClock>,
+        }
+        impl ApplicationService for McpStubService {
+            fn execute(
+                &self,
+                _: &VerifiedPrincipal,
+                _: AppCommand,
+            ) -> PortResult<lody_app::AppResponse> {
+                Err(PortError::capability_unavailable("unused"))
+            }
+            fn query(
+                &self,
+                _: &VerifiedPrincipal,
+                _: AppQuery,
+            ) -> PortResult<lody_app::AppResponse> {
+                Err(PortError::capability_unavailable("unused"))
+            }
+            fn clock(&self) -> Arc<dyn ClockPort> {
+                Arc::clone(&self.clock) as Arc<dyn ClockPort>
+            }
+            fn ids(&self) -> Arc<dyn IdGeneratorPort> {
+                Arc::clone(&self.ids) as Arc<dyn IdGeneratorPort>
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sock_path = dir.path().join("run").join("c.sock");
+        ensure_private_dir_entry(sock_path.parent().expect("parent")).expect("0700");
+        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).expect("0600");
+        let owner_uid = fs::metadata(&sock_path).expect("meta").uid();
+
+        let svc: Arc<dyn ApplicationService> = Arc::new(McpStubService {
+            ids: Arc::new(SequentialIdGenerator::new(1)),
+            clock: Arc::new(VirtualClock::new(1_760_000_000_000)),
+        });
+        let shutdown = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let token = "test-tok".to_string();
+        let shared = Arc::new(ServerState {
+            service: Arc::clone(&svc),
+            mcp_dispatcher: Arc::new(crate::mcp_http::McpDispatcher::new(
+                Arc::clone(&svc),
+                "0.1.0",
+            )),
+            data_plane: None,
+            machine_id: "machine-test".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-local".to_string())),
+            data_dir: dir.path().to_path_buf(),
+            home_dir: dir.path().to_string_lossy().into_owned(),
+            version: "0.1.0".to_string(),
+            token: token.clone(),
+            supervisor: None,
+            shutdown: shutdown.clone(),
+            task_tracker: tracker.clone(),
+        });
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                PeerCredUnixListener {
+                    inner: listener,
+                    owner_uid,
+                },
+                build_control_router(shared),
+            )
+            .with_graceful_shutdown(async move {
+                server_shutdown.cancelled().await;
+            })
+            .await
+            .expect("serve");
+        });
+
+        let server = json!({
+            "id": "mcp-http-1",
+            "name": "Local OAuth MCP",
+            "transport": "http",
+            "createdAt": 1700000000000_i64,
+            "updatedAt": 1700000000000_i64,
+            "connection": {
+                "transport": "http",
+                "url": "http://127.0.0.1:9/mcp",
+                "authentication": "local"
+            }
+        });
+
+        let post = |body: Value| {
+            let sock = sock_path.clone();
+            let tok = token.clone();
+            tokio::task::spawn_blocking(move || {
+                let (status, text) =
+                    send_unix_http(&sock, "POST", "/machine-rpc", Some(&tok), Some(&body))
+                        .expect("http");
+                let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+                (status, parsed)
+            })
+        };
+
+        // 1. mcp/authentication status must be dispatched (not rejected as unsupported).
+        let (status, parsed) = post(json!({
+            "machineId": "machine-test",
+            "workspaceId": "ws-test",
+            "method": "mcp/authentication",
+            "params": {
+                "server": server,
+                "requesterUserId": "u-local",
+                "action": "status"
+            }
+        }))
+        .await
+        .unwrap();
+        assert!(
+            !parsed
+                .to_string()
+                .contains("unsupported machine-rpc method"),
+            "mcp/authentication must be routed, got status={status} body={parsed}"
+        );
+
+        // 2. ownerSessionId must be rejected for mcp/authentication.
+        let (status, parsed) = post(json!({
+            "machineId": "machine-test",
+            "workspaceId": "ws-test",
+            "ownerSessionId": "sess-1",
+            "method": "mcp/authentication",
+            "params": {
+                "server": server,
+                "requesterUserId": "u-local",
+                "action": "status"
+            }
+        }))
+        .await
+        .unwrap();
+        assert_ne!(status, 200, "ownerSessionId must fail: {parsed}");
+
+        // 3. Foreign requesterUserId must be rejected.
+        let (status, parsed) = post(json!({
+            "machineId": "machine-test",
+            "workspaceId": "ws-test",
+            "method": "mcp/authentication",
+            "params": {
+                "server": server,
+                "requesterUserId": "foreign-user",
+                "action": "status"
+            }
+        }))
+        .await
+        .unwrap();
+        assert_ne!(status, 200, "foreign requester must fail: {parsed}");
+
+        // 4. mcp/list-tools must be dispatched (not rejected as unsupported).
+        let (status, parsed) = post(json!({
+            "machineId": "machine-test",
+            "workspaceId": "ws-test",
+            "method": "mcp/list-tools",
+            "params": {
+                "server": server,
+                "requesterUserId": "u-local"
+            }
+        }))
+        .await
+        .unwrap();
+        assert!(
+            !parsed
+                .to_string()
+                .contains("unsupported machine-rpc method"),
+            "mcp/list-tools must be routed, got status={status} body={parsed}"
+        );
+
+        shutdown.cancel();
+        server_task.await.unwrap();
+    }
 }

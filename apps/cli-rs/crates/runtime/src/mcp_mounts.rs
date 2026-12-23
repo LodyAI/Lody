@@ -661,6 +661,7 @@ pub(crate) struct McpMachineAccount {
     pub(crate) backend: Arc<dyn BackendPort>,
     pub(crate) clock: Arc<dyn ClockPort>,
     pub(crate) data_dir: Option<PathBuf>,
+    pub(crate) refresh_oauth: Option<auth_local::OAuthRefreshFn>,
 }
 
 #[derive(Default)]
@@ -669,6 +670,8 @@ pub(crate) struct McpTurnContext {
     pub(crate) machine_account: Option<McpMachineAccount>,
 }
 
+#[cfg(test)]
+#[allow(dead_code, reason = "used by the mcp_mounts_auth integration test")]
 impl McpTurnContext {
     pub(crate) fn for_synced_turn(
         engine: Arc<dyn EnginePort>,
@@ -727,6 +730,7 @@ pub(crate) async fn resolve_external_mcp_for_turn(
                     backend: account.backend.control_plane(),
                     data_dir: account.data_dir.clone().or_else(|| host_data_dir.clone()),
                     verified: Default::default(),
+                    refresh_oauth_fn: account.refresh_oauth.as_ref(),
                 });
         let now_ms = || {
             context

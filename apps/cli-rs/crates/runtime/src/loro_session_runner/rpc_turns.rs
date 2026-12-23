@@ -116,14 +116,64 @@ impl LoroSessionRunner {
         workspace_id: &str,
         session_id: &str,
         turn_id: &str,
-    ) {
+    ) -> Option<LoroPendingUserTurn> {
         let mut map = self.rpc_pending_turns.lock();
         let key = (workspace_id.to_string(), session_id.to_string());
-        if let Some(list) = map.get_mut(&key) {
-            list.retain(|offer| offer.turn.turn_id != turn_id);
-            if list.is_empty() {
-                map.remove(&key);
+        let list = map.get_mut(&key)?;
+        let mut removed = None;
+        list.retain(|offer| {
+            if offer.turn.turn_id == turn_id {
+                if removed.is_none() {
+                    removed = Some(offer.turn.clone());
+                }
+                false
+            } else {
+                true
             }
+        });
+        if list.is_empty() {
+            map.remove(&key);
+        }
+        removed
+    }
+
+    pub(super) fn build_mcp_turn_context(
+        &self,
+        workspace_encrypted: bool,
+        meta: &lody_ports::LoroMetaSessionInfo,
+        turn: &LoroPendingUserTurn,
+        from_verified_rpc: bool,
+    ) -> crate::mcp_mounts::McpTurnContext {
+        let trimmed_uid = turn
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|uid| !uid.is_empty());
+        let owner_matches = trimmed_uid
+            .is_some_and(|uid| meta.owner_user_id.as_deref().is_none_or(|o| o == uid));
+        // Local encrypted desktop turns skip redundant `session/dispatch-turn` RPC and arrive via
+        // the E2EE-authenticated Loro session doc. Verified workspace trust (`mcp_workspace_trust`)
+        // plus owner verification (`SystemMcpCredentialResolver::authenticated_user_id`) still gate
+        // every encrypted mount and local credential read.
+        let turn_verified = from_verified_rpc || (workspace_encrypted && owner_matches);
+        let mcp_requester = trimmed_uid.filter(|_| from_verified_rpc || owner_matches);
+        crate::mcp_mounts::McpTurnContext {
+            admission: Some(crate::mcp_mounts::McpTurnAdmission {
+                engine: Arc::clone(&self.deps.engine),
+                was_encrypted: workspace_encrypted,
+                trust: self.mcp_workspace_trust.clone(),
+                turn_verified,
+            }),
+            machine_account: self.deps.backend.as_ref().and_then(|backend| {
+                mcp_requester.map(|uid| crate::mcp_mounts::McpMachineAccount {
+                    machine: self.deps.machine_id.clone(),
+                    requester: lody_ports::UserId(uid.to_owned()),
+                    backend: Arc::clone(backend),
+                    clock: Arc::clone(&self.deps.clock),
+                    data_dir: self.data_dir.clone(),
+                    refresh_oauth: Some(crate::mcp_auth::build_mount_oauth_refresh_fn()),
+                })
+            }),
         }
     }
 

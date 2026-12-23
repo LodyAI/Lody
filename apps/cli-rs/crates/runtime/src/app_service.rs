@@ -188,6 +188,51 @@ impl ApplicationService for DaemonRuntime {
         self.attach_remote_sync_handle(handle);
     }
 
+    fn mcp_list_tools(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        requester_user_id: Option<&UserId>,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "mcp/list-tools is local-only",
+            ));
+        }
+        let svc = Arc::clone(&self.mcp_auth);
+        let ws = workspace_id.clone();
+        let req = requester_user_id.cloned();
+        let params = params.clone();
+        self.block_on_sync("tokio runtime unavailable for mcp/list-tools", async move {
+            svc.list_tools(&ws, req.as_ref(), &params).await
+        })
+    }
+
+    fn mcp_authentication(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        requester_user_id: &UserId,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        if !matches!(caller, VerifiedPrincipal::LocalHost { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "mcp/authentication is local-only",
+            ));
+        }
+        let svc = Arc::clone(&self.mcp_auth);
+        let ws = workspace_id.clone();
+        let req = requester_user_id.clone();
+        let params = params.clone();
+        self.block_on_sync(
+            "tokio runtime unavailable for mcp/authentication",
+            async move { svc.handle_authentication(&ws, &req, &params).await },
+        )
+    }
+
     fn cloud_diagnostics(&self) -> Option<lody_ports::RemoteCloudDiagnostics> {
         self.remote_sync_handle_cloned()
             .and_then(|rh| rh.cloud_diagnostics())
@@ -615,5 +660,38 @@ impl ApplicationService for DaemonRuntime {
             method,
             params,
         )
+    }
+}
+
+impl DaemonRuntime {
+    pub(crate) fn resolve_agent_config(
+        &self,
+        workspace_id: &WorkspaceId,
+        config_id: &str,
+    ) -> PortResult<crate::AgentConfigRecord> {
+        let dp = self.data_plane.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "local data plane is not attached to runtime",
+            )
+        })?;
+        let raw = dp
+            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::NotFound,
+                    format!("agent config '{config_id}' not found on machine"),
+                )
+            })?;
+        Ok(crate::parse_agent_config_record(config_id, &raw))
+    }
+
+    pub(crate) fn run_acp_capability_refresh(
+        &self,
+        request: &AcpCapabilityRefreshRequest,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpCapabilityRefreshOutcome> {
+        let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
+        self.probe_config(request, on_progress, cfg, None)
     }
 }

@@ -1356,6 +1356,7 @@ impl SessionActor {
                         backend: Arc::clone(backend),
                         clock: Arc::clone(&self.deps.clock),
                         data_dir: self.opts.data_dir.clone(),
+                        refresh_oauth: Some(crate::mcp_auth::build_mount_oauth_refresh_fn()),
                     })
                 }),
             },

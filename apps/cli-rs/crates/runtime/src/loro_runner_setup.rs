@@ -136,6 +136,7 @@ impl DaemonRuntime {
         self.attachments.set_data_dir(data_dir.clone());
         self.workspace_bundle.set_data_dir(data_dir.clone());
         self.diff_stats.set_data_dir(Some(data_dir.clone()));
+        self.mcp_auth = Arc::new(self.mcp_auth.with_data_dir(Some(data_dir.clone())));
         self.project_catalog_data_dir = Some(data_dir.clone());
         self.code_collab_v3_files
             .init_save_ledger(self.deps.worktree.code_collab_files(), &data_dir);

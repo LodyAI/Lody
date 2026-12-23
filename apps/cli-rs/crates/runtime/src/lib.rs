@@ -33,6 +33,7 @@ mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
 pub mod machine_monitor;
+pub(crate) mod mcp_auth;
 mod mcp_catalog;
 mod mcp_catalog_helpers;
 mod mcp_catalog_official_mcp;
@@ -234,6 +235,7 @@ pub struct DaemonRuntime {
     code_collab_v3_diff_detail: Arc<parking_lot::Mutex<code_collab_rpc::DiffDetailV3Registry>>,
     code_collab_v3_browse: Arc<code_collab_rpc::BrowseV3Registry>,
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
+    pub(crate) mcp_auth: Arc<mcp_auth::McpAuthService>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
@@ -275,6 +277,13 @@ impl DaemonRuntime {
         let workspaces = Arc::new(RwLock::new(FleetWorkspaceTable::default()));
         let data_plane_slot = Arc::new(RwLock::new(None));
         let push_sink_slot = Arc::new(RwLock::new(None));
+        let mcp_auth = Arc::new(mcp_auth::McpAuthService::new(
+            deps.machine_id.clone(),
+            None,
+            Arc::clone(&deps.clock),
+            Arc::clone(&data_plane_slot),
+            Arc::clone(&push_sink_slot),
+        ));
         let diff_stats = Arc::new(turn_diff_stats::DiffStatsCoordinator::new(
             Arc::clone(&deps),
             Arc::clone(&data_plane_slot),
@@ -362,6 +371,7 @@ impl DaemonRuntime {
             code_collab_v3_diff_detail: Arc::default(),
             code_collab_v3_browse: Arc::new(code_collab_rpc::BrowseV3Registry::default()),
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
+            mcp_auth,
             diff_stats,
             owned_tokio,
         }
@@ -2451,6 +2461,7 @@ impl DaemonRuntime {
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.preview_worker.shutdown();
+        self.mcp_auth.shutdown();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
@@ -2945,36 +2956,6 @@ impl DaemonRuntime {
 }
 
 impl DaemonRuntime {
-    fn resolve_agent_config(
-        &self,
-        workspace_id: &WorkspaceId,
-        config_id: &str,
-    ) -> PortResult<AgentConfigRecord> {
-        let dp = self.data_plane.as_ref().ok_or_else(|| {
-            PortError::new(
-                PortErrorKind::Unavailable,
-                "local data plane is not attached to runtime",
-            )
-        })?;
-        let raw = dp
-            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("agent config '{config_id}' not found on machine"),
-                )
-            })?;
-        Ok(parse_agent_config_record(config_id, &raw))
-    }
-
-    fn run_acp_capability_refresh(
-        &self,
-        request: &AcpCapabilityRefreshRequest,
-        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
-    ) -> PortResult<AcpCapabilityRefreshOutcome> {
-        let cfg = self.resolve_agent_config(&request.workspace_id, &request.config_id)?;
-        self.probe_config(request, on_progress, cfg, None)
-    }
     pub(crate) fn block_on_sync<T>(
         &self,
         unavailable_msg: &str,
