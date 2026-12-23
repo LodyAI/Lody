@@ -384,6 +384,8 @@ async fn install_warm_slot(
             events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
             exited: Arc::new(AtomicBool::new(false)),
             is_builtin_grok: false,
+            github_credential_lease: None,
+            credential_owner_user_id: None,
         });
     }
     if let Some(turn_id) = running_turn_id {
