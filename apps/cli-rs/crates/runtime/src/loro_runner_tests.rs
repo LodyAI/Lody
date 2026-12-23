@@ -2894,7 +2894,6 @@ async fn grok_always_approve_transition_resolves_card_agent_and_kernel_pending_s
     }
 }
 
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_work_delays_success_notification_until_settled_interrupted_or_superseded() {
     use lody_kernel::{KernelAction, TurnOutcome, TurnTerminalReason};

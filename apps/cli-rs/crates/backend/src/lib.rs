@@ -37,8 +37,7 @@ pub use cloud_auth::{
 pub use cloud_bridge::{
     AuthRevokedHook, CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook,
     PreparedManagedUpgrade, ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook,
-    RemoteAutomationControlHook,
-    current_rust_daemon_platform,
+    RemoteAutomationControlHook, current_rust_daemon_platform,
 };
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
