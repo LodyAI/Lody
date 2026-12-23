@@ -7,6 +7,7 @@ pub(crate) fn advertise(caps: &mut Value) {
     caps["sorbetCredentials"] = json!(2);
     caps["sorbetProviders"] = json!(3);
     caps["sorbetHostSettings"] = json!(5);
+    caps["sorbetPlugins"] = json!(1);
     caps["sorbetRemoteRpc"] = json!(1);
 }
 
@@ -20,4 +21,5 @@ pub(crate) fn advertise_encrypted_control(caps: &mut Value) {
     caps["sorbetCredentialsRemote"] = json!(2);
     caps["sorbetProvidersRemote"] = json!(3);
     caps["sorbetHostSettingsRemote"] = json!(5);
+    caps["sorbetPluginsRemote"] = json!(1);
 }
