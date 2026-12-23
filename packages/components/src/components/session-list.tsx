@@ -729,6 +729,8 @@ export type SessionListProps = {
   onMoveProjectGroup?: (projectIds: string[]) => void;
   /** A GitHub repository row's "Edit project…": the editor seeded with it. */
   onEditRepoProject?: (repoFullName: string) => void;
+  /** Jump from a repository row straight to the Pull Requests overview filtered to that repo. */
+  onViewRepoPullRequests?: (repoFullName: string) => void;
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
@@ -1125,6 +1127,8 @@ type SessionGroupSectionProps = {
   onMoveProjectGroup?: (projectIds: string[]) => void;
   /** A GitHub repository row's "Edit project…": the editor seeded with it. */
   onEditRepoProject?: (repoFullName: string) => void;
+  /** Jump from a repository row straight to the Pull Requests overview filtered to that repo. */
+  onViewRepoPullRequests?: (repoFullName: string) => void;
   onArchiveRepoChats?: (sessionIds: string[]) => void;
   onMarkSectionRead?: MarkSectionRead;
   onArchiveSession?: (sessionId: string) => void;
@@ -2300,6 +2304,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onDeleteProjectGroup,
   onArchiveProjectGroupChats,
   onEditRepoProject,
+  onViewRepoPullRequests,
   onArchiveRepoChats,
   onMarkSectionRead,
   onArchiveSession,
@@ -2335,7 +2340,10 @@ const SessionGroupSection = memo(function SessionGroupSection({
     group.kind === 'repo' &&
     Boolean(group.repoFullName) &&
     !isMobile &&
-    (Boolean(onEditRepoProject) || Boolean(onArchiveRepoChats) || Boolean(onMarkSectionRead));
+    (Boolean(onEditRepoProject) ||
+      Boolean(onViewRepoPullRequests) ||
+      Boolean(onArchiveRepoChats) ||
+      Boolean(onMarkSectionRead));
   const [repoMenuOpen, setRepoMenuOpen] = useState(false);
   const showGroupHeaderIcon = group.kind === 'repo' || isProjectGroup;
   const [renameTarget, setRenameTarget] = useState<RenameSessionDialogTarget | null>(null);
@@ -2642,6 +2650,14 @@ const SessionGroupSection = memo(function SessionGroupSection({
                       onMarkSectionRead={onMarkSectionRead}
                       getUnreadIds={() => unreadSessionRowIds(group.sessions)}
                     />
+                  ) : null}
+                  {onViewRepoPullRequests ? (
+                    <ContextMenu.Item
+                      icon={GitPullRequest}
+                      onClick={() => onViewRepoPullRequests(repoFullName)}
+                    >
+                      {t('sidebar.repo.viewPullRequests', 'View Pull Requests')}
+                    </ContextMenu.Item>
                   ) : null}
                   {onEditRepoProject ? (
                     <ContextMenu.Item
@@ -2950,6 +2966,7 @@ export const SessionList = memo(function SessionList({
   onArchiveProjectGroupChats,
   onMoveProjectGroup,
   onEditRepoProject,
+  onViewRepoPullRequests,
   onArchiveRepoChats,
   onMarkSectionRead,
   isLoading = false,
@@ -3161,6 +3178,7 @@ export const SessionList = memo(function SessionList({
                     onToggleRepoCollapsed={onToggleRepoCollapsed}
                     onToggleChatsCollapsed={onToggleChatsCollapsed}
                     onEditRepoProject={onEditRepoProject}
+                    onViewRepoPullRequests={onViewRepoPullRequests}
                     onArchiveRepoChats={onArchiveRepoChats}
                     onMarkSectionRead={onMarkSectionRead}
                     onArchiveSession={onArchiveSession}

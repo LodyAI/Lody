@@ -190,7 +190,7 @@ pub struct StartedDaemonSubsystem {
     pub cloud_sync_active: Arc<AtomicBool>,
     pub ipc_handle: Option<EmbeddedDaemonIpcHandle>,
     #[cfg(feature = "connected")]
-    pub e2ee_controller: Option<Arc<E2eeMachineLifecycleController>>,
+    pub e2ee_bundle: Option<lody::e2ee_wiring::WiredE2eeBundle>,
     #[cfg(feature = "connected")]
     pub convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
 }
@@ -203,14 +203,14 @@ struct EnabledDaemon {
     machine_id: Option<String>,
     mcp_dispatcher: Option<Arc<lody_entry::McpDispatcher>>,
     #[cfg(feature = "connected")]
-    e2ee_controller: Option<Arc<E2eeMachineLifecycleController>>,
+    e2ee_bundle: Option<lody::e2ee_wiring::WiredE2eeBundle>,
     #[cfg(feature = "connected")]
     convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
 }
 
 enum SubsystemState {
     Disabled { closed: bool },
-    Enabled(EnabledDaemon),
+    Enabled(Box<EnabledDaemon>),
     Draining,
 }
 
@@ -1118,7 +1118,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             cloud_sync_active,
             ipc_handle,
             #[cfg(feature = "connected")]
-            e2ee_controller: wired_e2ee.map(|b| b.controller),
+            e2ee_bundle: wired_e2ee,
             #[cfg(feature = "connected")]
             convex_control: self.config.convex_control.clone(),
         })
@@ -1139,7 +1139,7 @@ impl AgentSubsystemController {
     /// Creates a stub controller for lightweight port-injected servers without a full `DaemonRuntime`.
     pub fn stub(initial_enabled: bool) -> Self {
         let initial_state = if initial_enabled {
-            SubsystemState::Enabled(EnabledDaemon {
+            SubsystemState::Enabled(Box::new(EnabledDaemon {
                 runtime: None,
                 ipc_handle: None,
                 sorbet_mirror_active: false,
@@ -1147,10 +1147,10 @@ impl AgentSubsystemController {
                 machine_id: None,
                 mcp_dispatcher: None,
                 #[cfg(feature = "connected")]
-                e2ee_controller: None,
+                e2ee_bundle: None,
                 #[cfg(feature = "connected")]
                 convex_control: None,
-            })
+            }))
         } else {
             SubsystemState::Disabled { closed: false }
         };
@@ -1264,7 +1264,7 @@ impl AgentSubsystemController {
                     cloud_sync_active,
                     ipc_handle,
                     #[cfg(feature = "connected")]
-                    e2ee_controller,
+                    e2ee_bundle,
                     #[cfg(feature = "connected")]
                     convex_control,
                 } = factory.start_daemon().await?;
@@ -1304,7 +1304,7 @@ impl AgentSubsystemController {
                     machine_id,
                     mcp_dispatcher,
                     #[cfg(feature = "connected")]
-                    e2ee_controller,
+                    e2ee_bundle,
                     #[cfg(feature = "connected")]
                     convex_control,
                 }
@@ -1317,13 +1317,13 @@ impl AgentSubsystemController {
                 machine_id: None,
                 mcp_dispatcher: None,
                 #[cfg(feature = "connected")]
-                e2ee_controller: None,
+                e2ee_bundle: None,
                 #[cfg(feature = "connected")]
                 convex_control: None,
             },
         };
 
-        *self.state.write() = SubsystemState::Enabled(entry);
+        *self.state.write() = SubsystemState::Enabled(Box::new(entry));
         let active_turns = self.active_agent_turns().await;
         self.status_snapshot(epoch, active_turns)
     }
@@ -1411,10 +1411,12 @@ impl AgentSubsystemController {
             SubsystemState::Enabled(entry) => {
                 #[cfg(feature = "connected")]
                 let connected = entry
-                    .e2ee_controller
+                    .e2ee_bundle
                     .as_ref()
-                    .map(|ctrl| {
-                        ctrl.list_unlocked_e2ee_workspace_ids()
+                    .map(|bundle| {
+                        bundle
+                            .controller
+                            .list_unlocked_e2ee_workspace_ids()
                             .into_iter()
                             .map(|id| AgentSubsystemWorkspace {
                                 name: id.clone(),

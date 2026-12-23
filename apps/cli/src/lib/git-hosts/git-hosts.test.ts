@@ -2,6 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  GitHubAuthError,
+  GitHubPermissionError,
+  remoteRepoKey,
+  type RemotePullRequestSummary,
+} from '@lody/shared';
 import { appendGitConfigEnvOverlay } from '@/lib/git/git-config-env';
 import { isSkippedNonGitLabHost } from './discovery';
 import { fetchGitLabMrChanges } from './gitlab-mr-api';
@@ -1946,6 +1952,395 @@ Host corp-gl
       service
     );
     expect(recovered.ok).toBe(true);
+    expect(userCalls).toBeGreaterThan(callsBefore401);
+  });
+});
+
+describe('machine/git-host-control v3 PR and MR listing', () => {
+  it('enforces machine-owner opt-in, caches and retries local gh token on 401, and redacts token from errors', async () => {
+    const dataDir = createTempDir();
+    let now = 1_700_000_000_000;
+    let harvestCalls = 0;
+    let currentToken = 'gho_secret_stale_token_1';
+    let fetchCalls = 0;
+
+    const samplePr: RemotePullRequestSummary = {
+      key: 'https://github.com/lodyai/private-repo/pull/42',
+      provider: 'github',
+      baseUrl: 'https://github.com',
+      repoFullName: 'LodyAI/private-repo',
+      repoKey: 'github:lodyai/private-repo',
+      number: 42,
+      url: 'https://github.com/LodyAI/private-repo/pull/42',
+      title: 'feat: local gh PR overview',
+      status: 'open',
+      displayStatus: 'open',
+      authorLogin: 'alice',
+      headRefName: 'feat/local-gh',
+      baseRefName: 'main',
+      updatedAtMs: now - 60_000,
+      ci: 's',
+      merge: 'c',
+      reviewDecision: 'APPROVED',
+    };
+
+    const service = track(
+      new GitHostService({
+        dataDir,
+        nowMs: () => now,
+        harvestGitHubToken: async () => {
+          harvestCalls += 1;
+          return { outcome: 'token', token: currentToken };
+        },
+        fetchGitHubRepoPullRequests: async (token, repoFullName) => {
+          fetchCalls += 1;
+          if (repoFullName === 'LodyAI/forbidden-repo') {
+            throw new GitHubPermissionError('Repository not accessible');
+          }
+          if (repoFullName === 'LodyAI/leaky-error') {
+            throw new Error(`Upstream rejected bearer ${token}`);
+          }
+          if (token === 'gho_secret_stale_token_1') {
+            currentToken = 'gho_secret_fresh_token_2';
+            throw new GitHubAuthError('Bad credentials');
+          }
+          return [samplePr];
+        },
+      })
+    );
+
+    // Fail closed when allowMachineOwnerGitHubCredentials is omitted or false.
+    const deniedOmitted = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo' },
+      service
+    );
+    expect(deniedOmitted).toEqual({
+      type: 'machine/git-host-control',
+      ok: false,
+      error: 'Verified machine owner required',
+    });
+    const deniedFalse = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo' },
+      service,
+      { allowMachineOwnerGitHubCredentials: false }
+    );
+    expect(deniedFalse.ok).toBe(false);
+    expect(harvestCalls).toBe(0);
+
+    // Owner call hits stale token -> 401 -> invalidates & re-harvests fresh token -> succeeds.
+    const ownerRes = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo', states: 'open', limit: 20 },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(ownerRes).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [samplePr],
+    });
+    expect(harvestCalls).toBe(2);
+    expect(fetchCalls).toBe(2);
+
+    // Second call within 60s reuses cached fresh token without re-harvesting.
+    now += 30_000;
+    const cachedRes = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/private-repo' },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(cachedRes.ok && cachedRes.pullRequests).toHaveLength(1);
+    expect(harvestCalls).toBe(2);
+
+    // Permission error degrades cleanly to pullRequestsUnavailableReason.
+    const forbidden = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/forbidden-repo' },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(forbidden).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'permission_denied',
+    });
+
+    // Unexpected errors must never echo the ambient gh token back across RPC.
+    const leaky = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/leaky-error' },
+      service,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(leaky.ok).toBe(false);
+    if (!leaky.ok) {
+      expect(leaky.error).not.toContain('gho_secret_fresh_token_2');
+      expect(leaky.error).toContain('[REDACTED]');
+    }
+  });
+
+  it('reports structured unavailable reasons when gh CLI is missing or unauthenticated', async () => {
+    const dataDir = createTempDir();
+    const missingService = track(
+      new GitHostService({
+        dataDir,
+        harvestGitHubToken: async () => ({ outcome: 'gh_missing' }),
+      })
+    );
+    expect(
+      await handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/Lody' },
+        missingService,
+        { allowMachineOwnerGitHubCredentials: true }
+      )
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gh_missing',
+    });
+
+    const unauthedService = track(
+      new GitHostService({
+        dataDir,
+        harvestGitHubToken: async () => ({ outcome: 'gh_not_authenticated' }),
+      })
+    );
+    expect(
+      await handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/Lody' },
+        unauthedService,
+        { allowMachineOwnerGitHubCredentials: true }
+      )
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gh_not_authenticated',
+    });
+
+    // Coalesces concurrent gh harvests and recovers quickly after negative TTL (5s).
+    let now = 1_700_000_000_000;
+    let harvestCount = 0;
+    let authed = false;
+    const recoveringService = track(
+      new GitHostService({
+        dataDir,
+        nowMs: () => now,
+        harvestGitHubToken: async () => {
+          harvestCount += 1;
+          await Promise.resolve();
+          return authed
+            ? { outcome: 'token', token: 'gho_recovered' }
+            : { outcome: 'gh_not_authenticated' };
+        },
+        fetchGitHubRepoPullRequests: async () => [],
+      })
+    );
+    const burst = await Promise.all([
+      handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/repo-a' },
+        recoveringService,
+        { allowMachineOwnerGitHubCredentials: true }
+      ),
+      handleMachineGitHostControl(
+        { action: 'list-github-prs', repoFullName: 'LodyAI/repo-b' },
+        recoveringService,
+        { allowMachineOwnerGitHubCredentials: true }
+      ),
+    ]);
+    expect(
+      burst.every((res) => res.ok && res.pullRequestsUnavailableReason === 'gh_not_authenticated')
+    ).toBe(true);
+    expect(harvestCount).toBe(1);
+
+    authed = true;
+    now += 6_000;
+    const afterLogin = await handleMachineGitHostControl(
+      { action: 'list-github-prs', repoFullName: 'LodyAI/repo-a' },
+      recoveringService,
+      { allowMachineOwnerGitHubCredentials: true }
+    );
+    expect(afterLogin).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+    });
+    expect(harvestCount).toBe(2);
+  });
+
+  it('lists GitLab merge requests on self-hosted subpaths with canonical CI/merge classifiers and 401 invalidation', async () => {
+    const dataDir = createTempDir();
+    let mrStatus = 200;
+    let userCalls = 0;
+    let lastRequestedUrl = '';
+
+    const fetchImpl = (async (url: string | URL | Request) => {
+      const href = String(url);
+      if (href.endsWith('/api/v4/version')) {
+        return new Response(JSON.stringify({ version: '17.4.0' }), { status: 200 });
+      }
+      if (href.endsWith('/api/v4/user')) {
+        userCalls += 1;
+        return new Response(JSON.stringify({ id: 7, username: 'bob' }), { status: 200 });
+      }
+      if (href.includes('/merge_requests?')) {
+        lastRequestedUrl = href;
+        if (mrStatus !== 200) {
+          return new Response(JSON.stringify({ message: 'error' }), { status: mrStatus });
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              iid: 19,
+              title: 'feat: self-hosted overview',
+              state: 'opened',
+              draft: false,
+              work_in_progress: false,
+              web_url: 'javascript:alert(1)',
+              source_branch: 'feat/overview',
+              target_branch: 'main',
+              detailed_merge_status: 'conflict',
+              has_conflicts: true,
+              head_pipeline: { status: 'failed' },
+              author: { username: 'bob', avatar_url: '/uploads/-/system/user/avatar/7/bob.png' },
+              user_notes_count: 5,
+              created_at: '2026-12-22T09:00:00Z',
+              updated_at: '2026-12-23T11:15:00Z',
+            },
+            {
+              iid: 18,
+              title: 'WIP: legacy draft',
+              state: 'opened',
+              work_in_progress: true,
+              web_url: 'https://evil.phishing.example/steal',
+              source_branch: 'wip/legacy',
+              target_branch: 'main',
+              detailed_merge_status: 'draft_status',
+              head_pipeline: { status: 'running' },
+              author: { username: 'mallory', avatar_url: 'javascript:alert(2)' },
+              updated_at: '2026-12-23T10:00:00Z',
+            },
+            {
+              iid: 17,
+              title: 'chore: already merged',
+              state: 'merged',
+              detailed_merge_status: 'mergeable',
+              updated_at: '2026-12-21T08:00:00Z',
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ data: { __typename: 'Query' } }), { status: 200 });
+    }) as typeof fetch;
+
+    const service = track(
+      new GitHostService({
+        dataDir,
+        transport: { fetchImpl },
+        store: { readGlabConfigText: () => null },
+      })
+    );
+
+    const remoteRepo = {
+      provider: 'gitlab' as const,
+      baseUrl: 'https://git.corp.internal/gitlab',
+      repoPath: 'team/sub/app',
+    };
+
+    // Before host is configured -> gitlab_unconfigured.
+    const unconfigured = await handleMachineGitHostControl(
+      { action: 'list-gitlab-mrs', remoteRepo },
+      service
+    );
+    expect(unconfigured).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gitlab_unconfigured',
+    });
+
+    await service.upsertInstance({
+      kind: 'gitlab',
+      baseUrl: 'https://git.corp.internal/gitlab',
+      token: 'glpat-subpath-ok',
+    });
+
+    const listed = await handleMachineGitHostControl(
+      { action: 'list-gitlab-mrs', remoteRepo, states: 'all', limit: 25 },
+      service
+    );
+    expect(lastRequestedUrl).toContain(
+      'https://git.corp.internal/gitlab/api/v4/projects/team%2Fsub%2Fapp/merge_requests?'
+    );
+    expect(lastRequestedUrl).toContain('state=all');
+    expect(lastRequestedUrl).toContain('per_page=25');
+    expect(listed.ok).toBe(true);
+    if (listed.ok) {
+      expect(listed.pullRequests).toHaveLength(3);
+      expect(listed.pullRequests?.[0]).toMatchObject({
+        key: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/19',
+        url: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/19',
+        provider: 'gitlab',
+        baseUrl: 'https://git.corp.internal/gitlab',
+        repoFullName: 'team/sub/app',
+        repoKey: remoteRepoKey(remoteRepo),
+        number: 19,
+        status: 'open',
+        displayStatus: 'open',
+        ci: 'f',
+        merge: 'd',
+        authorLogin: 'bob',
+        authorAvatarUrl: 'https://git.corp.internal/uploads/-/system/user/avatar/7/bob.png',
+        headRefName: 'feat/overview',
+        baseRefName: 'main',
+        commentCount: 5,
+      });
+      expect(listed.pullRequests?.[1]).toMatchObject({
+        number: 18,
+        url: 'https://git.corp.internal/gitlab/team/sub/app/-/merge_requests/18',
+        status: 'draft',
+        displayStatus: 'draft',
+        ci: 'p',
+        merge: null,
+      });
+      expect(listed.pullRequests?.[1]?.authorAvatarUrl).toBeUndefined();
+      expect(listed.pullRequests?.[2]).toMatchObject({
+        number: 17,
+        status: 'merged',
+        displayStatus: 'merged',
+        merge: null,
+      });
+    }
+
+    // 403 degrades to permission_denied.
+    mrStatus = 403;
+    expect(
+      await handleMachineGitHostControl({ action: 'list-gitlab-mrs', remoteRepo }, service)
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'permission_denied',
+    });
+
+    // 401 returns gitlab_unauthenticated and invalidates the cached credential.
+    const callsBefore401 = userCalls;
+    mrStatus = 401;
+    expect(
+      await handleMachineGitHostControl({ action: 'list-gitlab-mrs', remoteRepo }, service)
+    ).toEqual({
+      type: 'machine/git-host-control',
+      ok: true,
+      pullRequests: [],
+      pullRequestsUnavailableReason: 'gitlab_unauthenticated',
+    });
+
+    mrStatus = 200;
+    const recovered = await handleMachineGitHostControl(
+      { action: 'list-gitlab-mrs', remoteRepo },
+      service
+    );
+    expect(recovered.ok && recovered.pullRequests).toHaveLength(3);
     expect(userCalls).toBeGreaterThan(callsBefore401);
   });
 });
