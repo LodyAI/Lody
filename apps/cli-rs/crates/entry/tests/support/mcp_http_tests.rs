@@ -827,3 +827,62 @@ async fn mcp_http_server_clears_endpoint_on_shutdown_and_abort() {
         "mcp_endpoint must be cleared when server task aborts"
     );
 }
+
+#[test]
+fn validate_schedule_project_ref_accepts_gitlab_and_rejects_invalid() {
+    let valid = validate_schedule_project_ref(&json!({
+        "kind": "gitlab",
+        "remoteRepo": {
+            "provider": "gitlab",
+            "baseUrl": "https://git.corp.example:8443/gitlab/",
+            "repoPath": "/team/sub/service.git",
+        },
+        "branch": " main ",
+    }))
+    .expect("valid gitlab project ref");
+    assert_eq!(
+        valid,
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": {
+                "provider": "gitlab",
+                "baseUrl": "https://git.corp.example:8443/gitlab",
+                "repoPath": "team/sub/service",
+            },
+            "branch": "main",
+        })
+    );
+
+    for bad in [
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.com", "repoPath": "org/repo" }
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "github", "baseUrl": "https://gitlab.com", "repoPath": "org/repo" },
+            "branch": "main"
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.com", "repoPath": "single" },
+            "branch": "main"
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "ftp://gitlab.com", "repoPath": "org/repo" },
+            "branch": "main"
+        }),
+        json!({
+            "kind": "gitlab",
+            "remoteRepo": { "provider": "gitlab", "baseUrl": "https://gitlab.com", "repoPath": "org/repo" },
+            "branch": "main",
+            "extra": 1
+        }),
+    ] {
+        assert!(
+            validate_schedule_project_ref(&bad).is_err(),
+            "expected error for {bad}"
+        );
+    }
+}

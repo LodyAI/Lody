@@ -1513,6 +1513,176 @@ async fn github_create_preserves_enabled_repo_and_base_for_local_and_remote_targ
 }
 
 #[tokio::test]
+async fn create_omitted_work_context_gitlab_local_branch_and_role_inheritance() {
+    let h = setup_harness(false, true).await;
+
+    // 1. Omitted workContext without agentRoleId defaults to chat.
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-omitted-wc".into());
+    req.prompt = Some("Plain chat".into());
+    req.work_context = None;
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let chat_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let chat_meta = h
+        .caller_hub
+        .read_session_meta_entry(&h.ws, chat_sid)
+        .unwrap()
+        .unwrap();
+    assert!(chat_meta.project_kind.is_none());
+
+    // 2. workContext.kind="gitlab" succeeds locally and on remote targets with gitHostControl >= 2.
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-gitlab-local".into());
+    req.prompt = Some("GitLab local".into());
+    req.work_context = Some(json!({
+        "kind": "gitlab",
+        "repo": "team/sub/app.git",
+        "baseUrl": "https://git.example.com/",
+        "branch": "develop",
+    }));
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let gl_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let gl_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, gl_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        gl_raw.get("project"),
+        Some(&json!({
+            "kind": "gitlab",
+            "remoteRepo": {
+                "provider": "gitlab",
+                "baseUrl": "https://git.example.com",
+                "repoPath": "team/sub/app",
+            },
+            "branch": "develop",
+        }))
+    );
+    assert!(gl_raw.get("repoFullName").is_none());
+
+    // 3. workContext.kind="local" allows branch without worktree=true.
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-local-branch-no-wt".into());
+    req.prompt = Some("Switch branch".into());
+    req.work_context = Some(json!({
+        "kind": "local",
+        "projectId": "proj-local-1",
+        "branch": "feature/no-wt",
+    }));
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let local_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let local_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, local_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_raw["project"]["kind"], "local");
+    assert_eq!(local_raw["project"]["branch"], "feature/no-wt");
+    assert!(local_raw["project"].get("useWorktree").is_none());
+
+    // 4. Role inheritance: seed an agentRole on caller machine and verify GitLab + local Tab inheritance.
+    let wf_room = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:wf:workspace", h.ws.0),
+    };
+    let role_val = json!({
+        "id": "role-inherit",
+        "revision": 1,
+        "name": "Reviewer",
+        "emoji": "🔍",
+        "visibility": "workspace",
+        "ownerUserId": "user-1",
+        "machineId": h.caller_mid.0,
+        "agentConfigId": "cfg-local-1",
+        "runConfig": {},
+    });
+    h.caller_hub
+        .flock_put_batch(
+            &h.ws,
+            &wf_room,
+            &[(&["agentRole", "role-inherit"], &role_val)],
+        )
+        .unwrap();
+
+    // 4a. GitLab caller session + Role + omitted workContext inherits GitLab project.
+    let gl_proj_patch = BTreeMap::from([(
+        "project".to_string(),
+        gl_raw.get("project").cloned().unwrap(),
+    )]);
+    h.caller_hub
+        .update_loro_session_meta_fields(&h.ws, &h.seed_sid.0, &gl_proj_patch)
+        .unwrap();
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-role-inherit-gl".into());
+    req.prompt = Some("Review MR".into());
+    req.work_context = None;
+    req.agent_role_id = Some("role-inherit".into());
+    req.agent_config_id = None;
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let gl_child_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let gl_child_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, gl_child_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(gl_child_raw["project"]["kind"], "gitlab");
+    assert_eq!(
+        gl_child_raw["project"]["remoteRepo"]["repoPath"],
+        "team/sub/app"
+    );
+    assert_eq!(gl_child_raw["project"]["branch"], "develop");
+
+    // 4b. Local caller session + same-machine Role + omitted parent/workContext creates a Tab.
+    let local_proj_patch = BTreeMap::from([(
+        "project".to_string(),
+        local_raw.get("project").cloned().unwrap(),
+    )]);
+    h.caller_hub
+        .update_loro_session_meta_fields(&h.ws, &h.seed_sid.0, &local_proj_patch)
+        .unwrap();
+    let mut req = default_create_req(&h);
+    req.operation_id = Some("op-role-inherit-local-tab".into());
+    req.prompt = Some("Local Tab".into());
+    req.work_context = None;
+    req.agent_role_id = Some("role-inherit".into());
+    req.agent_config_id = None;
+    let snap = unwrap_json(
+        h.runtime
+            .execute_async(&h.principal, AppCommand::McpSessionCreate { req })
+            .await
+            .unwrap(),
+    );
+    let tab_child_sid = snap["items"][0]["target"]["sessionId"].as_str().unwrap();
+    let tab_child_raw = h
+        .caller_hub
+        .read_session_meta_fields_map(&h.ws, tab_child_sid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tab_child_raw["parentSessionId"], h.seed_sid.0);
+    assert!(tab_child_raw.get("project").is_none());
+}
+
+#[tokio::test]
 async fn create_and_chat_with_attachments_and_quotes_including_attachment_only_turn() {
     let h = setup_harness(false, false).await;
 

@@ -1030,14 +1030,6 @@ impl DaemonRuntime {
                         ));
                     }
                 };
-                if branch.is_some() && !use_worktree {
-                    return Err(err_struct(
-                        "INVALID_INPUT",
-                        "workContext.branch requires workContext.worktree=true",
-                        false,
-                    ));
-                }
-
                 // Remote local projects exist exclusively in the target machine's synced Flock;
                 // never fall back to the caller's own SQLite project store.
                 let _proj = verify_remote_local_project_ownership(
@@ -1055,9 +1047,9 @@ impl DaemonRuntime {
                 ]);
                 if use_worktree {
                     proj_map.insert("useWorktree".to_string(), json!(true));
-                    if let Some(ref b) = branch {
-                        proj_map.insert("branch".to_string(), json!(b));
-                    }
+                }
+                if let Some(ref b) = branch {
+                    proj_map.insert("branch".to_string(), json!(b));
                 }
                 (Some(Value::Object(proj_map)), Some(pid.to_string()))
             }
@@ -1068,10 +1060,23 @@ impl DaemonRuntime {
                 ),
                 None,
             ),
+            Some("gitlab") => {
+                let caps = remote_machine_capabilities(data_plane, workspace_id, target_machine_id);
+                crate::mcp_session_orchestration::check_remote_gitlab_capability(
+                    caps.as_ref(),
+                    target_machine_id,
+                )?;
+                (
+                    Some(crate::mcp_session_orchestration::resolve_gitlab_project(
+                        wc_obj,
+                    )?),
+                    None,
+                )
+            }
             _ => {
                 return Err(err_struct(
                     "INVALID_INPUT",
-                    "workContext.kind must be 'chat', 'local' or 'github'",
+                    "workContext.kind must be 'chat', 'local', 'github' or 'gitlab'",
                     false,
                 ));
             }
