@@ -1,5 +1,4 @@
 use crate::kernel_action_exec::SessionSlot;
-use crate::loro_session_lifecycle::evict_slot_if_same;
 use crate::loro_session_runner::LoroSessionRunner;
 use lody_kernel::{NativeSessionActivity, SessionPhase};
 use lody_ports::WorkspaceId;
@@ -47,22 +46,11 @@ pub(crate) enum MemoryPressureReason {
     CgroupStalled,
 }
 
-impl MemoryPressureReason {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Physical => "physical",
-            Self::Commit => "commit",
-            Self::PhysicalAndCommit => "physical_and_commit",
-            Self::DarwinPressureWarning => "darwin_pressure_warning",
-            Self::DarwinPressureCritical => "darwin_pressure_critical",
-            Self::CgroupLowHeadroom => "cgroup_low_headroom",
-            Self::CgroupStalled => "cgroup_stalled",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CgroupMemoryState {
+    pub path: String,
+    pub current_bytes: u64,
+    pub max_bytes: u64,
     pub hard_headroom_bytes: u64,
     pub reclaimable_bytes: u64,
     pub psi_some_avg10: Option<f64>,
@@ -75,6 +63,7 @@ pub(crate) struct MemoryPressureSnapshot {
     pub memory_pressure_level: Option<u32>,
     pub cgroup: Option<CgroupMemoryState>,
     pub available_commit_bytes: Option<u64>,
+    pub commit_growth_bytes: Option<u64>,
     pub effective_available_commit_bytes: Option<u64>,
 }
 
@@ -95,12 +84,70 @@ pub(crate) struct MemoryPressureVerdict {
     pub reason: Option<MemoryPressureReason>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct MemoryPressureEvictionResult {
+    pub available_memory_bytes: u64,
+    pub threshold_bytes: u64,
     pub had_memory_pressure: bool,
     pub still_under_pressure: bool,
     pub evicted_session_ids: Vec<String>,
     pub pressure_reason: Option<MemoryPressureReason>,
+    pub cgroup: Option<CgroupMemoryState>,
+    pub host_available_bytes: Option<u64>,
+    pub available_commit_bytes: Option<u64>,
+    pub commit_growth_bytes: Option<u64>,
+    pub effective_available_commit_bytes: Option<u64>,
+    pub commit_refusal_floor_bytes: Option<u64>,
+}
+
+/// Formats a user-facing refusal message matching TS `formatMemoryPressureFailureMessage`
+/// in `apps/cli/src/session/session-execution-service.ts`.
+pub(crate) fn format_memory_pressure_failure_message(
+    result: &MemoryPressureEvictionResult,
+) -> String {
+    if result.pressure_reason == Some(MemoryPressureReason::DarwinPressureCritical) {
+        return "The machine is at critical memory pressure — macOS is reclaiming memory and terminating processes to keep up. The turn was not started; free memory and retry.".to_string();
+    }
+
+    let mb = |bytes: u64| format!("{}MB", (bytes as f64 / (1024.0 * 1024.0)).round() as u64);
+
+    if let (Some(_effective), Some(floor)) = (
+        result.effective_available_commit_bytes,
+        result.commit_refusal_floor_bytes,
+    ) {
+        return format!(
+            "The machine has run out of committable memory: {} below the commit limit plus {} the page file can still grow, under the {} minimum. The turn was not started; close some programs, or let Windows manage the page file size (or raise its maximum), and retry.",
+            mb(result.available_commit_bytes.unwrap_or(0)),
+            mb(result.commit_growth_bytes.unwrap_or(0)),
+            mb(floor),
+        );
+    }
+
+    let available_mb = mb(result.available_memory_bytes);
+    let margin_mb = mb(result.threshold_bytes);
+
+    if let Some(cgroup) = &result.cgroup {
+        let host_text = result
+            .host_available_bytes
+            .map(|h| format!("host available {}, ", mb(h)))
+            .unwrap_or_default();
+        let stall_text = match cgroup.psi_some_avg10 {
+            Some(avg10) => format!("stalled {avg10}% of the last 10s on reclaim"),
+            None => "PSI unavailable; hard headroom is below the floor".to_string(),
+        };
+        return format!(
+            "The machine is under memory pressure and {stall_text}. cgroup {}: {} of {} used, {} unused plus {} reclaimable cache/slab; {host_text}safety margin {margin_mb}. The turn was not started; free memory and retry.",
+            cgroup.path,
+            mb(cgroup.current_bytes),
+            mb(cgroup.max_bytes),
+            mb(cgroup.hard_headroom_bytes),
+            mb(cgroup.reclaimable_bytes),
+        );
+    }
+
+    format!(
+        "The machine is under memory pressure ({available_mb} available, safety margin {margin_mb}). The turn was not started; free memory and retry."
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,6 +379,7 @@ fn sample_system_memory_pressure() -> MemoryPressureSnapshot {
             memory_pressure_level: read_darwin_memory_pressure_level(),
             cgroup: None,
             available_commit_bytes: None,
+            commit_growth_bytes: None,
             effective_available_commit_bytes: None,
         }
     }
@@ -345,6 +393,7 @@ fn sample_system_memory_pressure() -> MemoryPressureSnapshot {
             memory_pressure_level: None,
             cgroup,
             available_commit_bytes: None,
+            commit_growth_bytes: None,
             effective_available_commit_bytes: None,
         }
     }
@@ -357,6 +406,7 @@ fn sample_system_memory_pressure() -> MemoryPressureSnapshot {
             memory_pressure_level: None,
             cgroup: None,
             available_commit_bytes: None,
+            commit_growth_bytes: None,
             effective_available_commit_bytes: None,
         }
     }
@@ -436,6 +486,9 @@ fn read_linux_cgroup_v2_state() -> Option<CgroupMemoryState> {
             })
         });
     Some(CgroupMemoryState {
+        path: dir.display().to_string(),
+        current_bytes,
+        max_bytes,
         hard_headroom_bytes: max_bytes.saturating_sub(current_bytes),
         reclaimable_bytes,
         psi_some_avg10,
@@ -570,23 +623,50 @@ impl LoroSessionRunner {
         let retire_lock = Arc::clone(&slot.lock().retire_lock);
         let _retire_guard = retire_lock.lock().await;
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
-        {
-            let guard = slot.lock();
+        let (idle_pump, warm) = {
+            let mut guard = slot.lock();
             if self
                 .is_slot_eligible_for_gc(&workspace_id.0, session_id, &guard, now_ms, cfg, purpose)
                 .is_none()
             {
                 return false;
             }
-        }
-        SessionSlot::stop_idle_pump(&slot).await;
-        SessionSlot::retire_warm_from_slot(&slot, None).await;
-        {
-            let mut guard = slot.lock();
+            // Take the idle pump and warm agent out under the same guard as the eligibility
+            // check so a newly arriving turn never shares a retiring agent process.
+            let idle_pump = guard.idle_pump.take();
+            let warm = guard.warm.take();
             guard.resolved_workdir = None;
             drop(guard.worktree_lease.take());
+            (idle_pump, warm)
+        };
+        if let Some(pump) = idle_pump {
+            pump.stop_notify.notify_one();
+            drop(pump.join.await);
         }
-        let _evicted = evict_slot_if_same(&self.slots, workspace_id, session_id, &slot);
+        if let Some(warm) = warm {
+            let port = Arc::clone(&warm.port);
+            drop(tokio::task::spawn_blocking(move || port.terminate()).await);
+        }
+        // Re-check idleness using the same lock order as `schedule_session_drain`
+        // (`self.slots` then `slot`) before removing the slot from the map.
+        let key = (workspace_id.0.clone(), session_id.to_string());
+        let mut slots = self.slots.lock();
+        if let Some(current) = slots.get(&key)
+            && Arc::ptr_eq(current, &slot)
+        {
+            let guard = current.lock();
+            let still_idle = guard.warm.is_none()
+                && !guard.drain_active
+                && guard.in_flight_turn_id.is_none()
+                && !guard.state.is_busy()
+                && guard.queued_inputs == 0
+                && guard.pending_perm_meta.is_empty()
+                && !self.has_rpc_pending_turn(&workspace_id.0, session_id);
+            drop(guard);
+            if still_idle {
+                slots.remove(&key);
+            }
+        }
         true
     }
 
@@ -648,10 +728,18 @@ impl LoroSessionRunner {
         let cfg = self.gc_state.config.read().clone();
         if !cfg.enabled {
             return MemoryPressureEvictionResult {
+                available_memory_bytes: 0,
+                threshold_bytes: cfg.memory_threshold_bytes,
                 had_memory_pressure: false,
                 still_under_pressure: false,
                 evicted_session_ids: Vec::new(),
                 pressure_reason: None,
+                cgroup: None,
+                host_available_bytes: None,
+                available_commit_bytes: None,
+                commit_growth_bytes: None,
+                effective_available_commit_bytes: None,
+                commit_refusal_floor_bytes: None,
             };
         }
         let thresholds = cfg.thresholds();
@@ -659,12 +747,7 @@ impl LoroSessionRunner {
         let mut snapshot = probe.sample();
         let mut verdict = evaluate_memory_pressure(&snapshot, &thresholds);
         if !verdict.evict {
-            return MemoryPressureEvictionResult {
-                had_memory_pressure: false,
-                still_under_pressure: verdict.block,
-                evicted_session_ids: Vec::new(),
-                pressure_reason: verdict.reason,
-            };
+            return build_eviction_result(&snapshot, &thresholds, false, verdict, Vec::new());
         }
 
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
@@ -732,12 +815,7 @@ impl LoroSessionRunner {
             verdict = evaluate_memory_pressure(&snapshot, &thresholds);
         }
 
-        MemoryPressureEvictionResult {
-            had_memory_pressure: true,
-            still_under_pressure: verdict.block,
-            evicted_session_ids: evicted,
-            pressure_reason: verdict.reason,
-        }
+        build_eviction_result(&snapshot, &thresholds, true, verdict, evicted)
     }
 
     pub(crate) async fn evict_for_memory_pressure_before_spawn(
@@ -746,15 +824,34 @@ impl LoroSessionRunner {
     ) -> Option<String> {
         let res = self.evict_for_memory_pressure(Some(session_id)).await;
         if res.still_under_pressure {
-            let reason = res
-                .pressure_reason
-                .map(MemoryPressureReason::as_str)
-                .unwrap_or("memory_pressure");
-            Some(format!(
-                "Machine is under memory pressure ({reason}); unable to start ACP agent"
-            ))
+            Some(format_memory_pressure_failure_message(&res))
         } else {
             None
         }
+    }
+}
+
+fn build_eviction_result(
+    snapshot: &MemoryPressureSnapshot,
+    thresholds: &MemoryPressureThresholds,
+    had_memory_pressure: bool,
+    verdict: MemoryPressureVerdict,
+    evicted_session_ids: Vec<String>,
+) -> MemoryPressureEvictionResult {
+    MemoryPressureEvictionResult {
+        available_memory_bytes: snapshot.available_memory_bytes,
+        threshold_bytes: thresholds.threshold_bytes,
+        had_memory_pressure,
+        still_under_pressure: verdict.block,
+        evicted_session_ids,
+        pressure_reason: verdict.reason,
+        cgroup: snapshot.cgroup.clone(),
+        host_available_bytes: snapshot.host_available_bytes,
+        available_commit_bytes: snapshot.available_commit_bytes,
+        commit_growth_bytes: snapshot.commit_growth_bytes,
+        effective_available_commit_bytes: snapshot.effective_available_commit_bytes,
+        commit_refusal_floor_bytes: snapshot
+            .effective_available_commit_bytes
+            .map(|_| thresholds.commit_refusal_floor_bytes),
     }
 }

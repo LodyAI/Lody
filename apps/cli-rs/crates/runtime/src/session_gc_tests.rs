@@ -3,7 +3,7 @@ use crate::loro_session_runner::LoroSessionRunner;
 use crate::session_gc::{
     CgroupMemoryState, DARWIN_PRESSURE_CRITICAL, DARWIN_PRESSURE_WARNING, MemoryPressurePlatform,
     MemoryPressureProbe, MemoryPressureReason, MemoryPressureSnapshot, MemoryPressureThresholds,
-    SessionGcConfig, evaluate_memory_pressure,
+    SessionGcConfig, evaluate_memory_pressure, format_memory_pressure_failure_message,
 };
 use crate::test_support::{
     NoopAcp, NoopArtifacts, NoopDiff, NoopHistory, NoopInbox, NoopProjects, NoopWorktree,
@@ -483,6 +483,9 @@ fn evaluate_memory_pressure_matches_platform_rules() {
             available_memory_bytes: 8 * gib,
             host_available_bytes: Some(8 * gib),
             cgroup: Some(CgroupMemoryState {
+                path: "/sys/fs/cgroup/test".to_string(),
+                current_bytes: 3_584 * 1024 * 1024,
+                max_bytes: 4 * gib,
                 hard_headroom_bytes: 256 * 1024 * 1024,
                 reclaimable_bytes: 256 * 1024 * 1024,
                 psi_some_avg10: Some(2.0),
@@ -502,6 +505,9 @@ fn evaluate_memory_pressure_matches_platform_rules() {
             available_memory_bytes: 8 * gib,
             host_available_bytes: Some(8 * gib),
             cgroup: Some(CgroupMemoryState {
+                path: "/sys/fs/cgroup/test".to_string(),
+                current_bytes: 3_584 * 1024 * 1024,
+                max_bytes: 4 * gib,
                 hard_headroom_bytes: 256 * 1024 * 1024,
                 reclaimable_bytes: 256 * 1024 * 1024,
                 psi_some_avg10: Some(15.0),
@@ -637,6 +643,160 @@ async fn memory_pressure_evicts_purely_idle_before_background_respects_cap_and_e
     let block_msg = runner
         .evict_for_memory_pressure_before_spawn("s-starting")
         .await;
-    assert!(block_msg.is_some());
+    assert_eq!(
+        block_msg.as_deref(),
+        Some(
+            "The machine is at critical memory pressure — macOS is reclaiming memory and terminating processes to keep up. The turn was not started; free memory and retry."
+        )
+    );
     assert!(!runner.has_session(&ws, "s-bg-older"));
+
+    // Verify TS-matching refusal text for physical memory pressure.
+    let phys_msg =
+        format_memory_pressure_failure_message(&crate::session_gc::MemoryPressureEvictionResult {
+            available_memory_bytes: 512 * 1024 * 1024,
+            threshold_bytes: gib,
+            had_memory_pressure: true,
+            still_under_pressure: true,
+            evicted_session_ids: Vec::new(),
+            pressure_reason: Some(MemoryPressureReason::Physical),
+            cgroup: None,
+            host_available_bytes: None,
+            available_commit_bytes: None,
+            commit_growth_bytes: None,
+            effective_available_commit_bytes: None,
+            commit_refusal_floor_bytes: None,
+        });
+    assert_eq!(
+        phys_msg,
+        "The machine is under memory pressure (512MB available, safety margin 1024MB). The turn was not started; free memory and retry."
+    );
+}
+
+#[tokio::test]
+async fn idle_eviction_keeps_slot_in_map_when_turn_arms_drain_active_during_terminate() {
+    struct BarrierPort {
+        entered_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        terminate_calls: AtomicUsize,
+    }
+
+    impl AcpSessionPort for BarrierPort {
+        fn acp_session_id(&self) -> &str {
+            "acp-barrier"
+        }
+        fn send_prompt(&self, _: &str) -> PortResult<()> {
+            Ok(())
+        }
+        fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+            Ok(SteerVerdict::NotApplied)
+        }
+        fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+            Ok(())
+        }
+        fn cancel_turn(&self) -> PortResult<()> {
+            Ok(())
+        }
+        fn terminate(&self) -> PortResult<()> {
+            self.terminate_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.entered_tx.lock().take() {
+                let _sent = tx.send(());
+            }
+            if let Some(rx) = self.release_rx.lock().take() {
+                let _recv = rx.recv();
+            }
+            Ok(())
+        }
+    }
+
+    let now = 100_000_000u64;
+    let clock = ManualClock::new(now);
+    let runner = build_runner(Arc::clone(&clock));
+    runner.set_gc_config_for_test(SessionGcConfig {
+        enabled: true,
+        idle_timeout_ms: 20 * 60 * 1_000,
+        sweep_interval_ms: 60 * 1_000,
+        native_background_max_idle_ms: 24 * 60 * 60 * 1_000,
+        memory_threshold_bytes: 1024 * 1024 * 1024,
+        max_evictions_per_call: 3,
+        pressure_recheck_attempts: 0,
+        pressure_recheck_delay_ms: 0,
+        platform: MemoryPressurePlatform::Linux,
+    });
+    let ws = WorkspaceId("ws-1".to_string());
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let port = Arc::new(BarrierPort {
+        entered_tx: Mutex::new(Some(entered_tx)),
+        release_rx: Mutex::new(Some(release_rx)),
+        terminate_calls: AtomicUsize::new(0),
+    });
+
+    let slot = runner.slot_for(&ws, "s-race");
+    {
+        let mut guard = slot.lock();
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        guard.warm = Some(WarmLoroAgent {
+            instance_id: "w-race".to_string(),
+            fingerprint: "fp-1".to_string(),
+            mcp_selection_digest: String::new(),
+            cwd: PathBuf::from("/tmp"),
+            port: Arc::clone(&port) as Arc<dyn AcpSessionPort>,
+            active_generation: Arc::new(AtomicU64::new(1)),
+            events_rx: Arc::new(tokio::sync::Mutex::new(rx)),
+            exited: Arc::new(AtomicBool::new(false)),
+        });
+        guard.last_activity_ms = Some(now - 25 * 60 * 1_000);
+        guard.state.native_activity = NativeSessionActivity::Idle;
+    }
+
+    let runner_sweep = runner.clone();
+    let sweep_task = tokio::spawn(async move { runner_sweep.sweep_idle_sessions().await });
+
+    // Wait until `evict_idle_slot` has taken the warm agent and entered `port.terminate()`.
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), entered_rx)
+            .await
+            .is_ok(),
+        "timed out waiting for terminate barrier"
+    );
+
+    // Simulate a new message arriving and arming `drain_active` on the mapped slot.
+    {
+        let slots = runner.slots.lock();
+        let mapped = slots.get(&(ws.0.clone(), "s-race".to_string()));
+        assert!(mapped.is_some());
+        if let Some(mapped_slot) = mapped {
+            let mut guard = mapped_slot.lock();
+            assert!(
+                guard.warm.is_none(),
+                "warm agent must already be detached under the eligibility lock"
+            );
+            guard.drain_active = true;
+        }
+    }
+
+    // Release `terminate()` and let the sweep finish.
+    let _sent = release_tx.send(());
+    let evicted = tokio::time::timeout(Duration::from_secs(5), sweep_task)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    assert_eq!(evicted, vec!["s-race".to_string()]);
+    assert_eq!(port.terminate_calls.load(Ordering::SeqCst), 1);
+
+    // The slot MUST remain in `runner.slots` because `drain_active` was armed before removal.
+    let mapped_after = runner
+        .slots
+        .lock()
+        .get(&(ws.0.clone(), "s-race".to_string()))
+        .cloned();
+    assert!(
+        mapped_after
+            .as_ref()
+            .is_some_and(|after| Arc::ptr_eq(after, &slot)),
+        "slot with armed drain_active must not be evicted from the map"
+    );
 }
