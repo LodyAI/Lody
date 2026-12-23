@@ -48,9 +48,9 @@ impl SessionLifecycleTracker {
         self.observed_owned_owners.remove(&key);
     }
 
-    pub(crate) fn is_cleaned(&self, workspace_id: &str, session_id: &str) -> bool {
-        self.cleaned_sessions
-            .contains(&(workspace_id.to_string(), session_id.to_string()))
+    pub(crate) fn was_observed_active(&self, workspace_id: &str, session_id: &str) -> bool {
+        self.observed_owned_owners
+            .contains_key(&(workspace_id.to_string(), session_id.to_string()))
     }
 
     /// Records an active session owned by this machine. Returns `true` when the session's
@@ -184,11 +184,17 @@ impl LoroSessionRunner {
     }
 
     pub(crate) fn needs_session_cleanup(&self, workspace_id: &str, session_id: &str) -> bool {
-        self.has_local_session_runtime_state(workspace_id, session_id)
-            || !self
-                .lifecycle_tracker
-                .lock()
-                .is_cleaned(workspace_id, session_id)
+        if self.has_local_session_runtime_state(workspace_id, session_id) {
+            return true;
+        }
+        let mut tracker = self.lifecycle_tracker.lock();
+        if tracker.was_observed_active(workspace_id, session_id) {
+            return true;
+        }
+        // First sight of an already-archived or already-deleted session with no local
+        // runtime state: mark it cleaned without running teardown or rebuilding child maps.
+        tracker.mark_cleaned(workspace_id, session_id);
+        false
     }
 
     pub(crate) fn record_active_session_observed(

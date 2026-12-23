@@ -667,3 +667,64 @@ async fn archiving_parent_session_terminates_active_child_sessions() {
     );
     assert_eq!(p_other.terminate_calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn startup_with_archived_and_deleted_sessions_does_no_cleanup_while_previously_active_terminal_only_does()
+ {
+    let h = build_harness();
+    let ws = WorkspaceId("ws-1".to_string());
+    // Seed already-archived, already-deleted, and one active (terminal-only, no agent slot)
+    // session before the very first Meta scan at daemon startup.
+    h.dp.set_session(
+        "ws-1",
+        "s-old-archived",
+        json!({ "machineId": "m1", "userId": "u1", "isArchived": true }),
+    );
+    h.dp.set_session(
+        "ws-1",
+        "s-old-deleted",
+        json!({ "machineId": "m1", "userId": "u1", "isArchived": true, "isDeleted": true }),
+    );
+    h.dp.set_session(
+        "ws-1",
+        "s-old-tombstoned",
+        json!({ "machineId": "m1", "userId": "u1", "isArchived": false }),
+    );
+    h.dp.tombstone_session("ws-1", "s-old-tombstoned");
+    h.dp.set_session(
+        "ws-1",
+        "s-active-terminal-only",
+        json!({ "machineId": "m1", "userId": "u1", "isArchived": false }),
+    );
+
+    // First Meta scan at startup: must NOT run cleanup for pre-existing archived/deleted sessions.
+    h.runner
+        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+        .await;
+    assert!(
+        h.pty.closed_sessions.lock().is_empty(),
+        "startup scan must not close terminals for already-archived/deleted sessions"
+    );
+    assert!(
+        h.closed_previews.lock().is_empty(),
+        "startup scan must not close previews for already-archived/deleted sessions"
+    );
+
+    // Now remotely archive the session that was seen active earlier (still no agent slot).
+    h.dp.set_session(
+        "ws-1",
+        "s-active-terminal-only",
+        json!({ "machineId": "m1", "userId": "u1", "isArchived": true }),
+    );
+    h.runner
+        .handle_room_changed(ws.clone(), DataPlaneRoom::Meta)
+        .await;
+    assert_eq!(
+        h.pty.closed_sessions.lock().as_slice(),
+        &["s-active-terminal-only".to_string()]
+    );
+    assert_eq!(
+        h.closed_previews.lock().as_slice(),
+        &["s-active-terminal-only".to_string()]
+    );
+}
