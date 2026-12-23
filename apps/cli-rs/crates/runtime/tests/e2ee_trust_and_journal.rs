@@ -1354,3 +1354,274 @@ async fn shared_member_cannot_bypass_derivation_quota_by_rotating_root_turn_id()
         assert_eq!(direct_res["ok"], serde_json::json!(true));
     }
 }
+
+#[tokio::test]
+async fn shared_member_plugin_scope_authorization_matches_ts_policy() {
+    let fixture = trust_fixture();
+    let (base_trust, _) = make_trust(&fixture);
+    let trust_state = base_trust
+        .workspace_trust(&fixture.workspace_id)
+        .unwrap()
+        .unwrap();
+    let scope = MachineSharingScope {
+        workspace_id: fixture.workspace_id.clone(),
+        genesis_hash: hex::encode(fixture.ledger.genesis()),
+        machine_id: fixture.machine_id.clone(),
+        owner_membership_id: hex::encode(fixture.owner_membership_id),
+        generation: trust_state.generation,
+    };
+
+    let make_policy_reply = |revision: u64, shared_with_team: bool, projects: Vec<String>| {
+        let profile = ProtocolProfile::lody_v1();
+        let owner = &fixture.owner;
+        let policy = MachineSharingPolicyBody {
+            scope: scope.clone(),
+            revision,
+            previous_digest: None,
+            shared_with_team,
+            projects,
+            signer: hex::encode(owner.key_set.device_id),
+            issued_at: 1_760_000_000_001 + revision,
+            request_id: hex::encode([revision as u8; 16]),
+            sessions: Vec::new(),
+        };
+        let policy_bytes = policy.encode_cbor().expect("encode policy");
+        let signature = composite_sign(
+            &owner.seed,
+            &profile,
+            &[0; RND_LEN],
+            MACHINE_SHARING_V4_DOMAIN,
+            &policy_bytes,
+        )
+        .expect("sign policy");
+        let bundle = &owner.key_set.bundle;
+        let outer = MachineSharingOuterEnvelope {
+            policy_bytes,
+            control_public_key: bundle.control_public_key().to_vec(),
+            device_signing_public_key: bundle.signing_public_key().to_vec(),
+            encryption_public_key: bundle.encryption_public_key().to_vec(),
+            transport_public_key: bundle.transport_public_key().to_vec(),
+            composite_signature: signature.to_vec(),
+        };
+        let p384 = derive_device_p384_key(&owner.seed, &profile);
+        let frame = seal_machine_sharing_frame_v1_with_nonce(
+            &scope,
+            revision as u32,
+            &[0x42; 32],
+            &owner.key_set.device_id,
+            p384.private_scalar().as_slice(),
+            &outer,
+            &[revision as u8; CONTENT_NONCE_BYTES],
+        )
+        .expect("seal sharing frame");
+        let digest = hex::encode(Sha256::digest(&frame));
+        let version = MachineSharingV4 {
+            version: MACHINE_SHARING_V4_VERSION,
+            scope: scope.clone(),
+            revision,
+            digest: digest.clone(),
+            previous_digest: policy.previous_digest.clone(),
+            request_id: hex::encode([revision as u8; 16]),
+            frame_hex: hex::encode(frame),
+        };
+        MachineSharingReadHeadReply::Active {
+            scope: scope.clone(),
+            revision,
+            digest,
+            inline_version: Some(Box::new(version)),
+        }
+    };
+
+    let build_member_gateway = |reply: MachineSharingReadHeadReply| {
+        let sharing_reader = Arc::new(MutableSharingReader::default());
+        sharing_reader.set(reply);
+        let snapshots = Arc::new(MutableSnapshotSource::default());
+        snapshots.set(
+            fixture.workspace_id.clone(),
+            VerifiedLedgerSnapshot {
+                ledger: fixture.ledger.clone(),
+                lifecycle: VerifiedWorkspaceLifecycle::Ready,
+            },
+        );
+        let keys = Arc::new(TestKeyProvider {
+            machine_device_id: fixture.machine.key_set.device_id,
+            machine_seed: fixture.machine.seed,
+        });
+        let trust = Arc::new(LedgerE2eeWorkspaceTrust::new(
+            fixture.machine_id.clone(),
+            snapshots,
+            keys,
+            Some(sharing_reader as Arc<dyn MachineSharingReadPort>),
+        ));
+        build_gateway(&fixture, trust)
+    };
+
+    let make_member_envelope =
+        |method: &str, req_id: &str, params: serde_json::Value| RemoteE2eeRpcEnvelope {
+            workspace_id: fixture.workspace_id.clone(),
+            machine_id: fixture.machine_id.clone(),
+            request_id: req_id.to_string(),
+            method: method.into(),
+            params,
+            requester_device_id_hex: hex::encode(fixture.member.key_set.device_id),
+            e2ee_intent: None,
+        };
+
+    let journal = Arc::new(RealtimeJournal::new(Arc::new(
+        InMemoryRealtimeJournalStore::default(),
+    )));
+    let run_feature = |gw: &Arc<E2eeRemoteRpcGateway>, env: RemoteE2eeRpcEnvelope| {
+        let gw = Arc::clone(gw);
+        let journal = Arc::clone(&journal);
+        let mut req = journal_request(&fixture, &env.request_id, 999_000);
+        req.requester_device_id = fixture.member.key_set.device_id;
+        async move {
+            gw.authorize_and_execute_idempotent_async(
+                JournaledRpc::Feature(env),
+                &journal,
+                req,
+                900_000,
+                Some(900_000),
+                |auth, _env| async move {
+                    Ok(serde_json::to_vec(&serde_json::json!({
+                        "owner": auth.caller_is_owner,
+                        "scopeGrant": auth.plugin_scope_grant,
+                    }))
+                    .unwrap())
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. Member with project A shared (`shared_with_team: true`, `projects: ["proj-a"]`):
+    let gw_proj_a = build_member_gateway(make_policy_reply(1, true, vec!["proj-a".into()]));
+
+    let auth_a = run_feature(
+        &gw_proj_a,
+        make_member_envelope(
+            "plugin/query",
+            "req-proj-a",
+            serde_json::json!({
+                "pluginId": "instabox",
+                "scope": "project",
+                "target": {
+                    "workspaceId": fixture.workspace_id.0,
+                    "machineId": fixture.machine_id.0,
+                    "projectId": "proj-a"
+                },
+                "query": "status"
+            }),
+        ),
+    )
+    .await
+    .expect("member with project A shared must be authorized for plugin/query on A");
+    let auth_a_json: serde_json::Value = serde_json::from_slice(&auth_a).unwrap();
+    assert_eq!(auth_a_json["owner"], false);
+    assert_eq!(
+        auth_a_json["scopeGrant"],
+        serde_json::json!({ "projectId": "proj-a" })
+    );
+
+    // Same member refused on project B:
+    let err_b = run_feature(
+        &gw_proj_a,
+        make_member_envelope(
+            "plugin/query",
+            "req-proj-b",
+            serde_json::json!({
+                "pluginId": "instabox",
+                "scope": "project",
+                "target": {
+                    "workspaceId": fixture.workspace_id.0,
+                    "machineId": fixture.machine_id.0,
+                    "projectId": "proj-b"
+                },
+                "query": "status"
+            }),
+        ),
+    )
+    .await
+    .expect_err("member must be refused on unshared project B");
+    assert_eq!(err_b.kind, PortErrorKind::Forbidden);
+
+    // Same member refused on machine scope:
+    let err_machine = run_feature(
+        &gw_proj_a,
+        make_member_envelope(
+            "plugin/query",
+            "req-machine",
+            serde_json::json!({
+                "pluginId": "instabox",
+                "scope": "machine",
+                "target": {
+                    "workspaceId": fixture.workspace_id.0,
+                    "machineId": fixture.machine_id.0
+                },
+                "query": "status"
+            }),
+        ),
+    )
+    .await
+    .expect_err("member must be refused on machine scope");
+    assert_eq!(err_machine.kind, PortErrorKind::Forbidden);
+
+    // Same member refused on plugin/control:
+    let err_ctrl = run_feature(
+        &gw_proj_a,
+        make_member_envelope(
+            "plugin/control",
+            "req-ctrl",
+            serde_json::json!({
+                "action": "enable",
+                "pluginId": "instabox"
+            }),
+        ),
+    )
+    .await
+    .expect_err("member must be refused on plugin/control");
+    assert_eq!(err_ctrl.kind, PortErrorKind::Forbidden);
+
+    // Another machine-write method is still refused for the member:
+    let err_other_write = run_feature(
+        &gw_proj_a,
+        make_member_envelope(
+            "code-collab/save-text",
+            "req-save-text",
+            serde_json::json!({ "path": "a.txt", "content": "x" }),
+        ),
+    )
+    .await
+    .expect_err("other MACHINE_WRITE methods must still be refused for member");
+    assert_eq!(err_other_write.kind, PortErrorKind::Forbidden);
+
+    // 2. Member with nothing shared is refused everywhere (including project A and plugin/catalog):
+    let gw_none = build_member_gateway(make_policy_reply(1, false, vec![]));
+    for (method, req_id, params) in [
+        (
+            "plugin/query",
+            "req-none-a",
+            serde_json::json!({
+                "pluginId": "instabox",
+                "scope": "project",
+                "target": {
+                    "workspaceId": fixture.workspace_id.0,
+                    "machineId": fixture.machine_id.0,
+                    "projectId": "proj-a"
+                },
+                "query": "status"
+            }),
+        ),
+        ("plugin/catalog", "req-none-cat", serde_json::json!({})),
+        (
+            "plugin/control",
+            "req-none-ctrl",
+            serde_json::json!({ "action": "enable", "pluginId": "instabox" }),
+        ),
+    ] {
+        let err = run_feature(&gw_none, make_member_envelope(method, req_id, params))
+            .await
+            .expect_err("member with nothing shared must be refused");
+        assert_eq!(err.kind, PortErrorKind::Forbidden);
+    }
+}

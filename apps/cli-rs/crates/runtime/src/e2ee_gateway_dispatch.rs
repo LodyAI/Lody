@@ -106,6 +106,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
             principal,
             CodeCollabAccess::Member,
             None,
+            None,
             workspace_id,
             method,
             params,
@@ -137,6 +138,7 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             &authorized.principal,
             access,
+            authorized.plugin_scope_grant.clone(),
             authorized.trust_port().cloned(),
             workspace_id,
             method,
@@ -147,10 +149,12 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
 }
 
 impl DaemonE2eeBusinessRpcExecutor {
+    #[allow(clippy::too_many_arguments)]
     async fn execute_inner(
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        plugin_scope_grant: Option<Value>,
         trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
         method: &str,
@@ -179,6 +183,7 @@ impl DaemonE2eeBusinessRpcExecutor {
                 },
                 &principal,
                 access,
+                plugin_scope_grant,
                 &workspace_id,
                 &method,
                 &params,
@@ -199,6 +204,7 @@ fn dispatch(
     context: DispatchContext,
     principal: &VerifiedPrincipal,
     access: CodeCollabAccess,
+    plugin_scope_grant: Option<Value>,
     workspace_id: &WorkspaceId,
     method: &str,
     params: &Value,
@@ -405,7 +411,45 @@ fn dispatch(
                 .service
                 .memory_provider_rpc(principal, workspace_id, false, params)
         }
-        "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/catalog"
+        | "plugin/control"
+        | "plugin/query"
+        | "plugin/mutate"
+        | "plugin/attachment-search"
+        | "plugin/attachment-resolve" => {
+            let is_owner = matches!(
+                access,
+                CodeCollabAccess::Owner | CodeCollabAccess::Save { .. }
+            );
+            if method == "plugin/control" {
+                let has_owner_session = params.get("ownerSessionId").is_some_and(|v| !v.is_null());
+                if !is_owner || has_owner_session {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Verified machine owner required",
+                    ));
+                }
+                if params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant") {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Signed owner grant required",
+                    ));
+                }
+            } else if params.get("scope").and_then(Value::as_str) == Some("machine") && !is_owner {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Verified machine owner required",
+                ));
+            }
+            context.service.plugin_machine_rpc_encrypted(
+                principal,
+                workspace_id,
+                is_owner,
+                plugin_scope_grant,
+                method,
+                params,
+            )
+        }
         "plugin/session-create" => Err(PortError::new(
             PortErrorKind::CapabilityUnavailable,
             "plugin_session_create_unavailable",
@@ -1578,6 +1622,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Member,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
@@ -1589,6 +1634,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "machine/pi-extensions",
             &json!({ "configId": "pi-1" }),
@@ -1652,6 +1698,7 @@ mod tests {
                 ctx(),
                 &principal,
                 CodeCollabAccess::Owner,
+                None,
                 &ws,
                 "machine/memory",
                 &json!({ "action": action, "providerId": provider_id }),
@@ -1665,6 +1712,7 @@ mod tests {
             ctx(),
             &principal,
             CodeCollabAccess::Owner,
+            None,
             &ws,
             "machine/memory",
             &json!({ "action": "list", "providerId": "nowledge-mem" }),
@@ -1672,5 +1720,51 @@ mod tests {
         .expect("nowledge-mem must be allowed on encrypted ingress");
         assert_eq!(allowed["status"], "ready");
         assert_eq!(allowed["providerId"], "nowledge-mem");
+    }
+
+    #[test]
+    fn encrypted_plugin_control_requires_owner_and_refuses_workflow_grant() {
+        let ctx = || DispatchContext {
+            service: Arc::new(PiOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_enc".to_string());
+
+        // Non-owner member must be refused with Forbidden for plugin/control.
+        let member_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Member,
+            None,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "enable", "pluginId": "instabox" }),
+        )
+        .expect_err("non-owner member must be forbidden");
+        assert_eq!(member_err.kind, PortErrorKind::Forbidden);
+
+        // Even owner must be refused for manage-workflow-grant (not shipped).
+        let grant_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            None,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "manage-workflow-grant", "grant": {} }),
+        )
+        .expect_err("manage-workflow-grant must stay forbidden");
+        assert_eq!(grant_err.kind, PortErrorKind::Forbidden);
     }
 }
