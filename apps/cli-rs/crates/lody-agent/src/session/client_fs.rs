@@ -121,13 +121,14 @@ pub(crate) fn handle_read_text_file(workdir: &Path, params: &Value) -> Result<Va
     let line = parse_optional_i64(params.get("line"), "line")?;
     let limit = parse_optional_i64(params.get("limit"), "limit")?;
     let resolved = resolve_path(workdir, path_str);
-    let content = std::fs::read_to_string(&resolved).map_err(|err| {
+    let bytes = std::fs::read(&resolved).map_err(|err| {
         if err.kind() == ErrorKind::NotFound {
             FsRpcError::resource_not_found(&resolved)
         } else {
             FsRpcError::internal(err.to_string())
         }
     })?;
+    let content = String::from_utf8_lossy(&bytes);
     let sliced = slice_text_by_lines(&content, line, limit);
     Ok(json!({ "content": sliced }))
 }
@@ -199,6 +200,12 @@ mod tests {
         )
         .expect("read empty slice");
         assert_eq!(empty_slice, json!({ "content": "" }));
+
+        let invalid_utf8 = dir.path().join("invalid.txt");
+        std::fs::write(&invalid_utf8, b"ok-\xff-end").expect("write invalid utf8");
+        let lossy = handle_read_text_file(dir.path(), &json!({ "path": "invalid.txt" }))
+            .expect("invalid utf8 must replace bad bytes like Node readFile('utf8')");
+        assert_eq!(lossy, json!({ "content": "ok-\u{FFFD}-end" }));
 
         let not_dir = plan.join("child");
         let err = handle_read_text_file(dir.path(), &json!({ "path": not_dir.to_string_lossy() }))
