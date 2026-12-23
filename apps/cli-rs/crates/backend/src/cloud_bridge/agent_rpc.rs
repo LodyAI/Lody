@@ -1827,7 +1827,9 @@ mod tests {
                                 replies.push(body);
                                 replies.len()
                             };
-                            let _ = st.reply_tx.send(len);
+                            if st.reply_tx.send(len).is_err() {
+                                return StatusCode::GONE;
+                            }
                             StatusCode::NO_CONTENT
                         },
                     ),
