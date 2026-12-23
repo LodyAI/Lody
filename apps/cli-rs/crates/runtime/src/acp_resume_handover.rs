@@ -761,7 +761,7 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub workspace_id: WorkspaceId,
     pub session_id: String,
     pub cfg: lody_ports::AgentConfigRecord,
-    pub managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     pub meta: LoroMetaSessionInfo,
     pub turn_id: String,
     pub switching_agent: bool,

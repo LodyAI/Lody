@@ -1299,7 +1299,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
 pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
@@ -1489,7 +1489,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub workspace_id: &'a WorkspaceId,
     pub session_id: &'a str,
     pub cfg: &'a AgentConfigRecord,
-    pub managed_profile: Option<&'a crate::managed_profile::ResolvedAgentProfile>,
+    pub managed_profile: Option<&'a crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],

@@ -356,6 +356,30 @@ pub fn scrub_managed_profile_env(
                 env.insert(k.to_string(), v);
             }
         }
+        "codex"
+            if user_explicit_env.contains_key("CODEX_HOME")
+                && user_explicit_env.contains_key("LODY_CODEX_PROFILE_CONFIG") =>
+        {
+            let saved_path = env
+                .get("CODEX_PATH")
+                .filter(|s| !s.trim().is_empty())
+                .cloned();
+            env.retain(|k, _| {
+                if user_explicit_env.contains_key(k) {
+                    return true;
+                }
+                let upper = k.to_ascii_uppercase();
+                !strip_common(k)
+                    && !upper.starts_with("CODEX_")
+                    && !upper.starts_with("OPENAI_")
+                    && !upper.starts_with("LODY_CODEX_")
+                    && upper != "MODEL_PROVIDER"
+                    && upper != "DEFAULT_AUTH_REQUEST"
+            });
+            if let Some(p) = saved_path {
+                env.insert("CODEX_PATH".to_string(), p);
+            }
+        }
         _ => {}
     }
 }

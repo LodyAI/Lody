@@ -590,26 +590,95 @@ pub(crate) fn run_authenticate_acp(
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
         | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None),
     };
-    let auth_lease = if let Some(ref resolved) = profile {
-        Some(
-            crate::managed_profile::process_lease::register_profile_process(
-                &resolved.profile_dir,
-                true,
-                false,
-                "agent account",
-            )?,
-        )
-    } else {
-        None
+    let mut outcome = match &request.action {
+        lody_ports::AcpAuthenticateAction::Cancel {
+            authentication_request_id,
+        } if crate::managed_profile::try_complete_codex_api_key_auth(
+            authentication_request_id,
+            None,
+        ) =>
+        {
+            lody_ports::AcpAuthenticateOutcome {
+                request_id: request.request_id.clone(),
+                agent_type: "codex".to_string(),
+                success: true,
+                disposition: "cancelled".to_string(),
+                capabilities_refreshed: None,
+                auth_required: None,
+                auth_methods: None,
+                error: None,
+            }
+        }
+        lody_ports::AcpAuthenticateAction::SubmitInput {
+            authentication_request_id,
+            authentication_input,
+            ..
+        } if crate::managed_profile::try_complete_codex_api_key_auth(
+            authentication_request_id,
+            Some(authentication_input.clone()),
+        ) =>
+        {
+            lody_ports::AcpAuthenticateOutcome {
+                request_id: request.request_id.clone(),
+                agent_type: "codex".to_string(),
+                success: true,
+                disposition: "accepted".to_string(),
+                capabilities_refreshed: None,
+                auth_required: None,
+                auth_methods: None,
+                error: None,
+            }
+        }
+        lody_ports::AcpAuthenticateAction::Start { .. }
+            if matches!(
+                profile,
+                Some(crate::managed_profile::ResolvedManagedProfile::Codex(ref c))
+                    if !c.profile.is_chatgpt()
+            ) =>
+        {
+            let Some(ref c_cfg) = cfg else {
+                return Err(lody_ports::PortError::new(
+                    lody_ports::PortErrorKind::InvalidInput,
+                    "Missing provider configuration",
+                ));
+            };
+            let Some(crate::managed_profile::ResolvedManagedProfile::Codex(ref codex)) = profile
+            else {
+                unreachable!()
+            };
+            runtime.authenticate_codex_api_key_interactive(
+                c_cfg,
+                codex,
+                &request.request_id,
+                on_progress,
+            )?
+        }
+        _ => {
+            let auth_lease = if let Some(ref resolved) = profile
+                && resolved.uses_lease()
+            {
+                Some(
+                    crate::managed_profile::process_lease::register_profile_process(
+                        resolved.profile_dir(),
+                        true,
+                        false,
+                        resolved.error_subject(),
+                    )?,
+                )
+            } else {
+                None
+            };
+            let res =
+                runtime
+                    .deps
+                    .artifacts
+                    .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+            if let Some(mut lease) = auth_lease {
+                lease.abandon_before_spawn();
+            }
+            res
+        }
     };
-    let mut outcome =
-        runtime
-            .deps
-            .artifacts
-            .authenticate_acp(cfg.as_ref(), request, on_progress)?;
-    if let Some(mut lease) = auth_lease {
-        lease.abandon_before_spawn();
-    }
     if outcome.disposition == "authenticated"
         && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
     {

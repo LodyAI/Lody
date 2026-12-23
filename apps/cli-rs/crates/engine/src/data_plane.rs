@@ -414,6 +414,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "machineIdentityRestore": 1,
     });
     caps["agentAccountProfiles"] = json!(1);
+    caps["codexAuthProfiles"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

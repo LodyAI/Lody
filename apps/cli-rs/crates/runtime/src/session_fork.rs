@@ -254,7 +254,7 @@ pub(crate) fn pending_fork_replays_on_failure(
 pub(crate) async fn launch_pending_fork_port(
     deps: Arc<crate::DaemonDependencies>,
     cfg: lody_ports::AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     cwd: std::path::PathBuf,
     mcp_mounts: Vec<lody_ports::McpServerMount>,
     fork: AcpForkRequest,
