@@ -826,7 +826,9 @@ pub(crate) fn translate_running_acp_event(
         }
         AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
-        | AcpInboundEvent::SubagentEvent { .. } => {}
+        | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1312,6 +1314,8 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }

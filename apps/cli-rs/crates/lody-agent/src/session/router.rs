@@ -487,6 +487,16 @@ pub(crate) fn route_session_update(
                 });
             }
             ParsedSessionUpdate::UsageUpdate { payload } => {
+                if let (Some(size), Some(used)) = (
+                    payload.get("size").and_then(Value::as_f64),
+                    payload.get("used").and_then(Value::as_f64),
+                ) && size.is_finite()
+                    && used.is_finite()
+                    && size >= 0.0
+                    && used >= 0.0
+                {
+                    events.push(AcpInboundEvent::ContextWindowUsageUpdated { size, used });
+                }
                 obs.latest_usage = Some(payload);
                 lody_telemetry::tracing::debug!(
                     acp_session_id = %session_id,

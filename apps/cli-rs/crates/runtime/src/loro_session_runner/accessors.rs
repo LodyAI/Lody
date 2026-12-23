@@ -412,6 +412,98 @@ impl LoroSessionRunner {
                 self.apply_subagent_events_batch(workspace_id, session_id, is_roost, ready, now_ms);
                 true
             }
+            AcpInboundEvent::ContextWindowUsageUpdated { size, used } => {
+                if let Some(snapshot) = self.usage.enqueue_context_window_usage(
+                    workspace_id,
+                    session_id,
+                    *size,
+                    *used,
+                    now_ms,
+                ) {
+                    let usage = Arc::clone(&self.usage);
+                    let dp = Arc::clone(&self.data_plane);
+                    let ps = Arc::clone(&self.push_sink);
+                    let ws = workspace_id.clone();
+                    let sid = session_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        usage.persist_context_window_usage(&dp, &ps, &ws, &sid, &snapshot);
+                    });
+                }
+                true
+            }
+            AcpInboundEvent::SessionUsageUpdated { payload } => {
+                let (active_aid, acp_sid, is_roost) = {
+                    let target = self
+                        .existing_targets(workspace_id, session_id)
+                        .into_iter()
+                        .next();
+                    match target {
+                        Some((_, slot)) => {
+                            let guard = slot.lock();
+                            (
+                                guard.active_assistant_id.clone(),
+                                guard
+                                    .warm
+                                    .as_ref()
+                                    .map(|w| w.port.acp_session_id().to_owned())
+                                    .unwrap_or_default(),
+                                guard.is_roost,
+                            )
+                        }
+                        None => (None, String::new(), false),
+                    }
+                };
+                let is_idle_update = active_aid.is_none();
+                if let Some(aid) = active_aid {
+                    self.usage
+                        .record_active_assistant(workspace_id, session_id, &aid);
+                    self.usage
+                        .record_turn_delta(workspace_id, session_id, &aid, payload);
+                } else if let Some(last_aid) =
+                    self.usage.last_assistant_id(workspace_id, session_id)
+                    && self
+                        .usage
+                        .record_turn_delta(workspace_id, session_id, &last_aid, payload)
+                {
+                    let usage = Arc::clone(&self.usage);
+                    let dp = Arc::clone(&self.data_plane);
+                    let ps = Arc::clone(&self.push_sink);
+                    let ws = workspace_id.clone();
+                    let sid = session_id.to_owned();
+                    tokio::task::spawn_blocking(move || {
+                        usage.flush_turn_tokens(&dp, &ps, &ws, &sid, is_roost, Some(&last_aid));
+                    });
+                }
+                let usage = Arc::clone(&self.usage);
+                let usage_track = Arc::clone(&self.usage);
+                let dp = Arc::clone(&self.data_plane);
+                let engine = Arc::clone(&self.deps.engine);
+                let backend = self.deps.backend.clone();
+                let machine_id = self.deps.machine_id.0.clone();
+                let ws = workspace_id.clone();
+                let ws_track = workspace_id.clone();
+                let sid = session_id.to_owned();
+                let sid_track = session_id.to_owned();
+                let payload = payload.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    if let Some(key) = usage.stage_cloud_usage_update(
+                        &dp,
+                        &engine,
+                        backend.as_ref(),
+                        &machine_id,
+                        &ws,
+                        &sid,
+                        &acp_sid,
+                        is_roost,
+                        &payload,
+                    ) && is_idle_update
+                    {
+                        usage.spawn_cloud_flush_key(backend.as_ref(), &ws, &sid, key);
+                    }
+                });
+                usage_track.track_staging(&ws_track, &sid_track, handle);
+                true
+            }
             _ => false,
         }
     }

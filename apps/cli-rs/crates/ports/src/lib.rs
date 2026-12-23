@@ -45,8 +45,9 @@ pub use backend::{
     CloudScheduleAlarmUpsertRequest, CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck,
     ControlPlanePort, E2eeControlPort, EntitlementPort, EntitlementStatus, IceServerConfig,
     IrohRelaySet, MachineAccessCheck, MachineAccessDecision, PullRequestAssociation,
-    ScmProviderKind, ScmProviderPort, ScmRepoCredential, StreamsSyncToken, TunnelProviderPort,
-    WellKnownDiscoveryDocument, derive_recovery_service_locator,
+    ScmProviderKind, ScmProviderPort, ScmRepoCredential, SessionUsageReport, StreamsSyncToken,
+    TunnelProviderPort, UsageReportingPort, WellKnownDiscoveryDocument,
+    derive_recovery_service_locator,
 };
 pub use code_collab::{
     CODE_COLLAB_DIFF_MANIFEST_PATHS, CODE_COLLAB_DIFF_MAX_RAW_BYTES, CODE_COLLAB_DIFF_PAGE_BYTES,

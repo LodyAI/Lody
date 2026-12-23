@@ -1,3 +1,6 @@
+#[path = "session_loro/token_usage.rs"]
+mod token_usage;
+
 use crate::hub::{LoroEngineHub, map_v2_err, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -1228,6 +1231,28 @@ fn mutate_roost_session_entries_locked(
             )?;
             Ok(None)
         }
+        LoroSessionDocMutation::AddAssistantTokenUsage { assistant_id, add } => {
+            let _updated = roost_update_entry_by_id_locked(
+                hub,
+                workspace_id,
+                session_id,
+                assistant_id,
+                |found| {
+                    let Some(obj) = found.as_object_mut() else {
+                        return false;
+                    };
+                    let Some(next) =
+                        token_usage::add_session_turn_token_usage(obj.get("tokenUsage"), add)
+                    else {
+                        return false;
+                    };
+                    obj.insert("tokenUsage".to_string(), next);
+                    true
+                },
+                doc_guard,
+            )?;
+            Ok(None)
+        }
         LoroSessionDocMutation::ApplySubagentEvent {
             assistant_id,
             event,
@@ -1827,6 +1852,19 @@ pub(crate) fn mutate_loro_session_doc(
                         json_to_loro_value(&Value::Array(plan_entries.clone())),
                     )
                     .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+            }
+        }
+        LoroSessionDocMutation::AddAssistantTokenUsage { assistant_id, add } => {
+            if let Some(map) = find_history_entry_map(&history, assistant_id) {
+                let existing = map
+                    .get("tokenUsage")
+                    .map(|val| loro_to_json(&val.get_deep_value()));
+                if let Some(next) =
+                    token_usage::add_session_turn_token_usage(existing.as_ref(), add)
+                {
+                    map.insert("tokenUsage", json_to_loro_value(&next))
+                        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
+                }
             }
         }
         LoroSessionDocMutation::ApplySubagentEvent {

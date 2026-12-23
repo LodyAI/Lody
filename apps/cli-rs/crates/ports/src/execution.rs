@@ -683,6 +683,13 @@ pub enum AcpInboundEvent {
     SubagentEvent {
         event: Value,
     },
+    ContextWindowUsageUpdated {
+        size: f64,
+        used: f64,
+    },
+    SessionUsageUpdated {
+        payload: Value,
+    },
     PromptFinished {
         stop_reason: String,
     },

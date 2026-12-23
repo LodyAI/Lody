@@ -70,6 +70,7 @@ mod session_gc;
 mod session_gc_tests;
 mod session_goal;
 mod session_history_sink;
+mod session_usage;
 pub mod sorbet_bridge;
 mod sorbet_rpc;
 mod startup_supervisors;

@@ -21,7 +21,8 @@ use lody_ports::{
     CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck, ControlPlanePort, EntitlementPort,
     EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision,
     MachineId, PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
-    ScmProviderKind, ScmRepoCredential, SessionId, StreamsSyncToken, UserId, WorkspaceId,
+    ScmProviderKind, ScmRepoCredential, SessionId, SessionUsageReport, StreamsSyncToken,
+    UsageReportingPort, UserId, WorkspaceId,
 };
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -1610,6 +1611,60 @@ impl EntitlementPort for ControlBackendPortAdapter {
     }
 }
 
+impl UsageReportingPort for ControlBackendPortAdapter {
+    fn upsert_session_usage(&self, report: &SessionUsageReport) -> PortResult<bool> {
+        let Some(convex_backend) = self.convex_backend.as_ref() else {
+            return Err(PortError::capability_unavailable(
+                "usage.upsertSessionUsageFromCli",
+            ));
+        };
+        let mut args = json!({
+            "workspaceId": report.workspace_id,
+            "sessionId": report.session_id,
+            "acpSessionId": report.acp_session_id,
+            "userId": report.user_id,
+            "machineId": report.machine_id,
+            "cliType": report.cli_type,
+            "usage": report.usage,
+            "modelUsage": report.model_usage,
+        });
+        let path = "usage:upsertSessionUsageFromCli";
+        let convex = convex_backend.current_convex();
+        let val = Self::run_sync(async {
+            if let Some(provider) = &convex_backend.auth_provider {
+                let url = convex_backend
+                    .profile
+                    .control_api_url()?
+                    .convex_rpc_url("mutation")?;
+                let (http, url, args) = (convex.http_client(), &url, &args);
+                with_convex_auth_retry(provider.as_ref(), |bearer| async move {
+                    let token =
+                        bearer.ok_or_else(|| PortError::auth_revoked("missing account token"))?;
+                    tokio::time::timeout(
+                        Duration::from_secs(10),
+                        post_convex_rpc(http, url, path, args, Some(&token)),
+                    )
+                    .await
+                    .map_err(|_| {
+                        PortError::new(PortErrorKind::Timeout, "usage mutation timed out")
+                    })?
+                })
+                .await
+            } else {
+                let token = convex_backend.require_token()?;
+                args["cliToken"] = Value::String(token);
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    convex.call_convex("mutation", path, args),
+                )
+                .await
+                .map_err(|_| PortError::new(PortErrorKind::Timeout, "usage mutation timed out"))?
+            }
+        })?;
+        Ok(val.get("success").and_then(Value::as_bool).unwrap_or(false))
+    }
+}
+
 impl BackendPort for ControlBackendPortAdapter {
     fn authorize_github_checkout(
         &self,
@@ -1673,6 +1728,12 @@ impl BackendPort for ControlBackendPortAdapter {
         self.control
             .notifications()
             .map(|_| self as &dyn lody_ports::CloudNotificationPort)
+    }
+
+    fn usage_reporting(&self) -> Option<&dyn UsageReportingPort> {
+        self.convex_backend
+            .as_ref()
+            .map(|_| self as &dyn UsageReportingPort)
     }
 }
 

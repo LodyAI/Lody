@@ -129,6 +129,7 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) gc_state: Arc<crate::session_gc::SessionGcState>,
     pub(crate) remote_sync: Arc<RwLock<Option<Arc<dyn lody_ports::RemoteSyncHandle>>>>,
     pub(crate) notifications: Arc<crate::notifications::NotificationDispatcher>,
+    pub(crate) usage: Arc<crate::session_usage::SessionUsageCoordinator>,
     pub(crate) shutdown_token: CancellationToken,
 }
 
@@ -209,6 +210,7 @@ impl LoroSessionRunner {
             gc_state: Arc::new(crate::session_gc::SessionGcState::new()),
             remote_sync,
             notifications,
+            usage: Arc::new(crate::session_usage::SessionUsageCoordinator::new()),
             shutdown_token,
         }
     }
@@ -2150,6 +2152,17 @@ impl LoroSessionRunner {
                     _ = flush_ticker.tick() => {
                         self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf).await;
                         self.flush_subagent_batch(workspace_id, session_id);
+                        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        if let Some(snapshot) = self.usage.take_due_context_window(workspace_id, session_id, now_ms) {
+                            let usage = Arc::clone(&self.usage);
+                            let dp = Arc::clone(&self.data_plane);
+                            let ps = Arc::clone(&self.push_sink);
+                            let ws = workspace_id.clone();
+                            let sid = session_id.to_owned();
+                            tokio::task::spawn_blocking(move || {
+                                usage.persist_context_window_usage(&dp, &ps, &ws, &sid, &snapshot);
+                            });
+                        }
                     }
                     _ = cancel_wake.notified() => {}
                     _ = &mut sleep_fut => {
@@ -2354,7 +2367,21 @@ impl LoroSessionRunner {
             self.flush_text_thought(sink, turn_id, assistant_id, &mut thought_buf, &mut text_buf)
                 .await;
 
+            self.usage
+                .record_active_assistant(workspace_id, session_id, assistant_id);
             self.flush_subagent_batch(workspace_id, session_id);
+            let is_roost_for_usage = slot.lock().is_roost;
+            self.usage
+                .flush_session(
+                    &self.data_plane,
+                    &self.push_sink,
+                    self.deps.backend.as_ref(),
+                    &self.deps.clock,
+                    workspace_id,
+                    session_id,
+                    is_roost_for_usage,
+                )
+                .await;
             match loop_exit {
                 LoroTurnLoopExit::Shutdown | LoroTurnLoopExit::Archived => {
                     break 'turn_exec;

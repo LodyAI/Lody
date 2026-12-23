@@ -1122,6 +1122,10 @@ fn run_stdout_reader_with_limit<R: BufRead>(
 
         match normalized_method {
             "session/update" => handle_session_update(rpc, &params),
+            "lody/session/usage_update" => {
+                rpc.sink
+                    .on_acp_event(AcpInboundEvent::SessionUsageUpdated { payload: params });
+            }
             "lody/session/activity_update" => {
                 let maybe_activity = {
                     let st = rpc.state.lock();
