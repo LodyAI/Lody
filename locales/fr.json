@@ -3526,9 +3526,12 @@
   "sessions.browser.connectingNetwork": "Établissement de la connexion réseau",
   "sessions.browser.creatingTunnel": "Établissement d’une connexion d’aperçu sécurisée…",
   "sessions.browser.tunnelDisclosure": "Le contenu de la page transite en clair par le service de tunnel ; cet aperçu n’est pas chiffré de bout en bout.",
-  "sessions.browser.emptyNoCandidate": "Aucune adresse d’aperçu signalée pour le moment. Saisissez une URL ci-dessus ou demandez à l’agent de signaler son serveur de développement.",
+  "sessions.browser.emptyTitle": "Ouvrir un aperçu",
+  "sessions.browser.emptyAddressLabel": "URL d’aperçu",
+  "sessions.browser.emptyAddressPlaceholder": "http://localhost:3000",
+  "sessions.browser.emptyNoCandidate": "Saisissez une URL pour ouvrir un aperçu ou demandez à l’agent de signaler son serveur de développement.",
   "sessions.browser.emptyWithCandidate": "Appuyez sur Entrée pour ouvrir {{url}}",
-  "sessions.browser.emptyWithCandidateMobile": "Ouvrez {{url}} depuis la barre d’adresse",
+  "sessions.browser.emptyWithCandidateMobile": "Touchez Ouvrir pour prévisualiser {{url}}",
   "sessions.browser.errors.annotationRuntimeMissing": "La page s’est chargée, mais l’environnement d’annotation n’est pas devenu prêt.",
   "sessions.browser.errors.pagePrivateNetworkBlocked": "La page a demandé à ouvrir une adresse de réseau privé. Vous seul pouvez en saisir une depuis la barre d’adresse.",
   "sessions.browser.errors.desktopOnly": "Seule l’application de bureau peut naviguer vers des URL arbitraires.",
@@ -9596,5 +9599,9 @@
   "prs.toast.archivedSessions": "{{count}} conversation(s) liée(s) archivée(s)",
   "prs.toast.archiveFailed": "Échec de l’archivage des conversations",
   "sidebar.repo.viewPullRequests": "Voir les Pull Requests",
-  "prs.row.openLinkedSession": "Ouvrir la conversation"
+  "prs.row.openLinkedSession": "Ouvrir la conversation",
+  "commands.palette.recentSessions": "Discussions récentes",
+  "commands.palette.emptyTitle": "Aucun résultat",
+  "commands.palette.emptyForQuery": "Aucune commande ni discussion ne correspond à « {{query}} ».",
+  "commands.palette.clearSearch": "Effacer la recherche"
 }

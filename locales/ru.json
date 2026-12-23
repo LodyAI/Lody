@@ -3528,9 +3528,12 @@
   "sessions.browser.connectingNetwork": "Установка сетевого подключения",
   "sessions.browser.creatingTunnel": "Установка защищённого соединения для предпросмотра…",
   "sessions.browser.tunnelDisclosure": "Содержимое страницы передаётся через туннельный сервис в открытом виде; этот предпросмотр не защищён сквозным шифрованием (E2EE).",
-  "sessions.browser.emptyNoCandidate": "Адрес предпросмотра пока не передан. Введите URL выше или попросите агента сообщить адрес его dev-сервера.",
+  "sessions.browser.emptyTitle": "Открыть предпросмотр",
+  "sessions.browser.emptyAddressLabel": "URL предпросмотра",
+  "sessions.browser.emptyAddressPlaceholder": "http://localhost:3000",
+  "sessions.browser.emptyNoCandidate": "Введите URL для предпросмотра или попросите агента сообщить адрес его dev-сервера.",
   "sessions.browser.emptyWithCandidate": "Нажмите Enter, чтобы открыть {{url}}",
-  "sessions.browser.emptyWithCandidateMobile": "Откройте {{url}} из адресной строки",
+  "sessions.browser.emptyWithCandidateMobile": "Нажмите «Открыть» для предпросмотра {{url}}",
   "sessions.browser.errors.annotationRuntimeMissing": "Страница загрузилась, но среда выполнения аннотаций не готова.",
   "sessions.browser.errors.pagePrivateNetworkBlocked": "Страница запросила открытие адреса в частной сети. Ввести его можете только вы — в адресной строке.",
   "sessions.browser.errors.desktopOnly": "Просмотр произвольных URL доступен только в десктопном приложении.",
@@ -9740,5 +9743,9 @@
   "prs.toast.archivedSessions": "Архивировано связанных диалогов: {{count}}",
   "prs.toast.archiveFailed": "Не удалось архивировать диалоги",
   "sidebar.repo.viewPullRequests": "Открыть Pull Requests",
-  "prs.row.openLinkedSession": "Открыть диалог"
+  "prs.row.openLinkedSession": "Открыть диалог",
+  "commands.palette.recentSessions": "Недавние чаты",
+  "commands.palette.emptyTitle": "Ничего не найдено",
+  "commands.palette.emptyForQuery": "Нет команд или чатов по запросу «{{query}}».",
+  "commands.palette.clearSearch": "Очистить поиск"
 }

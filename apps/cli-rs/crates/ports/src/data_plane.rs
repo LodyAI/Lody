@@ -263,6 +263,15 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<QueuedDraftItem>>;
+    fn is_message_queue_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(self
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| meta.queue_paused))
+    }
     fn set_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,
@@ -1694,6 +1703,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
         self.control_machine_agents(workspace_id, operation)
     }
 
+    /// Runs one-time private Agent store migration when a workspace opens so
+    /// existing plain builtin Agents remain launchable without waiting for the
+    /// first `machine/agent-config` RPC.
+    fn ensure_machine_agent_store_migrated(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
     /// Preparation may read a queued configuration. Session launch must not.
     fn read_provider_config(
         &self,
@@ -1721,6 +1737,14 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _machine_id: &str,
     ) -> PortResult<Option<Vec<Value>>> {
         Ok(None)
+    }
+
+    fn read_private_machine_provider_setup_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
     }
 
     /// Reads `agentConfig` entries staged in an unmigrated (`version == 1 && !migrated`)

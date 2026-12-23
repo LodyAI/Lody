@@ -1178,14 +1178,14 @@ impl LoroSessionRunner {
                 break;
             }
 
-            let next_turn = if selected_pending.is_some() {
-                selected_pending
+            let (next_turn, from_history) = if let Some(turn) = selected_pending {
+                (Some(turn), true)
             } else {
                 match self
                     .take_next_rpc_pending_turn(&workspace_id, &session_id)
                     .await
                 {
-                    Ok(turn) => turn,
+                    Ok(turn) => (turn, false),
                     Err(err) => {
                         lody_telemetry::tracing::warn!(error = %err, "RPC history check failed");
                         break;
@@ -1196,6 +1196,16 @@ impl LoroSessionRunner {
             if let Some(turn) = next_turn {
                 if self.shutdown_token.is_cancelled() {
                     break;
+                }
+                if from_history
+                    && let Ok(Some(entry)) = self.data_plane.read_loro_session_history_entry(
+                        &workspace_id,
+                        &session_id,
+                        &turn.turn_id,
+                    )
+                    && crate::loro_cancel::is_human_history_entry(&entry)
+                {
+                    self.unpause_session_inbox(&workspace_id, &session_id);
                 }
                 wake_guard.ran_any_turn = true;
                 self.execute_turn(&workspace_id, &session_id, &meta, turn, &slot)
@@ -1430,12 +1440,9 @@ impl LoroSessionRunner {
                 return;
             }
         };
-        let (mut cfg, cwd, fingerprint, gitlab_config_entries) = (
-            prepared.cfg,
-            prepared.cwd,
-            prepared.fingerprint,
-            prepared.gitlab_config_entries,
-        );
+        let (mut cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
+        let (managed_profile, gitlab_config_entries) =
+            (prepared.managed_profile, prepared.gitlab_config_entries);
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
@@ -1666,6 +1673,7 @@ impl LoroSessionRunner {
             &turn_id,
             &assistant_id,
             &cfg,
+            managed_profile.as_ref(),
             switching_agent,
             handover.as_ref(),
             &cwd,
@@ -1702,6 +1710,7 @@ impl LoroSessionRunner {
         turn_id: &str,
         assistant_id: &str,
         cfg: &AgentConfigRecord,
+        managed_profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
         switching_agent: bool,
         handover: Option<&AgentSwitchHandoverPlan>,
         cwd: &Path,
@@ -1752,6 +1761,7 @@ impl LoroSessionRunner {
                                 workspace_id: workspace_id.clone(),
                                 session_id: session_id.to_string(),
                                 cfg: cfg.clone(),
+                                managed_profile: managed_profile.cloned(),
                                 meta: meta.clone(),
                                 turn_id: turn_id.to_string(),
                                 switching_agent,

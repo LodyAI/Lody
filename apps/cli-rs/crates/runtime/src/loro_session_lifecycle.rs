@@ -317,6 +317,13 @@ pub(crate) async fn promote_first_queued_loro(
             let mut guard = slot.lock();
             guard.queued_inputs = guard.queued_inputs.saturating_sub(1);
         }
+        if let Ok(Some(entry)) =
+            data_plane.read_loro_session_history_entry(workspace_id, session_id, &promoted_id)
+            && crate::loro_cancel::is_human_history_entry(&entry)
+        {
+            slot.lock().state.inbox.paused = false;
+            crate::loro_cancel::clear_pause_inbox_and_mq(deps, workspace_id, session_id);
+        }
         if is_roost && let Some(cb) = roost_mutated.read().clone() {
             cb(workspace_id, session_id);
         }
