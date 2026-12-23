@@ -406,6 +406,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionHistoryIncremental": 2,
         "sessionHistorySubscription": 1,
         "sessionCancelPolicy": 1,
+        "operationInbox": 2,
         "projectFolderSelection": 1,
         "projectFileRoots": 1,
         "projectRepositoryMembers": 1,
