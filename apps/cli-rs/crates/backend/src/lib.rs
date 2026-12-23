@@ -20,6 +20,7 @@ pub mod identity_restore;
 pub mod loro_streams;
 mod notifications;
 pub mod roost_transport;
+pub mod server_clock;
 pub mod sync_fsm;
 
 pub use cloud_attachments::{

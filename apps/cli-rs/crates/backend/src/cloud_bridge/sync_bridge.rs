@@ -265,6 +265,31 @@ impl CloudSyncBridge {
         &self.auth_base_url
     }
 
+    /// Spawns a non-blocking background server-clock calibration loop against
+    /// `{api_base_url}/api/time` updating [`lody_ports::ServerClockCalibration::global`].
+    pub fn spawn_server_clock_sync(
+        &self,
+        handle: &tokio::runtime::Handle,
+        clock: Arc<dyn lody_ports::ClockPort>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        let cfg = self.cfg.read().clone();
+        let Ok(http) = crate::convex_client::build_async_http_client(
+            &cfg.network,
+            Some(std::time::Duration::from_secs(5)),
+        ) else {
+            return;
+        };
+        crate::server_clock::spawn_server_clock_sync(
+            handle,
+            http,
+            self.api_base_url.clone(),
+            clock,
+            lody_ports::ServerClockCalibration::global(),
+            cancel,
+        );
+    }
+
     /// Builds a [`crate::cloud_attachments::CloudAttachmentClient`] sharing this bridge's live
     /// reloaded cloud credentials.
     pub fn attachment_client(&self) -> PortResult<crate::cloud_attachments::CloudAttachmentClient> {
@@ -490,6 +515,9 @@ impl RemoteSyncBridge for CloudSyncBridge {
         rt.spawn(async move {
             refresh_coord.refresh_catalog_loop().await;
         });
+        let clock_sync_clock = Arc::clone(&coordinator.ctx.clock);
+        let clock_sync_cancel = root_cancel.clone();
+        self.spawn_server_clock_sync(&rt, clock_sync_clock, clock_sync_cancel);
         Ok(Arc::new(CloudSyncHandle {
             coordinator,
             root_cancel,

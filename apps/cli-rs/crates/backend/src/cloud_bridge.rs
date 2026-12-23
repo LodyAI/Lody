@@ -2194,7 +2194,7 @@ impl CloudCoordinator {
                 workspace_id
             )?
         );
-        let now_ms = self.ctx.clock.now_epoch_ms().as_u64();
+        let now_ms = self.ctx.clock.now_server_epoch_ms().as_u64();
         // Encrypted workspace presence permits only kind, machineId, instanceId and updatedAt.
         let resources = match mode {
             WorkspaceStreamMode::Plaintext => self.machine_resources().await,
@@ -2511,7 +2511,7 @@ impl CloudCoordinator {
                 let token_expires_at_ms = self
                     .ctx
                     .clock
-                    .now_epoch_ms()
+                    .now_server_epoch_ms()
                     .as_u64()
                     .saturating_add(expires_in_secs.saturating_mul(1_000));
                 let reg_verdict = match self
