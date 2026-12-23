@@ -202,11 +202,14 @@ impl ActiveWorker {
     }
 }
 
+pub(crate) type WorkflowProviderRevokeHook = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct PluginWorkerSupervisor {
     active: Mutex<Option<ActiveWorker>>,
     next_id: AtomicU64,
     script_override: Mutex<Option<(PathBuf, PathBuf)>>,
+    provider_revoke_hook: RwLock<Option<WorkflowProviderRevokeHook>>,
 }
 
 impl Drop for PluginWorkerSupervisor {
@@ -300,6 +303,10 @@ impl PluginWorkerSupervisor {
     #[cfg(test)]
     pub(crate) fn set_worker_override_for_test(&self, node: PathBuf, script: PathBuf) {
         *self.script_override.lock() = Some((node, script));
+    }
+
+    pub(crate) fn set_workflow_provider_revoke_hook(&self, hook: WorkflowProviderRevokeHook) {
+        *self.provider_revoke_hook.write() = Some(hook);
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -441,6 +448,7 @@ impl PluginWorkerSupervisor {
         let stdin_reader = Arc::clone(&stdin_slot);
         let alive_reader = Arc::clone(&alive);
         let dp_reader = ctx.resolve_data_plane();
+        let revoke_reader = self.provider_revoke_hook.read().clone();
         let reader = std::thread::spawn(move || {
             let mut lines = BufReader::new(output).lines();
             while let Some(Ok(line)) = lines.next() {
@@ -455,17 +463,37 @@ impl PluginWorkerSupervisor {
                     let req_id = val.get("id").and_then(Value::as_str).unwrap_or("");
                     let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                     let params = val.get("params").unwrap_or(&Value::Null);
-                    let reply = match handle_host_rpc_request(dp_reader.as_ref(), method, params) {
-                        Ok(result) => json!({
+                    let reply = if method == "workflow-provider-revoke" {
+                        let lease_id = params.get("leaseId").and_then(Value::as_str).unwrap_or("");
+                        let workspace_id = params
+                            .get("workspaceId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let session_id = params
+                            .get("sessionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if let Some(ref hook) = revoke_reader {
+                            hook(lease_id, workspace_id, session_id);
+                        }
+                        json!({
                             "type": "host-rpc-response",
                             "id": req_id,
-                            "result": result,
-                        }),
-                        Err(err) => json!({
-                            "type": "host-rpc-response",
-                            "id": req_id,
-                            "error": err,
-                        }),
+                            "result": { "revoked": true },
+                        })
+                    } else {
+                        match handle_host_rpc_request(dp_reader.as_ref(), method, params) {
+                            Ok(result) => json!({
+                                "type": "host-rpc-response",
+                                "id": req_id,
+                                "result": result,
+                            }),
+                            Err(err) => json!({
+                                "type": "host-rpc-response",
+                                "id": req_id,
+                                "error": err,
+                            }),
+                        }
                     };
                     if let Some(stdin) = stdin_reader.lock().as_mut() {
                         drop(writeln!(stdin, "{reply}"));

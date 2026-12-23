@@ -95,6 +95,14 @@ pub(crate) type PluginMcpResolveCallback = Arc<
         + Sync,
 >;
 pub(crate) type PluginMcpReleaseCallback = Arc<dyn Fn(&WorkspaceId, &str, bool) + Send + Sync>;
+pub(crate) type WorkflowProviderAcquireCallback = Arc<
+    dyn Fn(
+            crate::plugin_workflow_provider::WorkflowProviderAcquireRequest,
+        ) -> PortResult<crate::plugin_workflow_provider::WorkflowProviderLease>
+        + Send
+        + Sync,
+>;
+pub(crate) type WorkflowProviderReleaseCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
@@ -109,6 +117,9 @@ pub(crate) struct LoroSessionRunner {
     interaction_resolved: Arc<RwLock<Option<InteractionResolvedCallback>>>,
     plugin_mcp_resolve: Arc<RwLock<Option<PluginMcpResolveCallback>>>,
     plugin_mcp_release: Arc<RwLock<Option<PluginMcpReleaseCallback>>>,
+    workflow_provider_acquire: Arc<RwLock<Option<WorkflowProviderAcquireCallback>>>,
+    workflow_provider_release: Arc<RwLock<Option<WorkflowProviderReleaseCallback>>>,
+    workflow_provider_leases: Arc<Mutex<BTreeMap<(String, String), String>>>,
     pub(crate) host_instance: Arc<RwLock<Option<String>>>,
     pub(crate) lifecycle_tracker: Arc<Mutex<crate::session_cleanup::SessionLifecycleTracker>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -199,6 +210,9 @@ impl LoroSessionRunner {
             interaction_resolved: Arc::new(RwLock::new(None)),
             plugin_mcp_resolve: Arc::new(RwLock::new(None)),
             plugin_mcp_release: Arc::new(RwLock::new(None)),
+            workflow_provider_acquire: Arc::new(RwLock::new(None)),
+            workflow_provider_release: Arc::new(RwLock::new(None)),
+            workflow_provider_leases: Arc::new(Mutex::new(BTreeMap::new())),
             host_instance: Arc::new(RwLock::new(None)),
             lifecycle_tracker: Arc::new(Mutex::new(
                 crate::session_cleanup::SessionLifecycleTracker::default(),
@@ -1447,6 +1461,17 @@ impl LoroSessionRunner {
             return;
         }
         let workspace_encrypted = self.is_workspace_encrypted(workspace_id);
+        let workflow_provider_acquire = self.workflow_provider_acquire.read().clone();
+        let agent_role_id_for_provider = self
+            .data_plane
+            .read_session_meta_fields_map(workspace_id, session_id)
+            .ok()
+            .flatten()
+            .and_then(|m| {
+                m.get("agentRoleId")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            });
         let prepared = match prepare_loro_turn_start(
             &self.deps,
             &self.data_plane,
@@ -1461,6 +1486,8 @@ impl LoroSessionRunner {
             &sink,
             slot,
             &self.shutdown_token,
+            workflow_provider_acquire.as_ref(),
+            agent_role_id_for_provider.as_deref(),
         )
         .await
         {
@@ -1477,6 +1504,9 @@ impl LoroSessionRunner {
                 return;
             }
         };
+        if let Some(lease_id) = prepared.workflow_provider_lease_id {
+            self.record_workflow_provider_lease(workspace_id, session_id, lease_id);
+        }
         let (mut cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
         let (managed_profile, gitlab_config_entries) =
             (prepared.managed_profile, prepared.gitlab_config_entries);

@@ -63,6 +63,7 @@ mod notifications;
 mod plugin_mcp;
 mod plugin_session_events;
 mod plugin_worker;
+mod plugin_workflow_provider;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;

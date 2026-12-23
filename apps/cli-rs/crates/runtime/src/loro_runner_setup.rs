@@ -165,6 +165,57 @@ impl DaemonRuntime {
                 }
             }),
         );
+        let wp_worker = Arc::downgrade(&self.plugin_worker);
+        let wp_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
+        let wp_e2ee = Arc::clone(&self.e2ee_gateway);
+        let wp_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
+        let wp_worker_rel = Arc::downgrade(&self.plugin_worker);
+        let wp_ctx_rel = wp_ctx.clone();
+        runner.set_workflow_provider_callbacks(
+            Arc::new(move |req| {
+                let Some(worker) = wp_worker.upgrade() else {
+                    return Err(lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::Unavailable,
+                        "Workflow provider unavailable",
+                    ));
+                };
+                crate::plugin_workflow_provider::resolve_workflow_provider_for_runner_turn(
+                    &worker,
+                    &wp_ctx,
+                    &wp_e2ee,
+                    &wp_enc_roots,
+                    &req,
+                )
+            }),
+            Arc::new(move |lease_id| {
+                let Some(worker) = wp_worker_rel.upgrade() else {
+                    return;
+                };
+                let ctx = wp_ctx_rel.clone();
+                let lid = lease_id.to_owned();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || {
+                        worker.release_workflow_provider(&ctx, &lid);
+                    }));
+                } else {
+                    worker.release_workflow_provider(&ctx, &lid);
+                }
+            }),
+        );
+        let runner_for_revoke = runner.clone();
+        let mut revoke_tokio_handle = None;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            revoke_tokio_handle = Some(handle);
+        }
+        self.plugin_worker
+            .set_workflow_provider_revoke_hook(Arc::new(move |lease_id, ws_id, sid| {
+                runner_for_revoke.revoke_workflow_provider_lease(
+                    lease_id,
+                    &lody_ports::WorkspaceId(ws_id.to_owned()),
+                    sid,
+                    revoke_tokio_handle.as_ref(),
+                );
+            }));
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,

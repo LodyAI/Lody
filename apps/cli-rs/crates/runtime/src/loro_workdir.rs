@@ -925,6 +925,7 @@ fn arm_setup_cancel(
 pub(crate) struct PreparedLoroTurnStart {
     pub cfg: AgentConfigRecord,
     pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
+    pub workflow_provider_lease_id: Option<String>,
     pub cwd: PathBuf,
     pub fingerprint: String,
     pub gitlab_config_entries: Vec<(String, String)>,
@@ -945,32 +946,109 @@ pub(crate) async fn prepare_loro_turn_start(
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
     shutdown: &CancellationToken,
+    workflow_provider_acquire: Option<&crate::loro_session_runner::WorkflowProviderAcquireCallback>,
+    agent_role_id: Option<&str>,
 ) -> Result<PreparedLoroTurnStart, String> {
     if matches!(turn.status.as_str(), "pending" | "") {
         sink.mark_turn_seen(turn_id).await;
     }
-    let (cfg, managed_profile) = match resolve_loro_turn_config_with_profile(
-        data_plane,
-        data_dir,
-        &deps.machine_id.0,
-        workspace_id,
-        meta,
-        turn,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(error) => {
-            fail_loro_agent_config_resolution(
-                sink,
-                &deps.clock,
-                slot,
-                turn_id,
-                assistant_id,
-                &error,
-            )
-            .await;
-            return Err("Failed to prepare agent config or working directory".to_string());
+    let explicit_config_id =
+        crate::session_history_sink::resolve_explicit_turn_agent_config_id(turn, meta);
+    let is_plugin_provider = crate::plugin_workflow_provider::is_plugin_workflow_provider_request(
+        explicit_config_id.as_deref(),
+        agent_role_id,
+    );
+    let (cfg, managed_profile, workflow_provider_lease_id) = if is_plugin_provider {
+        let Some(acquire_cb) = workflow_provider_acquire.cloned() else {
+            let err = PortError::new(
+                lody_ports::PortErrorKind::Unavailable,
+                "Workflow provider unavailable",
+            );
+            fail_loro_agent_config_resolution(sink, &deps.clock, slot, turn_id, assistant_id, &err)
+                .await;
+            return Err("Workflow provider unavailable".to_string());
+        };
+        let requested_cli_type = turn
+            .cli_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&meta.cli_type)
+            .to_string();
+        let requested_agent_type = turn
+            .agent_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&meta.agent_type)
+            .to_string();
+        let req = crate::plugin_workflow_provider::WorkflowProviderAcquireRequest {
+            workspace_id: workspace_id.clone(),
+            machine_id: deps.machine_id.0.clone(),
+            session_id: meta.session_id.clone(),
+            owner_user_id: meta.owner_user_id.clone(),
+            requester_user_id: turn
+                .user_id
+                .clone()
+                .unwrap_or_else(|| "local-host".to_string()),
+            project_id: if meta.project_kind.as_deref() == Some("local") {
+                meta.local_project_id.clone()
+            } else {
+                None
+            },
+            agent_role_id: agent_role_id.map(ToOwned::to_owned),
+            agent_config_id: explicit_config_id,
+            cli_type: requested_cli_type,
+            agent_type: requested_agent_type,
+        };
+        let lease_res = tokio::task::spawn_blocking(move || acquire_cb(req))
+            .await
+            .map_err(|err| {
+                PortError::new(
+                    lody_ports::PortErrorKind::Internal,
+                    format!("Workflow provider task failed: {err}"),
+                )
+            })
+            .and_then(|r| r);
+        match lease_res {
+            Ok(lease) => (lease.config, None, Some(lease.lease_id)),
+            Err(error) => {
+                fail_loro_agent_config_resolution(
+                    sink,
+                    &deps.clock,
+                    slot,
+                    turn_id,
+                    assistant_id,
+                    &error,
+                )
+                .await;
+                return Err(error.message);
+            }
+        }
+    } else {
+        match resolve_loro_turn_config_with_profile(
+            data_plane,
+            data_dir,
+            &deps.machine_id.0,
+            workspace_id,
+            meta,
+            turn,
+        )
+        .await
+        {
+            Ok((cfg, profile)) => (cfg, profile, None),
+            Err(error) => {
+                fail_loro_agent_config_resolution(
+                    sink,
+                    &deps.clock,
+                    slot,
+                    turn_id,
+                    assistant_id,
+                    &error,
+                )
+                .await;
+                return Err("Failed to prepare agent config or working directory".to_string());
+            }
         }
     };
     let (cwd, gitlab_config_entries) = prepare_loro_session_workdir_for_start_result(
@@ -1009,6 +1087,7 @@ pub(crate) async fn prepare_loro_turn_start(
     Ok(PreparedLoroTurnStart {
         cfg,
         managed_profile,
+        workflow_provider_lease_id,
         cwd,
         fingerprint,
         gitlab_config_entries,

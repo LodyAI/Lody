@@ -105,6 +105,7 @@ impl LoroSessionRunner {
             || {
                 self.close_session_preview(workspace_id, session_id);
                 self.release_session_plugin_mcp(workspace_id, session_id);
+                self.release_workflow_provider_lease(workspace_id, session_id);
             },
             host_instance.as_deref(),
             workspace_id,

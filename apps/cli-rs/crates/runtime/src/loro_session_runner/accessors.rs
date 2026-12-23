@@ -847,6 +847,84 @@ impl LoroSessionRunner {
         }
     }
 
+    pub(crate) fn set_workflow_provider_callbacks(
+        &self,
+        acquire: super::WorkflowProviderAcquireCallback,
+        release: super::WorkflowProviderReleaseCallback,
+    ) {
+        *self.workflow_provider_acquire.write() = Some(acquire);
+        *self.workflow_provider_release.write() = Some(release);
+    }
+
+    pub(crate) fn record_workflow_provider_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        lease_id: String,
+    ) {
+        let prev = self
+            .workflow_provider_leases
+            .lock()
+            .insert((workspace_id.0.clone(), session_id.to_owned()), lease_id);
+        if let Some(old_lease) = prev
+            && let Some(cb) = self.workflow_provider_release.read().clone()
+        {
+            cb(&old_lease);
+        }
+    }
+
+    pub(crate) fn release_workflow_provider_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
+        let lease = self
+            .workflow_provider_leases
+            .lock()
+            .remove(&(workspace_id.0.clone(), session_id.to_owned()));
+        if let Some(lease_id) = lease
+            && let Some(cb) = self.workflow_provider_release.read().clone()
+        {
+            cb(&lease_id);
+        }
+    }
+
+    /// Terminates the session's active ACP agent process when the plugin worker revokes
+    /// its workflow provider lease (e.g. plugin disabled, reloaded, or uninstalled).
+    pub(crate) fn revoke_workflow_provider_lease(
+        &self,
+        lease_id: &str,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        tokio_handle: Option<&tokio::runtime::Handle>,
+    ) {
+        let matched = {
+            let mut leases = self.workflow_provider_leases.lock();
+            let key = (workspace_id.0.clone(), session_id.to_owned());
+            match leases.get(&key) {
+                Some(current) if lease_id.is_empty() || current == lease_id => {
+                    leases.remove(&key);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !matched {
+            return;
+        }
+        let runner = self.clone();
+        let ws = workspace_id.clone();
+        let sid = session_id.to_owned();
+        let handle = tokio_handle
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
+            drop(handle.spawn(async move {
+                runner.close_session_all_resources(&ws, &sid, false).await;
+            }));
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn invoke_settlement_hook_for_test(&self, settlement: super::LoroTurnSettlement) {
         if let Some(hook) = self.settlement_hook.read().clone() {

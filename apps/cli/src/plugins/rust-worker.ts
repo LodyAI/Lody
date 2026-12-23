@@ -24,6 +24,11 @@ import {
   type BindSessionMcpFrame,
   type ReleaseSessionMcpFrame,
 } from './rust-worker-mcp';
+import {
+  createWorkflowProviderManager,
+  type AcquireWorkflowProviderFrame,
+  type ReleaseWorkflowProviderFrame,
+} from './rust-worker-provider';
 
 type MachineRpcFrame = {
   id: number;
@@ -89,6 +94,8 @@ type WorkerFrame =
   | PluginControlFrame
   | BindSessionMcpFrame
   | ReleaseSessionMcpFrame
+  | AcquireWorkflowProviderFrame
+  | ReleaseWorkflowProviderFrame
   | StopWorkspaceFrame
   | EraseIdentityPluginsFrame
   | SessionEventFrame
@@ -154,6 +161,7 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     if (resolved === plaintextBase || resolved.startsWith(plaintextBase + path.sep)) return null;
     return resolved;
   };
+  const workflowProviders = createWorkflowProviderManager(callHost);
 
   const getRuntime = (
     workspaceId: string,
@@ -508,6 +516,55 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
   };
 
+  const handleAcquireWorkflowProvider = async (frame: AcquireWorkflowProviderFrame) => {
+    if (isSafeMode() || shuttingDown) {
+      send({
+        id: frame.id,
+        ok: false,
+        code: 'unavailable',
+        error: 'Workflow provider unavailable',
+      });
+      return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+    }
+    const root =
+      encRoot ?? path.join(resolveDataDir(), 'plugins', encodeURIComponent(frame.workspaceId));
+    try {
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
+      const result = await workflowProviders.acquireProvider(runtime, root, frame);
+      send({ id: frame.id, ok: true, result });
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err && typeof err.code === 'string'
+          ? err.code
+          : 'unavailable';
+      send({
+        id: frame.id,
+        ok: false,
+        code,
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
+  const handleReleaseWorkflowProvider = (frame: ReleaseWorkflowProviderFrame) => {
+    workflowProviders.releaseProvider(frame.leaseId);
+    send({ id: frame.id, ok: true, result: { released: true } });
+  };
+
   const rl = createInterface({ input: inStream, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -560,6 +617,14 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
     if (frame.kind === 'release-session-mcp') {
       track(handleReleaseSessionMcp(frame));
+      return;
+    }
+    if (frame.kind === 'workflow-provider-acquire') {
+      track(handleAcquireWorkflowProvider(frame));
+      return;
+    }
+    if (frame.kind === 'workflow-provider-release') {
+      handleReleaseWorkflowProvider(frame);
       return;
     }
     if (frame.kind === 'stop-workspace') {

@@ -394,4 +394,54 @@ describe('createRustPluginWorker', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('rejects unknown or non-builtin workflow providers on workflow-provider-acquire', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-rust-worker-prov-'));
+    const w = startWorker({ dataDir, approve: async () => true });
+    try {
+      const nonBuiltin = await w.call({
+        id: 1,
+        kind: 'workflow-provider-acquire',
+        workspaceId: 'ws-prov',
+        machineId: 'm-1',
+        sessionId: 'sess-1',
+        userId: 'u-1',
+        machineOwner: true,
+        requesterUserId: 'u-1',
+        agentConfigId: 'plugin:missing:claude',
+        cliType: 'custom',
+        agentType: 'claude',
+      });
+      expect(nonBuiltin.ok).toBe(false);
+      expect(nonBuiltin.code).toBe('unavailable');
+
+      const missing = await w.call({
+        id: 2,
+        kind: 'workflow-provider-acquire',
+        workspaceId: 'ws-prov',
+        machineId: 'm-1',
+        sessionId: 'sess-1',
+        userId: 'u-1',
+        machineOwner: true,
+        requesterUserId: 'u-1',
+        agentConfigId: 'plugin:missing:claude',
+        cliType: 'builtin',
+        agentType: 'claude',
+      });
+      expect(missing.ok).toBe(false);
+      expect(missing.code).toBe('unavailable');
+
+      const rel = await w.call({
+        id: 3,
+        kind: 'workflow-provider-release',
+        leaseId: 'nonexistent-lease',
+      });
+      expect(rel.ok).toBe(true);
+
+      const stopRes = await w.call({ id: 4, kind: 'shutdown' });
+      expect(stopRes.ok).toBe(true);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });
