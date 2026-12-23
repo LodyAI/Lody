@@ -1,8 +1,10 @@
 import { text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
+import { useAtomValue } from 'jotai';
 import { useTranslation } from 'react-i18next';
 import { Trash2 } from 'lucide-react';
 import * as stylex from '@stylexjs/stylex';
+import { botModeFeatureEnabledAtom } from '@/atoms/settings';
 import { SettingsPageActions, SettingsPageLead } from './settings-page-header';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, ease, radius } from '@lody/ui/tokens/scales.stylex';
@@ -102,12 +104,14 @@ const ROW_MARKER = stylex.props(stylex.defaultMarker()).className;
 
 export function KeyboardShortcutsSetting() {
   const { t } = useTranslation();
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const all = useCommands();
 
   const grouped = useMemo(() => {
     const groups = new Map<CommandCategory, Command[]>();
     for (const cmd of all) {
       if (cmd.hidden) continue;
+      if (cmd.id === 'inbox.toggle' && !botModeEnabled) continue;
       const cat = cmd.category ?? 'Other';
       const list = groups.get(cat);
       if (list) list.push(cmd);
@@ -116,7 +120,7 @@ export function KeyboardShortcutsSetting() {
     return [...groups.entries()].sort(
       ([a], [b]) => CATEGORY_ORDER.indexOf(a) - CATEGORY_ORDER.indexOf(b)
     );
-  }, [all]);
+  }, [all, botModeEnabled]);
 
   const anyOverridden = useMemo(() => all.some((cmd) => commands.hasUserOverride(cmd.id)), [all]);
 

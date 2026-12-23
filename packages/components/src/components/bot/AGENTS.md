@@ -4,6 +4,7 @@
 
 ## Identity, visibility, and safety
 
+- Gate every Bot-related UI entry point behind `botModeFeatureEnabledAtom` (`developerModeEnabledAtom && botModeBetaEnabledAtom`, defaulting to `false` in `atoms/settings.ts`): sidebar entries and dialogs (`loro-app-sidebar.tsx`), Bot routes (`/bots/new`, `/bots/$botId`, `/settings/bot`, plus redirects in `settings.tsx` and `use-open-settings.ts`), `LodyMemorySection` and Lody Memory creation options (`memory-setting.tsx`), `@Bot` mentions (`useBotMentionItems` in `mention-bot-source.ts`), Bot OS completion notifications (`electron-session-completion-notifier.tsx`), and the floating Inbox host/shortcut (`WorkspaceInboxProvider`, `keyboard-shortcuts-setting.tsx`).
 - Read `currentUserId` exclusively from `useWorkspaceLocalAccountId()` (`@/lib/e2ee-account`) across `bot/` views and hooks; never mix parallel user-identity sources.
 - Map `draft_ready` to `running` via `toRequesterVisibleCollabStatus` on every requester-visible surface (`bot-collab-request-card.tsx`, `bot-task-board.tsx`) so requesters never see unpublished review drafts.
 - Gate cross-member colleague Primary Bot features (outgoing/incoming request listings, `botMentionScope="all"`, and leading `@Colleague` interception) through `isOwnPrimaryBotSession` (`bot-collab-shared.tsx`), requiring the caller's own active `primary` Bot; ordinary Sessions and non-primary Bot chats use `botMentionScope="direct"` (own Bots + workspace-shared Team Bots only).

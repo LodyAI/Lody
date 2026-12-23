@@ -10031,7 +10031,7 @@
   "sessions.messageAuthor.agent": "에이전트: {{agent}}",
   "sessions.messageAuthor.role": "역할: {{role}}",
   "settings.beta.bot": "Bot",
-  "settings.beta.botHelper": "연결된 모든 기기와 프로젝트를 아우르는 독립 개인 어시스턴트입니다. Lody Agent 활성화가 필요합니다.",
+  "settings.beta.botHelper": "연결된 모든 기기와 프로젝트를 아우르는 독립 개인 어시스턴트, Bot 메모리 및 플로팅 받은편지함입니다.",
   "settings.bot.avatarHelper": "사이드바, 상단 바 및 대화 말풍선에 원형으로 표시됩니다.",
   "settings.bot.avatarLabel": "아바타",
   "settings.bot.changeAvatar": "아바타 변경",

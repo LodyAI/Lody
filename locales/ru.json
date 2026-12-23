@@ -10171,7 +10171,7 @@
   "sessions.messageAuthor.agent": "Агент: {{agent}}",
   "sessions.messageAuthor.role": "Роль: {{role}}",
   "settings.beta.bot": "Bot",
-  "settings.beta.botHelper": "Автономный личный ассистент для всех ваших машин и проектов. Требуется включённый Lody Agent.",
+  "settings.beta.botHelper": "Автономный личный ассистент, память Bot и плавающий центр входящих для всех ваших машин и проектов.",
   "settings.bot.avatarHelper": "Отображается в круглой рамке в боковой панели, шапке и сообщениях.",
   "settings.bot.avatarLabel": "Аватар",
   "settings.bot.changeAvatar": "Сменить аватар",

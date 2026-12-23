@@ -1,4 +1,5 @@
 import * as React from 'react';
+import { useAtomValue } from 'jotai';
 import {
   listMentionableWorkspaceBots,
   type BotId,
@@ -6,6 +7,7 @@ import {
   type TextRewrite,
   type WorkspaceBot,
 } from '@lody/shared';
+import { botModeFeatureEnabledAtom } from '@/atoms/settings';
 import { resolveWorkspaceMemberDisplayName } from '@/components/bot/bot-collab-request-send';
 import {
   hydrateSlugMentionsFromText,
@@ -129,6 +131,7 @@ export function useBotMentionItems(
         readonly excludeBotId?: BotId | null;
       }
 ): BotMentionItem[] {
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const { allBots } = useWorkspaceBotsCatalog();
   const { members } = useWorkspaceMembers();
   const currentUserId = useWorkspaceLocalAccountId();
@@ -142,7 +145,7 @@ export function useBotMentionItems(
       : (options ?? null);
 
   return React.useMemo(() => {
-    if (scope === 'none') return EMPTY_BOT_MENTION_ITEMS;
+    if (!botModeEnabled || scope === 'none') return EMPTY_BOT_MENTION_ITEMS;
     const memberNameByUserId = new Map<string, string>();
     for (const member of members) {
       const display = resolveWorkspaceMemberDisplayName([member], member.userId);
@@ -154,7 +157,7 @@ export function useBotMentionItems(
       excludeBotId,
       scope,
     });
-  }, [allBots, currentUserId, excludeBotId, members, scope]);
+  }, [allBots, botModeEnabled, currentUserId, excludeBotId, members, scope]);
 }
 
 export const buildBotMentionPrompt = (bot: { id: BotId; name: string }, label: string): string => {

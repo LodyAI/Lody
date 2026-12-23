@@ -10031,7 +10031,7 @@
   "sessions.messageAuthor.agent": "エージェント: {{agent}}",
   "sessions.messageAuthor.role": "ロール: {{role}}",
   "settings.beta.bot": "Bot",
-  "settings.beta.botHelper": "すべてのマシンとプロジェクトを横断するパーソナルアシスタント。Lody Agent の有効化が必要です。",
+  "settings.beta.botHelper": "すべてのマシンとプロジェクトを横断するパーソナルアシスタント、Bot メモリ、フローティング受信トレイ。",
   "settings.bot.avatarHelper": "サイドバー、ヘッダー、メッセージに丸形フレームで表示されます。",
   "settings.bot.avatarLabel": "アバター",
   "settings.bot.changeAvatar": "アバターを変更",

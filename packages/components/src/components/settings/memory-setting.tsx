@@ -31,6 +31,7 @@ import {
 } from '@lody/shared';
 import { getAgentConfigsByMachineAtomFamily } from '@/atoms/agents';
 import { localMachineIdAtom } from '@/atoms/local-probe';
+import { botModeFeatureEnabledAtom } from '@/atoms/settings';
 import { AgentIcon } from '@/components/icons/agent-icon';
 import { useMachineFlockAgentConfigsForMachineIds } from '@/hooks/use-machine-flock-agent-configs';
 import { useMachineOnlineStatus, useOnlineMachineIds } from '@/hooks/use-machine-online-status';
@@ -917,6 +918,7 @@ function MachineMemories({
   memoryReposSupported: boolean;
 }) {
   const { t, i18n } = useTranslation();
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const localId = useAtomValue(localMachineIdAtom);
   const associations = useMemoryAssociations(machineId);
   const { repos: lodyRepos } = useMemoryRepos();
@@ -959,8 +961,8 @@ function MachineMemories({
   const shownItems = searchable ? filterMemoryListItems(items, query) : items;
   const probing = controllers.some((controller) => controller.stage.kind === 'loading');
   const canOpenDialog = online && supported;
-  const canCreateLodyMemory = online && memoryReposSupported;
-  const hasLodyRepos = lodyRepos.length > 0;
+  const canCreateLodyMemory = botModeEnabled && online && memoryReposSupported;
+  const hasLodyRepos = botModeEnabled && lodyRepos.length > 0;
   const openCreateLodyMemory = () => setCreateLodyTrigger((value) => value + 1);
   const localOnlyProviders = canOpenDialog
     ? controllers
@@ -1030,13 +1032,15 @@ function MachineMemories({
 
       {error ? <FormMessage tone="error">{t('settings.memory.saveError')}</FormMessage> : null}
 
-      <LodyMemorySection
-        selectedMachineId={machineId}
-        selectedMachineOnline={online}
-        selectedMachineSupported={memoryReposSupported}
-        refreshToken={refreshToken}
-        openCreateTrigger={createLodyTrigger}
-      />
+      {botModeEnabled ? (
+        <LodyMemorySection
+          selectedMachineId={machineId}
+          selectedMachineOnline={online}
+          selectedMachineSupported={memoryReposSupported}
+          refreshToken={refreshToken}
+          openCreateTrigger={createLodyTrigger}
+        />
+      ) : null}
 
       {items.length === 0 ? (
         hasLodyRepos ? null : (
@@ -1044,7 +1048,7 @@ function MachineMemories({
             probing={probing}
             canAdd={canOpenDialog}
             canCreateLodyMemory={canCreateLodyMemory}
-            onCreateLodyMemory={openCreateLodyMemory}
+            onCreateLodyMemory={botModeEnabled ? openCreateLodyMemory : undefined}
             onSelectProvider={(providerId) => setDialog({ kind: 'add', providerId })}
             onAdd={() => setDialog({ kind: 'add' })}
           />
@@ -1081,7 +1085,7 @@ function MachineMemories({
           agentConfigs={agentConfigs}
           initialProviderId={dialog.kind === 'edit' ? dialog.entry.providerId : dialog.providerId}
           entry={dialog.kind === 'edit' ? dialog.entry : undefined}
-          onCreateLodyMemory={openCreateLodyMemory}
+          onCreateLodyMemory={botModeEnabled ? openCreateLodyMemory : undefined}
           lodyMemoryDisabled={!canCreateLodyMemory}
           lodyMemoryUnsupported={online && !memoryReposSupported}
           lodyMemoryActive={hasLodyRepos}

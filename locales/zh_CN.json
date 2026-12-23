@@ -10027,7 +10027,7 @@
   "sessions.messageAuthor.agent": "Agent：{{agent}}",
   "sessions.messageAuthor.role": "角色：{{role}}",
   "settings.beta.bot": "Bot",
-  "settings.beta.botHelper": "跨所有设备与项目的独立私人助手。需要先开启 Lody Agent。",
+  "settings.beta.botHelper": "跨所有设备与项目的独立私人助手、Bot 记忆与顶部收件箱提醒。",
   "settings.bot.avatarHelper": "以圆形边界展示在侧边栏、顶栏与对话气泡中。",
   "settings.bot.avatarLabel": "头像",
   "settings.bot.changeAvatar": "更换头像",

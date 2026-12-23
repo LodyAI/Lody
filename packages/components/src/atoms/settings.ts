@@ -432,20 +432,22 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
+
 /**
- * POC opt-in for Bot mode inside experimental developer settings. Defaults to
- * enabled so enabling Lody Agent immediately surfaces the Bot entry, while
- * allowing the user to toggle Bot mode off independently.
+ * Developer-only opt-in for Bot mode (Bots, connectors, Bot Memory, `@Bot`
+ * mentions, and the floating Inbox island). Defaults to off and requires
+ * Developer mode + this switch together, matching every other hidden beta.
  */
 export const botModeBetaEnabledAtom = atomWithStorage<boolean>(
-  'lody-bot-mode-beta-enabled',
-  true,
+  BOT_MODE_BETA_STORAGE_KEY,
+  false,
   undefined,
   { getOnInit: true }
 );
 
 export const botModeFeatureEnabledAtom = atom(
-  (get) => get(lodyAgentFeatureEnabledAtom) && get(botModeBetaEnabledAtom)
+  (get) => get(developerModeEnabledAtom) && get(botModeBetaEnabledAtom)
 );
 
 /**

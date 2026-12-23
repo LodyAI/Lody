@@ -93,20 +93,21 @@ export function BetaFeaturesSection() {
           />
         ) : null}
       </div>
-      <CompactRow
-        label={t('settings.beta.bot', 'Bot')}
-        info={t(
-          'settings.beta.botHelper',
-          'Standalone personal assistant across all your machines and projects. Requires Lody Agent to be enabled.'
-        )}
-      >
-        <Switch
-          checked={lodyAgentEnabled && botModeEnabled}
-          disabled={!lodyAgentEnabled}
-          onCheckedChange={setBotModeEnabled}
-          aria-label={t('settings.beta.bot', 'Bot')}
-        />
-      </CompactRow>
+      <div>
+        <CompactRow
+          label={t('settings.beta.bot', 'Bot')}
+          info={t(
+            'settings.beta.botHelper',
+            'Standalone personal assistant, Bot Memory, and floating Inbox across all your machines and projects.'
+          )}
+        >
+          <Switch
+            checked={botModeEnabled}
+            onCheckedChange={setBotModeEnabled}
+            aria-label={t('settings.beta.bot', 'Bot')}
+          />
+        </CompactRow>
+      </div>
       {e2eeWorkspacesAvailable ? (
         <CompactRow
           label={t('settings.beta.e2eeWorkspace', 'Encrypted workspace creation')}

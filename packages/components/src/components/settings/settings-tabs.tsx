@@ -130,7 +130,7 @@ export type SettingsTabConfig = {
   desktopOnly?: boolean;
   /** Shown only while Developer mode and the Lody Agent beta are both on. */
   lodyAgent?: boolean;
-  /** Shown only while Bot mode (and its Lody Agent prerequisite) is enabled. */
+  /** Shown only while Developer mode and the Bot beta are both on. */
   botMode?: boolean;
   /** Needs the desktop host's workspace bundle service (file dialogs and the local agent). */
   workspaceBundleHost?: boolean;

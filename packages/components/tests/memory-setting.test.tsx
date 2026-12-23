@@ -24,7 +24,12 @@ import {
 } from '@lody/shared';
 import { localProbeResultAtom } from '../src/atoms/local-probe';
 import { agentConfigMetaCacheAtom } from '../src/atoms/doc-meta';
-import { settingsSelectedMachineIdAtom, userAtom } from '../src/atoms';
+import {
+  botModeBetaEnabledAtom,
+  developerModeEnabledAtom,
+  settingsSelectedMachineIdAtom,
+  userAtom,
+} from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
 import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
@@ -1291,14 +1296,26 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
   });
 
   const configureOrdinary = (store: ReturnType<typeof createStore>) => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
     store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
     store.set(workspaceContentModeAtom, null);
   };
 
+  // Hidden when Bot developer beta is off.
   mocks.cloudMemory = false;
   mocks.remote = true;
+  await renderSetting((store) => {
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+    store.set(workspaceContentModeAtom, null);
+  });
+  expect(container.querySelector('[data-lody-memory-row="team-notes"]')).toBeNull();
+  expect(container.textContent).not.toContain('Lody Memory');
+
   await renderSetting(configureOrdinary);
   const row = container.querySelector<HTMLElement>('[data-lody-memory-row="team-notes"]');
   expect(row).not.toBeNull();
@@ -1320,6 +1337,8 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
 
   mocks.cloudMemory = true;
   await renderSetting((store) => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
     store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'e2ee' }));
@@ -1434,6 +1453,8 @@ it('expands archived Lody Memory repos to restore or permanently delete with loc
   });
 
   await renderSetting((store) => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
     store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));

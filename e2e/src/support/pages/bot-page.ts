@@ -25,14 +25,12 @@ export async function enableBotMode(desktop: DesktopApp): Promise<void> {
     await developerModeSwitch.click();
     await expect(developerModeSwitch).toHaveAttribute('aria-checked', 'true');
   }
-  const lodyAgentSwitch = settings.getByRole('switch', { name: 'Lody Agent', exact: true });
-  if ((await lodyAgentSwitch.getAttribute('aria-checked')) !== 'true') {
-    await lodyAgentSwitch.click();
-    await expect(lodyAgentSwitch).toHaveAttribute('aria-checked', 'true');
-  }
   const botSwitch = settings.getByRole('switch', { name: 'Bot', exact: true });
   await expect(botSwitch).toBeEnabled({ timeout: 10_000 });
-  await expect(botSwitch).toHaveAttribute('aria-checked', 'true');
+  if ((await botSwitch.getAttribute('aria-checked')) !== 'true') {
+    await botSwitch.click();
+    await expect(botSwitch).toHaveAttribute('aria-checked', 'true');
+  }
   await desktop.closeSettings();
   await expect(desktop.page.locator('[data-sidebar-specialist-bots]')).toBeVisible({
     timeout: 10_000,

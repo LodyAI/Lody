@@ -10031,7 +10031,7 @@
   "sessions.messageAuthor.agent": "Agent : {{agent}}",
   "sessions.messageAuthor.role": "Rôle : {{role}}",
   "settings.beta.bot": "Bot",
-  "settings.beta.botHelper": "Assistant personnel autonome pour toutes vos machines et projets. Nécessite l’activation de Lody Agent.",
+  "settings.beta.botHelper": "Assistant personnel autonome, mémoire de Bot et boîte de réception flottante pour toutes vos machines et projets.",
   "settings.bot.avatarHelper": "Affiché dans un cadre circulaire dans la barre latérale, l’en-tête et les bulles.",
   "settings.bot.avatarLabel": "Avatar",
   "settings.bot.changeAvatar": "Changer d’avatar",

@@ -55,10 +55,13 @@ test(
 
     const botSwitch = settings.getByRole('switch', { name: 'Bot', exact: true });
     const lodyAgentSwitch = settings.getByRole('switch', { name: 'Lody Agent', exact: true });
-    await expect(botSwitch).toBeDisabled();
+    await expect(botSwitch).toBeEnabled();
+    await expect(botSwitch).toHaveAttribute('aria-checked', 'false');
     await lodyAgentSwitch.click();
     await expect(lodyAgentSwitch).toHaveAttribute('aria-checked', 'true');
-    await expect(botSwitch).toBeEnabled();
+    await expect(botSwitch).toHaveAttribute('aria-checked', 'false');
+    await expect(settings.locator('[data-settings-tab-id="bot"]')).toHaveCount(0);
+    await botSwitch.click();
     await expect(botSwitch).toHaveAttribute('aria-checked', 'true');
 
     const botTab = settings.locator('[data-settings-tab-id="bot"]');
@@ -134,7 +137,16 @@ test(
 
     const cleanupSettings = await desktop.openSettings('about');
     await cleanupSettings.getByRole('switch', { name: 'Lody Agent', exact: true }).click();
-    await expect(cleanupSettings.getByRole('switch', { name: 'Bot', exact: true })).toBeDisabled();
+    await expect(cleanupSettings.getByRole('switch', { name: 'Bot', exact: true })).toBeEnabled();
+    await expect(cleanupSettings.getByRole('switch', { name: 'Bot', exact: true })).toHaveAttribute(
+      'aria-checked',
+      'true'
+    );
+    await cleanupSettings.getByRole('switch', { name: 'Bot', exact: true }).click();
+    await expect(cleanupSettings.getByRole('switch', { name: 'Bot', exact: true })).toHaveAttribute(
+      'aria-checked',
+      'false'
+    );
     await cleanupSettings.getByRole('switch', { name: 'Developer mode', exact: true }).click();
     await expect(
       cleanupSettings.getByRole('switch', { name: 'Developer mode', exact: true })
