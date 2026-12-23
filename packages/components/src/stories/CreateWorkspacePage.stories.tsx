@@ -29,16 +29,16 @@ export const Empty: Story = {};
 
 export const Ready: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
   },
 };
 
 export const WithBackButton: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
     onBackToWorkspace: fn(),
   },
@@ -46,16 +46,16 @@ export const WithBackButton: Story = {
 
 export const CheckingSlug: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugChecking: true,
   },
 };
 
 export const SlugError: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugErrorType: 'unavailable',
     canResetSlug: true,
   },
@@ -63,8 +63,8 @@ export const SlugError: Story = {
 
 export const CreateError: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
     error: 'Unable to find a workspace to open. Please try again or contact support.',
   },
@@ -72,8 +72,8 @@ export const CreateError: Story = {
 
 export const Creating: Story = {
   args: {
-    workspaceName: 'Loro',
-    workspaceSlug: 'loro',
+    workspaceName: 'Lody',
+    workspaceSlug: 'lody',
     slugAvailable: true,
     creating: true,
   },

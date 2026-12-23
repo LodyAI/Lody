@@ -153,17 +153,56 @@ pub fn mldsa_verify(
     ctx: &[u8],
     message: &[u8],
 ) -> bool {
-    if ctx.len() > MAX_CTX_LEN || message.len() > MAX_MESSAGE_LEN {
-        return false;
+    VerifyingKeys::new().verify(public_key, signature, ctx, message)
+}
+
+/// Expanded verifying keys kept between calls: 45 KiB each, so at most 360 KiB.
+const MAX_VERIFYING_KEYS: usize = 8;
+
+/// Expanding a key (the matrix from rho, NTT of t1) costs about as much as the rest of a
+/// verification, and a ledger is signed by few devices. Entries are found by the complete
+/// public key and hold public data only, so `pqsig_wipe` leaves them in place. A result is
+/// never cached: every call verifies its signature.
+struct VerifyingKeys(Vec<([u8; MLDSA_PK_LEN], Box<VerifyingKey<MlDsa65>>)>);
+
+impl VerifyingKeys {
+    const fn new() -> Self {
+        Self(Vec::new())
     }
-    let encoded_key = EncodedVerifyingKey::<MlDsa65>::from(*public_key);
-    let key = VerifyingKey::<MlDsa65>::decode(&encoded_key);
-    let encoded_signature = EncodedSignature::<MlDsa65>::from(*signature);
-    match Signature::<MlDsa65>::decode(&encoded_signature) {
-        Some(sig) => key.verify_with_context(message, ctx, &sig),
-        None => false,
+
+    /// The expanded key, moved to the front; the least recently used one makes room.
+    fn get(&mut self, public_key: &[u8; MLDSA_PK_LEN]) -> &VerifyingKey<MlDsa65> {
+        match self.0.iter().position(|(bytes, _)| bytes == public_key) {
+            Some(at) => self.0[..=at].rotate_right(1),
+            None => {
+                let encoded = EncodedVerifyingKey::<MlDsa65>::from(*public_key);
+                let key = Box::new(VerifyingKey::<MlDsa65>::decode(&encoded));
+                self.0.truncate(MAX_VERIFYING_KEYS - 1);
+                self.0.insert(0, (*public_key, key));
+            }
+        }
+        &self.0[0].1
+    }
+
+    fn verify(
+        &mut self,
+        public_key: &[u8; MLDSA_PK_LEN],
+        signature: &[u8; MLDSA_SIG_LEN],
+        ctx: &[u8],
+        message: &[u8],
+    ) -> bool {
+        if ctx.len() > MAX_CTX_LEN || message.len() > MAX_MESSAGE_LEN {
+            return false;
+        }
+        let encoded_signature = EncodedSignature::<MlDsa65>::from(*signature);
+        match Signature::<MlDsa65>::decode(&encoded_signature) {
+            Some(sig) => self.get(public_key).verify_with_context(message, ctx, &sig),
+            None => false,
+        }
     }
 }
+
+static mut VERIFYING_KEYS: VerifyingKeys = VerifyingKeys::new();
 
 /// d = (c mod (n - 1)) + 1 for the 56-byte big-endian c (FIPS 186-5 A.2.1).
 fn reduce_p384_scalar(wide: &[u8; P384_WIDE_LEN]) -> Scalar {
@@ -241,16 +280,18 @@ pub extern "C" fn pqsig_output_ptr() -> *const u8 {
     }
 }
 
-/// Bytes of shadow stack cleared by `pqsig_wipe`. Operations peak near 271 KiB
-/// (ML-DSA-65 signing); the wasm32 stack is 1 MiB.
-const STACK_WIPE_BYTES: usize = 320 * 1024;
+/// Bytes of shadow stack cleared by `pqsig_wipe`. Operations peak near 420 KiB
+/// (ML-DSA-65 key generation); the wasm32 stack is 1 MiB. The peak depends on
+/// `opt-level`: `test/pq-signature.test.ts` measures it against this region.
+const STACK_WIPE_BYTES: usize = 512 * 1024;
 
 /// Overwrites the stack region the operations used: PRKs, scalars, ξ-derived
 /// seeds and by-value returns left in dead frames are not reachable by
 /// `Zeroize` on their owners.
 #[inline(never)]
 fn wipe_stack() {
-    let mut scratch = [0u8; STACK_WIPE_BYTES];
+    // Words rather than bytes: `zeroize` does one volatile write per element.
+    let mut scratch = [0u64; STACK_WIPE_BYTES / 8];
     core::hint::black_box(&mut scratch);
     scratch.zeroize();
     core::hint::black_box(&scratch);
@@ -393,7 +434,8 @@ pub extern "C" fn pqsig_mldsa_verify(ctx_len: usize) -> u32 {
                 .unwrap();
             let ctx_start = MLDSA_PK_LEN + MLDSA_SIG_LEN;
             let msg_start = ctx_start + ctx_len;
-            mldsa_verify(pk, sig, &IN_BUF[ctx_start..msg_start], &IN_BUF[msg_start..])
+            let (ctx, message) = (&IN_BUF[ctx_start..msg_start], &IN_BUF[msg_start..]);
+            VERIFYING_KEYS.verify(pk, sig, ctx, message)
         }
     };
     clear_in();
@@ -417,6 +459,45 @@ mod tests {
         assert_eq!(reduce_p384_scalar(&wide), -Scalar::ONE);
         // All-ones 448-bit c stays in range.
         let _ = reduce_p384_scalar(&[0xff; P384_WIDE_LEN]);
+    }
+
+    #[test]
+    fn cached_verifying_keys_match_fresh_verification() {
+        let signers: Vec<_> = (0..MAX_VERIFYING_KEYS as u8 + 2)
+            .map(|i| {
+                let seed = [i; SEED_LEN];
+                let sig = mldsa_sign(&seed, &[0; RND_LEN], b"ctx", b"message").unwrap();
+                (mldsa_public_key(&seed), sig)
+            })
+            .collect();
+        let mut keys = VerifyingKeys::new();
+        // Two rounds over more keys than fit: misses, evictions and re-expansion.
+        for (pk, sig) in signers.iter().chain(&signers) {
+            // The second call for each key is a hit; so are the rejections after it.
+            for _ in 0..2 {
+                assert!(keys.verify(pk, sig, b"ctx", b"message"));
+            }
+            assert!(!keys.verify(pk, sig, b"ctx", b"other"));
+            assert!(!keys.verify(pk, sig, b"other", b"message"));
+            assert!(keys.0.len() <= MAX_VERIFYING_KEYS);
+        }
+        // Both keys are cached; each signature still verifies only under its own.
+        let [.., (pk_a, sig_a), (pk_b, sig_b)] = &signers[..] else {
+            unreachable!()
+        };
+        for _ in 0..2 {
+            assert!(keys.verify(pk_a, sig_a, b"ctx", b"message"));
+            assert!(!keys.verify(pk_a, sig_b, b"ctx", b"message"));
+            assert!(keys.verify(pk_b, sig_b, b"ctx", b"message"));
+            assert!(!keys.verify(pk_b, sig_a, b"ctx", b"message"));
+        }
+        // A key that differs from a cached one only in its last byte is a different key.
+        let mut near = *pk_a;
+        near[MLDSA_PK_LEN - 1] ^= 1;
+        assert!(!keys.verify(&near, sig_a, b"ctx", b"message"));
+        assert!(keys.verify(pk_a, sig_a, b"ctx", b"message"));
+        // The most recent key is kept at the front.
+        assert_eq!(&keys.0[0].0, pk_a);
     }
 
     fn hex(value: &str) -> Vec<u8> {

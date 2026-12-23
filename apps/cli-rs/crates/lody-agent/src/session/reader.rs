@@ -200,6 +200,21 @@ pub(crate) fn spawn_stdout_reader(
     thread::spawn(move || run_stdout_reader(stdout, rpc, callbacks))
 }
 
+fn emit_disconnected_subagents(rpc: &RpcChannel) {
+    let disconnected_events = {
+        let mut st = rpc.state.lock();
+        if let Some(sid) = st.acp_session_id().map(ToOwned::to_owned) {
+            st.subagent_tracker.mark_disconnected(&sid)
+        } else {
+            Vec::new()
+        }
+    };
+    for event in disconnected_events {
+        rpc.sink
+            .on_acp_event(AcpInboundEvent::SubagentEvent { event });
+    }
+}
+
 fn finalize_leader_exit(rpc: &RpcChannel, exit_code: Option<i32>, stderr_tail: String) {
     let is_closing = matches!(
         rpc.state.lock().phase,
@@ -254,6 +269,7 @@ fn run_liveness_watchdog(rpc: Arc<RpcChannel>) {
             } else {
                 rpc.supervisor.finish_stderr_and_summary()
             };
+            emit_disconnected_subagents(&rpc);
             finalize_leader_exit(&rpc, exit_code, stderr_tail);
             return;
         }
@@ -538,7 +554,9 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
 
     let (events, finish_effects) = {
         let mut st = rpc.state.lock();
+        let is_opening = matches!(st.phase, ConnPhase::Opening { .. });
         let (active_sid, is_v2, in_turn_can_finish) = match &st.phase {
+            ConnPhase::Opening { version, .. } => (None, *version == AcpProtocolVersion::V2, false),
             ConnPhase::Ready {
                 version,
                 session_id,
@@ -566,57 +584,101 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
             _ => (None, false, false),
         };
 
-        if let (Some(got), Some(expected)) = (update_sid, active_sid)
-            && got != expected
-        {
-            if is_v2 && !got.trim().is_empty() {
-                st.v2_child_session_ids.insert(got.to_string());
+        let is_v2_subagent_update =
+            is_v2 && update.get("sessionUpdate").and_then(Value::as_str) == Some("subagent_update");
+        let is_other_session =
+            matches!((update_sid, active_sid), (Some(got), Some(expected)) if got != expected);
+
+        if is_v2_subagent_update || is_other_session {
+            if !is_v2 {
+                return;
             }
-            return;
-        }
-
-        let sid_owned = active_sid.unwrap_or("").to_string();
-        if let Some(turn_id) = super::handshake::read_adapter_turn_id(update) {
-            st.last_adapter_turn_id = Some(turn_id);
-        }
-        let mut routed = {
-            let super::ConnState {
-                ref mut quirks,
-                ref mut router_obs,
-                ..
-            } = *st;
-            route_session_update(quirks, router_obs, &sid_owned, update, is_v2)
-        };
-
-        // Load/resume can replay prior turns before the first prompt. Keep session
-        // metadata, but never publish replayed content as output of that prompt.
-        if matches!(st.phase, ConnPhase::Opening { .. }) {
-            routed.events.retain(|event| {
-                !matches!(
-                    event,
-                    AcpInboundEvent::MessageChunk { .. }
-                        | AcpInboundEvent::ThoughtChunk { .. }
-                        | AcpInboundEvent::ToolStatus { .. }
-                        | AcpInboundEvent::ToolCallDetail { .. }
-                        | AcpInboundEvent::PlanUpdated { .. }
+            let root_sid = active_sid.or(update_sid).unwrap_or("").to_string();
+            let translation = if is_other_session {
+                let child_sid = update_sid.unwrap_or("").trim();
+                // Mirror TS `isAcceptedV2SessionId`: drop updates from unannounced sessions
+                // so unknown sessions never create subagent cards or gain permission trust.
+                if child_sid.is_empty() || !st.v2_child_session_ids.contains(child_sid) {
+                    return;
+                }
+                let super::ConnState {
+                    ref subagent_tracker,
+                    ref mut router_obs,
+                    ..
+                } = *st;
+                crate::v2_subagents::translate_v2_child_session_update(
+                    subagent_tracker,
+                    &mut router_obs.v2_streamed_messages,
+                    &root_sid,
+                    child_sid,
+                    update,
                 )
-            });
-        }
-
-        let mut finish_effects = Vec::new();
-        if let Some(outcome) = routed.v2_idle_finish {
-            let has_stop_reason = update.get("stopReason").is_some();
-            if is_v2
-                && (in_turn_can_finish || has_stop_reason)
-                && let Ok(effs) = st.apply(ConnEvent::FinishTurn {
-                    rpc_id: None,
-                    outcome,
-                })
-            {
-                finish_effects.extend(effs);
+            } else {
+                let owner_sid = update_sid.unwrap_or(&root_sid);
+                crate::v2_subagents::translate_v2_subagent_update(
+                    &st.subagent_tracker,
+                    &root_sid,
+                    owner_sid,
+                    update,
+                )
+            };
+            if let Some(child_id) = translation.child_session_id {
+                st.v2_child_session_ids.insert(child_id);
             }
+            let mut emitted = Vec::new();
+            for ev in translation.events {
+                if is_opening {
+                    st.subagent_tracker.seed_replayed_snapshot(&ev);
+                } else if let Some(accepted) = st.subagent_tracker.accept(&ev, &root_sid) {
+                    emitted.push(AcpInboundEvent::SubagentEvent { event: accepted });
+                }
+            }
+            (emitted, Vec::new())
+        } else {
+            let sid_owned = active_sid.unwrap_or("").to_string();
+            if let Some(turn_id) = super::handshake::read_adapter_turn_id(update) {
+                st.last_adapter_turn_id = Some(turn_id);
+            }
+            let mut routed = {
+                let super::ConnState {
+                    ref mut quirks,
+                    ref mut router_obs,
+                    ..
+                } = *st;
+                route_session_update(quirks, router_obs, &sid_owned, update, is_v2)
+            };
+
+            // Load/resume can replay prior turns before the first prompt. Keep session
+            // metadata, but never publish replayed content as output of that prompt.
+            if is_opening {
+                routed.events.retain(|event| {
+                    !matches!(
+                        event,
+                        AcpInboundEvent::MessageChunk { .. }
+                            | AcpInboundEvent::ThoughtChunk { .. }
+                            | AcpInboundEvent::ToolStatus { .. }
+                            | AcpInboundEvent::ToolCallDetail { .. }
+                            | AcpInboundEvent::PlanUpdated { .. }
+                            | AcpInboundEvent::SubagentEvent { .. }
+                    )
+                });
+            }
+
+            let mut finish_effects = Vec::new();
+            if let Some(outcome) = routed.v2_idle_finish {
+                let has_stop_reason = update.get("stopReason").is_some();
+                if is_v2
+                    && (in_turn_can_finish || has_stop_reason)
+                    && let Ok(effs) = st.apply(ConnEvent::FinishTurn {
+                        rpc_id: None,
+                        outcome,
+                    })
+                {
+                    finish_effects.extend(effs);
+                }
+            }
+            (routed.events, finish_effects)
         }
-        (routed.events, finish_effects)
     };
 
     for ev in events {
@@ -646,11 +708,50 @@ fn handle_remote_cancel_request(rpc: &RpcChannel, params: &Value, callbacks: &Re
 }
 
 fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
-    let auto_outcome = rpc
-        .state
-        .lock()
-        .quirks
-        .auto_permission_outcome(params, false);
+    let (rejected_v2_session, auto_outcome) = {
+        let st = rpc.state.lock();
+        let rejected = if let Some(req_sid) = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match &st.phase {
+                ConnPhase::Ready {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                }
+                | ConnPhase::InTurn {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                }
+                | ConnPhase::Cancelling {
+                    version: AcpProtocolVersion::V2,
+                    session_id,
+                    ..
+                } => req_sid != session_id && !st.v2_child_session_ids.contains(req_sid),
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let auto = if rejected {
+            None
+        } else {
+            st.quirks.auto_permission_outcome(params, false)
+        };
+        (rejected, auto)
+    };
+    if rejected_v2_session {
+        rpc.write_json(&json!({
+            "jsonrpc": "2.0",
+            "id": raw_id,
+            "result": { "outcome": { "outcome": "cancelled" } },
+        }))
+        .log_warn_if_err("acp.unknown_v2_permission_reply_write");
+        return;
+    }
     if let Some(outcome) = auto_outcome {
         rpc.write_json(&json!({
             "jsonrpc": "2.0",
@@ -1036,6 +1137,27 @@ fn run_stdout_reader_with_limit<R: BufRead>(
                         .on_acp_event(AcpInboundEvent::SessionActivity { activity });
                 }
             }
+            "lody/subagents/event" => {
+                let maybe_event = {
+                    let mut st = rpc.state.lock();
+                    if !st.advertises_subagent_events {
+                        None
+                    } else if matches!(st.phase, ConnPhase::Opening { .. }) {
+                        // Never replay prior output during session load/resume; only seed
+                        // snapshot state so still-running runs can receive live events later.
+                        st.subagent_tracker.seed_replayed_snapshot(&params);
+                        None
+                    } else if let Some(expected_sid) = st.acp_session_id().map(ToOwned::to_owned) {
+                        st.subagent_tracker.accept(&params, &expected_sid)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(event) = maybe_event {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::SubagentEvent { event });
+                }
+            }
             "mcp/message" => {
                 if let Some(raw_id) = msg.get("id").filter(|id| !id.is_null()).cloned() {
                     handle_mcp_message(rpc, pool, raw_id, params);
@@ -1104,6 +1226,7 @@ fn run_stdout_reader(stdout: ChildStdout, rpc: Arc<RpcChannel>, callbacks: Reade
             rpc.supervisor.finish_stderr_and_summary(),
         )
     };
+    emit_disconnected_subagents(&rpc);
     finalize_leader_exit(&rpc, exit_code, stderr_tail);
 }
 
@@ -1474,6 +1597,939 @@ rl.on("line", (line) => {
 
         drop(pool);
         rpc_cap.shutdown();
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn subagents_event_notifications_emit_inbound_events_and_enforce_terminal_monotonicity() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::Ready {
+                version: AcpProtocolVersion::V1,
+                session_id: "sess-sub-1".to_string(),
+            };
+            st.advertises_subagent_events = true;
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-sub-1",
+                    "runId": "run-1",
+                    "type": "snapshot",
+                    "snapshot": { "state": "running", "name": "worker" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-sub-1",
+                    "runId": "run-1",
+                    "type": "snapshot",
+                    "snapshot": { "state": "cancelled", "name": "worker", "reason": { "code": "user_cancelled", "message": "Cancelled by user" } }
+                }
+            }),
+            // Regression after terminal cancelled must be ignored.
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-sub-1",
+                    "runId": "run-1",
+                    "type": "snapshot",
+                    "snapshot": { "state": "running", "name": "worker" }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+        emit_disconnected_subagents(&rpc);
+        let events = sink.events.lock();
+        assert_eq!(events.len(), 2);
+        match &events[1] {
+            AcpInboundEvent::SubagentEvent { event } => {
+                assert_eq!(event["runId"], "run-1");
+                assert_eq!(event["snapshot"]["state"], "cancelled");
+            }
+            other => panic!("expected SubagentEvent, got {other:?}"),
+        }
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn opening_phase_drops_replayed_subagent_output_but_seeds_running_snapshot() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::Opening {
+                version: AcpProtocolVersion::V1,
+                supports_load: true,
+                supports_resume: true,
+            };
+            st.advertises_subagent_events = true;
+        }
+        let replay_frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-load-1",
+                    "runId": "run-live",
+                    "type": "snapshot",
+                    "snapshot": { "state": "running", "name": "worker" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-load-1",
+                    "runId": "run-live",
+                    "type": "output",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "replayed-text-must-not-duplicate" }
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &replay_frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        assert!(
+            sink.events.lock().is_empty(),
+            "replayed events during Opening must not be emitted"
+        );
+
+        // Transition to Ready and send live output + cancel for the still-running run.
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::Ready {
+                version: AcpProtocolVersion::V1,
+                session_id: "sess-load-1".to_string(),
+            };
+        }
+        let live_frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-load-1",
+                    "runId": "run-live",
+                    "type": "output",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "live-chunk" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "_lody/subagents/event",
+                "params": {
+                    "version": 1,
+                    "sessionId": "sess-load-1",
+                    "runId": "run-live",
+                    "type": "snapshot",
+                    "snapshot": { "state": "cancelled", "name": "worker" }
+                }
+            }),
+        ];
+        let mut live_wire = String::new();
+        for f in &live_frames {
+            live_wire.push_str(&serde_json::to_string(f).unwrap());
+            live_wire.push('\n');
+        }
+        run_stdout_reader_with_limit(
+            BufReader::new(live_wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+        let events = sink.events.lock();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            AcpInboundEvent::SubagentEvent { event } => {
+                assert_eq!(event["update"]["content"]["text"], "live-chunk");
+            }
+            other => panic!("expected live output SubagentEvent, got {other:?}"),
+        }
+        match &events[1] {
+            AcpInboundEvent::SubagentEvent { event } => {
+                assert_eq!(event["snapshot"]["state"], "cancelled");
+            }
+            other => panic!("expected cancelled SubagentEvent, got {other:?}"),
+        }
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_child_session_lifecycle_stream_tools_cancel_and_disconnect() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            // 1. Parent announces child session
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-1",
+                        "title": "Code explorer",
+                        "state": { "state": "running" },
+                        "capabilities": { "cancel": {} }
+                    }
+                }
+            }),
+            // 2. Child streams text, thought, tool call, and plan
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "m-1",
+                        "content": { "type": "text", "text": "Inspecting repo" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-1",
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-child-1",
+                        "title": "Read Cargo.toml",
+                        "status": "completed"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-1",
+                    "update": {
+                        "sessionUpdate": "plan_update",
+                        "plan": {
+                            "type": "items",
+                            "entries": [{ "content": "Check crates", "priority": "high", "status": "completed" }]
+                        }
+                    }
+                }
+            }),
+            // 3. Child finishes with completed state
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-1",
+                    "update": {
+                        "sessionUpdate": "state_update",
+                        "state": "idle",
+                        "stopReason": "end_turn"
+                    }
+                }
+            }),
+            // 4. Second child cancelled on turn cancel
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-2",
+                        "title": "Cancelled worker",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-2",
+                        "state": { "state": "idle", "stopReason": "cancelled" }
+                    }
+                }
+            }),
+            // 5. Third child still running when stdout hits EOF (process exit)
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-3",
+                        "title": "Interrupted worker",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+        emit_disconnected_subagents(&rpc);
+
+        {
+            let st = rpc.state.lock();
+            assert!(st.v2_child_session_ids.contains("child-1"));
+            assert!(st.v2_child_session_ids.contains("child-2"));
+            assert!(st.v2_child_session_ids.contains("child-3"));
+        }
+
+        let subagent_events: Vec<Value> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::SubagentEvent { event } => Some(event.clone()),
+                _ => None,
+            })
+            .collect();
+        // child-1: snapshot(running), output(text), output(tool), output(plan), snapshot(completed)
+        // child-2: snapshot(running), snapshot(cancelled)
+        // child-3: snapshot(running), EOF disconnect snapshot(unknown)
+        assert_eq!(subagent_events.len(), 9, "events={subagent_events:#?}");
+        assert_eq!(subagent_events[0]["runId"], "child-1");
+        assert_eq!(subagent_events[0]["snapshot"]["state"], "running");
+        assert_eq!(subagent_events[0]["snapshot"]["name"], "Code explorer");
+        assert_eq!(subagent_events[0]["snapshot"]["support"]["cancel"], true);
+        assert_eq!(
+            subagent_events[1]["update"]["content"]["text"],
+            "Inspecting repo"
+        );
+        assert_eq!(subagent_events[2]["update"]["toolCallId"], "tc-child-1");
+        assert_eq!(subagent_events[3]["update"]["sessionUpdate"], "plan");
+        assert_eq!(subagent_events[4]["snapshot"]["state"], "completed");
+        assert_eq!(subagent_events[6]["runId"], "child-2");
+        assert_eq!(subagent_events[6]["snapshot"]["state"], "cancelled");
+        assert_eq!(
+            subagent_events[6]["snapshot"]["reason"]["code"],
+            "cancelled"
+        );
+        assert_eq!(subagent_events[8]["runId"], "child-3");
+        assert_eq!(subagent_events[8]["snapshot"]["state"], "unknown");
+        assert_eq!(subagent_events[8]["snapshot"]["outputIncomplete"], true);
+        assert_eq!(
+            subagent_events[8]["snapshot"]["reason"]["code"],
+            "disconnected"
+        );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_opening_phase_drops_replayed_child_output_but_seeds_running_subagent() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::Opening {
+                version: AcpProtocolVersion::V2,
+                supports_load: true,
+                supports_resume: true,
+            };
+        }
+        let replay = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-replayed",
+                        "title": "Still running",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-replayed",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "replayed-child-output-dropped" }
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &replay {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        assert!(
+            sink.events.lock().is_empty(),
+            "replayed V2 child output must not be emitted during Opening"
+        );
+
+        // Transition to Ready and verify post-open live output is accepted.
+        {
+            let mut st = rpc.state.lock();
+            assert!(st.v2_child_session_ids.contains("child-replayed"));
+            st.phase = ConnPhase::Ready {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+            };
+        }
+        let live = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "child-replayed",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "live-after-reopen" }
+                }
+            }
+        });
+        let live_wire = format!("{}\n", serde_json::to_string(&live).unwrap());
+        run_stdout_reader_with_limit(
+            BufReader::new(live_wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+        let subagent_events: Vec<Value> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::SubagentEvent { event } => Some(event.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(subagent_events[0]["runId"], "child-replayed");
+        assert_eq!(
+            subagent_events[0]["update"]["content"]["text"],
+            "live-after-reopen"
+        );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_child_permission_request_routes_to_user_and_unknown_session_cancels() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+            st.v2_child_session_ids.insert("child-perm".to_string());
+        }
+        let frames = [
+            // Unknown detached session -> auto-cancelled, never emitted to user.
+            json!({
+                "jsonrpc": "2.0",
+                "id": 77,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "foreign-session",
+                    "subject": { "toolCall": { "toolCallId": "tc-foreign", "title": "Foreign" } },
+                    "options": [{ "optionId": "allow", "kind": "allow_once" }]
+                }
+            }),
+            // Known child session -> reaches user with exact request id 78.
+            json!({
+                "jsonrpc": "2.0",
+                "id": 78,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "child-perm",
+                    "subject": { "toolCall": { "toolCallId": "tc-child", "title": "Run tests" } },
+                    "options": [{ "optionId": "allow_once", "kind": "allow_once" }]
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+        emit_disconnected_subagents(&rpc);
+
+        let perms: Vec<(String, String, String)> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::PermissionRequest {
+                    request_id,
+                    tool_call_id,
+                    title,
+                    ..
+                } => Some((request_id.clone(), tool_call_id.clone(), title.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            perms,
+            vec![(
+                "78".to_string(),
+                "tc-child".to_string(),
+                "Run tests".to_string()
+            )]
+        );
+        // Verify replying to request "78" writes back JSON-RPC id 78 to the agent.
+        let reply_effects = rpc
+            .state
+            .lock()
+            .apply(ConnEvent::ReplyPermission {
+                request_id: "78".to_string(),
+                outcome_json: json!({ "outcome": "selected", "optionId": "allow_once" }),
+            })
+            .unwrap();
+        assert!(matches!(
+            reply_effects.as_slice(),
+            [ConnEffect::WriteJson(msg)]
+                if msg["id"] == json!(78)
+                    && msg["result"]["outcome"]["optionId"] == "allow_once"
+        ));
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_child_whole_agent_message_without_chunks_appears_once() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-whole",
+                        "title": "Whole reply worker",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-whole",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "msg-whole-1",
+                        "content": [{ "type": "text", "text": "Final answer in one message" }]
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let texts: Vec<String> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::SubagentEvent { event }
+                    if event["type"] == "output"
+                        && event["update"]["sessionUpdate"] == "agent_message_chunk" =>
+                {
+                    event["update"]["content"]["text"]
+                        .as_str()
+                        .map(ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["Final answer in one message".to_string()]);
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_child_streamed_chunks_then_agent_message_same_id_does_not_duplicate() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "subagent_update",
+                        "sessionId": "child-stream",
+                        "title": "Streaming worker",
+                        "state": { "state": "running" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-stream-1",
+                        "content": { "type": "text", "text": "Hello " }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "msg-stream-1",
+                        "content": { "type": "text", "text": "world" }
+                    }
+                }
+            }),
+            // Redundant final snapshot with same messageId and identical concatenated text
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "msg-stream-1",
+                        "content": [{ "type": "text", "text": "Hello world" }]
+                    }
+                }
+            }),
+            // Non-redundant whole message with a new messageId must still be emitted
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "child-stream",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "msg-stream-2",
+                        "content": [{ "type": "text", "text": "Second message" }]
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let texts: Vec<String> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::SubagentEvent { event }
+                    if event["type"] == "output"
+                        && event["update"]["sessionUpdate"] == "agent_message_chunk" =>
+                {
+                    event["update"]["content"]["text"]
+                        .as_str()
+                        .map(ToOwned::to_owned)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Hello ".to_string(),
+                "world".to_string(),
+                "Second message".to_string()
+            ]
+        );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_unannounced_session_update_creates_no_card_and_cancels_permission() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            // Update from an unannounced foreign session must be dropped (not registered).
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "unannounced-sess",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": "should not create card" }
+                    }
+                }
+            }),
+            // Subsequent permission request from that same unannounced session must be cancelled.
+            json!({
+                "jsonrpc": "2.0",
+                "id": 91,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "unannounced-sess",
+                    "subject": { "toolCall": { "toolCallId": "tc-rogue", "title": "Rogue" } },
+                    "options": [{ "optionId": "allow", "kind": "allow_once" }]
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        assert!(
+            !rpc.state
+                .lock()
+                .v2_child_session_ids
+                .contains("unannounced-sess"),
+            "unannounced session must not be registered as a child"
+        );
+        assert!(
+            sink.events.lock().is_empty(),
+            "unannounced session must neither emit subagent card nor surface permission request"
+        );
+        rpc.shutdown();
+    }
+
+    #[test]
+    fn v2_root_whole_agent_message_and_streamed_dedup() {
+        let (rpc, sink, _temp) = spawn_idle_rpc(false);
+        {
+            let mut st = rpc.state.lock();
+            st.phase = ConnPhase::InTurn {
+                version: AcpProtocolVersion::V2,
+                session_id: "root-v2".to_string(),
+                prompt_rpc_id: 1,
+                v2_prompt_accepted: true,
+            };
+        }
+        let frames = [
+            // Whole main reply with no prior chunks
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "root-msg-1",
+                        "content": [{ "type": "text", "text": "Whole main reply" }]
+                    }
+                }
+            }),
+            // Streamed chunks followed by redundant agent_message snapshot with same messageId
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "root-msg-2",
+                        "content": { "type": "text", "text": "Part A + " }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": "root-msg-2",
+                        "content": { "type": "text", "text": "Part B" }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "root-v2",
+                    "update": {
+                        "sessionUpdate": "agent_message",
+                        "messageId": "root-msg-2",
+                        "content": [{ "type": "text", "text": "Part A + Part B" }]
+                    }
+                }
+            }),
+        ];
+        let mut wire = String::new();
+        for f in &frames {
+            wire.push_str(&serde_json::to_string(f).unwrap());
+            wire.push('\n');
+        }
+        let pool = InboundRpcPool::new();
+        run_stdout_reader_with_limit(
+            BufReader::new(wire.as_bytes()),
+            &rpc,
+            &ReaderCallbacks::default(),
+            &pool,
+            MAX_ACP_STDOUT_LINE_BYTES,
+        );
+        drop(pool);
+
+        let texts: Vec<String> = sink
+            .events
+            .lock()
+            .iter()
+            .filter_map(|ev| match ev {
+                AcpInboundEvent::MessageChunk { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Whole main reply".to_string(),
+                "Part A + ".to_string(),
+                "Part B".to_string()
+            ]
+        );
         rpc.shutdown();
     }
 }
