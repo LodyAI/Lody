@@ -65,6 +65,7 @@ mod session_chat_data_plane;
 mod session_fork;
 mod session_goal;
 mod session_history_sink;
+mod session_usage;
 pub mod sorbet_bridge;
 mod sorbet_rpc;
 mod startup_supervisors;
