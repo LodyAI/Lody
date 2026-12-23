@@ -81,6 +81,7 @@ mod session_cleanup;
 mod session_cleanup_tests;
 mod session_fork;
 mod session_gc;
+mod session_gc_child_activity;
 #[cfg(test)]
 mod session_gc_tests;
 mod session_goal;
