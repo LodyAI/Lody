@@ -138,6 +138,7 @@ pub use data_plane::{
     RemoteSyncHandle, RemoteWorkspaceDiagnostic, RoomChangedNotifier, RoomObserverGeneration,
     RoostExportFramesBatch, RoostImportFramesOutcome, RoostRawEntryRecord, RpcTurnState,
     ScheduleDestination, ScheduleEditPatch, ScheduleListResult, ScheduleMisfirePolicy,
+    StorageWriteFailureSnapshot,
     ScheduleOverlapPolicy, ScheduleProposalInput, ScheduleProposalOutcome, ScheduleRecord,
     ScheduleRepoPort, ScheduleRetryPolicy, ScheduleRunAuthority, ScheduleRunExpectation,
     ScheduleSummary, SessionDocAutomationTurnProbe, SessionDocReadSnapshot, SessionMetaSnapshot,

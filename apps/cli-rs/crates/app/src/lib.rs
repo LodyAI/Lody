@@ -1645,6 +1645,11 @@ pub trait ApplicationService: Send + Sync {
         json!({ "enabled": false, "workspaces": [] })
     }
 
+    /// Returns the last disk-full storage write failure (`SQLITE_FULL` / `ENOSPC`), if any.
+    fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        None
+    }
+
     /// Returns whether `workspace_id` is currently managed as an encrypted workspace.
     fn is_workspace_encrypted(&self, _workspace_id: &str) -> bool {
         false

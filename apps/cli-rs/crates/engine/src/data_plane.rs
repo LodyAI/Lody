@@ -1482,6 +1482,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         ))
     }
 
+    fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        LoroEngineHub::storage_write_failure(self)
+    }
+
     fn register_local_machine(
         &self,
         workspace_id: &WorkspaceId,

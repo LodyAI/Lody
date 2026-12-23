@@ -94,6 +94,15 @@ pub(crate) fn map_v2_err(err: RepoError) -> PortError {
     }
 }
 
+pub(crate) fn is_disk_full_storage_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("sqlite_full")
+        || lower.contains("database or disk is full")
+        || lower.contains("enospc")
+        || lower.contains("no space left on device")
+        || lower.contains("not enough space on the disk")
+}
+
 pub(crate) fn value_to_wire(val: &Value) -> PortResult<WireValue> {
     let jv = serde_to_json_value(val, JsonCodecOptions::default())
         .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
@@ -210,6 +219,8 @@ pub struct LoroEngineHub {
     pub(crate) managed_daemon_updates: std::sync::atomic::AtomicBool,
     /// True when the daemon can serve web preview control (`has_web_preview()`).
     pub(crate) preview_control_enabled: std::sync::atomic::AtomicBool,
+    /// Last recorded disk-full storage write failure (`SQLITE_FULL` / `ENOSPC`).
+    pub(crate) storage_write_failure: Mutex<Option<lody_ports::StorageWriteFailureSnapshot>>,
 }
 
 fn derive_session_peer_id(machine_id: &MachineId) -> u64 {
@@ -379,6 +390,7 @@ impl LoroEngineHub {
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
             preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
+            storage_write_failure: Mutex::new(None),
         }))
     }
 
@@ -412,6 +424,7 @@ impl LoroEngineHub {
             cold_export_lock: Mutex::new(()),
             managed_daemon_updates: std::sync::atomic::AtomicBool::new(false),
             preview_control_enabled: std::sync::atomic::AtomicBool::new(false),
+            storage_write_failure: Mutex::new(None),
         })
     }
 
@@ -603,7 +616,39 @@ impl LoroEngineHub {
     }
 
     pub fn execute(&self, request: ClientRequest) -> PortResult<RpcResult> {
-        self.engine.execute(request).map_err(map_v2_err)
+        self.engine.execute(request).map_err(|err| {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            self.observe_repo_error(&err, now_ms);
+            map_v2_err(err)
+        })
+    }
+
+    pub(crate) fn observe_repo_error(&self, err: &RepoError, now_ms: u64) {
+        if let RepoError::Storage(msg) = err
+            && is_disk_full_storage_message(msg)
+        {
+            let mut guard = self.storage_write_failure.lock();
+            match guard.as_mut() {
+                Some(existing) => {
+                    existing.last_seen_at_ms = now_ms;
+                    existing.count = existing.count.saturating_add(1);
+                }
+                None => {
+                    *guard = Some(lody_ports::StorageWriteFailureSnapshot {
+                        first_seen_at_ms: now_ms,
+                        last_seen_at_ms: now_ms,
+                        count: 1,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        *self.storage_write_failure.lock()
     }
 
     /// Looks up a raw user turn or queued message entry by `(workspace_id, session_id, turn_id)`
@@ -1767,5 +1812,42 @@ mod managed_daemon_updates_tests {
             .expect("caps");
         assert_eq!(caps_enc["previewControl"], 2);
         assert_eq!(caps_enc["previewStopProcess"], 1);
+    }
+
+    #[test]
+    fn storage_write_failure_records_only_disk_full_errors_and_increments_count() {
+        let hub = LoroEngineHub::in_memory(MachineId("m-disk".to_string()));
+        assert_eq!(hub.storage_write_failure(), None);
+
+        // Non-disk-full storage errors must NOT emit storage_write_failed.
+        hub.observe_repo_error(
+            &RepoError::Storage("SQLITE_BUSY: database is locked".to_string()),
+            1_000,
+        );
+        hub.observe_repo_error(
+            &RepoError::Storage("permission denied".to_string()),
+            1_500,
+        );
+        assert_eq!(hub.storage_write_failure(), None);
+
+        // SQLITE_FULL triggers storage_write_failed.
+        hub.observe_repo_error(
+            &RepoError::Storage("database or disk is full (SQLITE_FULL)".to_string()),
+            2_000,
+        );
+        let first = hub.storage_write_failure().expect("recorded");
+        assert_eq!(first.first_seen_at_ms, 2_000);
+        assert_eq!(first.last_seen_at_ms, 2_000);
+        assert_eq!(first.count, 1);
+
+        // ENOSPC increments count and updates last_seen_at_ms while keeping first_seen_at_ms.
+        hub.observe_repo_error(
+            &RepoError::Storage("No space left on device (os error 28)".to_string()),
+            3_500,
+        );
+        let second = hub.storage_write_failure().expect("updated");
+        assert_eq!(second.first_seen_at_ms, 2_000);
+        assert_eq!(second.last_seen_at_ms, 3_500);
+        assert_eq!(second.count, 2);
     }
 }

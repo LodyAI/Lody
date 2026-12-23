@@ -44,6 +44,33 @@ pub(crate) async fn handle_probe_state(
     };
     let cloud_diag =
         append_cloud_state_diagnostics(st.service.as_ref(), updated_at_ms, &mut issues);
+    if let Some(failure) = st.service.storage_write_failure() {
+        let mut issue = serde_json::Map::new();
+        issue.insert(
+            "id".to_string(),
+            Value::String("storage_write_failed".to_string()),
+        );
+        issue.insert(
+            "code".to_string(),
+            Value::String("storage_write_failed".to_string()),
+        );
+        issue.insert("severity".to_string(), Value::String("warning".to_string()));
+        issue.insert("recoverable".to_string(), Value::Bool(true));
+        issue.insert(
+            "message".to_string(),
+            Value::String("A write to local repository storage failed.".to_string()),
+        );
+        issue.insert(
+            "firstSeenAtMs".to_string(),
+            Value::from(failure.first_seen_at_ms),
+        );
+        issue.insert(
+            "lastSeenAtMs".to_string(),
+            Value::from(failure.last_seen_at_ms),
+        );
+        issue.insert("count".to_string(), Value::from(failure.count));
+        issues.push(Value::Object(issue));
+    }
     let wire = lody_wire::DaemonStateResponse {
         schema_version: 1,
         phase: "running".to_string(),

@@ -236,6 +236,7 @@ export class AppServerRuntime {
   private readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   private readonly outputBuffer: CliOutputEvent[] = []
   private agentSubsystemE2eeState: Record<string, unknown> | undefined
+  private agentSubsystemIssues: CliRuntimeState['issues'] = []
   private readonly isPidAlive: (pid: number) => boolean
   private readonly waitForServerExitFn?: (
     pid: number | undefined,
@@ -1069,7 +1070,7 @@ export class AppServerRuntime {
           : {}),
         pid,
         updatedAtMs: this.agentSubsystemUpdatedAtMs,
-        issues: [],
+        issues: this.agentSubsystemIssues,
         ...(this.agentSubsystemE2eeState ? { e2ee: this.agentSubsystemE2eeState } : {}),
         ...(this.serverInstanceId
           ? {
@@ -1133,6 +1134,11 @@ export class AppServerRuntime {
             ? ((probedState as Record<string, unknown>).e2ee as Record<string, unknown>)
             : undefined
           : this.agentSubsystemE2eeState
+        const nextIssues = probedState
+          ? Array.isArray((probedState as Record<string, unknown>).issues)
+            ? ((probedState as Record<string, unknown>).issues as CliRuntimeState['issues'])
+            : []
+          : this.agentSubsystemIssues
         const changed =
           this.agentSubsystemPhase !== 'running' ||
           this.agentSubsystemCloudSyncActive !== nextCloudActive ||
@@ -1141,12 +1147,14 @@ export class AppServerRuntime {
           JSON.stringify(this.agentSubsystemConnectedWorkspaces) !==
             JSON.stringify(nextConnectedWorkspaces) ||
           JSON.stringify(this.agentSubsystemE2eeState) !== JSON.stringify(nextE2ee) ||
+          JSON.stringify(this.agentSubsystemIssues) !== JSON.stringify(nextIssues) ||
           this.agentSubsystemMessage !== undefined
         this.daemonPid = nextPid
         this.agentSubsystemMachineId = nextMachineId
         this.agentSubsystemCloudSyncActive = nextCloudActive
         this.agentSubsystemConnectedWorkspaces = nextConnectedWorkspaces
         this.agentSubsystemE2eeState = nextE2ee
+        this.agentSubsystemIssues = nextIssues
         this.agentSubsystemPhase = 'running'
         this.agentSubsystemMessage = undefined
         if (changed) {
@@ -1159,6 +1167,7 @@ export class AppServerRuntime {
         this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemConnectedWorkspaces = undefined
         this.agentSubsystemE2eeState = undefined
+        this.agentSubsystemIssues = []
         this.agentSubsystemPhase = 'stopped'
         this.agentSubsystemMessage = undefined
         this.agentSubsystemUpdatedAtMs = Date.now()
