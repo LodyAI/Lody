@@ -406,6 +406,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
         "bugReportClientLog": 1,
+        "machineIdentityRestore": 1,
     });
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
@@ -2975,7 +2976,7 @@ mod tests {
             1
         );
         // Never advertise capabilities that the Rust daemon does not serve.
-        assert_eq!(caps.get("machineIdentityRestore"), None);
+        assert_eq!(caps["machineIdentityRestore"], 1);
         assert_eq!(caps.get("managedDaemonUpdates"), None);
         assert_eq!(caps.get("acpAuthenticationInteractions"), None);
         assert_eq!(caps["projectRepositoryMembers"], 1);
