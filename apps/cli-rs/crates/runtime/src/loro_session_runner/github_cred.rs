@@ -163,6 +163,11 @@ impl LoroSessionRunner {
         .ok()
         .is_some_and(|r| r.is_ok());
         if !shim_ok {
+            lody_telemetry::tracing::warn!(
+                workspace_id = %workspace_id.0,
+                session_id,
+                "failed to prepare the gh shim and Git transport for this session"
+            );
             lease.revoke();
             return (!is_owner)
                 .then(|| non_owner_fallback(data_dir, node_exe, real_gh, Some(requester)));

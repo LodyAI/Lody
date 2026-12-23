@@ -1298,12 +1298,17 @@ mod tests {
             fs::set_permissions(&fake_gh, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
+        let Some(real_git) =
+            resolve_executable_in_path("git", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
         let shim_dir = ensure_gh_shim_and_git_transport(
             tmp.path(),
             &broker.state_file_path,
             &node_exe,
             Some(&fake_gh),
-            None,
+            Some(&real_git),
         )
         .unwrap();
 

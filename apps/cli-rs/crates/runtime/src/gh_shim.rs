@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use uuid::Uuid;
 
+#[path = "gh_shim_scripts.rs"]
+mod gh_shim_scripts;
+
 pub const LODY_GIT_CRED_BROKER_URL_ENV: &str = "LODY_GIT_CRED_BROKER_URL";
 pub const LODY_GIT_CRED_BROKER_TOKEN_ENV: &str = "LODY_GIT_CRED_BROKER_TOKEN";
 pub const LODY_GIT_CRED_BROKER_STATE_FILE_ENV: &str = "LODY_GIT_CRED_BROKER_STATE_FILE";
@@ -268,6 +271,52 @@ fn canonical_or_abs(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| absolute_path(path))
 }
 
+fn is_within_directory(candidate: &Path, directory: &Path) -> bool {
+    let cand = canonical_or_abs(candidate);
+    let dir = canonical_or_abs(directory);
+    cand.starts_with(&dir)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubTooling {
+    pub node_exe: Option<PathBuf>,
+    pub real_gh: Option<PathBuf>,
+    pub real_git: Option<PathBuf>,
+}
+
+/// Resolves `node`, `gh`, and `git` by checking the daemon's cached login-shell PATH
+/// ahead of the bare process PATH (important for Dock/GUI desktop launches), and falls
+/// back to the verified bundled Node executable when `node` is not on PATH.
+pub fn resolve_github_tooling(
+    data_dir: &Path,
+    process_path: Option<&str>,
+    login_shell_path: Option<&str>,
+    bundled_node: Option<&Path>,
+) -> GithubTooling {
+    let delim = if cfg!(windows) { ";" } else { ":" };
+    let combined = match (login_shell_path, process_path) {
+        (Some(login), Some(proc_p)) if !login.is_empty() && !proc_p.is_empty() => {
+            Some(format!("{login}{delim}{proc_p}"))
+        }
+        (Some(login), _) if !login.is_empty() => Some(login.to_string()),
+        (_, Some(proc_p)) if !proc_p.is_empty() => Some(proc_p.to_string()),
+        _ => None,
+    };
+    let node_exe =
+        resolve_executable_in_path("node", combined.as_deref(), data_dir, None).or_else(|| {
+            bundled_node
+                .filter(|p| is_executable_file(p))
+                .map(Path::to_path_buf)
+        });
+    let real_gh = resolve_executable_in_path("gh", combined.as_deref(), data_dir, None);
+    let real_git = resolve_executable_in_path("git", combined.as_deref(), data_dir, None);
+    GithubTooling {
+        node_exe,
+        real_gh,
+        real_git,
+    }
+}
+
 fn node_script_header(node_exe: &Path) -> String {
     let quoted_node = to_single_quoted_shell_string(&node_exe.to_string_lossy());
     format!(
@@ -275,155 +324,10 @@ fn node_script_header(node_exe: &Path) -> String {
     )
 }
 
-const SHARED_CREDENTIAL_RUNTIME_JS: &str = r#"
-const credentialError = (code, details = {}) => Object.assign(new Error(code), { code, ...details });
-const errorCode = error => {
-  if (error?.name === 'TimeoutError' || error?.name === 'AbortError') return 'timeout';
-  const code = [error?.code, error?.cause?.code].find(value => typeof value === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(value));
-  return typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'unexpected_error';
-};
-const githubDebugEnabled = () => typeof process !== 'undefined' && process.env?.LODY_GITHUB_DEBUG === '1';
-const BENIGN_ACQUIRE_CODES = new Set(['personal_auth_missing', 'credential_missing']);
-const diagnostic = (source, stage, error) => {
-  const detail = { source, stage, code: errorCode(error) };
-  if (Number.isInteger(error?.status)) detail.status = error.status;
-  if (typeof error?.requestId === 'string' && /^[a-f0-9-]{1,64}$/.test(error.requestId)) detail.requestId = error.requestId;
-  if (githubDebugEnabled() || !(stage === 'acquire' && BENIGN_ACQUIRE_CODES.has(detail.code))) {
-    console.error('[Lody GitHub] ' + JSON.stringify(detail));
-  }
-  return detail;
-};
-const readCredentialContext = (fs, statePath, env) => {
-  const file = env.LODY_GIT_CRED_CONTEXT_FILE || (env.LODY_GIT_CRED_CONTEXT_TOKEN && statePath + '.contexts/' + env.LODY_GIT_CRED_CONTEXT_TOKEN + '.json');
-  if (!file) throw credentialError('context_missing');
-  let context;
-  try { context = JSON.parse(fs.readFileSync(file, 'utf8')); }
-  catch (cause) { throw credentialError('context_unreadable', { cause }); }
-  if (context?.version !== 1 || typeof context.contextToken !== 'string' || !context.contextToken || typeof context.allowLocalAuth !== 'boolean') throw credentialError('context_invalid');
-  return context;
-};
-const readCredentialPolicy = () => {
-  const context = getContext();
-  return { allowLocalAuth: context.allowLocalAuth, personalEnabled: true };
-};
-const readManagedCandidate = async (repoFullName, source) => {
-  const response = await requestBroker('/github-token', {
-    repoFullName, source, contextToken: getContext().contextToken,
-  }, 20000);
-  if (!response) throw credentialError('broker_unavailable');
-  let body;
-  try { body = await response.json(); }
-  catch (cause) { throw credentialError(errorCode(cause) === 'timeout' ? 'timeout' : 'invalid_response', { cause, status: response.status }); }
-  if (!response.ok) throw credentialError(typeof body.error === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(body.error) ? body.error : 'broker_http_error', { status: response.status, requestId: body.requestId });
-  if (body.available === false) throw credentialError(typeof body.reason === 'string' && /^[a-z_]{1,64}$/.test(body.reason) ? body.reason : 'credential_unavailable');
-  if (typeof body.token !== 'string' || !body.token || /[\r\n]/.test(body.token) || body.tokenSource !== source) throw credentialError('invalid_credential_response');
-  return { token: body.token };
-};
-async function* githubCredentials(repo, policy, localCandidate, anonymous = false) {
-  const failures = [];
-  const native = getContext().nativeRepositories?.some(name => name.toLowerCase() === repo.toLowerCase());
-  for (const source of native ? ['local'] : ['personal', 'local', 'app', ...(anonymous ? ['anonymous'] : [])]) {
-    if (source === 'personal' && policy.personalEnabled === false) continue;
-    if (source === 'local' && !native && !policy.allowLocalAuth) continue;
-    try {
-      const candidate = source === 'anonymous' ? { token: null } : source === 'local' ? await localCandidate() : await readManagedCandidate(repo, source);
-      if (!candidate) throw credentialError('credential_missing');
-      yield { ...candidate, source };
-    } catch (error) {
-      failures.push(diagnostic(source, 'acquire', error));
-    }
-  }
-  throw credentialError('credentials_exhausted', { failures });
-}
-const selectGitHubCredential = async (repo, policy, localCandidate, requireWrite, anonymousCandidate, verify = async () => true) => {
-  const failures = [];
-  try {
-    for await (const candidate of githubCredentials(repo, policy, localCandidate, !requireWrite && !!anonymousCandidate)) {
-      try {
-        if (candidate.source === 'anonymous' && !await anonymousCandidate()) throw credentialError('anonymous_unavailable');
-        if (!await verify(candidate)) throw credentialError('access_denied');
-        return candidate;
-      } catch (error) { failures.push(diagnostic(candidate.source, 'access', error)); }
-    }
-  } catch (error) {
-    if (error.code === 'credentials_exhausted') error.failures.push(...failures);
-    throw error;
-  }
-};
-"#;
-
 fn build_credential_helper_source() -> String {
-    format!(
-        r#"'use strict';
-for (const key of Object.keys(process.env)) {{
-  if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') delete process.env[key];
-}}
-const fs = require('fs');
-const {{ spawnSync }} = require('child_process');
-let context;
-const getContext = () => context ??= readCredentialContext(fs, process.env.LODY_GIT_CRED_BROKER_STATE_FILE, process.env);
-const requestBroker = async (endpoint, body, timeoutMs) => {{
-  const file = process.env.LODY_GIT_CRED_BROKER_STATE_FILE;
-  if (!file) throw credentialError('broker_state_missing');
-  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (!config.url || !config.token) throw credentialError('broker_state_invalid');
-  return fetch(config.url + endpoint, {{
-    method: 'POST',
-    headers: {{ Authorization: 'Bearer ' + config.token, 'Content-Type': 'application/json' }},
-    body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs),
-  }});
-}};
-{SHARED_CREDENTIAL_RUNTIME_JS}
-const localCredential = async (request) => {{
-  const env = {{ ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', LODY_GIT_LOCAL_DELEGATE: '1' }};
-  for (const key of Object.keys(env)) {{
-    if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(key)) delete env[key];
-  }}
-  Object.assign(env, JSON.parse(process.env.LODY_GIT_LOCAL_CONFIG || '{{}}'));
-  const input = Object.entries(request).map(([key, value]) => key + '=' + value).join('\n') + '\n\n';
-  const result = spawnSync('git', ['credential', 'fill'], {{
-    input, env, encoding: 'utf8', timeout: 5000, maxBuffer: 1024 * 1024,
-    stdio: ['pipe', 'pipe', 'ignore'],
-  }});
-  if (result.error) throw result.error;
-  if (result.status !== 0) return null;
-  const fields = Object.fromEntries(result.stdout.trim().split('\n').filter(Boolean).map(line => {{
-    const i = line.indexOf('='); return [line.slice(0, i), line.slice(i + 1)];
-  }}));
-  if (!fields.username || !fields.password) return null;
-  return {{ token: fields.password, username: fields.username }};
-}};
-const main = async () => {{
-  const action = process.argv[2] || 'get';
-  if (process.env.LODY_GIT_LOCAL_DELEGATE === '1') return;
-  if (!['get', 'erase', 'reject'].includes(action)) return;
-  const input = fs.readFileSync(0, 'utf8');
-  const request = {{}};
-  for (const line of input.split(/\r?\n/)) {{
-    if (!line) break;
-    const index = line.indexOf('=');
-    if (index > 0) request[line.slice(0, index)] = line.slice(index + 1);
-  }}
-  if (request.protocol !== 'https' || !['github.com', 'github.com:443', 'www.github.com'].includes(request.host)) return;
-  const repo = String(request.path || '').replace(/^\/+|\/+$/g, '').split('/').slice(0, 2).join('/').replace(/\.git$/i, '');
-  if (!/^[^/\s]+\/[^/\s]+$/.test(repo)) return;
-  if (action !== 'get') {{
-    await requestBroker('/git-credential/reject', {{
-      repoFullName: repo, contextToken: getContext().contextToken, invalidatedToken: request.password,
-    }}, 2000);
-    return;
-  }}
-  const policy = readCredentialPolicy();
-  const credential = await selectGitHubCredential(repo, policy, () => localCredential(request), process.env.LODY_GIT_OPERATION === 'write');
-  if (!credential.token || /[\r\n]/.test(credential.token)) throw new Error('Invalid GitHub credential.');
-  process.stdout.write('username=' + (credential.username || 'x-access-token') + '\npassword=' + credential.token + '\n\n');
-}};
-main().catch(error => {{
-  diagnostic('git-helper', 'failed', error);
-  process.stdout.write('quit=true\n\n');
-  process.exitCode = 1;
-}});
-"#
+    gh_shim_scripts::GIT_CREDENTIAL_HELPER_JS.replace(
+        gh_shim_scripts::PLACEHOLDER_CREDENTIAL_RUNTIME,
+        gh_shim_scripts::SHARED_CREDENTIAL_RUNTIME_JS,
     )
 }
 
@@ -433,192 +337,31 @@ fn build_gh_shim_source(node_exe: &Path, real_gh: Option<&Path>, state_path: &Pa
         .map(|p| escape_for_js_single_quoted(&p.to_string_lossy()))
         .unwrap_or_default();
     let state_path_str = escape_for_js_single_quoted(&state_path.to_string_lossy());
-    format!(
-        r#"{header}const {{ spawn }} = require('child_process');
-const crypto = require('crypto');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const REAL_GH_PATH = '{real_gh_str}';
-const BROKER_STATE_PATH = '{state_path_str}';
-const MANAGED_TOKEN_MARKER_ENV = '{LODY_MANAGED_GH_TOKEN_SHA256_ENV}';
-const GITHUB_CREDENTIAL_ENV_KEYS = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', MANAGED_TOKEN_MARKER_ENV];
-{SHARED_CREDENTIAL_RUNTIME_JS}
-const getBrokerConfig = () => {{
-  const state = JSON.parse(fs.readFileSync(BROKER_STATE_PATH, 'utf8'));
-  if (typeof state?.url !== 'string' || typeof state?.token !== 'string') throw credentialError('broker_state_invalid');
-  return state;
-}};
-let capturedContext;
-const getContext = () => capturedContext ??= readCredentialContext(fs, BROKER_STATE_PATH, process.env);
-const requestBroker = async (endpoint, body, timeoutMs) => {{
-  const config = getBrokerConfig();
-  return await fetch(config.url + endpoint, {{
-    method: 'POST', redirect: 'error',
-    headers: {{ 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.token }},
-    body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs),
-  }});
-}};
-const fingerprintToken = (token) => crypto.createHash('sha256').update(String(token)).digest('hex');
-const clearManagedTokenEnv = (env) => {{
-  const marker = env[MANAGED_TOKEN_MARKER_ENV];
-  if (!marker) return;
-  for (const key of ['GH_TOKEN', 'GITHUB_TOKEN']) {{
-    if (env[key] && fingerprintToken(env[key]) === String(marker)) {{
-      delete env[key];
-      delete env[MANAGED_TOKEN_MARKER_ENV];
-    }}
-  }}
-}};
-const injectGhToken = (env, token) => {{
-  if (!token) return;
-  env.GH_TOKEN = token;
-  env.GITHUB_TOKEN = token;
-  env[MANAGED_TOKEN_MARKER_ENV] = fingerprintToken(token);
-}};
-const isolatedGhEnv = (env, token) => {{
-  const isolated = {{ ...env }};
-  for (const key of Object.keys(isolated)) if (GITHUB_CREDENTIAL_ENV_KEYS.includes(key.toUpperCase())) delete isolated[key];
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-gh-auth-'));
-  process.on('exit', () => {{ try {{ fs.rmSync(directory, {{ recursive: true, force: true }}); }} catch {{}} }});
-  isolated.GH_CONFIG_DIR = directory;
-  isolated.XDG_DATA_HOME = directory;
-  isolated.XDG_STATE_HOME = directory;
-  isolated.XDG_CACHE_HOME = directory;
-  isolated.GH_NO_UPDATE_NOTIFIER = '1';
-  isolated.GH_NO_EXTENSION_UPDATE_NOTIFIER = '1';
-  isolated.GH_PROMPT_DISABLED = '1';
-  injectGhToken(isolated, token);
-  return isolated;
-}};
-const runGhCommand = (command, args, options) => new Promise((resolve) => {{
-  const child = spawn(command, args, {{ windowsHide: true, ...options }});
-  let stdout = '';
-  let stderr = '';
-  if (child.stdout) child.stdout.on('data', c => {{ stdout += String(c); }});
-  if (child.stderr) child.stderr.on('data', c => {{ stderr += String(c).slice(0, 20000 - stderr.length); }});
-  child.on('error', error => resolve({{ status: null, error, stdout, stderr }}));
-  child.on('close', code => resolve({{ status: code == null ? null : code, stdout, stderr }}));
-}});
-const parseRepo = (raw, defaultHost = 'github.com') => {{
-  const value = String(raw || '').trim();
-  if (!value) return null;
-  let host = defaultHost;
-  let repo = value;
-  if (/^https?:\/\//i.test(value) || value.startsWith('ssh://')) {{
-    try {{ const url = new URL(value); host = url.hostname; repo = url.pathname.slice(1); }} catch {{ return null; }}
-  }} else if (value.startsWith('git@')) {{
-    const m = value.match(/^git@([^:]+):(.+)$/);
-    if (!m) return null;
-    host = m[1]; repo = m[2];
-  }} else if (value.split('/').length === 3) {{
-    const parts = value.split('/'); host = parts.shift(); repo = parts.join('/');
-  }}
-  repo = repo.replace(/\.git$/, '').replace(/\/$/, '');
-  return /^[\w.-]+\/[\w.-]+$/.test(repo) ? {{ host: host.toLowerCase(), repo }} : null;
-}};
-const readTarget = async (args) => {{
-  const host = String(process.env.GH_HOST || 'github.com').toLowerCase();
-  for (let i = 0; i < args.length; i++) {{
-    const a = args[i];
-    if ((a === '-R' || a === '--repo') && args[i + 1]) return parseRepo(args[i + 1], host) || {{ host, repo: null }};
-    if (a.startsWith('--repo=')) return parseRepo(a.slice(7), host) || {{ host, repo: null }};
-    if (a.startsWith('-R') && a.length > 2) return parseRepo(a.slice(2), host) || {{ host, repo: null }};
-  }}
-  if (args[0] === 'api' && args[1]) {{
-    const m = String(args[1]).match(/^\/?repos\/([^/]+\/[^/?#]+)/);
-    if (m) return {{ host, repo: m[1] }};
-  }}
-  if (process.env.GH_REPO) return parseRepo(process.env.GH_REPO, host) || {{ host, repo: null }};
-  const remote = await runGhCommand('git', ['remote', 'get-url', 'origin'], {{ stdio: ['ignore', 'pipe', 'ignore'] }});
-  if (remote.status === 0 && remote.stdout.trim()) return parseRepo(remote.stdout.trim(), host) || {{ host, repo: null }};
-  return parseRepo(process.env.LODY_GITHUB_REPO_FULL_NAME || process.env.GITHUB_REPOSITORY, host) || {{ host, repo: null }};
-}};
-const createdPullRequestUrl = (stdout) => {{
-  const matches = String(stdout || '').match(/https:\/\/github\.com\/[^\s/]+\/[^\s/]+\/pull\/[0-9]+/g);
-  return matches ? matches[matches.length - 1] : null;
-}};
-const reportCreatedPullRequest = async (url) => {{
-  try {{
-    const response = await requestBroker('/pull-request/report', {{ contextToken: getContext().contextToken, url }}, 2000);
-    const body = await response.json();
-    if (response.ok && body?.linked === true) console.error('[Lody] Linked ' + url + ' to this Session.');
-  }} catch {{}}
-}};
-const isHelpOrVersion = (args) =>
-  !args.length ||
-  (args.length === 1 && (args[0] === '--version' || args[0] === 'version' || args[0] === '-h' || args[0] === '--help')) ||
-  args[0] === 'help';
-const main = async () => {{
-  if (!REAL_GH_PATH) throw credentialError('gh_not_found');
-  const args = process.argv.slice(2);
-  const env = {{ ...process.env }};
-  clearManagedTokenEnv(env);
-  if (isHelpOrVersion(args)) {{
-    const res = await runGhCommand(REAL_GH_PATH, args, {{ env: isolatedGhEnv(env), stdio: 'inherit' }});
-    process.exitCode = res.status ?? 1;
-    return;
-  }}
-  const policy = readCredentialPolicy();
-  const authMode = String(env.LODY_GITHUB_AUTH || '').trim().toLowerCase();
-  if (authMode === 'local' || args[0] === 'auth') {{
-    if (!policy.allowLocalAuth) throw credentialError('machine_identity_not_allowed');
-    const res = await runGhCommand(REAL_GH_PATH, args, {{ env, stdio: 'inherit' }});
-    process.exitCode = res.status ?? 1;
-    return;
-  }}
-  const target = await readTarget(args);
-  if (target.host !== 'github.com' || !target.repo) {{
-    if (policy.allowLocalAuth) {{
-      const res = await runGhCommand(REAL_GH_PATH, args, {{ env, stdio: 'inherit' }});
-      process.exitCode = res.status ?? 1;
-      return;
-    }}
-    throw credentialError('repository_required');
-  }}
-  const explicitUserToken = policy.allowLocalAuth ? (env.GH_TOKEN || env.GITHUB_TOKEN) : '';
-  if (explicitUserToken) {{
-    const res = await runGhCommand(REAL_GH_PATH, args, {{ env: {{ ...env, GH_HOST: 'github.com' }}, stdio: 'inherit' }});
-    process.exitCode = res.status ?? 1;
-    return;
-  }}
-  const local = async () => {{
-    const result = await runGhCommand(REAL_GH_PATH, ['auth', 'token', '--hostname', target.host], {{ env, stdio: ['ignore', 'pipe', 'pipe'] }});
-    if (result.status !== 0) throw credentialError('local_auth_missing');
-    return result.stdout.trim() ? {{ token: result.stdout.trim() }} : null;
-  }};
-  const isPrCreate = args[0] === 'pr' && args[1] === 'create';
-  const isSafeRead = (args[0] === 'pr' || args[0] === 'issue' || args[0] === 'repo') && ['view', 'list', 'status', 'checks', 'diff'].includes(args[1]);
-  let lastCode = 1;
-  for await (const candidate of githubCredentials(target.repo, policy, local)) {{
-    const attemptEnv = candidate.source === 'local' ? {{ ...env, GH_HOST: 'github.com' }} : isolatedGhEnv(env, candidate.token);
-    injectGhToken(attemptEnv, candidate.token);
-    attemptEnv.GH_HOST = 'github.com';
-    const result = await new Promise(resolve => {{
-      const child = spawn(REAL_GH_PATH, args, {{ env: attemptEnv, stdio: ['inherit', 'pipe', 'pipe'], windowsHide: true }});
-      let output = false; let stdout = ''; let stderr = '';
-      child.stdout.on('data', chunk => {{ output = true; process.stdout.write(chunk); if (isPrCreate) stdout += String(chunk).slice(0, 20000); }});
-      child.stderr.on('data', chunk => {{ process.stderr.write(chunk); stderr += String(chunk).slice(0, 20000); }});
-      child.on('error', error => resolve({{ code: 1, output, stderr, stdout, error }}));
-      child.on('close', code => resolve({{ code: code ?? 1, output, stderr, stdout }}));
-    }});
-    if (result.code === 0) {{
-      const url = isPrCreate ? createdPullRequestUrl(result.stdout) : null;
-      if (url) await reportCreatedPullRequest(url);
-      return;
-    }}
-    lastCode = result.code;
-    if (!result.output && isSafeRead && /HTTP (401|403|404)\b|Bad credentials|Resource not accessible/i.test(result.stderr)) {{
-      continue;
-    }}
-    process.exitCode = lastCode;
-    return;
-  }}
-  process.exitCode = lastCode;
-}};
-main().catch(error => {{ diagnostic('gh', 'failed', error); process.exitCode = 1; }});
-"#
-    )
+    let legacy_bin_json = state_path
+        .parent()
+        .map(|d| d.join("bin"))
+        .map(|p| serde_json::to_string(&p.to_string_lossy()).unwrap_or_else(|_| "\"\"".into()))
+        .unwrap_or_else(|| "\"\"".into());
+    let body = gh_shim_scripts::GH_SHIM_BODY_JS
+        .replace(gh_shim_scripts::PLACEHOLDER_REAL_GH, &real_gh_str)
+        .replace(gh_shim_scripts::PLACEHOLDER_BROKER_STATE, &state_path_str)
+        .replace(
+            gh_shim_scripts::PLACEHOLDER_MANAGED_TOKEN_MARKER,
+            LODY_MANAGED_GH_TOKEN_SHA256_ENV,
+        )
+        .replace(
+            gh_shim_scripts::PLACEHOLDER_LEGACY_BIN_DIR,
+            &legacy_bin_json,
+        )
+        .replace(
+            gh_shim_scripts::PLACEHOLDER_CREDENTIAL_RUNTIME,
+            gh_shim_scripts::SHARED_CREDENTIAL_RUNTIME_JS,
+        )
+        .replace(
+            gh_shim_scripts::PLACEHOLDER_PR_CREATE_SCRIPT,
+            gh_shim_scripts::GH_PR_CREATE_SCRIPT_JS,
+        );
+    format!("{header}{body}")
 }
 
 fn build_git_remote_https_source(
@@ -631,112 +374,28 @@ fn build_git_remote_https_source(
     let real_git_json = serde_json::to_string(&native_git.to_string_lossy()).unwrap_or_default();
     let exec_path_json = serde_json::to_string(&exec_path.to_string_lossy()).unwrap_or_default();
     let state_path_json = serde_json::to_string(&state_path.to_string_lossy()).unwrap_or_default();
-    format!(
-        r#"{header}const fs = require('fs');
-const {{ spawn, spawnSync }} = require('child_process');
-const REAL_GIT = {real_git_json};
-const EXEC_PATH = {exec_path_json};
-const STATE_PATH = {state_path_json};
-{SHARED_CREDENTIAL_RUNTIME_JS}
-let context;
-const getContext = () => context ??= readCredentialContext(fs, STATE_PATH, process.env);
-const requestBroker = (endpoint, body, timeoutMs) => {{
-  const state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
-  return fetch(state.url + endpoint, {{ method: 'POST', redirect: 'error',
-    headers: {{ Authorization: 'Bearer ' + state.token, 'Content-Type': 'application/json' }},
-    body: JSON.stringify(body), signal: AbortSignal.timeout(timeoutMs) }});
-}};
-const quote = value => "'" + value.replace(/'/g, "'\\''") + "'";
-const nativeEnv = () => {{
-  const env = {{ ...process.env, GIT_EXEC_PATH: EXEC_PATH, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never', LODY_GIT_NATIVE: '1' }};
-  for (const key of Object.keys(env)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/.test(key)) delete env[key];
-  Object.assign(env, JSON.parse(process.env.LODY_GIT_LOCAL_CONFIG || '{{}}'));
-  return env;
-}};
-const authenticatedEnv = (url, token) => {{
-  const env = nativeEnv();
-  const options = ['credential.helper=', 'credential.' + url + '.helper=',
-    'http.extraHeader=', 'http.' + url + '.extraHeader=',
-    'http.' + url + '.extraHeader=' + (token ? 'Authorization: Basic ' + Buffer.from('x-access-token:' + token).toString('base64') : 'Authorization:'),
-    'http.cookieFile=', 'http.' + url + '.cookieFile=', 'http.saveCookies=false',
-    'http.followRedirects=false'];
-  env.GIT_CONFIG_PARAMETERS = [env.GIT_CONFIG_PARAMETERS, ...options.map(quote)].filter(Boolean).join(' ');
-  env.GIT_ASKPASS = ''; env.SSH_ASKPASS = '';
-  return env;
-}};
-const delegate = (args, env) => {{
-  const child = spawn(REAL_GIT, args, {{ env, stdio: 'inherit', windowsHide: true }});
-  child.on('error', error => {{ diagnostic('transport', 'spawn', error); process.exitCode = 1; }});
-  child.on('exit', (code, signal) => {{ if (signal) process.kill(process.pid, signal); else process.exitCode = code ?? 1; }});
-}};
-const main = async () => {{
-  const target = String(process.argv[3] || '');
-  let url;
-  try {{ url = new URL(target); }} catch {{ throw credentialError('invalid_remote'); }}
-  if (url.hostname !== 'github.com' && url.hostname !== 'www.github.com') {{
-    delegate(['remote-' + url.protocol.slice(0, -1), ...process.argv.slice(2)], nativeEnv());
-    return;
-  }}
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw credentialError('unsupported_github_url');
-  const repo = url.pathname.replace(/^\//, '').replace(/\/?$/, '').replace(/\.git$/, '');
-  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) throw credentialError('invalid_repository');
-  const httpsUrl = 'https://github.com/' + repo + '.git';
-  const policy = readCredentialPolicy();
-  const write = process.env.LODY_GIT_OPERATION !== 'read';
-  const local = async () => {{
-    const env = nativeEnv();
-    const fill = spawnSync(REAL_GIT, ['credential', 'fill'], {{ env: {{ ...env, LODY_GIT_LOCAL_DELEGATE: '1' }}, input: 'protocol=https\nhost=github.com\npath=' + repo + '.git\n\n', encoding: 'utf8', timeout: 10000 }});
-    const token = /^password=(.*)$/m.exec(fill.stdout || '')?.[1];
-    if (token) return {{ token }};
-    return null;
-  }};
-  const verify = async candidate => {{
-    const env = authenticatedEnv(httpsUrl, candidate.token);
-    const result = spawnSync(REAL_GIT, ['remote-https', 'lody-advertisement', httpsUrl], {{
-      env, input: write ? 'list for-push\n\n' : 'list\n\n', encoding: 'utf8', timeout: 15000, maxBuffer: 1024 * 1024, stdio: ['pipe', 'ignore', 'pipe'],
-    }});
-    if (result.error) throw result.error;
-    if (result.status !== 0) throw credentialError('access_denied');
-    candidate.env = env;
-    return true;
-  }};
-  const selected = await selectGitHubCredential(repo, policy, local, write, async () => true, verify);
-  delegate(['remote-https', process.argv[2], httpsUrl], selected.env);
-}};
-main().catch(error => {{ diagnostic('git', 'failed', error); process.exitCode = 1; }});
-"#
-    )
+    let body = gh_shim_scripts::GIT_REMOTE_HTTPS_JS
+        .replace(gh_shim_scripts::PLACEHOLDER_REAL_GIT_JSON, &real_git_json)
+        .replace(gh_shim_scripts::PLACEHOLDER_EXEC_PATH_JSON, &exec_path_json)
+        .replace(
+            gh_shim_scripts::PLACEHOLDER_STATE_PATH_JSON,
+            &state_path_json,
+        )
+        .replace(
+            gh_shim_scripts::PLACEHOLDER_CREDENTIAL_RUNTIME,
+            gh_shim_scripts::SHARED_CREDENTIAL_RUNTIME_JS,
+        );
+    format!("{header}{body}")
 }
 
 fn build_git_wrapper_source(node_exe: &Path, native_git: &Path, exec_path: &Path) -> String {
     let header = node_script_header(node_exe);
     let native_git_json = serde_json::to_string(&native_git.to_string_lossy()).unwrap_or_default();
     let exec_path_json = serde_json::to_string(&exec_path.to_string_lossy()).unwrap_or_default();
-    format!(
-        r#"{header}const {{ spawn }} = require('child_process');
-const path = require('path');
-const args = process.argv.slice(2);
-let command;
-for (let i = 0; i < args.length; i++) {{
-  if (['-c', '-C', '--git-dir', '--work-tree', '--namespace', '--config-env'].includes(args[i])) {{ i++; continue; }}
-  if (!args[i].startsWith('-')) {{ command = args[i]; break; }}
-}}
-const reads = ['fetch', 'clone', 'pull', 'ls-remote', 'submodule'];
-const inherited = process.env.LODY_GIT_OPERATION;
-const isHttpHelper = command === 'remote-http' || command === 'remote-https';
-const operation = isHttpHelper && (inherited === 'read' || inherited === 'write')
-  ? inherited
-  : reads.includes(command) ? 'read' : 'write';
-const env = process.env.LODY_GIT_NATIVE === '1' ? process.env : {{
-  ...process.env, GIT_EXEC_PATH: __dirname,
-  PATH: process.env.PATH + path.delimiter + {exec_path_json},
-  LODY_GIT_OPERATION: operation,
-}};
-const child = spawn({native_git_json}, args, {{ env, stdio: 'inherit', windowsHide: true }});
-child.on('error', error => {{ console.error('[Lody GitHub] git spawn: ' + (error.code || 'unknown')); process.exitCode = 1; }});
-child.on('exit', (code, signal) => {{ if (signal) process.kill(process.pid, signal); else process.exitCode = code ?? 1; }});
-"#
-    )
+    let body = gh_shim_scripts::GIT_WRAPPER_JS
+        .replace(gh_shim_scripts::PLACEHOLDER_REAL_GIT_JSON, &native_git_json)
+        .replace(gh_shim_scripts::PLACEHOLDER_EXEC_PATH_JSON, &exec_path_json);
+    format!("{header}{body}")
 }
 
 /// Materializes the TS-compatible `gh` shim, `git-credential-lody.cjs`, and
@@ -771,6 +430,10 @@ pub fn ensure_gh_shim_script(
 
 /// Materializes the TS-compatible `gh` shim, `git-credential-lody.cjs`, and
 /// Git HTTP transport wrappers under `<data_dir>/gh-session-bin/<hash>/`.
+///
+/// Fails closed if `real_git` is missing, `git --exec-path` fails, or the resolved
+/// Git exec path is unusable or inside `shim_dir`, so callers never point
+/// `GIT_EXEC_PATH` at an incomplete wrapper directory.
 pub fn ensure_gh_shim_and_git_transport(
     data_dir: &Path,
     state_file_path: &Path,
@@ -778,66 +441,110 @@ pub fn ensure_gh_shim_and_git_transport(
     real_gh: Option<&Path>,
     real_git: Option<&Path>,
 ) -> std::io::Result<PathBuf> {
+    let git_bin = real_git.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "real git executable is required for GitHub transport wrappers",
+        )
+    })?;
     let resolved_state = absolute_path(state_file_path);
-    let shim_dir = ensure_gh_shim_script(data_dir, &resolved_state, node_exe, real_gh)?;
+    let shim_dir = gh_shim_host_bin_dir(data_dir, &resolved_state);
+    fs::create_dir_all(&shim_dir)?;
 
-    if let Some(git_bin) = real_git
-        && let Ok(out) = Command::new(git_bin)
-            .arg("--exec-path")
-            .env_remove("GIT_EXEC_PATH")
-            .env("LODY_GIT_NATIVE", "1")
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        && out.status.success()
-    {
-        let exec_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-        let core_git = exec_path.join(if cfg!(windows) { "git.exe" } else { "git" });
-        let native_git = if core_git.is_file() {
-            core_git
-        } else {
-            git_bin.to_path_buf()
-        };
-        if exec_path.is_dir() {
-            #[cfg(unix)]
-            if let Ok(entries) = fs::read_dir(&exec_path) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name();
-                    let name_str = name.to_string_lossy();
-                    let bare = name_str.strip_suffix(".exe").unwrap_or(&name_str);
-                    if matches!(bare, "git" | "git-remote-http" | "git-remote-https") {
-                        continue;
-                    }
-                    let target = shim_dir.join(&name);
-                    if target.exists() {
-                        continue;
-                    }
-                    drop(std::os::unix::fs::symlink(entry.path(), &target));
+    let out = Command::new(git_bin)
+        .arg("--exec-path")
+        .env_remove("GIT_EXEC_PATH")
+        .env("LODY_GIT_NATIVE", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(std::io::Error::other(
+            "git --exec-path failed while preparing GitHub transport wrappers",
+        ));
+    }
+    let exec_path = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+    if !exec_path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "git --exec-path did not resolve to an existing directory",
+        ));
+    }
+    let core_git = exec_path.join(if cfg!(windows) { "git.exe" } else { "git" });
+    let native_git = if core_git.is_file() {
+        core_git
+    } else {
+        git_bin.to_path_buf()
+    };
+    if is_within_directory(&exec_path, &shim_dir) || is_within_directory(&native_git, &shim_dir) {
+        return Err(std::io::Error::other(
+            "git --exec-path resolved inside the transport wrapper directory",
+        ));
+    }
+
+    ensure_gh_shim_script(data_dir, &resolved_state, node_exe, real_gh)?;
+
+    #[cfg(unix)]
+    for entry in fs::read_dir(&exec_path)?.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let bare = name_str.strip_suffix(".exe").unwrap_or(&name_str);
+        if matches!(bare, "git" | "git-remote-http" | "git-remote-https") {
+            continue;
+        }
+        let target = shim_dir.join(&name);
+        if target.exists() {
+            continue;
+        }
+        // `Path::exists()` follows symlinks and returns false for dangling links.
+        // Remove stale symlinks (e.g. after `brew upgrade git`) before re-linking.
+        match fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => match fs::metadata(&target) {
+                Ok(_) => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    fs::remove_file(&target)?;
                 }
-            }
-            let transport_src =
-                build_git_remote_https_source(node_exe, &native_git, &exec_path, &resolved_state);
-            write_if_changed(&shim_dir.join("git-remote-https"), &transport_src, 0o755)?;
-            write_if_changed(&shim_dir.join("git-remote-http"), &transport_src, 0o755)?;
-            write_if_changed(
-                &shim_dir.join("git"),
-                &build_git_wrapper_source(node_exe, &native_git, &exec_path),
-                0o755,
-            )?;
-            let marker = serde_json::json!({
-                "version": 1,
-                "realGit": git_bin.to_string_lossy(),
-                "statePath": resolved_state.to_string_lossy(),
-                "execPath": exec_path.to_string_lossy(),
-                "nativeGit": native_git.to_string_lossy(),
-            });
-            write_if_changed(
-                &shim_dir.join(TRANSPORT_MARKER_NAME),
-                &format!("{marker}\n"),
-                0o644,
-            )?;
+                Err(err) => return Err(err),
+            },
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let original = entry.path();
+        if std::os::unix::fs::symlink(&original, &target).is_err()
+            && fs::symlink_metadata(&original).is_ok_and(|m| m.file_type().is_file())
+            && fs::hard_link(&original, &target).is_err()
+        {
+            fs::copy(&original, &target)?;
         }
     }
+
+    let transport_src =
+        build_git_remote_https_source(node_exe, &native_git, &exec_path, &resolved_state);
+    write_if_changed(&shim_dir.join("git-remote-https"), &transport_src, 0o755)?;
+    write_if_changed(&shim_dir.join("git-remote-http"), &transport_src, 0o755)?;
+    write_if_changed(
+        &shim_dir.join("git"),
+        &build_git_wrapper_source(node_exe, &native_git, &exec_path),
+        0o755,
+    )?;
+    let marker = serde_json::json!({
+        "version": 1,
+        "realGit": git_bin.to_string_lossy(),
+        "statePath": resolved_state.to_string_lossy(),
+        "execPath": exec_path.to_string_lossy(),
+        "nativeGit": native_git.to_string_lossy(),
+    });
+    write_if_changed(
+        &shim_dir.join(TRANSPORT_MARKER_NAME),
+        &format!("{marker}\n"),
+        0o644,
+    )?;
 
     Ok(shim_dir)
 }
@@ -1539,5 +1246,320 @@ mod tests {
             launch.apply(&mut env).is_err(),
             "non-owner isolation I/O failure must fail the launch instead of being ignored"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_transport_fails_when_git_missing_or_exec_path_fails() {
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let state = broker_state_file_path_for_workspace(tmp.path(), "ws_no_git");
+        assert!(
+            ensure_gh_shim_and_git_transport(tmp.path(), &state, &node_exe, None, None).is_err(),
+            "missing real_git must return Err instead of pointing GIT_EXEC_PATH at an unusable dir"
+        );
+        let bad_git = tmp.path().join("bad-git");
+        fs::write(&bad_git, "#!/bin/sh\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bad_git, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            ensure_gh_shim_and_git_transport(tmp.path(), &state, &node_exe, None, Some(&bad_git))
+                .is_err(),
+            "failing `git --exec-path` must return Err"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_transport_replaces_dangling_exec_path_symlinks() {
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let exec_dir = tmp.path().join("fake-exec-path");
+        fs::create_dir_all(&exec_dir).unwrap();
+        let sub = exec_dir.join("git-submodule");
+        fs::write(&sub, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_git = tmp.path().join("fake-git");
+        fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--exec-path\" ]; then echo '{}'; exit 0; fi\nexit 0\n",
+                exec_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let state = broker_state_file_path_for_workspace(tmp.path(), "ws_stale_link");
+        let shim_dir = gh_shim_host_bin_dir(tmp.path(), &state);
+        fs::create_dir_all(&shim_dir).unwrap();
+        let stale_link = shim_dir.join("git-submodule");
+        std::os::unix::fs::symlink(
+            tmp.path().join("deleted-old-git/git-submodule"),
+            &stale_link,
+        )
+        .unwrap();
+        assert!(!stale_link.exists(), "precondition: symlink is dangling");
+
+        ensure_gh_shim_and_git_transport(tmp.path(), &state, &node_exe, None, Some(&fake_git))
+            .unwrap();
+        assert_eq!(
+            fs::read_link(&stale_link).unwrap(),
+            sub,
+            "dangling symlink must be replaced with the current git exec-path target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_remote_https_falls_back_to_native_ssh_including_port_443() {
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let exec_dir = tmp.path().join("fake-exec-ssh");
+        fs::create_dir_all(&exec_dir).unwrap();
+        let log_file = tmp.path().join("git-calls.log");
+        let fake_git = tmp.path().join("fake-git");
+        fs::write(
+            &fake_git,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--exec-path\" ]; then echo '{}'; exit 0; fi\nif [ \"$1\" = \"config\" ]; then exit 1; fi\nif [ \"$1\" = \"credential\" ]; then exit 0; fi\nprintf '%s\\n' \"$* | SSH=$GIT_SSH_COMMAND\" >> '{}'\nif [ \"$1\" = \"ls-remote\" ]; then exit 0; fi\nif [ \"$1\" = \"remote-ext\" ]; then exit 0; fi\nexit 1\n",
+                exec_dir.display(),
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_git, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::copy(&fake_git, exec_dir.join("git")).unwrap();
+
+        let state = broker_state_file_path_for_workspace(tmp.path(), "ws_ssh");
+        write_private_credential_file(
+            &state,
+            "{\"url\":\"http://127.0.0.1:1\",\"port\":1,\"token\":\"synth_tok\"}",
+        )
+        .unwrap();
+        let ctx = pinned_context_file_path(&state, "ctx_ssh");
+        write_exclusive_context_file(
+            &ctx,
+            "{\"version\":1,\"contextToken\":\"ctx_ssh\",\"allowLocalAuth\":true,\"nativeRepositories\":[]}",
+        )
+        .unwrap();
+
+        let shim_dir =
+            ensure_gh_shim_and_git_transport(tmp.path(), &state, &node_exe, None, Some(&fake_git))
+                .unwrap();
+        let out = Command::new(shim_dir.join("git-remote-https"))
+            .args(["origin", "https://github.com:443/org/repo.git"])
+            .env("LODY_GIT_CRED_BROKER_STATE_FILE", &state)
+            .env("LODY_GIT_CRED_CONTEXT_FILE", &ctx)
+            .env("LODY_GIT_CRED_CONTEXT_TOKEN", "ctx_ssh")
+            .env("LODY_GIT_OPERATION", "write")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ssh fallback must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains(
+            "ls-remote --upload-pack=git-receive-pack ssh://git@ssh.github.com:443/org/repo.git"
+        ));
+        assert!(logged.contains("remote-ext origin"));
+        assert!(logged.contains("-p 443"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_shim_retries_single_write_with_local_auth_on_integration_permission_denied() {
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (url, server) = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                loop {
+                    let Ok((mut s, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("\"source\":\"personal\"") {
+                        "{\"available\":true,\"token\":\"synth_personal_tok\",\"tokenSource\":\"personal\"}"
+                    } else {
+                        "{\"available\":false,\"reason\":\"unavailable\"}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    drop(s.write_all(resp.as_bytes()).await);
+                }
+            });
+            (format!("http://127.0.0.1:{}", addr.port()), handle)
+        });
+
+        let fake_gh = tmp.path().join("fake-gh");
+        let log_file = tmp.path().join("gh-calls.log");
+        write_file_atomic(
+            &fake_gh,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"token\" ]; then echo 'synth_local_tok'; exit 0; fi\necho \"$1 $2 token=$GH_TOKEN\" >> '{}'\nif [ \"$GH_TOKEN\" = \"synth_personal_tok\" ]; then echo 'HTTP 403: Resource not accessible by integration' >&2; exit 1; fi\nif [ \"$GH_TOKEN\" = \"synth_local_tok\" ]; then echo 'ok-local'; exit 0; fi\nexit 1\n",
+                log_file.display()
+            ),
+            0o755,
+        )
+        .unwrap();
+
+        let state = broker_state_file_path_for_workspace(tmp.path(), "ws_gh_retry");
+        write_private_credential_file(
+            &state,
+            &format!("{{\"url\":\"{url}\",\"port\":1,\"token\":\"synth_bearer\"}}"),
+        )
+        .unwrap();
+        let ctx = pinned_context_file_path(&state, "ctx_gh_retry");
+        write_exclusive_context_file(
+            &ctx,
+            "{\"version\":1,\"contextToken\":\"ctx_gh_retry\",\"allowLocalAuth\":true,\"nativeRepositories\":[]}",
+        )
+        .unwrap();
+
+        let shim_dir = gh_shim_host_bin_dir(tmp.path(), &state);
+        fs::create_dir_all(&shim_dir).unwrap();
+        write_if_changed(
+            &shim_dir.join("gh"),
+            &build_gh_shim_source(&node_exe, Some(&fake_gh), &state),
+            0o755,
+        )
+        .unwrap();
+
+        let out = Command::new(shim_dir.join("gh"))
+            .args([
+                "issue", "create", "-R", "org/repo", "--title", "hi", "--body", "b",
+            ])
+            .env("LODY_GIT_CRED_BROKER_STATE_FILE", &state)
+            .env("LODY_GIT_CRED_CONTEXT_FILE", &ctx)
+            .env("LODY_GIT_CRED_CONTEXT_TOKEN", "ctx_gh_retry")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "single-write command must retry with local gh on integration denial: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("synth_personal_tok"));
+        assert!(logged.contains("synth_local_tok"));
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_github_tooling_uses_login_shell_path_and_bundled_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let login_bin = tmp.path().join("login-bin");
+        fs::create_dir_all(&login_bin).unwrap();
+        for name in ["gh", "git"] {
+            write_file_atomic(&login_bin.join(name), "#!/bin/sh\nexit 0\n", 0o755).unwrap();
+        }
+        let bundled = tmp.path().join("bundled-node");
+        write_file_atomic(&bundled, "#!/bin/sh\nexit 0\n", 0o755).unwrap();
+
+        let bare_dir = tmp.path().join("bare-bin");
+        fs::create_dir_all(&bare_dir).unwrap();
+        let tooling = resolve_github_tooling(
+            tmp.path(),
+            Some(&bare_dir.to_string_lossy()),
+            Some(&login_bin.to_string_lossy()),
+            Some(&bundled),
+        );
+        assert_eq!(tooling.node_exe.as_deref(), Some(bundled.as_path()));
+        assert_eq!(tooling.real_gh, Some(login_bin.join("gh")));
+        assert_eq!(tooling.real_git, Some(login_bin.join("git")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_remote_https_reads_local_http_extra_header_token() {
+        let path_env = lody_env::GitHubShellEnv::from_process().path;
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(node_exe) =
+            resolve_executable_in_path("node", path_env.as_deref(), tmp.path(), None)
+        else {
+            return;
+        };
+        let exec_dir = tmp.path().join("fake-exec-hdr");
+        fs::create_dir_all(&exec_dir).unwrap();
+        let log_file = tmp.path().join("hdr-calls.log");
+        // Basic base64("x-access-token:synth_hdr_tok") == "eC1hY2Nlc3MtdG9rZW46c3ludGhfaGRyX3Rvaw=="
+        let fake_git = tmp.path().join("fake-git-hdr");
+        write_file_atomic(
+            &fake_git,
+            &format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--exec-path\" ]; then echo '{}'; exit 0; fi\nif [ \"$1\" = \"config\" ] && [ \"$2\" = \"--get-urlmatch\" ]; then echo 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46c3ludGhfaGRyX3Rvaw=='; exit 0; fi\nif [ \"$1\" = \"remote-https\" ]; then echo \"$* PARAMS=$GIT_CONFIG_PARAMETERS\" >> '{}'; exit 0; fi\nexit 1\n",
+                exec_dir.display(),
+                log_file.display()
+            ),
+            0o755,
+        )
+        .unwrap();
+        fs::copy(&fake_git, exec_dir.join("git")).unwrap();
+
+        let state = broker_state_file_path_for_workspace(tmp.path(), "ws_hdr");
+        write_private_credential_file(
+            &state,
+            "{\"url\":\"http://127.0.0.1:1\",\"port\":1,\"token\":\"synth_tok\"}",
+        )
+        .unwrap();
+        let ctx = pinned_context_file_path(&state, "ctx_hdr");
+        write_exclusive_context_file(
+            &ctx,
+            "{\"version\":1,\"contextToken\":\"ctx_hdr\",\"allowLocalAuth\":true,\"nativeRepositories\":[]}",
+        )
+        .unwrap();
+
+        let shim_dir =
+            ensure_gh_shim_and_git_transport(tmp.path(), &state, &node_exe, None, Some(&fake_git))
+                .unwrap();
+        let out = Command::new(shim_dir.join("git-remote-https"))
+            .args(["origin", "https://github.com/org/repo.git"])
+            .env("LODY_GIT_CRED_BROKER_STATE_FILE", &state)
+            .env("LODY_GIT_CRED_CONTEXT_FILE", &ctx)
+            .env("LODY_GIT_CRED_CONTEXT_TOKEN", "ctx_hdr")
+            .env("LODY_GIT_OPERATION", "read")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "local extraHeader fallback must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let logged = fs::read_to_string(&log_file).unwrap();
+        assert!(logged.contains("eC1hY2Nlc3MtdG9rZW46c3ludGhfaGRyX3Rvaw=="));
     }
 }
