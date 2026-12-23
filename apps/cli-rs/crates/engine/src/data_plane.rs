@@ -432,6 +432,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["localProjectHistoryProvider"] = json!(1);
     caps["providerSetup"] = json!(1);
     caps["magpieImport"] = json!(1);
+    caps["codeCollabOnDemandQueries"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -2683,6 +2684,7 @@ mod tests {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(caps["sessionAgentSwitch"], 1);
         assert_eq!(caps["sessionTitleRegeneration"], 1);
+        assert_eq!(caps["codeCollabOnDemandQueries"], 1);
         assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
         assert_eq!(
             encrypted_machine_protocol_capabilities()["e2eeSessionEditAndResend"],

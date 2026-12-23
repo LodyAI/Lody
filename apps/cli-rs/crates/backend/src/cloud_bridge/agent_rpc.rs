@@ -31,6 +31,7 @@ struct Receiver {
     code_collab_v3_read_slots: Arc<tokio::sync::Semaphore>,
     code_collab_v3_write_slots: Arc<tokio::sync::Semaphore>,
     code_collab_v3_auth_cache: Arc<CodeCollabV3StreamsAuthCache>,
+    refresh_cancels: super::provider::RefreshCancels,
 }
 
 impl Default for Receiver {
@@ -46,6 +47,7 @@ impl Default for Receiver {
             code_collab_v3_read_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             code_collab_v3_write_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             code_collab_v3_auth_cache: Arc::new(CodeCollabV3StreamsAuthCache::default()),
+            refresh_cancels: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         }
     }
 }
@@ -81,17 +83,23 @@ fn is_safe_machine_rpc_method(method: &str) -> bool {
             | "code-collab/open-current-diff"
             | "code-collab/open-all-changes-diff"
             | "code-collab/open-turn-diff"
+            | "code-collab/search-files"
+            | "code-collab/list-dir"
+            | "code-collab/check-paths"
+            | "code-collab/open-diff-manifest"
+            | "code-collab/read-blob"
+            | "code-collab/open-text"
+            | "code-collab/refresh-text"
+            | "code-collab/save-text"
+            | "code-collab/init-directory"
+            | "session/fork"
+            | "session/generate-title"
+            | "session/goal"
     )
 }
 
-fn uses_owner_content_envelope(method: &str) -> bool {
-    method.starts_with("file/") || method.starts_with("code-collab/")
-}
-
-fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<&'a str> {
-    let expires = req["expiresAt"].as_u64()?;
-    let method = req["method"].as_str()?;
-    let supported = matches!(
+fn is_supported_method(method: &str) -> bool {
+    matches!(
         method,
         METHOD
             | GIT_HOST_CONTROL_METHOD
@@ -99,6 +107,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "session/preview-create"
             | "session/preview-status"
             | "session/preview-revoke"
+            | "session/dispatch-turn"
             | "ios-simulator/control"
             | "android-emulator/control"
             | "session/cancel"
@@ -115,9 +124,25 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "machine/acp-binary-install"
             | "machine/acp-authenticate"
             | "machine/acp-capabilities-refresh"
+            | "machine/acp-capabilities-refresh-cancel"
     ) || is_safe_machine_rpc_method(method)
-        || is_code_collab_v3_remote_method(method);
-    if !supported
+        || is_code_collab_v3_remote_method(method)
+}
+
+fn uses_owner_content_envelope(method: &str) -> bool {
+    method.starts_with("file/") || method.starts_with("code-collab/")
+}
+
+fn validate_envelope_and_reply<'a>(
+    req: &'a Value,
+    ws: &str,
+    mid: &str,
+    now: u64,
+) -> Option<&'a str> {
+    let expires = req["expiresAt"].as_u64()?;
+    let method = req["method"].as_str()?;
+    if method.is_empty()
+        || method.len() > 256
         || req["jsonrpc"] != "2.0"
         || req["rpcVersion"] != "1"
         || req["machineId"] != mid
@@ -163,6 +188,15 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
         return None;
     }
     Some(reply)
+}
+
+#[cfg(test)]
+fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<&'a str> {
+    let method = req["method"].as_str()?;
+    if !is_supported_method(method) {
+        return None;
+    }
+    validate_envelope_and_reply(req, ws, mid, now)
 }
 
 #[cfg(test)]
@@ -479,6 +513,7 @@ impl CloudCoordinator {
             code_collab_v3_read_slots,
             code_collab_v3_write_slots,
             code_collab_v3_auth_cache,
+            refresh_cancels,
         } = receiver;
         if offset.is_none() {
             let Ok(made) = client
@@ -641,7 +676,7 @@ impl CloudCoordinator {
                 return AgentPollOutcome::RetryBackoff;
             }
             let Some(reply) =
-                response_target(&req, ws, mid, self.ctx.clock.now_epoch_ms().as_u64())
+                validate_envelope_and_reply(&req, ws, mid, self.ctx.clock.now_epoch_ms().as_u64())
             else {
                 continue;
             };
@@ -664,6 +699,21 @@ impl CloudCoordinator {
                     return AgentPollOutcome::RetryBackoff;
                 };
                 seen.insert(id.to_owned(), exp_at);
+            }
+            if !is_supported_method(method) {
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "method": method,
+                    "id": req["id"],
+                    "rpcVersion": "1",
+                    "machineId": mid,
+                    "error": {
+                        "code": "method_unavailable",
+                        "message": format!("Unsupported RPC method: {method}"),
+                    }
+                });
+                self.send_provider_result(link, reply, &response).await;
+                continue;
             }
             if matches!(
                 method,
@@ -825,7 +875,8 @@ impl CloudCoordinator {
                     });
                     None
                 }
-                "session/cancel"
+                "session/dispatch-turn"
+                | "session/cancel"
                 | "session/steer"
                 | "session/withdraw-input"
                 | "session/terminate"
@@ -838,7 +889,9 @@ impl CloudCoordinator {
                         let target = reply.to_owned();
                         link.spawn(async move {
                             let _slot = slot;
-                            let result = if req["params"]["requestToken"].is_string() {
+                            let result = if req["method"] != "session/dispatch-turn"
+                                && req["params"]["requestToken"].is_string()
+                            {
                                 owner.run_session_control(&scope, &req).await
                             } else {
                                 owner.run_owner_session_control(&scope, &req).await
@@ -1007,7 +1060,22 @@ impl CloudCoordinator {
                     );
                     continue;
                 }
-                _ => match self.start_provider(link, probes, logins, &req, response.clone()) {
+                "machine/acp-capabilities-refresh-cancel" => {
+                    if let Some(target_id) = req["params"]["requestId"].as_str()
+                        && let Some(token) = refresh_cancels.lock().remove(target_id)
+                    {
+                        token.cancel();
+                    }
+                    continue;
+                }
+                _ => match self.start_provider(
+                    link,
+                    probes,
+                    logins,
+                    Some(refresh_cancels),
+                    &req,
+                    response.clone(),
+                ) {
                     Ok(()) => continue,
                     Err(message) => {
                         response["error"] = json!({"code":"request_failed","message":message});
@@ -1667,6 +1735,20 @@ mod tests {
             "machine/bug-report",
             "machine/restart",
             "machine/upgrade",
+            "session/dispatch-turn",
+            "session/fork",
+            "session/generate-title",
+            "session/goal",
+            "code-collab/search-files",
+            "code-collab/list-dir",
+            "code-collab/check-paths",
+            "code-collab/open-diff-manifest",
+            "code-collab/read-blob",
+            "code-collab/open-text",
+            "code-collab/refresh-text",
+            "code-collab/save-text",
+            "code-collab/init-directory",
+            "machine/acp-capabilities-refresh-cancel",
         ] {
             let max_ttl = if matches!(method, "local-project/control" | "session/preview-create") {
                 300_000
@@ -1704,5 +1786,341 @@ mod tests {
                 "{method} past max TTL should be dropped"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_poll_replies_method_unavailable_cancels_refresh_and_routes_dispatch_turn() {
+        struct OwnedSessionSyncPort;
+        impl DataPlaneSyncPort for OwnedSessionSyncPort {
+            fn export_room_delta(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                _: Option<&str>,
+            ) -> PortResult<DataPlaneSyncResult> {
+                Ok(DataPlaneSyncResult {
+                    payload: None,
+                    server_version: None,
+                })
+            }
+
+            fn import_room_delta(
+                &self,
+                _: &WorkspaceId,
+                _: &DataPlaneRoom,
+                _: DataPlaneDelta,
+            ) -> PortResult<Option<String>> {
+                Ok(None)
+            }
+
+            fn control_machine_agents_with_capabilities(
+                &self,
+                _: &WorkspaceId,
+                _: Value,
+                _: &[&str],
+            ) -> PortResult<Value> {
+                Ok(json!({ "ok": true }))
+            }
+
+            fn read_session_meta_entry(
+                &self,
+                _: &WorkspaceId,
+                sid: &str,
+            ) -> PortResult<Option<lody_ports::LoroMetaSessionInfo>> {
+                Ok((sid == "sess_owned").then(|| {
+                    serde_json::from_value(json!({
+                        "sessionId": sid,
+                        "machineId": "m_test",
+                        "ownerUserId": "u_test",
+                        "cliType": "acp",
+                        "agentType": "codex",
+                        "isArchived": false,
+                        "isDeleted": false,
+                    }))
+                    .unwrap()
+                }))
+            }
+        }
+
+        let (reply_tx, mut reply_rx) = watch::channel(0usize);
+        let gw = Arc::new(MockRpcGateway {
+            poll_count: AtomicUsize::new(0),
+            replies: Mutex::new(Vec::new()),
+            reply_tx,
+        });
+        let now = 1_800_000_000_000u64;
+        let app = Router::new()
+            .route(
+                "/gw/ds/lody/{stream_id}",
+                put(|| async { (StatusCode::CREATED, [("Stream-Next-Offset", "0")]) })
+                    .get(move || async move {
+                        let batch = json!([
+                            {
+                                "id": "unknown-valid",
+                                "method": "session/does-not-exist",
+                                "jsonrpc": "2.0",
+                                "rpcVersion": "1",
+                                "machineId": "m_test",
+                                "workspaceId": "ws_test",
+                                "expiresAt": now + 60_000,
+                                "replyTo": "ws_test:rpc:res:c1"
+                            },
+                            {
+                                "id": "unknown-expired",
+                                "method": "session/does-not-exist",
+                                "jsonrpc": "2.0",
+                                "rpcVersion": "1",
+                                "machineId": "m_test",
+                                "workspaceId": "ws_test",
+                                "expiresAt": now - 1,
+                                "replyTo": "ws_test:rpc:res:c1"
+                            },
+                            {
+                                "id": "unknown-wrong-machine",
+                                "method": "session/does-not-exist",
+                                "jsonrpc": "2.0",
+                                "rpcVersion": "1",
+                                "machineId": "m_other",
+                                "workspaceId": "ws_test",
+                                "expiresAt": now + 60_000,
+                                "replyTo": "ws_test:rpc:res:c1"
+                            },
+                            {
+                                "id": "cancel-refresh",
+                                "method": "machine/acp-capabilities-refresh-cancel",
+                                "jsonrpc": "2.0",
+                                "rpcVersion": "1",
+                                "machineId": "m_test",
+                                "workspaceId": "ws_test",
+                                "params": { "requestId": "refresh-in-flight" },
+                                "expiresAt": now + 60_000,
+                                "replyTo": "ws_test:rpc:res:c1"
+                            },
+                            {
+                                "id": "dispatch-ok",
+                                "method": "session/dispatch-turn",
+                                "jsonrpc": "2.0",
+                                "rpcVersion": "1",
+                                "machineId": "m_test",
+                                "workspaceId": "ws_test",
+                                "params": {
+                                    "sessionId": "sess_owned",
+                                    "userTurnId": "turn_1",
+                                    "userId": "u_test",
+                                    "timestamp": "2026-12-23T00:00:00Z",
+                                    "inputConfig": { "prompt": "hi" }
+                                },
+                                "expiresAt": now + 60_000,
+                                "replyTo": "ws_test:rpc:res:c1"
+                            },
+                            {
+                                "id": "dispatch-wrong-user",
+                                "method": "session/dispatch-turn",
+                                "jsonrpc": "2.0",
+                                "rpcVersion": "1",
+                                "machineId": "m_test",
+                                "workspaceId": "ws_test",
+                                "params": {
+                                    "sessionId": "sess_owned",
+                                    "userTurnId": "turn_2",
+                                    "userId": "u_other",
+                                    "timestamp": "2026-12-23T00:00:00Z",
+                                    "inputConfig": { "prompt": "hi" }
+                                },
+                                "expiresAt": now + 60_000,
+                                "replyTo": "ws_test:rpc:res:c1"
+                            }
+                        ]);
+                        (StatusCode::OK, [("Stream-Next-Offset", "1")], Json(batch)).into_response()
+                    })
+                    .post(
+                        |State(st): State<Arc<MockRpcGateway>>, Json(body): Json<Value>| async move {
+                            let len = {
+                                let mut replies = st.replies.lock();
+                                replies.push(body);
+                                replies.len()
+                            };
+                            if st.reply_tx.send(len).is_err() {
+                                return StatusCode::GONE;
+                            }
+                            StatusCode::NO_CONTENT
+                        },
+                    ),
+            )
+            .with_state(Arc::clone(&gw));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gw_origin = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let cfg = CloudSessionConfig {
+            auth_base_url: gw_origin.clone(),
+            convex_base_url: gw_origin.clone(),
+            api_base_url: gw_origin.clone(),
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token: "tok_test".to_string(),
+                user_id: Some("u_test".to_string()),
+                machine_id: Some("m_test".to_string()),
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let sync_port = Arc::new(OwnedSessionSyncPort);
+        let clock = Arc::new(VirtualClock::new(now));
+        let notifier: RoomChangedNotifier = Arc::new(|_, _| {});
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
+        let streams = StreamsHttpClient::new(&cfg.network).unwrap();
+        let root_cancel = CancellationToken::new();
+        let roost = Arc::new(
+            RoostTransportCoordinator::new(
+                Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                notifier.clone(),
+                Arc::new(NoopSink),
+                streams.clone(),
+                &cfg.network,
+                Arc::clone(&convex),
+                "m_test".to_string(),
+            )
+            .unwrap(),
+        );
+        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
+        let dispatched = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let dispatched_cb = Arc::clone(&dispatched);
+        let coord = Arc::new(CloudCoordinator {
+            ctx: RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
+                session_control: Some(Arc::new(move |_, _, method, params| {
+                    dispatched_cb.lock().push((method.to_owned(), params));
+                    Ok(json!({ "accepted": true, "disposition": "accepted" }))
+                })),
+                preview_control: None,
+                provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
+                data_dir: PathBuf::from("/nonexistent-agent-rpc-test"),
+                machine_id: "m_test".to_string(),
+                default_machine_name: "TestHost".to_string(),
+                cli_version: "0.0.0-test".to_string(),
+                os: "macos".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: "u_test".to_string(),
+                    machine_name: None,
+                    workspaces: Vec::new(),
+                },
+                sync_port: Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
+                local_push_sink: Arc::new(NoopSink),
+                room_changed_notifier: notifier,
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            session: CloudSessionRuntime::new(
+                convex,
+                cfg,
+                None,
+                None,
+                PathBuf::from("/nonexistent-agent-rpc-test"),
+            ),
+            streams,
+            roost,
+            monitor: CloudMachineMonitor::new(
+                "m_test".to_string(),
+                None,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
+            ),
+            presence_instance_id: "inst_test".to_string(),
+            root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
+            cloud_user_id: Mutex::new("u_test".to_string()),
+            workspace_links: Mutex::new(BTreeMap::new()),
+            sync_machines: Mutex::new(BTreeMap::new()),
+            rooms: Mutex::new(BTreeMap::new()),
+            synced_schedules: Mutex::new(BTreeSet::new()),
+            room_sync_generations: Mutex::new(BTreeMap::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
+            session_watchers: Mutex::new(BTreeMap::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
+            bootstrap_inflight: Mutex::new(BTreeSet::new()),
+            known_cloud_workspaces: Mutex::new(BTreeMap::new()),
+            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+            active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
+            registration_wakeup_tx,
+            _registration_wakeup_rx,
+            catalog_wakeup_tx,
+            _catalog_wakeup_rx,
+            link_ready_tx,
+            _link_ready_rx,
+        });
+        let link = WorkspaceCloudLink::new(
+            "ws_test",
+            TokenSnapshot {
+                token: SecretString::new("tok_test".to_string()),
+                gateway_base_url: format!("{gw_origin}/gw"),
+                generation: 1,
+                exp_ms: 9_999_999_999_999,
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            &root_cancel,
+        );
+        let probes = Arc::new(tokio::sync::Semaphore::new(6));
+        let mut logins = super::super::provider::Logins::default();
+        let mut receiver = Receiver::default();
+        let refresh_token = Arc::new(CancellationToken::new());
+        receiver
+            .refresh_cancels
+            .lock()
+            .insert("refresh-in-flight".to_owned(), Arc::clone(&refresh_token));
+
+        assert!(matches!(
+            coord
+                .agent_poll(&link, &probes, &mut logins, &mut receiver)
+                .await,
+            AgentPollOutcome::Ok
+        ));
+        tokio::time::timeout(Duration::from_secs(5), reply_rx.wait_for(|&n| n >= 3))
+            .await
+            .expect("timed out waiting for replies")
+            .expect("reply watch open");
+
+        assert!(
+            refresh_token.is_cancelled(),
+            "cancel request must abort matching refresh token"
+        );
+        assert!(receiver.refresh_cancels.lock().is_empty());
+
+        let replies = gw.replies.lock().clone();
+        assert_eq!(replies.len(), 3, "unexpected extra replies: {replies:?}");
+        let unknown = replies.iter().find(|r| r["id"] == "unknown-valid").unwrap();
+        assert_eq!(unknown["error"]["code"], "method_unavailable");
+        assert!(replies.iter().all(|r| r["id"] != "unknown-expired"));
+        assert!(replies.iter().all(|r| r["id"] != "unknown-wrong-machine"));
+        assert!(replies.iter().all(|r| r["id"] != "cancel-refresh"));
+
+        let dispatch_ok = replies.iter().find(|r| r["id"] == "dispatch-ok").unwrap();
+        assert_eq!(dispatch_ok["result"]["accepted"], true);
+        let dispatch_wrong = replies
+            .iter()
+            .find(|r| r["id"] == "dispatch-wrong-user")
+            .unwrap();
+        assert_eq!(dispatch_wrong["error"]["code"], "request_failed");
+        let calls = dispatched.lock();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "session/dispatch-turn");
+        assert_eq!(calls[0].1["userId"], "u_test");
+
+        root_cancel.cancel();
+        server.abort();
     }
 }

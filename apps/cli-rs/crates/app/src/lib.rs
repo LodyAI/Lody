@@ -1679,6 +1679,17 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Ok(false)
     }
+    /// Verifies whether `requester_user_id` may access `session_id` on this machine, passing
+    /// the session's `local_project_id` when present (matching TS `verifySessionMachineAccess`).
+    fn verify_session_machine_access(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _requester_user_id: &str,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     /// JSON session controls (cancel, steer, withdraw, terminate, edit-and-resend) for a
     /// caller the transport already authorized.
     fn verified_session_control(
