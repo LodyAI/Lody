@@ -44,7 +44,8 @@ function streams() {
       };
       subscribers.add(listener);
       try {
-        const pending = (rows.get(stream) ?? []).slice(Number(state.nextOffset ?? '0'));
+        const startIndex = Math.max(0, Number(state.nextOffset ?? '0'));
+        const pending = (rows.get(stream) ?? []).slice(startIndex);
         if (pending.length) await onBatch({ messages: pending, upToDate: true });
         await new Promise<void>((resolve) => {
           if (options?.signal?.aborted) resolve();
