@@ -1386,3 +1386,52 @@ it('McpConnectionForm stays calm on open and reveals inline name error with auto
     container.remove();
   }
 });
+
+it('McpConnectionForm expands collapsed Shared configuration and focuses name on invalid submit in machineFirst mode', async () => {
+  await initI18n('en');
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const onSubmit = vi.fn();
+
+  try {
+    await act(async () =>
+      root.render(
+        <McpConnectionForm
+          machineFirst
+          initialEntry={{
+            id: 'srv-1' as McpServerId,
+            name: '',
+            transport: 'stdio',
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          onSubmit={onSubmit}
+          onCancel={() => {}}
+        />
+      )
+    );
+
+    // Shared configuration starts collapsed, so the name input is not mounted yet.
+    expect(container.querySelector('input[placeholder="Workspace files"]')).toBeNull();
+
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    const nameInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="Workspace files"]'
+    );
+    expect(nameInput).toBeTruthy();
+    expect(nameInput?.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(nameInput);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      'Give this server a name.'
+    );
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});

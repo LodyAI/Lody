@@ -1,4 +1,12 @@
-import { useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
+import {
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import {
@@ -48,7 +56,7 @@ import {
   text,
 } from '@lody/ui/tokens/scales.stylex';
 import { settingsRecordsCard } from './compact-layout';
-import { FieldError, FormMessage, Section } from './form-primitives';
+import { FieldError, FormMessage, Section, settingsFieldStack } from './form-primitives';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
 
 export type ProjectCreateWizardStep = 'kind' | 'machine' | 'sources' | 'details';
@@ -116,7 +124,6 @@ const styles = stylex.create({
   },
   choices: { display: 'flex', flexDirection: 'column', gap: space[2] },
   stack: { display: 'flex', flexDirection: 'column', gap: space[2] },
-  fieldStack: { display: 'flex', flexDirection: 'column', minWidth: 0 },
   // An answer is a raised card that goes down when pressed, the way a
   // secondary button does: lit from above, a contact shadow, no outline.
   choice: {
@@ -1096,6 +1103,7 @@ function DetailsStep({
   notice: ReactNode;
 }) {
   const { t } = useTranslation();
+  const nameErrorId = useId();
   const [nameTouched, setNameTouched] = useState(false);
   const showNameRequired =
     validation.errors.includes('name_required') && (submitAttempted || nameTouched);
@@ -1106,7 +1114,7 @@ function DetailsStep({
   return (
     <>
       <Section title={t('settings.projectGroups.form.name')}>
-        <div {...stylex.props(styles.fieldStack)}>
+        <div {...stylex.props(settingsFieldStack)}>
           <Input
             ref={nameRef}
             autoFocus
@@ -1114,11 +1122,13 @@ function DetailsStep({
             aria-label={t('settings.projectGroups.form.name')}
             placeholder={t('settings.projectGroups.wizard.details.namePlaceholder')}
             aria-invalid={showNameRequired || showNameTaken || undefined}
+            aria-describedby={showNameRequired || showNameTaken ? nameErrorId : undefined}
             value={value.name}
             onBlur={() => setNameTouched(true)}
             onChange={(event) => onChange({ ...value, name: event.target.value })}
           />
           <FieldError
+            id={nameErrorId}
             message={
               showNameRequired
                 ? t(
@@ -1136,7 +1146,7 @@ function DetailsStep({
       <Section
         title={t('settings.projectGroups.wizard.details.members', { count: value.members.length })}
       >
-        <div {...stylex.props(styles.fieldStack)}>
+        <div {...stylex.props(settingsFieldStack)}>
           <div {...stylex.props(settingsRecordsCard, styles.fullHeight)}>
             {value.members.map((member, index) => {
               const code = validation.memberErrors.get(member.id);

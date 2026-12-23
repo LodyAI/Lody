@@ -179,6 +179,9 @@ type EditorState =
   | { mode: 'add'; template: OfficialMcpTemplate; draft: WorkspaceMcpServerMeta }
   | { mode: 'edit'; entry: WorkspaceMcpServerMeta };
 
+const editorServerId = (state: EditorState): McpServerId =>
+  state.mode === 'edit' ? state.entry.id : state.mode === 'add' ? state.draft.id : state.draftId;
+
 export function McpSetting() {
   const { t, i18n } = useTranslation();
   const postHog = usePostHog();
@@ -369,11 +372,7 @@ export function McpSetting() {
     const entry: WorkspaceMcpServerMeta = {
       id:
         existing?.id ??
-        (editor?.mode === 'add'
-          ? editor.draft.id
-          : editor?.mode === 'pick'
-            ? editor.draftId
-            : undefined) ??
+        (editor ? editorServerId(editor) : undefined) ??
         (crypto.randomUUID() as McpServerId),
       name: value.name,
       transport: value.transport,
@@ -777,13 +776,7 @@ export function McpSetting() {
             </div>
           ) : shownEditor ? (
             <McpConnectionForm
-              key={
-                shownEditor.mode === 'edit'
-                  ? shownEditor.entry.id
-                  : shownEditor.mode === 'add'
-                    ? shownEditor.draft.id
-                    : shownEditor.draftId
-              }
+              key={`${shownEditor.mode}:${editorServerId(shownEditor)}`}
               {...(shownEditor.mode === 'edit'
                 ? {
                     initialEntry: shownEditor.entry,

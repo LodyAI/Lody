@@ -41,7 +41,7 @@ const styles = stylex.create({
   identity: {
     display: 'flex',
     flexDirection: { default: 'column', [WIDE]: 'row' },
-    alignItems: 'flex-start',
+    alignItems: { default: 'stretch', [WIDE]: 'flex-start' },
     gap: space[3],
   },
   name: { flexGrow: 1, minWidth: 0 },
@@ -162,7 +162,10 @@ export function PromptShortcutForm({
   const nameRef = useRef<HTMLInputElement>(null);
   // A slug the author has typed is theirs; only an untouched one follows the
   // name, so renaming an existing Shortcut never silently moves its command.
-  const [slugTouched, setSlugTouched] = useState(() => !isNew || initial.slug.length > 0);
+  // Blur validation is tracked separately so tabbing past an empty command
+  // field does not disable auto-deriving the slug once the author types a name.
+  const [slugManual, setSlugManual] = useState(() => !isNew || initial.slug.length > 0);
+  const [slugBlurred, setSlugBlurred] = useState(false);
   const slugFieldRef = useRef<HTMLDivElement>(null);
   const slugInputRef = useRef<HTMLInputElement>(null);
   // The field keeps what is typed rather than rejecting mid-token characters:
@@ -171,7 +174,7 @@ export function PromptShortcutForm({
   // leaves, and an invalid one keeps its warning instead of being reset.
   const slugInvalid =
     !SLUG_PATTERN.test(value.slug) || value.slug.length > PROMPT_SHORTCUT_LIMITS.slug;
-  const showSlugWarning = slugTouched && slugInvalid;
+  const showSlugWarning = (slugManual || slugBlurred) && slugInvalid;
   const scopeIssues = useMemo(() => {
     try {
       return shortcutTemplateMentions(value.prompt, ranges).flatMap((mention) => {
@@ -209,12 +212,11 @@ export function PromptShortcutForm({
     }
     // A rejected save is when the field warning has to be honest too: a
     // command that never passed validation stops following the name.
+    setSlugManual(true);
     if (slugInvalid) {
-      setSlugTouched(true);
       slugInputRef.current?.focus();
       return;
     }
-    setSlugTouched(true);
     try {
       const parsed = parsePromptShortcut({
         ...value,
@@ -258,6 +260,7 @@ export function PromptShortcutForm({
               <Field
                 htmlFor="shortcut-name"
                 label={t('settings.promptShortcuts.name', 'Name')}
+                errorId="shortcut-name-error"
                 error={
                   nameMissing
                     ? t('settings.promptShortcuts.nameRequired', 'Give this Prompt a name.')
@@ -271,6 +274,7 @@ export function PromptShortcutForm({
                   value={value.name}
                   maxLength={PROMPT_SHORTCUT_LIMITS.name}
                   aria-invalid={nameMissing || undefined}
+                  aria-describedby={nameMissing ? 'shortcut-name-error' : undefined}
                   disabled={saving}
                   onBlur={() => {
                     if (!value.name.trim()) setNameMissing(true);
@@ -281,7 +285,7 @@ export function PromptShortcutForm({
                     setValue((previous) => ({
                       ...previous,
                       name,
-                      slug: slugTouched ? previous.slug : slugify(name),
+                      slug: slugManual ? previous.slug : slugify(name),
                     }));
                   }}
                 />
@@ -301,9 +305,9 @@ export function PromptShortcutForm({
                   maxLength={PROMPT_SHORTCUT_LIMITS.slug}
                   disabled={saving}
                   aria-invalid={showSlugWarning || undefined}
-                  onBlur={() => setSlugTouched(true)}
+                  onBlur={() => setSlugBlurred(true)}
                   onChange={(event) => {
-                    setSlugTouched(true);
+                    setSlugManual(true);
                     setValue((previous) => ({ ...previous, slug: event.target.value }));
                   }}
                 />

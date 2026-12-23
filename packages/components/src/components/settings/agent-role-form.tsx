@@ -46,7 +46,7 @@ import { Textarea } from '@lody/ui/textarea';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { duration, ease, space, text as uiText } from '@lody/ui/tokens/scales.stylex';
 import { EmojiField } from './emoji-field';
-import { Field, FieldError, FormMessage } from './form-primitives';
+import { Field, FieldError, FormMessage, settingsFieldStack } from './form-primitives';
 import { SettingsInfo } from './settings-info';
 import { settingsRecordsCard } from './compact-layout';
 import { settingsCatalog as catalog, settingsSurface as surface } from './surface';
@@ -130,7 +130,6 @@ const styles = stylex.create({
     fontSize: uiText.footnoteSize,
     color: colors.secondaryLabel,
   },
-  propControl: { display: 'flex', flexDirection: 'column', minWidth: 0 },
   headAction: { display: 'flex', marginInlineEnd: `calc(-1 * ${space[2]})` },
   propSwitch: { display: 'flex', justifyContent: 'flex-end' },
   sectionHead: {
@@ -150,17 +149,12 @@ const styles = stylex.create({
   /** One rhythm for the whole form: a group's parts sit close, groups keep apart. */
   groups: { display: 'flex', flexDirection: 'column', gap: space[6], minWidth: 0 },
   group: { display: 'flex', flexDirection: 'column', gap: space[2], minWidth: 0 },
-  fieldStack: { display: 'flex', flexDirection: 'column', minWidth: 0 },
-  inlineError: {
-    margin: 0,
-    fontSize: '12px',
-    fontWeight: 400,
-    lineHeight: '16px',
-    color: colors.destructive,
+  machineHint: {
     transitionProperty: 'color',
     transitionDuration: '160ms',
     transitionTimingFunction: 'ease',
   },
+  machineHintError: { color: colors.destructive },
   dot: {
     flexShrink: 0,
     width: '6px',
@@ -273,14 +267,20 @@ export function AgentRoleForm({
   const aliasRef = useRef<HTMLInputElement>(null);
   const pendingFocusRef = useRef<'agentConfig' | 'alias' | null>(null);
   const [submitted, setSubmitted] = useState(false);
-  const [touched, setTouched] = useState({
-    name: false,
-    targets: false,
-    agentConfig: false,
-    alias: false,
-  });
-  const markTouched = (field: keyof typeof touched) =>
-    setTouched((previous) => (previous[field] ? previous : { ...previous, [field]: true }));
+  const [nameTouched, setNameTouched] = useState(false);
+  const [targetsTouched, setTargetsTouched] = useState(false);
+  const [touchedAgentConfigs, setTouchedAgentConfigs] = useState<ReadonlySet<MachineId>>(
+    () => new Set()
+  );
+  const [touchedAliases, setTouchedAliases] = useState<ReadonlySet<MachineId>>(() => new Set());
+  const markAgentConfigTouched = (machineId: MachineId) =>
+    setTouchedAgentConfigs((previous) =>
+      previous.has(machineId) ? previous : new Set([...previous, machineId])
+    );
+  const markAliasTouched = (machineId: MachineId) =>
+    setTouchedAliases((previous) =>
+      previous.has(machineId) ? previous : new Set([...previous, machineId])
+    );
   const modelSearch = {
     searchPlaceholder: t('chat.runConfig.modelSearchPlaceholder', 'Search models'),
     emptyText: t('chat.runConfig.modelSearchEmpty', 'No models match'),
@@ -321,50 +321,67 @@ export function AgentRoleForm({
     else if (focusTarget === 'alias') aliasRef.current?.focus();
   }, [value.activeMachineId]);
 
+  const hasError = (code: AgentRoleFormError) => errors.includes(code);
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (errors.length > 0) {
-      setSubmitted(true);
-      if (errors.includes('name_required') || errors.includes('name_taken')) {
-        nameRef.current?.focus();
-      } else if (errors.includes('machine_required')) {
-        addMachineButtonRef.current?.focus();
-      } else if (errors.includes('agent_config_required')) {
-        const incomplete =
-          target && !target.agentConfigId
-            ? target
-            : value.targets.find((candidate) => !candidate.agentConfigId);
-        if (incomplete) {
-          if (incomplete.machineId !== value.activeMachineId) {
-            pendingFocusRef.current = 'agentConfig';
-            update({ activeMachineId: incomplete.machineId });
-          } else {
-            agentConfigTriggerRef.current?.focus();
-          }
-        }
-      } else if (errors.includes('alias_taken')) {
-        aliasRef.current?.focus();
+    if (errors.length === 0) {
+      onSubmit();
+      return;
+    }
+    setSubmitted(true);
+    if (hasError('name_required') || hasError('name_taken')) {
+      nameRef.current?.focus();
+      return;
+    }
+    if (hasError('machine_required')) {
+      addMachineButtonRef.current?.focus();
+      return;
+    }
+    if (hasError('agent_config_required')) {
+      const incomplete =
+        target && !target.agentConfigId
+          ? target
+          : value.targets.find((candidate) => !candidate.agentConfigId);
+      if (!incomplete) return;
+      if (incomplete.machineId !== value.activeMachineId) {
+        pendingFocusRef.current = 'agentConfig';
+        update({ activeMachineId: incomplete.machineId });
+      } else {
+        agentConfigTriggerRef.current?.focus();
       }
       return;
     }
-    onSubmit();
+    if (hasError('alias_taken')) {
+      const offending =
+        (target && target.alias.trim().length > 0 ? target : undefined) ??
+        value.targets.find((candidate) => candidate.alias.trim().length > 0) ??
+        value.targets[0];
+      if (!offending) return;
+      if (offending.machineId !== value.activeMachineId) {
+        pendingFocusRef.current = 'alias';
+        update({ activeMachineId: offending.machineId });
+      } else {
+        aliasRef.current?.focus();
+      }
+    }
   };
 
   const configOptionSelectors = selectorOptions
     ? selectAuthorableAgentRoleConfigOptions(selectorOptions.configOptionSelectors)
     : [];
   const capabilitiesUnavailable = selectorOptions?.capabilityAuthority === 'unavailable';
-  const hasError = (code: AgentRoleFormError) => errors.includes(code);
-  const showNameRequired = hasError('name_required') && (submitted || touched.name);
+  const showNameRequired = hasError('name_required') && (submitted || nameTouched);
   const showNameTaken =
-    hasError('name_taken') && (submitted || touched.name || value.name.trim().length > 0);
+    hasError('name_taken') && (submitted || nameTouched || value.name.trim().length > 0);
   const showMachineRequired =
-    value.targets.length === 0 && machines.length > 0 && (submitted || touched.targets);
-  const showAgentConfigError = submitted || touched.agentConfig || touched.targets;
+    value.targets.length === 0 && machines.length > 0 && (submitted || targetsTouched);
+  const showTargetAgentConfigError = (machineId: MachineId) =>
+    submitted || touchedAgentConfigs.has(machineId);
   const showOtherMachineIncomplete =
     hasError('agent_config_required') &&
     (!target || Boolean(target.agentConfigId)) &&
-    (submitted || touched.targets);
+    (submitted || targetsTouched);
 
   /** One answer of the open machine: its name on the left, its control on the right. */
   const prop = (label: string, control: ReactNode, id?: string, info?: ReactNode) => (
@@ -373,237 +390,241 @@ export function AgentRoleForm({
         {id ? <label htmlFor={id}>{label}</label> : label}
         {info ? <SettingsInfo label={label}>{info}</SettingsInfo> : null}
       </span>
-      <div {...stylex.props(styles.propControl)}>{control}</div>
+      <div {...stylex.props(settingsFieldStack)}>{control}</div>
     </>
   );
 
   /** The open machine's own settings: its agent, its `@` name, its run config and memory. */
-  const renderTarget = (open: AgentRoleTargetFormValue) => (
-    <>
-      {prop(
-        t('settings.agentRoles.form.agentConfig'),
-        <>
-          <Select.Root
-            items={agentConfigs.map((config) => ({
-              value: config.agentConfigId,
-              label: config.label,
-            }))}
-            value={open.agentConfigId ?? null}
-            disabled={agentConfigs.length === 0}
-            onOpenChange={(isOpen) => {
-              if (!isOpen) markTouched('agentConfig');
-            }}
-            onValueChange={(agentConfigId) => {
-              if (agentConfigId == null) return;
-              updateTarget({
-                agentConfigId: agentConfigId as AgentConfigId,
-                // Capabilities belong to the config; keeping the old model
-                // would carry a selection the new agent may not publish.
-                modeId: null,
-                modelId: null,
-                configOptionValues: {},
-              });
-            }}
-          >
-            <Select.Trigger
-              ref={agentConfigTriggerRef}
-              aria-label={t('settings.agentRoles.form.agentConfig')}
-              aria-invalid={
-                (showAgentConfigError &&
-                  hasError('agent_config_required') &&
-                  !open.agentConfigId) ||
-                undefined
-              }
-              onBlur={(event) => {
-                if (event.currentTarget.getAttribute('aria-expanded') !== 'true') {
-                  markTouched('agentConfig');
-                }
+  const renderTarget = (open: AgentRoleTargetFormValue) => {
+    const showOpenAgentConfigError =
+      showTargetAgentConfigError(open.machineId) &&
+      hasError('agent_config_required') &&
+      !open.agentConfigId;
+    const showOpenAliasTaken =
+      hasError('alias_taken') &&
+      (submitted || touchedAliases.has(open.machineId) || open.alias.trim().length > 0);
+    const agentConfigErrorId = `${fieldId}-agent-config-error`;
+    const aliasErrorId = `${fieldId}-alias-error`;
+    return (
+      <>
+        {prop(
+          t('settings.agentRoles.form.agentConfig'),
+          <>
+            <Select.Root
+              items={agentConfigs.map((config) => ({
+                value: config.agentConfigId,
+                label: config.label,
+              }))}
+              value={open.agentConfigId ?? null}
+              disabled={agentConfigs.length === 0}
+              onOpenChange={(isOpen) => {
+                if (!isOpen) markAgentConfigTouched(open.machineId);
+              }}
+              onValueChange={(agentConfigId) => {
+                if (agentConfigId == null) return;
+                updateTarget({
+                  agentConfigId: agentConfigId as AgentConfigId,
+                  // Capabilities belong to the config; keeping the old model
+                  // would carry a selection the new agent may not publish.
+                  modeId: null,
+                  modelId: null,
+                  configOptionValues: {},
+                });
               }}
             >
-              <Select.Value placeholder={t('settings.agentRoles.form.agentConfigPlaceholder')} />
-            </Select.Trigger>
-            <Select.Content>
-              {agentConfigs.map((config) => (
-                <Select.Item key={config.agentConfigId} value={config.agentConfigId}>
-                  {config.label}
-                </Select.Item>
-              ))}
-            </Select.Content>
-          </Select.Root>
-          <FieldError
-            message={
-              showAgentConfigError &&
-              hasError('agent_config_required') &&
-              !open.agentConfigId &&
-              agentConfigs.length > 0
-                ? t('settings.agentRoles.errors.agentConfigRequired', 'Select an agent config.')
-                : undefined
-            }
-          />
-        </>
-      )}
-      {agentConfigs.length === 0 ? (
-        <div {...stylex.props(styles.span)}>
-          <FormMessage tone="warning">{t('settings.agentRoles.form.noAgentConfigs')}</FormMessage>
-          {onAddAgent ? (
-            <Button
-              type="button"
-              variant="secondary"
-              size="small"
-              onClick={() => onAddAgent(open.machineId)}
-            >
-              {t('settings.agentRoles.form.addAgentOnMachine', 'Add an agent on {{machine}}', {
-                machine: machineOf(open.machineId).label,
-              })}
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
-      {multiTarget
-        ? prop(
-            t('settings.agentRoles.form.alias'),
-            <>
-              <Input
-                ref={aliasRef}
-                id={`${fieldId}-alias`}
-                autoComplete="off"
-                maxLength={AGENT_ROLE_ALIAS_MAX_LENGTH}
-                leading={<span aria-hidden="true">@</span>}
-                placeholder={mentionOf({ ...open, alias: '' })}
-                aria-invalid={
-                  (hasError('alias_taken') &&
-                    (submitted || touched.alias || open.alias.trim().length > 0)) ||
-                  undefined
-                }
-                value={open.alias}
-                onBlur={() => markTouched('alias')}
-                onChange={(event) => updateTarget({ alias: event.target.value })}
-              />
-              <FieldError
-                message={
-                  hasError('alias_taken') &&
-                  (submitted || touched.alias || open.alias.trim().length > 0)
-                    ? t('settings.agentRoles.errors.aliasTaken')
+              <Select.Trigger
+                ref={agentConfigTriggerRef}
+                aria-label={t('settings.agentRoles.form.agentConfig')}
+                aria-invalid={showOpenAgentConfigError || undefined}
+                aria-describedby={
+                  showOpenAgentConfigError && agentConfigs.length > 0
+                    ? agentConfigErrorId
                     : undefined
                 }
-              />
-            </>,
-            `${fieldId}-alias`
+                onBlur={(event) => {
+                  if (event.currentTarget.getAttribute('aria-expanded') !== 'true') {
+                    markAgentConfigTouched(open.machineId);
+                  }
+                }}
+              >
+                <Select.Value placeholder={t('settings.agentRoles.form.agentConfigPlaceholder')} />
+              </Select.Trigger>
+              <Select.Content>
+                {agentConfigs.map((config) => (
+                  <Select.Item key={config.agentConfigId} value={config.agentConfigId}>
+                    {config.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+            <FieldError
+              id={agentConfigErrorId}
+              message={
+                showOpenAgentConfigError && agentConfigs.length > 0
+                  ? t('settings.agentRoles.errors.agentConfigRequired', 'Select an agent config.')
+                  : undefined
+              }
+            />
+          </>
+        )}
+        {agentConfigs.length === 0 ? (
+          <div {...stylex.props(styles.span)}>
+            <FormMessage tone="warning">{t('settings.agentRoles.form.noAgentConfigs')}</FormMessage>
+            {onAddAgent ? (
+              <Button
+                type="button"
+                variant="secondary"
+                size="small"
+                onClick={() => onAddAgent(open.machineId)}
+              >
+                {t('settings.agentRoles.form.addAgentOnMachine', 'Add an agent on {{machine}}', {
+                  machine: machineOf(open.machineId).label,
+                })}
+              </Button>
+            ) : null}
+          </div>
+        ) : null}
+        {multiTarget
+          ? prop(
+              t('settings.agentRoles.form.alias'),
+              <>
+                <Input
+                  ref={aliasRef}
+                  id={`${fieldId}-alias`}
+                  autoComplete="off"
+                  maxLength={AGENT_ROLE_ALIAS_MAX_LENGTH}
+                  leading={<span aria-hidden="true">@</span>}
+                  placeholder={mentionOf({ ...open, alias: '' })}
+                  aria-invalid={showOpenAliasTaken || undefined}
+                  aria-describedby={showOpenAliasTaken ? aliasErrorId : undefined}
+                  value={open.alias}
+                  onBlur={() => markAliasTouched(open.machineId)}
+                  onChange={(event) => updateTarget({ alias: event.target.value })}
+                />
+                <FieldError
+                  id={aliasErrorId}
+                  message={
+                    showOpenAliasTaken ? t('settings.agentRoles.errors.aliasTaken') : undefined
+                  }
+                />
+              </>,
+              `${fieldId}-alias`
+            )
+          : null}
+        {open.agentConfigId ? (
+          capabilitiesUnavailable || !selectorOptions ? (
+            <div {...stylex.props(styles.span)}>
+              <FormMessage tone="warning">
+                {t('settings.agentRoles.form.capabilitiesUnavailable')}
+              </FormMessage>
+            </div>
+          ) : (
+            <>
+              {selectorOptions.modelOptions.length > 0
+                ? prop(
+                    t('settings.agentRoles.form.model'),
+                    <SearchableSelect
+                      ariaLabel={t('settings.agentRoles.form.model')}
+                      value={open.modelId}
+                      options={selectorOptions.modelOptions}
+                      searchText={(option) => [option.description]}
+                      onChange={(modelId) => updateTarget({ modelId })}
+                      {...modelSearch}
+                    />
+                  )
+                : null}
+              {selectorOptions.modeOptions.length > 0
+                ? prop(
+                    t('settings.agentRoles.form.mode'),
+                    <SearchableSelect
+                      ariaLabel={t('settings.agentRoles.form.mode')}
+                      value={open.modeId}
+                      options={selectorOptions.modeOptions}
+                      onChange={(modeId) => updateTarget({ modeId })}
+                      {...optionSearch}
+                    />
+                  )
+                : null}
+              {configOptionSelectors.map((selector) => {
+                const value = open.configOptionValues[selector.configId];
+                const onOptionChange = (next: string | boolean) =>
+                  updateTarget({
+                    configOptionValues: { ...open.configOptionValues, [selector.configId]: next },
+                  });
+                const id = `${fieldId}-option-${selector.configId}`;
+                return (
+                  <Fragment key={selector.configId}>
+                    {prop(
+                      selector.label,
+                      selector.type === 'boolean' ? (
+                        <div {...stylex.props(styles.propSwitch)}>
+                          <Switch
+                            id={id}
+                            checked={value === true}
+                            onCheckedChange={(checked) => onOptionChange(checked)}
+                          />
+                        </div>
+                      ) : (
+                        <SearchableSelect
+                          ariaLabel={selector.label}
+                          value={typeof value === 'string' ? value : null}
+                          options={selector.options}
+                          onChange={(next) => {
+                            if (next !== null) onOptionChange(next);
+                          }}
+                          {...optionSearch}
+                        />
+                      ),
+                      selector.type === 'boolean' ? id : undefined,
+                      selector.description
+                    )}
+                  </Fragment>
+                );
+              })}
+            </>
           )
-        : null}
-      {open.agentConfigId ? (
-        capabilitiesUnavailable || !selectorOptions ? (
+        ) : null}
+        {issues.length > 0 ? (
           <div {...stylex.props(styles.span)}>
             <FormMessage tone="warning">
-              {t('settings.agentRoles.form.capabilitiesUnavailable')}
+              <span {...stylex.props(styles.issuesTitle)}>
+                {t('settings.agentRoles.form.incompatibleTitle')}
+              </span>
+              <ul {...stylex.props(styles.issues)}>
+                {issues.map((issue, index) => (
+                  <li key={`${issue.kind}-${index}`}>
+                    <RunConfigIssueText issue={issue} />
+                  </li>
+                ))}
+              </ul>
             </FormMessage>
           </div>
-        ) : (
-          <>
-            {selectorOptions.modelOptions.length > 0
-              ? prop(
-                  t('settings.agentRoles.form.model'),
-                  <SearchableSelect
-                    ariaLabel={t('settings.agentRoles.form.model')}
-                    value={open.modelId}
-                    options={selectorOptions.modelOptions}
-                    searchText={(option) => [option.description]}
-                    onChange={(modelId) => updateTarget({ modelId })}
-                    {...modelSearch}
-                  />
-                )
-              : null}
-            {selectorOptions.modeOptions.length > 0
-              ? prop(
-                  t('settings.agentRoles.form.mode'),
-                  <SearchableSelect
-                    ariaLabel={t('settings.agentRoles.form.mode')}
-                    value={open.modeId}
-                    options={selectorOptions.modeOptions}
-                    onChange={(modeId) => updateTarget({ modeId })}
-                    {...optionSearch}
-                  />
-                )
-              : null}
-            {configOptionSelectors.map((selector) => {
-              const value = open.configOptionValues[selector.configId];
-              const onOptionChange = (next: string | boolean) =>
-                updateTarget({
-                  configOptionValues: { ...open.configOptionValues, [selector.configId]: next },
-                });
-              const id = `${fieldId}-option-${selector.configId}`;
-              return (
-                <Fragment key={selector.configId}>
-                  {prop(
-                    selector.label,
-                    selector.type === 'boolean' ? (
-                      <div {...stylex.props(styles.propSwitch)}>
-                        <Switch
-                          id={id}
-                          checked={value === true}
-                          onCheckedChange={(checked) => onOptionChange(checked)}
-                        />
-                      </div>
-                    ) : (
-                      <SearchableSelect
-                        ariaLabel={selector.label}
-                        value={typeof value === 'string' ? value : null}
-                        options={selector.options}
-                        onChange={(next) => {
-                          if (next !== null) onOptionChange(next);
-                        }}
-                        {...optionSearch}
-                      />
-                    ),
-                    selector.type === 'boolean' ? id : undefined,
-                    selector.description
-                  )}
-                </Fragment>
-              );
+        ) : null}
+        {memoryPicker ? (
+          <div {...stylex.props(styles.span, styles.group)}>
+            <span {...stylex.props(styles.propLabel)}>{t('settings.agentRoles.form.memory')}</span>
+            {memoryPicker}
+          </div>
+        ) : null}
+        <div {...stylex.props(styles.span, styles.removeTarget)}>
+          <Button
+            type="button"
+            size="small"
+            variant="ghost"
+            tone="destructive"
+            onClick={() => {
+              setTargetsTouched(true);
+              onChange(removeAgentRoleFormTarget(value, open.machineId));
+            }}
+          >
+            {t('settings.agentRoles.form.removeFromMachine', {
+              machine: activeMachine?.label ?? '',
             })}
-          </>
-        )
-      ) : null}
-      {issues.length > 0 ? (
-        <div {...stylex.props(styles.span)}>
-          <FormMessage tone="warning">
-            <span {...stylex.props(styles.issuesTitle)}>
-              {t('settings.agentRoles.form.incompatibleTitle')}
-            </span>
-            <ul {...stylex.props(styles.issues)}>
-              {issues.map((issue, index) => (
-                <li key={`${issue.kind}-${index}`}>
-                  <RunConfigIssueText issue={issue} />
-                </li>
-              ))}
-            </ul>
-          </FormMessage>
+          </Button>
         </div>
-      ) : null}
-      {memoryPicker ? (
-        <div {...stylex.props(styles.span, styles.group)}>
-          <span {...stylex.props(styles.propLabel)}>{t('settings.agentRoles.form.memory')}</span>
-          {memoryPicker}
-        </div>
-      ) : null}
-      <div {...stylex.props(styles.span, styles.removeTarget)}>
-        <Button
-          type="button"
-          size="small"
-          variant="ghost"
-          tone="destructive"
-          onClick={() => {
-            markTouched('targets');
-            onChange(removeAgentRoleFormTarget(value, open.machineId));
-          }}
-        >
-          {t('settings.agentRoles.form.removeFromMachine', {
-            machine: activeMachine?.label ?? '',
-          })}
-        </Button>
-      </div>
-    </>
-  );
+      </>
+    );
+  };
 
   return (
     <form {...withClassName(stylex.props(catalog.editorForm, xstyle), className)} onSubmit={submit}>
@@ -611,7 +632,7 @@ export function AgentRoleForm({
         <div {...stylex.props(styles.groups)}>
           {/* The Role's own label, shown as itself: an emoji and a name need no
               heading to be read. */}
-          <div {...stylex.props(styles.fieldStack)}>
+          <div {...stylex.props(settingsFieldStack)}>
             <Input
               ref={nameRef}
               id={`${fieldId}-name`}
@@ -627,11 +648,15 @@ export function AgentRoleForm({
               maxLength={AGENT_ROLE_NAME_MAX_LENGTH}
               placeholder={t('settings.agentRoles.form.name')}
               aria-invalid={showNameRequired || showNameTaken || undefined}
+              aria-describedby={
+                showNameRequired || showNameTaken ? `${fieldId}-name-error` : undefined
+              }
               value={value.name}
-              onBlur={() => markTouched('name')}
+              onBlur={() => setNameTouched(true)}
               onChange={(event) => update({ name: event.target.value })}
             />
             <FieldError
+              id={`${fieldId}-name-error`}
               message={
                 showNameRequired
                   ? t('settings.agentRoles.errors.nameRequired', 'Give this role a name.')
@@ -688,17 +713,22 @@ export function AgentRoleForm({
             {value.targets.length === 0 ? (
               machines.length === 0 ? (
                 <FormMessage tone="warning">{t('settings.agentRoles.form.noMachines')}</FormMessage>
-              ) : showMachineRequired ? (
-                <p role="alert" {...stylex.props(catalog.meta, styles.inlineError)}>
-                  {t('settings.agentRoles.errors.machineRequired')}
-                </p>
               ) : (
-                <p {...stylex.props(catalog.meta)}>
-                  {t('settings.agentRoles.form.machinePlaceholder', 'Select a machine')}
+                <p
+                  role={showMachineRequired ? 'alert' : undefined}
+                  {...stylex.props(
+                    catalog.meta,
+                    styles.machineHint,
+                    showMachineRequired && styles.machineHintError
+                  )}
+                >
+                  {showMachineRequired
+                    ? t('settings.agentRoles.errors.machineRequired')
+                    : t('settings.agentRoles.form.machinePlaceholder', 'Select a machine')}
                 </p>
               )
             ) : (
-              <div {...stylex.props(styles.fieldStack)}>
+              <div {...stylex.props(settingsFieldStack)}>
                 <div {...stylex.props(settingsRecordsCard)}>
                   {value.targets.map((candidate, index) => {
                     const machine = machineOf(candidate.machineId);
@@ -735,7 +765,7 @@ export function AgentRoleForm({
                             {...stylex.props(
                               styles.targetAgent,
                               !candidate.agentConfigId &&
-                                showAgentConfigError &&
+                                showTargetAgentConfigError(candidate.machineId) &&
                                 styles.targetAgentMissing
                             )}
                           >

@@ -299,4 +299,128 @@ describe('AgentRoleForm deferred validation', () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(container.textContent).toContain('Add the role to at least one machine.');
   });
+
+  it('scopes agent-config touched state per machine and expands collapsed targets on alias_taken submit', async () => {
+    const { AgentRoleForm: RealAgentRoleForm } = await vi.importActual<
+      typeof import('../src/components/settings/agent-role-form')
+    >('../src/components/settings/agent-role-form');
+    const machineTwo = 'machine-2' as MachineId;
+    const onSubmit = vi.fn();
+
+    function MultiMachineHarness() {
+      const [formValue, setFormValue] = useState<AgentRoleFormValue>({
+        ...EMPTY_AGENT_ROLE_FORM_VALUE,
+        name: 'Reviewer',
+        activeMachineId: machineId,
+        targets: [createAgentRoleTargetFormValue(machineId)],
+      });
+      return (
+        <>
+          <button
+            type="button"
+            data-add-second
+            onClick={() =>
+              setFormValue((prev) => ({
+                ...prev,
+                activeMachineId: machineTwo,
+                targets: [...prev.targets, createAgentRoleTargetFormValue(machineTwo)],
+              }))
+            }
+          >
+            Add second
+          </button>
+          <RealAgentRoleForm
+            value={formValue}
+            onChange={setFormValue}
+            machines={[
+              { machineId, label: 'Build machine', online: true },
+              { machineId: machineTwo, label: 'Remote box', online: true },
+            ]}
+            agentConfigs={[
+              {
+                agentConfigId: 'config-1' as import('@lody/shared').AgentConfigId,
+                label: 'Codex',
+              },
+            ]}
+            selectorOptions={null}
+            issues={[]}
+            errors={['agent_config_required']}
+            onSubmit={onSubmit}
+            onCancel={() => {}}
+          />
+        </>
+      );
+    }
+
+    await act(async () => root.render(<MultiMachineHarness />));
+
+    // Blur Machine 1's agent config trigger -> marks Machine 1 invalid.
+    const trigger1 = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Agent config"]'
+    )!;
+    await act(async () => {
+      trigger1.focus();
+      trigger1.blur();
+    });
+    expect(trigger1.getAttribute('aria-invalid')).toBe('true');
+
+    // Adding untouched Machine 2 must stay calm (not inherit Machine 1's touched state).
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-add-second]')!.click());
+    const trigger2 = container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Agent config"]'
+    )!;
+    expect(trigger2.getAttribute('aria-invalid')).toBeNull();
+
+    // Collapsing targets with alias_taken and submitting expands and focuses the offending alias.
+    function AliasHarness() {
+      const [formValue, setFormValue] = useState<AgentRoleFormValue>({
+        ...EMPTY_AGENT_ROLE_FORM_VALUE,
+        name: 'Reviewer',
+        activeMachineId: null,
+        targets: [
+          {
+            ...createAgentRoleTargetFormValue(machineId),
+            agentConfigId: 'config-1' as import('@lody/shared').AgentConfigId,
+          },
+          {
+            ...createAgentRoleTargetFormValue(machineTwo),
+            agentConfigId: 'config-1' as import('@lody/shared').AgentConfigId,
+            alias: 'dup-alias',
+          },
+        ],
+      });
+      return (
+        <RealAgentRoleForm
+          value={formValue}
+          onChange={setFormValue}
+          machines={[
+            { machineId, label: 'Build machine', online: true },
+            { machineId: machineTwo, label: 'Remote box', online: true },
+          ]}
+          agentConfigs={[
+            {
+              agentConfigId: 'config-1' as import('@lody/shared').AgentConfigId,
+              label: 'Codex',
+            },
+          ]}
+          selectorOptions={null}
+          issues={[]}
+          errors={['alias_taken']}
+          onSubmit={onSubmit}
+          onCancel={() => {}}
+        />
+      );
+    }
+
+    await act(async () => root.render(<AliasHarness />));
+    const form = container.querySelector('form')!;
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(onSubmit).not.toHaveBeenCalled();
+    const aliasInput = container.querySelector<HTMLInputElement>('input[value="dup-alias"]');
+    expect(aliasInput).toBeTruthy();
+    expect(aliasInput?.getAttribute('aria-invalid')).toBe('true');
+    expect(document.activeElement).toBe(aliasInput);
+  });
 });

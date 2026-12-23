@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { KeyRound, Plus, Trash2 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -241,8 +241,10 @@ export function McpConnectionForm({
   const { t } = useTranslation();
   const fieldId = useId();
   const nameRef = useRef<HTMLInputElement>(null);
+  const pendingNameFocusRef = useRef(false);
   const [submitted, setSubmitted] = useState(false);
   const [nameTouched, setNameTouched] = useState(false);
+  const [sharedConfigOpen, setSharedConfigOpen] = useState(false);
   const [access] = useState(() => mcpEditorAccess(official, initialEntry));
   const hideDescription = Boolean(official);
   const advancedCredentials = Boolean(official);
@@ -267,11 +269,21 @@ export function McpConnectionForm({
   };
   const nameMissing = draft.name.trim().length === 0;
   const showNameRequired = nameMissing && (submitted || nameTouched);
+  useEffect(() => {
+    if (!sharedConfigOpen || !pendingNameFocusRef.current) return;
+    pendingNameFocusRef.current = false;
+    nameRef.current?.focus();
+  }, [sharedConfigOpen]);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (nameMissing) {
       setSubmitted(true);
-      nameRef.current?.focus();
+      if (machineFirst && !sharedConfigOpen) {
+        pendingNameFocusRef.current = true;
+        setSharedConfigOpen(true);
+      } else {
+        nameRef.current?.focus();
+      }
       return;
     }
     void onSubmit(buildMcpConnectionFormValue(draft, initialEntry));
@@ -315,6 +327,7 @@ export function McpConnectionForm({
         <Field
           htmlFor={`${fieldId}-name`}
           label={t('settings.mcp.form.name')}
+          errorId={`${fieldId}-name-error`}
           error={
             showNameRequired
               ? t('settings.mcp.errors.nameRequired', 'Give this server a name.')
@@ -327,6 +340,7 @@ export function McpConnectionForm({
             autoComplete="off"
             placeholder={t('settings.mcp.form.namePlaceholder')}
             aria-invalid={showNameRequired || undefined}
+            aria-describedby={showNameRequired ? `${fieldId}-name-error` : undefined}
             value={draft.name}
             onBlur={() => setNameTouched(true)}
             onChange={(event) => setDraft((current) => ({ ...current, name: event.target.value }))}
@@ -450,7 +464,11 @@ export function McpConnectionForm({
         {machineFirst ? (
           <>
             {authentication?.(dirty, draft.transport)}
-            <CollapsibleSection title={t('settings.mcp.form.sharedConfig')}>
+            <CollapsibleSection
+              title={t('settings.mcp.form.sharedConfig')}
+              open={sharedConfigOpen}
+              onOpenChange={setSharedConfigOpen}
+            >
               <p {...stylex.props(catalog.blockHint)}>{t('settings.mcp.sharedScope')}</p>
               {identitySection}
               {connectionSection}

@@ -346,4 +346,21 @@ describe('PromptShortcutForm command field', () => {
     expect(document.activeElement).toBe(commandInput);
     expect(document.body.querySelector('[role="alert"]')).toBeNull();
   });
+
+  it('keeps auto-deriving slash command from name after blurring an untouched empty command field', async () => {
+    await renderForm(shortcut({ name: '', slug: '', prompt: '' }), true);
+    const nameInput = document.body.querySelector<HTMLInputElement>('#shortcut-name')!;
+    const commandInput = slugInput();
+
+    await act(async () => {
+      commandInput.focus();
+      commandInput.blur();
+    });
+    expect(commandInput.getAttribute('aria-invalid')).toBe('true');
+
+    await type(nameInput, 'Code Review');
+    expect(commandInput.value).toBe('code-review');
+    expect(commandInput.getAttribute('aria-invalid')).toBeNull();
+    expect(warningVisible()).toBe(false);
+  });
 });

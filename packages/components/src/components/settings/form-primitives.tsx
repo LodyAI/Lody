@@ -4,7 +4,14 @@ import * as stylex from '@stylexjs/stylex';
 import { withClassName } from '@/lib/stylex';
 import { observeResizeOnAnimationFrame } from '@/lib/resize-observer';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { corner, duration, ease, radius, space } from '@lody/ui/tokens/scales.stylex';
+import {
+  corner,
+  duration,
+  ease,
+  radius,
+  space,
+  text as uiText,
+} from '@lody/ui/tokens/scales.stylex';
 import { Collapsible } from '@lody/ui/collapsible';
 import { Field as UiField } from '@lody/ui/field';
 import { Textarea, type TextareaProps } from '@lody/ui/textarea';
@@ -12,22 +19,25 @@ import { settingsSurface as surface } from './surface';
 import { settingsType as type } from './type.stylex';
 import { SettingsInfo } from './settings-info';
 
+const hasMessage = (value: ReactNode): boolean => value != null && value !== false && value !== '';
+
 const styles = stylex.create({
   field: { display: 'flex', flexDirection: 'column', gap: space[1.5], minWidth: 0 },
-  fieldControl: { display: 'flex', flexDirection: 'column', minWidth: 0 },
+  fieldStack: { display: 'flex', flexDirection: 'column', minWidth: 0 },
+  fieldChildren: { display: 'flex', flexDirection: 'column', gap: space[1.5], minWidth: 0 },
   fieldHead: { display: 'flex', alignItems: 'center', gap: space[1.5], minWidth: 0 },
   sectionHead: { display: 'flex', alignItems: 'center', gap: space[1], minWidth: 0 },
   fieldIcon: { display: 'inline-flex', color: colors.secondaryLabel },
   fieldHint: {
     margin: 0,
-    paddingTop: space[1.5],
-    fontSize: '12px',
-    lineHeight: '16px',
+    fontSize: uiText.footnoteSize,
+    lineHeight: uiText.footnoteLeading,
     color: colors.secondaryLabel,
     transitionProperty: 'color',
     transitionDuration: '160ms',
     transitionTimingFunction: 'ease',
   },
+  fieldHintOffset: { paddingTop: space[1.5] },
   fieldHintError: { color: colors.destructive },
   /**
    * Smooth, interruptible layout reveal for inline field errors: sits directly
@@ -58,9 +68,9 @@ const styles = stylex.create({
   errorText: {
     margin: 0,
     paddingTop: space[1.5],
-    fontSize: '12px',
+    fontSize: uiText.footnoteSize,
     fontWeight: 400,
-    lineHeight: '16px',
+    lineHeight: uiText.footnoteLeading,
     color: colors.destructive,
   },
   /**
@@ -172,44 +182,57 @@ const styles = stylex.create({
  * look like one surface drift apart one padding value at a time.
  */
 
-export function FieldError({ message }: { message?: ReactNode }) {
-  const open = message != null && message !== false && message !== '';
-  const [rendered, setRendered] = useState<ReactNode>(open ? message : null);
-  if (open && rendered !== message) {
-    setRendered(message);
+/** Vertical stack pairing a control with its collapsible `FieldError` without extra gap. */
+export const settingsFieldStack = styles.fieldStack;
+
+export function FieldError({ id, message }: { id?: string; message?: ReactNode }) {
+  const open = hasMessage(message);
+  const [prevOpen, setPrevOpen] = useState(open);
+  const [retained, setRetained] = useState<ReactNode>(open ? message : null);
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (open) setRetained(message);
+  } else if (open && typeof message === 'string' && retained !== message) {
+    setRetained(message);
   }
   useEffect(() => {
-    if (open || rendered == null) return undefined;
+    if (open || retained == null) return undefined;
     const reduced =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
     if (reduced) {
-      setRendered(null);
+      setRetained(null);
       return undefined;
     }
-    const timer = window.setTimeout(() => setRendered(null), 170);
+    const timer = window.setTimeout(() => setRetained(null), 170);
     return () => window.clearTimeout(timer);
-  }, [open, rendered]);
+  }, [open, retained]);
 
+  const display = open ? message : retained;
   return (
     <div
       data-slot="field-error"
       data-open={open ? 'true' : 'false'}
       {...stylex.props(styles.errorReveal, open && styles.errorRevealOpen)}
       onTransitionEnd={(event) => {
-        if (event.target === event.currentTarget && !open) {
-          setRendered(null);
+        if (
+          event.target === event.currentTarget &&
+          event.propertyName === 'grid-template-rows' &&
+          !open
+        ) {
+          setRetained(null);
         }
       }}
     >
-      <div {...stylex.props(styles.errorInner)}>
-        {rendered != null ? (
+      <div {...stylex.props(styles.errorInner)} inert={!open || undefined}>
+        {display != null ? (
           <p
+            id={open ? id : undefined}
             role={open ? 'alert' : undefined}
             aria-hidden={open ? undefined : true}
             {...stylex.props(styles.errorText)}
           >
-            {rendered}
+            {display}
           </p>
         ) : null}
       </div>
@@ -250,6 +273,7 @@ export function Field({
   info,
   icon,
   error,
+  errorId,
   children,
 }: {
   /** Associates the label with a control that owns an id; omit for a group. */
@@ -262,9 +286,12 @@ export function Field({
   icon?: ReactNode;
   /** Inline validation message shown directly beneath the control, replacing any hint in place. */
   error?: ReactNode;
+  /** Optional id for the rendered error element so the control can link `aria-describedby`. */
+  errorId?: string;
   children: ReactNode;
 }) {
-  const hasError = error != null && error !== false && error !== '';
+  const hasError = hasMessage(error);
+  const hasChildren = children != null && children !== false;
   return (
     <div {...stylex.props(styles.field)}>
       <div {...stylex.props(styles.fieldHead)}>
@@ -274,19 +301,36 @@ export function Field({
         </UiField.Label>
         {info != null ? <SettingsInfo label={label}>{info}</SettingsInfo> : null}
       </div>
-      <div {...stylex.props(styles.fieldControl)}>
-        {children}
-        {hint ? (
-          <p
-            role={hasError ? 'alert' : undefined}
-            {...stylex.props(styles.fieldHint, hasError && styles.fieldHintError)}
-          >
-            {hasError ? error : hint}
-          </p>
-        ) : (
-          <FieldError message={error} />
-        )}
-      </div>
+      {hasChildren ? (
+        <div {...stylex.props(styles.fieldStack)}>
+          <div {...stylex.props(styles.fieldChildren)}>{children}</div>
+          {hint ? (
+            <p
+              id={hasError ? errorId : undefined}
+              role={hasError ? 'alert' : undefined}
+              {...stylex.props(
+                styles.fieldHint,
+                styles.fieldHintOffset,
+                hasError && styles.fieldHintError
+              )}
+            >
+              {hasError ? error : hint}
+            </p>
+          ) : (
+            <FieldError id={errorId} message={error} />
+          )}
+        </div>
+      ) : hint ? (
+        <p
+          id={hasError ? errorId : undefined}
+          role={hasError ? 'alert' : undefined}
+          {...stylex.props(styles.fieldHint, hasError && styles.fieldHintError)}
+        >
+          {hasError ? error : hint}
+        </p>
+      ) : (
+        <FieldError id={errorId} message={error} />
+      )}
     </div>
   );
 }
@@ -305,6 +349,8 @@ export function CollapsibleSection({
   disabled,
   disabledHint,
   defaultOpen,
+  open: controlledOpen,
+  onOpenChange,
   action,
 }: {
   title: string;
@@ -313,9 +359,16 @@ export function CollapsibleSection({
   disabled?: boolean;
   disabledHint?: string;
   defaultOpen?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   action?: ReactNode;
 }) {
-  const [open, setOpen] = useState(!!defaultOpen);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(!!defaultOpen);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = (next: boolean) => {
+    if (controlledOpen === undefined) setUncontrolledOpen(next);
+    onOpenChange?.(next);
+  };
   return (
     <div {...stylex.props(styles.collapsibleItem)}>
       <Collapsible.Root open={open} onOpenChange={setOpen}>
