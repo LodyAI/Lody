@@ -2458,27 +2458,29 @@ export const LoroSidebar = memo(function LoroSidebar({
             {/* Keep the Archive icon steady while active; WebArchiveScreen's
                 header owns the explicit back affordance. Clicking the active
                 icon still returns cleanly to the previous page or Home. */}
-            {activeNav === 'archive' ? (
-              <IconButton
-                label={t('archive.leave', 'Leave Archive')}
-                title={t('archive.leave', 'Leave Archive')}
-                active
-                onClick={() => {
-                  if (canGoBack && commands.execute('nav.back')) return;
-                  if (canGoBack) {
-                    window.history.back();
-                    return;
-                  }
-                  onHomeClicked?.();
-                }}
-              >
-                <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-              </IconButton>
-            ) : (
-              <IconButton label={t('archive.title', 'Archive')} onClick={onArchiveClicked}>
-                <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-              </IconButton>
-            )}
+            <IconButton
+              label={
+                activeNav === 'archive'
+                  ? t('archive.leave', 'Leave Archive')
+                  : t('archive.title', 'Archive')
+              }
+              title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
+              active={activeNav === 'archive'}
+              onClick={
+                activeNav === 'archive'
+                  ? () => {
+                      if (canGoBack && commands.execute('nav.back')) return;
+                      if (canGoBack) {
+                        window.history.back();
+                        return;
+                      }
+                      onHomeClicked?.();
+                    }
+                  : onArchiveClicked
+              }
+            >
+              <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+            </IconButton>
 
             <IconButton
               label={t('settings.title', 'Settings')}

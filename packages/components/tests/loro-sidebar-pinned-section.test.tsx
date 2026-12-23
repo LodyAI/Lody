@@ -598,6 +598,8 @@ describe('LoroSidebar pinned section', () => {
         .map((button) => button.getAttribute('aria-label'))
     ).toEqual(['Help', 'Leave Archive', 'Settings']);
     expect(exit?.getAttribute('aria-current')).toBe('page');
+    // Keep the active Archive icon steady without a hover-swap back arrow.
+    expect(exit?.querySelectorAll('svg')).toHaveLength(1);
 
     // No history to return to in the test window: leaving goes Home.
     flushSync(() => {
@@ -1788,23 +1790,6 @@ describe('LoroSidebar pinned section', () => {
         );
       });
       expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
-    });
-
-    it('keeps the footer Archive icon steadily selected without a hover back arrow and exits Archive on click', () => {
-      const onHomeClicked = vi.fn();
-      renderSidebar({ activeNav: 'archive', onHomeClicked });
-
-      const archiveButton = container?.querySelector<HTMLButtonElement>(
-        'button[aria-current="page"][aria-label="Leave Archive"]'
-      );
-      expect(archiveButton).not.toBeNull();
-      // Only the steady Archive icon renders inside the active button (no hover swap arrow).
-      expect(archiveButton?.querySelectorAll('svg')).toHaveLength(1);
-
-      flushSync(() => {
-        archiveButton?.click();
-      });
-      expect(onHomeClicked).toHaveBeenCalledTimes(1);
     });
   });
 });

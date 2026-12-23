@@ -62,8 +62,6 @@ import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { UserAvatar } from '@/components/user-avatar';
 import { MobileArchiveScreen } from '@/components/mobile/mobile-archive-screen';
 import { WebArchiveScreen } from './web-archive-screen';
-import { commands } from '@/lib/commands';
-import { useNavigationAvailability } from '../sidebar-history-controls';
 import {
   getMachineFlockLocalProjects,
   getSessionLaunchConfigLegacyFields,
@@ -1736,11 +1734,9 @@ export function ArchiveView() {
   const isMobile = useIsMobile();
   const user = useAtomValue(userAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
-  const { canGoBack } = useNavigationAvailability();
-  const handleBack = useCallback(() => {
-    if (canGoBack && commands.execute('nav.back')) return;
-    if (canGoBack && typeof window !== 'undefined') {
-      window.history.back();
+  const handleBack = () => {
+    if (router.history.canGoBack()) {
+      router.history.back();
       return;
     }
     if (workspaceSlug) {
@@ -1751,7 +1747,7 @@ export function ArchiveView() {
     } else {
       void router.navigate({ to: '/' });
     }
-  }, [canGoBack, router, workspaceSlug]);
+  };
   const {
     archivedSessions,
     workspaceHistoryReadable,

@@ -59,11 +59,6 @@ const styles = stylex.create({
   sidebarToggle: { marginInlineStart: '-4px' },
   /* Align the leading 28px icon button's 16px glyph edge onto the page's
      gutter rail (6px inset per side) when no sidebar controls precede it. */
-  leadingAction: {
-    display: 'flex',
-    alignItems: 'center',
-    flexShrink: 0,
-  },
   leadingActionFlush: { marginInlineStart: '-6px' },
   glyph: { width: '16px', height: '16px' },
   glyphSmall: { width: '14px', height: '14px' },
@@ -169,7 +164,7 @@ export function WebArchiveScreen({
   const dragExemptClassName = windowDragStyle ? WINDOW_DRAG_EXEMPT_CLASS : undefined;
 
   return (
-    <Tooltip.Provider delay={400}>
+    <Tooltip.Provider>
       <div {...stylex.props(styles.screen)}>
         <header
           {...stylex.props(
@@ -189,24 +184,18 @@ export function WebArchiveScreen({
           ) : null}
           {isMultiSelectMode ? (
             <>
-              <div
-                {...stylex.props(
-                  styles.leadingAction,
-                  !isLeftSidebarHidden && styles.leadingActionFlush
-                )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="small"
+                icon
+                aria-label={t('archive.multiSelect.exit', 'Exit selection')}
+                xstyle={!isLeftSidebarHidden && styles.leadingActionFlush}
+                className={dragExemptClassName}
+                onClick={onExitMultiSelect}
               >
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="small"
-                  icon
-                  aria-label={t('archive.multiSelect.exit', 'Exit selection')}
-                  className={dragExemptClassName}
-                  onClick={onExitMultiSelect}
-                >
-                  <X {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
-                </Button>
-              </div>
+                <X {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
+              </Button>
               <span {...stylex.props(styles.selectedCount)}>
                 {t('archive.multiSelect.selected', '{{count}} selected', {
                   count: selectedCount,
@@ -242,28 +231,18 @@ export function WebArchiveScreen({
           ) : (
             <>
               {onBack ? (
-                <div
-                  {...stylex.props(
-                    styles.leadingAction,
-                    !isLeftSidebarHidden && styles.leadingActionFlush
-                  )}
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="small"
+                  icon
+                  aria-label={t('archive.leave', 'Leave Archive')}
+                  xstyle={!isLeftSidebarHidden && styles.leadingActionFlush}
+                  className={dragExemptClassName}
+                  onClick={onBack}
                 >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="small"
-                    icon
-                    aria-label={t('archive.leave', 'Leave Archive')}
-                    className={dragExemptClassName}
-                    onClick={onBack}
-                  >
-                    <ArrowLeft
-                      {...stylex.props(styles.glyph)}
-                      strokeWidth={1.5}
-                      aria-hidden="true"
-                    />
-                  </Button>
-                </div>
+                  <ArrowLeft {...stylex.props(styles.glyph)} strokeWidth={1.5} aria-hidden="true" />
+                </Button>
               ) : null}
               <h1 {...stylex.props(styles.title)}>{t('archive.title', 'Archive')}</h1>
               <div {...stylex.props(styles.spacer)} />
