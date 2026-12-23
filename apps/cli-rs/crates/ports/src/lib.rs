@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod acp_failure;
+pub mod agent_history;
 pub mod attachments;
 pub mod backend;
 pub mod code_collab;
@@ -24,6 +25,7 @@ pub mod workspace_bundle;
 pub mod workspace_catalog;
 
 pub use acp_failure::{AcpFailure, AcpOp, AcpPhase, AcpUserAction, MissingRuntime};
+pub use agent_history::{AgentHistoryListQuery, AgentHistoryReplay, AgentHistorySession};
 pub use attachments::{
     CloudAttachmentUploadPort, LocalImageSource, PrepareAttachmentRequest,
     PrepareLocalImageRequest, PreparedAttachmentResult, PreparedSessionImage,

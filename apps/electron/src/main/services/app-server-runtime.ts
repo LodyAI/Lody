@@ -138,6 +138,8 @@ export interface AppServerRuntimeOptions {
   readonly authSiteOrigin?: string
   readonly controlApiOrigin?: string
   readonly fetchFn?: typeof fetch
+  /** The user's login-shell and proxy environment, for agents and tools app-server starts. */
+  readonly resolveUserProcessEnv?: () => Promise<NodeJS.ProcessEnv>
   readonly spawnEnvOverrides?: NodeJS.ProcessEnv
   readonly getLocalAgentAutoStartEnabled?: () => boolean
   readonly authService?: AuthIdentitySource
@@ -325,7 +327,7 @@ export class AppServerRuntime {
       (async ({ binaryPath, dataDir, onOutput }) => {
         const hostSecret = randomBytes(32).toString('hex')
         const runId = randomUUID()
-        const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
+        const spawnEnv = (await options.resolveUserProcessEnv?.()) ?? { ...process.env }
         // Strip inherited platform/endpoint overrides so untrusted shell vars cannot
         // redirect lody-app-server away from Electron's logged-in target.
         for (const key of [

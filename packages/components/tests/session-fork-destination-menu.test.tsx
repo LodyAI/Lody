@@ -595,6 +595,7 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       kind: 'awaiting-ready',
       docReady: true,
       metaReady: false,
+      syncError: null,
     });
     store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkMetaReady(prev, t1));
     expect(store.get(optimisticForkRegistryAtom).active[t1]).toBeUndefined();
@@ -611,6 +612,7 @@ describe('Optimistic fork preview & Send Gate helpers', () => {
       kind: 'awaiting-ready',
       docReady: false,
       metaReady: true,
+      syncError: null,
     });
     store.set(optimisticForkRegistryAtom, (prev) => markOptimisticForkDocReady(prev, t2));
     expect(await wait2).toBe(true);

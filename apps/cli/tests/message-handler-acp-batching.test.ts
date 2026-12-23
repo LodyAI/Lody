@@ -85,7 +85,8 @@ const jsonResponse = (body: unknown, status = 200): Response =>
 
 // Repo setup/teardown crosses native async work, so run it on real timers.
 // Restoring real timers cannot settle yields already queued on a fake clock:
-// persistence can await setTimeout(0). Tests without batch-window assertions
+// persistence awaits setTimeout(0) once a drain exceeds 5ms, so on a slow
+// machine a fake clock hangs it. Tests without batch-window assertions
 // should keep real timers for the whole repo lifetime.
 const destroyRepoOnRealTimers = async (repo: LoroRepo) => {
   if (vi.isFakeTimers()) {
@@ -1133,6 +1134,7 @@ describe('MessageHandler ACP batching', () => {
   it.each(['turn-2', undefined] as const)(
     'does not route intermediate setup updates into the previous finalized turn snapshot (basedOnUserTurnId=%s)',
     async (basedOnUserTurnId) => {
+      vi.useRealTimers();
       const h = await createRecoveryHarness();
       try {
         wireIntermediateConfigSwitch(h);
@@ -2054,6 +2056,7 @@ describe('MessageHandler ACP batching', () => {
       submitted: ['old', 'replacement'],
     },
   ])('does not replay after output or retry a second time ($submitted)', async (options) => {
+    vi.useRealTimers();
     const h = await createRecoveryHarness(options);
     try {
       await h.service.continueSession(h.message);

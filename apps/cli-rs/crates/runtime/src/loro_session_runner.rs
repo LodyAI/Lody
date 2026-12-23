@@ -1429,7 +1429,7 @@ impl LoroSessionRunner {
                 return;
             }
         };
-        let (cfg, cwd, fingerprint, gitlab_config_entries) = (
+        let (mut cfg, cwd, fingerprint, gitlab_config_entries) = (
             prepared.cfg,
             prepared.cwd,
             prepared.fingerprint,
@@ -1504,7 +1504,28 @@ impl LoroSessionRunner {
             ),
         )
         .await;
-        let mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
+        let (raw_turn_input_cfg, meta_fields) = self
+            .read_turn_provenance_and_meta(workspace_id, session_id, &turn_id)
+            .await;
+        let mut mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
+        if let Err(err) = crate::memory_providers::apply_turn_memory_binding(
+            raw_turn_input_cfg.as_ref(),
+            &mut cfg.env,
+            &mut mcp_selection_digest,
+        ) {
+            self.finish_simple_failure(
+                workspace_id,
+                session_id,
+                &turn_id,
+                &assistant_id,
+                err.message(),
+                slot,
+                &sink,
+            )
+            .await;
+            roost_steer::clear_slot_active_assistant_id(slot);
+            return;
+        }
 
         let invocation = FrozenTurnInvocation {
             turn_id: turn_id.clone(),
@@ -1617,9 +1638,6 @@ impl LoroSessionRunner {
             ));
         }
 
-        let (raw_turn_input_cfg, meta_fields) = self
-            .read_turn_provenance_and_meta(workspace_id, session_id, &turn_id)
-            .await;
         let turn_input_cfg =
             crate::invocation_context::sanitize_loro_turn_input_config_with_provenance(
                 &turn,

@@ -70,6 +70,7 @@ pub mod keys {
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
@@ -85,6 +86,9 @@ pub mod keys {
     pub const GITLAB_ACCESS_TOKEN: &str = "GITLAB_ACCESS_TOKEN";
     pub const OAUTH_TOKEN: &str = "OAUTH_TOKEN";
     pub const GL_TOKEN: &str = "GL_TOKEN";
+    pub const NODEJS_ORG_MIRROR: &str = "NODEJS_ORG_MIRROR";
+    pub const NVM_NODEJS_ORG_MIRROR: &str = "NVM_NODEJS_ORG_MIRROR";
+    pub const NMEM_AGENT_ID: &str = "NMEM_AGENT_ID";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
@@ -286,6 +290,23 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+pub fn process_env_map() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+pub fn shell_path() -> Option<String> {
+    std::env::var(keys::SHELL).ok()
+}
+
+pub fn nodejs_mirror_urls() -> Vec<String> {
+    [keys::NODEJS_ORG_MIRROR, keys::NVM_NODEJS_ORG_MIRROR]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| v.starts_with("https://") || v.starts_with("http://"))
+        .collect()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1073,7 +1094,13 @@ pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
-fn isolated_git_base_env(extra_keys: &[&str]) -> BTreeMap<String, String> {
+/// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
+pub fn plugin_safe_mode_from_process() -> bool {
+    std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
+}
+
+/// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
+pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in [
         "PATH",
@@ -1088,10 +1115,7 @@ fn isolated_git_base_env(extra_keys: &[&str]) -> BTreeMap<String, String> {
         "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
-    ]
-    .into_iter()
-    .chain(extra_keys.iter().copied())
-    {
+    ] {
         if let Ok(value) = std::env::var(key) {
             env.insert(key.to_string(), value);
         }
@@ -1101,12 +1125,6 @@ fn isolated_git_base_env(extra_keys: &[&str]) -> BTreeMap<String, String> {
         "GIT_CONFIG_GLOBAL".into(),
         if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
     );
-    env
-}
-
-/// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
-pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
-    let mut env = isolated_git_base_env(&[]);
     env.insert("GIT_ALLOW_PROTOCOL".into(), "https".into());
     env.insert("GIT_CONFIG_COUNT".into(), "1".into());
     env.insert(
@@ -1119,8 +1137,10 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
 
 /// Isolate a GitHub checkout/fork without adding an auth header (e.g., public or local-only fork).
 pub fn github_isolated_env() -> BTreeMap<String, String> {
-    let mut env = isolated_git_base_env(&[]);
-    env.insert("GIT_ALLOW_PROTOCOL".into(), "https".into());
+    let mut env = github_checkout_env("", String::new());
+    env.remove("GIT_CONFIG_COUNT");
+    env.remove("GIT_CONFIG_KEY_0");
+    env.remove("GIT_CONFIG_VALUE_0");
     env
 }
 
