@@ -4,7 +4,7 @@
 
 use crate::automation_runner::{DISPATCH_RECONCILE_DELAY_MS, unwrap_source_checkpoint};
 use crate::{DaemonDependencies, DaemonRuntime};
-use lody_app::{PortError, PortErrorKind, PortResult, SessionId, WorkspaceId};
+use lody_app::{PortError, PortErrorKind, PortResult, SessionId, UserId, WorkspaceId};
 use lody_kernel::{automation_identity, parse_github_pr_url, pull_request_checkpoint_id};
 use lody_ports::{
     AutomationReceiptPatch, AutomationReceiptRecord, AutomationReceiptState,
@@ -417,6 +417,21 @@ fn collect_contained_session_ids(
         && let Ok(entries) = dp.list_workspace_session_meta_fields(workspace_id)
     {
         for (session_id, fields) in entries {
+            let deleted_in_fields = fields
+                .get("isDeleted")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || fields.get("deletedAt").is_some_and(|v| !v.is_null());
+            let deleted_in_engine = runtime
+                .deps
+                .engine
+                .read_session_meta(workspace_id, &SessionId(session_id.clone()))
+                .ok()
+                .flatten()
+                .is_some_and(|m| m.deleted);
+            if deleted_in_fields || deleted_in_engine {
+                continue;
+            }
             if let Some(parent) = fields
                 .get("parentSessionId")
                 .and_then(Value::as_str)
@@ -529,6 +544,12 @@ fn check_target_settled(
         .as_ref()
         .is_some_and(|r| r.is_session_busy_or_active(&scope.workspace_id, target_id))
         || meta.status == SessionRunStatus::Running
+        || crate::notifications::has_pending_delegated_work(
+            runtime.deps.inbox.as_ref(),
+            &runtime.deps.machine_id,
+            &scope.workspace_id,
+            target_id,
+        )
     {
         return Some("session_work_active");
     }
@@ -538,6 +559,16 @@ fn check_target_settled(
     }
     if meta.queued_count > 0 {
         return Some("queue_pending");
+    }
+    let dp = runtime
+        .loro_runner
+        .as_ref()
+        .map(|runner| Arc::clone(&runner.data_plane))
+        .or_else(|| runtime.data_plane_slot.read().clone());
+    if let Some(dp) = dp
+        && crate::session_goal::has_active_goal(dp.as_ref(), &scope.workspace_id, target_id)
+    {
+        return Some("goal_active");
     }
     let has_other_receipt = unfinished_receipts.iter().any(|r| {
         r.id != excluding_receipt_id
@@ -753,6 +784,64 @@ pub(crate) async fn execute_archive_receipt(
             return patch_receipt(runtime, scope, receipt, state, reason, retry_at, now_ms).await;
         }
     };
+
+    if let Some(owner_uid_str) = receipt
+        .rule
+        .get("ownerUserId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let owner_uid = UserId(owner_uid_str.to_string());
+        for sid in &archive_order {
+            match runtime
+                .verify_owned_automation_session(
+                    &scope.workspace_id,
+                    &SessionId(sid.clone()),
+                    &owner_uid,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(err) if err.kind == PortErrorKind::Conflict => {}
+                Err(err) if err.kind == PortErrorKind::Forbidden => {
+                    return patch_receipt(
+                        runtime,
+                        scope,
+                        receipt,
+                        AutomationReceiptState::Blocked,
+                        "permission_denied",
+                        None,
+                        now_ms,
+                    )
+                    .await;
+                }
+                Err(err) if err.kind == PortErrorKind::Unavailable => {
+                    return patch_receipt(
+                        runtime,
+                        scope,
+                        receipt,
+                        AutomationReceiptState::Blocked,
+                        "permission_unconfirmed",
+                        Some(now_ms.saturating_add(ARCHIVE_RETRY_DELAY_MS)),
+                        now_ms,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    return patch_receipt(
+                        runtime,
+                        scope,
+                        receipt,
+                        AutomationReceiptState::Blocked,
+                        "session_unavailable",
+                        Some(now_ms.saturating_add(ARCHIVE_RETRY_DELAY_MS)),
+                        now_ms,
+                    )
+                    .await;
+                }
+            }
+        }
+    }
 
     for sid in archive_order {
         runtime

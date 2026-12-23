@@ -45,6 +45,52 @@ impl SessionTitleGoalPort for RuntimeSessionTitleGoalPort {
     }
 }
 
+/// Returns `true` when the latest stored goal for `(workspace_id, session_id)` has
+/// `status == "active"`, matching TS `hasActiveGoal` / `isSessionGoalActive`.
+pub(crate) fn has_active_goal(
+    dp: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> bool {
+    let meta_fields = dp
+        .read_session_meta_fields_map(workspace_id, session_id)
+        .ok()
+        .flatten();
+    if let Some(goal) = meta_fields.as_ref().and_then(|m| m.get("latestGoal")) {
+        return goal.get("status").and_then(Value::as_str) == Some("active");
+    }
+    let is_roost = meta_fields
+        .as_ref()
+        .and_then(|m| m.get("historyBackend"))
+        .and_then(Value::as_str)
+        == Some("roost");
+    let entries = if is_roost {
+        dp.roost_read_raw_entries(workspace_id, session_id)
+            .unwrap_or_default()
+    } else {
+        dp.read_loro_session_history_entries(workspace_id, session_id)
+            .unwrap_or_default()
+    };
+    let latest_history_goal = entries.iter().rev().find_map(|entry| {
+        if entry.get("type").and_then(Value::as_str) == Some("goal") {
+            return Some(entry);
+        }
+        entry
+            .get("items")
+            .and_then(Value::as_array)
+            .and_then(|items| {
+                items
+                    .iter()
+                    .rev()
+                    .find(|item| item.get("type").and_then(Value::as_str) == Some("goal"))
+            })
+    });
+    latest_history_goal
+        .and_then(|g| g.get("status"))
+        .and_then(Value::as_str)
+        == Some("active")
+}
+
 /// Converts an [`AcpGoalSnapshot`] into the canonical `SessionGoalMessage` JSON stored in Meta.
 pub fn build_session_goal_meta_value(thread_id: &str, snapshot: &AcpGoalSnapshot) -> Value {
     let mut obj = serde_json::Map::new();
