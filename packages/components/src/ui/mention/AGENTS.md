@@ -33,13 +33,11 @@ composer without mention sources.
 - Navigation items may use `onMentionNavigate` to synchronously start work for
   their destination. It fires for mouse and keyboard navigation, but never for
   a forced commit of the same item.
-- Backspace/ArrowLeft pop a `<namespace>:` drill-down prefix back to the bare
-  trigger in one keystroke (`isMentionNavigationPrefix`); path drill-downs are
-  excluded so Backspace still walks a path one character at a time.
-  Tab/ArrowRight descend into a highlighted navigation item. Tab also
-  commits a highlighted non-navigation item the same way Enter does.
-  Shift+Tab still closes the menu so the composer mode-cycle binding
-  is not stolen.
+- Backspace pops a bare `<namespace>:` prefix (`isMentionNavigationPrefix`)
+  while walking paths character-by-character. Unmodified ArrowLeft pops that
+  prefix, recorded drill-down steps, or caller-resolved steps; unmodified
+  ArrowRight descends or confirms at token end. Tab descends or commits;
+  Shift+Tab closes so composer mode-cycle is not stolen.
 - A committed mention is one inline decorator node, so a caret cannot rest
   inside it; a requested offset inside snaps to the nearer edge. Non-collapsed
   selections stay native so copy and whole-region edits can span mentions; only a
@@ -117,7 +115,7 @@ composer without mention sources.
   Rows, group headings and status messages keep `flexShrink: 0` so wrapped text
   determines their height; the capped list scrolls instead of letting one block
   paint over its neighbour.
-  The entrance rises from the side the menu landed on (`--mention-rise`).
+  Desktop motion runs on an inner surface via Motion.
 
 ## Files
 

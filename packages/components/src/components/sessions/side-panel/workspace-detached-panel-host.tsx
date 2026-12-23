@@ -75,6 +75,7 @@ import {
 import { SessionBrowserPanel } from '../session-browser-panel';
 import { SessionChangesSidebar } from '../session-changes-sidebar';
 import { SessionConversationDiffPanel } from '../session-conversation-diff-panel';
+import { arePathsEquivalent } from '../session-conversation-diff-types';
 import { SessionFileActionsMenu } from '../session-file-actions-menu';
 import {
   SessionFileContentView,
@@ -393,15 +394,13 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
   const needsBrowseIndex = record.kind === 'files';
   const needsDiffIndex =
     record.kind === 'changes' ||
+    displayedViewerTab?.type === 'file' ||
     (displayedViewerTab?.type === 'diff' &&
       ((displayedViewerTab.mode ?? 'conversation') === 'base' ||
         displayedViewerTab.turnId === 'all-changes'));
   const needsFileProvider =
     activeSession !== null &&
-    (needsBrowseIndex ||
-      needsDiffIndex ||
-      displayedViewerTab?.type === 'file' ||
-      displayedViewerTab?.type === 'diff');
+    (needsBrowseIndex || needsDiffIndex || displayedViewerTab?.type === 'diff');
 
   const effectiveCodeCollabWorkspaceId = resolveEffectiveCodeCollabWorkspaceId({
     currentWorkspaceId,
@@ -441,7 +440,10 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
 
   const needsDiffSummary =
     activeSession !== null &&
-    (record.kind === 'changes' || record.kind === 'files' || displayedViewerTab?.type === 'diff');
+    (record.kind === 'changes' ||
+      record.kind === 'files' ||
+      displayedViewerTab?.type === 'diff' ||
+      displayedViewerTab?.type === 'file');
   const visibleFileRefreshTrigger = `${activeSession?.status?.type ?? ''}:${activeSession?.lastMessageAt ?? ''}:${machineOnlineStatus ?? ''}`;
   const {
     ready: sessionDiffReady,
@@ -620,6 +622,9 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
         />
       );
     } else if (displayedViewerTab.type === 'file') {
+      const hasWorkspaceChanges = changeFilePaths.some((path) =>
+        arePathsEquivalent(path, displayedViewerTab.filePath)
+      );
       body = (
         <SessionFileContentView
           key={`${activeSession.id}:${displayedViewerTab.id}`}
@@ -662,6 +667,11 @@ const WorkspaceDetachedPanelItem = memo(function WorkspaceDetachedPanelItem({
               ...(target.line === undefined ? {} : { startLine: target.line + 1 }),
             });
           }}
+          onOpenDiff={
+            hasWorkspaceChanges
+              ? (targetPath) => openChangesDiffInWindow(targetPath, changeFilePaths)
+              : undefined
+          }
           className={stylex.props(styles.rootFill).className}
         />
       );

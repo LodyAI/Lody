@@ -1250,6 +1250,11 @@ describe('MessageHandler permission wait wake-hold lifecycle', () => {
       expect(methods.slice(countAtSleep).every((m) => m === 'PUT')).toBe(true);
 
       internals.executionService.releaseTurnRuntime(runtime1Successor);
+      (
+        handler as unknown as {
+          clearSessionActivePresence: (id: SessionId) => void;
+        }
+      ).clearSessionActivePresence(sessionId);
       advanceBy(300_000);
       await tonboHold.flush();
       expect(methods.at(-1)).toBe('DELETE');

@@ -1,6 +1,7 @@
 # Private composition builds on public runners
 
 Status: implemented
+Archived: 2026-12-23
 Translation: current
 
 English | [中文](2026-11-11-private-composition-public-runners.zh.md)

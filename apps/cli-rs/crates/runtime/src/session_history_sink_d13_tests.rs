@@ -21,6 +21,8 @@ mod cases {
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: None,
             message_queue_updated_at: None,

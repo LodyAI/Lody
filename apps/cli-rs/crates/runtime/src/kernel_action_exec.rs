@@ -105,6 +105,7 @@ pub(crate) struct SessionSlot {
     pub state: SessionState,
     pub warm: Option<WarmLoroAgent>,
     pub idle_pump: Option<IdlePumpHandle>,
+    pub subagent_batcher: crate::subagent_batcher::SubagentEventBatcher,
     pub drain_active: bool,
     pub drain_rescan_requested: bool,
     pub doc_repair_requested: bool,
@@ -125,6 +126,8 @@ pub(crate) struct SessionSlot {
     pub in_flight_turn_id: Option<String>,
     pub pre_submit_canceled_turn_id: Option<String>,
     pub ownership_lost: bool,
+    /// `stop_session_runtime` is cancelling this slot's turn and will evict it.
+    pub stopping: bool,
     pub retire_lock: Arc<tokio::sync::Mutex<()>>,
     pub worktree_lease: Option<WorktreeLease>,
     pub resolved_workdir: Option<PathBuf>,
@@ -149,6 +152,7 @@ impl SessionSlot {
             state,
             warm: None,
             idle_pump: None,
+            subagent_batcher: crate::subagent_batcher::SubagentEventBatcher::default(),
             drain_active: false,
             drain_rescan_requested: false,
             doc_repair_requested: false,
@@ -169,6 +173,7 @@ impl SessionSlot {
             in_flight_turn_id: None,
             pre_submit_canceled_turn_id: None,
             ownership_lost: false,
+            stopping: false,
             retire_lock: Arc::new(tokio::sync::Mutex::new(())),
             worktree_lease: None,
             resolved_workdir: None,
@@ -196,21 +201,32 @@ impl SessionSlot {
                 .pending_permissions
                 .is_empty()
                 .then(|| format!("turn:{session_id}:{}", running.invocation.turn_id)),
-            SessionPhase::Idle { .. } | SessionPhase::Archived => self
-                .in_flight_turn_id
-                .as_ref()
-                .filter(|_| !self.state.is_archived() && !self.ownership_lost)
-                .map(|tid| format!("turn:{session_id}:{tid}")),
+            SessionPhase::Idle { .. } => {
+                if self.ownership_lost {
+                    None
+                } else if let Some(tid) = self.in_flight_turn_id.as_ref() {
+                    Some(format!("turn:{session_id}:{tid}"))
+                } else if self
+                    .state
+                    .has_live_out_of_turn_work(self.state.last_observed_clock_ms)
+                {
+                    Some(format!("out-of-turn:{session_id}"))
+                } else {
+                    None
+                }
+            }
+            SessionPhase::Archived => None,
         };
         if self.active_work_hold_id == desired {
             return;
         }
-        if let Some(prev) = self.active_work_hold_id.take() {
-            hold.end_work(&prev);
-        }
+        let prev = self.active_work_hold_id.take();
         if let Some(next) = desired {
             hold.begin_work(next.clone());
             self.active_work_hold_id = Some(next);
+        }
+        if let Some(prev) = prev {
+            hold.end_work(&prev);
         }
     }
 
@@ -352,7 +368,7 @@ impl SessionSlot {
                     } else {
                         owner_uid
                     },
-                    advertises_session_activity: true,
+                    advertises_session_activity: warm.port.advertises_session_activity(),
                 }),
             };
         }
@@ -803,7 +819,9 @@ pub(crate) fn translate_running_acp_event(
                 config_options: Value::Array(config_options),
             });
         }
-        AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {}
+        AcpInboundEvent::GoalUpdated { .. }
+        | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::SubagentEvent { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1282,12 +1300,41 @@ pub(crate) fn map_idle_acp_event_to_kernel(
             text,
             observed_at_ms: now_ms,
         }),
+        AcpInboundEvent::ToolCallDetail {
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            meta,
+            locations,
+            tool_name,
+        } => Some(KernelEvent::AgentToolCallDetail {
+            generation,
+            tool_call_id,
+            title,
+            status,
+            kind,
+            raw_input,
+            raw_output,
+            content,
+            meta,
+            locations,
+            tool_name,
+            observed_at_ms: now_ms,
+        }),
+        AcpInboundEvent::PlanUpdated { entries } => Some(KernelEvent::AgentPlanUpdated {
+            generation,
+            entries,
+            observed_at_ms: now_ms,
+        }),
         AcpInboundEvent::ToolStatus { .. }
-        | AcpInboundEvent::ToolCallDetail { .. }
-        | AcpInboundEvent::PlanUpdated { .. }
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::SubagentEvent { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
@@ -1297,26 +1344,41 @@ pub(crate) fn map_idle_acp_event_to_kernel(
 pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
+    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
     session_config: Option<lody_ports::AcpSessionStartupConfig>,
     sink_for_spawn: Arc<dyn AcpEventSink>,
     strict_resume: bool,
+    gitlab_config_entries: Vec<(String, String)>,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
-        let mut spec = deps
-            .artifacts
-            .resolve_acp_launch_spec(&cfg_owned, &cwd_owned, mcp_mounts)?;
-        let host_env = (deps.agent_env_builder)(&spec.command);
-        spec.env = crate::acp_helpers::merge_agent_spawn_env(&cfg_owned, host_env, spec.env);
-        spec.resume_session_id = resume_owned;
-        spec.session_config = session_config;
-        if strict_resume {
-            deps.acp.launch_session_strict_resume(&spec, sink_for_spawn)
-        } else {
-            deps.acp.launch_session(&spec, sink_for_spawn)
-        }
+        crate::managed_profile::launch_acp_session_with_profile(
+            &deps,
+            &cfg_owned,
+            &cwd_owned,
+            mcp_mounts,
+            managed_profile.as_ref(),
+            |spec| {
+                if !gitlab_config_entries.is_empty() {
+                    let overlay =
+                        lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
+                    spec.env.extend(overlay);
+                    spec.env
+                        .insert("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+                }
+                spec.resume_session_id = resume_owned;
+                spec.session_config = session_config;
+            },
+            |spec| {
+                if strict_resume {
+                    deps.acp.launch_session_strict_resume(spec, sink_for_spawn)
+                } else {
+                    deps.acp.launch_session(spec, sink_for_spawn)
+                }
+            },
+        )
     })
     .await
     .map_err(|e| PortError::new(PortErrorKind::Internal, format!("{e}")))??;
@@ -1480,10 +1542,12 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub workspace_id: &'a WorkspaceId,
     pub session_id: &'a str,
     pub cfg: &'a AgentConfigRecord,
+    pub managed_profile: Option<&'a crate::managed_profile::ResolvedAgentProfile>,
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],
     pub mcp_selection_digest: &'a str,
+    pub gitlab_config_entries: &'a [(String, String)],
     pub resume_session_id: Option<&'a str>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
@@ -1549,7 +1613,7 @@ pub(crate) async fn install_warm_acp_port(
         adapter_id: req.fingerprint.to_string(),
         mcp_selection_digest: req.mcp_selection_digest.to_string(),
         owner_user_id: requester_uid,
-        advertises_session_activity: true,
+        advertises_session_activity: port.advertises_session_activity(),
     })
 }
 

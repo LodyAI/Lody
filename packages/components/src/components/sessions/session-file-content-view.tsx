@@ -129,6 +129,7 @@ import {
 } from '@/hooks/use-code-collab-save-text';
 import { Button } from '@lody/ui/button';
 import { Tooltip } from '@lody/ui/tooltip';
+import { DiffFileViewModeTabs } from './session-panel-segmented-tabs';
 import { useCodeCollabLsp, type CodeCollabLspState } from '@/hooks/use-code-collab-lsp';
 import { useLatestRef } from '@/hooks/use-latest-ref';
 import {
@@ -243,25 +244,44 @@ const styles = stylex.create({
     flexDirection: 'column',
     overflow: 'hidden',
   },
-  /* The surface's own edge (the side-panel tab strip, the mobile drawer header)
-     already separates it; the bar is the same surface as the body, not a frame. */
   toolbar: {
     display: 'flex',
-    height: '2rem',
+    width: '100%',
+    height: '36px',
+    minHeight: '36px',
     flexShrink: 0,
     alignItems: 'center',
-    gap: '4px',
+    gap: '12px',
+    borderBottomWidth: '1px',
+    borderBottomStyle: 'solid',
+    borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
     backgroundColor: 'hsl(var(--background))',
-    paddingInline: '8px',
+    paddingInline: '12px',
   },
-  toolbarActions: { display: 'flex', marginInlineStart: 'auto', alignItems: 'center', gap: '4px' },
+  toolbarPath: {
+    minWidth: 0,
+    flex: '1 1 0%',
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+    fontSize: '12px',
+    lineHeight: '16px',
+    color: 'hsl(var(--muted-foreground))',
+  },
+  toolbarActions: {
+    display: 'flex',
+    marginInlineStart: 'auto',
+    flexShrink: 0,
+    alignItems: 'center',
+    gap: '2px',
+  },
   toolButton: {
     display: 'flex',
-    width: '24px',
-    height: '24px',
+    width: '26px',
+    height: '26px',
     alignItems: 'center',
     justifyContent: 'center',
-    borderRadius: '4px',
+    borderRadius: '6px',
     color: {
       default: 'hsl(var(--muted-foreground))',
       ':hover': 'hsl(var(--foreground))',
@@ -270,7 +290,7 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     backgroundColor: {
       default: null,
-      ':hover': 'hsl(var(--accent))',
+      ':hover': 'hsl(var(--hover))',
     },
     cursor: {
       default: null,
@@ -564,6 +584,8 @@ export type SessionFileContentViewProps = {
     readonly line?: number;
     readonly character?: number;
   }) => void;
+  /** Switch to the diff view for this file when it has workspace changes. */
+  onOpenDiff?: (filePath: string) => void;
   visualAnnotationReferenceKeys?: readonly string[];
   onAddVisualAnnotationToChat?: (reference: VisualAnnotationReferencePayload) => boolean | void;
   onAddSelectionToChat?: (selection: DocumentSelection) => boolean;
@@ -609,6 +631,7 @@ function SessionFileContentViewImpl({
   fileProviderRole,
   onSaveStateChange,
   onOpenFile,
+  onOpenDiff,
   visualAnnotationReferenceKeys,
   onAddVisualAnnotationToChat,
   onAddSelectionToChat,
@@ -2345,6 +2368,7 @@ function SessionFileContentViewImpl({
     (editingEnabled || isProviderEditorDirty);
   const showRefreshButton = isProviderContentSurface && isTextFileReady && !showHtmlRendered;
   const showViewerTopBar =
+    Boolean(onOpenDiff) ||
     showPreviewToggle ||
     isMarkdownTextFile ||
     (isHtmlFile && isTextFileReady) ||
@@ -2358,6 +2382,14 @@ function SessionFileContentViewImpl({
     <div className={[viewerRootClassName, className].filter(Boolean).join(' ')}>
       {showViewerTopBar ? (
         <div {...stylex.props(styles.toolbar)}>
+          {onOpenDiff ? (
+            <>
+              <DiffFileViewModeTabs value="file" onSelectDiff={() => onOpenDiff(normalizedPath)} />
+              <span {...stylex.props(styles.toolbarPath)} title={normalizedPath}>
+                {normalizedPath}
+              </span>
+            </>
+          ) : null}
           <div {...stylex.props(styles.toolbarActions)}>
             {showPreviewToggle ? (
               <FilePreviewToggle

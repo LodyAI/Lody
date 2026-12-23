@@ -1494,7 +1494,9 @@ export function BillingSettingsView({
                     event.key === 'Enter' &&
                     code.trim() &&
                     !redeemPending &&
-                    !checkoutInProgress
+                    !overview.subscriptionSetupPending &&
+                    !paymentProcessing &&
+                    !externalCheckoutPending
                   ) {
                     onRedeemCode(code.trim());
                   }
@@ -1507,7 +1509,13 @@ export function BillingSettingsView({
             <Button
               variant="secondary"
               size="small"
-              disabled={redeemPending || checkoutInProgress || !code.trim()}
+              disabled={
+                redeemPending ||
+                overview.subscriptionSetupPending ||
+                paymentProcessing ||
+                externalCheckoutPending ||
+                !code.trim()
+              }
               onClick={() => onRedeemCode(code.trim())}
             >
               {redeemPending ? <Spinner size="small" /> : null}

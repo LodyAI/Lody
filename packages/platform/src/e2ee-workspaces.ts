@@ -303,11 +303,13 @@ export interface E2eeWorkspaceRuntime
    * Grants nothing: callers still read `memberJoinRequests`, keep their poll as a
    * fallback, and release the subscription when unmounting or leaving the workspace. */
   subscribePendingMemberRequests?(workspaceId: string, changed: () => void): () => void;
-  /** Unattended automatic mode is disabled; only `'explicit'` administrator approval is permitted. */
+  /** Unattended automatic mode is disabled; only `'explicit'` administrator approval is permitted.
+   * `keyPackageHex` is the package the administrator reviewed: the host refuses any other one. */
   approveMemberJoin?(
     workspaceId: string,
     requestId: string,
-    mode: 'automatic' | 'explicit'
+    mode: 'automatic' | 'explicit',
+    keyPackageHex: string
   ): Promise<{ admitted: boolean; keyPending: boolean; keyDelivery?: E2eeMemberKeyDeliveryState }>;
   /** Main-owned key delivery after admission. Reason codes only; never key or token bytes. */
   memberKeyDeliveries?(workspaceId: string): Promise<{ items: E2eeMemberKeyDelivery[] }>;

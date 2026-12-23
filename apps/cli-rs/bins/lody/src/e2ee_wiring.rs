@@ -9,10 +9,11 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use lody_app::{ApplicationService, LocalE2eeControlPort, RemoteE2eeRpcEnvelope};
 use lody_backend::{
     CloudSyncBridge, ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeRpcEnvelope,
-    E2eeRpcLiveMode, E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport,
-    E2eeWipeFencePort, E2eeWorkspaceAccessProvider, LocalFsE2eeWipeFence, ServerProfile,
-    WorkspaceAccessRpcTokenSource, load_server_bearer_token, load_server_profile,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
+    E2eeRemovedTombstone, E2eeRpcEnvelope, E2eeRpcLiveMode, E2eeRpcRequestHandler,
+    E2eeRpcTokenSource, E2eeStreamsRpcTransport, E2eeWipeFencePort, E2eeWorkspaceAccessProvider,
+    LocalFsE2eeWipeFence, ServerProfile, WorkspaceAccessRpcTokenSource, load_server_bearer_token,
+    load_server_profile,
 };
 use lody_core::e2ee::rpc_secret::{
     E2EE_CODE_COLLAB_V3_MAX_ENVELOPE_BYTES, E2EE_CODE_COLLAB_V3_MAX_RESPONSE_OUTCOME_BYTES,
@@ -29,11 +30,11 @@ use lody_ports::{
 };
 use lody_runtime::e2ee_gateway::{
     ContinuationSourceTurn, DaemonE2eeBusinessRpcExecutor, E2eeBusinessRpcExecutor,
-    HumanExecutionRoot, JournaledRpc, LedgerE2eeWorkspaceTrust, MachineKeyProvider,
-    MachineSharingReadPort, MemberDerivationReservation, REALTIME_CLOCK_SKEW_LIMIT_MS,
-    RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord, RealtimeJournalRequest,
-    RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot, VerifiedLedgerSnapshotSource,
-    VerifiedWorkspaceLifecycle,
+    E2eeLocalProjectControlPort, HumanExecutionRoot, JournaledRpc, LedgerE2eeWorkspaceTrust,
+    MachineKeyProvider, MachineSharingReadPort, MemberDerivationReservation,
+    REALTIME_CLOCK_SKEW_LIMIT_MS, RealtimeClaimPermit, RealtimeClaimResult, RealtimeJournalRecord,
+    RealtimeJournalRequest, RealtimeJournalState, RealtimeRequestKey, VerifiedLedgerSnapshot,
+    VerifiedLedgerSnapshotSource, VerifiedWorkspaceLifecycle,
 };
 use lody_runtime::{
     ContinuationProvenancePort, DaemonRuntime, E2eeWorkspaceTrustPort, MemberDerivationQuota,
@@ -79,9 +80,63 @@ pub struct WiredE2eeBundle {
     pub local_control: Arc<dyn LocalE2eeControlPort>,
     network: BackendNetworkPolicy,
     machine_id: String,
-    effective_data_dir: PathBuf,
+    daemon_data_dir: PathBuf,
+    home_dir: String,
     business_rpc_executor: Mutex<Option<Arc<dyn E2eeBusinessRpcExecutor>>>,
     clock: Arc<dyn ClockPort>,
+}
+
+struct ControllerEncryptedPluginRootResolver {
+    controller: Arc<E2eeMachineLifecycleController>,
+}
+
+impl lody_runtime::EncryptedPluginRootResolver for ControllerEncryptedPluginRootResolver {
+    fn encrypted_plugin_root(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<Option<std::path::PathBuf>> {
+        self.controller
+            .active_encrypted_plugin_root(&workspace_id.0)
+    }
+}
+
+struct RuntimePluginCustodyHook {
+    runtime: DaemonRuntime,
+}
+
+impl E2eePluginCustodyHook for RuntimePluginCustodyHook {
+    fn on_workspace_stopped(&self, workspace_id: &str) {
+        self.runtime
+            .stop_encrypted_workspace_plugins(&WorkspaceId(workspace_id.to_string()));
+    }
+
+    fn on_workspace_erased(&self, workspace_id: &str, plugin_root: &std::path::Path) {
+        drop(self.runtime.erase_encrypted_workspace_plugins(
+            &WorkspaceId(workspace_id.to_string()),
+            plugin_root,
+        ));
+    }
+}
+
+struct EntryLocalProjectControlAdapter {
+    host: lody_entry::ProjectControlHost,
+}
+
+impl E2eeLocalProjectControlPort for EntryLocalProjectControlAdapter {
+    fn execute_encrypted_project_control(
+        &self,
+        caller: &lody_ports::VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: &serde_json::Value,
+    ) -> PortResult<serde_json::Value> {
+        let host = self.host.clone();
+        let caller = caller.clone();
+        let ws = workspace_id.clone();
+        let payload = params.clone();
+        block_on_controller_fut(async move {
+            lody_entry::execute_encrypted_project_control(host, caller, &ws, &payload).await
+        })
+    }
 }
 
 impl WiredE2eeBundle {
@@ -188,6 +243,13 @@ impl WiredE2eeBundle {
             ControllerLocalControlAdapter::new(Arc::clone(&controller), Arc::clone(&clock)),
         );
 
+        let daemon_data_dir = host_env.data_dir.clone();
+        let home_dir = host_env
+            .home_dir
+            .clone()
+            .unwrap_or_else(|| daemon_data_dir.clone())
+            .to_string_lossy()
+            .into_owned();
         Ok(Self {
             controller,
             keyring_bridge,
@@ -197,7 +259,8 @@ impl WiredE2eeBundle {
             local_control,
             network,
             machine_id,
-            effective_data_dir: effective_data_dir.to_path_buf(),
+            daemon_data_dir,
+            home_dir,
             business_rpc_executor: Mutex::new(None),
             clock,
         })
@@ -213,17 +276,39 @@ impl WiredE2eeBundle {
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
         self.keyring_bridge.attach_hub(engine_hub);
-        let executor: Arc<dyn E2eeBusinessRpcExecutor> =
-            Arc::new(DaemonE2eeBusinessRpcExecutor::new(
-                Arc::new(runtime.clone()) as Arc<dyn ApplicationService>,
+        self.keyring_bridge.attach_runtime(runtime.clone());
+        let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
+        let project_control: Arc<dyn E2eeLocalProjectControlPort> =
+            Arc::new(EntryLocalProjectControlAdapter {
+                host: lody_entry::ProjectControlHost {
+                    service: Arc::clone(&service),
+                    data_dir: self.daemon_data_dir.clone(),
+                    home_dir: self.home_dir.clone(),
+                    machine_id: self.machine_id.clone(),
+                },
+            });
+        let executor: Arc<dyn E2eeBusinessRpcExecutor> = Arc::new(
+            DaemonE2eeBusinessRpcExecutor::new(
+                service,
                 runtime.code_collab_rpc(),
                 MachineId(self.machine_id.clone()),
-                Some(self.effective_data_dir.clone()),
-            ));
+                Some(self.daemon_data_dir.clone()),
+            )
+            .with_local_project_control(project_control),
+        );
         runtime
             .e2ee_gateway()
             .set_business_rpc_executor(Arc::clone(&executor));
         *self.business_rpc_executor.lock() = Some(executor);
+        runtime.set_encrypted_plugin_root_resolver(Arc::new(
+            ControllerEncryptedPluginRootResolver {
+                controller: Arc::clone(&self.controller),
+            },
+        ));
+        self.controller
+            .set_plugin_custody_hook(Arc::new(RuntimePluginCustodyHook {
+                runtime: runtime.clone(),
+            }));
         runtime.set_local_e2ee_control(Arc::clone(&self.local_control));
         runtime.set_realtime_journal(Arc::clone(&self.realtime_journal));
         runtime.set_member_derivation_quota(Arc::clone(&self.quota));
@@ -262,6 +347,7 @@ impl WiredE2eeBundle {
             token_source,
         )?);
         let e2ee_v3_snapshot = runtime.e2ee_code_collab_v3_context_snapshot();
+        let publisher_runtime = Arc::clone(&runtime);
         let handler: Arc<dyn E2eeRpcRequestHandler> = Arc::new(RealtimeRpcStreamHandler {
             controller: Arc::clone(&self.controller),
             runtime,
@@ -304,6 +390,7 @@ impl WiredE2eeBundle {
                 CodeCollabV3Publisher {
                     bridge: keyring_bridge,
                     snapshot: e2ee_v3_snapshot,
+                    runtime: publisher_runtime,
                 },
                 transport,
                 handler,
@@ -389,6 +476,7 @@ fn resolve_profile_and_token(
 /// Bridges the lifecycle controller to the hub keyring and legacy migration keys.
 pub struct HubKeyringBridgeAdapter {
     adapter: OnceLock<(Arc<LoroEngineHub>, HubKeyringAdapter)>,
+    runtime: OnceLock<DaemonRuntime>,
     _fallback_fence: LocalFsE2eeWipeFence,
 }
 
@@ -402,7 +490,14 @@ impl HubKeyringBridgeAdapter {
     pub fn deferred(fallback_fence: LocalFsE2eeWipeFence) -> Self {
         Self {
             adapter: OnceLock::new(),
+            runtime: OnceLock::new(),
             _fallback_fence: fallback_fence,
+        }
+    }
+
+    pub fn attach_runtime(&self, runtime: DaemonRuntime) {
+        if self.runtime.set(runtime).is_err() {
+            lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter runtime already attached");
         }
     }
 
@@ -459,7 +554,15 @@ impl E2eeKeyringBridgePort for HubKeyringBridgeAdapter {
             sealing_held: state.sealing_held,
             receiving_held: state.receiving_held,
         };
-        adapter.apply_state(&WorkspaceId(workspace_id.to_string()), &hub_state)
+        let ws = WorkspaceId(workspace_id.to_string());
+        adapter.apply_state(&ws, &hub_state)?;
+        if !state.receiving_held
+            && !state.epoch_keys.is_empty()
+            && let Some(rt) = self.runtime.get()
+        {
+            rt.notify_e2ee_workspace_unlocked(&ws);
+        }
+        Ok(())
     }
 
     async fn clear_namespace(&self, workspace_id: &str) -> PortResult<()> {
@@ -1205,6 +1308,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 lody_backend::PairingEvent::Connecting => printer.on_connecting(),
                 lody_backend::PairingEvent::Prepared(c) => {
                     printer.on_prepared(&lody_entry::PairConfirmationView {
+                        account_id: Some(c.account_id),
                         workspace_id: c.workspace_id,
                         workspace_name: c.workspace_name,
                         account_email: c.account_email,
@@ -1218,6 +1322,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                 }
                 lody_backend::PairingEvent::Retrying(c) => {
                     printer.on_retrying(&lody_entry::PairConfirmationView {
+                        account_id: Some(c.account_id),
                         workspace_id: c.workspace_id,
                         workspace_name: c.workspace_name,
                         account_email: c.account_email,
@@ -1235,6 +1340,7 @@ impl LocalE2eeControlPort for ControllerLocalControlAdapter {
                     expires_at,
                     now_ms,
                 } => printer.on_claimed(&lody_entry::PairConfirmationView {
+                    account_id: Some(c.account_id),
                     workspace_id: c.workspace_id,
                     workspace_name: c.workspace_name,
                     account_email: c.account_email,
@@ -1653,7 +1759,7 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
             self.controller
                 .observe_authenticated_server_time_ms(auth_ms);
         }
-        let seal_response = move |exec_res: PortResult<Value>| -> PortResult<Vec<u8>> {
+        let seal_response = Arc::new(move |exec_res: PortResult<Value>| -> PortResult<Vec<u8>> {
             let body = if feature {
                 encode_feature_response(&req_id_arr, &request_digest, exec_res, is_code_collab_v3)?
             } else {
@@ -1746,10 +1852,11 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
                 ));
             }
             Ok(sealed)
-        };
+        });
 
         // Spec §3: Code Collab v3 reads never claim the execution journal; writes and legacy
         // methods continue through `authorize_and_execute_idempotent_async`.
+        let seal_response_err = Arc::clone(&seal_response);
         let sealed_result = if is_v3_read {
             let latest = local_now_ms.saturating_add(60_000 + 2 * REALTIME_CLOCK_SKEW_LIMIT_MS);
             if req_body.expires_at_ms <= local_now_ms || req_body.expires_at_ms > latest {
@@ -1807,6 +1914,13 @@ impl E2eeRpcRequestHandler for RealtimeRpcStreamHandler {
 
         let sealed_response = match sealed_result {
             Ok(bytes) => bytes,
+            Err(err)
+                if feature
+                    && err.kind == PortErrorKind::Forbidden
+                    && err.message == "e2ee_machine_not_owned" =>
+            {
+                seal_response_err(Err(err))?
+            }
             Err(err)
                 if is_rejected_rpc_request_error(&err)
                     && self
@@ -2002,7 +2116,16 @@ fn encode_feature_response(
 ) -> PortResult<Vec<u8>> {
     let outcome = match result {
         Ok(value) => json!({"ok":true,"result":value}),
-        Err(error) => json!({"ok":false,"code":error.code.as_str(),"error":error.message}),
+        Err(error) => {
+            let code = if error.kind == PortErrorKind::Forbidden
+                && error.message == "e2ee_machine_not_owned"
+            {
+                "e2ee_machine_not_owned"
+            } else {
+                error.code.as_str()
+            };
+            json!({"ok":false,"code":code,"error":error.message})
+        }
     };
     let mut bytes = serde_json::to_vec(&outcome)
         .map_err(|_| PortError::new(PortErrorKind::Internal, "encode feature response"))?;
@@ -2051,6 +2174,7 @@ fn encode_rpc_response_body(
 struct CodeCollabV3Publisher {
     bridge: Arc<HubKeyringBridgeAdapter>,
     snapshot: lody_ports::E2eeCodeCollabV3ContextSnapshot,
+    runtime: Arc<DaemonRuntime>,
 }
 
 struct ManagedRpcWorker {
@@ -2264,12 +2388,19 @@ async fn reconcile_rpc_workers(
         {
             continue;
         }
+        let remote_control = publisher.runtime.e2ee_gateway().is_remote_control_enabled()
+            && publisher.runtime.e2ee_gateway().has_business_rpc_executor();
         let context = publisher.bridge.engine_hub().and_then(|hub| {
             hub.publish_e2ee_code_collab_v3_context(
-                &WorkspaceId(ws_id.clone()), machine_id, &publisher.snapshot
-            ).inspect_err(|err| {
+                &WorkspaceId(ws_id.clone()),
+                machine_id,
+                &publisher.snapshot,
+                remote_control,
+            )
+            .inspect_err(|err| {
                 lody_telemetry::tracing::debug!(workspace_id = %ws_id, error = %err.message, "failed to publish e2ee code collab v3 context snapshot");
-            }).ok()
+            })
+            .ok()
         });
         let worker_id = *next_worker_id;
         *next_worker_id = next_worker_id.wrapping_add(1).max(1);

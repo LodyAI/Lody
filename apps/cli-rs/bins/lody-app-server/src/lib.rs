@@ -14,6 +14,8 @@ pub mod diagnostics;
 pub mod lock;
 pub mod ports;
 pub mod queue;
+#[cfg(feature = "connected")]
+mod remote_automation_wiring;
 pub mod router;
 mod router_agent;
 mod router_dispatch;

@@ -16,6 +16,7 @@ pub mod e2ee_mount_fsm;
 mod e2ee_streams_crypto;
 pub mod e2ee_streams_rpc;
 mod github_catalog;
+pub mod identity_restore;
 pub mod loro_streams;
 pub mod roost_transport;
 pub mod sync_fsm;
@@ -31,7 +32,11 @@ pub use cloud_auth::{
     is_machine_pairing_credential, login_with_credential_blocking, resolve_cloud_auth_endpoints,
     validate_cli_token_blocking, write_credentials_v3,
 };
-pub use cloud_bridge::{CloudSyncBridge, InMemoryCredentialReloader};
+pub use cloud_bridge::{
+    CloudSyncBridge, InMemoryCredentialReloader, PrepareManagedUpgradeHook, PreparedManagedUpgrade,
+    ReadDaemonUpdateStatusHook, RecordUpgradePhaseHook, RemoteAutomationControlHook,
+    current_rust_daemon_platform,
+};
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
     bootstrap_credentials_from_electron_session_blocking, canonical_http_origin,
@@ -62,9 +67,9 @@ pub use e2ee_machine_backend::{
 };
 pub use e2ee_machine_controller::{
     ControllerCustodyMode, E2eeKeyringBridgePort, E2eeMachineControllerConfig,
-    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eeRemovedTombstone, E2eeWipeFencePort,
-    LocalFsE2eeWipeFence, NoopE2eeKeyringBridge, PairingConfirmation, PairingEvent,
-    VerifiedWorkspaceLedgerSnapshot,
+    E2eeMachineLifecycleController, E2eePendingWipeRecord, E2eePluginCustodyHook,
+    E2eeRemovedTombstone, E2eeWipeFencePort, LocalFsE2eeWipeFence, NoopE2eeKeyringBridge,
+    PairingConfirmation, PairingEvent, VerifiedWorkspaceLedgerSnapshot,
 };
 pub use e2ee_mount_fsm::{
     E2eeMountEffect, E2eeMountEvent, E2eeWorkspaceMountState, transition as transition_e2ee_mount,
@@ -74,6 +79,12 @@ pub use e2ee_streams_rpc::{
     E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport, MonotonicStreamCursor,
     WorkspaceAccessRpcTokenSource, e2ee_rpc_req_stream_id, e2ee_rpc_req_stream_url,
     e2ee_rpc_res_stream_id, e2ee_rpc_res_stream_url, validate_e2ee_rpc_stream_url,
+};
+pub use identity_restore::{
+    CLI_EXIT_CODE_AUTH_FAILURE, CLI_EXIT_CODE_RETRYABLE_STARTUP,
+    MACHINE_IDENTITY_RESTORE_INTENT_FILE, MachineIdentityRestoreError,
+    MachineIdentityRestoreIntent, apply_pending_machine_identity_restore,
+    cancel_prepared_machine_identity_restore, prepare_machine_identity_restore,
 };
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{

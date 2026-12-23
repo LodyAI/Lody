@@ -925,8 +925,7 @@ export function personalEntry(options: PersonalEntryOptions) {
       createMemberInvitation: (input) =>
         call(input.workspaceId, 'createMemberInvitation', [{ ...input }]),
       memberJoinRequests: (id) => call(id, 'memberJoinRequests', [id]),
-      approveMemberJoin: (id, requestId, mode) =>
-        call(id, 'approveMemberJoin', [id, requestId, mode]),
+      approveMemberJoin: (id, ...args) => call(id, 'approveMemberJoin', [id, ...args]),
       memberKeyDeliveries: (id) => call(id, 'memberKeyDeliveries', [id]),
       retryMemberKeyDelivery: (id, requestId) =>
         call(id, 'retryMemberKeyDelivery', [id, requestId]),

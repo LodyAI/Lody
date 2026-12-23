@@ -6,7 +6,12 @@ import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { Provider, createStore, useAtom } from 'jotai';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { SessionId, WorkspaceId } from '@lody/shared';
+import {
+  SESSION_FILE_MAX_COUNT,
+  type ForkedConversationContext,
+  type SessionId,
+  type WorkspaceId,
+} from '@lody/shared';
 
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
@@ -14,6 +19,7 @@ import { createSessionSendResources } from '../src/lib/session-send-resources';
 globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 import {
+  attachForkedConversationAtom,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
   chatLandingDraftSessionIdAtomFamily,
@@ -124,12 +130,14 @@ type Harness = {
   attachments: import('../src/lib/session-attachment-draft').SessionAttachmentDraft[];
   imageItems: ChatLandingImageDraftItem[];
   fileItems: ChatLandingFileDraftItem[];
+  forkContext: ForkedConversationContext | undefined;
   sessionId: SessionId | null;
   prompt: string;
   setPrompt: (prompt: string) => void;
   addImages: (files: File[]) => void;
   addFiles: (files: File[]) => void;
   removeImage: (localId: string) => void;
+  removeFile: (localId: string) => void;
   clearDraft: () => void;
 };
 
@@ -159,6 +167,8 @@ function DraftHarness({ draftKey }: { draftKey: string }) {
     attachments: [...imageDraft.attachments, ...fileDraft.attachments],
     imageItems: imageDraft.imageItems,
     fileItems: fileDraft.fileItems,
+    forkContext: fileDraft.forkContext,
+    removeFile: fileDraft.handleRemoveFile,
     sessionId,
     prompt: sessionState.prompt,
     setPrompt: (prompt) => {
@@ -277,6 +287,53 @@ describe('chat landing draft persistence', () => {
     store = createStore();
     mountLanding(WORKSPACE_B_KEY);
     expect(readHarness().prompt).toBe('draft from workspace B');
+  });
+
+  const attachFork = (title: string): boolean => {
+    let attached = false;
+    act(() => {
+      attached = store.set(attachForkedConversationAtom, {
+        draftKey: WORKSPACE_A_KEY,
+        localId: `fork-${title}`,
+        file: new File([`# ${title}`], `${title}.md`),
+        context: { v: 1, sourceSessionId: title, sourceTitle: title, estimatedTokens: 38_000 },
+      });
+    });
+    return attached;
+  };
+
+  it('forks one conversation at a time and leaves the fork state on removal', () => {
+    mountLanding(WORKSPACE_A_KEY);
+    act(() => {
+      readHarness().setPrompt('keep my words');
+      readHarness().addFiles([textFile('notes.txt')]);
+    });
+
+    expect(attachFork('first')).toBe(true);
+    expect(attachFork('second')).toBe(true);
+    expect(readHarness().fileItems.map((item) => item.name)).toEqual(['second.md', 'notes.txt']);
+    expect(readHarness().fileItems[0]?.forkedConversation).toMatchObject({
+      title: 'second',
+      estimatedTokens: 38_000,
+    });
+    expect(readHarness().forkContext?.sourceSessionId).toBe('second');
+
+    act(() => readHarness().removeFile('fork-second'));
+    expect(readHarness().forkContext).toBeUndefined();
+    expect(readHarness().fileItems.map((item) => item.name)).toEqual(['notes.txt']);
+    expect(readHarness().prompt).toBe('keep my words');
+  });
+
+  it('refuses a fork when the draft already holds the maximum number of files', () => {
+    mountLanding(WORKSPACE_A_KEY);
+    act(() => {
+      readHarness().addFiles(
+        Array.from({ length: SESSION_FILE_MAX_COUNT }, (_, index) => textFile(`${index}.txt`))
+      );
+    });
+    expect(attachFork('late')).toBe(false);
+    expect(readHarness().fileItems).toHaveLength(SESSION_FILE_MAX_COUNT);
+    expect(readHarness().forkContext).toBeUndefined();
   });
 
   it('uses the same durable workspace draft from every peer window', () => {

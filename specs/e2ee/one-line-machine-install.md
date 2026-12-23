@@ -1,6 +1,6 @@
 # One-line install and pairing for encrypted-workspace machines
 
-Status: draft
+Status: draft · implemented parts approved ([approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23))
 Translation: current
 
 [中文](one-line-machine-install.zh.md)
@@ -351,8 +351,8 @@ Current state of the code:
   [What the approval shows](#what-the-approval-shows) is planned.
 - Step 5 is not implemented. Pairing replaces the recorded workspace instead of adding to
   the list, and the daemon refuses to start with more than one.
-- Decision 13 is partial. The terminal looks up the account and workspace names and shows
-  them with the pairing summary, or shows the workspace ID when it has no name.
+- Decision 13 is implemented. The names appear before the claim and again with the pairing
+  summary.
 
 ## Evidence
 

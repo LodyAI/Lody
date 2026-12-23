@@ -1,5 +1,27 @@
-use super::auth_reload::InMemoryCredentialReloader;
+use super::auth_reload::{
+    InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
+    RecordUpgradePhaseHook, RemoteLifecycleState, RemoteRestartHook,
+};
 use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
+use serde_json::Value;
+
+pub(super) type WorkingPresenceHeartbeatCallback = Arc<dyn Fn() + Send + Sync>;
+
+pub(super) fn is_working_session_presence_status(status: &Value) -> bool {
+    matches!(
+        status.get("type").and_then(Value::as_str),
+        Some("running" | "initializing")
+    )
+}
+
+pub(super) fn room_backoff_label(room: &lody_ports::DataPlaneRoom) -> String {
+    match room {
+        lody_ports::DataPlaneRoom::Meta => "meta".to_string(),
+        lody_ports::DataPlaneRoom::Doc { doc_id } => format!("doc:{doc_id}"),
+        lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id } => format!("flock:{flock_doc_id}"),
+        lody_ports::DataPlaneRoom::RoostStream { session_id } => format!("roost:{session_id}"),
+    }
+}
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
 use crate::cloud_monitor::CloudMachineMonitor;
@@ -30,8 +52,10 @@ pub struct CloudSyncBridge {
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
+    on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
     in_memory_credentials: bool,
     in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+    remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
 }
 
 impl CloudSyncBridge {
@@ -64,8 +88,10 @@ impl CloudSyncBridge {
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
             in_memory_credentials: false,
             in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }))
     }
 
@@ -108,8 +134,10 @@ impl CloudSyncBridge {
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
             in_memory_credentials: true,
             in_memory_reloader: reloader,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         }))
     }
 
@@ -142,9 +170,53 @@ impl CloudSyncBridge {
             e2ee_provider: Arc::new(RwLock::new(None)),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
             in_memory_credentials: false,
             in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
         })))
+    }
+
+    pub fn set_remote_lifecycle(
+        &self,
+        launch_mode: impl Into<String>,
+        on_restart: Option<RemoteRestartHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.launch_mode = launch_mode.into();
+        guard.on_restart = on_restart;
+    }
+
+    pub fn set_remote_automation_hook(
+        &self,
+        hook: Option<super::automation_rpc::RemoteAutomationControlHook>,
+    ) {
+        self.remote_lifecycle.write().automation.hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn has_remote_automation_hook(&self) -> bool {
+        self.remote_lifecycle.read().automation.hook.is_some()
+    }
+
+    pub fn set_remote_upgrade_hook(
+        &self,
+        hook: Option<PrepareManagedUpgradeHook>,
+        cli_version: Option<String>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.prepare_upgrade = hook;
+        guard.cli_version = cli_version;
+    }
+
+    pub fn set_remote_upgrade_status_hooks(
+        &self,
+        read_status: Option<ReadDaemonUpdateStatusHook>,
+        record_phase: Option<RecordUpgradePhaseHook>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.read_upgrade_status = read_status;
+        guard.record_upgrade_phase = record_phase;
     }
 
     /// Attaches an [`E2eeWorkspaceAccessProvider`] so encrypted workspaces route CRDT + Roost `:sh:`
@@ -171,6 +243,15 @@ impl CloudSyncBridge {
     ) -> Arc<Self> {
         self.set_e2ee_provider(Some(provider));
         self
+    }
+
+    /// Registers a callback invoked whenever this machine publishes or heartbeats
+    /// a working (`running` / `initializing`) session presence update.
+    pub fn set_on_working_presence_heartbeat(
+        &self,
+        callback: Option<WorkingPresenceHeartbeatCallback>,
+    ) {
+        *self.on_working_presence_heartbeat.write() = callback;
     }
 
     fn resolve_current_session(&self, data_dir: &Path) -> PortResult<Option<CloudSessionConfig>> {
@@ -390,6 +471,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             self.data_dir.clone(),
             self.in_memory_credentials,
             self.in_memory_reloader.clone(),
+            Arc::clone(&self.remote_lifecycle),
         );
         let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
         let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
@@ -418,6 +500,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             known_cloud_workspaces: Mutex::new(initial_workspaces),
             e2ee_workspace_roles: Arc::clone(&self.e2ee_workspace_roles),
             active_session_presence: Mutex::new(BTreeMap::new()),
+            on_working_presence_heartbeat: Arc::clone(&self.on_working_presence_heartbeat),
             presence_states: Mutex::new(BTreeMap::new()),
             registration: super::registration::CloudRegistrationTracker::default(),
             registration_wakeup_tx,
@@ -449,6 +532,13 @@ impl RemoteSyncBridge for CloudSyncBridge {
 }
 
 impl CloudCoordinator {
+    pub(super) fn notify_working_presence_heartbeat(&self) {
+        let cb = self.on_working_presence_heartbeat.read().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
     pub(super) fn e2ee_unlocked_workspace_ids(&self) -> Vec<String> {
         self.e2ee_provider
             .read()

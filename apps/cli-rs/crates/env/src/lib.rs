@@ -70,19 +70,32 @@ pub mod keys {
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
     pub const LODY_TONBO_HOLD_IDLE_MS: &str = "LODY_TONBO_HOLD_IDLE_MS";
     pub const GH_TOKEN: &str = "GH_TOKEN";
     pub const GITHUB_TOKEN: &str = "GITHUB_TOKEN";
+    pub const GLAB_CONFIG_DIR: &str = "GLAB_CONFIG_DIR";
+    pub const XDG_CONFIG_HOME: &str = "XDG_CONFIG_HOME";
+    pub const APPDATA: &str = "APPDATA";
+    pub const GITLAB_HOST: &str = "GITLAB_HOST";
+    pub const GITLAB_API_HOST: &str = "GITLAB_API_HOST";
+    pub const GITLAB_TOKEN: &str = "GITLAB_TOKEN";
+    pub const GITLAB_ACCESS_TOKEN: &str = "GITLAB_ACCESS_TOKEN";
+    pub const OAUTH_TOKEN: &str = "OAUTH_TOKEN";
+    pub const GL_TOKEN: &str = "GL_TOKEN";
+    pub const NODEJS_ORG_MIRROR: &str = "NODEJS_ORG_MIRROR";
+    pub const NVM_NODEJS_ORG_MIRROR: &str = "NVM_NODEJS_ORG_MIRROR";
+    pub const NMEM_AGENT_ID: &str = "NMEM_AGENT_ID";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
-pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 300;
+pub const DEFAULT_TONBO_HOLD_TTL_SECONDS: u64 = 600;
 pub const MIN_TONBO_HOLD_TTL_SECONDS: u64 = 60;
 pub const MAX_TONBO_HOLD_TTL_SECONDS: u64 = 3_600;
-pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 300_000;
+pub const DEFAULT_TONBO_HOLD_IDLE_MS: u64 = 600_000;
 pub const DEFAULT_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 60_000;
 pub const MIN_TONBO_HOLD_RENEW_INTERVAL_MS: u64 = 15_000;
 pub const DEFAULT_TONBO_HOLD_REQUEST_TIMEOUT_MS: u64 = 5_000;
@@ -277,6 +290,23 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+pub fn process_env_map() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+pub fn shell_path() -> Option<String> {
+    std::env::var(keys::SHELL).ok()
+}
+
+pub fn nodejs_mirror_urls() -> Vec<String> {
+    [keys::NODEJS_ORG_MIRROR, keys::NVM_NODEJS_ORG_MIRROR]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| v.starts_with("https://") || v.starts_with("http://"))
+        .collect()
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1064,6 +1094,11 @@ pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
+/// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
+pub fn plugin_safe_mode_from_process() -> bool {
+    std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
+}
+
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
 pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -1098,6 +1133,81 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
     );
     env.insert("GIT_CONFIG_VALUE_0".into(), header);
     env
+}
+
+/// Isolate a GitHub checkout/fork without adding an auth header (e.g., public or local-only fork).
+pub fn github_isolated_env() -> BTreeMap<String, String> {
+    let mut env = github_checkout_env("", String::new());
+    env.remove("GIT_CONFIG_COUNT");
+    env.remove("GIT_CONFIG_KEY_0");
+    env.remove("GIT_CONFIG_VALUE_0");
+    env
+}
+
+const LODY_BROKER_ENV_KEYS: [&str; 5] = [
+    "LODY_GIT_CRED_BROKER_URL",
+    "LODY_GIT_CRED_BROKER_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_FILE",
+    "LODY_GIT_CRED_BROKER_STATE_FILE",
+];
+
+/// Appends `(key, value)` pairs as `GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` without clobbering
+/// existing `GIT_CONFIG_*` entries in `base_env` (mirrors TS `appendGitConfigEnvOverlay`).
+pub fn append_git_config_env_overlay(
+    base_env: &BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    if entries.is_empty() {
+        return BTreeMap::new();
+    }
+    let base_index = base_env
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut overlay = BTreeMap::new();
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        overlay.insert(format!("GIT_CONFIG_KEY_{}", base_index + idx), key.clone());
+        overlay.insert(
+            format!("GIT_CONFIG_VALUE_{}", base_index + idx),
+            value.clone(),
+        );
+    }
+    overlay.insert(
+        "GIT_CONFIG_COUNT".to_string(),
+        (base_index + entries.len()).to_string(),
+    );
+    overlay
+}
+
+/// Builds a GitLab checkout environment preserving the daemon's git setup (global config,
+/// credential helpers, proxies, company CAs), dropping Lody broker vars, setting
+/// `GIT_TERMINAL_PROMPT=0`, and appending host-scoped `GIT_CONFIG_*` entries (mirrors TS
+/// `buildGitAuthEnv` for `gitlab-config`).
+pub fn gitlab_checkout_env_from(
+    mut base_env: BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    for key in LODY_BROKER_ENV_KEYS {
+        base_env.remove(key);
+    }
+    base_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let overlay = append_git_config_env_overlay(&base_env, entries);
+    base_env.extend(overlay);
+    base_env
+}
+
+pub fn gitlab_checkout_env(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    gitlab_checkout_env_from(std::env::vars().collect(), entries)
+}
+
+/// Reads an arbitrary environment variable by name, trimming whitespace and returning `None`
+/// when unset or blank. Intended for user-configured `envVar` names on Git host instances.
+pub fn env_var_trimmed(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 #[cfg(test)]
@@ -1321,8 +1431,8 @@ mod tests {
     fn tonbo_hold_env_resolves_socket_clamped_ttl_and_idle_window() {
         let empty = TonboHoldEnv::from_lookup(|_| None);
         assert_eq!(empty.socket_path, PathBuf::from(DEFAULT_TONBO_HOLD_SOCKET));
-        assert_eq!(empty.ttl_seconds, 300);
-        assert_eq!(empty.idle_window_ms, 300_000);
+        assert_eq!(empty.ttl_seconds, 600);
+        assert_eq!(empty.idle_window_ms, 600_000);
 
         let custom = BTreeMap::from([
             (
@@ -1352,7 +1462,7 @@ mod tests {
         ]);
         let parsed_upper = TonboHoldEnv::from_lookup(|k| upper.get(k).cloned());
         assert_eq!(parsed_upper.ttl_seconds, 3600);
-        assert_eq!(parsed_upper.idle_window_ms, 300_000);
+        assert_eq!(parsed_upper.idle_window_ms, 600_000);
 
         let bad = BTreeMap::from([(
             keys::LODY_TONBO_HOLD_TTL_SECONDS.to_string(),
@@ -1360,9 +1470,9 @@ mod tests {
         )]);
         assert_eq!(
             TonboHoldEnv::from_lookup(|k| bad.get(k).cloned()).ttl_seconds,
-            300
+            600
         );
         assert_eq!(resolve_tonbo_hold_renew_interval_ms(60), 20_000);
-        assert_eq!(resolve_tonbo_hold_renew_interval_ms(300), 60_000);
+        assert_eq!(resolve_tonbo_hold_renew_interval_ms(600), 60_000);
     }
 }

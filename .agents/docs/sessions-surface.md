@@ -161,10 +161,19 @@ driven by `useSessionForkController` and `useOptimisticForkChatSurface` in
   `waitForOptimisticForkSettlement(store, targetId, signal)` plus an abortable doc-ready
   waiter. Unmount, session switch, dismiss, or failure resolves `false` immediately so no
   dispatch fires on an unmounted or failed surface.
-- **Worktree-saga retry**: A failed worktree saga leaves a durable `forkOperation.state === 'failed'`
-  receipt on the old target doc, so retrying `origin === 'worktree-saga'` must mint a fresh
-  `targetSessionId`, migrate any composer draft in `sessionTextDraftsCache`, and navigate to
-  the new route. RPC-only failures (`origin === 'rpc'`) reuse `targetSessionId` idempotently.
+- **Worktree-saga retry & sync-error recovery**: Terminal creation failures (`status.kind === 'failed'`,
+  strictly `'rpc' | 'worktree-saga'`) retry `session/fork`: a failed worktree saga leaves a durable
+  `forkOperation.state === 'failed'` receipt on the old target doc, so retrying `'worktree-saga'`
+  must mint a fresh `targetSessionId`, migrate any composer draft in `sessionTextDraftsCache`, and
+  navigate to the new route; RPC-only failures reuse `targetSessionId` idempotently. Recoverable
+  post-commit room-sync stalls live on `awaiting-ready.syncError` (keeping `metaReady` intact and
+  `useSessionDoc` mounted): transient `'error'` states wait through
+  `OPTIMISTIC_FORK_SYNC_ERROR_GRACE_MS` (3s) before surfacing `sessions.forkOpenFailed`, resolve
+  `waitForOptimisticForkSettlement` with `false` while errored, auto-clear when sync leaves `'error'`
+  or `session-fork-origin:<targetId>` lands, and retry via `runtime.retrySessionSync` (disposal-tracked,
+  room-scoped `rejoin()` on the already-open store after `prepareSessionTarget`) without resending
+  `session/fork` (which would collide with `TARGET_SESSION_CONFLICT`). `startFork` also calls
+  `prepareSessionTarget` before `acceptOptimisticFork` mounts `useSessionDoc`.
 - **Close and navigation guards**: Tab `×` (`handleTabClose`) and side-panel `×`
   (`handleCloseSideSession`) intercept optimistic targets before invoking durable close/delete
   mutations. Worktree fork navigation checks `activeRouteSessionIdRef` so a slow RPC never

@@ -15,6 +15,7 @@ import type { Lody } from '@/lib/lody';
 import type { AuthContext } from '@/lib/command-runtime';
 import type { WorkspaceSummary } from '@/lib/workspace';
 import type { Logger } from '@/utils/logger';
+import type { TonboHoldHandle } from '@/lib/tonbo-hold';
 import type { ProviderBinding } from '@/session/automation-observations';
 import type { PrPollerWorkspaceHandle } from '@/lib/pr-poller/pr-poller-workspace';
 import type { ScheduleRun } from '@/lib/schedules/schedule-store';
@@ -54,6 +55,7 @@ export async function createAutomationWorkspaceLegacy(options: {
   workspace: WorkspaceSummary;
   logger: Logger;
   verifyRemoteControl?: RemoteAutomationVerifier;
+  tonboHold?: TonboHoldHandle;
 }) {
   const { lody, auth, workspace, logger } = options;
   const ledger = new AutomationLedger(
@@ -256,6 +258,7 @@ export async function createAutomationWorkspaceLegacy(options: {
               Effect.catchCause((cause) => reportRun(cause))
             ),
           report: (cause) => reportRun(cause),
+          tonboHold: options.tonboHold,
         })
       );
 

@@ -534,6 +534,7 @@ import {
   draftAgentChoiceAtomFamily,
   buildChatLandingDraftKey,
   buildChatLandingSurfaceDraftKey,
+  chatLandingOpenRequestAtom,
   chatLandingRunConfigDraftsAtom,
   updateChatLandingRunConfigDraftAtom,
   type ChatLandingSurface,
@@ -1981,6 +1982,7 @@ function WorkspaceChatLanding({
   const {
     fileItems,
     attachments: fileDraftAttachments,
+    forkContext,
     hasBlockingFiles,
     hasUploadedFiles,
     canAddMoreFiles,
@@ -4067,7 +4069,8 @@ function WorkspaceChatLanding({
         };
       }
 
-      const draftTitle = deriveDraftSessionTitle(promptText);
+      // A fork sent without a message has nothing else to be named after.
+      const draftTitle = deriveDraftSessionTitle(promptText || forkContext?.sourceTitle || '');
       const controller = new AbortController();
       preparingPrompt.current = controller;
       let promptPayload: string;
@@ -4098,7 +4101,7 @@ function WorkspaceChatLanding({
         knownIssuePrItems,
         repoFullNameForMentions
       );
-      const inputConfig = buildSessionTurnInputConfig({
+      const turnConfig = buildSessionTurnInputConfig({
         inputBlocks,
         prompt: promptPayload,
         cliType: selectedConfig.cliType,
@@ -4113,6 +4116,7 @@ function WorkspaceChatLanding({
         memory: activeAgentRole?.runConfig.memory,
         agentRoleSnapshot: activeAgentRole ? snapshotAgentRole(activeAgentRole) : undefined,
       });
+      const inputConfig = forkContext ? { ...turnConfig, forkContext } : turnConfig;
       const pendingHistoryEntry = buildDraftUserHistoryEntry(
         {
           userId,
@@ -5045,6 +5049,12 @@ function WorkspaceChatLanding({
   /* Creating a Role from the composer opens on the configuration already in
      front of the user — "save what I am about to run" is the whole reason the
      entry point is here rather than only in Settings. */
+  const [openRequest, setOpenRequest] = useAtom(chatLandingOpenRequestAtom);
+  useEffect(() => {
+    if (embedding || openRequest !== chatLandingDraftKey) return;
+    setOpenRequest(null);
+    if (isMobile) setMobileNewChatOpen(true);
+  }, [embedding, openRequest, chatLandingDraftKey, setOpenRequest, isMobile]);
   const [pluginDraft, setPluginDraft] = useAtom(pluginLandingDraftAtom);
   useEffect(() => {
     if (embedding || !pluginDraft || pluginDraft.target.workspaceId !== workspaceId) return;

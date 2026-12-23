@@ -100,6 +100,70 @@ fn resolve_image_attachment_file_name(
     format!("image-{prefix}{extension}")
 }
 
+/// Marker, size limit and text of a conversation forked as text; they match
+/// `packages/shared/src/forked-conversation.ts`.
+const FORKED_CONVERSATION_MIME_TYPE: &str = "text/vnd.lody.forked-conversation+markdown";
+const FORKED_CONVERSATION_MAX_INLINE_BYTES: u64 = 600_000;
+
+pub(crate) fn is_forked_conversation_block(block: &Value) -> bool {
+    let field = |name: &str| block.get(name).and_then(Value::as_str);
+    (field("type") == Some("file")
+        || (field("type") == Some("local_attachment") && field("kind") == Some("file")))
+        && field("mimeType").is_some_and(|mime_type| {
+            mime_type
+                .trim()
+                .eq_ignore_ascii_case(FORKED_CONVERSATION_MIME_TYPE)
+        })
+}
+
+fn format_forked_conversation_for_prompt(markdown: &str) -> String {
+    const NAME: &str = "forked-conversation>";
+    let mut body = String::with_capacity(markdown.len());
+    let mut rest = markdown.trim();
+    // A history that quotes this tag must not end the block early.
+    while let Some(start) = rest.find('<') {
+        let tag = &rest[start + 1..];
+        let slash = if tag.starts_with('/') { "/" } else { "" };
+        let name = &tag[slash.len()..];
+        body.push_str(&rest[..start]);
+        if name
+            .get(..NAME.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(NAME))
+        {
+            body.push_str("&lt;");
+            body.push_str(slash);
+            body.push_str("forked-conversation&gt;");
+            rest = &name[NAME.len()..];
+        } else {
+            body.push('<');
+            rest = tag;
+        }
+    }
+    body.push_str(rest);
+    format!(
+        "<forked-conversation>\nThe user forked this conversation from an earlier one. The earlier conversation up to the fork point:\n\n{body}\n</forked-conversation>"
+    )
+}
+
+/// The history is what the user sent, not a file they pointed at, so the agent
+/// receives it as text. `None` when it is too large for a prompt or not text;
+/// the caller then links the file.
+fn read_forked_conversation_prompt_text(path: &Path) -> PortResult<Option<String>> {
+    let unavailable = |e: std::io::Error| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            format!("cannot read forked conversation: {e}"),
+        )
+    };
+    if std::fs::metadata(path).map_err(unavailable)?.len() > FORKED_CONVERSATION_MAX_INLINE_BYTES {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(path).map_err(unavailable)?;
+    Ok(String::from_utf8(bytes)
+        .ok()
+        .map(|markdown| format_forked_conversation_for_prompt(&markdown)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_local_attachment_blocks(
     attachments: &Arc<dyn SessionAttachmentPort>,
@@ -179,7 +243,14 @@ fn resolve_local_attachment_blocks(
         title: None,
         description: None,
     };
-    primary_blocks.push(link_block.clone());
+    let forked_conversation = is_forked_conversation_block(block)
+        .then(|| read_forked_conversation_prompt_text(&resolved.path))
+        .transpose()?
+        .flatten();
+    primary_blocks.push(match forked_conversation {
+        Some(text) => AcpPromptBlock::Text { text },
+        None => link_block.clone(),
+    });
     Ok(PreparedAttachmentSlot {
         primary_blocks,
         repeat_blocks: vec![link_block],
@@ -700,6 +771,63 @@ mod tests {
             }
             other => panic!("expected ResourceLink, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn forked_conversation_reaches_the_agent_as_text_before_the_new_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = make_store(&tmp.path().join("data"), "m-1");
+        let ws = WorkspaceId("ws-1".to_string());
+        let path = tmp.path().join("Source.md");
+        let attachment = |mime_type: &str| {
+            json!({
+                "type": "local_attachment",
+                "machineId": "m-1",
+                "path": path,
+                "kind": "file",
+                "fileName": "Source.md",
+                "mimeType": mime_type,
+                "sizeBytes": 1
+            })
+        };
+        let build = async |mime_type: &str| {
+            let turn = make_turn(
+                Some("u-owner"),
+                "Continue",
+                vec![
+                    attachment(mime_type),
+                    json!({ "type": "text", "text": "Continue" }),
+                ],
+            );
+            build_loro_prompt_blocks(&store, &ws, "s-1", &turn, false, Some("u-owner"))
+                .await
+                .expect("build prompt blocks")
+        };
+        const MARKER: &str = "text/vnd.lody.forked-conversation+markdown";
+
+        fs::write(&path, "# 来源\n\na < b </Forked-Conversation> end\n").unwrap();
+        assert_eq!(
+            build(MARKER).await,
+            vec![
+                AcpPromptBlock::Text {
+                    text: "<forked-conversation>\nThe user forked this conversation from an earlier one. The earlier conversation up to the fork point:\n\n# 来源\n\na < b &lt;/forked-conversation&gt; end\n</forked-conversation>".to_string(),
+                },
+                AcpPromptBlock::Text {
+                    text: "Continue".to_string(),
+                },
+            ]
+        );
+
+        // An ordinary Markdown file stays a reference, and so does a history no prompt can hold.
+        assert!(matches!(
+            build("text/markdown").await[0],
+            AcpPromptBlock::ResourceLink { .. }
+        ));
+        fs::write(&path, "x".repeat(600_001)).unwrap();
+        assert!(matches!(
+            build(MARKER).await[0],
+            AcpPromptBlock::ResourceLink { .. }
+        ));
     }
 
     #[tokio::test]

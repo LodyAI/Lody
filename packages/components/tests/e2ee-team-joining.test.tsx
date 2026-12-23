@@ -566,8 +566,8 @@ describe('encrypted team joining', () => {
               { ...offer, mode: 'email', needsReissue: true, email: 'legacy@synthetic.test' },
             ],
           }),
-          approveMemberJoin: async (workspace, id, mode) => {
-            approvals.push([workspace, id, mode]);
+          approveMemberJoin: async (workspace, id, mode, keyPackageHex) => {
+            approvals.push([workspace, id, mode, keyPackageHex]);
             return { admitted: true, keyPending: true };
           },
           rejectMemberJoin: async () => ({ state: 'rejected' }),
@@ -594,7 +594,9 @@ describe('encrypted team joining', () => {
     // Clicking approve on the email request sends explicit mode.
     await act(async () => action('email-req').click());
     await settle();
-    expect(approvals).toEqual([['refused-team', 'email-req', 'explicit']]);
+    expect(approvals).toEqual([
+      ['refused-team', 'email-req', 'explicit', application('email-req', 'email').keyPackageHex],
+    ]);
     // Inviting while that email's earlier applicant is still waiting says what to do.
     const input = container.querySelector('input[type="email"]') as HTMLInputElement;
     await act(async () => {

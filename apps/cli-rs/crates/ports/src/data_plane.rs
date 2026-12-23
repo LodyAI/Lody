@@ -263,6 +263,15 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<QueuedDraftItem>>;
+    fn is_message_queue_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(self
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| meta.queue_paused))
+    }
     fn set_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,
@@ -977,6 +986,10 @@ pub struct LoroMetaSessionInfo {
     pub parent_session_id: Option<String>,
     #[serde(default)]
     pub repo_full_name: Option<String>,
+    #[serde(default)]
+    pub gitlab_base_url: Option<String>,
+    #[serde(default)]
+    pub gitlab_repo_path: Option<String>,
     pub acp_session_id: Option<String>,
     pub history_backend: Option<String>,
     pub message_queue_updated_at: Option<u64>,
@@ -998,6 +1011,18 @@ pub struct MachineSessionLifecycleScan {
     pub tombstoned: Vec<LoroMetaSessionInfo>,
 }
 
+/// Repository + runtime branch eligible for PR/MR branch discovery.
+/// `branch` is ALWAYS the session's `branchName` (or member `branch` for Project groups), never `baseBranch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachinePrDiscoveryRepo {
+    #[serde(default)]
+    pub member_id: Option<String>,
+    pub provider: String,
+    pub base_url: String,
+    pub repo_path: String,
+    pub branch: String,
+}
+
 /// Slim PR-polling projection for one active, non-archived, machine-owned session in Meta.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachinePrPollSessionMeta {
@@ -1008,6 +1033,14 @@ pub struct MachinePrPollSessionMeta {
     pub linked_pull_requests: Vec<SessionPullRequestLink>,
     pub unlinked_pr_keys: std::collections::BTreeSet<String>,
     pub pr_link_raw_keys: Vec<String>,
+    #[serde(default)]
+    pub discovery_branch: Option<String>,
+    #[serde(default)]
+    pub local_project_id: Option<String>,
+    #[serde(default)]
+    pub discovery_repos: Vec<MachinePrDiscoveryRepo>,
+    #[serde(default)]
+    pub last_message_at_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1153,6 +1186,11 @@ pub enum LoroSessionDocMutation {
         assistant_id: String,
         entries: Vec<Value>,
     },
+    ApplySubagentEvent {
+        assistant_id: Option<String>,
+        event: Value,
+        now_ms: u64,
+    },
     FinishAssistantTurn {
         assistant_id: String,
         ended_at: u64,
@@ -1221,6 +1259,17 @@ pub enum LoroSessionDocMutation {
     },
     EnsurePreparedHistoryEntries {
         entries: Vec<Value>,
+    },
+    /// Stores turns imported from an agent with the state the next import compares against.
+    /// Fails when the session no longer has `expected_turns` turns.
+    ImportExternalHistory {
+        expected_turns: usize,
+        /// Drop the turns already there instead of appending to them.
+        replace: bool,
+        turns: Vec<Value>,
+        cursor: Value,
+        /// Model, mode and options in use, and the user turn they belong to.
+        runtime_config: Option<(String, Value)>,
     },
 }
 
@@ -1677,6 +1726,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
         self.control_machine_agents(workspace_id, operation)
     }
 
+    /// Runs one-time private Agent store migration when a workspace opens so
+    /// existing plain builtin Agents remain launchable without waiting for the
+    /// first `machine/agent-config` RPC.
+    fn ensure_machine_agent_store_migrated(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
     /// Preparation may read a queued configuration. Session launch must not.
     fn read_provider_config(
         &self,
@@ -1704,6 +1760,14 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _machine_id: &str,
     ) -> PortResult<Option<Vec<Value>>> {
         Ok(None)
+    }
+
+    fn read_private_machine_provider_setup_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
     }
 
     /// Reads `agentConfig` entries staged in an unmigrated (`version == 1 && !migrated`)
@@ -1798,6 +1862,15 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _session_id: &str,
     ) -> PortResult<LoroSessionControlSnapshot> {
         Ok(LoroSessionControlSnapshot::default())
+    }
+
+    /// `externalHistoryCursor` of an imported session, or null.
+    fn read_external_history_cursor(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Value> {
+        Ok(Value::Null)
     }
 
     /// Publish a targeted, non-pausing cancellation only while the admitted
@@ -2328,6 +2401,32 @@ pub type ProviderCheck = Arc<
 
 pub type PreviewControl = Arc<dyn Fn(&WorkspaceId, &str, Value) -> PortResult<Value> + Send + Sync>;
 
+/// Classifies a `machine/acp-capabilities-refresh` probe outcome into a durable
+/// provider-setup settlement status (`"verified"`, `"awaiting-auth"`, or `"failed"`)
+/// and optional `failureCode`, shared by both local and cloud setup workers.
+pub fn classify_provider_setup_outcome(outcome: Option<&Value>) -> (&'static str, Option<&str>) {
+    let failure_code = outcome.and_then(|v| v["failureCode"].as_str());
+    let status = match outcome {
+        Some(v) if v["authRequired"] == true => "awaiting-auth",
+        Some(v)
+            if v["success"] == true
+                && !v["capability"]["configOptions"]
+                    .as_array()
+                    .is_some_and(|opts| {
+                        opts.iter().any(|o| {
+                            o["category"] == "model"
+                                && o["type"] == "select"
+                                && o["options"].as_array().is_none_or(Vec::is_empty)
+                        })
+                    }) =>
+        {
+            "verified"
+        }
+        _ => "failed",
+    };
+    (status, failure_code)
+}
+
 /// Dispatch only after the cloud verified an exact, single-use session edit.
 pub type SessionControl =
     Arc<dyn Fn(&WorkspaceId, &str, &str, Value) -> PortResult<Value> + Send + Sync>;
@@ -2401,6 +2500,17 @@ pub struct RemoteCloudDiagnostics {
     pub workspaces: Vec<RemoteWorkspaceDiagnostic>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteMachineRpcProxyInput {
+    pub workspace_id: String,
+    pub target_machine_id: String,
+    pub requester_user_id: String,
+    pub verified_session_control: bool,
+    pub method: String,
+    pub params: Value,
+    pub timeout_ms: u64,
+}
+
 pub trait RemoteSyncHandle: DataPlanePushSink {
     fn shutdown(&self);
 
@@ -2432,6 +2542,10 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 
     fn flush_today_doc(&self, _workspace_id: &str, _doc_id: &str) -> PortResult<()> {
         Err(PortError::capability_unavailable("todaySync"))
+    }
+
+    fn proxy_remote_machine_rpc(&self, _input: RemoteMachineRpcProxyInput) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("machineRpcProxy"))
     }
 
     /// Bootstraps and subscribes to a remote machine's read-only `{ws}:mf:{machine_id}` flock.

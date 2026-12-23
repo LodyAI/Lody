@@ -56,6 +56,7 @@ import {
   formatCommentReferenceForPrompt,
   formatVisualAnnotationReferenceForPrompt,
 } from './comment-reference-format';
+import { isForkedConversationBlock } from './forked-conversation';
 import { sanitizeMessageTextSpans, type MessageTextSpan } from './message-text-spans';
 import type { SessionHistoryInput } from './schema';
 import { redactSensitiveTokens } from './replay-prompt-builder';
@@ -278,6 +279,12 @@ export interface BuildConversationMarkdownOptions {
    * not append their own trailing note instead.
    */
   incompleteFinalResponse?: string;
+  /**
+   * Text of the history this conversation was itself forked from. It is placed
+   * first, whole, so a fork of a fork keeps everything the agent had seen, and
+   * its size counts against the budget of the turns that follow.
+   */
+  forkedHistory?: string;
   maxChars?: number;
   maxTokens?: number;
   recentEntryCount?: number;
@@ -641,15 +648,25 @@ function summarizeToolCalls(items: readonly ToolCallItem[], tally: RenderTally):
   return detailsBlock(label, breakdown);
 }
 
-function renderItem(item: MessageContent, level: LevelConfig, tally: RenderTally): string | null {
+const FORKED_HISTORY_ABOVE =
+  '- **Forked conversation:** _this conversation continues from the history above._';
+
+function renderItem(
+  item: MessageContent,
+  level: LevelConfig,
+  tally: RenderTally,
+  forkedHistoryIncluded: boolean
+): string | null {
   switch (item.type) {
     case 'text':
       // Message text is never trimmed; resource links were normalized at entry.
       return item.text?.trim() ? demoteMarkdownHeadings(item.text) : null;
 
     case 'local_attachment':
+      if (forkedHistoryIncluded && isForkedConversationBlock(item)) return FORKED_HISTORY_ABOVE;
       return `- **Local attachment:** ${toSummaryLine(item.fileName)}. _Available only on the original computer; file contents not included._`;
     case 'file':
+      if (forkedHistoryIncluded && isForkedConversationBlock(item)) return FORKED_HISTORY_ABOVE;
       return `- **Attachment:** ${toSummaryLine(item.fileName)} (${item.sizeBytes} bytes). _File contents not included._`;
 
     case 'image':
@@ -845,6 +862,7 @@ function renderConversation(
     source?: string;
     participants?: Record<string, string>;
     incompleteFinalResponse?: string;
+    forkedHistory?: string;
     oldLevel: number;
     recentLevel: number;
     recentEntryCount: number;
@@ -917,7 +935,7 @@ function renderConversation(
           continue;
         }
       }
-      const rendered = renderItem(item, level, tally);
+      const rendered = renderItem(item, level, tally, Boolean(options.forkedHistory));
       if (rendered) {
         parts.push(rendered);
       }
@@ -1013,6 +1031,10 @@ function renderConversation(
   }
   sections.push(...bodySections);
 
+  if (options.forkedHistory) {
+    sections.unshift(options.forkedHistory, '---');
+  }
+
   return {
     markdown: `${sections.join('\n\n')}\n`,
     tally,
@@ -1057,6 +1079,8 @@ export function buildConversationMarkdown(
     }),
   }));
 
+  const forkedHistory = options.forkedHistory?.trim() || undefined;
+
   let last: RenderResult | null = null;
   let estimatedTokens = 0;
 
@@ -1066,6 +1090,7 @@ export function buildConversationMarkdown(
       source,
       participants,
       incompleteFinalResponse,
+      forkedHistory,
       oldLevel: pass.oldLevel,
       recentLevel: pass.recentLevel,
       recentEntryCount,
