@@ -58,6 +58,7 @@ import {
   type NativeEncryptedWorkspace,
   type NativePendingWipe,
 } from '../src/node/native-encrypted-workspace';
+import { snapshotNativeNamespace } from './fixtures/native-namespace-file';
 import { createLoroStreamUrl, getLoroStreamIdForDocId, type WorkspaceId } from '../src';
 import { isNativeLoroStreamsWebSocketEnabled } from '../src/loro-streams-websocket';
 import { ExternalMetadataNotCommittedError, LoroRepo, type JsonObject } from 'loro-repo';
@@ -669,6 +670,7 @@ describe('native encrypted workspace', () => {
     const nsFile = join(a.dataDir, 'namespaces', `ns_${Buffer.from(ws).toString('hex')}.sqlite3`);
     expect(existsSync(nsFile)).toBe(true);
 
+    const report = snapshotNativeNamespace(a.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(a.dataDir), 'SIGKILL');
     await expect.poll(() => a.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -677,7 +679,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(nsFile)).toBe(false);
+    expect(existsSync(nsFile), report()).toBe(false);
   }, 90_000);
 
   it('revoking the personal device while the machine stays current retires only its writer; the daemon keeps uploading', async () => {
@@ -716,8 +718,9 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-revocation');
     await daemon.client.keyringSetSealEpoch(ws, 0);
 
+    const report = snapshotNativeNamespace(daemon.dataDir, ws);
     await revoke(daemon, wd, new Set());
-    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    expect(existsSync(namespaceFile(daemon.dataDir)), report()).toBe(false);
     await expect(daemon.client.keyringSetSealEpoch(ws, 0)).rejects.toThrow();
     expect(await nativeLocalIdentities(daemon.dataDir, ws).list()).toEqual([]);
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
@@ -733,6 +736,7 @@ describe('native encrypted workspace', () => {
     await write(daemon.client, 'before-removal');
     expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
 
+    const report = snapshotNativeNamespace(daemon.dataDir, ws);
     await removeNativeLocalIdentity({
       workspaceId: ws,
       reason: 'member_removed',
@@ -742,7 +746,7 @@ describe('native encrypted workspace', () => {
       connect: async () => ({ client: main.client }),
     });
     expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
-    expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+    expect(existsSync(namespaceFile(daemon.dataDir)), report()).toBe(false);
   }, 60_000);
 
   it('attach waits for initial live-room setup so a subsequent cross-connection wipe cannot be resurrected by in-flight createRoom', async () => {
@@ -794,6 +798,7 @@ describe('native encrypted workspace', () => {
       await write(daemon.client, 'before-removal');
       expect(existsSync(namespaceFile(daemon.dataDir))).toBe(true);
 
+      const report = snapshotNativeNamespace(daemon.dataDir, ws);
       await removeNativeLocalIdentity({
         workspaceId: ws,
         reason: 'member_removed',
@@ -804,7 +809,7 @@ describe('native encrypted workspace', () => {
       });
       expect(createRoomAfterAttach).toBe(0);
       expect(await nativePendingWipeMarker(daemon.dataDir, ws).read()).toBe(false);
-      expect(existsSync(namespaceFile(daemon.dataDir))).toBe(false);
+      expect(existsSync(namespaceFile(daemon.dataDir)), report()).toBe(false);
     } finally {
       releaseDelayedRoom();
       (
@@ -824,6 +829,7 @@ describe('native encrypted workspace', () => {
     await write(main.client, 'before-revocation');
     expect(existsSync(namespaceFile(main.dataDir))).toBe(true);
 
+    const report = snapshotNativeNamespace(main.dataDir, ws);
     hostBlocked = true;
     process.kill(await hostPid(main.dataDir), 'SIGKILL');
     await expect.poll(() => main.client.connectionState, { timeout: 30_000 }).not.toBe('connected');
@@ -833,7 +839,7 @@ describe('native encrypted workspace', () => {
 
     hostBlocked = false;
     await expect.poll(() => marker.read(), { timeout: 60_000 }).toBe(false);
-    expect(existsSync(namespaceFile(main.dataDir))).toBe(false);
+    expect(existsSync(namespaceFile(main.dataDir)), report()).toBe(false);
   }, 90_000);
 
   it('reinstalls keys after the host restarts, and finishes a pending wipe before reopening', async () => {
