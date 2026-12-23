@@ -846,6 +846,7 @@ pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
             | "project/probe-local-member"
             | "machine/pi-extensions"
             | "session/live-status"
+            | "machine/memory"
             | "machine/provider-rate-limits-refresh"
             | "file/list-dir"
             | "file/preview"
@@ -981,6 +982,9 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 )),
             }
         }
+        "machine/memory" => rpc_host
+            .service
+            .memory_provider_rpc(&caller, ws, true, params),
         "machine/provider-rate-limits-refresh" => {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]

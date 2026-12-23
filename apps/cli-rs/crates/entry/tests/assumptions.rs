@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 mod machine_agent_config;
 
 #[cfg(unix)]
+#[path = "assumptions/machine_memory.rs"]
+mod machine_memory;
+
+#[cfg(unix)]
 #[path = "assumptions/plugin_worker.rs"]
 mod plugin_worker;
 
