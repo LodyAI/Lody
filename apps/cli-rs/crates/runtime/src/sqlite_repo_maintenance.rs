@@ -129,10 +129,12 @@ pub fn volume_free_bytes(dir: &Path) -> Option<u64> {
 /// Runs non-blocking space reclamation and WAL checkpointing on one workspace SQLite DB.
 ///
 /// Uses `busy_timeout = 0` so active writers are never stalled, and never modifies
-/// any `v2_*` table rows.
+/// any `v2_*` table rows. Set `allow_full_vacuum = true` only when no `LoroEngineHub`
+/// connection is open for `db_path` (e.g. before `open_dir` at daemon startup).
 pub fn maintain_sqlite_db(
     db_path: &Path,
     policy: &SqliteMaintenancePolicy,
+    allow_full_vacuum: bool,
     get_free_disk_bytes: &dyn Fn(&Path) -> Option<u64>,
     cancel: &CancellationToken,
 ) -> SqliteDbMaintenanceReport {
@@ -167,7 +169,8 @@ pub fn maintain_sqlite_db(
     let freelist_bytes = stats.freelist_count.saturating_mul(stats.page_size);
     let live_bytes = total_bytes.saturating_sub(freelist_bytes);
 
-    if stats.auto_vacuum == 0
+    if allow_full_vacuum
+        && stats.auto_vacuum == 0
         && stats.freelist_count > 0
         && total_bytes > 0
         && freelist_bytes >= policy.vacuum_min_freelist_bytes
@@ -248,6 +251,24 @@ pub fn maintain_sqlite_db(
     report
 }
 
+/// Runs the one-time full `VACUUM` (`auto_vacuum = NONE` -> `INCREMENTAL`) on eligible
+/// namespace databases before `LoroEngineHub` opens them, so active commits never hit
+/// `loro-repo-storage`'s 5 s `busy_timeout` (which does not retry `SQLITE_BUSY`).
+pub fn run_pre_open_sqlite_vacuum(data_dir: &Path, policy: &SqliteMaintenancePolicy) {
+    let cancel = CancellationToken::new();
+    for db_path in list_workspace_sqlite_dbs(data_dir) {
+        let report = maintain_sqlite_db(&db_path, policy, true, &volume_free_bytes, &cancel);
+        if report.ran_full_vacuum {
+            tracing::info!(
+                path = %db_path.display(),
+                freelist_pages_reclaimed = report.freelist_pages_reclaimed,
+                wal_checkpoint = report.ran_wal_checkpoint,
+                "pre-open SQLite VACUUM upgraded database to incremental auto_vacuum"
+            );
+        }
+    }
+}
+
 pub fn run_sqlite_repo_maintenance_pass(
     data_dir: &Path,
     policy: &SqliteMaintenancePolicy,
@@ -257,7 +278,8 @@ pub fn run_sqlite_repo_maintenance_pass(
         if cancel.is_cancelled() {
             break;
         }
-        let report = maintain_sqlite_db(&db_path, policy, &volume_free_bytes, cancel);
+        // Never run full VACUUM while LoroEngineHub holds open connections.
+        let report = maintain_sqlite_db(&db_path, policy, false, &volume_free_bytes, cancel);
         if report.freelist_pages_reclaimed > 0
             || report.ran_full_vacuum
             || report.ran_wal_checkpoint
@@ -356,13 +378,20 @@ mod tests {
         };
         let cancel = CancellationToken::new();
 
+        // Background pass (allow_full_vacuum = false) must never run full VACUUM.
+        let bg_skip =
+            maintain_sqlite_db(&db_path, &policy, false, &|_| Some(u64::MAX / 2), &cancel);
+        assert!(!bg_skip.ran_full_vacuum);
+        assert_eq!(bg_skip.freelist_pages_reclaimed, 0);
+
         // Low free disk space must skip VACUUM safely.
-        let skipped = maintain_sqlite_db(&db_path, &policy, &|_| Some(1024), &cancel);
+        let skipped = maintain_sqlite_db(&db_path, &policy, true, &|_| Some(1024), &cancel);
         assert!(!skipped.ran_full_vacuum);
         assert_eq!(skipped.freelist_pages_reclaimed, 0);
 
         // Sufficient free disk space upgrades to incremental and reclaims space.
-        let reclaimed = maintain_sqlite_db(&db_path, &policy, &|_| Some(u64::MAX / 2), &cancel);
+        let reclaimed =
+            maintain_sqlite_db(&db_path, &policy, true, &|_| Some(u64::MAX / 2), &cancel);
         assert!(reclaimed.ran_full_vacuum);
         assert!(reclaimed.freelist_pages_reclaimed > 0);
         assert!(reclaimed.ran_wal_checkpoint);
@@ -402,6 +431,7 @@ mod tests {
         let report = maintain_sqlite_db(
             &db_path,
             &DEFAULT_SQLITE_MAINTENANCE_POLICY,
+            false,
             &|_| Some(0),
             &cancel,
         );
@@ -438,6 +468,7 @@ mod tests {
         let r = maintain_sqlite_db(
             &other,
             &DEFAULT_SQLITE_MAINTENANCE_POLICY,
+            true,
             &|_| Some(u64::MAX / 2),
             &cancel,
         );
@@ -450,10 +481,66 @@ mod tests {
         let r_locked = maintain_sqlite_db(
             &locked,
             &DEFAULT_SQLITE_MAINTENANCE_POLICY,
+            true,
             &|_| Some(u64::MAX / 2),
             &cancel,
         );
         assert_eq!(r_locked, SqliteDbMaintenanceReport::default());
         writer.execute_batch("ROLLBACK;").unwrap();
+    }
+
+    #[test]
+    fn real_engine_commit_fails_when_external_lock_exceeds_busy_timeout() {
+        use lody_ports::{DataPlaneRoom, DataPlaneSyncPort, MachineId, WorkspaceId};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = WorkspaceId("ws-busy-proof".to_string());
+        let hub = lody_engine::LoroEngineHub::open_dir(tmp.path(), MachineId("m-1".to_string()))
+            .expect("open hub");
+        let room = DataPlaneRoom::Meta;
+        hub.flock_put_batch(
+            &ws,
+            &room,
+            &[(&["k", "before"], &serde_json::json!({ "ok": true }))],
+        )
+        .expect("seed write");
+
+        let db_path = list_workspace_sqlite_dbs(tmp.path())
+            .into_iter()
+            .next()
+            .expect("namespace sqlite db created");
+
+        let holder = Connection::open(&db_path).unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let commit_err = hub
+            .flock_put_batch(
+                &ws,
+                &room,
+                &[(&["k", "during"], &serde_json::json!({ "ok": false }))],
+            )
+            .expect_err("engine must fail with SQLITE_BUSY after 5 s busy_timeout");
+        assert!(
+            commit_err.message().to_ascii_lowercase().contains("locked")
+                || commit_err.message().to_ascii_lowercase().contains("busy"),
+            "unexpected error: {}",
+            commit_err.message()
+        );
+        holder.execute_batch("ROLLBACK;").unwrap();
+
+        // After lock release, prior data is intact and new writes succeed.
+        assert_eq!(
+            hub.flock_get_value(&ws, &room, &["k", "before"]).unwrap(),
+            Some(serde_json::json!({ "ok": true }))
+        );
+        assert_eq!(
+            hub.flock_get_value(&ws, &room, &["k", "during"]).unwrap(),
+            None
+        );
+        hub.flock_put_batch(
+            &ws,
+            &room,
+            &[(&["k", "after"], &serde_json::json!({ "ok": true }))],
+        )
+        .expect("write succeeds after lock release");
     }
 }

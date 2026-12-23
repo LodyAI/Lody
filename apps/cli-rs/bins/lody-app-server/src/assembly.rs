@@ -2724,6 +2724,13 @@ pub async fn build_assembled_server_state(
                     })
                     .with_clock(Arc::clone(&config.clock));
                     let machine_id = identity_store.get_or_create_machine_id()?;
+                    // One-time full VACUUM (NONE -> INCREMENTAL) must run before opening
+                    // LoroEngineHub because loro-repo-storage uses a 5 s busy_timeout and
+                    // does not retry SQLITE_BUSY on commits.
+                    lody_runtime::sqlite_repo_maintenance::run_pre_open_sqlite_vacuum(
+                        &config.data_dir,
+                        &lody_runtime::sqlite_repo_maintenance::DEFAULT_SQLITE_MAINTENANCE_POLICY,
+                    );
                     let hub = LoroEngineHub::open_dir_with_migration_provider(
                         &config.data_dir,
                         machine_id,
