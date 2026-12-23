@@ -9639,5 +9639,12 @@
   "settings.projectGroups.wizard.details.nameRequired": "프로젝트 이름을 입력해 주세요.",
   "sessions.fileDiff.viewModeLabel": "보기 모드",
   "sessions.fileDiff.viewModeDiff": "Diff",
-  "sessions.fileDiff.viewModeFile": "파일"
+  "sessions.fileDiff.viewModeFile": "파일",
+  "settings.keyboardShortcuts.collapseSessionRange": "개별 세션 단축키 접기",
+  "settings.keyboardShortcuts.expandSessionRange": "개별 세션 단축키 펼치기",
+  "settings.keyboardShortcuts.switchToSessionRange": "세션 {{range}}로 전환",
+  "settings.keyboardShortcuts.customRange": "사용자 지정",
+  "settings.keyboardShortcuts.customRangeCount": "{{count}}개 사용자 지정됨",
+  "settings.keyboardShortcuts.resetTooltip": "기본값으로 초기화",
+  "settings.keyboardShortcuts.reset": "초기화"
 }

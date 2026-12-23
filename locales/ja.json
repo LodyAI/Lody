@@ -9639,5 +9639,12 @@
   "settings.projectGroups.wizard.details.nameRequired": "プロジェクト名を入力してください。",
   "sessions.fileDiff.viewModeLabel": "表示モード",
   "sessions.fileDiff.viewModeDiff": "差分",
-  "sessions.fileDiff.viewModeFile": "ファイル"
+  "sessions.fileDiff.viewModeFile": "ファイル",
+  "settings.keyboardShortcuts.collapseSessionRange": "各セッションのショートカットを非表示",
+  "settings.keyboardShortcuts.expandSessionRange": "各セッションのショートカットを表示",
+  "settings.keyboardShortcuts.switchToSessionRange": "セッション {{range}} に切り替え",
+  "settings.keyboardShortcuts.customRange": "カスタム",
+  "settings.keyboardShortcuts.customRangeCount": "{{count}} 件カスタマイズ済み",
+  "settings.keyboardShortcuts.resetTooltip": "デフォルトに戻す",
+  "settings.keyboardShortcuts.reset": "リセット"
 }
