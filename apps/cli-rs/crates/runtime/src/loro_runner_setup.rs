@@ -90,8 +90,12 @@ impl DaemonRuntime {
         // owns `roost_history`) creates a reference cycle that leaks `LoroEngineHub` (`files.lock`).
         let auto_title_ctx =
             crate::title_generator::AutoTitleContext::from_runtime(self, dp_for_auto_title);
+        let backfill_for_settlement = Arc::downgrade(&self.attachment_backfill);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
             crate::title_generator::maybe_spawn_auto_title_with_ctx(&auto_title_ctx, &settlement);
+            if let Some(bf) = backfill_for_settlement.upgrade() {
+                bf.enqueue_session_scan(&settlement.workspace_id, &settlement.session_id);
+            }
             mcp_settlement_hook(settlement);
         }));
         // Use a weak ref to break the `LoroSessionRunner -> RoostHistoryService -> LoroSessionRunner`

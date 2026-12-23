@@ -2689,6 +2689,7 @@ impl DaemonRuntime {
         crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
         self.request_all_workspaces_remote_reconnect();
+        self.enable_attachment_backfill_for_mounted_workspaces();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
