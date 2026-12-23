@@ -179,11 +179,15 @@ pub(crate) fn read_bounded_line<R: BufRead>(
 
 pub(crate) type ElicitationHandler = Arc<dyn Fn(Value, Value, Arc<RpcChannel>) + Send + Sync>;
 pub(crate) type CancelHandler = Arc<dyn Fn(&str) + Send + Sync>;
+pub(crate) type HistoryUpdateHandler = Arc<dyn Fn(Value) + Send + Sync>;
 
 #[derive(Default, Clone)]
 pub(crate) struct ReaderCallbacks {
     pub on_elicitation: Option<ElicitationHandler>,
     pub on_remote_cancel: Option<CancelHandler>,
+    /// Set while reading a stored conversation: receives every `session/update` instead of the
+    /// live turn state, and permission requests are answered `cancelled`.
+    pub on_history_update: Option<HistoryUpdateHandler>,
 }
 
 pub(crate) fn spawn_stdout_reader(
@@ -993,6 +997,25 @@ fn run_stdout_reader_with_limit<R: BufRead>(
         let normalized_method = normalize_lody_extension_method(method);
         if try_apply_steer_notification(rpc, normalized_method, &params) {
             continue;
+        }
+
+        if let Some(on_history_update) = &callbacks.on_history_update {
+            match (normalized_method, msg.get("id").filter(|id| !id.is_null())) {
+                ("session/update", _) => {
+                    on_history_update(params);
+                    continue;
+                }
+                ("session/request_permission", Some(raw_id)) => {
+                    rpc.write_json(&json!({
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "result": { "outcome": { "outcome": "cancelled" } },
+                    }))
+                    .log_warn_if_err("acp.history_permission_reply_write");
+                    continue;
+                }
+                _ => {}
+            }
         }
 
         match normalized_method {

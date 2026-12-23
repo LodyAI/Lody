@@ -66,6 +66,9 @@ Parent settings/component rules apply. Edit `AGENTS.md`, not `CLAUDE.md`.
   passkey prompts instead of three, and the section skips its own setup. Web, mobile and
   desktop main all do this; a `Failed` backup leaves This workspace to back up. The naming
   dialog says how many passkey confirmations follow before any system sheet appears.
+  If macOS reports that local passkey creation is not configured, keep the target workspace
+  when offering a password, a file or a phone. Only open the nearby-device picker on request.
+  Dismissing a system prompt must not trigger another prompt.
 - A host that cannot create, check or replace a recovery file sets that operation to
   null, and the section hides the action rather than offering one that dead-ends. A
   replacement such a host cannot continue is shown as one to finish on the device that

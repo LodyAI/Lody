@@ -70,6 +70,9 @@ export function planRustDaemonBuild({ platform, env, repoRoot = repo }) {
     CARGO_NET_GIT_FETCH_WITH_CLI: env.CARGO_NET_GIT_FETCH_WITH_CLI || 'true',
     GIT_TERMINAL_PROMPT: env.GIT_TERMINAL_PROMPT || '0',
     LODY_BUILD_PLATFORM: 'cloud',
+    ...(env.LODY_DAEMON_VERSION?.trim()
+      ? { LODY_BUILD_RELEASE_VERSION: env.LODY_DAEMON_VERSION.trim() }
+      : {}),
   };
   for (const [source, target] of CLOUD_ENDPOINTS) {
     if (!env[source]?.trim()) throw new Error(`${source} is required to embed the cloud endpoints`);

@@ -103,7 +103,7 @@ fn assert_owner_session_matches(
     Ok(())
 }
 
-async fn workspace_is_encrypted(
+pub(crate) async fn workspace_is_encrypted(
     service: &Arc<dyn lody_app::ApplicationService>,
     caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -848,6 +848,7 @@ pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
             | "project/probe-local-member"
             | "machine/pi-extensions"
             | "session/live-status"
+            | "machine/memory"
             | "machine/provider-rate-limits-refresh"
             | "file/list-dir"
             | "file/preview"
@@ -983,6 +984,9 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
                 )),
             }
         }
+        "machine/memory" => rpc_host
+            .service
+            .memory_provider_rpc(&caller, ws, true, params),
         "machine/provider-rate-limits-refresh" => {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]
