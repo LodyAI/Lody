@@ -749,7 +749,13 @@ async fn dispatch_local_machine_rpc_payload(
                 Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
             }
         }
-        "file/preview" | "file/resolve-local" | "file/list-dir" => {
+        "file/preview"
+        | "file/resolve-local"
+        | "file/list-dir"
+        | "file/download-chunk"
+        | "code-collab/open-current-diff"
+        | "code-collab/open-all-changes-diff"
+        | "code-collab/open-turn-diff" => {
             let service = Arc::clone(&st.service);
             let method_owned = method.clone();
             let params_owned = params.clone();

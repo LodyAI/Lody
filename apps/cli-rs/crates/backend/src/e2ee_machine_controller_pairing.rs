@@ -77,6 +77,7 @@ where
 /// Public fields the claimant can compare with the approving device before admission.
 #[derive(Debug, Clone, Copy)]
 pub struct PairingConfirmation<'a> {
+    pub account_id: &'a str,
     pub workspace_id: &'a str,
     pub workspace_name: Option<&'a str>,
     pub account_email: Option<&'a str>,
@@ -178,6 +179,7 @@ impl E2eeMachineLifecycleController {
             .await;
 
         let confirmation = PairingConfirmation {
+            account_id: &offer.account_id,
             workspace_id: &offer.workspace_id,
             workspace_name: described.as_ref().and_then(|d| d.workspace_name.as_deref()),
             account_email: described.as_ref().and_then(|d| d.account_email.as_deref()),

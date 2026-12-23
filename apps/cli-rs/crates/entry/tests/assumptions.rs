@@ -512,6 +512,27 @@ fn live_daemon_mounts_mcp_stdio_fallback_and_serves_desktop_project_control_rout
         "global-helper"
     );
 
+    for request in [
+        json!({ "type": "local-project/sync-history" }),
+        json!({ "type": "local-project/import-history", "acpSessionIds": ["a"] }),
+        json!({ "type": "local-project/resolve-history-conflict",
+                "sessionId": "s", "acpSessionId": "a" }),
+    ] {
+        let send = |request: &Value| {
+            send_unix_http(control_sock, "POST", "/project-control", tok, Some(request)).unwrap()
+        };
+        assert_eq!(send(&request).0, 400, "the project is missing: {request}");
+        let mut request = request;
+        request["workspaceId"] = json!("local");
+        request["localProjectId"] = json!("local-project-unknown");
+        request["provider"] = json!({ "cliType": "builtin", "agentType": "codex" });
+        let (code, body) = send(&request);
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(answer["type"], request["type"]);
+        assert_eq!(answer["error"], "local_project_not_found", "{body}");
+    }
+
     let (status, sess_body) = send_unix_http(
         control_sock,
         "POST",
@@ -788,6 +809,8 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         extra_env: Vec::new(),
         drain_timeout: Duration::from_millis(100),
         health_timeout: Duration::from_millis(150),
+        stable_bin_path: None,
+        releases_dir: None,
     };
     let mut child: Option<Child> = None;
     let clock = lody_app::VirtualClock::new(1_700_000_000_000);
@@ -1493,7 +1516,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         .to_string();
 
     for (method, params) in [
-        ("sorbet/credentials-list", json!({})),
+        (
+            "sorbet/credentials-logout",
+            json!({ "configId": "cfg-1", "providerId": "p" }),
+        ),
         ("sorbet/providers-list", json!({ "configId": "cfg-1" })),
     ] {
         let (owner_forbid_code, _) = send_unix_http(
@@ -1528,7 +1554,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         assert_eq!(code, 200, "{method}: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["ok"], false);
-        assert_eq!(v["error"], "Sorbet credentials unsupported");
+        assert_eq!(
+            v["error"], "Sorbet credentials configuration unavailable",
+            "{method}"
+        );
     }
 
     let (ac_missing_ex_code, ac_missing_ex_body) = send_unix_http(
@@ -2885,6 +2914,103 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
         res_owner_json["result"]["code"], "permission_denied",
         "{res_owner_json}"
     );
+
+    // Local /machine-rpc routes file/download-chunk, markdown link resolution, and open-*-diff.
+    let (dl_code, dl_body) = post_rpc(
+        token,
+        "file/download-chunk",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src/hello.ts", "offset": 0 }),
+    );
+    assert_eq!(
+        dl_code, 200,
+        "file/download-chunk over /machine-rpc: {dl_body}"
+    );
+    let dl_json: Value = serde_json::from_str(&dl_body).unwrap();
+    assert_eq!(dl_json["ok"], true, "{dl_json}");
+    assert_eq!(dl_json["result"]["status"], "error", "{dl_json}");
+    assert_eq!(dl_json["result"]["code"], "paid_plan_required", "{dl_json}");
+
+    let (att_code, att_body) = post_rpc(
+        token,
+        "file/download-chunk",
+        fixed_machine_id,
+        json!({
+            "sessionId": sid,
+            "path": "external-note.txt",
+            "offset": 0,
+            "attachment": {
+                "type": "local_attachment",
+                "machineId": fixed_machine_id,
+                "path": ext_file.canonicalize().unwrap().to_string_lossy(),
+                "kind": "file",
+                "fileName": "external-note.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 13,
+            },
+        }),
+    );
+    assert_eq!(
+        att_code, 200,
+        "attachment download over /machine-rpc: {att_body}"
+    );
+    let att_json: Value = serde_json::from_str(&att_body).unwrap();
+    assert_eq!(att_json["ok"], true, "{att_json}");
+    assert_eq!(att_json["result"]["status"], "ok", "{att_json}");
+    assert_eq!(
+        att_json["result"]["path"], "external-note.txt",
+        "{att_json}"
+    );
+
+    let (md_code, md_body) = post_rpc(
+        token,
+        "file/preview",
+        fixed_machine_id,
+        json!({
+            "v": 3,
+            "sessionId": sid,
+            "path": "src/hello.ts",
+            "resolveMarkdownLink": true,
+        }),
+    );
+    assert_eq!(
+        md_code, 200,
+        "markdown link preview over /machine-rpc: {md_body}"
+    );
+    let md_json: Value = serde_json::from_str(&md_body).unwrap();
+    assert_eq!(md_json["ok"], true, "{md_json}");
+    assert_eq!(md_json["result"]["status"], "resolved-link", "{md_json}");
+    assert_eq!(
+        md_json["result"]["candidates"][0]["path"], "src/hello.ts",
+        "{md_json}"
+    );
+
+    for (method, params) in [
+        (
+            "code-collab/open-current-diff",
+            json!({ "sessionId": sid, "path": "src/hello.ts" }),
+        ),
+        (
+            "code-collab/open-all-changes-diff",
+            json!({ "sessionId": sid }),
+        ),
+        (
+            "code-collab/open-turn-diff",
+            json!({ "sessionId": sid, "turnId": "missing-turn", "path": "src/hello.ts" }),
+        ),
+    ] {
+        let (code, body) = post_rpc(token, method, fixed_machine_id, params);
+        assert_eq!(code, 200, "{method} over /machine-rpc: {body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ok"], true, "{method}: {parsed}");
+        assert!(
+            matches!(
+                parsed["result"]["status"].as_str(),
+                Some("ok" | "unavailable")
+            ),
+            "{method}: {parsed}"
+        );
+    }
 
     // 1b. Modern write and content-addressed diff methods route through /machine-rpc.
     let hello_digest = open_json["result"]["digest"].as_str().unwrap().to_string();

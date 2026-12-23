@@ -38,6 +38,48 @@ fn e2ee_pairing_unavailable() -> PortError {
 }
 
 impl ApplicationService for DaemonRuntime {
+    fn verify_session_machine_access(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        requester_user_id: &str,
+    ) -> PortResult<bool> {
+        let requester = requester_user_id.trim();
+        if requester.is_empty() {
+            return Ok(false);
+        }
+        let local_project_id = self
+            .data_plane
+            .as_ref()
+            .and_then(|dp| {
+                dp.read_session_meta_entry(workspace_id, &session_id.0)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|meta| meta.local_project_id)
+            .map(|pid| pid.trim().to_string())
+            .filter(|pid| !pid.is_empty())
+            .map(LocalProjectId);
+        let backend = self.deps.backend.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Machine access verification is unavailable.",
+            )
+        })?;
+        match backend
+            .control_plane()
+            .verify_machine_access(&lody_ports::MachineAccessCheck {
+                workspace_id: workspace_id.clone(),
+                requester_user_id: UserId(requester.to_string()),
+                machine_id: Some(self.deps.machine_id.clone()),
+                local_project_id,
+            }) {
+            Ok(lody_ports::MachineAccessDecision::Allowed) => Ok(true),
+            Ok(lody_ports::MachineAccessDecision::Denied { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn verified_session_control(
         &self,
         caller: &VerifiedPrincipal,
@@ -47,6 +89,7 @@ impl ApplicationService for DaemonRuntime {
     ) -> PortResult<Value> {
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
+            "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
             "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
@@ -504,6 +547,12 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn project_history(&self) -> Option<Arc<dyn lody_app::ProjectHistoryPort>> {
+        Some(Arc::new(
+            crate::history_import::service::RuntimeProjectHistory::new(self.clone()),
+        ))
+    }
+
     fn session_fork(&self) -> Option<Arc<dyn lody_app::SessionForkPort>> {
         Some(Arc::new(crate::session_fork::RuntimeSessionFork::new(
             self.clone(),
@@ -834,6 +883,16 @@ impl ApplicationService for DaemonRuntime {
         machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
     }
 
+    fn control_sorbet(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        crate::sorbet_rpc::control_sorbet(self, caller, workspace_id, method, params)
+    }
+
     fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
         self.deps
             .backend
@@ -937,6 +996,22 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn android_emulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_android_emulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
+        )
+    }
+
     fn propose_schedule_with_options(
         &self,
         caller: &VerifiedPrincipal,
@@ -963,6 +1038,14 @@ impl ApplicationService for DaemonRuntime {
                 target,
             ),
         )
+    }
+
+    fn list_dsh_providers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<Vec<(String, String)>> {
+        crate::machine_agent_config::list_dsh_providers(self, workspace_id)
     }
 
     fn code_collab_extended_rpc(
@@ -1010,11 +1093,15 @@ impl ApplicationService for DaemonRuntime {
                 .collect(),
             _ => Vec::new(),
         };
+        let allow_machine_owner_gh = matches!(
+            caller,
+            VerifiedPrincipal::LocalHost { .. } | VerifiedPrincipal::EncryptedMember { .. }
+        );
         self.block_on_sync(
             "tokio runtime unavailable for git-host-control",
             async move {
                 Ok(service
-                    .execute_control_operation(params, &local_projects)
+                    .execute_control_operation(params, &local_projects, allow_machine_owner_gh)
                     .await)
             },
         )
@@ -1051,14 +1138,17 @@ impl DaemonRuntime {
                 "local data plane is not attached to runtime",
             )
         })?;
-        let raw = dp
-            .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
-            .ok_or_else(|| {
-                PortError::new(
-                    PortErrorKind::NotFound,
-                    format!("agent config '{config_id}' not found on machine"),
-                )
-            })?;
+        let raw = match dp.read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)? {
+            Some(v) => v,
+            None => dp
+                .read_provider_config(workspace_id, &self.deps.machine_id.0, config_id)?
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("agent config '{config_id}' not found on machine"),
+                    )
+                })?,
+        };
         Ok(crate::parse_agent_config_record(config_id, &raw))
     }
 
