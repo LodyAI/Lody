@@ -274,8 +274,7 @@ fn dispatch(
             principal,
             workspace_id,
             params.clone(),
-            true,
-            false,
+            lody_app::DevicePreviewCallerPath::EncryptedRemote,
         ),
         "project/probe-local-member" => {
             let local_project_id = params

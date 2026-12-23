@@ -738,16 +738,14 @@ impl ApplicationService for DaemonRuntime {
         caller: &VerifiedPrincipal,
         workspace_id: &WorkspaceId,
         params: Value,
-        remote: bool,
-        from_agent: bool,
+        path: lody_app::DevicePreviewCallerPath,
     ) -> PortResult<Value> {
         mcp_simulator_runtime::handle_ios_simulator_control(
             self,
             caller,
             workspace_id,
             params,
-            remote,
-            from_agent,
+            path,
         )
     }
 

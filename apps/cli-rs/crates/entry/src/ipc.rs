@@ -2324,7 +2324,12 @@ async fn serve_local_daemon_inner(
                             PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                         })?;
                         if method == "ios-simulator/control" {
-                            return svc.ios_simulator_control(&caller, ws, params, true, false);
+                            return svc.ios_simulator_control(
+                                &caller,
+                                ws,
+                                params,
+                                lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                            );
                         }
                         if !svc.has_web_preview() {
                             return Err(PortError::capability_unavailable("previewControl"));
@@ -2674,7 +2679,12 @@ async fn serve_local_daemon_inner(
                         PortError::new(PortErrorKind::Unavailable, "daemon stopping")
                     })?;
                     if method == "ios-simulator/control" {
-                        return svc.ios_simulator_control(&caller, ws, params, true, false);
+                        return svc.ios_simulator_control(
+                            &caller,
+                            ws,
+                            params,
+                            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                        );
                     }
                     if !svc.has_web_preview() {
                         return Err(PortError::capability_unavailable("previewControl"));

@@ -321,7 +321,7 @@ pub struct SimulatorControls {
     port: u16,
     software_keyboard: bool,
     orient: AtomicUsize,
-    guest_buttons: GuestButtonsHelper,
+    guest_buttons: std::sync::Arc<GuestButtonsHelper>,
     client: reqwest::Client,
 }
 
@@ -333,7 +333,7 @@ impl SimulatorControls {
             .build()
             .unwrap_or_default();
         Self {
-            guest_buttons: GuestButtonsHelper::new(udid.clone()),
+            guest_buttons: std::sync::Arc::new(GuestButtonsHelper::new(udid.clone())),
             udid,
             port,
             software_keyboard,
@@ -431,7 +431,23 @@ impl SimulatorControls {
                     ));
                 }
                 if matches!(button.as_str(), "home" | "app-switcher" | "lock") {
-                    return self.guest_buttons.press(&button);
+                    let gb = std::sync::Arc::clone(&self.guest_buttons);
+                    let btn = button.clone();
+                    let fut = tokio::task::spawn_blocking(move || gb.press(&btn));
+                    return match tokio::time::timeout(Duration::from_secs(10), fut).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(_)) => Err(PortError::new(
+                            PortErrorKind::Unavailable,
+                            "Simulator control failed.",
+                        )),
+                        Err(_) => {
+                            self.guest_buttons.close();
+                            Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "Simulator control failed.",
+                            ))
+                        }
+                    };
                 }
                 let duration = if button == "action" { 1 } else { 0 };
                 self.post_baguette(

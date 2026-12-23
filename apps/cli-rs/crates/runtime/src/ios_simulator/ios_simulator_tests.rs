@@ -565,6 +565,132 @@ async fn remote_tunnel_crash_reports_failed_and_recovers_on_restart() {
 }
 
 #[tokio::test]
+async fn closing_during_in_flight_remote_tunnel_open_closes_tunnel_without_leak() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_port = listener.local_addr().unwrap().port();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 2048];
+                drop(sock.read(&mut buf).await);
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(sock.write_all(resp.as_bytes()).await);
+            });
+        }
+    });
+
+    struct GatedTunnelOpener {
+        open_started: tokio_util::sync::CancellationToken,
+        allow_finish: tokio_util::sync::CancellationToken,
+        handle_closed: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl DeviceTunnelOpener for GatedTunnelOpener {
+        async fn open_tunnel(
+            &self,
+            _session_id: &str,
+            _port: u16,
+            path: &str,
+            _runtime_base_url: &str,
+            _on_closed: Box<dyn FnOnce() + Send>,
+        ) -> PortResult<Arc<dyn DeviceTunnelHandle>> {
+            self.open_started.cancel();
+            self.allow_finish.cancelled().await;
+            struct TrackedHandle {
+                url: String,
+                closed: Arc<AtomicBool>,
+            }
+            #[async_trait::async_trait]
+            impl DeviceTunnelHandle for TrackedHandle {
+                fn viewer_url(&self) -> &str {
+                    &self.url
+                }
+                fn renew(&self) {}
+                async fn close(&self) {
+                    self.closed.store(true, Ordering::SeqCst);
+                }
+            }
+            Ok(Arc::new(TrackedHandle {
+                url: format!("https://delayed.trycloudflare.com{path}"),
+                closed: Arc::clone(&self.handle_closed),
+            }))
+        }
+    }
+
+    let open_started = tokio_util::sync::CancellationToken::new();
+    let allow_finish = tokio_util::sync::CancellationToken::new();
+    let handle_closed = Arc::new(AtomicBool::new(false));
+    let opener = Arc::new(GatedTunnelOpener {
+        open_started: open_started.clone(),
+        allow_finish: allow_finish.clone(),
+        handle_closed: Arc::clone(&handle_closed),
+    });
+
+    let fake = Arc::new(FakeHostOps::new("Booted"));
+    *fake.baguette_port.lock() = Some(b_port);
+    let mgr = IosSimulatorManager::new(
+        std::env::temp_dir(),
+        "http://127.0.0.1:0".to_string(),
+        fake,
+        Arc::new(crate::SystemClock::new()),
+        opener,
+    );
+
+    let start = mgr
+        .control(
+            "ws-race",
+            "sess-race",
+            &json!({ "action": "start", "udid": TEST_UDID }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let op_id = start["preview"]["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until open_tunnel is actively in flight, then stop the preview before it resolves.
+    tokio::time::timeout(std::time::Duration::from_secs(5), open_started.cancelled())
+        .await
+        .expect("open_tunnel started");
+    let stop = mgr
+        .control(
+            "ws-race",
+            "sess-race",
+            &json!({ "action": "stop", "operationId": op_id }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop["success"], true);
+
+    // Now let the in-flight open_tunnel finish: it must immediately close the stale tunnel!
+    allow_finish.cancel();
+    for _ in 0..100 {
+        if handle_closed.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        handle_closed.load(Ordering::SeqCst),
+        "stale tunnel opened after stop must be closed immediately"
+    );
+}
+
+#[tokio::test]
 async fn gateway_streams_mjpeg_forwards_controls_and_releases_touch_on_disconnect() {
     // Fake Baguette server accepting POST /orientation, POST /input, and WS /stream.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -878,6 +1004,22 @@ async fn live_ios_simulator_end_to_end_boot_stream_control_and_shutdown() {
     let ctrl_json: Value = ctrl_res.json().await.unwrap();
     assert_eq!(ctrl_json["success"], true);
     assert_eq!(ctrl_json["rotation"], 90);
+
+    // 3b. Press Home button (exercises spawn_blocking + guest-buttons helper with 10s timeout)
+    let home_res = client
+        .post(format!("{viewer_url}control"))
+        .header("Origin", &origin)
+        .json(&json!({
+            "operationId": op_id,
+            "requestId": "live-req-home",
+            "control": { "kind": "button", "button": "home" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(home_res.status(), 200);
+    let home_json: Value = home_res.json().await.unwrap();
+    assert_eq!(home_json["success"], true);
 
     // 4. WebSocket H.264 stream receives a real live keyframe!
     let ws_url = format!(

@@ -1103,8 +1103,7 @@ pub async fn dispatch_machine_rpc_value(
                     &caller,
                     &workspace_id,
                     params_owned,
-                    false,
-                    from_agent,
+                    lody_app::DevicePreviewCallerPath::Local { from_agent },
                 )
             })
             .await

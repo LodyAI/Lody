@@ -1118,10 +1118,15 @@ fn spawn_remote_tunnel(
                 }
             }
         });
-        let res = tokio::select! {
-            _ = handle.cancel.cancelled() => return,
-            r = tunnel_opener.open_tunnel(&handle.session_id, port, &path, &runtime_base_url, on_closed) => r,
-        };
+        let res = tunnel_opener
+            .open_tunnel(
+                &handle.session_id,
+                port,
+                &path,
+                &runtime_base_url,
+                on_closed,
+            )
+            .await;
         match res {
             Ok(qt) => {
                 let stale = {

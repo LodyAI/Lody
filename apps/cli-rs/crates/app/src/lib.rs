@@ -1786,8 +1786,7 @@ pub trait ApplicationService: Send + Sync {
         _caller: &VerifiedPrincipal,
         _workspace_id: &WorkspaceId,
         _params: Value,
-        _remote: bool,
-        _from_agent: bool,
+        _path: DevicePreviewCallerPath,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("iosSimulator"))
     }
@@ -1838,4 +1837,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("codeCollabRpc"))
     }
+}
+
+/// Explicit caller transport path for device preview RPCs (`ios-simulator/*`, `android-emulator/*`).
+/// Callers must pass this explicitly rather than inferring authority from request payload fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePreviewCallerPath {
+    /// Local host (`/machine-rpc` or MCP tool).
+    Local { from_agent: bool },
+    /// Plaintext remote Streams RPC; requires a verified `proof` from the control plane.
+    PlaintextRemote,
+    /// Encrypted E2EE gateway RPC; already authorized by the E2EE gateway.
+    EncryptedRemote,
 }

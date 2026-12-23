@@ -6,7 +6,10 @@ pub mod ios_simulator;
 use crate::DaemonRuntime;
 use device_preview::tunnel::WebPreviewTunnelOpener;
 use ios_simulator::IosSimulatorManager;
-use lody_app::{PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal, WorkspaceId};
+use lody_app::{
+    DevicePreviewCallerPath, PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal,
+    WorkspaceId,
+};
 use parking_lot::RwLock;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -79,13 +82,54 @@ pub(crate) fn close_ios_simulator_session(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn set_ios_manager_for_test(runtime: &DaemonRuntime, mgr: Arc<IosSimulatorManager>) {
+    ios_managers()
+        .write()
+        .insert(runtime.code_collab_v3_host_instance.clone(), mgr);
+}
+
+pub(crate) fn verify_plaintext_remote_device_preview(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    action: &str,
+    command: &Value,
+    params: &Value,
+) -> bool {
+    let Some(proof) = params.get("proof").filter(|v| !v.is_null()) else {
+        return false;
+    };
+    let Some(backend) = runtime.deps.backend.as_ref() else {
+        return false;
+    };
+    let requested_by = params
+        .get("requestedByUserId")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let verify_input = json!({
+        "workspaceId": workspace_id.0,
+        "machineId": runtime.deps.machine_id.0,
+        "sessionId": session_id,
+        "requestedByUserId": requested_by,
+        "action": action,
+        "command": command,
+        "responseKey": params.get("responseKey"),
+        "proof": proof,
+    });
+    backend
+        .control_plane()
+        .verify_session_preview_control(&verify_input)
+        .ok()
+        .is_some_and(|v| v.get("allowed").and_then(Value::as_bool) == Some(true))
+}
+
 pub(crate) fn handle_ios_simulator_control(
     runtime: &DaemonRuntime,
     _caller: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
     params: Value,
-    remote: bool,
-    from_agent: bool,
+    path: DevicePreviewCallerPath,
 ) -> PortResult<Value> {
     let session_id = params
         .get("sessionId")
@@ -98,46 +142,30 @@ pub(crate) fn handle_ios_simulator_control(
         .get("command")
         .cloned()
         .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "missing params.command"))?;
-    // Plaintext remote Streams requests carry a signed preview-control proof that must be verified.
-    if remote && let Some(proof) = params.get("proof") {
-        let Some(backend) = runtime.deps.backend.as_ref() else {
-            return Ok(json!({
-                "type": "ios-simulator/control_response",
-                "sessionId": session_id,
-                "success": false,
-                "error": "denied",
-                "message": "This session cannot control the simulator.",
-            }));
-        };
-        let requested_by = params
-            .get("requestedByUserId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let verify_input = json!({
-            "workspaceId": workspace_id.0,
-            "machineId": runtime.deps.machine_id.0,
+    if path == DevicePreviewCallerPath::PlaintextRemote
+        && !verify_plaintext_remote_device_preview(
+            runtime,
+            workspace_id,
+            &session_id,
+            "ios-simulator",
+            &command,
+            &params,
+        )
+    {
+        return Ok(json!({
+            "type": "ios-simulator/control_response",
             "sessionId": session_id,
-            "requestedByUserId": requested_by,
-            "action": "ios-simulator",
-            "command": command,
-            "responseKey": params.get("responseKey"),
-            "proof": proof,
-        });
-        let verified = backend
-            .control_plane()
-            .verify_session_preview_control(&verify_input)
-            .ok()
-            .is_some_and(|v| v.get("allowed").and_then(Value::as_bool) == Some(true));
-        if !verified {
-            return Ok(json!({
-                "type": "ios-simulator/control_response",
-                "sessionId": session_id,
-                "success": false,
-                "error": "denied",
-                "message": "This session cannot control the simulator.",
-            }));
-        }
+            "success": false,
+            "error": "denied",
+            "message": "This session cannot control the simulator.",
+        }));
     }
+    let (remote, from_agent) = match path {
+        DevicePreviewCallerPath::Local { from_agent } => (false, from_agent),
+        DevicePreviewCallerPath::PlaintextRemote | DevicePreviewCallerPath::EncryptedRemote => {
+            (true, false)
+        }
+    };
     let mgr = ios_manager_for(runtime);
     let ws = workspace_id.0.clone();
     runtime.block_on_sync("iOS simulator runtime unavailable", async move {
@@ -469,8 +497,7 @@ pub(crate) fn handle_simulator_preview_control(
                 "sessionId": session_id.0,
                 "command": command,
             }),
-            false,
-            true,
+            DevicePreviewCallerPath::Local { from_agent: true },
         );
     }
 

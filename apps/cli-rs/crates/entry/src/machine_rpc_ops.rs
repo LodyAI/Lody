@@ -705,7 +705,12 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 let caller = caller.clone();
                 let args = params.clone();
                 tokio::task::spawn_blocking(move || {
-                    service.ios_simulator_control(&caller, &workspace_id, args, false, from_agent)
+                    service.ios_simulator_control(
+                        &caller,
+                        &workspace_id,
+                        args,
+                        lody_app::DevicePreviewCallerPath::Local { from_agent },
+                    )
                 })
                 .await
                 .map_err(|_| PortError::new(PortErrorKind::Internal, "ios-simulator join failed"))?
