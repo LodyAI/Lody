@@ -287,10 +287,6 @@ const styles = stylex.create({
     transitionDuration: '150ms',
     transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
   },
-  tabActive: {
-    fontWeight: 500,
-    boxShadow: 'inset 0 0 0 1px hsl(var(--foreground) / 0.1)',
-  },
   tabPadded: {
     paddingInlineStart: '8px',
     paddingInlineEnd: '5px',
@@ -772,7 +768,6 @@ function SidePanelTab({
           styles.tab,
           tab.closeable ? styles.tabPadded : styles.tabCompact,
           pillStyle,
-          active && groupRole === null && styles.tabActive,
           groupRole !== null && styles.groupMember,
           draggable && styles.tabDraggable,
           dragging && styles.tabDragging,

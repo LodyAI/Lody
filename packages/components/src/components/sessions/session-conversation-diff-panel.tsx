@@ -5,7 +5,7 @@ import {
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   githubCreatePRReviewComment,
   githubFetchPullRequestHeadSha,
@@ -23,8 +23,7 @@ import {
   type SessionId,
   type SessionMeta,
 } from '@lody/shared';
-import { Toggle } from '@lody/ui/toggle';
-import { ToggleGroup } from '@lody/ui/toggle-group';
+import { Tabs } from '@lody/ui/tabs';
 import { useAtom, useAtomValue } from 'jotai';
 import { usePostHog } from '@/lib/posthog-context';
 import { toast } from '@/lib/toast';
@@ -199,6 +198,18 @@ const styles = stylex.create({
   },
   viewModeToggle: {
     flexShrink: 0,
+  },
+  segmentedTrack: {
+    height: '26px',
+  },
+  segmentedViewTab: {
+    minWidth: '44px',
+    paddingInline: '10px',
+    fontSize: text.footnoteSize,
+  },
+  segmentedScopeTab: {
+    paddingInline: '9px',
+    fontSize: text.footnoteSize,
   },
   fileBlock: { width: '100%' },
   deferredBody: { height: '160px' },
@@ -1298,20 +1309,27 @@ function SessionConversationDiffPanelImpl({
   const viewModeToggle =
     onOpenFile && toggleFilePath ? (
       <div {...stylex.props(styles.viewModeToggle)}>
-        <ToggleGroup<'diff' | 'file'>
-          size="mini"
-          shape="pill"
-          aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
-          value={['diff']}
+        <Tabs.Root
+          value="diff"
           onValueChange={(value) => {
-            if (value[0] === 'file') {
+            if (value === 'file') {
               onOpenFile(toggleFilePath);
             }
           }}
         >
-          <Toggle value="diff">{t('sessions.fileDiff.viewModeDiff', 'Diff')}</Toggle>
-          <Toggle value="file">{t('sessions.fileDiff.viewModeFile', 'File')}</Toggle>
-        </ToggleGroup>
+          <Tabs.List
+            size="small"
+            aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
+            xstyle={styles.segmentedTrack}
+          >
+            <Tabs.Tab value="diff" xstyle={styles.segmentedViewTab}>
+              {t('sessions.fileDiff.viewModeDiff', 'Diff')}
+            </Tabs.Tab>
+            <Tabs.Tab value="file" xstyle={styles.segmentedViewTab}>
+              {t('sessions.fileDiff.viewModeFile', 'File')}
+            </Tabs.Tab>
+          </Tabs.List>
+        </Tabs.Root>
       </div>
     ) : null;
 
@@ -1342,21 +1360,27 @@ function SessionConversationDiffPanelImpl({
       </div>
       {allChangesUi.canToggleScope ? (
         <div {...stylex.props(styles.baseHeaderScope)}>
-          <ToggleGroup<CodeCollabAllChangesScope>
-            size="mini"
-            shape="pill"
-            aria-label={t('sessions.fileDiff.scopeLabel', 'Comparison scope')}
-            value={[allChangesUi.requestScope]}
+          <Tabs.Root
+            value={allChangesUi.requestScope}
             onValueChange={(value) => {
-              const next = value[0];
-              if (next) setPreferredAllChangesScope(next);
+              if (value === 'branch' || value === 'uncommitted') {
+                setPreferredAllChangesScope(value);
+              }
             }}
           >
-            <Toggle value="branch">{t('sessions.fileDiff.scopeBranch', 'Branch')}</Toggle>
-            <Toggle value="uncommitted">
-              {t('sessions.fileDiff.scopeUncommitted', 'Uncommitted')}
-            </Toggle>
-          </ToggleGroup>
+            <Tabs.List
+              size="small"
+              aria-label={t('sessions.fileDiff.scopeLabel', 'Comparison scope')}
+              xstyle={styles.segmentedTrack}
+            >
+              <Tabs.Tab value="branch" xstyle={styles.segmentedScopeTab}>
+                {t('sessions.fileDiff.scopeBranch', 'Branch')}
+              </Tabs.Tab>
+              <Tabs.Tab value="uncommitted" xstyle={styles.segmentedScopeTab}>
+                {t('sessions.fileDiff.scopeUncommitted', 'Uncommitted')}
+              </Tabs.Tab>
+            </Tabs.List>
+          </Tabs.Root>
         </div>
       ) : null}
     </div>

@@ -389,24 +389,24 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
       onOpenFile,
     });
 
-    const toggleGroup = container.querySelector('[aria-label="View mode"]');
-    expect(toggleGroup).not.toBeNull();
-    const diffButton = [...toggleGroup!.querySelectorAll('button')].find(
+    const viewModeTabs = container.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const diffTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
       (btn) => btn.textContent === 'Diff'
     );
-    const fileButton = [...toggleGroup!.querySelectorAll('button')].find(
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
       (btn) => btn.textContent === 'File'
     );
-    expect(diffButton?.getAttribute('aria-pressed')).toBe('true');
-    expect(fileButton?.getAttribute('aria-pressed')).toBe('false');
+    expect(diffTab?.getAttribute('aria-selected')).toBe('true');
+    expect(fileTab?.getAttribute('aria-selected')).toBe('false');
 
     await act(async () => {
-      diffButton?.click();
+      diffTab?.click();
     });
     expect(onOpenFile).not.toHaveBeenCalled();
 
     await act(async () => {
-      fileButton?.click();
+      fileTab?.click();
     });
     expect(onOpenFile).toHaveBeenCalledWith('worktree.txt');
   });

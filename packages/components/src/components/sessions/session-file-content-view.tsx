@@ -128,8 +128,7 @@ import {
   type SessionFileSaveStatus,
 } from '@/hooks/use-code-collab-save-text';
 import { Button } from '@lody/ui/button';
-import { Toggle } from '@lody/ui/toggle';
-import { ToggleGroup } from '@lody/ui/toggle-group';
+import { Tabs } from '@lody/ui/tabs';
 import { Tooltip } from '@lody/ui/tooltip';
 import { useCodeCollabLsp, type CodeCollabLspState } from '@/hooks/use-code-collab-lsp';
 import { useLatestRef } from '@/hooks/use-latest-ref';
@@ -263,6 +262,14 @@ const styles = stylex.create({
     height: '14px',
     flexShrink: 0,
     backgroundColor: 'color-mix(in oklab, hsl(var(--border)) 80%, transparent)',
+  },
+  segmentedTrack: {
+    height: '26px',
+  },
+  segmentedViewTab: {
+    minWidth: '44px',
+    paddingInline: '10px',
+    fontSize: text.footnoteSize,
   },
   toolbarPath: {
     minWidth: 0,
@@ -2390,20 +2397,27 @@ function SessionFileContentViewImpl({
         <div {...stylex.props(styles.toolbar)}>
           {onOpenDiff ? (
             <>
-              <ToggleGroup<'diff' | 'file'>
-                size="mini"
-                shape="pill"
-                aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
-                value={['file']}
+              <Tabs.Root
+                value="file"
                 onValueChange={(value) => {
-                  if (value[0] === 'diff') {
+                  if (value === 'diff') {
                     onOpenDiff(normalizedPath);
                   }
                 }}
               >
-                <Toggle value="diff">{t('sessions.fileDiff.viewModeDiff', 'Diff')}</Toggle>
-                <Toggle value="file">{t('sessions.fileDiff.viewModeFile', 'File')}</Toggle>
-              </ToggleGroup>
+                <Tabs.List
+                  size="small"
+                  aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
+                  xstyle={styles.segmentedTrack}
+                >
+                  <Tabs.Tab value="diff" xstyle={styles.segmentedViewTab}>
+                    {t('sessions.fileDiff.viewModeDiff', 'Diff')}
+                  </Tabs.Tab>
+                  <Tabs.Tab value="file" xstyle={styles.segmentedViewTab}>
+                    {t('sessions.fileDiff.viewModeFile', 'File')}
+                  </Tabs.Tab>
+                </Tabs.List>
+              </Tabs.Root>
               <span aria-hidden="true" {...stylex.props(styles.toolbarDivider)} />
               <span {...stylex.props(styles.toolbarPath)} title={normalizedPath}>
                 {normalizedPath}

@@ -2333,24 +2333,24 @@ describe('failed file preview recovery', () => {
     );
     await flushMicrotasks();
 
-    const toggleGroup = view.querySelector('[aria-label="View mode"]');
-    expect(toggleGroup).not.toBeNull();
-    const diffButton = [...toggleGroup!.querySelectorAll('button')].find(
+    const viewModeTabs = view.querySelector('[role="tablist"][aria-label="View mode"]');
+    expect(viewModeTabs).not.toBeNull();
+    const diffTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
       (btn) => btn.textContent === 'Diff'
     );
-    const fileButton = [...toggleGroup!.querySelectorAll('button')].find(
+    const fileTab = [...viewModeTabs!.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find(
       (btn) => btn.textContent === 'File'
     );
-    expect(fileButton?.getAttribute('aria-pressed')).toBe('true');
-    expect(diffButton?.getAttribute('aria-pressed')).toBe('false');
+    expect(fileTab?.getAttribute('aria-selected')).toBe('true');
+    expect(diffTab?.getAttribute('aria-selected')).toBe('false');
 
     await act(async () => {
-      fileButton?.click();
+      fileTab?.click();
     });
     expect(onOpenDiff).not.toHaveBeenCalled();
 
     await act(async () => {
-      diffButton?.click();
+      diffTab?.click();
     });
     expect(onOpenDiff).toHaveBeenCalledWith('src/auth.ts');
   });

@@ -4,9 +4,8 @@ import { useId, useMemo, useState, type ComponentType, type ReactNode } from 're
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
-import { Toggle } from '@lody/ui/toggle';
-import { ToggleGroup } from '@lody/ui/toggle-group';
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { Tabs } from '@lody/ui/tabs';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import type { FileTreeItem } from '@lody/shared';
 import {
   useFileIconFactory,
@@ -106,6 +105,14 @@ const styles = stylex.create({
     height: '14px',
     flexShrink: 0,
     backgroundColor: 'color-mix(in oklab, hsl(var(--border)) 80%, transparent)',
+  },
+  segmentedTrack: {
+    height: '26px',
+  },
+  segmentedViewTab: {
+    minWidth: '44px',
+    paddingInline: '10px',
+    fontSize: text.footnoteSize,
   },
   scrollContent: { minHeight: 0, flex: '1 1 0%' },
   // Matches categoryList (6px) + TreeLeaf paddingInlineEnd (8px) = 14px so Files
@@ -539,19 +546,27 @@ export function SessionChangesSidebar({
           ) : null}
         </span>
         <span aria-hidden="true" {...stylex.props(styles.headerDivider)} />
-        <ToggleGroup<ChangesViewMode>
-          size="mini"
-          shape="pill"
-          aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
-          value={[viewMode]}
+        <Tabs.Root
+          value={viewMode}
           onValueChange={(value) => {
-            const next = value[0];
-            if (next) setViewMode(next);
+            if (value === 'types' || value === 'files') {
+              setViewMode(value);
+            }
           }}
         >
-          <Toggle value="types">{t('sessions.changes.view.types', 'Types')}</Toggle>
-          <Toggle value="files">{t('sessions.changes.view.files', 'Files')}</Toggle>
-        </ToggleGroup>
+          <Tabs.List
+            size="small"
+            aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
+            xstyle={styles.segmentedTrack}
+          >
+            <Tabs.Tab value="types" xstyle={styles.segmentedViewTab}>
+              {t('sessions.changes.view.types', 'Types')}
+            </Tabs.Tab>
+            <Tabs.Tab value="files" xstyle={styles.segmentedViewTab}>
+              {t('sessions.changes.view.files', 'Files')}
+            </Tabs.Tab>
+          </Tabs.List>
+        </Tabs.Root>
         {onRefreshChanges ? (
           <button
             type="button"
