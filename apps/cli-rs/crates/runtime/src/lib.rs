@@ -533,16 +533,24 @@ impl DaemonRuntime {
         )
     }
 
+    pub fn refresh_local_project_git_metadata(&self) {
+        project_ops::refresh_local_project_git_metadata(self);
+    }
+
     fn register_workspace_project(
         &self,
         workspace_id: &WorkspaceId,
         name: &str,
         root_path: &Path,
     ) -> PortResult<AppResponse> {
-        let git_summary = self.deps.worktree.inspect_git_summary(root_path);
+        let descriptors = project_ops::git_host_descriptors(self);
+        let git_summary = self
+            .deps
+            .worktree
+            .inspect_git_summary_with_hosts(root_path, &descriptors);
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let mut record = project_ops::with_project_store(&self.deps, workspace_id, |store| {
-            store.register_project_at(name, root_path, now_ms)
+            store.register_project_with_git_summary(name, root_path, now_ms, Some(&git_summary))
         })?;
         self.notify_project_catalog_changed(workspace_id);
         if record.git_summary.is_none() {
@@ -2575,18 +2583,7 @@ impl DaemonRuntime {
                     local_project_id.as_ref(),
                     root_path,
                 )?;
-                let descriptors = self
-                    .loro_runner
-                    .as_ref()
-                    .and_then(|r| r.data_dir())
-                    .map(|dir| {
-                        crate::app_service::git_hosts::store::GitHostStore::new(
-                            dir.to_path_buf(),
-                            Arc::clone(&self.deps.clock),
-                        )
-                        .list_descriptors(false)
-                    })
-                    .unwrap_or_default();
+                let descriptors = project_ops::git_host_descriptors(self);
                 Ok(AppResponse::ProjectGitSummary(
                     self.deps
                         .worktree

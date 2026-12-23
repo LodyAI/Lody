@@ -289,6 +289,10 @@ impl ApplicationService for DaemonRuntime {
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
     }
 
+    fn refresh_local_project_git_metadata(&self) {
+        Self::refresh_local_project_git_metadata(self);
+    }
+
     fn bootstrap_trusted_local_workspace_supervisor(
         &self,
         workspace_id: &WorkspaceId,

@@ -2463,6 +2463,11 @@ async fn serve_local_daemon_inner(
         (None, None)
     };
 
+    let service_for_project_refresh = Arc::clone(&service);
+    drop(tokio::task::spawn_blocking(move || {
+        service_for_project_refresh.refresh_local_project_git_metadata();
+    }));
+
     let meta = DaemonRunMetadata {
         pid: my_pid,
         socket_path: probe_path.to_string_lossy().into_owned(),

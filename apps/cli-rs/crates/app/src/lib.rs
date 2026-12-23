@@ -1415,6 +1415,7 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("machineRpcProxy"))
     }
+    fn refresh_local_project_git_metadata(&self) {}
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
