@@ -3618,3 +3618,418 @@ async fn recovery_cas_guards_submitting_reverification_and_single_receipt_execut
 
     runtime.shutdown().await;
 }
+
+#[tokio::test]
+async fn encrypted_workspace_automation_queues_machine_signed_input_and_preserves_receipt_while_locked()
+ {
+    use lody_core::{ExecutionIntentSubject, ExecutionIntentV2, IntentKind};
+    use lody_runtime::{
+        E2eeLedgerDeviceRecord, E2eeWorkspaceTrustPort, E2eeWorkspaceTrustState,
+        InMemoryE2eeWorkspaceTrust,
+    };
+    use loro_e2ee_core::ProtocolProfile;
+    use loro_e2ee_core::pq_sig::derive_device_p384_key;
+    use sha2::{Digest, Sha256};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId("ws-e2ee-auto".to_string());
+    let mid = MachineId("m-e2ee-auto".to_string());
+    let uid = UserId("owner-e2ee-auto".to_string());
+    let sid = SessionId("sess-e2ee-auto".to_string());
+
+    let genesis = [0x42u8; 32];
+    let local_device_id = [0x11u8; 32];
+    let ledger_head = [0x33u8; 32];
+    let owner_mem = hex::encode([0x22u8; 16]);
+    let profile = ProtocolProfile::lody_v1();
+    let machine_key = derive_device_p384_key(&[0x55u8; 32], &profile);
+
+    let hub =
+        LoroEngineHub::open_dir(tmp.path().join("engine"), mid.clone()).expect("open engine hub");
+    hub.configure_workspace_e2ee(&ws, genesis, [0x88u8; 32], &[])
+        .expect("configure encrypted workspace");
+    let engine = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+
+    // Seed agent config for the encrypted workspace so Turn 1 can launch deterministically.
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+        &[(
+            &["agentConfig", "cfg-e2ee-auto"],
+            &json!({
+                "id": "cfg-e2ee-auto",
+                "machineId": mid.0,
+                "name": "Custom",
+                "cliType": "custom",
+                "agentType": "ok",
+                "customAcp": { "command": "/bin/echo", "args": [] },
+                "env": {}
+            }),
+        )],
+    )
+    .expect("seed agent config");
+
+    // Seed session metadata owned by `uid` on `mid` in the encrypted workspace, plus an active
+    // pending turn so ControlledAcpLauncher holds the single-slot drain loop deterministically.
+    engine
+        .upsert_session_meta(&SessionMetaSnapshot {
+            workspace_id: ws.clone(),
+            session_id: sid.clone(),
+            root_session_id: sid.clone(),
+            owner_user_id: uid.clone(),
+            owner_machine_id: mid.clone(),
+            deleted: false,
+            local_project_id: None,
+            base_branch: None,
+            title: None,
+            status: SessionRunStatus::Idle,
+            queue_paused: false,
+            queued_count: 0,
+            agent_config_id: Some("cfg-e2ee-auto".to_string()),
+            agent_config_fingerprint: None,
+            latest_user_msg_id: None,
+            last_handled_user_msg_id: None,
+            linked_pull_requests: vec![],
+        })
+        .expect("upsert encrypted session meta");
+    hub.flock_put_batch(
+        &ws,
+        &DataPlaneRoom::Meta,
+        &[
+            (&["e", &format!("session-{}", sid.0)], &json!(true)),
+            (
+                &["m", &format!("session-{}", sid.0), "cliType"],
+                &json!("custom"),
+            ),
+            (
+                &["m", &format!("session-{}", sid.0), "agentType"],
+                &json!("ok"),
+            ),
+            (
+                &["m", &format!("session-{}", sid.0), "agentConfigId"],
+                &json!("cfg-e2ee-auto"),
+            ),
+            (
+                &["m", &format!("session-{}", sid.0), "historyBackend"],
+                &json!("loro"),
+            ),
+            (
+                &["m", &format!("session-{}", sid.0), "project"],
+                &json!({
+                    "kind": "local",
+                    "id": "p_e2ee",
+                    "path": tmp.path().to_string_lossy(),
+                    "useWorktree": false
+                }),
+            ),
+        ],
+    )
+    .expect("seed encrypted session meta");
+
+    // Start with the workspace trust LOCKED (no local machine signing key installed yet).
+    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+    trust.set_workspace_trust(E2eeWorkspaceTrustState {
+        workspace_id: ws.clone(),
+        genesis,
+        owner_membership_id: owner_mem.clone(),
+        generation: hex::encode([0x77u8; 32]),
+        protocol_profile: ProtocolProfile::lody_v1(),
+    });
+    trust.set_local_machine_device_id(ws.clone(), local_device_id);
+    trust.insert_ledger_head(ws.clone(), 1, ledger_head);
+    trust.upsert_device(
+        ws.clone(),
+        E2eeLedgerDeviceRecord {
+            device_id: local_device_id,
+            membership_id: owner_mem,
+            user_id: uid.clone(),
+            is_owner: true,
+            is_recovery: false,
+            revoked: false,
+            signing_public_key: machine_key.public_key().to_vec(),
+        },
+    );
+
+    let auto_store = Arc::new(lody_sqlite::SqliteAutomationStore::new(
+        lody_sqlite::SqliteDataLayout::new(tmp.path()),
+    ));
+    let inbox = Arc::new(MemoryInbox::default());
+    let history = Arc::new(MemoryHistory::default());
+    let acp_state = ControlledAcpState::new(Arc::new(AtomicUsize::new(0)));
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: mid.clone(),
+            identity: Arc::new(StaticMachineIdentity(mid.clone())),
+            default_cwd: tmp.path().to_path_buf(),
+            shell_command: ("/bin/sh".to_string(), Vec::new()),
+            agent_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| std::collections::BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::clone(&engine) as Arc<dyn EnginePort>,
+            history: Arc::clone(&history) as Arc<dyn HistoryPort>,
+            inbox: Arc::clone(&inbox) as Arc<dyn InboxStorePort>,
+            projects: Arc::new(FixedProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::clone(&auto_store) as Arc<dyn AutomationStorePort>,
+            automation_sandbox: Arc::new(ScriptSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+            diff_store: Arc::new(RecordingDiff::default()),
+            artifacts: Arc::new(LoroLaunchArtifacts),
+            acp: Arc::new(ControlledAcpLauncher {
+                state: Arc::clone(&acp_state),
+            }),
+            pty: Arc::new(lody_ports::UnavailablePtyPort),
+            worktree: Arc::new(RecordingWorktree::default()),
+            backend: None,
+            clock: Arc::new(VirtualClock::new(50_000)),
+            ids: Arc::new(SystemIdGenerator::new()),
+        },
+        Duration::from_millis(50),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
+    runtime
+        .e2ee_gateway()
+        .set_trust_port(Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>);
+
+    let scope = AutomationWorkspaceScope {
+        machine_id: mid.clone(),
+        workspace_id: ws.clone(),
+    };
+    let wait = auto_store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "OK".to_string(),
+                key: Some("e2ee-auto-test".to_string()),
+                reason: Some("e2ee continuation".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            50_000,
+        )
+        .expect("register wait");
+    auto_store
+        .claim_wait(&scope, &wait.id, 50_000)
+        .expect("claim wait");
+    let rcpt = auto_store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wait.id.clone(),
+                reads: Vec::new(),
+                evidence: Vec::new(),
+                now_ms: 50_000,
+            },
+            &AutomationMatchResult {
+                resume_text: "CI passed; proceed.".to_string(),
+                payload: Some(json!({ "author": "spoofed-label" })),
+            },
+        )
+        .expect("finish wait")
+        .expect("receipt created");
+
+    // 1. While locked (no machine signing key), ticking MUST NOT lose the receipt and MUST NOT
+    //    enqueue an unsigned message into the session MQ.
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(50_000),
+            },
+        )
+        .await
+        .expect("tick while locked");
+    let locked_rcpt = auto_store
+        .get_receipt(&scope, &rcpt.id)
+        .expect("get receipt")
+        .expect("receipt still exists");
+    assert_eq!(
+        locked_rcpt.state,
+        AutomationReceiptState::Waiting,
+        "locked encrypted workspace must keep receipt in Waiting instead of losing/failing it: {locked_rcpt:?}"
+    );
+    assert_eq!(locked_rcpt.reason.as_deref(), Some("signing_unavailable"));
+    let retry_at = locked_rcpt.retry_at.expect("retry_at scheduled");
+    let turn_id = locked_rcpt
+        .turn_id
+        .clone()
+        .unwrap_or_else(|| TurnId(format!("auto_{}", rcpt.id)));
+    let locked_probe = engine
+        .probe_session_doc_automation_turn(&ws, &sid, &rcpt.id, &turn_id)
+        .expect("probe while locked");
+    assert!(
+        locked_probe.as_ref().is_none_or(|p| !p.in_message_queue),
+        "locked encrypted workspace must not enqueue unsigned message: {locked_probe:?}"
+    );
+
+    // 2. Unlock by installing the machine signing key, advance past retry_at, and tick again.
+    trust.set_local_machine_signing_key(ws.clone(), *machine_key.private_scalar(), 1, ledger_head);
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(retry_at + 1),
+            },
+        )
+        .await
+        .expect("tick after unlock");
+
+    let unlocked_rcpt = auto_store
+        .get_receipt(&scope, &rcpt.id)
+        .expect("get receipt after unlock")
+        .expect("receipt exists");
+    assert_eq!(
+        unlocked_rcpt.state,
+        AutomationReceiptState::Queued,
+        "unlocked encrypted workspace must queue the automation receipt: {unlocked_rcpt:?}"
+    );
+
+    // Wait for LoroSessionRunner to promote the machine-signed automation turn and enter ACP.
+    // This proves encrypted admission accepts our machine-signed turn and holds the drain slot
+    // deterministically for Phase 3.
+    acp_state.wait_for_prompt_count(1).await;
+
+    // Inspect the promoted turn in Loro history to verify:
+    // - userId is the verified owner (not spoofed)
+    // - author is system (not payload's "spoofed-label")
+    // - e2eeIntent landed in the same commit and verifies as MachineDerived from this machine
+    let entries = hub
+        .read_loro_session_history_entries(&ws, &sid.0)
+        .expect("read loro session history entries");
+    let item = entries
+        .iter()
+        .find(|e| e["id"] == json!(turn_id.0))
+        .expect("promoted automation turn must exist in encrypted history");
+    assert_eq!(item["userId"], json!(uid.0));
+    assert_eq!(item["author"], json!({ "v": 1, "kind": "system" }));
+    assert_eq!(
+        item["inputConfig"]["_lodyAutomation"]["authorizationUserId"],
+        json!(uid.0)
+    );
+    let encoded_intent = item["e2eeIntent"]
+        .as_str()
+        .expect("e2eeIntent must be stored with the automation message in one commit");
+    let record = ExecutionIntentV2::decode_base64url(encoded_intent).expect("decode e2eeIntent");
+    assert_eq!(record.kind, IntentKind::MachineDerived);
+    assert_eq!(record.signer_device_id, local_device_id);
+    let canonical = lody_core::turn_execution_content(&item["inputConfig"], None, None)
+        .expect("turn_execution_content");
+    let digest: [u8; 32] = Sha256::digest(canonical.as_bytes()).into();
+    let subject = ExecutionIntentSubject {
+        kind: IntentKind::MachineDerived,
+        genesis,
+        workspace_id: ws.0.clone(),
+        target_machine_id: mid.0.clone(),
+        scope: sid.0.clone(),
+        message_id: turn_id.0.clone(),
+        content_digest: digest,
+        ledger_position: record.ledger_position,
+        ledger_head: record.ledger_head,
+    };
+    record
+        .verify(machine_key.public_key(), &subject)
+        .expect("machine signature must verify against queued inputConfig");
+
+    // 3. While Turn 1 holds the drain loop, queue a second automation continuation into `mq`
+    //    and verify AutomationCancel withdraws it cleanly from the encrypted session MQ.
+    let wait2 = auto_store
+        .register_wait(
+            &scope,
+            &sid,
+            &uid,
+            &AutomationRegistrationInput {
+                program: "OK".to_string(),
+                key: Some("e2ee-auto-cancel".to_string()),
+                reason: Some("e2ee cancel".to_string()),
+                interval_ms: 5_000,
+                expires_at: None,
+            },
+            retry_at + 10,
+        )
+        .expect("register second wait");
+    auto_store
+        .claim_wait(&scope, &wait2.id, retry_at + 10)
+        .expect("claim second wait");
+    let rcpt2 = auto_store
+        .finish_wait_matched(
+            &scope,
+            &AutomationWaitCompletion {
+                wait_id: wait2.id.clone(),
+                reads: Vec::new(),
+                evidence: Vec::new(),
+                now_ms: retry_at + 10,
+            },
+            &AutomationMatchResult {
+                resume_text: "cancel me while queued".to_string(),
+                payload: None,
+            },
+        )
+        .expect("finish second wait")
+        .expect("second receipt created");
+    runtime
+        .execute_async(
+            &local_caller(),
+            AppCommand::TickWorkspaceSchedulers {
+                workspace_id: ws.clone(),
+                now_ms: Some(retry_at + 10),
+            },
+        )
+        .await
+        .expect("tick second receipt");
+    let rcpt2_queued = auto_store
+        .get_receipt(&scope, &rcpt2.id)
+        .expect("get second receipt")
+        .expect("second receipt exists");
+    assert_eq!(rcpt2_queued.state, AutomationReceiptState::Queued);
+    let turn2_id = rcpt2_queued.turn_id.clone().expect("second turn_id");
+    let mq = hub
+        .read_loro_session_mq_entries(&ws, &sid.0)
+        .expect("read mq entries");
+    assert_eq!(mq.len(), 1, "second automation must remain queued in mq");
+    assert!(
+        mq[0]["e2eeIntent"].as_str().is_some(),
+        "queued mq item must carry e2eeIntent"
+    );
+
+    let cancel_caller = agent_caller(&ws, &sid, &mid, &uid);
+    runtime
+        .execute_async(
+            &cancel_caller,
+            AppCommand::AutomationCancel {
+                workspace_id: ws.clone(),
+                invoking_session_id: Some(sid.clone()),
+                item_id: rcpt2.id.clone(),
+            },
+        )
+        .await
+        .expect("cancel queued encrypted automation");
+    let cancelled_rcpt = auto_store
+        .get_receipt(&scope, &rcpt2.id)
+        .expect("get cancelled receipt")
+        .expect("receipt exists");
+    assert_eq!(cancelled_rcpt.state, AutomationReceiptState::Cancelled);
+    let probe_after_cancel = engine
+        .probe_session_doc_automation_turn(&ws, &sid, &rcpt2.id, &turn2_id)
+        .expect("probe after cancel")
+        .expect("probe present");
+    assert!(
+        !probe_after_cancel.in_message_queue,
+        "cancelling queued automation in encrypted workspace must withdraw MQ item"
+    );
+
+    acp_state.finish_turn(0, "end_turn");
+    assert_eq!(
+        wait_for_loro_turn_terminal_status(&hub, &ws, &sid, &turn_id.0).await,
+        "handled"
+    );
+    runtime.shutdown().await;
+}

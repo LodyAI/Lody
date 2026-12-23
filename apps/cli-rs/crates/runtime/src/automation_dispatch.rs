@@ -1482,6 +1482,29 @@ async fn dispatch_single_receipt(
                                 }
                                 return Ok(SubmitOutcome::Done);
                             }
+                            Err(err)
+                                if err.code == lody_ports::ErrorCode::MachineSigningUnavailable
+                                    || err.kind == PortErrorKind::Unavailable =>
+                            {
+                                if !rt_disp.deps.automation_store.update_receipt_if_state(
+                                    &scope_disp,
+                                    &receipt_disp.id,
+                                    expected_post_submit,
+                                    &AutomationReceiptPatch {
+                                        state: AutomationReceiptState::Waiting,
+                                        reason: Some("signing_unavailable".to_string()),
+                                        turn_id: Some(turn_id_disp),
+                                        attempts: receipt_disp.attempts.saturating_add(1),
+                                        retry_at: Some(
+                                            now_ms.saturating_add(SIGNING_RETRY_DELAY_MS),
+                                        ),
+                                        now_ms,
+                                    },
+                                )? {
+                                    lody_telemetry::tracing::debug!(receipt_id = %receipt_disp.id, "receipt signing wait CAS skipped");
+                                }
+                                return Ok(SubmitOutcome::Done);
+                            }
                             Err(_) => {
                                 if !rt_disp.deps.automation_store.update_receipt_if_state(
                                     &scope_disp,
@@ -1732,11 +1755,13 @@ impl DaemonRuntime {
         let Some(runner) = self.loro_runner.as_ref() else {
             return Ok(false);
         };
-        if !matches!(
-            self.resolve_workspace_mode(workspace_id)?,
-            WorkspaceSecurityMode::Plaintext
-        ) {
-            return Ok(false);
+        match self.resolve_workspace_mode(workspace_id)? {
+            WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Encrypted { .. } => {}
+            WorkspaceSecurityMode::Unknown => {
+                return Err(PortError::machine_signing_unavailable(
+                    "e2ee_signature_unavailable",
+                ));
+            }
         }
         let dp = &runner.data_plane;
         let sid = &session_id.0;
@@ -1892,7 +1917,7 @@ impl DaemonRuntime {
         };
         if !matches!(
             self.resolve_workspace_mode(workspace_id)?,
-            WorkspaceSecurityMode::Plaintext
+            WorkspaceSecurityMode::Plaintext | WorkspaceSecurityMode::Encrypted { .. }
         ) {
             return Ok(false);
         }
