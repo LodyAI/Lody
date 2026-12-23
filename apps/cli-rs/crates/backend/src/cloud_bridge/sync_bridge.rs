@@ -50,6 +50,7 @@ pub struct CloudSyncBridge {
     convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
     auth_revoked: Arc<AtomicBool>,
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
+    active_roost: Mutex<Option<std::sync::Weak<crate::roost_transport::RoostTransportCoordinator>>>,
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
@@ -86,6 +87,7 @@ impl CloudSyncBridge {
             convex: Arc::new(RwLock::new(convex)),
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
+            active_roost: Mutex::new(None),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
@@ -132,6 +134,7 @@ impl CloudSyncBridge {
             convex: Arc::new(RwLock::new(convex)),
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
+            active_roost: Mutex::new(None),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
@@ -168,6 +171,7 @@ impl CloudSyncBridge {
             convex: Arc::new(RwLock::new(convex)),
             auth_revoked: Arc::new(AtomicBool::new(false)),
             e2ee_provider: Arc::new(RwLock::new(None)),
+            active_roost: Mutex::new(None),
             pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
             e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
             on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
@@ -236,7 +240,23 @@ impl CloudSyncBridge {
                 p.record_catalog_downgrade_conflicts(&pending);
             }
         }
-        *self.e2ee_provider.write() = provider;
+        *self.e2ee_provider.write() = provider.clone();
+        if let Some(roost) = self
+            .active_roost
+            .lock()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+        {
+            roost.set_e2ee_provider(provider);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_active_roost_for_test(
+        &self,
+        roost: &Arc<crate::roost_transport::RoostTransportCoordinator>,
+    ) {
+        *self.active_roost.lock() = Some(Arc::downgrade(roost));
     }
 
     /// Builder-style convenience wrapper around [`Self::set_e2ee_provider`].
@@ -491,6 +511,7 @@ impl RemoteSyncBridge for CloudSyncBridge {
             ctx.machine_id.clone(),
         )?);
         roost.set_e2ee_provider(self.e2ee_provider.read().clone());
+        *self.active_roost.lock() = Some(Arc::downgrade(&roost));
         let session = CloudSessionRuntime::from_shared(
             Arc::clone(&self.convex),
             Arc::clone(&self.cfg),

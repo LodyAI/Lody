@@ -168,6 +168,7 @@ pub struct RoostReadSyncTarget<'a> {
 }
 
 struct RoostSseState {
+    bucket_id: &'static str,
     cancel: CancellationToken,
     owner_pending: AtomicBool,
     local_observers: AtomicUsize,
@@ -484,8 +485,75 @@ impl RoostTransportCoordinator {
         *self.refresher.write() = refresher;
     }
 
-    pub fn set_e2ee_provider(&self, provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>) {
-        *self.e2ee_provider.write() = provider;
+    pub fn set_e2ee_provider(
+        self: &Arc<Self>,
+        provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>,
+    ) {
+        let old_provider = {
+            let mut guard = self.e2ee_provider.write();
+            std::mem::replace(&mut *guard, provider)
+        };
+        let mut encrypted_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut encrypted_workspaces: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|(ws, sid), entry| {
+                if entry.bucket_id == LORO_STREAMS_E2EE_BUCKET_ID {
+                    encrypted_keys.insert((ws.clone(), sid.clone()));
+                    encrypted_workspaces.insert(ws.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let (removed, to_spawn) = {
+            let mut pool = self.sse_watchers.lock();
+            pool.purge_stale();
+            let keys: Vec<(String, String)> = pool
+                .watchers
+                .iter()
+                .filter(|(key, state)| {
+                    state.bucket_id == LORO_STREAMS_E2EE_BUCKET_ID
+                        || encrypted_keys.contains(*key)
+                        || old_provider.as_ref().is_some_and(|p| {
+                            p.workspace_stream_mode(&key.0) == WorkspaceStreamMode::Encrypted
+                        })
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                encrypted_workspaces.insert(key.0.clone());
+                if let Some(state) = pool.watchers.remove(&key) {
+                    out.push(state);
+                }
+            }
+            pool.deferred.retain(|(ws, sid), _| {
+                let is_enc = encrypted_keys.contains(&(ws.clone(), sid.clone()))
+                    || encrypted_workspaces.contains(ws)
+                    || old_provider.as_ref().is_some_and(|p| {
+                        p.workspace_stream_mode(ws) == WorkspaceStreamMode::Encrypted
+                    });
+                if is_enc {
+                    encrypted_workspaces.insert(ws.clone());
+                }
+                !is_enc
+            });
+            let pool_ref = &mut *pool;
+            let deferred = &pool_ref.deferred;
+            pool_ref.deferred_order.retain(|k| deferred.contains_key(k));
+            let now_mono = self.clock.now_monotonic_ms().as_u64();
+            let to_spawn = self.promote_deferred_locked(&mut pool, now_mono);
+            (out, to_spawn)
+        };
+        self.finish_pool_side_effects(removed, "roost e2ee provider changed", to_spawn);
+        if !encrypted_workspaces.is_empty() {
+            let mut offline = self.pending_offline_sessions.lock();
+            for ws in &encrypted_workspaces {
+                offline.remove(ws);
+            }
+        }
     }
 
     pub(crate) fn current_token_refresher(&self) -> Arc<dyn WorkspaceTokenRefresher> {
@@ -1578,9 +1646,11 @@ impl RoostTransportCoordinator {
             return;
         };
         if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            self.queue_offline_session(workspace_id, session_id);
             return;
         }
         let Ok(snap) = link.auth.current() else {
+            self.queue_offline_session(workspace_id, session_id);
             return;
         };
         let Ok(entry) =
@@ -1726,9 +1796,62 @@ impl RoostTransportCoordinator {
     pub fn flush_offline_workspace(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
         let ws = link.workspace_id.clone();
         let sessions = self.take_offline_sessions(&ws);
+        let already_flushed: BTreeSet<String> = sessions.iter().cloned().collect();
         for sid in sessions {
             self.notify_session_dirty(&ws, &sid, Some(Arc::clone(&link)));
         }
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return;
+        }
+        let coord = Arc::clone(self);
+        let sync_port = Arc::clone(&self.sync_port);
+        let link_task = Arc::clone(&link);
+        link.spawn(async move {
+            let Ok(bucket_id) = coord.resolve_roost_push_bucket(&ws).await else {
+                return;
+            };
+            let ws_for_scan = ws.clone();
+            let dirty_sids = tokio::task::spawn_blocking(move || {
+                let ws_id = WorkspaceId(ws_for_scan.clone());
+                let Ok(metas) = sync_port.list_workspace_session_meta_fields(&ws_id) else {
+                    return Vec::new();
+                };
+                let Ok(scope) = sync_scope(&ws_id, bucket_id) else {
+                    return Vec::new();
+                };
+                let mut dirty = Vec::new();
+                for (sid, fields) in metas {
+                    if already_flushed.contains(&sid) {
+                        continue;
+                    }
+                    if fields.get("historyBackend").and_then(Value::as_str) != Some("roost") {
+                        continue;
+                    }
+                    let Ok(stream_id) = roost_history_stream_id(&ws_for_scan, &sid) else {
+                        continue;
+                    };
+                    let key = roost_outbound_cursor_key_in_bucket(bucket_id, &stream_id);
+                    let cursor = sync_port
+                        .roost_read_sync_index(scope, &sid, ROOST_OUTBOUND_CURSOR_INDEX_TABLE, &key)
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if let Ok(batch) = sync_port.roost_export_local_frames(scope, &sid, cursor, 1)
+                        && !batch.frames.is_empty()
+                    {
+                        dirty.push(sid);
+                    }
+                }
+                dirty
+            })
+            .await
+            .unwrap_or_default();
+            for sid in dirty_sids {
+                coord.notify_session_dirty(&ws, &sid, Some(Arc::clone(&link_task)));
+            }
+        });
     }
 
     fn signal_boot(state: &RoostSseState, res: PortResult<()>) {
@@ -1767,6 +1890,7 @@ impl RoostTransportCoordinator {
     }
 
     fn create_sse_state(
+        bucket_id: &'static str,
         link: &WorkspaceCloudLink,
         now_mono: u64,
         owner_pending: bool,
@@ -1776,6 +1900,7 @@ impl RoostTransportCoordinator {
     ) -> Arc<RoostSseState> {
         let idle_until = transient_retain_ms.map(|ms| now_mono.saturating_add(ms));
         Arc::new(RoostSseState {
+            bucket_id,
             cancel: link.cancel.child_token(),
             owner_pending: AtomicBool::new(owner_pending),
             local_observers: AtomicUsize::new(local_observers),
@@ -1840,6 +1965,7 @@ impl RoostTransportCoordinator {
                 continue;
             };
             let created = Self::create_sse_state(
+                entry.bucket_id,
                 &def.link,
                 now_mono,
                 def.owner_pending,
@@ -2107,6 +2233,7 @@ impl RoostTransportCoordinator {
                     RoostSessionDemand::TransientRead { retain_ms } if retain_ms == 0
                 );
                 let created = Self::create_sse_state(
+                    entry.bucket_id,
                     &link,
                     now_mono,
                     matches!(demand, RoostSessionDemand::OwnerPending(true)),
