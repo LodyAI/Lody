@@ -25,6 +25,8 @@ const isolatedFiles = new Set([
   'tests/native-workspace-meta-daemon.test.ts',
   // Draining all fake timers must not execute another suite's retained background timers.
   'tests/session-dispatch-watcher.test.ts',
+  // Same reason: these tests advance fake time by days, so a retained polling timer times them out.
+  'src/lib/e2ee/machine-device-note.test.ts',
   'tests/local-loro-data-plane-bug-repro.test.ts',
 ]);
 // Global timer-count assertions need their own native timer context.
