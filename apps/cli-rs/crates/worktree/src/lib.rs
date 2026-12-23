@@ -6,6 +6,7 @@ pub mod diff_stats;
 pub mod git_meta;
 mod github;
 pub use github::is_valid_gitlab_repo_id;
+mod local_files;
 mod magpie_skills;
 pub mod project_fs;
 pub mod scan;
