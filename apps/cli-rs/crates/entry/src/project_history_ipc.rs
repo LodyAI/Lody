@@ -24,18 +24,24 @@ pub(crate) fn local_owner(st: &ServerState, payload: &Value) -> Option<UserId> {
     is_history_request(payload).then(|| UserId(st.current_local_user_id()))
 }
 
-/// The answer to `payload`, or its parse error.
+/// The answer to `payload`, or why it could not be read.
 pub(crate) async fn run(
     service: Arc<dyn ApplicationService>,
     caller: VerifiedPrincipal,
     payload: &Value,
-) -> Result<PortResult<Value>, String> {
+) -> PortResult<PortResult<Value>> {
     let request: ProjectHistoryRequest =
-        serde_json::from_value(payload.clone()).map_err(|error| error.to_string())?;
+        serde_json::from_value(payload.clone()).map_err(|error| {
+            PortError::from_source(
+                PortErrorKind::InvalidInput,
+                "Invalid history request",
+                error,
+            )
+        })?;
     let workspace = payload["workspaceId"]
         .as_str()
         .map(|id| WorkspaceId(id.to_owned()))
-        .ok_or("workspaceId is required")?;
+        .ok_or_else(|| PortError::new(PortErrorKind::InvalidInput, "workspaceId is required"))?;
     let kind = payload["type"].clone();
     let outcome = tokio::task::spawn_blocking(move || {
         let (workspace, _) =

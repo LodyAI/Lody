@@ -1334,7 +1334,7 @@ async fn handle_project_control_inner(
             match crate::project_history_ipc::run(service, caller, &payload).await {
                 Ok(Ok(response)) => Ok(Json(response)),
                 Ok(Err(err)) => Ok(project_control_err_json(&kind, &err)),
-                Err(message) => Err(invalid_request_error(&kind, &message)),
+                Err(err) => Err(invalid_request_error(&kind, err.message())),
             }
         }
         other => Err(invalid_request_error(
