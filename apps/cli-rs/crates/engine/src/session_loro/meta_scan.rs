@@ -91,6 +91,16 @@ fn is_pr_poll_meta_field(field: &str) -> bool {
             | "isDeleted"
             | "isArchived"
             | "status"
+            | "parentSessionId"
+            | "branchName"
+            | "lastMessageAt"
+            | "project"
+            | "projectKind"
+            | "projectRun"
+            | "localProjectId"
+            | "repoFullName"
+            | "githubRepoFullName"
+            | "remoteRepo"
             | "pullRequests"
             | "linkedPullRequests"
     ) || field.starts_with("prLink:")
@@ -606,6 +616,91 @@ pub(crate) fn list_diff_children(
         .collect())
 }
 
+fn extract_remote_from_object(
+    obj: &serde_json::Map<String, Value>,
+    kind_hint: Option<&str>,
+) -> Option<(String, String, String)> {
+    if let Some(rr) = obj.get("remoteRepo").and_then(Value::as_object)
+        && let (Some(provider), Some(base_url), Some(repo_path)) = (
+            non_empty_trimmed_str(rr.get("provider")),
+            non_empty_trimmed_str(rr.get("baseUrl")),
+            non_empty_trimmed_str(rr.get("repoPath")),
+        )
+    {
+        return Some((
+            provider.to_ascii_lowercase(),
+            base_url.trim_end_matches('/').to_owned(),
+            repo_path,
+        ));
+    }
+    if kind_hint == Some("gitlab") {
+        return None;
+    }
+    non_empty_trimmed_str(obj.get("repoFullName"))
+        .or_else(|| non_empty_trimmed_str(obj.get("githubRepoFullName")))
+        .map(|repo| ("github".to_owned(), "https://github.com".to_owned(), repo))
+}
+
+fn extract_discovery_repos(
+    fields: &serde_json::Map<String, Value>,
+    branch_name: Option<&str>,
+) -> Vec<lody_ports::MachinePrDiscoveryRepo> {
+    let mut out = Vec::new();
+    if let Some(members) = fields
+        .get("projectRun")
+        .and_then(|pr| pr.get("members"))
+        .and_then(Value::as_object)
+    {
+        for (member_id, member_val) in members {
+            let Some(member) = member_val.as_object() else {
+                continue;
+            };
+            let Some(branch) = non_empty_trimmed_str(member.get("branch")) else {
+                continue;
+            };
+            let src_obj = member.get("src").and_then(Value::as_object);
+            let src_kind = src_obj.and_then(|s| non_empty_trimmed_str(s.get("kind")));
+            let remote = if src_kind.as_deref() == Some("github") {
+                src_obj
+                    .and_then(|s| non_empty_trimmed_str(s.get("repoFullName")))
+                    .map(|repo| ("github".to_owned(), "https://github.com".to_owned(), repo))
+            } else {
+                extract_remote_from_object(member, src_kind.as_deref())
+            };
+            if let Some((provider, base_url, repo_path)) = remote {
+                out.push(lody_ports::MachinePrDiscoveryRepo {
+                    member_id: Some(member_id.clone()),
+                    provider,
+                    base_url,
+                    repo_path,
+                    branch,
+                });
+            }
+        }
+        return out;
+    }
+    let Some(branch) = branch_name else {
+        return out;
+    };
+    let project_obj = fields.get("project").and_then(Value::as_object);
+    let project_kind = project_obj
+        .and_then(|p| non_empty_trimmed_str(p.get("kind")))
+        .or_else(|| non_empty_trimmed_str(fields.get("projectKind")));
+    let remote = project_obj
+        .and_then(|p| extract_remote_from_object(p, project_kind.as_deref()))
+        .or_else(|| extract_remote_from_object(fields, project_kind.as_deref()));
+    if let Some((provider, base_url, repo_path)) = remote {
+        out.push(lody_ports::MachinePrDiscoveryRepo {
+            member_id: None,
+            provider,
+            base_url,
+            repo_path,
+            branch: branch.to_owned(),
+        });
+    }
+    out
+}
+
 fn append_pr_session(
     sid: &str,
     fields: &serde_json::Map<String, Value>,
@@ -641,7 +736,23 @@ fn append_pr_session(
             _ => {}
         }
     }
-    if linked_pull_requests.is_empty() && pr_link_raw_keys.is_empty() && parent_session_id.is_none()
+    let discovery_branch = non_empty_trimmed_str(fields.get("branchName"));
+    let last_message_at_ms = fields.get("lastMessageAt").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_f64().filter(|n| n.is_finite()).map(|n| n as i64))
+    });
+    let local_project_id = fields
+        .get("project")
+        .and_then(Value::as_object)
+        .and_then(|p| non_empty_trimmed_str(p.get("localProjectId")))
+        .or_else(|| non_empty_trimmed_str(fields.get("localProjectId")));
+    let discovery_repos = extract_discovery_repos(fields, discovery_branch.as_deref());
+    let has_local_discovery = discovery_branch.is_some() && local_project_id.is_some();
+    if linked_pull_requests.is_empty()
+        && pr_link_raw_keys.is_empty()
+        && parent_session_id.is_none()
+        && discovery_repos.is_empty()
+        && !has_local_discovery
     {
         return;
     }
@@ -655,6 +766,10 @@ fn append_pr_session(
         linked_pull_requests,
         unlinked_pr_keys,
         pr_link_raw_keys,
+        discovery_branch,
+        local_project_id,
+        discovery_repos,
+        last_message_at_ms,
     });
 }
 
