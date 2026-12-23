@@ -1,23 +1,55 @@
 //! Local/ordinary workspace `machine/agent-config` control over the machine's private store.
 
-use crate::DaemonRuntime;
+use crate::{DaemonRuntime, ProviderSetupChecker};
+
+impl DaemonRuntime {
+    pub fn set_provider_setup_checker(&self, checker: ProviderSetupChecker) {
+        *self.provider_setup_checker.write() = Some(checker);
+    }
+
+    pub fn enable_default_provider_setup(self: &Arc<Self>) {
+        let host = lody_env::HostEnv::from_process()
+            .map(|env| env.agent_spawn_env(Path::new("npx"), None))
+            .unwrap_or_default();
+        let weak = Arc::downgrade(self);
+        self.set_provider_setup_checker(Arc::new(move |ws, params| {
+            let rt = weak
+                .upgrade()
+                .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "daemon stopping"))?;
+            rt.provider_rpc(
+                ws,
+                "machine/acp-capabilities-refresh",
+                params,
+                &host,
+                &|_| {},
+                &|_| {},
+            )
+        }));
+    }
+}
 use lody_app::{
     ParsedMachineAgentConfigRpc, authorize_machine_agent_config_caller,
     parse_machine_agent_config_rpc_params,
 };
 use lody_ports::{
-    DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult, VerifiedPrincipal,
-    WorkspaceId, WorkspaceSecurityMode,
+    ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind,
+    PortResult, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
+    classify_provider_setup_outcome,
 };
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
 
 const LOCAL_WORKSPACE_ID: &str = "local";
 const LOCAL_AGENT_CONFIG_CAPABILITIES: &[&str] = &["machineAgentConfig"];
+const LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES: &[&str] =
+    &["machineAgentConfig", "providerSetup", "magpieImport"];
 const PROVIDER_SETUP_UNSUPPORTED_MSG: &str =
     "Provider setup is not supported on local machine RPC.";
+const PROVIDER_SETUP_JOB_TIMEOUT: Duration = Duration::from_secs(310);
 
 pub(crate) fn control_machine_agent_config(
     runtime: &DaemonRuntime,
@@ -64,7 +96,10 @@ pub(crate) fn control_machine_agent_config(
         verify_workspace_and_owner(runtime, dp.as_ref(), caller, workspace_id)?;
     }
 
-    if setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel") {
+    let has_setup_checker = runtime.provider_setup_checker.read().is_some();
+    if !has_setup_checker
+        && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))
+    {
         return Ok(json!({
             "ok": false,
             "code": "unavailable",
@@ -73,30 +108,155 @@ pub(crate) fn control_machine_agent_config(
     }
 
     normalized["_now"] = json!(runtime.deps.clock.now_epoch_ms().as_u64());
-
-    let outcome = match dp.control_machine_agents_with_capabilities(
-        workspace_id,
-        normalized,
-        LOCAL_AGENT_CONFIG_CAPABILITIES,
-    ) {
-        Ok(val) => val,
-        Err(err) if err.kind == PortErrorKind::Unavailable => {
-            return Ok(json!({
-                "ok": false,
-                "code": "unavailable",
-                "error": err.message,
-            }));
-        }
-        Err(err) => return Err(err),
+    let capabilities = if has_setup_checker {
+        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES
+    } else {
+        LOCAL_AGENT_CONFIG_CAPABILITIES
     };
+
+    let outcome =
+        match dp.control_machine_agents_with_capabilities(workspace_id, normalized, capabilities) {
+            Ok(val) => val,
+            Err(err) if err.kind == PortErrorKind::Unavailable => {
+                return Ok(json!({
+                    "ok": false,
+                    "code": "unavailable",
+                    "error": err.message,
+                }));
+            }
+            Err(err) => return Err(err),
+        };
 
     if !matches!(action.as_str(), "list" | "approvals")
         && outcome.get("ok").and_then(Value::as_bool) == Some(true)
     {
         notify_agent_config_rooms_changed(runtime, workspace_id);
+        if has_setup_checker
+            && (setup_requested || matches!(action.as_str(), "setup-retry" | "setup-cancel"))
+        {
+            kick_provider_setup_worker(runtime, workspace_id, Arc::clone(dp));
+        }
     }
 
     Ok(outcome)
+}
+
+fn kick_provider_setup_worker(
+    runtime: &DaemonRuntime,
+    workspace_id: &WorkspaceId,
+    dp: Arc<dyn DataPlaneSyncPort>,
+) {
+    let mut workers = runtime.provider_setup_workers.lock();
+    if let Some(notify) = workers.get(workspace_id) {
+        notify.notify_one();
+        return;
+    }
+    let Some(handle) = tokio::runtime::Handle::try_current()
+        .ok()
+        .or_else(|| runtime.owned_tokio.as_ref().map(|rt| rt.handle().clone()))
+    else {
+        return;
+    };
+    let notify = Arc::new(tokio::sync::Notify::new());
+    workers.insert(workspace_id.clone(), Arc::clone(&notify));
+    drop(workers);
+
+    let ws = workspace_id.clone();
+    let cancel = runtime.root_cancel.clone();
+    let checker_slot = Arc::clone(&runtime.provider_setup_checker);
+    let clock: Arc<dyn ClockPort> = Arc::clone(&runtime.deps.clock);
+    let push_sink_slot: Arc<parking_lot::RwLock<Option<Arc<dyn DataPlanePushSink>>>> =
+        Arc::clone(&runtime.push_sink_slot);
+    let runner = runtime.loro_runner.clone();
+    let machine_id = runtime.deps.machine_id.0.clone();
+    let workers_map = Arc::clone(&runtime.provider_setup_workers);
+
+    notify.notify_one();
+    let worker_notify = Arc::clone(&notify);
+    handle.spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = worker_notify.notified() => {}
+            }
+            let Some(checker) = checker_slot.read().clone() else {
+                continue;
+            };
+            let dp_jobs = Arc::clone(&dp);
+            let ws_jobs = ws.clone();
+            let now = clock.now_epoch_ms().as_u64();
+            let jobs = tokio::task::spawn_blocking(move || {
+                dp_jobs
+                    .control_machine_agents_with_capabilities(
+                        &ws_jobs,
+                        json!({ "action": "_jobs", "_now": now }),
+                        LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+                    )
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(Value::Array(jobs)) = jobs else {
+                continue;
+            };
+            for job in jobs {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let check = Arc::clone(&checker);
+                let ws_check = ws.clone();
+                let params = json!({ "configId": job["id"], "force": true });
+                let task = tokio::task::spawn_blocking(move || check(&ws_check, &params));
+                let outcome = tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    v = tokio::time::timeout(PROVIDER_SETUP_JOB_TIMEOUT, task) => {
+                        v.ok().and_then(Result::ok).and_then(Result::ok)
+                    }
+                };
+                if cancel.is_cancelled() {
+                    break;
+                }
+                let (status, failure_code) = classify_provider_setup_outcome(outcome.as_ref());
+                let dp_settle = Arc::clone(&dp);
+                let ws_settle = ws.clone();
+                let settle_now = clock.now_epoch_ms().as_u64();
+                let settle_op = json!({
+                    "action": "_settle",
+                    "id": job["id"],
+                    "attempt": job["attempt"],
+                    "status": status,
+                    "failureCode": failure_code,
+                    "_now": settle_now,
+                });
+                let settled = tokio::task::spawn_blocking(move || {
+                    dp_settle
+                        .control_machine_agents_with_capabilities(
+                            &ws_settle,
+                            settle_op,
+                            LOCAL_AGENT_CONFIG_SETUP_CAPABILITIES,
+                        )
+                        .ok()
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|v| v["ok"] == true);
+                if settled {
+                    let mf_room = DataPlaneRoom::FlockDoc {
+                        flock_doc_id: format!("{}:mf:{machine_id}", ws.0),
+                    };
+                    if let Some(sink) = push_sink_slot.read().clone() {
+                        sink.notify_room_updated(&ws.0, mf_room.clone());
+                    }
+                    if let Some(ref r) = runner {
+                        r.notify_room_changed(&ws, &mf_room);
+                    }
+                }
+            }
+        }
+        workers_map.lock().remove(&ws);
+    });
 }
 
 fn verify_workspace_and_owner(

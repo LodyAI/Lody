@@ -461,12 +461,22 @@ impl LoroEngineHub {
         )
     }
 
+    pub(crate) fn can_use_agent_store(&self, ws: &WorkspaceId) -> bool {
+        match self.workspace_security_mode(ws) {
+            lody_ports::WorkspaceSecurityMode::Plaintext => true,
+            lody_ports::WorkspaceSecurityMode::Encrypted { .. } => {
+                self.workspace_e2ee_state(ws).is_some()
+            }
+            lody_ports::WorkspaceSecurityMode::Unknown => false,
+        }
+    }
+
     fn with_migrated_owner_store<T>(
         &self,
         ws: &WorkspaceId,
         f: impl FnOnce(&AgentStore) -> T,
     ) -> PortResult<Option<T>> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
         let path = self.owner_path(ws)?;
@@ -494,7 +504,7 @@ impl LoroEngineHub {
         id: &str,
         setup: bool,
     ) -> PortResult<Option<Option<Value>>> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Ok(None);
         }
         let path = self.owner_path(ws)?;
@@ -548,7 +558,7 @@ impl LoroEngineHub {
         &self,
         ws: &WorkspaceId,
     ) -> PortResult<Vec<Value>> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Ok(Vec::new());
         }
         let path = self.owner_path(ws)?;
@@ -675,7 +685,7 @@ impl LoroEngineHub {
         op: Value,
         published_capabilities: &[&str],
     ) -> PortResult<Value> {
-        if !self.is_ordinary_workspace(ws) {
+        if !self.can_use_agent_store(ws) {
             return Err(unavailable());
         }
         let mid = &self.machine_id().0;

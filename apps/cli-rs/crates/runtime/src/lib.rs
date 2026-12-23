@@ -196,6 +196,9 @@ type AmbientGhTokenCache = Arc<parking_lot::Mutex<Option<(u64, Option<String>)>>
 type FallbackDispatchLockMap =
     Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Mutex<()>>>>>;
 
+pub type ProviderSetupChecker =
+    Arc<dyn Fn(&WorkspaceId, &Value) -> PortResult<Value> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DaemonRuntime {
     machine_monitor: Arc<dyn MachineMonitorSampler>,
@@ -242,6 +245,9 @@ pub struct DaemonRuntime {
     code_collab_v3_files: Arc<code_collab_rpc::FilesV3Registry>,
     pub(crate) diff_stats: Arc<turn_diff_stats::DiffStatsCoordinator>,
     memory_providers: Arc<std::sync::OnceLock<Arc<memory_providers::MemoryProviderRegistry>>>,
+    provider_setup_checker: Arc<RwLock<Option<ProviderSetupChecker>>>,
+    provider_setup_workers:
+        Arc<parking_lot::Mutex<BTreeMap<WorkspaceId, Arc<tokio::sync::Notify>>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
     // Keep last so runtime-held data-plane/runner handles drop before `deps.storage_lease`.
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -373,6 +379,8 @@ impl DaemonRuntime {
             code_collab_v3_files: Arc::new(code_collab_rpc::FilesV3Registry::default()),
             diff_stats,
             memory_providers: Arc::new(std::sync::OnceLock::new()),
+            provider_setup_checker: Arc::new(RwLock::new(None)),
+            provider_setup_workers: Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
             owned_tokio,
         }
     }

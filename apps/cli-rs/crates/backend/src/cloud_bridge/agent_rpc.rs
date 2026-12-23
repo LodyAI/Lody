@@ -187,6 +187,7 @@ pub(super) fn published_agent_capabilities_for(
             "machineDiskStatus",
             "rpcSecretV2",
             "providerSetup",
+            "magpieImport",
             "previewControl",
             "previewStopProcess",
             "iosSimulator",
@@ -199,6 +200,7 @@ pub(super) fn published_agent_capabilities_for(
             "machineDiskStatus",
             "rpcSecretV2",
             "providerSetup",
+            "magpieImport",
         ],
         (false, true) => &[
             "machineAgentConfig",
@@ -331,25 +333,8 @@ impl CloudCoordinator {
                         _=active.cancel.cancelled()=>return,
                         v=tokio::time::timeout(Duration::from_secs(310),task)=>v.ok().and_then(Result::ok).and_then(Result::ok)
                     };
-                    let failure_code = outcome.as_ref().and_then(|v| v["failureCode"].as_str());
-                    let status = match outcome.as_ref() {
-                        Some(v) if v["authRequired"] == true => "awaiting-auth",
-                        Some(v)
-                            if v["success"] == true
-                                && !v["capability"]["configOptions"].as_array().is_some_and(
-                                    |opts| {
-                                        opts.iter().any(|o| {
-                                            o["category"] == "model"
-                                                && o["type"] == "select"
-                                                && o["options"].as_array().is_none_or(Vec::is_empty)
-                                        })
-                                    },
-                                ) =>
-                        {
-                            "verified"
-                        }
-                        _ => "failed",
-                    };
+                    let (status, failure_code) =
+                        lody_ports::classify_provider_setup_outcome(outcome.as_ref());
                     owner
                         .settle_setup(&active, &job, status, failure_code)
                         .await;

@@ -429,3 +429,198 @@ fn machine_agent_config_enforces_principals_workspaces_setup_and_flock_isolation
         .expect_err("meta owner mismatch must fail");
     assert_eq!(meta_err.kind, PortErrorKind::Forbidden);
 }
+
+#[tokio::test]
+async fn local_and_encrypted_provider_setup_save_fail_retry_ready_and_magpie_import() {
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mid = "machine-setup-e2e";
+    let (rt, hub) = open_runtime_with_hub(tmp.path(), mid);
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let settled_notify = Arc::new(tokio::sync::Notify::new());
+    let attempts_cb = Arc::clone(&attempts);
+    let notify_cb = Arc::clone(&settled_notify);
+    rt.set_provider_setup_checker(Arc::new(move |_ws, params| {
+        assert_eq!(params["force"], json!(true));
+        let n = attempts_cb.fetch_add(1, Ordering::SeqCst);
+        notify_cb.notify_one();
+        // Odd calls (0, 2) fail; even calls (1, 3) succeed.
+        if n.is_multiple_of(2) {
+            Ok(json!({
+                "success": false,
+                "authRequired": false,
+                "failureCode": "runtime-unavailable",
+                "error": "simulated first failure"
+            }))
+        } else {
+            Ok(json!({
+                "success": true,
+                "authRequired": false,
+                "capability": { "configOptions": [] }
+            }))
+        }
+    }));
+
+    async fn wait_until(
+        rt: &DaemonRuntime,
+        caller: &VerifiedPrincipal,
+        ws: &WorkspaceId,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        for _ in 0..200 {
+            let listed = rt
+                .control_machine_agent_config(caller, ws, json!({ "action": "list" }))
+                .expect("list");
+            if pred(&listed) {
+                return listed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        panic!("timed out waiting for provider setup state transition");
+    }
+
+    // 1. Local plaintext workspace: save(setup=true) -> failed -> setup-retry -> ready.
+    let local_ws = WorkspaceId("local".to_string());
+    let local_owner = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: Some(UserId("local:owner".to_string())),
+    };
+    let caps_key = ["m", &format!("machine-{mid}"), "protocolCapabilities"];
+    hub.flock_put_batch(
+        &local_ws,
+        &DataPlaneRoom::Meta,
+        &[(&caps_key, &json!({ "machineDiskStatus": 1 }))],
+    )
+    .expect("seed meta caps");
+
+    let saved = rt
+        .control_machine_agent_config(
+            &local_owner,
+            &local_ws,
+            json!({
+                "action": "save",
+                "setup": true,
+                "operationId": "00000000-0000-4000-8000-000000000101",
+                "expectedRevision": null,
+                "config": {
+                    "id": "magpie-claude",
+                    "machineId": mid,
+                    "name": "Magpie Claude",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "magpieGatewayUrl": "http://127.0.0.1:4310",
+                    "env": { "ANTHROPIC_BASE_URL": "http://127.0.0.1:4310" }
+                }
+            }),
+        )
+        .expect("save with setup");
+    assert_eq!(saved["ok"], json!(true), "{saved}");
+
+    let after_fail = wait_until(&rt, &local_owner, &local_ws, |v| {
+        v["preparing"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 1 && arr[0]["status"] == "failed")
+    })
+    .await;
+    assert_eq!(after_fail["configs"], json!([]));
+    assert_eq!(
+        after_fail["preparing"][0]["config"]["magpieGatewayUrl"],
+        json!("http://127.0.0.1:4310")
+    );
+
+    let retried = rt
+        .control_machine_agent_config(
+            &local_owner,
+            &local_ws,
+            json!({
+                "action": "setup-retry",
+                "operationId": "00000000-0000-4000-8000-000000000102",
+                "id": "magpie-claude"
+            }),
+        )
+        .expect("setup-retry");
+    assert_eq!(retried["ok"], json!(true), "{retried}");
+
+    let after_ready = wait_until(&rt, &local_owner, &local_ws, |v| {
+        v["preparing"].as_array().is_some_and(Vec::is_empty)
+            && v["configs"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c["id"] == "magpie-claude"))
+    })
+    .await;
+    assert_eq!(
+        after_ready["configs"][0]["magpieGatewayUrl"],
+        json!("http://127.0.0.1:4310")
+    );
+
+    let caps = hub
+        .flock_get_value(&local_ws, &DataPlaneRoom::Meta, &caps_key)
+        .expect("read meta caps")
+        .expect("caps present");
+    assert_eq!(caps["providerSetup"], json!(1));
+    assert_eq!(caps["magpieImport"], json!(1));
+
+    // 2. Encrypted workspace: same save(setup=true) -> failed -> setup-retry -> ready.
+    let e2ee_ws = WorkspaceId("ws-e2ee-setup".to_string());
+    hub.configure_workspace_e2ee(&e2ee_ws, [0x11; 32], [0x22; 32], &[])
+        .expect("configure e2ee workspace");
+    let e2ee_member = VerifiedPrincipal::EncryptedMember {
+        profile_id: ProfileId::local_default(),
+        account_id: UserId("u-e2ee".to_string()),
+        execution_user_id: UserId("u-e2ee".to_string()),
+        device_pubkey_hex: "ab".repeat(32),
+    };
+    let e2ee_saved = rt
+        .control_machine_agent_config(
+            &e2ee_member,
+            &e2ee_ws,
+            json!({
+                "action": "save",
+                "setup": true,
+                "operationId": "00000000-0000-4000-8000-000000000201",
+                "expectedRevision": null,
+                "config": {
+                    "id": "magpie-codex",
+                    "machineId": mid,
+                    "name": "Magpie Codex",
+                    "cliType": "builtin",
+                    "agentType": "codex",
+                    "magpieGatewayUrl": "http://127.0.0.1:4310",
+                    "env": { "OPENAI_BASE_URL": "http://127.0.0.1:4310" }
+                }
+            }),
+        )
+        .expect("encrypted save with setup");
+    assert_eq!(e2ee_saved["ok"], json!(true), "{e2ee_saved}");
+
+    let _ = wait_until(&rt, &e2ee_member, &e2ee_ws, |v| {
+        v["preparing"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 1 && arr[0]["status"] == "failed")
+    })
+    .await;
+
+    let e2ee_retry = rt
+        .control_machine_agent_config(
+            &e2ee_member,
+            &e2ee_ws,
+            json!({
+                "action": "setup-retry",
+                "operationId": "00000000-0000-4000-8000-000000000202",
+                "id": "magpie-codex"
+            }),
+        )
+        .expect("encrypted setup-retry");
+    assert_eq!(e2ee_retry["ok"], json!(true), "{e2ee_retry}");
+
+    let e2ee_ready = wait_until(&rt, &e2ee_member, &e2ee_ws, |v| {
+        v["preparing"].as_array().is_some_and(Vec::is_empty)
+            && v["configs"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|c| c["id"] == "magpie-codex"))
+    })
+    .await;
+    assert_eq!(e2ee_ready["configs"][0]["id"], json!("magpie-codex"));
+}
