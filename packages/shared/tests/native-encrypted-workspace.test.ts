@@ -48,11 +48,13 @@ import { Flock } from '@loro-dev/flock-wasm';
 import { nativeFlockDocIds } from '../src/native-workspace-meta-ipc';
 import {
   attachNativeEncryptedWorkspace,
+  finishNativeWipe,
   NATIVE_CONTENT_REMOTE_ID,
   nativeEncryptedPendingUpload,
   nativeLocalIdentities,
   nativePendingWipeMarker,
   removeNativeLocalIdentity,
+  wipeNativeNamespace,
   type NativeEncryptedWorkspace,
   type NativePendingWipe,
 } from '../src/node/native-encrypted-workspace';
@@ -2771,5 +2773,130 @@ describe("a desktop's legacy backlog on the native engine", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/**
+ * The engine answers `NAMESPACE_DROP_BUSY` only after its own ten-second limit, so
+ * these script that reply on a connection that stays up.
+ */
+describe('a wipe the engine cannot finish yet', () => {
+  function busyWipe() {
+    const drops: { succeed: () => void; refuse: () => void }[] = [];
+    let dropSent = () => {};
+    const stateListeners = new Set<(state: string) => void>();
+    let finisherStopped!: () => void;
+    const stopped = new Promise<void>((resolve) => (finisherStopped = resolve));
+    const client = {
+      connectionState: 'connected',
+      removeRemote: async () => {},
+      dropNamespace: () =>
+        new Promise<void>((resolve, reject) => {
+          drops.push({
+            succeed: resolve,
+            refuse: () =>
+              reject(new RepoRpcError('storage', 'NAMESPACE_DROP_BUSY: namespace is still in use')),
+          });
+          dropSent();
+        }),
+      onConnectionStateChange: (listener: (state: string) => void) => {
+        stateListeners.add(listener);
+        return () => {
+          stateListeners.delete(listener);
+          finisherStopped();
+        };
+      },
+    };
+    const retries: (() => void)[] = [];
+    let retryScheduled = () => {};
+    const pendingWipe = memoryWipe();
+    const options = {
+      client: client as unknown as RepoClient,
+      workspaceId: ws,
+      pendingWipe,
+      identities: nativeLocalIdentities(join(tmpdir(), 'lody-never-created'), ws),
+      scheduleRetry: (retry: () => void) => {
+        retries.push(retry);
+        retryScheduled();
+        return () => {};
+      },
+    };
+    const nextDrop = () => new Promise<void>((resolve) => (dropSent = resolve));
+    /** The first attempt, refused. */
+    const startRefused = async () => {
+      const sent = nextDrop();
+      const wipe = wipeNativeNamespace(options);
+      await sent;
+      drops[0]!.refuse();
+      await expect(wipe).rejects.toThrow('NAMESPACE_DROP_BUSY');
+    };
+    return {
+      options,
+      client,
+      drops,
+      retries,
+      pendingWipe,
+      stopped,
+      nextDrop,
+      nextRetry: () => new Promise<void>((resolve) => (retryScheduled = resolve)),
+      startRefused,
+    };
+  }
+
+  it('is retried until the drop succeeds, without waiting for a reconnect', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    expect(w.retries).toHaveLength(1);
+
+    let sent = w.nextDrop();
+    w.retries[0]!();
+    await sent;
+    const rescheduled = w.nextRetry();
+    w.drops[1]!.refuse();
+    await rescheduled;
+    expect(w.pendingWipe.pending).toBe(true);
+
+    sent = w.nextDrop();
+    w.retries[1]!();
+    await sent;
+    w.drops[2]!.succeed();
+    await w.stopped;
+    expect(w.pendingWipe.pending).toBe(false);
+    expect(w.retries).toHaveLength(2);
+  });
+
+  it('runs one attempt at a time, and leaves a namespace alone once another attempt wiped it', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    let sent = w.nextDrop();
+    w.retries[0]!();
+    await sent;
+
+    /** A new pairing attaches while the retry is under way: attach finishes the wipe first. */
+    const attaching = finishNativeWipe(w.options);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.drops).toHaveLength(2);
+    sent = w.nextDrop();
+    const rescheduled = w.nextRetry();
+    w.drops[1]!.refuse();
+    await Promise.all([sent, rescheduled]);
+    w.drops[2]!.succeed();
+    await attaching;
+
+    /** What the new pairing writes from here on must survive the still scheduled retry. */
+    w.retries[1]!();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(w.drops).toHaveLength(3);
+    await w.stopped;
+  });
+
+  it('stops retrying once the client is closed', async () => {
+    const w = busyWipe();
+    await w.startRefused();
+    w.client.connectionState = 'closed';
+    w.retries[0]!();
+    await w.stopped;
+    expect(w.drops).toHaveLength(1);
+    expect(w.pendingWipe.pending).toBe(true);
   });
 });
