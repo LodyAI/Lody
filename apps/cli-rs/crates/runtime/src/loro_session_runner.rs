@@ -1631,7 +1631,7 @@ impl LoroSessionRunner {
                                 workspace_id,
                                 session_id,
                                 meta,
-                                turn.user_id.as_deref().or(meta.owner_user_id.as_deref()),
+                                turn.user_id.as_deref(),
                             )
                             .await;
                         let Some(spawn_res) =

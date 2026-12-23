@@ -577,14 +577,45 @@ impl GitCredentialBroker {
             )));
         }
         drop(fs::remove_file(&self.state_file_path));
-        drop(fs::remove_file(&self.legacy_state_file_path));
+        // Only remove the shared legacy broker.json when it still points to this broker.
+        if let Ok(raw) = fs::read_to_string(&self.legacy_state_file_path)
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+            && parsed.get("token").and_then(Value::as_str) == Some(self.token.as_str())
+        {
+            drop(fs::remove_file(&self.legacy_state_file_path));
+        }
     }
 }
 
+/// Resolves the authorized GitHub credential requester for a session.
+///
+/// The session's owner (`meta.owner_user_id`) takes precedence over synced `turn.user_id`,
+/// which may only supply the initial owner before session metadata has been published.
+/// Returns `None` unless the resolved session owner matches the daemon's verified account.
+pub(crate) fn resolve_github_credential_owner<'a>(
+    meta_owner_user_id: Option<&'a str>,
+    turn_user_id: Option<&'a str>,
+    daemon_owner_user_id: Option<&str>,
+) -> Option<&'a str> {
+    let session_owner = meta_owner_user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| turn_user_id.map(str::trim).filter(|s| !s.is_empty()))?;
+    let daemon_owner = daemon_owner_user_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    (session_owner == daemon_owner).then_some(session_owner)
+}
+
 /// Manages one lazily started loopback credential broker per workspace.
+/// Starts are serialized per workspace so concurrent sessions never create
+/// competing brokers or delete the winning broker's state file.
 #[derive(Default)]
 pub struct WorkspaceBrokerRegistry {
     brokers: Mutex<BTreeMap<String, Arc<GitCredentialBroker>>>,
+    start_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    start_count: std::sync::atomic::AtomicUsize,
 }
 
 impl WorkspaceBrokerRegistry {
@@ -597,9 +628,25 @@ impl WorkspaceBrokerRegistry {
         clock: Arc<dyn ClockPort>,
         report_pr: Option<PullRequestReportCallback>,
     ) -> Result<Arc<GitCredentialBroker>, std::io::Error> {
-        if let Some(existing) = self.brokers.lock().get(&workspace_id.0).cloned() {
-            return Ok(existing);
+        let start_lock = {
+            let mut locks = self.start_locks.lock();
+            Arc::clone(
+                locks
+                    .entry(workspace_id.0.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        let _guard = start_lock.lock().await;
+        let existing = self.brokers.lock().get(&workspace_id.0).cloned();
+        if let Some(existing) = existing {
+            if existing.owner_user_id == owner_user_id {
+                return Ok(existing);
+            }
+            self.brokers.lock().remove(&workspace_id.0);
+            existing.shutdown();
         }
+        #[cfg(test)]
+        self.start_count.fetch_add(1, Ordering::SeqCst);
         let started = Arc::new(
             GitCredentialBroker::start(
                 data_dir,
@@ -611,19 +658,37 @@ impl WorkspaceBrokerRegistry {
             )
             .await?,
         );
-        let mut guard = self.brokers.lock();
-        if let Some(existing) = guard.get(&workspace_id.0).cloned() {
-            started.shutdown();
-            return Ok(existing);
-        }
-        guard.insert(workspace_id.0.clone(), Arc::clone(&started));
+        self.brokers
+            .lock()
+            .insert(workspace_id.0.clone(), Arc::clone(&started));
         Ok(started)
+    }
+
+    /// Tears down the cached broker for `workspace_id` when the daemon's active
+    /// account no longer matches the broker's fixed `owner_user_id` (e.g. logout
+    /// or in-process account switch).
+    pub fn evict_if_owner_mismatch(&self, workspace_id: &WorkspaceId, current_owner: Option<&str>) {
+        let stale = {
+            let mut brokers = self.brokers.lock();
+            let mismatch = brokers
+                .get(&workspace_id.0)
+                .is_some_and(|b| b.owner_user_id.as_deref() != current_owner);
+            if mismatch {
+                brokers.remove(&workspace_id.0)
+            } else {
+                None
+            }
+        };
+        if let Some(broker) = stale {
+            broker.shutdown();
+        }
     }
 
     pub fn shutdown_all(&self) {
         let brokers: Vec<Arc<GitCredentialBroker>> =
             self.brokers.lock().values().cloned().collect();
         self.brokers.lock().clear();
+        self.start_locks.lock().clear();
         for broker in brokers {
             broker.shutdown();
         }
@@ -1574,5 +1639,167 @@ mod tests {
             "github_owner_changed"
         );
         broker.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_get_or_start_is_single_flight_and_keeps_state_file_intact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(WorkspaceBrokerRegistry::default());
+        let ws = WorkspaceId("ws_single_flight".to_string());
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
+        let provider: Arc<dyn GithubCredentialProvider> = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("synth_sf_tok".to_string()),
+            mode: Mutex::new("ok".to_string()),
+        });
+        let barrier = Arc::new(tokio::sync::Barrier::new(8));
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let reg = Arc::clone(&registry);
+            let dir = tmp.path().to_path_buf();
+            let ws_c = ws.clone();
+            let prov = Arc::clone(&provider);
+            let clk = Arc::clone(&clock);
+            let bar = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                bar.wait().await;
+                reg.get_or_start(&dir, &ws_c, Some("user_owner".to_string()), prov, clk, None)
+                    .await
+                    .unwrap()
+            }));
+        }
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.await.unwrap());
+        }
+        let first = &results[0];
+        for b in &results[1..] {
+            assert_eq!(b.url, first.url, "all callers must receive the same broker");
+            assert_eq!(b.token, first.token);
+            assert_eq!(b.port, first.port);
+        }
+        assert_eq!(
+            registry.start_count.load(Ordering::SeqCst),
+            1,
+            "single-flight lock must start at most one broker per workspace"
+        );
+        assert!(
+            first.state_file_path.exists(),
+            "winning broker state file must not be deleted by a racing loser"
+        );
+        let on_disk: Value =
+            serde_json::from_str(&fs::read_to_string(&first.state_file_path).unwrap()).unwrap();
+        assert_eq!(on_disk["url"].as_str(), Some(first.url.as_str()));
+        assert_eq!(on_disk["token"].as_str(), Some(first.token.as_str()));
+        let health = reqwest::Client::new()
+            .get(format!("{}/health", first.url))
+            .bearer_auth(&first.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status().as_u16(), 200);
+        registry.shutdown_all();
+    }
+
+    #[tokio::test]
+    async fn get_or_start_replaces_broker_when_owner_account_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = WorkspaceBrokerRegistry::default();
+        let ws = WorkspaceId("ws_account_switch".to_string());
+        let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_000));
+        let provider: Arc<dyn GithubCredentialProvider> = Arc::new(FakeProvider {
+            calls: AtomicUsize::new(0),
+            token: Mutex::new("synth_sw_tok".to_string()),
+            mode: Mutex::new("ok".to_string()),
+        });
+        let broker_a = registry
+            .get_or_start(
+                tmp.path(),
+                &ws,
+                Some("owner_a".to_string()),
+                Arc::clone(&provider),
+                Arc::clone(&clock),
+                None,
+            )
+            .await
+            .unwrap();
+        let lease_a = broker_a
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_a".to_string(),
+                requester_user_id: "owner_a".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+        assert!(lease_a.allow_local_auth);
+        assert!(lease_a.is_active());
+
+        let broker_b = registry
+            .get_or_start(
+                tmp.path(),
+                &ws,
+                Some("owner_b".to_string()),
+                provider,
+                clock,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            broker_a.token, broker_b.token,
+            "account switch must replace the old broker"
+        );
+        assert!(
+            !lease_a.is_active(),
+            "old account lease must be revoked on switch"
+        );
+        assert!(
+            !lease_a.context_file_path.exists(),
+            "old account context file must be deleted on switch"
+        );
+        let lease_b = broker_b
+            .acquire_context(GitCredentialSessionContext {
+                session_id: "sess_b".to_string(),
+                requester_user_id: "owner_a".to_string(),
+                machine_id: "m1".to_string(),
+                native_repositories: vec![],
+            })
+            .unwrap();
+        assert!(
+            !lease_b.allow_local_auth,
+            "previous owner must not get allow_local_auth after switch"
+        );
+        // Logout (current_owner = None) evicts the cached broker and revokes leases.
+        registry.evict_if_owner_mismatch(&ws, None);
+        assert!(!lease_b.is_active());
+        assert!(!broker_b.state_file_path.exists());
+        registry.shutdown_all();
+    }
+
+    #[test]
+    fn owner_identity_prefers_meta_owner_over_synced_turn_user_id() {
+        // Synced turn.user_id must never override an existing session owner.
+        assert_eq!(
+            resolve_github_credential_owner(Some("non_owner"), Some("owner"), Some("owner")),
+            None
+        );
+        assert_eq!(
+            resolve_github_credential_owner(Some("owner"), Some("non_owner"), Some("owner")),
+            Some("owner")
+        );
+        // Before session metadata is published, turn.user_id may supply initial owner.
+        assert_eq!(
+            resolve_github_credential_owner(None, Some("owner"), Some("owner")),
+            Some("owner")
+        );
+        // Unknown requester or logged-out daemon never grants owner credentials.
+        assert_eq!(
+            resolve_github_credential_owner(None, None, Some("owner")),
+            None
+        );
+        assert_eq!(
+            resolve_github_credential_owner(Some("owner"), Some("owner"), None),
+            None
+        );
     }
 }

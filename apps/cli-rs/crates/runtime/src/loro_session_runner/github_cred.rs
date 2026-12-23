@@ -38,6 +38,8 @@ impl LoroSessionRunner {
             .filter(|s| !s.is_empty())
             .or_else(|| requester_user_id.map(str::trim).filter(|s| !s.is_empty()));
         let cached_owner = backend.control_plane().cached_authenticated_user_id();
+        self.git_cred_brokers
+            .evict_if_owner_mismatch(workspace_id, cached_owner.as_ref().map(|u| u.0.as_str()));
         let is_owner = if workspace_id.0 == "local" {
             true
         } else {
@@ -47,23 +49,22 @@ impl LoroSessionRunner {
             )
         };
         let shell_env = lody_env::GitHubShellEnv::from_process();
-        let node_exe = crate::gh_shim::resolve_executable_in_path(
-            "node",
-            shell_env.path.as_deref(),
+        let login_path = lody_agent::login_shell_env::get_cached_login_shell_env()
+            .and_then(|env| env.get("PATH").cloned());
+        let bundled_node = if lody_agent::node_runtime::EMBEDDED {
+            lody_agent::node_runtime::find_installed(&data_dir.join("agent-binaries"))
+        } else {
+            None
+        };
+        let crate::gh_shim::GithubTooling {
+            node_exe,
+            real_gh,
+            real_git,
+        } = crate::gh_shim::resolve_github_tooling(
             &data_dir,
-            None,
-        );
-        let real_gh = crate::gh_shim::resolve_executable_in_path(
-            "gh",
             shell_env.path.as_deref(),
-            &data_dir,
-            None,
-        );
-        let real_git = crate::gh_shim::resolve_executable_in_path(
-            "git",
-            shell_env.path.as_deref(),
-            &data_dir,
-            None,
+            login_path.as_deref(),
+            bundled_node.as_deref(),
         );
 
         // Non-GitHub owner session: keep native env, but bind the owner ID so an
