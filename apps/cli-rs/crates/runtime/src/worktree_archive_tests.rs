@@ -103,6 +103,7 @@ impl PtyPort for FakePty {
 #[derive(Default)]
 struct ArchiveFakeDataPlane {
     sessions: Mutex<BTreeMap<(String, String), serde_json::Map<String, Value>>>,
+    fail_reads: std::sync::atomic::AtomicBool,
 }
 
 impl ArchiveFakeDataPlane {
@@ -219,6 +220,12 @@ impl DataPlaneSyncPort for ArchiveFakeDataPlane {
         ws: &WorkspaceId,
         sid: &str,
     ) -> PortResult<Option<LoroMetaSessionInfo>> {
+        if self.fail_reads.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(lody_ports::PortError::new(
+                lody_ports::PortErrorKind::Unavailable,
+                "simulated metadata read failure",
+            ));
+        }
         Ok(self
             .sessions
             .lock()
@@ -709,4 +716,217 @@ async fn removes_worktree_under_ts_local_repo_key() {
         }
     );
     assert!(!wt.exists());
+}
+
+#[tokio::test]
+async fn sweep_skips_before_initial_meta_sync_completes() {
+    let h = Harness::new();
+    let (wt, branch) = h.acquire_wt("local-project-sweep-1", "s-sw-nosync");
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-nosync",
+        json!({
+            "machineId": "m1",
+            "localProjectId": "local-project-sweep-1",
+            "isWorktree": true,
+            "isArchived": true,
+            "branchName": branch,
+        }),
+    );
+    let summary = h.runner.sweep_managed_worktrees_for_workspace(&h.ws).await;
+    assert_eq!(summary.scanned, 0);
+    assert_eq!(summary.removed, 0);
+    assert!(wt.exists());
+}
+
+#[tokio::test]
+async fn sweep_keeps_missing_row_and_read_error_worktrees() {
+    let h = Harness::new();
+    h.runner
+        .worktree_archive
+        .mark_initial_meta_sync_done(&h.ws.0);
+    let (wt_missing, _) = h.acquire_wt("local-project-sweep-2", "s-sw-missing");
+
+    // Missing session row: always kept.
+    let summary = h.runner.sweep_managed_worktrees_for_workspace(&h.ws).await;
+    assert_eq!(summary.scanned, 1);
+    assert_eq!(summary.removed, 0);
+    assert_eq!(summary.skipped, 1);
+    assert!(wt_missing.exists());
+
+    // Read failure on an archived row: always kept.
+    let (wt_err, branch) = h.acquire_wt("local-project-sweep-2", "s-sw-err");
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-err",
+        json!({
+            "machineId": "m1",
+            "localProjectId": "local-project-sweep-2",
+            "isWorktree": true,
+            "isArchived": true,
+            "branchName": branch,
+        }),
+    );
+    h.dp.fail_reads
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let summary = h.runner.sweep_managed_worktrees_for_workspace(&h.ws).await;
+    assert_eq!(summary.scanned, 2);
+    assert_eq!(summary.removed, 0);
+    assert_eq!(summary.skipped, 2);
+    assert!(wt_err.exists());
+    assert!(wt_missing.exists());
+}
+
+#[tokio::test]
+async fn sweep_keeps_active_child_foreign_and_terminal_worktrees() {
+    let h = Harness::new();
+    h.runner
+        .worktree_archive
+        .mark_initial_meta_sync_done(&h.ws.0);
+
+    let (wt_active, b_active) = h.acquire_wt("local-project-sweep-3", "s-sw-active");
+    let (wt_term, b_term) = h.acquire_wt("local-project-sweep-3", "s-sw-term");
+    let (wt_child, b_child) = h.acquire_wt("local-project-sweep-3", "s-sw-child");
+    let (wt_foreign, b_foreign) = h.acquire_wt("local-project-sweep-3", "s-sw-foreign");
+
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-active",
+        json!({
+            "machineId": "m1",
+            "localProjectId": "local-project-sweep-3",
+            "isWorktree": true,
+            "isArchived": false,
+            "branchName": b_active,
+        }),
+    );
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-term",
+        json!({
+            "machineId": "m1",
+            "localProjectId": "local-project-sweep-3",
+            "isWorktree": true,
+            "isArchived": true,
+            "branchName": b_term,
+        }),
+    );
+    h.pty.open_terminals.lock().insert("s-sw-term".to_string());
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-child",
+        json!({
+            "machineId": "m1",
+            "parentSessionId": "s-sw-active",
+            "localProjectId": "local-project-sweep-3",
+            "isWorktree": true,
+            "isArchived": true,
+            "branchName": b_child,
+        }),
+    );
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-foreign",
+        json!({
+            "machineId": "other-machine",
+            "localProjectId": "local-project-sweep-3",
+            "isWorktree": true,
+            "isArchived": true,
+            "branchName": b_foreign,
+        }),
+    );
+
+    let summary = h.runner.sweep_managed_worktrees_for_workspace(&h.ws).await;
+    assert_eq!(summary.scanned, 4);
+    assert_eq!(summary.removed, 0);
+    assert_eq!(summary.skipped, 4);
+    assert!(wt_active.exists());
+    assert!(wt_term.exists());
+    assert!(wt_child.exists());
+    assert!(wt_foreign.exists());
+}
+
+#[tokio::test]
+async fn sweep_removes_offline_archived_and_deleted_with_backup_and_retains_detached() {
+    let h = Harness::new();
+    h.runner
+        .worktree_archive
+        .mark_initial_meta_sync_done(&h.ws.0);
+
+    let (wt_arch, b_arch) = h.acquire_wt("local-project-sweep-4", "s-sw-arch");
+    let (wt_del, b_del) = h.acquire_wt("local-project-sweep-4", "s-sw-del");
+    let (wt_det, b_det) = h.acquire_wt("local-project-sweep-4", "s-sw-det");
+
+    fs::write(wt_arch.join("arch.txt"), "saved-arch\n").expect("write arch");
+    fs::write(wt_del.join("del.txt"), "saved-del\n").expect("write del");
+    git(&wt_det, &["checkout", "--detach", "HEAD"]);
+    fs::write(wt_det.join("det.txt"), "keep-detached\n").expect("write det");
+
+    // Also place a symlink inside worktrees/ — sweep must ignore it.
+    #[cfg(unix)]
+    {
+        let target = h.data_dir.join("outside-target");
+        fs::create_dir_all(&target).expect("mkdir target");
+        let link = wt_arch.parent().expect("worktrees dir").join("s-sw-link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+    }
+
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-arch",
+        json!({
+            "machineId": "m1",
+            "localProjectId": "local-project-sweep-4",
+            "isWorktree": true,
+            "isArchived": true,
+            "branchName": b_arch,
+        }),
+    );
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-del",
+        json!({
+            "machineId": "m1",
+            "localProjectId": "local-project-sweep-4",
+            "isWorktree": true,
+            "isDeleted": true,
+            "branchName": b_del,
+        }),
+    );
+    h.dp.set_session(
+        &h.ws.0,
+        "s-sw-det",
+        json!({
+            "machineId": "m1",
+            "localProjectId": "local-project-sweep-4",
+            "isWorktree": true,
+            "isArchived": true,
+            "branchName": b_det,
+        }),
+    );
+
+    let summary = h.runner.sweep_managed_worktrees_for_workspace(&h.ws).await;
+    assert_eq!(summary.scanned, 3);
+    assert_eq!(summary.removed, 2);
+    assert_eq!(summary.retained, 1);
+    assert!(!wt_arch.exists());
+    assert!(!wt_del.exists());
+    assert!(wt_det.exists());
+
+    // Backup commits preserved on both branches.
+    let show_arch = Command::new("git")
+        .args(["show", &format!("{b_arch}:arch.txt")])
+        .current_dir(&h.project_root)
+        .output()
+        .expect("git show arch");
+    assert!(show_arch.status.success());
+    assert_eq!(String::from_utf8_lossy(&show_arch.stdout), "saved-arch\n");
+
+    let show_del = Command::new("git")
+        .args(["show", &format!("{b_del}:del.txt")])
+        .current_dir(&h.project_root)
+        .output()
+        .expect("git show del");
+    assert!(show_del.status.success());
+    assert_eq!(String::from_utf8_lossy(&show_del.stdout), "saved-del\n");
 }

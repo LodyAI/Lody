@@ -524,6 +524,7 @@ impl LoroSessionRunner {
                 for sid in archive_worktree_candidates {
                     self.schedule_archived_worktree_removal(&workspace_id, &sid);
                 }
+                self.schedule_worktree_archive_sweep(&workspace_id);
                 process_delete_local_project_commands(self, &workspace_id).await;
             }
             DataPlaneRoom::Doc { doc_id } => {

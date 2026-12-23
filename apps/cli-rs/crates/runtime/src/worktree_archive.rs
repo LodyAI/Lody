@@ -28,10 +28,21 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const RETRY_BASE_MS: u64 = 30_000;
 const RETRY_MAX_MS: u64 = 60 * 60 * 1000;
+const WORKTREE_SWEEP_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WorktreeSweepSummary {
+    pub scanned: usize,
+    pub removed: usize,
+    pub skipped: usize,
+    pub retained: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ArchiveWorktreeOutcome {
@@ -44,12 +55,16 @@ pub(crate) enum ArchiveWorktreeOutcome {
     },
 }
 
-/// Tracks per-workspace Meta sync readiness, in-flight archive removals, and retry backoff.
+/// Tracks per-workspace Meta sync readiness, in-flight archive removals, retry backoff,
+/// and coalesced disk sweeps.
 #[derive(Default)]
 pub(crate) struct WorktreeArchiveState {
     initial_meta_sync_done: Mutex<BTreeSet<String>>,
     in_flight: Mutex<BTreeSet<(String, String)>>,
     retry_state: Mutex<BTreeMap<(String, String), (u64, u32)>>,
+    sweep_loop_started: AtomicBool,
+    sweep_in_flight: AtomicBool,
+    pending_sweep_workspaces: Mutex<BTreeSet<String>>,
 }
 
 struct InFlightGuard {
@@ -158,11 +173,59 @@ fn collect_descendant_ids(root_session_id: &str, sessions: &[LoroMetaSessionInfo
 
 fn is_archive_candidate(info: &LoroMetaSessionInfo, machine_id: &str) -> bool {
     info.machine_id == machine_id
-        && info.is_archived
-        && !info.is_deleted
+        && (info.is_archived || info.is_deleted)
         && info.parent_session_id.is_none()
         && (info.use_worktree || info.is_worktree)
         && is_safe_worktree_segment(&info.session_id)
+}
+
+fn list_managed_worktree_session_ids(repos_root: &std::path::Path) -> Vec<String> {
+    let mut session_ids: BTreeSet<String> = BTreeSet::new();
+    let Ok(repo_entries) = std::fs::read_dir(repos_root) else {
+        return Vec::new();
+    };
+    for repo_entry in repo_entries.flatten() {
+        let repo_name = repo_entry.file_name();
+        let Some(repo_str) = repo_name.to_str() else {
+            continue;
+        };
+        if !is_safe_worktree_segment(repo_str) {
+            continue;
+        }
+        let Ok(repo_meta) = repo_entry.path().symlink_metadata() else {
+            continue;
+        };
+        if repo_meta.is_symlink() || !repo_meta.is_dir() {
+            continue;
+        }
+        let worktrees_dir = repo_entry.path().join("worktrees");
+        let Ok(wt_dir_meta) = worktrees_dir.symlink_metadata() else {
+            continue;
+        };
+        if wt_dir_meta.is_symlink() || !wt_dir_meta.is_dir() {
+            continue;
+        }
+        let Ok(session_entries) = std::fs::read_dir(&worktrees_dir) else {
+            continue;
+        };
+        for session_entry in session_entries.flatten() {
+            let sid_name = session_entry.file_name();
+            let Some(sid_str) = sid_name.to_str() else {
+                continue;
+            };
+            if !is_safe_worktree_segment(sid_str) {
+                continue;
+            }
+            let Ok(wt_meta) = session_entry.path().symlink_metadata() else {
+                continue;
+            };
+            if wt_meta.is_symlink() || !wt_meta.is_dir() {
+                continue;
+            }
+            session_ids.insert(sid_str.to_string());
+        }
+    }
+    session_ids.into_iter().collect()
 }
 
 impl LoroSessionRunner {
@@ -422,10 +485,7 @@ impl LoroSessionRunner {
         if meta.machine_id != mid {
             return ArchiveWorktreeOutcome::Skipped("foreign_machine");
         }
-        if meta.is_deleted {
-            return ArchiveWorktreeOutcome::Skipped("deleted");
-        }
-        if !meta.is_archived {
+        if !meta.is_archived && !meta.is_deleted {
             self.worktree_archive
                 .clear_retry(&workspace_id.0, session_id);
             return ArchiveWorktreeOutcome::Skipped("not_archived");
@@ -492,10 +552,17 @@ impl LoroSessionRunner {
                 continue;
             }
 
-            self.run_archive_cleanup_script(workspace_id, &meta, &wt_path, &self.shutdown_token)
+            if !meta.is_deleted {
+                self.run_archive_cleanup_script(
+                    workspace_id,
+                    &meta,
+                    &wt_path,
+                    &self.shutdown_token,
+                )
                 .await;
-            if self.shutdown_token.is_cancelled() {
-                return ArchiveWorktreeOutcome::Skipped("shutdown");
+                if self.shutdown_token.is_cancelled() {
+                    return ArchiveWorktreeOutcome::Skipped("shutdown");
+                }
             }
 
             let wt_port = Arc::clone(&self.deps.worktree);
@@ -580,10 +647,7 @@ impl LoroSessionRunner {
             if latest.machine_id != mid {
                 return ArchiveWorktreeOutcome::Skipped("foreign_machine");
             }
-            if latest.is_deleted {
-                return ArchiveWorktreeOutcome::Skipped("deleted");
-            }
-            if !latest.is_archived {
+            if !latest.is_archived && !latest.is_deleted {
                 self.worktree_archive
                     .clear_retry(&workspace_id.0, session_id);
                 return ArchiveWorktreeOutcome::Skipped("unarchived_during_cleanup");
@@ -659,5 +723,186 @@ impl LoroSessionRunner {
             branch_name: reported_branch,
             backup_commit_created: any_backup,
         }
+    }
+
+    /// Scans managed `<repos_root>/<repo>/worktrees/<session_id>` directories and removes
+    /// any tied to an archived or deleted root session owned by this machine, reusing the
+    /// exact same backup commit and keep conditions as live archive removal. Missing session
+    /// rows and metadata read errors are always kept.
+    pub(crate) async fn sweep_managed_worktrees_for_workspace(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> WorktreeSweepSummary {
+        let mut summary = WorktreeSweepSummary::default();
+        if self.shutdown_token.is_cancelled()
+            || !self
+                .worktree_archive
+                .is_initial_meta_sync_done(&workspace_id.0)
+        {
+            return summary;
+        }
+        let Some(repos_root) = self.deps.worktree.managed_repos_root().map(PathBuf::from) else {
+            return summary;
+        };
+        let Ok(session_ids) =
+            tokio::task::spawn_blocking(move || list_managed_worktree_session_ids(&repos_root))
+                .await
+        else {
+            return summary;
+        };
+        let mid = self.deps.machine_id.0.as_str();
+        for sid in session_ids {
+            if self.shutdown_token.is_cancelled() {
+                break;
+            }
+            summary.scanned += 1;
+            let meta = match dp_read_session_meta_entry(
+                Arc::clone(&self.data_plane),
+                workspace_id.clone(),
+                sid.clone(),
+            )
+            .await
+            {
+                Ok(Some(meta)) => meta,
+                // Missing row (may belong to another workspace) or failed read: always keep.
+                Ok(None) | Err(_) => {
+                    summary.skipped += 1;
+                    continue;
+                }
+            };
+            if meta.machine_id != mid || meta.parent_session_id.is_some() {
+                summary.skipped += 1;
+                continue;
+            }
+            if !meta.is_archived && !meta.is_deleted {
+                self.worktree_archive.clear_retry(&workspace_id.0, &sid);
+                summary.skipped += 1;
+                continue;
+            }
+            match self
+                .remove_archived_session_worktree_if_eligible(workspace_id, &sid)
+                .await
+            {
+                ArchiveWorktreeOutcome::Removed { .. } => summary.removed += 1,
+                ArchiveWorktreeOutcome::Retained(_) => summary.retained += 1,
+                ArchiveWorktreeOutcome::Skipped(_) => summary.skipped += 1,
+            }
+        }
+        summary
+    }
+
+    /// Starts the periodic managed-worktree sweep loop once per runner (matches TS 10m timer).
+    pub(crate) fn start_worktree_archive_sweep_loop(&self, handle: &tokio::runtime::Handle) {
+        if self
+            .worktree_archive
+            .sweep_loop_started
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let runner = self.clone();
+        self.spawn_tracked_task(handle, async move {
+            let mut interval = tokio::time::interval(WORKTREE_SWEEP_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate startup tick; initial full Meta sync triggers the first sweep.
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = runner.shutdown_token.cancelled() => break,
+                    _ = interval.tick() => {
+                        let workspaces: Vec<String> = runner
+                            .worktree_archive
+                            .initial_meta_sync_done
+                            .lock()
+                            .iter()
+                            .cloned()
+                            .collect();
+                        for ws_id in workspaces {
+                            if runner.shutdown_token.is_cancelled() {
+                                break;
+                            }
+                            runner.schedule_worktree_archive_sweep(&WorkspaceId(ws_id));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Schedules a coalesced disk sweep for `workspace_id`. Concurrent requests across one or
+    /// more workspaces are queued by workspace ID and drained in turn.
+    pub(crate) fn schedule_worktree_archive_sweep(&self, workspace_id: &WorkspaceId) {
+        if self.shutdown_token.is_cancelled()
+            || !self
+                .worktree_archive
+                .is_initial_meta_sync_done(&workspace_id.0)
+        {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.start_worktree_archive_sweep_loop(&handle);
+        self.worktree_archive
+            .pending_sweep_workspaces
+            .lock()
+            .insert(workspace_id.0.clone());
+        if self
+            .worktree_archive
+            .sweep_in_flight
+            .swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let runner = self.clone();
+        self.spawn_tracked_task(&handle, async move {
+            loop {
+                let next_ws = runner
+                    .worktree_archive
+                    .pending_sweep_workspaces
+                    .lock()
+                    .pop_first();
+                let Some(ws_id) = next_ws else {
+                    runner
+                        .worktree_archive
+                        .sweep_in_flight
+                        .store(false, Ordering::SeqCst);
+                    let has_more = !runner
+                        .worktree_archive
+                        .pending_sweep_workspaces
+                        .lock()
+                        .is_empty();
+                    if has_more
+                        && !runner.shutdown_token.is_cancelled()
+                        && !runner
+                            .worktree_archive
+                            .sweep_in_flight
+                            .swap(true, Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    break;
+                };
+                if runner.shutdown_token.is_cancelled() {
+                    runner
+                        .worktree_archive
+                        .sweep_in_flight
+                        .store(false, Ordering::SeqCst);
+                    break;
+                }
+                let ws = WorkspaceId(ws_id);
+                let summary = runner.sweep_managed_worktrees_for_workspace(&ws).await;
+                if summary.removed > 0 || summary.retained > 0 {
+                    lody_telemetry::tracing::debug!(
+                        workspace_id = %ws.0,
+                        scanned = summary.scanned,
+                        removed = summary.removed,
+                        retained = summary.retained,
+                        skipped = summary.skipped,
+                        "worktree_archive.sweep_completed"
+                    );
+                }
+            }
+        });
     }
 }

@@ -1341,6 +1341,10 @@ pub trait WorktreePort: Send + Sync {
     fn discard_worktree_local_artifacts(&self, _worktree: &Path) -> PortResult<()> {
         Ok(())
     }
+    /// Root directory containing managed `<repo_id>/worktrees/<session_id>` trees, if supported.
+    fn managed_repos_root(&self) -> Option<&Path> {
+        None
+    }
     /// Whether `workdir` has uncommitted or untracked changes that a new fork worktree would not copy.
     fn is_git_workdir_dirty(&self, _workdir: &Path) -> PortResult<bool> {
         Ok(false)

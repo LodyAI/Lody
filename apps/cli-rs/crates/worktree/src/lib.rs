@@ -617,6 +617,10 @@ impl WorktreePort for GitWorktreeManager {
         archive::discard_worktree_local_artifacts(&self.repos_root, worktree_path)
     }
 
+    fn managed_repos_root(&self) -> Option<&Path> {
+        Some(&self.repos_root)
+    }
+
     fn is_git_workdir_dirty(&self, workdir: &Path) -> PortResult<bool> {
         Ok(is_worktree_dirty(workdir))
     }
