@@ -10,6 +10,7 @@ import {
   acquireLocalCliHostLease,
   getLocalCliHostEndpoint,
 } from '@lody/shared/node/local-cli-host-lease';
+import { detectRunningRustDaemon } from '@/lib/rust-daemon-detect';
 import { createLoroStreamsTokenProviderLegacy, type WorkspaceId } from '@lody/shared';
 import type { LoroStreamsTokenProvider, LoroStreamsTokenProviderLegacy } from '@lody/platform';
 import type { Scope } from 'effect';
@@ -175,6 +176,14 @@ export const migrateCommand = new Command('migrate')
               );
           }
         } else {
+          const rustDaemon = await detectRunningRustDaemon({
+            dataDir: sourcePath,
+            skipTsHostCheck: true,
+          });
+          if (rustDaemon)
+            throw new Error(
+              'Close Lody OSS and stop its CLI before migrating, so all records are saved. Your running app was not stopped.'
+            );
           const host = await acquireLocalCliHostLease({
             instanceId: randomUUID(),
             mode: 'foreground',
