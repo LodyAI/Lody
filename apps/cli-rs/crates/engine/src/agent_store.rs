@@ -44,6 +44,8 @@ pub(crate) struct AgentStore {
     provider_requests: BTreeMap<String, u64>,
     #[serde(flatten)]
     other: Rows,
+    #[serde(skip)]
+    empty_recovery_checked: bool,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +173,16 @@ fn display(config: &Value) -> Value {
 }
 
 impl AgentStore {
+    fn is_untouched_empty_migration(&self) -> bool {
+        self.migrated
+            && self.sequence == 0
+            && self.rows.is_empty()
+            && self.revisions.is_empty()
+            && self.deleted.is_empty()
+            && self.pending_review.is_empty()
+            && self.operations.is_empty()
+    }
+
     fn validate_loaded(&self, mid: &str) -> PortResult<()> {
         if self.version != 1 {
             return Err(unavailable());
@@ -831,9 +843,12 @@ impl LoroEngineHub {
         } else {
             self.is_remote_room_bootstrapped(ws, room)
         };
+        let needs_empty_recovery = |store: &AgentStore| {
+            store.is_untouched_empty_migration() && !store.empty_recovery_checked
+        };
         if stores
             .get(ws)
-            .is_some_and(|store| store.migrated || !can_migrate)
+            .is_some_and(|store| !can_migrate || (store.migrated && !needs_empty_recovery(store)))
         {
             return Ok(());
         }
@@ -850,7 +865,9 @@ impl LoroEngineHub {
             return Ok(());
         }
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
-        if !existed || !store.migrated {
+        let recovering_empty = existed && store.migrated && needs_empty_recovery(store);
+        if !existed || !store.migrated || recovering_empty {
+            let mut changed = !existed || !store.migrated;
             let mut migrated = if keep_all {
                 self.collect_legacy_meta_agent_configs(ws, mid)?
             } else {
@@ -892,6 +909,7 @@ impl LoroEngineHub {
                         .pending_review
                         .push(json!({ "key": ["agentConfig", &id], "value": cfg }));
                 }
+                changed = true;
             }
             if keep_all {
                 for (key, row) in self.flock_scan_prefix(ws, room, &["providerSetup"])? {
@@ -907,6 +925,7 @@ impl LoroEngineHub {
                         continue;
                     }
                     store.put("providerSetup", id, row);
+                    changed = true;
                 }
             }
             for (key, row) in self.flock_scan_prefix(ws, room, &["builtinAgentOptOut"])? {
@@ -924,10 +943,16 @@ impl LoroEngineHub {
                 });
                 if !has_owner_config {
                     store.put("builtinAgentOptOut", agent_type, row);
+                    changed = true;
                 }
             }
-            store.migrated = true;
-            store.persist(file)?;
+            if recovering_empty {
+                store.empty_recovery_checked = true;
+            }
+            if changed {
+                store.migrated = true;
+                store.persist(file)?;
+            }
         }
         Ok(())
     }
@@ -1563,5 +1588,178 @@ mod republish_tests {
                 .expect("read offline")
                 .is_some()
         );
+    }
+
+    fn write_empty_migrated_store(hub: &LoroEngineHub, ws: &WorkspaceId) -> PathBuf {
+        let path = hub.owner_path(ws).expect("owner path");
+        fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+        fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "migrated": true,
+                "sequence": 0,
+                "rows": [],
+                "revisions": {},
+                "deleted": [],
+                "pendingReview": [],
+                "operations": []
+            }))
+            .expect("json"),
+        )
+        .expect("write empty migrated store");
+        path
+    }
+
+    #[test]
+    fn empty_migrated_store_recovers_synced_agents_after_bootstrap() {
+        use lody_ports::DataPlaneSyncPort as _;
+
+        // 1. Untouched empty store recovers synced configs once bootstrapped.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-recover";
+        let ws = WorkspaceId("ws_cloud_recover".into());
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
+        let _path = write_empty_migrated_store(&hub, &ws);
+        seed_remote_config(&hub, &ws, mid, "cfg-recovered", "Recovered Claude");
+
+        // Before bootstrap, recovery waits.
+        let pre = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list pre");
+        assert_eq!(pre["configs"], json!([]));
+
+        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+        let post = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list post");
+        assert_eq!(post["configs"][0]["id"], "cfg-recovered");
+        assert!(
+            hub.read_agent_config(&ws, mid, "cfg-recovered")
+                .expect("read recovered")
+                .is_some()
+        );
+
+        // 2. When synced config is also empty, repeated reads must not rewrite the store file.
+        let dir_empty = tempfile::tempdir().expect("tempdir empty");
+        let ws_empty = WorkspaceId("ws_cloud_still_empty".into());
+        let mf_empty = RoomKey::flock(format!("{}:mf:{mid}", ws_empty.0));
+        let hub_empty =
+            LoroEngineHub::open_dir(dir_empty.path(), MachineId(mid.into())).expect("open empty");
+        let empty_path = write_empty_migrated_store(&hub_empty, &ws_empty);
+        let initial_mtime = fs::metadata(&empty_path).unwrap().modified().unwrap();
+        let initial_bytes = fs::read(&empty_path).unwrap();
+        hub_empty.mark_remote_room_bootstrapped(&ws_empty, &mf_empty);
+        for _ in 0..3 {
+            let res = hub_empty
+                .control_agents(&ws_empty, json!({ "action": "list" }))
+                .expect("list empty");
+            assert_eq!(res["configs"], json!([]));
+        }
+        assert_eq!(fs::read(&empty_path).unwrap(), initial_bytes);
+        assert_eq!(
+            fs::metadata(&empty_path).unwrap().modified().unwrap(),
+            initial_mtime
+        );
+    }
+
+    #[test]
+    fn store_where_user_deleted_every_agent_stays_empty_after_bootstrap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-del-all";
+        let ws = WorkspaceId("ws_cloud_del_all".into());
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let path = {
+            let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 1");
+            hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+            let saved = hub
+                .control_agents(
+                    &ws,
+                    save_op(
+                        "66666666-6666-4666-8666-666666666666",
+                        "cfg-only",
+                        "Only Agent",
+                        mid,
+                        Value::Null,
+                    ),
+                )
+                .expect("save");
+            let deleted = hub
+                .control_agents(
+                    &ws,
+                    json!({
+                        "action": "delete",
+                        "operationId": "77777777-7777-4777-8777-777777777777",
+                        "id": "cfg-only",
+                        "expectedRevision": saved["revision"],
+                        "_now": 1001
+                    }),
+                )
+                .expect("delete");
+            assert_eq!(deleted["ok"], true);
+            hub.owner_path(&ws).expect("owner path")
+        };
+
+        // Reopen with a stale synced row present alongside another config.
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open 2");
+        seed_remote_config(&hub, &ws, mid, "cfg-only", "Stale Only");
+        seed_remote_config(&hub, &ws, mid, "cfg-other", "Other Remote");
+        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+        let listed = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list after reopen");
+        assert_eq!(
+            listed["configs"],
+            json!([]),
+            "store with user deletions must not re-run migration: {listed}"
+        );
+        let persisted: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted["migrated"], true);
+        assert!(
+            persisted["rows"].as_array().unwrap().is_empty()
+                || persisted["deleted"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v == "cfg-only")
+        );
+    }
+
+    #[test]
+    fn encrypted_empty_migrated_store_recovers_into_pending_review() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mid = "m-enc-recover";
+        let ws = WorkspaceId("ws_enc_recover".into());
+        let mf_room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
+        let hub = LoroEngineHub::open_dir(dir.path(), MachineId(mid.into())).expect("open hub");
+        hub.configure_workspace_e2ee(&ws, [0x42u8; 32], [0x24u8; 32], &[])
+            .expect("configure e2ee");
+        let _path = write_empty_migrated_store(&hub, &ws);
+        hub.flock_put(
+            &ws,
+            &mf_room,
+            &["agentConfig", "cfg-shared-secret"],
+            &json!({
+                "id": "cfg-shared-secret",
+                "machineId": mid,
+                "name": "Untrusted Secret Agent",
+                "cliType": "builtin",
+                "agentType": "claude",
+                "env": { "ANTHROPIC_API_KEY": "sk-remote" }
+            }),
+        )
+        .expect("seed non-plain shared config");
+        hub.mark_remote_room_bootstrapped(&ws, &mf_room);
+
+        let listed = hub
+            .control_agents(&ws, json!({ "action": "list" }))
+            .expect("list encrypted");
+        assert_eq!(
+            listed["configs"],
+            json!([]),
+            "non-plain shared config in encrypted workspace must never enter runnable configs"
+        );
+        assert_eq!(listed["pendingReview"][0]["id"], "cfg-shared-secret");
     }
 }
