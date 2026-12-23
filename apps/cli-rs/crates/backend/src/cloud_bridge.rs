@@ -2992,4 +2992,14 @@ impl DataPlanePushSink for CloudSyncHandle {
         }
         Ok(())
     }
+
+    fn push_room_blocking(
+        &self,
+        workspace_id: &str,
+        room: DataPlaneRoom,
+        timeout_ms: u64,
+    ) -> PortResult<()> {
+        self.coordinator
+            .push_room_blocking_on(&self.rt, workspace_id, room, timeout_ms)
+    }
 }

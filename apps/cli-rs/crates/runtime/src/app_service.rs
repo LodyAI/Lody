@@ -1117,6 +1117,57 @@ impl ApplicationService for DaemonRuntime {
             },
         )
     }
+
+    fn mcp_unread_inbox_notice(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> Option<String> {
+        let requester_uid = caller.effective_user_id().cloned()?;
+        if session_id.0.trim().is_empty() || requester_uid.0.trim().is_empty() {
+            return None;
+        }
+        let items = self
+            .deps
+            .inbox
+            .list_unread_completed_items(workspace_id, session_id, &requester_uid, 6)
+            .ok()?;
+        if items.is_empty() {
+            return None;
+        }
+        let total = items.len();
+        let listed: Vec<String> = items
+            .iter()
+            .take(5)
+            .map(|item| {
+                let status = match item.status {
+                    lody_ports::OperationItemStatus::Succeeded => "succeeded",
+                    lody_ports::OperationItemStatus::Failed => "failed",
+                    lody_ports::OperationItemStatus::Cancelled => "cancelled",
+                    lody_ports::OperationItemStatus::TimedOut => "timed_out",
+                    _ => "completed",
+                };
+                match item.completed_at.as_deref() {
+                    Some(at) if !at.is_empty() => {
+                        format!("{} ({status}, completedAt={at})", item.operation_id)
+                    }
+                    _ => format!("{} ({status})", item.operation_id),
+                }
+            })
+            .collect();
+        let hidden = total.saturating_sub(listed.len());
+        let more = if hidden > 0 {
+            format!(" (+{hidden} more)")
+        } else {
+            String::new()
+        };
+        let plural = if total == 1 { "" } else { "s" };
+        Some(format!(
+            "[Lody Inbox] {total} completed operation{plural} unread: {}{more}. Available via lody_operation (action \"get\").",
+            listed.join("; ")
+        ))
+    }
 }
 
 pub(crate) fn git_host_service_for_dir(

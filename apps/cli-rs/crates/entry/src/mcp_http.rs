@@ -1119,7 +1119,65 @@ fn normalize_tool_args(tool_name: &str, args: &Value) -> Value {
     }
 }
 
+fn command_help_reminder(tool_name: &str, args: &Value) -> String {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        });
+    match action {
+        Some(act) => format!(
+            "Before using this command, read lody_help({{command:\"{tool_name}\",action:\"{act}\"}}) and follow its parameter and retry rules."
+        ),
+        None => format!(
+            "Before using this command, read lody_help({{command:\"{tool_name}\"}}) and follow its parameter and retry rules."
+        ),
+    }
+}
+
+fn append_text_content_block(result: &mut Value, text: String) {
+    let mut block = serde_json::Map::new();
+    block.insert("type".to_string(), Value::String("text".to_string()));
+    block.insert("text".to_string(), Value::String(text));
+    if let Some(arr) = result.get_mut("content").and_then(Value::as_array_mut) {
+        arr.push(Value::Object(block));
+    }
+}
+
 async fn execute_tool_call(
+    st: &McpDispatcher,
+    ctx: &McpRequestContext,
+    principal: &VerifiedPrincipal,
+    tool_name: &str,
+    args: &Value,
+) -> Value {
+    let mut result = execute_tool_call_inner(st, ctx, principal, tool_name, args).await;
+    if tool_name == "lody_help" {
+        return result;
+    }
+    let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
+    if is_error {
+        append_text_content_block(&mut result, command_help_reminder(tool_name, args));
+        return result;
+    }
+    let service = Arc::clone(&st.service);
+    let caller = principal.clone();
+    let ws = ctx.workspace_id.clone();
+    let sid = ctx.session_id.clone();
+    if let Ok(Some(notice)) =
+        tokio::task::spawn_blocking(move || service.mcp_unread_inbox_notice(&caller, &ws, &sid))
+            .await
+    {
+        append_text_content_block(&mut result, notice);
+    }
+    result
+}
+
+async fn execute_tool_call_inner(
     st: &McpDispatcher,
     ctx: &McpRequestContext,
     principal: &VerifiedPrincipal,
