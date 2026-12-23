@@ -402,7 +402,6 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpCapabilityRefreshCache": 1,
         "acpModelOptionsRead": 1,
         "acpProtocolAuthentication": 2,
-        "acpAuthenticationInteractions": 2,
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
         "gitHostControl": 1,
@@ -416,6 +415,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
+    caps["acpAuthenticationInteractions"] = json!(2);
     crate::sorbet_capabilities::advertise(&mut caps);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
