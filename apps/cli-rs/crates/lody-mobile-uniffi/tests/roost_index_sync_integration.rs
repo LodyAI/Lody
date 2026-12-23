@@ -386,6 +386,160 @@ async fn wait_for_session_event(
     .expect("timed out waiting for session event")
 }
 
+/// Deliver the first page of headers only after a second connection has committed an
+/// approval. The page is now stale and the subscription's initial snapshot is the
+/// only notification the reader will get. All reads and writes go to the real engine.
+#[tokio::test]
+async fn opening_session_delivers_permission_committed_after_first_roost_headers() {
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, KeyringSecretEnvelope, ServerMessage,
+    };
+    use loro_repo_client::{ClientError, FramedStreamTransport, RepoClient, RepoTransport};
+
+    struct Interleave {
+        inner: FramedStreamTransport<tokio::io::DuplexStream>,
+        subscribe: Arc<tokio::sync::Notify>,
+        headers: Mutex<Option<u64>>,
+        writer: Mutex<Option<loro_repo_client::RoostHandle>>,
+    }
+
+    #[async_trait]
+    impl RepoTransport for Interleave {
+        async fn send_request(&self, env: &ClientEnvelope) -> Result<(), ClientError> {
+            if matches!(env.request, ClientRequest::RoostSubscribe { .. }) {
+                self.subscribe.notified().await;
+            }
+            if matches!(
+                env.request,
+                ClientRequest::RoostRead {
+                    query: RoostQuery::Headers { .. },
+                    ..
+                }
+            ) {
+                *self.headers.lock().unwrap() = Some(env.req_id);
+            }
+            self.inner.send_request(env).await
+        }
+
+        async fn recv(&self) -> Result<Option<ServerMessage>, ClientError> {
+            let frame = self.inner.recv().await?;
+            let writer = match &frame {
+                Some(ServerMessage::Ok { req_id, .. })
+                    if Some(*req_id) == *self.headers.lock().unwrap() =>
+                {
+                    self.writer.lock().unwrap().take()
+                }
+                _ => None,
+            };
+            if let Some(writer) = writer {
+                seal_roost_turn(&writer, [0x11; 32], "message", "a-1", "primary", json!({
+                    "id": "a-1", "role": "assistant", "userTurnId": "u-1",
+                    "status": "processing", "finished": false, "timestamp":"2026-12-18T00:00:02Z", "items": [{
+                        "type": "permission_request", "requestId": "during-open",
+                        "toolCallId": "tc-1", "title": "Run command",
+                        "options": [{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+                    }]
+                })).await;
+            }
+            Ok(frame)
+        }
+
+        async fn send_keyring_secret(
+            &self,
+            env: &KeyringSecretEnvelope,
+            secret: &[u8],
+        ) -> Result<(), ClientError> {
+            self.inner.send_keyring_secret(env, secret).await
+        }
+
+        async fn close(&self) -> Result<(), ClientError> {
+            self.inner.close().await
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    let engine = RepoEngine::open_dir(&dir).unwrap();
+    let ws = WorkspaceId("ws-open".into());
+    let sid = SessionId("sess-open".into());
+    let peer = engine.connect_in_process(ClientOptions::default());
+    let ns = peer.namespace(&ws.0, encrypted_ns_config(&ws));
+    ns.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(
+                    session_doc_id(&sid),
+                    "historyBackend",
+                    wire_val(&json!("roost")),
+                ),
+                set_doc_meta_field(session_doc_id(&sid), "machineId", wire_val(&json!("m-1"))),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let writer = ns.roost(session_roost_id(&ws, &sid));
+    seal_roost_turn(&writer, [0x11; 32], "message", "u-1", "primary", json!({
+        "id":"u-1","role":"user","status":"handled","timestamp":"2026-12-18T00:00:01Z","items":[{"type":"text","text":"hello"}]
+    })).await;
+
+    let (reader, server) = tokio::io::duplex(256 * 1024);
+    let server = tokio::spawn(async move { engine.serve_stream(server).await });
+    let subscribe = Arc::new(tokio::sync::Notify::new());
+    let client = RepoClient::new(
+        Box::new(Interleave {
+            subscribe: subscribe.clone(),
+            inner: FramedStreamTransport::new(reader),
+            headers: Mutex::new(None),
+            writer: Mutex::new(Some(writer)),
+        }),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(StaticE2eeEngine::new([0x33; 32]));
+    e2ee.set_encrypted(&ws);
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        client.clone(),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestHostBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .unwrap();
+    let mobile = client.namespace(&ws.0, encrypted_ns_config(&ws));
+    let _doc = session_doc(&mobile, &sid);
+    let mut rx = runtime.subscribe_events().await.unwrap();
+    runtime
+        .runtime_call(
+            Some(&ws),
+            "openSession",
+            json!({"workspaceId":ws.0, "sessionId":sid.0}),
+        )
+        .await
+        .unwrap();
+    let first = wait_for_session_event(&mut rx, &sid.0).await;
+    subscribe.notify_one();
+    assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(first["entries"][0]["id"], "u-1");
+    let next = wait_for_session_event(&mut rx, &sid.0).await;
+    let item = &next["entries"][1]["items"][0];
+    assert_eq!(item["permission"]["requestId"], "during-open");
+    assert_eq!(item["permission"]["pending"], true);
+    drop(runtime.stop().await);
+    peer.close().await.unwrap();
+    server.abort();
+}
+
 #[test]
 fn real_repo_engine_over_128_turns_cross_page_anti_hijack_state_and_perm_hydration() {
     shared_test_runtime().block_on(async {
