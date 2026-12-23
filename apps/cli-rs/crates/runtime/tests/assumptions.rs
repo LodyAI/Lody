@@ -35,9 +35,9 @@ async fn wait_until_runtime_idle(runtime: &DaemonRuntime) {
     .expect("runtime idle");
 }
 
-/// Reopens a data directory whose previous engine was just dropped. The directory lock is released
-/// only once the engine's background tasks have let go of it, which happens when the runtime next
-/// schedules them.
+/// Reopens a data directory whose previous engine was just released, waiting for the directory
+/// lock. A dropped engine keeps it until its background tasks let go, and a child that a parallel
+/// test is spawning holds a copy of the descriptor until it execs. Neither can signal the test.
 async fn reopen_hub(
     data_dir: impl AsRef<Path>,
     machine_id: MachineId,
