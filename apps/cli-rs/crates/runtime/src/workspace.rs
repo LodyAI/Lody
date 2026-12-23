@@ -807,7 +807,13 @@ impl DaemonRuntime {
             cmd.target_workspace(),
         ) {
             (true, Some(backend), Some(ws_id)) => match backend.entitlement() {
-                Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
+                Some(entitlement_port) => match entitlement_port.workspace_entitlement(ws_id) {
+                    Ok(status) => Some(status),
+                    Err(err) if err.kind == PortErrorKind::Unauthorized => return Err(err),
+                    // As in the TypeScript daemon, a plan that cannot be read
+                    // does not stop a dispatch.
+                    Err(_) => None,
+                },
                 None => None,
             },
             _ => None,

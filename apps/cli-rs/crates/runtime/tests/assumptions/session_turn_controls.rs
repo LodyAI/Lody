@@ -1670,12 +1670,17 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         MachineAccessDecision, ProfileId, StreamsSyncToken, WellKnownDiscoveryDocument,
     };
 
-    struct ExpiredEntitlement;
+    struct ExpiredEntitlement {
+        unreachable: Arc<std::sync::atomic::AtomicBool>,
+    }
     impl EntitlementPort for ExpiredEntitlement {
         fn workspace_entitlement(
             &self,
             _workspace_id: &WorkspaceId,
         ) -> PortResult<EntitlementStatus> {
+            if self.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(PortError::new(PortErrorKind::Unavailable, "offline"));
+            }
             Ok(EntitlementStatus::ExpiredReadOnly {
                 reason: "subscription expired".to_string(),
             })
@@ -1801,6 +1806,7 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
     let inbox = Arc::new(RecordingInbox::default());
     let history = Arc::new(MemoryHistory::default());
     let history_check = Arc::clone(&history);
+    let plan_unreachable = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let backend = Arc::new(ExpiredBackend {
         profile: BackendProfile {
             profile_id: ProfileId("prof_pol".to_string()),
@@ -1822,7 +1828,9 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
             network: BackendNetworkPolicy::default(),
         },
         cp: StubControlPlane,
-        ent: ExpiredEntitlement,
+        ent: ExpiredEntitlement {
+            unreachable: Arc::clone(&plan_unreachable),
+        },
     });
 
     let runtime = DaemonRuntime::with_settling_timeout(
@@ -2247,6 +2255,18 @@ async fn d17_roost_steer_policy_enforcement_and_requester_identity() {
         Some("u_ts_original"),
         "unpinned LocalHost must preserve legitimate original requester userId"
     );
+
+    // 6. A plan that cannot be read does not stop a remote dispatch.
+    plan_unreachable.store(true, std::sync::atomic::Ordering::SeqCst);
+    runtime
+        .steer_session_rpc(
+            &remote_connected,
+            &ws,
+            &sid,
+            None,
+            make_turn("steer-remote-offline", "remote offline", Some("u_remote")),
+        )
+        .expect("an unreachable plan read must not block a remote steer");
 
     runtime.shutdown().await;
 }
