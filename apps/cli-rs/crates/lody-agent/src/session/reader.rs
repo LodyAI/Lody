@@ -711,13 +711,6 @@ fn handle_session_update(rpc: &RpcChannel, params: &Value) {
             }
 
             let mut finish_effects = Vec::new();
-            if routed
-                .events
-                .iter()
-                .any(|event| matches!(event, AcpInboundEvent::ConfigOptionsUpdated { .. }))
-            {
-                finish_effects.extend(st.drain_newly_auto_approved_permissions());
-            }
             if let Some(outcome) = routed.v2_idle_finish {
                 let has_stop_reason = update.get("stopReason").is_some();
                 if is_v2
@@ -841,30 +834,13 @@ fn handle_permission_request(rpc: &RpcChannel, raw_id: Value, params: &Value) {
         .cloned()
         .unwrap_or_default();
 
-    let was_auto = rpc
-        .state
-        .lock()
-        .quirks
-        .auto_permission_outcome(params, true)
-        .is_some();
-    let effects = {
-        let mut st = rpc.state.lock();
-        let res = st.apply(ConnEvent::PermissionRequested {
-            request_id: req_id.clone(),
-            raw_id,
-            tool_call_id,
-            title,
-            options,
-        });
-        if res.is_ok() && st.pending_permissions.contains_key(&req_id) {
-            st.pending_permission_requests
-                .insert(req_id, (params.clone(), was_auto));
-        }
-        res
-    };
-    if let Ok(effs) = effects {
-        rpc.apply_effects(effs);
-    }
+    drop(rpc.apply_and_run(ConnEvent::PermissionRequested {
+        request_id: req_id,
+        raw_id,
+        tool_call_id,
+        title,
+        options,
+    }));
 }
 
 fn write_terminal_ok(rpc: &RpcChannel, raw_id: Value, result: Value) {
@@ -2600,91 +2576,6 @@ rl.on("line", (line) => {
                 "Part B".to_string()
             ]
         );
-        rpc.shutdown();
-    }
-
-    #[test]
-    fn grok_always_approve_transition_resolves_only_newly_eligible_pending_requests() {
-        let (rpc, _sink, _temp) = spawn_idle_rpc(false);
-        {
-            let mut st = rpc.state.lock();
-            st.quirks = crate::quirks::ProviderQuirks::from_adapter_id("builtin:grok");
-            st.quirks.update_config_options(&[json!({
-                "id": "permission_mode",
-                "type": "select",
-                "currentValue": "ask"
-            })]);
-            st.phase = ConnPhase::InTurn {
-                version: AcpProtocolVersion::V1,
-                session_id: "grok-s1".to_string(),
-                prompt_rpc_id: 1,
-                v2_prompt_accepted: false,
-            };
-        }
-        // Request 1: has allow_once; Request 2: lacks allow_once (should cancel on transition).
-        handle_permission_request(
-            &rpc,
-            json!(11),
-            &json!({
-                "sessionId": "grok-s1",
-                "toolCall": { "toolCallId": "tc-1", "title": "Write" },
-                "options": [{ "optionId": "once", "name": "Once", "kind": "allow_once" }]
-            }),
-        );
-        handle_permission_request(
-            &rpc,
-            json!(12),
-            &json!({
-                "sessionId": "grok-s1",
-                "toolCall": { "toolCallId": "tc-2", "title": "Always only" },
-                "options": [{ "optionId": "always", "name": "Always", "kind": "allow_always" }]
-            }),
-        );
-        assert_eq!(rpc.state.lock().pending_permissions.len(), 2);
-
-        // Transition permission_mode -> always-approve.
-        handle_session_update(
-            &rpc,
-            &json!({
-                "sessionId": "grok-s1",
-                "update": {
-                    "sessionUpdate": "config_option_update",
-                    "configOptions": [{
-                        "id": "permission_mode",
-                        "type": "select",
-                        "currentValue": "always-approve"
-                    }]
-                }
-            }),
-        );
-        assert!(rpc.state.lock().pending_permissions.is_empty());
-        assert!(rpc.state.lock().pending_permission_requests.is_empty());
-
-        // Request queued while always-approve is already active (without allow_once) must stay
-        // pending even when an unrelated config option updates.
-        handle_permission_request(
-            &rpc,
-            json!(13),
-            &json!({
-                "sessionId": "grok-s1",
-                "toolCall": { "toolCallId": "tc-3", "title": "Still pending" },
-                "options": [{ "optionId": "always", "name": "Always", "kind": "allow_always" }]
-            }),
-        );
-        handle_session_update(
-            &rpc,
-            &json!({
-                "sessionId": "grok-s1",
-                "update": {
-                    "sessionUpdate": "config_option_update",
-                    "configOptions": [
-                        { "id": "permission_mode", "type": "select", "currentValue": "always-approve" },
-                        { "id": "model", "type": "select", "currentValue": "grok-4" }
-                    ]
-                }
-            }),
-        );
-        assert_eq!(rpc.state.lock().pending_permissions.len(), 1);
         rpc.shutdown();
     }
 
