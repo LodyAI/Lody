@@ -592,6 +592,15 @@ impl CloudCoordinator {
         &self,
         workspace_id: &str,
     ) -> PortResult<()> {
+        let provider = self.e2ee_provider.read().clone();
+        if let Some(provider) = provider
+            && provider.workspace_stream_mode(workspace_id)
+                == crate::cloud_link::WorkspaceStreamMode::Encrypted
+        {
+            return provider
+                .verify_machine_registration(workspace_id, &self.ctx.machine_id)
+                .await;
+        }
         let convex = self.current_convex();
         match self
             .register_machine_with_context(&convex, workspace_id)

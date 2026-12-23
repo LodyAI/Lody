@@ -116,14 +116,19 @@ fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option
     headers.get(name)?.to_str().ok()
 }
 
-/// Index key matching upstream `lody_streams_explicit_cursor_v1` in `loro-repo-engine`.
+/// Plaintext-bucket key of the durable inbound offset; see [`roost_inbound_offset_key_in_bucket`].
 pub fn roost_inbound_offset_key(stream_id: &str) -> [u8; 16] {
     roost_inbound_offset_key_in_bucket(ROOST_HISTORY_BUCKET_ID, stream_id)
 }
 
-/// Bucket-scoped inbound offset index key (`"lody"` vs `"lody-ec"`).
+/// Bucket-scoped inbound offset index key (`"lody"` vs `"lody-ec"`), for Roost wire v2 readers.
+///
+/// Daemons that read only wire v1 keep theirs under `lody-streams-explicit-v1`. They skip v2
+/// frames yet advance past them, so their offset does not prove that the history arrived. A key
+/// of our own downloads each stream once more from its start, and after a downgrade continues
+/// from the offset we reached ourselves. Change it with every wire version older daemons skip.
 pub fn roost_inbound_offset_key_in_bucket(bucket_id: &str, stream_id: &str) -> [u8; 16] {
-    cursor_digest_key_in_bucket("lody-streams-explicit-v1", bucket_id, stream_id)
+    cursor_digest_key_in_bucket("lody-streams-explicit-v2", bucket_id, stream_id)
 }
 
 /// Index key storing the latest acknowledged local Roost event cursor pushed to cloud.

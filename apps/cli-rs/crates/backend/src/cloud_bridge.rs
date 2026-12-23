@@ -58,6 +58,7 @@ const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 const TRANSIENT_SESSION_RETAIN_MS: u64 = 120_000;
 
 struct SessionWatcherState {
+    queue_probe: Option<u64>,
     link_id: u64,
     cancel: CancellationToken,
     owner_pending: AtomicBool,
@@ -69,6 +70,7 @@ struct SessionWatcherState {
 }
 
 enum SessionWatcherDemand {
+    QueueProbe(u64),
     OwnerPending(bool),
     RetainObserver,
     ReleaseObserver,
@@ -1684,6 +1686,13 @@ impl CloudCoordinator {
                 && existing.link_id == link.link_id
             {
                 match demand {
+                    SessionWatcherDemand::QueueProbe(stamp) => {
+                        // A newer hint can race the initial read. Follow its checkpoint
+                        // for a bounded lease so that the later append cannot be lost.
+                        if existing.queue_probe != Some(stamp) {
+                            existing.retain_transient(now_mono, TRANSIENT_SESSION_RETAIN_MS, true);
+                        }
+                    }
                     SessionWatcherDemand::OwnerPending(pending) => {
                         existing.owner_pending.store(pending, Ordering::SeqCst);
                         if pending {
@@ -1700,19 +1709,10 @@ impl CloudCoordinator {
                         }
                     }
                     SessionWatcherDemand::TransientRead { retain_ms } => {
-                        let deadline = now_mono.saturating_add(retain_ms.max(1));
-                        let mut guard = existing.transient_until_mono_ms.lock();
-                        let next = guard.map_or(deadline, |prev| prev.max(deadline));
-                        *guard = Some(next);
-                        existing.transient_wake.notify_one();
+                        existing.retain_transient(now_mono, retain_ms, false)
                     }
                     SessionWatcherDemand::TransientLease { retain_ms } => {
-                        existing.sse_after_boot.store(true, Ordering::SeqCst);
-                        let deadline = now_mono.saturating_add(retain_ms.max(1));
-                        let mut guard = existing.transient_until_mono_ms.lock();
-                        let next = guard.map_or(deadline, |prev| prev.max(deadline));
-                        *guard = Some(next);
-                        existing.transient_wake.notify_one();
+                        existing.retain_transient(now_mono, retain_ms, true)
                     }
                 }
                 Arc::clone(existing)
@@ -1725,15 +1725,25 @@ impl CloudCoordinator {
                     watchers.remove(&key);
                     return None;
                 }
+                let queue_probe = if let SessionWatcherDemand::QueueProbe(stamp) = demand {
+                    Some(stamp)
+                } else {
+                    None
+                };
                 let transient_until = match demand {
+                    SessionWatcherDemand::QueueProbe(_) => {
+                        Some(now_mono.saturating_add(TRANSIENT_SESSION_RETAIN_MS))
+                    }
                     SessionWatcherDemand::TransientRead { retain_ms }
                     | SessionWatcherDemand::TransientLease { retain_ms } => {
                         Some(now_mono.saturating_add(retain_ms.max(1)))
                     }
                     _ => None,
                 };
-                let sse_after_boot = !matches!(demand, SessionWatcherDemand::TransientRead { .. });
+                let sse_after_boot = queue_probe.is_none()
+                    && !matches!(demand, SessionWatcherDemand::TransientRead { .. });
                 let created = Arc::new(SessionWatcherState {
+                    queue_probe,
                     link_id: link.link_id,
                     cancel: link.cancel.child_token(),
                     owner_pending: AtomicBool::new(matches!(
@@ -1834,11 +1844,28 @@ impl CloudCoordinator {
             ));
             let mut idle_retries = 0usize;
             let next_offset = loop {
-                match coord
-                    .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
-                    .await
-                {
+                let result = {
+                    // Only a live pull uses capacity. Retry-After can outlast another session's lease.
+                    let _permit = if watcher.queue_probe.is_some() {
+                        tokio::select! {
+                            _ = watcher.cancel.cancelled() => return,
+                            p = link_task.queue_pulls.acquire() => p.ok(),
+                        }
+                    } else {
+                        None
+                    };
+                    coord
+                        .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
+                        .await
+                };
+                match result {
                     Ok(offset) => {
+                        if let Some(stamp) = watcher.queue_probe {
+                            link_task
+                                .queue_bootstraps
+                                .write()
+                                .insert(session_id.clone(), stamp);
+                        }
                         Self::signal_watcher_boot(&watcher, Ok(()));
                         break offset;
                     }
@@ -1957,17 +1984,12 @@ impl CloudCoordinator {
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let mid = self.ctx.machine_id.clone();
+        let scan_link = Arc::clone(&link);
         let Ok(Ok(pending_sessions)) = tokio::task::spawn_blocking(move || {
             let list = sync_port.list_machine_sessions_needing_dispatch(&ws, &mid)?;
             Ok::<_, PortError>(
                 list.into_iter()
-                    .filter(|info| Self::session_needs_owner_sync(&*sync_port, &ws, info))
-                    .map(|info| {
-                        (
-                            info.session_id,
-                            info.history_backend.as_deref() == Some("roost"),
-                        )
-                    })
+                    .filter_map(|info| Self::owner_sync_demand(&*sync_port, &ws, &scan_link, info))
                     .collect::<Vec<_>>(),
             )
         })
@@ -1979,7 +2001,16 @@ impl CloudCoordinator {
 
         let mut pending_ids = BTreeSet::new();
         let mut roost_pending_ids = BTreeSet::new();
-        for (sid, is_roost) in pending_sessions {
+        for (sid, is_roost, probe) in pending_sessions {
+            if let Some(stamp) = probe {
+                self.request_session_watcher(
+                    Arc::clone(&link),
+                    &snap.gateway_base_url,
+                    sid,
+                    SessionWatcherDemand::QueueProbe(stamp),
+                );
+                continue;
+            }
             pending_ids.insert(sid.clone());
             if is_roost {
                 roost_pending_ids.insert(sid.clone());

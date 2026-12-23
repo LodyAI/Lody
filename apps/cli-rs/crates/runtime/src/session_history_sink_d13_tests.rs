@@ -90,6 +90,15 @@ mod cases {
 
         // 1. Pre-existing legacy Meta cfg-alternate survives first control_machine_agents save("cfg-parity-v2") + reopen.
         let hub = open().await;
+        // The first Machine Flock sync has completed.
+        lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+            &*hub,
+            &ws,
+            &lody_ports::DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+            },
+        )
+        .expect("mark first sync");
         hub.flock_put_batch(
             &ws,
             &DataPlaneRoom::Meta,
@@ -463,6 +472,14 @@ mod cases {
         .expect_err("pendingReview config must not launch");
         assert_eq!(review_err.code(), ErrorCode::NotFound);
 
+        lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+            &*ts_hub,
+            &ws,
+            &DataPlaneRoom::FlockDoc {
+                flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+            },
+        )
+        .expect("mark first sync");
         // Calling `list` completes migration -> migrated:true, preserving awaiting/approved/operations/pendingReview.
         let list_res = ts_hub
             .control_machine_agents(&ws, json!({ "action": "list" }))

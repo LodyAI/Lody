@@ -544,8 +544,9 @@ impl CloudCoordinator {
                 }
             }
             Err(err) => {
-                Err::<(), _>(err).log_warn_if_err("cloud_bridge.upsert_machine_registration");
-                Ok(InitialRegistrationVerdict::Registered)
+                // A failed encrypted bootstrap has no plaintext canUse fallback.
+                self.record_registration_failure(workspace_id, &err, true);
+                Err(err)
             }
         }
     }
@@ -630,7 +631,11 @@ impl CloudCoordinator {
             .notify_room_updated(workspace_id, DataPlaneRoom::Meta);
 
         let should_spawn = self.registration.reserve_spawned_tasks(link.link_id);
-        if should_spawn {
+        // The ephemeral machine monitor speaks only the plaintext meta protocol.
+        // Encrypted hosts publish their own authenticated presence below.
+        if should_spawn
+            && self.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Plaintext
+        {
             let refresher: Arc<dyn WorkspaceTokenRefresher> =
                 Arc::clone(self) as Arc<dyn WorkspaceTokenRefresher>;
             self.monitor

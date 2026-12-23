@@ -782,3 +782,40 @@ impl CloudCoordinator {
 #[cfg(test)]
 #[path = "remote_dispatch_tests.rs"]
 mod tests;
+
+impl CloudCoordinator {
+    /// An idle owner can have an empty local queue even after a phone has
+    /// uploaded a new draft. Pull the control document once for each unseen
+    /// marker. Only the normal dispatch path can promote a validated draft.
+    pub(super) fn owner_sync_demand(
+        sync: &dyn lody_ports::DataPlaneSyncPort,
+        ws: &WorkspaceId,
+        link: &WorkspaceCloudLink,
+        info: lody_ports::LoroMetaSessionInfo,
+    ) -> Option<(String, bool, Option<u64>)> {
+        if info.is_deleted || info.is_archived {
+            return None;
+        }
+        let roost = info.history_backend.as_deref() == Some("roost");
+        if Self::session_needs_owner_sync(sync, ws, &info) {
+            return Some((info.session_id, roost, None));
+        }
+        let stamp = info.message_queue_updated_at?;
+        if !roost || link.queue_bootstraps.read().get(&info.session_id) == Some(&stamp) {
+            return None;
+        }
+        Some((info.session_id, roost, Some(stamp)))
+    }
+}
+
+impl super::SessionWatcherState {
+    pub(super) fn retain_transient(&self, now: u64, retain_ms: u64, follow: bool) {
+        if follow {
+            self.sse_after_boot.store(true, Ordering::SeqCst);
+        }
+        let deadline = now.saturating_add(retain_ms.max(1));
+        let mut until = self.transient_until_mono_ms.lock();
+        *until = Some(until.map_or(deadline, |prev| prev.max(deadline)));
+        self.transient_wake.notify_one();
+    }
+}

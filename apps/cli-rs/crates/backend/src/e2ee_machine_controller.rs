@@ -950,7 +950,7 @@ impl E2eeMachineLifecycleController {
                     ));
                 }
                 if let Some(existing) = rec.prepared_sessions.get(&req.pairing_session_id) {
-                    if !prepare_contexts_match(&existing.prepare_request, &req) {
+                    if !pairing::prepare_contexts_match(&existing.prepare_request, &req) {
                         return Err(PortError::new(
                             PortErrorKind::Conflict,
                             "e2ee_pairing_conflict",
@@ -2626,6 +2626,14 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         )
     }
 
+    async fn verify_machine_registration(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        self.verify_paired_machine(workspace_id, machine_id).await
+    }
+
     async fn fetch_e2ee_content_streams_token(
         &self,
         workspace_id: &str,
@@ -2833,19 +2841,6 @@ fn generate_prepare_material(
         &profile,
     )?;
     Ok((secrets, device_credential, credential_hash, response))
-}
-
-fn prepare_contexts_match(a: &LocalE2eePrepareRequestV2, b: &LocalE2eePrepareRequestV2) -> bool {
-    a.machine_id == b.machine_id
-        && a.account_id == b.account_id
-        && a.workspace_id == b.workspace_id
-        && a.genesis_hash == b.genesis_hash
-        && a.approver_device_id == b.approver_device_id
-        && a.approver_signing_public_key == b.approver_signing_public_key
-        && a.checkpoint_position == b.checkpoint_position
-        && a.checkpoint_hash == b.checkpoint_hash
-        && a.membership_id == b.membership_id
-        && a.pairing_session_id == b.pairing_session_id
 }
 
 async fn fetch_and_verify_ledger_for_join(

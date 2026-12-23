@@ -23,6 +23,10 @@ v2：封存只带不含流名的内容哈希，没有签名；写入者是一个
   接收 `{ ownerId }`，身份加载函数只返回推导后的 ID；Rust 字段命名为 `owner_b64`。
 - **下载进度跟随线上格式记录版本。** 使用旧 SDK 的 TypeScript 宿主会丢弃 v2 帧，游标却继续前进。
   `ROOST_STREAM_PROGRESS_VERSION` 让升级后的宿主忽略这份进度，把每个流重新下载一次。
+  [恢复过程](../../../../packages/shared/src/roost-download-state.ts)从头向后读：如果从末尾接入，被跳过的轮次会
+  缺在已缓存的历史中间。进度逐页保存，崩溃后可以接着下载。旧游标能证明流存在过时，404 仍是错误。
+  Rust daemon 在明文工作区使用自己的游标，改为
+  [更换它的键](../../../../apps/cli-rs/crates/backend/src/roost_transport.rs)。
 
 ## 备选方案
 
@@ -45,8 +49,10 @@ v2：封存只带不含流名的内容哈希，没有签名；写入者是一个
   [桌面写入者测试](../../../../packages/shared/tests/native-roost-session.test.ts)：加载结果是推导出的公钥，
   绝不是存储的 seed。
 - [daemon 同步](../../../../apps/cli/src/session/roost-streams-sync.test.ts)、
-  [远端读取](../../../../apps/cli/src/session/roost-remote-read-sync.test.ts)和
-  [网页副本](../../../../packages/components/tests/roost-history-replica.test.ts)会重新下载被跳过的历史。
+  [远端读取](../../../../apps/cli/src/session/roost-remote-read-sync.test.ts)、
+  [网页副本](../../../../packages/components/tests/roost-history-replica.test.ts)和
+  [Rust daemon](../../../../apps/cli-rs/crates/backend/tests/assumptions/roost_transport/wire_v2_upgrade.rs)
+  会重新下载被跳过的历史。
 - [Rust daemon 测试](../../../../apps/cli-rs/crates/engine/tests/support/roost_tests.rs)：机器的写入者 ID 等于
   独立算出的 v1 公钥。
 
