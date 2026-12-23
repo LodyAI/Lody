@@ -404,6 +404,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "acpProtocolAuthentication": 2,
         "acpAuthenticationMethodSelection": 1,
         "machineAgentConfig": 1,
+        "memoryProviders": 4,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
         "sorbetCredentials": 2,

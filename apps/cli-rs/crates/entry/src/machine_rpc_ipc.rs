@@ -408,6 +408,19 @@ async fn dispatch_local_machine_rpc_payload(
             )
             .await
         }
+        "machine/memory" => {
+            let service = Arc::clone(&st.service);
+            let params_owned = params.clone();
+            match tokio::task::spawn_blocking(move || {
+                service.memory_provider_rpc(&caller, &workspace_id, false, &params_owned)
+            })
+            .await
+            {
+                Ok(Ok(val)) => rpc_ok(val),
+                Ok(Err(err)) => rpc_port_err(&err),
+                Err(err) => rpc_port_err(&PortError::new(PortErrorKind::Internal, err.to_string())),
+            }
+        }
         "machine/status"
         | "session/live-status"
         | "session/dispatch-turn"

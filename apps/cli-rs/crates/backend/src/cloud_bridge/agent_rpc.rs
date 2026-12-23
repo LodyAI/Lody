@@ -72,6 +72,7 @@ fn is_safe_machine_rpc_method(method: &str) -> bool {
             | "project/probe-local-member"
             | "machine/pi-extensions"
             | "session/live-status"
+            | "machine/memory"
             | "machine/provider-rate-limits-refresh"
             | "file/list-dir"
             | "file/preview"

@@ -223,20 +223,22 @@ impl LoroSessionRunner {
         let sid = session_id.to_string();
         let tid = turn_id.to_string();
         tokio::task::spawn_blocking(move || {
+            let find_in = |entries: Vec<serde_json::Value>| {
+                entries.into_iter().rev().find_map(|entry| {
+                    let matches_id = entry
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|id| id == tid);
+                    matches_id
+                        .then(|| entry.get("inputConfig").cloned())
+                        .flatten()
+                })
+            };
             let raw_input_config = dp
                 .read_loro_session_history_entries(&ws, &sid)
                 .ok()
-                .and_then(|entries| {
-                    entries.into_iter().rev().find_map(|entry| {
-                        let matches_id = entry
-                            .get("id")
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|id| id == tid);
-                        matches_id
-                            .then(|| entry.get("inputConfig").cloned())
-                            .flatten()
-                    })
-                });
+                .and_then(find_in)
+                .or_else(|| dp.roost_read_raw_entries(&ws, &sid).ok().and_then(find_in));
             let meta_fields = dp.read_session_meta_fields_map(&ws, &sid).ok().flatten();
             (raw_input_config, meta_fields)
         })

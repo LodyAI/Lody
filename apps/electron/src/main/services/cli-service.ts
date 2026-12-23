@@ -1264,6 +1264,20 @@ function buildSystemProxyProbeUrls(): string[] {
   return [...urls]
 }
 
+/** This process's environment plus the login shell's and the system proxy, for lody-app-server. */
+export async function resolveUserProcessEnv(): Promise<NodeJS.ProcessEnv> {
+  const [shellEnv, proxyEnv] = await Promise.all([
+    getUserShellEnvCachedLegacy().catch((error: unknown) => {
+      getDesktopLog().warn('app-server', `login-shell env failed: ${formatUnknownError(error)}`)
+      return null
+    }),
+    hasProxyEnv(process.env) ? {} : resolveSystemProxyEnvCached(buildSystemProxyProbeUrls())
+  ])
+  const env = { ...process.env, ...shellEnv }
+  applyProxyEnvFallback(env, proxyEnv)
+  return env
+}
+
 function readElectronSettings(): Record<string, unknown> {
   try {
     if (!fs.existsSync(ELECTRON_SETTINGS_PATH)) {
