@@ -803,7 +803,9 @@ pub(crate) fn translate_running_acp_event(
                 config_options: Value::Array(config_options),
             });
         }
-        AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {}
+        AcpInboundEvent::GoalUpdated { .. }
+        | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -1288,6 +1290,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }

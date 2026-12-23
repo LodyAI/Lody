@@ -1020,6 +1020,13 @@ fn run_stdout_reader_with_limit<R: BufRead>(
 
         match normalized_method {
             "session/update" => handle_session_update(rpc, &params),
+            "lody/rate_limits/update" => {
+                let rate_limits = crate::rate_limits::extract_rate_limits_array(&params);
+                if !rate_limits.is_empty() {
+                    rpc.sink
+                        .on_acp_event(AcpInboundEvent::RateLimitsUpdated { rate_limits });
+                }
+            }
             "lody/session/activity_update" => {
                 let maybe_activity = {
                     let st = rpc.state.lock();

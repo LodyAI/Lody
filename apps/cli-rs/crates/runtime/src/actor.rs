@@ -430,9 +430,9 @@ impl AcpEventSink for ActorAcpSink {
                     config_options: Value::Array(config_options),
                 })
             }
-            AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {
-                None
-            }
+            AcpInboundEvent::GoalUpdated { .. }
+            | AcpInboundEvent::SessionTitleUpdated { .. }
+            | AcpInboundEvent::RateLimitsUpdated { .. } => None,
             AcpInboundEvent::PromptFinished { .. } => {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
                 Some(KernelEvent::AgentPromptFinished { generation })

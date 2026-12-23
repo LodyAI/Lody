@@ -1686,6 +1686,12 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };

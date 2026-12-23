@@ -7,9 +7,137 @@
 
 use crate::{DaemonRuntime, parse_agent_config_record};
 use lody_ports::{
-    DataPlaneRoom, PortError, PortErrorKind, PortResult, VerifiedPrincipal, WorkspaceId,
+    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult,
+    VerifiedPrincipal, WorkspaceId,
 };
+use parking_lot::Mutex;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+pub(crate) type ProviderQuotaRevisions = Arc<Mutex<BTreeMap<(WorkspaceId, String), u64>>>;
+
+const BUILTIN_RATE_LIMIT_CLI_TYPES: &[&str] = &[
+    "claude",
+    "codex",
+    "antigravity",
+    "deepseek-harness",
+    "grok",
+    "pi",
+    "kimi",
+    "devin",
+    "bub",
+    "dimcode",
+    "minimax",
+];
+
+fn write_rate_limits_if_changed(
+    dp: &dyn DataPlaneSyncPort,
+    push_sink: Option<&Arc<dyn DataPlanePushSink>>,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    config_id: Option<&str>,
+    agent_type: &str,
+    limits: &[Value],
+) -> PortResult<bool> {
+    if limits.is_empty() {
+        return Ok(false);
+    }
+    let config_id = config_id.map(str::trim).filter(|s| !s.is_empty());
+    if config_id.is_none() && !BUILTIN_RATE_LIMIT_CLI_TYPES.contains(&agent_type) {
+        return Ok(false);
+    }
+    let machine_flock = DataPlaneRoom::FlockDoc {
+        flock_doc_id: format!("{}:mf:{machine_id}", workspace_id.0),
+    };
+    let mut changed_rows: Vec<(Vec<String>, &Value)> = Vec::new();
+    for limit in limits {
+        if !limit.is_object() {
+            continue;
+        }
+        let limit_id = limit
+            .get("limitId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(agent_type);
+        let key: Vec<String> = match config_id {
+            Some(cid) => vec![
+                "rateLimit".to_string(),
+                cid.to_string(),
+                agent_type.to_string(),
+                limit_id.to_string(),
+            ],
+            None => vec![
+                "rateLimit".to_string(),
+                agent_type.to_string(),
+                limit_id.to_string(),
+            ],
+        };
+        let key_refs: Vec<&str> = key.iter().map(String::as_str).collect();
+        let existing = dp
+            .flock_get_value(workspace_id, &machine_flock, &key_refs)
+            .ok()
+            .flatten();
+        if existing.as_ref() == Some(limit) {
+            continue;
+        }
+        changed_rows.push((key, limit));
+    }
+    if changed_rows.is_empty() {
+        return Ok(false);
+    }
+    let key_slices: Vec<Vec<&str>> = changed_rows
+        .iter()
+        .map(|(k, _)| k.iter().map(String::as_str).collect())
+        .collect();
+    let batch: Vec<(&[&str], &Value)> = key_slices
+        .iter()
+        .zip(changed_rows.iter())
+        .map(|(k, (_, v))| (&k[..], *v))
+        .collect();
+    dp.flock_put_batch(workspace_id, &machine_flock, &batch)?;
+    if let Some(sink) = push_sink {
+        sink.notify_room_updated(&workspace_id.0, machine_flock);
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn persist_live_rate_limits_update(
+    dp: &dyn DataPlaneSyncPort,
+    push_sink: Option<&Arc<dyn DataPlanePushSink>>,
+    revisions: &ProviderQuotaRevisions,
+    workspace_id: &WorkspaceId,
+    machine_id: &str,
+    config_id: Option<&str>,
+    agent_type: &str,
+    limits: &[Value],
+) {
+    if limits.is_empty() {
+        return;
+    }
+    if let Some(cid) = config_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut g = revisions.lock();
+        let entry = g
+            .entry((workspace_id.clone(), cid.to_string()))
+            .or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    if write_rate_limits_if_changed(
+        dp,
+        push_sink,
+        workspace_id,
+        machine_id,
+        config_id,
+        agent_type,
+        limits,
+    )
+    .is_err()
+    {
+        // Best-effort live quota persistence; never interrupt a running session.
+    }
+}
 
 const COMMON_ACCOUNT_ENV: &[&str] = &[
     "HOME",
@@ -187,51 +315,49 @@ impl DaemonRuntime {
                     .and_then(Value::as_bool)
             })
             == Some(true);
-        let is_builtin_antigravity = cfg.cli_type == "builtin" && cfg.agent_type == "antigravity";
-        if !cap_queryable && !is_builtin_antigravity {
+        let is_antigravity_quota = (cfg.cli_type == "builtin" && cfg.agent_type == "antigravity")
+            || (cfg.cli_type == "registry" && cfg.agent_type == "antigravity-acp");
+        if !cap_queryable && !is_antigravity_quota {
             return Ok(false);
         }
+        let rev_key = (workspace_id.clone(), config_id.to_string());
+        let revision = self
+            .provider_quota_updates
+            .lock()
+            .get(&rev_key)
+            .copied()
+            .unwrap_or(0);
         let before_fingerprint = serde_json::to_string(&raw).unwrap_or_default();
         let limits = match self.deps.artifacts.query_acp_rate_limits(&cfg) {
             Ok(limits) if !limits.is_empty() => limits,
             Ok(_) | Err(_) => return Ok(false),
         };
-        // Re-check that the provider config did not change while the quota query ran.
+        // Re-check that the provider config did not change and no newer live push landed.
         let latest = dp
             .read_agent_config(workspace_id, &self.deps.machine_id.0, config_id)?
             .and_then(|v| serde_json::to_string(&v).ok());
         if latest.as_deref() != Some(before_fingerprint.as_str()) {
             return Ok(false);
         }
-        let mut key_vecs: Vec<[String; 4]> = Vec::with_capacity(limits.len());
-        for limit in &limits {
-            let limit_id = limit
-                .get("limitId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cfg.agent_type.as_str())
-                .to_string();
-            key_vecs.push([
-                "rateLimit".to_string(),
-                config_id.to_string(),
-                cfg.agent_type.clone(),
-                limit_id,
-            ]);
+        let current_revision = self
+            .provider_quota_updates
+            .lock()
+            .get(&rev_key)
+            .copied()
+            .unwrap_or(0);
+        if current_revision != revision {
+            return Ok(false);
         }
-        let key_refs: Vec<[&str; 4]> = key_vecs
-            .iter()
-            .map(|k| [k[0].as_str(), k[1].as_str(), k[2].as_str(), k[3].as_str()])
-            .collect();
-        let batch: Vec<(&[&str], &Value)> = key_refs
-            .iter()
-            .zip(limits.iter())
-            .map(|(k, v)| (&k[..], v))
-            .collect();
-        dp.flock_put_batch(workspace_id, &machine_flock, &batch)?;
-        if let Some(sink) = self.push_sink_slot.read().clone() {
-            sink.notify_room_updated(&workspace_id.0, machine_flock);
-        }
+        let push_sink = self.push_sink_slot.read().clone();
+        let _changed = write_rate_limits_if_changed(
+            dp.as_ref(),
+            push_sink.as_ref(),
+            workspace_id,
+            &self.deps.machine_id.0,
+            Some(config_id),
+            &cfg.agent_type,
+            &limits,
+        )?;
         Ok(true)
     }
 }
@@ -295,6 +421,7 @@ mod tests {
         struct FakeDataPlane {
             configs: Mutex<BTreeMap<String, Value>>,
             flock: Mutex<BTreeMap<Vec<String>, Value>>,
+            put_batch_calls: Mutex<usize>,
         }
         impl DataPlaneSyncPort for FakeDataPlane {
             fn export_room_delta(
@@ -336,6 +463,7 @@ mod tests {
                 _: &DataPlaneRoom,
                 entries: &[(&[&str], &Value)],
             ) -> PortResult<()> {
+                *self.put_batch_calls.lock() += 1;
                 let mut g = self.flock.lock();
                 for (k, v) in entries {
                     let owned: Vec<String> = k.iter().map(|s| (*s).to_string()).collect();
@@ -383,10 +511,11 @@ mod tests {
                     if let Some(rx) = self.slow_release.lock().take() {
                         let _released = rx.recv_timeout(std::time::Duration::from_secs(5));
                     }
-                    return Err(PortError::new(
-                        PortErrorKind::Timeout,
-                        "slow provider timeout",
-                    ));
+                    return Ok(vec![json!({
+                        "limitId": "primary",
+                        "scope": { "providerId": "custom" },
+                        "windows": [{ "usedPercent": 11, "windowDurationSeconds": 18000, "resetsAtEpochSeconds": 1800000000 }]
+                    })]);
                 }
                 if *self.fail_fast.lock() {
                     return Err(PortError::new(
@@ -474,6 +603,7 @@ mod tests {
                     json!({ "rateLimits": { "version": 1, "query": true } }),
                 ),
             ])),
+            put_batch_calls: Mutex::new(0),
         });
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -551,6 +681,41 @@ mod tests {
             .cloned()
             .expect("rateLimit written to machine flock");
         assert_eq!(stored["windows"][0]["usedPercent"], 42);
+        assert_eq!(*dp.put_batch_calls.lock(), 1);
+
+        // Repeating the identical quota must NOT write redundant rows into synced state.
+        assert!(
+            rt.refresh_provider_rate_limits_impl(&caller, &ws, "cfg-fast")
+                .expect("unchanged refresh succeeds")
+        );
+        assert_eq!(*dp.put_batch_calls.lock(), 1);
+
+        // A live push arriving while cfg-slow's manual query is in flight must NOT be overwritten.
+        let pushed_slow = json!({
+            "limitId": "primary",
+            "scope": { "providerId": "custom" },
+            "windows": [{ "usedPercent": 88, "windowDurationSeconds": 18000, "resetsAtEpochSeconds": 1800000000 }]
+        });
+        persist_live_rate_limits_update(
+            dp.as_ref(),
+            None,
+            &rt.provider_quota_updates,
+            &ws,
+            "m-rl",
+            Some("cfg-slow"),
+            "custom",
+            std::slice::from_ref(&pushed_slow),
+        );
+        let slow_key = vec![
+            "rateLimit".to_string(),
+            "cfg-slow".to_string(),
+            "custom".to_string(),
+            "primary".to_string(),
+        ];
+        assert_eq!(
+            dp.flock.lock().get(&slow_key).expect("pushed slow")["windows"][0]["usedPercent"],
+            88
+        );
 
         // Failing refresh preserves previously cached quota.
         *artifacts.fail_fast.lock() = true;
@@ -563,7 +728,12 @@ mod tests {
             42
         );
 
+        // Release cfg-slow's stale manual query (which returns 11%) -> must NOT overwrite 88%.
         let _released = release_tx.send(());
         assert!(!slow_thread.join().expect("slow join"));
+        assert_eq!(
+            dp.flock.lock().get(&slow_key).expect("live push preserved")["windows"][0]["usedPercent"],
+            88
+        );
     }
 }

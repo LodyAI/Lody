@@ -324,6 +324,25 @@ impl LoroSessionRunner {
                 );
                 true
             }
+            AcpInboundEvent::RateLimitsUpdated { rate_limits } => {
+                let push_sink = self.push_sink.read().clone();
+                if let Ok(Some(meta)) = self
+                    .data_plane
+                    .read_session_meta_entry(workspace_id, session_id)
+                {
+                    crate::rate_limits::persist_live_rate_limits_update(
+                        self.data_plane.as_ref(),
+                        push_sink.as_ref(),
+                        &self.provider_quota_updates,
+                        workspace_id,
+                        &self.deps.machine_id.0,
+                        meta.agent_config_id.as_deref(),
+                        &meta.agent_type,
+                        rate_limits,
+                    );
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -338,6 +357,13 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_archived_sessions(&self, tombstones: ArchiveTombstoneMap) {
         *self.archived_sessions.write() = Some(tombstones);
+    }
+
+    pub(crate) fn set_provider_quota_updates(
+        &mut self,
+        revisions: crate::rate_limits::ProviderQuotaRevisions,
+    ) {
+        self.provider_quota_updates = revisions;
     }
 
     pub(crate) fn known_workspace_ids(&self) -> Vec<String> {

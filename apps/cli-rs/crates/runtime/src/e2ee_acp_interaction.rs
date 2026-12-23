@@ -25,6 +25,7 @@ const MAX_SESSIONS: usize = 32;
 const MAX_PROGRESS_ITEMS: usize = 32;
 const MAX_PROGRESS_BYTES: usize = 256 * 1024;
 const MAX_CONTENT_BYTES: usize = 64 * 1024;
+const MAX_MERGED_OUTPUT_CHARS: usize = 8192;
 const MAX_SEALED_RESPONSE_CHARS: usize = 128 * 1024;
 const SESSION_LIFETIME_MS: u64 = 300_000;
 
@@ -55,6 +56,53 @@ struct ProgressItem {
     cursor: u64,
     value: Value,
     bytes: usize,
+    pinned: bool,
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        text.to_string()
+    } else {
+        text.chars().skip(total - max_chars).collect()
+    }
+}
+
+fn try_merge_progress(prior: &Value, current: &Value) -> Option<Value> {
+    let (Some(p), Some(c)) = (prior.as_object(), current.as_object()) else {
+        return None;
+    };
+    let same_runtime_download = c.get("status").and_then(Value::as_str) == Some("runtime-download")
+        && p.get("status") == c.get("status")
+        && p.get("runtimeName") == c.get("runtimeName")
+        && p.get("runtimePhase") == c.get("runtimePhase");
+    let same_binary_progress = c.get("type").and_then(Value::as_str)
+        == Some("machine/acp-binary-progress")
+        && p.get("type") == c.get("type")
+        && p.get("status") == c.get("status")
+        && p.get("agentType") == c.get("agentType");
+    if same_runtime_download || same_binary_progress {
+        return Some(current.clone());
+    }
+    if c.get("status").and_then(Value::as_str) == Some("output")
+        && p.get("status").and_then(Value::as_str) == Some("output")
+        && p.get("stream") == c.get("stream")
+        && let (Some(p_out), Some(c_out)) = (
+            p.get("output").and_then(Value::as_str),
+            c.get("output").and_then(Value::as_str),
+        )
+    {
+        let mut combined = String::with_capacity(p_out.len() + c_out.len());
+        combined.push_str(p_out);
+        combined.push_str(c_out);
+        let mut merged = c.clone();
+        merged.insert(
+            "output".to_string(),
+            Value::String(tail_chars(&combined, MAX_MERGED_OUTPUT_CHARS)),
+        );
+        return Some(Value::Object(merged));
+    }
+    None
 }
 
 struct InteractionSession {
@@ -287,27 +335,81 @@ impl E2eeAcpInteractionStore {
                 let session_bg = Arc::clone(&session);
                 std::thread::spawn(move || {
                     let on_progress_val = |val: Value| {
-                        let mut g = session_bg.lock();
-                        g.ensure_live();
-                        if g.state != SessionState::Running {
-                            return;
+                        let overflow_cancel = {
+                            let mut g = session_bg.lock();
+                            g.ensure_live();
+                            if g.state != SessionState::Running {
+                                return;
+                            }
+                            let bytes =
+                                serde_json::to_vec(&val).map_or(MAX_CONTENT_BYTES + 1, |b| b.len());
+                            if bytes > MAX_CONTENT_BYTES {
+                                let queued = std::mem::take(&mut g.progress);
+                                let queued_bytes = g.progress_bytes;
+                                g.stop(SessionState::Cancelled);
+                                g.progress = queued;
+                                g.progress_bytes = queued_bytes;
+                                true
+                            } else {
+                                let total_bytes = g.progress_bytes;
+                                let merged_update = g.progress.back_mut().and_then(|prev| {
+                                    if prev.pinned {
+                                        return None;
+                                    }
+                                    let merged = try_merge_progress(&prev.value, &val)?;
+                                    let encoded = serde_json::to_vec(&merged).ok()?;
+                                    if encoded.len() > MAX_CONTENT_BYTES {
+                                        return None;
+                                    }
+                                    let next_total = total_bytes
+                                        .saturating_sub(prev.bytes)
+                                        .saturating_add(encoded.len());
+                                    if next_total > MAX_PROGRESS_BYTES {
+                                        return None;
+                                    }
+                                    prev.value = merged;
+                                    prev.bytes = encoded.len();
+                                    Some(next_total)
+                                });
+                                if let Some(next_total) = merged_update {
+                                    g.progress_bytes = next_total;
+                                    return;
+                                }
+                                if g.progress.len() >= MAX_PROGRESS_ITEMS
+                                    || g.progress_bytes.saturating_add(bytes) > MAX_PROGRESS_BYTES
+                                {
+                                    let queued = std::mem::take(&mut g.progress);
+                                    let queued_bytes = g.progress_bytes;
+                                    g.stop(SessionState::Cancelled);
+                                    g.progress = queued;
+                                    g.progress_bytes = queued_bytes;
+                                    true
+                                } else {
+                                    let cursor = g.next_cursor;
+                                    g.next_cursor += 1;
+                                    g.progress_bytes += bytes;
+                                    g.progress.push_back(ProgressItem {
+                                        cursor,
+                                        value: val,
+                                        bytes,
+                                        pinned: false,
+                                    });
+                                    false
+                                }
+                            }
+                        };
+                        if overflow_cancel && kind == "authenticate" {
+                            let cancel_req = AcpAuthenticateRequest {
+                                workspace_id: ws.clone(),
+                                request_id: req_id.clone(),
+                                action: AcpAuthenticateAction::Cancel {
+                                    authentication_request_id: req_id.clone(),
+                                },
+                            };
+                            if svc.authenticate_acp(&caller, &cancel_req, &|_| {}).is_err() {
+                                // Best-effort cancellation on progress queue overflow.
+                            }
                         }
-                        let bytes =
-                            serde_json::to_vec(&val).map_or(MAX_CONTENT_BYTES + 1, |b| b.len());
-                        if bytes > MAX_CONTENT_BYTES
-                            || g.progress.len() >= MAX_PROGRESS_ITEMS
-                            || g.progress_bytes + bytes > MAX_PROGRESS_BYTES
-                        {
-                            return;
-                        }
-                        let cursor = g.next_cursor;
-                        g.next_cursor += 1;
-                        g.progress_bytes += bytes;
-                        g.progress.push_back(ProgressItem {
-                            cursor,
-                            value: val,
-                            bytes,
-                        });
                     };
 
                     let final_response = if kind == "probe" {
@@ -566,7 +668,10 @@ impl E2eeAcpInteractionStore {
     ) -> PortResult<Value> {
         let mut g = session.lock();
         g.ensure_live();
-        let next_progress = g.progress.front().map(|p| (p.cursor, p.value.clone()));
+        let next_progress = g.progress.front_mut().map(|p| {
+            p.pinned = true;
+            (p.cursor, p.value.clone())
+        });
         let effective_state = if next_progress.is_some() {
             SessionState::Running
         } else {
@@ -790,4 +895,69 @@ fn format_auth_response(machine_id: &str, out: &AcpAuthenticateOutcome) -> Value
         resp["error"] = json!(err);
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_coalescing_merges_same_stream_output_and_replaces_downloads() {
+        let first = json!({
+            "type": "machine/acp-authentication-progress",
+            "status": "output",
+            "stream": "stdout",
+            "output": "a".repeat(6000),
+        });
+        let second = json!({
+            "type": "machine/acp-authentication-progress",
+            "status": "output",
+            "stream": "stdout",
+            "output": "b".repeat(4000),
+        });
+        let merged = try_merge_progress(&first, &second).expect("same-stream output merges");
+        let merged_out = merged["output"].as_str().unwrap();
+        assert_eq!(merged_out.chars().count(), MAX_MERGED_OUTPUT_CHARS);
+        assert!(merged_out.ends_with(&"b".repeat(4000)));
+
+        let stderr_item = json!({
+            "type": "machine/acp-authentication-progress",
+            "status": "output",
+            "stream": "stderr",
+            "output": "warn",
+        });
+        assert!(try_merge_progress(&first, &stderr_item).is_none());
+
+        let dl1 = json!({
+            "type": "machine/acp-authentication-progress",
+            "status": "runtime-download",
+            "runtimeName": "codex",
+            "runtimePhase": "downloading",
+            "runtimePercent": 20.0,
+        });
+        let dl2 = json!({
+            "type": "machine/acp-authentication-progress",
+            "status": "runtime-download",
+            "runtimeName": "codex",
+            "runtimePhase": "downloading",
+            "runtimePercent": 80.0,
+        });
+        let merged_dl = try_merge_progress(&dl1, &dl2).expect("runtime-download replaces");
+        assert_eq!(merged_dl["runtimePercent"], 80.0);
+
+        let bin1 = json!({
+            "type": "machine/acp-binary-progress",
+            "agentType": "claude",
+            "status": "downloading",
+            "percent": 10.0,
+        });
+        let bin2 = json!({
+            "type": "machine/acp-binary-progress",
+            "agentType": "claude",
+            "status": "downloading",
+            "percent": 90.0,
+        });
+        let merged_bin = try_merge_progress(&bin1, &bin2).expect("binary-progress replaces");
+        assert_eq!(merged_bin["percent"], 90.0);
+    }
 }

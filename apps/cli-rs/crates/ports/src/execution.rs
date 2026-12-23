@@ -650,6 +650,9 @@ pub enum AcpInboundEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source: Option<String>,
     },
+    RateLimitsUpdated {
+        rate_limits: Vec<Value>,
+    },
     PromptFinished {
         stop_reason: String,
     },
