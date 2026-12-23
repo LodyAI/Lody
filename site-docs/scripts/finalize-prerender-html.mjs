@@ -241,6 +241,7 @@ export function retiredDocRedirects(locales = SITE_LOCALES) {
       const prefix = localePrefix(locale);
       return RETIRED_DOC_SLUG_REDIRECTS.flatMap(([from, to]) => [
         `${prefix}/docs/${from} ${prefix}/docs/${to}/ 301\n`,
+        `${prefix}/docs/${from}/ ${prefix}/docs/${to}/ 301\n`,
         `${prefix}/docs/${from}.html ${prefix}/docs/${to}/ 301\n`,
       ]);
     })
