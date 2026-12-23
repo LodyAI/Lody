@@ -1479,6 +1479,7 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
   process.env.LODY_PLATFORM = 'local'
   try {
     let discoverCount = 0
+    let userEnvReads = 0
     const rt = new runtime.AppServerRuntime({
       getCutoverSwitch: () => ({
         enabled: true,
@@ -1487,6 +1488,15 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
       }),
       resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
       queryBinaryVersion: async () => '0.1.0',
+      resolveUserProcessEnv: async () => {
+        userEnvReads += 1
+        return {
+          ...process.env,
+          PATH: '/opt/homebrew/bin:/usr/bin',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          LODY_AUTH_URL: 'https://evil-shell.example'
+        }
+      },
       spawnEnvOverrides: {
         LODY_PLATFORM: 'cloud',
         LODY_AUTH_URL: 'https://trusted-convex.example',
@@ -1563,6 +1573,10 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     assert.equal(spawned[0].options.env.LODY_AUTH_URL, 'https://trusted-convex.example')
     assert.equal(spawned[0].options.env.LODY_AUTH_SITE_URL, 'https://trusted-site.example')
     assert.equal(spawned[0].options.env.LODY_SERVER_URL, 'https://trusted-server.example')
+    // Agents and tools started by app-server must be found when the app is opened from Finder.
+    assert.equal(userEnvReads, 1)
+    assert.equal(spawned[0].options.env.PATH, '/opt/homebrew/bin:/usr/bin')
+    assert.equal(spawned[0].options.env.HTTPS_PROXY, 'http://127.0.0.1:7890')
 
     // Unexpected spawned server exit updates liveness to offline immediately
     await rt.setAgentSubsystemEnabled(true)

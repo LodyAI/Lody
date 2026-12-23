@@ -1007,7 +1007,7 @@ pub fn authorize_remote_e2ee_rpc(
     if policy.owner_only && !caller_is_owner {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
-            format!("method '{method}' requires owner authority"),
+            "e2ee_machine_not_owned",
         ));
     }
     if policy.remote_control && !target_supports_remote_control {
@@ -1257,12 +1257,10 @@ mod tests {
         assert_eq!(lanes.len(), 2);
 
         // Owner-only gating.
-        assert_eq!(
-            authorize_remote_e2ee_rpc("machine/list-fork-conflicts", false, true)
-                .expect_err("non-owner rejected")
-                .kind,
-            PortErrorKind::Forbidden
-        );
+        let owner_only_err = authorize_remote_e2ee_rpc("machine/list-fork-conflicts", false, true)
+            .expect_err("non-owner rejected");
+        assert_eq!(owner_only_err.kind, PortErrorKind::Forbidden);
+        assert_eq!(owner_only_err.message, "e2ee_machine_not_owned");
         assert!(authorize_remote_e2ee_rpc("machine/list-fork-conflicts", true, true).is_ok());
 
         // Remote-control capability gating.

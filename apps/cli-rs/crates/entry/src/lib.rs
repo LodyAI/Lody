@@ -36,6 +36,7 @@ mod session_title_goal_ipc;
 mod socket_paths;
 mod startup_workspaces;
 pub mod terminal;
+mod today_assets_ipc;
 
 use clap::{Parser, Subcommand};
 pub use data_plane::{

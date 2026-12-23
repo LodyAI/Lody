@@ -85,6 +85,9 @@ pub mod keys {
     pub const GITLAB_ACCESS_TOKEN: &str = "GITLAB_ACCESS_TOKEN";
     pub const OAUTH_TOKEN: &str = "OAUTH_TOKEN";
     pub const GL_TOKEN: &str = "GL_TOKEN";
+    pub const NODEJS_ORG_MIRROR: &str = "NODEJS_ORG_MIRROR";
+    pub const NVM_NODEJS_ORG_MIRROR: &str = "NVM_NODEJS_ORG_MIRROR";
+    pub const NMEM_AGENT_ID: &str = "NMEM_AGENT_ID";
 }
 
 pub const DEFAULT_TONBO_HOLD_SOCKET: &str = "/run/tonbo-hold.sock";
@@ -286,6 +289,23 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
+}
+
+pub fn process_env_map() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+pub fn shell_path() -> Option<String> {
+    std::env::var(keys::SHELL).ok()
+}
+
+pub fn nodejs_mirror_urls() -> Vec<String> {
+    [keys::NODEJS_ORG_MIRROR, keys::NVM_NODEJS_ORG_MIRROR]
+        .into_iter()
+        .filter_map(|key| std::env::var(key).ok())
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| v.starts_with("https://") || v.starts_with("http://"))
+        .collect()
 }
 
 #[derive(Clone, PartialEq, Eq)]
