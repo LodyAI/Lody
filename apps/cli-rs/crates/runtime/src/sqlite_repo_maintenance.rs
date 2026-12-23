@@ -788,9 +788,12 @@ mod tests {
     fn purges_deleted_doc_roost_and_code_collab_flock_rooms_via_engine_and_respects_guards() {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;
-        use lody_engine::LoroEngineHub;
         use lody_engine::roost_transport::roost_session_room_key;
-        use lody_ports::{DataPlaneDelta, MachineId};
+        use lody_engine::{LoroEngineHub, RepoEngineClient};
+        use lody_ports::{
+            DataPlaneDelta, EnginePort, MachineId, SessionId, SessionMetaSnapshot,
+            SessionRunStatus, UserId,
+        };
         use serde_json::json;
         use std::collections::BTreeMap;
 
@@ -832,15 +835,21 @@ mod tests {
 
         for doc_id in [
             "session-del-tomb",
-            "session-del-soft",
-            "session-del-absent-e",
+            "session-del-via-writer",
+            "session-absent-e",
             "session-archived",
             "session-del-active",
             "machine-m1",
         ] {
             create_doc(&ws, doc_id);
         }
-        for sid in ["del-tomb", "del-soft", "archived", "del-active"] {
+        for sid in [
+            "del-tomb",
+            "del-via-writer",
+            "absent-e",
+            "archived",
+            "del-active",
+        ] {
             create_roost(sid);
         }
         for fid in [
@@ -858,13 +867,10 @@ mod tests {
             &ws,
             &DataPlaneRoom::Meta,
             &[
-                // Tombstoned (`e == false`).
+                // Explicit `e == false` tombstone.
                 (&["e", "session-del-tomb"], &json!(false)),
-                // Soft-deleted (`e == true`, `m.deleted == true`).
-                (&["e", "session-del-soft"], &json!(true)),
-                (&["m", "session-del-soft", "deleted"], &json!(true)),
-                // Deleted `e` with surviving `m` row (matches `write_session_meta_entry(..., exists: false)`).
-                (&["m", "session-del-absent-e", "machineId"], &json!("m1")),
+                // Absent `e` with surviving `m` row (e.g. partially synced Meta) -> NOT deleted.
+                (&["m", "session-absent-e", "machineId"], &json!("m1")),
                 // Archived but NOT deleted -> must stay untouched.
                 (&["e", "session-archived"], &json!(true)),
                 (&["m", "session-archived", "isArchived"], &json!(true)),
@@ -875,6 +881,46 @@ mod tests {
             ],
         )
         .unwrap();
+
+        // Deleting through `upsert_session_meta(deleted: true)` calls
+        // `write_session_meta_entry(..., exists: false)`, which must write `e = false`.
+        let repo_client = RepoEngineClient::new(Arc::clone(&hub));
+        repo_client
+            .upsert_session_meta(&SessionMetaSnapshot {
+                workspace_id: ws.clone(),
+                session_id: SessionId("del-via-writer".to_string()),
+                root_session_id: SessionId("del-via-writer".to_string()),
+                owner_machine_id: MachineId("m1".to_string()),
+                owner_user_id: UserId("u1".to_string()),
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+                deleted: true,
+            })
+            .unwrap();
+        assert_eq!(
+            dp.flock_get_value(&ws, &DataPlaneRoom::Meta, &["e", "session-del-via-writer"])
+                .unwrap(),
+            Some(json!(false)),
+            "write_session_meta_entry(exists: false) must write explicit false tombstone"
+        );
+        assert!(
+            !dp.is_meta_doc_deleted(&ws, "session-absent-e").unwrap(),
+            "absent e with existing m rows must not be treated as deleted"
+        );
+        assert!(dp.is_meta_doc_deleted(&ws, "session-del-tomb").unwrap());
+        assert!(
+            dp.is_meta_doc_deleted(&ws, "session-del-via-writer")
+                .unwrap()
+        );
 
         let db_path = tmp
             .path()
@@ -924,19 +970,19 @@ mod tests {
                 &|id| id == "session-del-active",
                 &cancel,
             ),
-            (2, 1, 1)
+            (1, 1, 1)
         );
 
         // Verify persistence across reopen (restart).
+        drop(repo_client);
         drop(hub);
         let reopened = LoroEngineHub::open_dir(tmp.path(), MachineId("m1".to_string())).unwrap();
         let remaining = list_stored_rooms_if_meta_present(&db_path).unwrap();
         for gone in [
             (ROOM_KIND_LORO_DOC, "session-del-tomb"),
-            (ROOM_KIND_LORO_DOC, "session-del-soft"),
-            (ROOM_KIND_LORO_DOC, "session-del-absent-e"),
+            (ROOM_KIND_LORO_DOC, "session-del-via-writer"),
             (ROOM_KIND_ROOST_STREAM, "session-del-tomb"),
-            (ROOM_KIND_ROOST_STREAM, "session-del-soft"),
+            (ROOM_KIND_ROOST_STREAM, "session-del-via-writer"),
             (ROOM_KIND_FLOCK, "ws-purge:fi:del-tomb"),
             (ROOM_KIND_FLOCK, "ws-purge:fis:del-tomb"),
         ] {
@@ -947,9 +993,11 @@ mod tests {
             );
         }
         for kept in [
+            (ROOM_KIND_LORO_DOC, "session-absent-e"),
             (ROOM_KIND_LORO_DOC, "session-archived"),
             (ROOM_KIND_LORO_DOC, "session-del-active"),
             (ROOM_KIND_LORO_DOC, "machine-m1"),
+            (ROOM_KIND_ROOST_STREAM, "session-absent-e"),
             (ROOM_KIND_ROOST_STREAM, "session-archived"),
             (ROOM_KIND_ROOST_STREAM, "session-del-active"),
             (ROOM_KIND_FLOCK, "ws-purge:fi:archived"),

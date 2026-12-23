@@ -1029,10 +1029,15 @@ async fn deleted_session_rooms_are_not_redownloaded_by_sync_or_watchers() {
         &["ws_del"],
         Arc::new(DeletedSessionSyncPort("session-del-1")),
     );
-    coord.bootstrap_workspace("ws_del").await;
-    let link = coord
-        .workspace_link_for("ws_del")
-        .expect("workspace link must exist");
+    let link = coord.get_or_create_workspace_link(
+        "ws_del",
+        TokenSnapshot {
+            token: SecretString::new("streams_tok_ws_del"),
+            gateway_base_url: origin.clone(),
+            generation: 1,
+            exp_ms: 1_760_003_600_000,
+        },
+    );
 
     // 1. Session watchers (Loro Doc and Roost) refuse to start for a deleted session.
     assert!(
@@ -1111,6 +1116,31 @@ async fn deleted_session_rooms_are_not_redownloaded_by_sync_or_watchers() {
         state.session_stream_hits.load(Ordering::SeqCst),
         0,
         "no stream fetch may occur for a deleted session"
+    );
+
+    // 4. Non-deleted session (e.g. absent `e` row) is NOT blocked by the re-download guard.
+    let absent_room = DataPlaneRoom::Doc {
+        doc_id: "session-absent-e".to_string(),
+    };
+    let absent_url = coord.session_doc_url_for_workspace(&origin, "ws_del", "absent-e");
+    let absent_entry = coord.register_room_entry(
+        "ws_del",
+        absent_room.clone(),
+        absent_url.clone(),
+        false,
+        false,
+    );
+    let absent_res = coord
+        .bootstrap_room_from_remote("ws_del", &absent_room, &absent_entry, &link)
+        .await;
+    assert!(
+        absent_res.is_ok(),
+        "non-deleted session bootstrap must reach server and succeed: url={absent_url} res={absent_res:?} hits={}",
+        state.session_stream_hits.load(Ordering::SeqCst)
+    );
+    assert!(
+        state.session_stream_hits.load(Ordering::SeqCst) >= 1,
+        "non-deleted session must hit stream endpoint: url={absent_url}"
     );
 
     root_cancel.cancel();

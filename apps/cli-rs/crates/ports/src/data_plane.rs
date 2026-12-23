@@ -1956,9 +1956,8 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
-    /// Returns `true` only when the workspace Meta room explicitly marks `doc_id` deleted
-    /// (`e[doc_id] == false`, tombstone object, deleted flag in `m[doc_id]`, or absent `e`
-    /// with surviving `m[doc_id]` rows). Missing Meta rooms return `Ok(false)`.
+    /// Returns `true` only when the workspace Meta room explicitly records `e[doc_id] == false`.
+    /// Absent `e` rows (even when `m[doc_id]` rows exist) and missing Meta rooms return `Ok(false)`.
     fn is_meta_doc_deleted(&self, _workspace_id: &WorkspaceId, _doc_id: &str) -> PortResult<bool> {
         Ok(false)
     }
