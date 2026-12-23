@@ -11,6 +11,7 @@ impl DaemonRuntime {
         data_plane: Arc<dyn DataPlaneSyncPort>,
     ) -> loro_session_runner::LoroSessionRunner {
         let dp_for_hook = Arc::clone(&data_plane);
+        let dp_for_plugin = Arc::clone(&data_plane);
         let mut runner = loro_session_runner::LoroSessionRunner::new(
             Arc::clone(&self.deps),
             data_plane,
@@ -79,7 +80,21 @@ impl DaemonRuntime {
         // owns `roost_history`) creates a reference cycle that leaks `LoroEngineHub` (`files.lock`).
         let auto_title_ctx =
             crate::title_generator::AutoTitleContext::from_runtime(self, dp_for_auto_title);
+        let plugin_worker_weak = Arc::downgrade(&self.plugin_worker);
+        let plugin_deps = Arc::clone(&self.deps);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
+            if let Some(worker) = plugin_worker_weak.upgrade()
+                && let Some(backend) = plugin_deps.backend.as_ref()
+                && let Ok(Some(uid)) = backend.control_plane().authenticated_user_id()
+            {
+                crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
+                    &worker,
+                    &dp_for_plugin,
+                    &plugin_deps.machine_id.0,
+                    &uid.0,
+                    &settlement,
+                );
+            }
             crate::title_generator::maybe_spawn_auto_title_with_ctx(&auto_title_ctx, &settlement);
             mcp_settlement_hook(settlement);
         }));

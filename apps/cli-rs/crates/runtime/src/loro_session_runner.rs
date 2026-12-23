@@ -122,6 +122,7 @@ pub(crate) struct LoroSessionRunner {
     background_tasks: Arc<Mutex<BTreeMap<u64, tokio::task::JoinHandle<()>>>>,
     next_background_task_id: Arc<AtomicU64>,
     pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
+    pub(crate) prompt_suggestions: Arc<crate::conversation_parity::PromptSuggestionStore>,
     shutdown_token: CancellationToken,
 }
 
@@ -185,6 +186,7 @@ impl LoroSessionRunner {
             background_tasks: Arc::new(Mutex::new(BTreeMap::new())),
             next_background_task_id: Arc::new(AtomicU64::new(1)),
             diff_stats,
+            prompt_suggestions: Arc::default(),
             shutdown_token,
         }
     }

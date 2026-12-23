@@ -851,10 +851,7 @@ impl SessionHistorySink for LoroHistorySink {
                 "items": [{
                     "type": "system_notice",
                     "name": "chat_failed",
-                    "meta": {
-                        "reason": reason,
-                        "message": message,
-                    }
+                    "meta": crate::conversation_parity::build_chat_failed_meta(reason, message)
                 }]
             });
             match tokio::task::spawn_blocking(move || dp.roost_upsert_raw_entry(&ws, &sid, &entry))
@@ -900,10 +897,7 @@ impl SessionHistorySink for LoroHistorySink {
                     user_turn_id,
                     timestamp: self.clock.now_iso_utc(),
                     name: "chat_failed".to_string(),
-                    meta: json!({
-                        "reason": reason,
-                        "message": message,
-                    }),
+                    meta: crate::conversation_parity::build_chat_failed_meta(reason, message),
                 },
             )
             .await;

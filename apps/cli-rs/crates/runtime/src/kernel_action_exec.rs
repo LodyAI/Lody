@@ -806,6 +806,7 @@ pub(crate) fn translate_running_acp_event(
             });
         }
         AcpInboundEvent::GoalUpdated { .. }
+        | AcpInboundEvent::PromptSuggestion { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
@@ -1291,6 +1292,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PlanUpdated { .. }
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
+        | AcpInboundEvent::PromptSuggestion { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
         | AcpInboundEvent::PromptFinished { .. }

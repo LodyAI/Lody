@@ -605,6 +605,26 @@ impl PluginWorkerSupervisor {
         self.send_and_wait(ctx, user_id, frame, timeout)
     }
 
+    pub(crate) fn emit_session_event_if_alive(&self, event: &Value) {
+        let guard = self.active.lock();
+        let Some(worker) = guard.as_ref() else {
+            return;
+        };
+        if !worker.is_alive() {
+            return;
+        }
+        let line = json!({
+            "kind": "session-event",
+            "frame": event,
+        })
+        .to_string();
+        let mut stdin_guard = worker.stdin.lock();
+        if let Some(stdin) = stdin_guard.as_mut() {
+            drop(writeln!(stdin, "{line}"));
+            drop(stdin.flush());
+        }
+    }
+
     pub(crate) fn call_plugin_control(
         &self,
         ctx: &PluginLaunchContext,

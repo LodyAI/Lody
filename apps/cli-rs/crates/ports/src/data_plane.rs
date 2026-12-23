@@ -1210,6 +1210,17 @@ pub enum LoroSessionDocMutation {
         name: String,
         meta: Value,
     },
+    UpsertThreadGoal {
+        goal: Value,
+        #[serde(default)]
+        target_turn_id: Option<String>,
+        fallback_id: String,
+        timestamp: String,
+    },
+    ClearThreadGoal {
+        thread_id: String,
+        updated_at: u64,
+    },
     AppendUserTurn {
         turn_id: String,
         user_id: String,

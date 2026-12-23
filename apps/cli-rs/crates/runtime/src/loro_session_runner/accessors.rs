@@ -315,6 +315,26 @@ impl LoroSessionRunner {
                 );
                 true
             }
+            AcpInboundEvent::PromptSuggestion {
+                source_turn_id,
+                suggestion_id,
+                result_type,
+                text,
+                ..
+            } => {
+                if !self.is_workspace_encrypted(workspace_id) {
+                    drop(self.prompt_suggestions.publish(
+                        false,
+                        &self.deps.machine_id.0,
+                        session_id,
+                        source_turn_id.as_deref(),
+                        suggestion_id.as_deref(),
+                        result_type,
+                        text.as_deref(),
+                    ));
+                }
+                true
+            }
             AcpInboundEvent::SessionTitleUpdated { title, source } => {
                 let push_sink = self.push_sink.read().clone();
                 crate::title_generator::persist_agent_pushed_title(
@@ -459,6 +479,19 @@ impl LoroSessionRunner {
                     self.current_tonbo_hold().mark_activity("acp-update");
                     if self.handle_session_info_acp_event(&workspace_id, &session_id, &ev, now_ms) {
                         continue;
+                    }
+                    if crate::conversation_parity::should_mark_session_unread(&ev) {
+                        let is_idle = matches!(slot.lock().state.phase, SessionPhase::Idle { .. });
+                        let push_sink = self.push_sink.read().clone();
+                        crate::conversation_parity::maybe_mark_out_of_turn_unread(
+                            &self.data_plane,
+                            push_sink.as_ref(),
+                            &workspace_id,
+                            &session_id,
+                            is_idle,
+                            false,
+                            now_ms,
+                        );
                     }
                     let Some(kernel_ev) = map_idle_acp_event_to_kernel(ev, generation, now_ms, || {
                         if let Some(w) = slot.lock().warm.as_ref() {
