@@ -179,9 +179,11 @@ pub(crate) fn append_cloud_state_diagnostics(
     serde_json::to_value(diag).ok()
 }
 
+/// Takes the unused body for the same reason as `/daemon-shutdown`.
 pub(crate) async fn handle_cloud_recheck(
     State(st): State<Arc<ServerState>>,
     headers: HeaderMap,
+    _body: axum::body::Bytes,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     check_token(&headers, &st.token)?;
     let triggered = st.service.trigger_cloud_recheck();

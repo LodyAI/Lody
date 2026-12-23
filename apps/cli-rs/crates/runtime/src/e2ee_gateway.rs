@@ -2011,7 +2011,7 @@ mod tests {
         seal_machine_sharing_frame_v1_with_nonce,
     };
     use lody_engine::{LoroEngineHub, RepoEngineClient};
-    use lody_ports::{DataPlaneDelta, DataPlaneRoom, VirtualClock};
+    use lody_ports::VirtualClock;
     use loro_e2ee_core::content::CONTENT_NONCE_BYTES;
     use loro_e2ee_core::pq_sig::{
         RND_LEN, composite_sign, derive_control_public_key, derive_device_id,
@@ -2097,6 +2097,8 @@ mod tests {
         owner: TestKeys,
         member: TestKeys,
         ledger_head: [u8; 32],
+        /// Last, so the engine is dropped before its directory.
+        _data_dir: tempfile::TempDir,
     }
 
     fn setup_gateway() -> TestContext {
@@ -2110,7 +2112,8 @@ mod tests {
         let member = make_test_keys(0x02);
         let ledger_head = [0x77u8; 32];
 
-        let hub = LoroEngineHub::in_memory(machine.clone());
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let hub = LoroEngineHub::open_dir(data_dir.path(), machine.clone()).expect("open engine");
         hub.configure_workspace_e2ee(&ws, genesis, [0x09u8; 32], &[])
             .expect("configure workspace e2ee");
         let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
@@ -2150,32 +2153,28 @@ mod tests {
         trust.insert_ledger_head(ws.clone(), 1, ledger_head);
         trust.insert_epoch_key(ws.clone(), 1, Zeroizing::new([0x42u8; 32]));
 
-        let mut seed_flock =
-            flock::Flock::create(flock::FormatConfig::v1(), "seed").expect("flock");
-        seed_flock
-            .put(
-                vec![json!("agentConfig"), json!("cfg-sorbet-gw")],
-                json!({
+        // An encrypted workspace reads this machine's agent configs from its private store, not
+        // from the synced Machine Flock.
+        let saved = DataPlaneSyncPort::control_machine_agents_with_capabilities(
+            hub.as_ref(),
+            &ws,
+            json!({
+                "action": "save",
+                "operationId": "00000000-0000-4000-8000-000000000001",
+                "expectedRevision": null,
+                "config": {
                     "id": "cfg-sorbet-gw",
                     "machineId": machine.0,
                     "cliType": "builtin",
                     "agentType": "sorbet",
                     "name": "Sorbet",
-                }),
-                None,
-            )
-            .expect("put sorbet config");
-        let seed_bundle = seed_flock.export_json(None, None, None);
-        hub.import_room_delta(
-            &ws,
-            &DataPlaneRoom::FlockDoc {
-                flock_doc_id: format!("{}:mf:{}", ws.0, machine.0),
-            },
-            DataPlaneDelta::FlockJson {
-                bundle: serde_json::to_value(&seed_bundle).expect("flock json"),
-            },
+                    "env": {},
+                },
+            }),
+            &["machineAgentConfig"],
         )
-        .expect("import sorbet flock");
+        .expect("save sorbet config");
+        assert_eq!(saved["ok"], true, "{saved}");
 
         let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
         let data_plane = Arc::new(RwLock::new(Some(hub as Arc<dyn DataPlaneSyncPort>)));
@@ -2208,6 +2207,7 @@ mod tests {
             owner,
             member,
             ledger_head,
+            _data_dir: data_dir,
         }
     }
 

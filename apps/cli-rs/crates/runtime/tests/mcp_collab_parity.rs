@@ -1366,8 +1366,10 @@ async fn create_batch_merges_defaults_isolates_invalid_items_and_assigns_batch_i
         .caller_hub
         .read_loro_session_history_entries(&h.ws, first_sid)
         .expect("history");
-    assert_eq!(entries.len(), 1);
-    let icfg = &entries[0]["inputConfig"];
+    // The child session may already have started its assistant reply.
+    let user_turns: Vec<_> = entries.iter().filter(|e| e["role"] == "user").collect();
+    assert_eq!(user_turns.len(), 1, "{entries:?}");
+    let icfg = &user_turns[0]["inputConfig"];
     assert_eq!(icfg["modelId"], "gpt-5");
     assert_eq!(icfg["configOptionValues"]["reasoning_effort"], "high");
     assert_eq!(icfg["configOptionValues"]["plan_mode"], true);

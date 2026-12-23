@@ -820,10 +820,16 @@ impl BridgedRemoteSyncHandle {
     }
 
     fn set_fail_doc_push_once(&self) {
+        self.set_fail_doc_pushes(1);
+    }
+
+    /// Fails the next `remaining` session pushes. Background recovery of earlier operations
+    /// pushes too, so use `usize::MAX` when a particular call must be the one that fails.
+    fn set_fail_doc_pushes(&self, remaining: usize) {
         *self
             .fail_doc_push_remaining
             .lock()
-            .expect("fail_doc_push_remaining") = 1;
+            .expect("fail_doc_push_remaining") = remaining;
     }
 
     fn set_presence(&self, machine_id: &str, status: RemoteMachinePresence) {
@@ -2276,7 +2282,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
             .ensure_remote_session_synced(&ws.0, &sess_retry_sid)
             .expect("sync session");
 
-        handle_chat.set_fail_doc_push_once();
+        handle_chat.set_fail_doc_pushes(usize::MAX);
         let chat1 = extract_json_payload(
             runtime_chat
                 .execute(
@@ -2300,6 +2306,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
                 .any(|e| e.get("id").and_then(Value::as_str) == Some(turn2_id.as_str())),
             "failed chat push must not reach remote yet"
         );
+        handle_chat.set_fail_doc_pushes(0);
 
         let chat1_retry = extract_json_payload(
             runtime_chat
@@ -2324,7 +2331,7 @@ async fn remote_dispatch_recovers_failed_push_on_retry_and_startup_with_revalida
         );
 
         // Now fail a 3rd chat push and recover via rebuild + set_remote_sync_handle.
-        handle_chat.set_fail_doc_push_once();
+        handle_chat.set_fail_doc_pushes(usize::MAX);
         let chat2 = extract_json_payload(
             runtime_chat
                 .execute(

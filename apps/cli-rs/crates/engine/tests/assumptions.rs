@@ -1397,13 +1397,16 @@ fn register_project_upserts_renamed_same_path_and_skips_write_when_unchanged() {
         // Seed git_summary on the stored record so we verify rename preserves it.
         let mut with_summary = created.clone();
         with_summary.git_summary = Some(expected_git_summary.clone());
-        hub.flock_put(
-            &ws,
-            &flock_key_room,
-            &["localProject", &project_id.0],
-            &serde_json::to_value(&with_summary).unwrap(),
-        )
-        .unwrap();
+        // A row already in the current shape, so re-registering it has nothing to upgrade.
+        let mut row = serde_json::to_value(&with_summary).unwrap();
+        let fields = row.as_object_mut().unwrap();
+        let id = fields.remove("project_id").unwrap();
+        fields.insert("id".to_string(), id);
+        let root_path = fields.remove("root_path").unwrap();
+        fields.insert("rootPath".to_string(), root_path);
+        fields.insert("createdAtMs".to_string(), json!(1));
+        hub.flock_put(&ws, &flock_key_room, &["localProject", &project_id.0], &row)
+            .unwrap();
 
         let version_before_noop = hub
             .export_room_delta(&ws, &mf_room, None)

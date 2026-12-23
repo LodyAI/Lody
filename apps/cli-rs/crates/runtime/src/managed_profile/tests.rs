@@ -1442,6 +1442,10 @@ fn remove_with_logout_fails_closed_when_home_removal_fails() {
 
     // Make home/ read-only (0500) so removing creds.json inside home/ fails with EACCES.
     fs::set_permissions(&profile.home, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+    if fs::write(profile.home.join("probe"), "").is_ok() {
+        eprintln!("skipping: directory permissions are not enforced for this user (root)");
+        return;
+    }
     let res = store.remove_with_logout(&profile, |_, _| Ok(()));
     fs::set_permissions(&profile.home, fs::Permissions::from_mode(0o700)).expect("restore 0700");
 

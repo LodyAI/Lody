@@ -3,7 +3,7 @@ use super::{
     MemoryInbox, NoopArtifacts, RecordingDiff, RecordingWorktree, SessionId, StaticMachineIdentity,
     StorageLeaseMode, SystemClock, SystemIdGenerator, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, UserId, VerifiedPrincipal, WorkspaceId,
+    UnavailableScheduleRepo, UserId, VerifiedPrincipal, WorkspaceId, reopen_hub,
 };
 use lody_app::ApplicationService;
 use lody_engine::{LoroEngineHub, RepoEngineClient};
@@ -766,7 +766,7 @@ async fn local_provider_setup_save_fail_retry_ready_post_auth_and_restart_resume
     drop(hub);
 
     // Reopen fresh hub + runtime on the same directory (simulating daemon restart).
-    let hub2 = LoroEngineHub::open_dir(tmp.path(), machine_id.clone()).expect("reopen hub");
+    let hub2 = reopen_hub(tmp.path(), machine_id.clone()).await;
     let rt2 = make_runtime(Arc::clone(&hub2));
     rt2.set_provider_setup_checker(Arc::new(move |_ws, _params| {
         Ok(json!({

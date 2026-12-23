@@ -2295,11 +2295,17 @@ mod cases {
         )
         .unwrap();
         assert_eq!(children().len(), 3);
-        assert_eq!(
+        // Child sessions are listed too, so they inherit PR receipts; only `ab` owns a link.
+        let pr_sessions = || -> Vec<(String, usize)> {
             meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
                 .unwrap()
-                .len(),
-            1
+                .into_iter()
+                .map(|row| (row.session_id.0, row.linked_pull_requests.len()))
+                .collect()
+        };
+        assert_eq!(
+            pr_sessions(),
+            [("a".into(), 0), ("ab".into(), 1), ("b".into(), 0)]
         );
         hub.flock_delete(&ws, &room, &["e", "session-a"]).unwrap();
         assert_eq!(children().len(), 2);
@@ -2314,11 +2320,7 @@ mod cases {
         assert_eq!(changed.active.len(), 2);
         assert!(changed.tombstoned.is_empty());
         assert_eq!(children().len(), 2);
-        assert!(
-            meta_scan::list_machine_pr_poll_sessions(&hub, &ws, "m1")
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(pr_sessions(), [("a".into(), 0)]);
         hub.flock_put(&ws, &room, &["m", "session-a", "deletedAt"], &json!(10000))
             .unwrap();
         assert_eq!(children().len(), 1);

@@ -87,6 +87,8 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
         caller_pid: None,
         account_id: Some(UserId("owner-u".to_string())),
     };
+    // The sink is published at launch, before the prompt is sent: wait for both.
+    let enc_prompt = acp_state.prompt_notify.subscribe_next();
     runtime
         .execute_async(
             &local_owner,
@@ -106,6 +108,7 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
         .await
         .expect("create enc session");
     let enc_sink = wait_for_acp_sink(&acp_state).await;
+    enc_prompt.await;
 
     // Without verified E2EE workspace trust anchor, encrypted workspace exposes no active invocation.
     assert_eq!(
@@ -228,6 +231,7 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
 
     // Ordinary plaintext workspace keeps normal read behavior without E2EE trust.
     let plain_sid = SessionId("s-plain-inv".to_string());
+    let plain_prompt = acp_state.prompt_notify.subscribe_next();
     runtime
         .execute_async(
             &local_owner,
@@ -247,6 +251,7 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
         .await
         .expect("create plain session");
     let plain_sink = wait_for_acp_sink(&acp_state).await;
+    plain_prompt.await;
     let plain_ctx = runtime
         .active_invocation_context(&local_owner, &plain_ws, &plain_sid)
         .expect("query plain")

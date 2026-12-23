@@ -908,7 +908,7 @@ async fn delete_local_project_protects_readded_stale_and_recovers_after_restart(
 
     // Part 2: Seed a pending command while offline, restart DaemonRuntime, and verify Meta startup recovers it.
     {
-        let hub = lody_engine::LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("reopen hub");
+        let hub = reopen_hub(&data_dir, mid.clone()).await;
         seed_local_project(
             &hub,
             &ws,
@@ -951,7 +951,9 @@ async fn delete_local_project_protects_readded_stale_and_recovers_after_restart(
         drop(hub);
 
         // Fresh process startup: Meta notification triggers restart recovery.
-        let (runtime2, hub2, push_sink2) = build_delete_runtime(&data_dir, &mid, None, None);
+        let reopened = reopen_hub(&data_dir, mid.clone()).await;
+        let (runtime2, hub2, push_sink2) =
+            build_delete_runtime_with_hub(&data_dir, &mid, Some(reopened), None, None);
         runtime2.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
         wait_for_mf_condition(&push_sink2, "startup Meta recovery", || {
             hub2.flock_get_value(&ws, &mf_room, &["cmd", "deleteLocalProject", "lp-restart"])
@@ -972,7 +974,9 @@ async fn delete_local_project_protects_readded_stale_and_recovers_after_restart(
     // (requestedAt=250 < createdAtMs) must be dropped without touching the re-added project,
     // while a newer authorized command (400) on the still-referenced lp-restart hides it.
     {
-        let (runtime3, hub3, push_sink3) = build_delete_runtime(&data_dir, &mid, None, None);
+        let reopened = reopen_hub(&data_dir, mid.clone()).await;
+        let (runtime3, hub3, push_sink3) =
+            build_delete_runtime_with_hub(&data_dir, &mid, Some(reopened), None, None);
         let mut proj = hub3
             .flock_get_value(&ws, &mf_room, &["localProject", "lp-restart"])
             .expect("read")

@@ -255,6 +255,11 @@ impl ProjectStorePort for FlockProjectStore {
     }
 
     fn list_projects(&self) -> PortResult<Vec<LocalProjectRecord>> {
+        // Listing must not create the storage of a workspace that has none: the daemon lists the
+        // `local` catalog at startup even when it only serves cloud workspaces.
+        if !self.hub.has_namespace_loaded_or_on_disk(&self.workspace_id) {
+            return Ok(Vec::new());
+        }
         let rows = self.hub.flock_scan_prefix(
             &self.workspace_id,
             &self.machine_flock_room(),

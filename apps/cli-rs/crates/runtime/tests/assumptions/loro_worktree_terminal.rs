@@ -1571,6 +1571,9 @@ async fn integrated_worktree_explicit_cwd_stale_cancel_new_turn_and_restart() {
 
     // 3. Simulate daemon restart with an interrupted `processing` turn in the worktree session,
     // verify startup recovery settles it + post-restart turn re-enters the exact same worktree!
+    // Shutdown waits only the 40 ms settling timeout for a finalization still in flight, which
+    // would then clear the crash state written below.
+    wait_until_runtime_idle(&runtime_1).await;
     runtime_1.shutdown().await;
     let mut crash_meta = BTreeMap::new();
     crash_meta.insert("latestUserMsgId".to_string(), json!("t-wt-crash"));
@@ -2165,8 +2168,7 @@ async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful
 
         // Phase 1: open disk hub, run turn into processing + assistant output, then restart.
         {
-            let hub_1 =
-                LoroEngineHub::open_dir(&data_dir, MachineId(mid.to_string())).expect("open hub_1");
+            let hub_1 = reopen_hub(&data_dir, MachineId(mid.to_string())).await;
             seed_loro_session_and_config(
                 &hub_1,
                 &ws,
@@ -2234,8 +2236,7 @@ async fn roost_session_recovers_interrupted_turn_across_disk_reopen_for_graceful
         }
 
         // Phase 2: cold reopen from disk and verify automatic continuation runs and settles.
-        let hub_2 =
-            LoroEngineHub::open_dir(&data_dir, MachineId(mid.to_string())).expect("reopen hub_2");
+        let hub_2 = reopen_hub(&data_dir, MachineId(mid.to_string())).await;
         let acp_2 = Arc::new(ScriptedWorkdirAcpState::default());
         let term_2 = Arc::new(RecordingTerminalSink::default());
         let rt_2 = build_real_loro_runtime(
