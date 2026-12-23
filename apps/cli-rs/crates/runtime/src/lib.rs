@@ -115,6 +115,7 @@ mod session_goal;
 mod session_history_sink;
 mod session_usage;
 pub mod sorbet_bridge;
+mod sorbet_retire;
 mod sorbet_rpc;
 mod startup_supervisors;
 pub mod system_effects;
@@ -2410,6 +2411,24 @@ impl DaemonRuntime {
         let root_scope = self.root_scope.lock().take();
         if let Some(scope) = root_scope {
             scope.shutdown(budget).await;
+        }
+        let sorbet_dir = self
+            .project_catalog_data_dir
+            .as_ref()
+            .map(|dir| dir.join("sorbet"))
+            .or_else(|| {
+                lody_env::HostEnv::from_process()
+                    .ok()
+                    .map(|host| host.data_dir.join("sorbet"))
+            });
+        if let Some(sorbet_dir) = sorbet_dir {
+            let retire_budget = budget.min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
+            let retired =
+                crate::sorbet_retire::retire_sorbet_acp_service(&sorbet_dir, retire_budget).await;
+            lody_telemetry::tracing::debug!(
+                retired,
+                "sorbet ACP service retire completed during daemon shutdown"
+            );
         }
         self.tonbo_hold.stop_bounded(budget).await;
     }
