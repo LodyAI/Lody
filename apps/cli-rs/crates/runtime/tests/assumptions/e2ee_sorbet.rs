@@ -323,7 +323,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                     },
                 })
             }
-            SorbetControlCommand::HostSettingsUpdate { patch } => {
+            SorbetControlCommand::HostSettingsUpdate { patch, .. } => {
                 Ok(SorbetControlResult::HostSettingsUpdate {
                     settings: SorbetHostSettings {
                         sandbox_mode: patch.sandbox_mode,
@@ -332,6 +332,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                         approval_reviewer: patch.approval_reviewer.flatten(),
                         default_child_model: patch.default_child_model.flatten(),
                         harness_feedback: patch.harness_feedback,
+                        ..Default::default()
                     },
                 })
             }
@@ -882,8 +883,8 @@ async fn negative_security_rejects_bad_config_tampered_intent_v1_secret_and_all_
 {
     let h = build_harness();
 
-    // 1. All 10 E2eeLocalOnlyMethod invocations fail closed with Forbidden.
-    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 10);
+    // 1. All 11 E2eeLocalOnlyMethod invocations fail closed with Forbidden.
+    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
     for local_method in E2EE_LOCAL_ONLY_METHODS {
         let m = local_method.as_str();
         let params = json!({ "sessionId": "s-1" });

@@ -39,6 +39,7 @@ pub struct NegotiatedAcpCapabilities {
     pub goal_actions: Vec<String>,
     pub goal_capability: Option<AcpGoalCapability>,
     pub advertises_session_activity: bool,
+    pub advertises_subagent_events: bool,
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub archive_mode: Option<AcpSessionArchiveMode>,
     pub subagents_cancel: bool,
@@ -200,6 +201,7 @@ pub fn extract_negotiated_capabilities(
             goal_actions: parse_goal_actions(meta),
             goal_capability: lody_ext.goal_capability,
             advertises_session_activity: true,
+            advertises_subagent_events: lody_ext.subagent_events,
             steer_capability: lody_ext.acknowledged_steer,
             archive_mode: lody_ext.archive_mode,
             subagents_cancel: lody_ext.subagents_cancel,
@@ -260,6 +262,7 @@ pub fn extract_negotiated_capabilities(
         goal_actions: parse_goal_actions(meta),
         goal_capability: lody_ext.goal_capability,
         advertises_session_activity: lody_ext.session_activity,
+        advertises_subagent_events: lody_ext.subagent_events,
         steer_capability: lody_ext.acknowledged_steer,
         archive_mode: lody_ext.archive_mode,
         subagents_cancel: lody_ext.subagents_cancel,
@@ -384,6 +387,7 @@ pub(crate) fn negotiate(
         supports_load: negotiated.session_load_legacy,
         agent_info_name: negotiated.agent_name.clone(),
         advertises_session_activity: negotiated.advertises_session_activity,
+        advertises_subagent_events: negotiated.advertises_subagent_events,
         steer_capability: negotiated.steer_capability.clone(),
     })
     .map_err(|e| AcpFailure::ProtocolNegotiation {

@@ -6,7 +6,8 @@ use super::*;
 use lody_app::ApplicationService as _;
 use lody_engine::{FlockProjectStore, LoroEngineHub, RepoEngineClient};
 use lody_ports::{
-    AcpForkRequest, AcpInboundEvent, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
+    AcpForkRequest, AcpInboundEvent, AcpProtocolVersion, AgentHistoryListQuery, AgentHistoryReplay,
+    AgentHistorySession, DataPlaneRoom, DataPlaneSyncPort, LoroSessionDocMutation,
     SessionForkDisposition, SessionForkErrorCode, SessionForkResponse, SessionForkSpec,
 };
 use lody_worktree::GitWorktreeManager;
@@ -56,6 +57,8 @@ pub(super) struct ForkAcpState {
     /// While set, a prompt is accepted and never finishes.
     pub(super) hold_prompts: std::sync::atomic::AtomicBool,
     pub(super) fail_forks: std::sync::atomic::AtomicBool,
+    /// Conversations the agent held before Lody knew it.
+    pub(super) history: Mutex<Vec<(AgentHistorySession, Vec<Value>)>>,
 }
 
 struct ForkAcpSession {
@@ -132,6 +135,30 @@ impl AcpLauncherPort for ForkAcpLauncher {
             state: Arc::clone(&self.state),
         }))
     }
+    fn list_history_sessions(
+        &self,
+        _spec: &AcpSpawnSpec,
+        _query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        let history = self.state.history.lock().expect("history");
+        Ok(history.iter().map(|(info, _)| info.clone()).collect())
+    }
+    fn read_history_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        let history = self.state.history.lock().expect("history");
+        let (_, updates) = history
+            .iter()
+            .find(|(info, _)| info.session_id == session_id)
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, "no such conversation"))?;
+        Ok(AgentHistoryReplay {
+            protocol_version: AcpProtocolVersion::V1,
+            updates: updates.clone(),
+            config_options: None,
+        })
+    }
     fn launch_session_fork(
         &self,
         spec: &AcpSpawnSpec,
@@ -176,7 +203,7 @@ pub(super) struct Fixture {
     pub(super) runtime: DaemonRuntime,
     pub(super) acp: Arc<ForkAcpState>,
     repos_root: PathBuf,
-    project_id: String,
+    pub(super) project_id: String,
     pub(super) ws: WorkspaceId,
 }
 

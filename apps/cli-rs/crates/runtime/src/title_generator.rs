@@ -546,7 +546,8 @@ impl AcpEventSink for TitleCollectorSink {
             | AcpInboundEvent::ConfigOptionsUpdated { .. }
             | AcpInboundEvent::GoalUpdated { .. }
             | AcpInboundEvent::SessionTitleUpdated { .. }
-            | AcpInboundEvent::RateLimitsUpdated { .. } => {}
+            | AcpInboundEvent::RateLimitsUpdated { .. }
+            | AcpInboundEvent::SubagentEvent { .. } => {}
         }
     }
 }
@@ -616,7 +617,8 @@ impl AcpEventSink for AsyncTitleCollectorSink {
             | AcpInboundEvent::ConfigOptionsUpdated { .. }
             | AcpInboundEvent::GoalUpdated { .. }
             | AcpInboundEvent::SessionTitleUpdated { .. }
-            | AcpInboundEvent::RateLimitsUpdated { .. } => {}
+            | AcpInboundEvent::RateLimitsUpdated { .. }
+            | AcpInboundEvent::SubagentEvent { .. } => {}
         }
     }
 }

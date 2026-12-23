@@ -5,6 +5,8 @@ use sha2::{Digest as _, Sha256};
 
 /// Version of [`turn_hash`]. Data without a stored version was hashed by the older form.
 pub const HASH_VERSION: u64 = 2;
+/// Version of stored hashes that name none.
+pub(super) const OLDEST_HASH_VERSION: u64 = 1;
 
 /// Fields that differ between imports of one transcript, or that sealing a turn removes.
 const VOLATILE_KEYS: [&str; 17] = [
@@ -46,6 +48,21 @@ pub(super) fn turn_hash(turn: &Value) -> String {
     numbers_as_javascript(&mut canonical);
     // serde_json maps are ordered by key, which is the order the hash is defined over.
     hash_text(&canonical.to_string())
+}
+
+/// Hashes as an earlier import did, to compare with what it stored.
+pub(super) fn turn_hash_for(turn: &Value, version: u64) -> Result<String, String> {
+    match version {
+        HASH_VERSION => Ok(turn_hash(turn)),
+        OLDEST_HASH_VERSION => {
+            let list = |key: &str| turn.get(key).cloned().unwrap_or_else(|| json!([]));
+            let mut whole =
+                json!({ "role": turn["role"], "items": list("items"), "plan": list("plan") });
+            numbers_as_javascript(&mut whole);
+            Ok(hash_text(&whole.to_string()))
+        }
+        other => Err(format!("Unsupported history hash version: {other}")),
+    }
 }
 
 fn canonical_item(item: &Value) -> Value {

@@ -583,13 +583,18 @@ pub(crate) fn run_authenticate_acp(
             "agent session principal cannot authenticate host ACP providers",
         ));
     }
-    let cfg = match &request.action {
-        lody_ports::AcpAuthenticateAction::Start { config_id, .. } => {
-            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?)
-        }
+    let (cfg, setup_attempt) = match &request.action {
+        lody_ports::AcpAuthenticateAction::Start { config_id, .. } => (
+            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?),
+            crate::machine_agent_config::pending_provider_setup_attempt(
+                runtime,
+                &request.workspace_id,
+                config_id,
+            ),
+        ),
         lody_ports::AcpAuthenticateAction::Cancel { .. }
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
-        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => None,
+        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None),
     };
     let mut outcome =
         runtime
@@ -597,8 +602,18 @@ pub(crate) fn run_authenticate_acp(
             .artifacts
             .authenticate_acp(cfg.as_ref(), request, on_progress)?;
     if outcome.disposition == "authenticated"
-        && let lody_ports::AcpAuthenticateAction::Start { config_id, .. } = &request.action
+        && let lody_ports::AcpAuthenticateAction::Start {
+            config_id,
+            method_id,
+        } = &request.action
     {
+        if outcome.agent_type == "sorbet" {
+            crate::sorbet_rpc::after_sorbet_sign_in(
+                runtime,
+                &request.workspace_id,
+                method_id.as_deref(),
+            );
+        }
         let refresh_req = lody_ports::AcpCapabilityRefreshRequest {
             workspace_id: request.workspace_id.clone(),
             config_id: config_id.clone(),
@@ -638,6 +653,22 @@ pub(crate) fn run_authenticate_acp(
                 outcome.capabilities_refreshed = Some(false);
                 outcome.error = Some(err.message().to_string());
             }
+        }
+        if let Some(attempt) = setup_attempt {
+            let status = if outcome.capabilities_refreshed == Some(true) {
+                "verified"
+            } else if outcome.auth_required == Some(true) {
+                "awaiting-auth"
+            } else {
+                "failed"
+            };
+            crate::machine_agent_config::settle_provider_setup_after_auth(
+                runtime,
+                &request.workspace_id,
+                config_id,
+                attempt,
+                status,
+            );
         }
     }
     Ok(outcome)

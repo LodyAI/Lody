@@ -66,8 +66,11 @@ pub(crate) fn query_acp_rate_limits(
 ) -> Result<Vec<Value>, AcpFailure> {
     // Never trigger a binary download during a quota refresh (matches TS session-execution-service).
     if config.cli_type == "builtin" && config.runtime_overrides.is_none() {
-        let status =
-            crate::managed_runtime::query_acp_binary_status(install_root, &config.agent_type);
+        let status = crate::managed_runtime::query_acp_binary_status(
+            in_flight,
+            install_root,
+            &config.agent_type,
+        );
         if status.status != "installed" && status.status != "not-applicable" {
             return Ok(Vec::new());
         }

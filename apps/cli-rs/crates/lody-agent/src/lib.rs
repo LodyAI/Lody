@@ -14,6 +14,8 @@ mod rate_limits;
 pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
+pub mod sorbet_control;
+mod subagent_events;
 
 pub use managed_runtime::pi_extensions_supported;
 pub use protocol::{ProtocolVersionCache, RpcId};
@@ -299,6 +301,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
 
     fn acp_binary_status(&self, agent_type: &str) -> PortResult<AcpBinaryStatus> {
         Ok(managed_runtime::query_acp_binary_status(
+            &self.in_flight,
             &self.install_root,
             agent_type,
         ))
@@ -317,6 +320,37 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             agent_type,
             on_progress,
         ))
+    }
+
+    fn acp_binary_install_cancellable(
+        &self,
+        agent_type: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        Ok(managed_runtime::install_acp_binary_deduped_cancellable(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            agent_type,
+            cancel,
+            on_progress,
+        ))
+    }
+
+    fn list_available_managed_runtime_updates(&self) -> Vec<(String, String)> {
+        managed_runtime::list_available_updates(&self.install_root)
+    }
+
+    fn prune_superseded_managed_runtime_versions(&self, agent_type: &str) -> PortResult<()> {
+        managed_runtime::prune_superseded_versions(&self.install_root, agent_type);
+        Ok(())
+    }
+
+    fn prepare_managed_runtime_cache(&self) -> PortResult<()> {
+        managed_runtime::prepare_cache(&self.install_root);
+        Ok(())
     }
 
     fn probe_acp_capabilities(
