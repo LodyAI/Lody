@@ -3021,3 +3021,98 @@ void test('AppServerRuntime captures output backlog and exposes/resets incompati
 
   await runtime.shutdown()
 })
+
+void test('collectDiagnostics queries daemon/debug-snapshot and returns counts-only NativeEngineDiagnosticsSchema payload', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const { NativeEngineDiagnosticsSchema } =
+    await import('../../../../../packages/cloud-api/src/native-engine-diagnostics.ts')
+  const requests = []
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'setting',
+      setting: true,
+      settingAvailable: true,
+      nextSource: 'setting',
+      restartRequired: false,
+      modules: {
+        workspaceMeta: true,
+        roostSessions: true,
+        todayBridge: true,
+        e2eeRuntime: true
+      }
+    }),
+    discoverEndpoint: () => ({
+      status: 'ready',
+      endpoint: 'unix:///tmp/lody-diag.sock',
+      ipcPath: '/tmp/lody-diag.sock',
+      hostSecret: 'sec',
+      uiToken: 'tok',
+      dataDir: '/tmp/lody-diag',
+      metadata: { version: '0.121.0', pid: 4242 }
+    }),
+    createHostControl: () => ({
+      isConnected: true,
+      connect: async () => ({
+        serverInstanceId: 'srv-diag',
+        connectionEpoch: 1,
+        assignedConnectionId: 'c-diag',
+        serverVersion: '0.121.0'
+      }),
+      request: async (method) => {
+        requests.push(method)
+        return {
+          version: '0.121.0',
+          pid: 4242,
+          data_dir: '/Users/secret-username/private-path',
+          active_connections: [{ id: 'c1' }],
+          active_agent_turns: 1,
+          recent_events: [{ message: 'secret error text' }]
+        }
+      },
+      agentSubsystem: {
+        status: async () => ({
+          running: true,
+          state: 'running',
+          connectionEpoch: 1,
+          pid: 4242,
+          cloudSyncActive: true
+        })
+      },
+      mintUiToken: async () => ({ uiToken: 'tok' }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      configure: () => {},
+      updateAccessFence: () => {},
+      acquireWindowPort: async () => ({}),
+      shutdown: async () => {}
+    }),
+    registerPortBroker: () => () => {}
+  })
+
+  // Inactive runtime returns null and never queries hostControl.
+  assert.equal(typeof runtime.collectDiagnostics, 'function')
+  assert.equal(await runtime.collectDiagnostics('ws-e2ee-1'), null)
+
+  assert.equal(await runtime.start(), true)
+  const diag = await runtime.collectDiagnostics('ws-e2ee-1')
+  assert.deepEqual(requests, ['daemon/debug-snapshot'])
+  const parsed = NativeEngineDiagnosticsSchema.safeParse(diag)
+  assert.equal(
+    parsed.success,
+    true,
+    `diagnostics must satisfy strict schema: ${JSON.stringify(diag)}`
+  )
+  assert.equal(parsed.data.workspace.attached, true)
+  assert.equal(parsed.data.engine?.version, '0.121.0')
+  assert.equal(parsed.data.engine?.build, 'app-server')
+  assert.equal(JSON.stringify(parsed.data).includes('secret-username'), false)
+  assert.equal(JSON.stringify(parsed.data).includes('secret error text'), false)
+
+  await runtime.shutdown()
+})

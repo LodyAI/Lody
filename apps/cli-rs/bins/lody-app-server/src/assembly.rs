@@ -862,7 +862,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         cfg.storage_lease_mode = self.config.storage_lease_mode;
         cfg.use_storage_lease = self.config.use_storage_lease;
         cfg.preacquired_storage_lease = self.config.preacquired_storage_lease.clone();
-        cfg.default_cwd = Some(self.config.data_dir.clone());
+        cfg.default_cwd = None;
         cfg.enable_mcp_stdio_mount = false;
         cfg.launch_mode = Some("electron".to_string());
 
@@ -2431,7 +2431,7 @@ pub async fn build_assembled_server_state(
         preacquired_storage_lease: daemon_config.preacquired_storage_lease.clone(),
         clock: Arc::clone(&config.clock),
         ids: Arc::clone(&config.ids),
-        default_cwd: Some(config.data_dir.clone()),
+        default_cwd: None,
         enable_mcp_stdio_mount: false,
         launch_mode: Some("electron".to_string()),
     })?;

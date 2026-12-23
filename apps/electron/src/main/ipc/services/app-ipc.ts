@@ -849,7 +849,14 @@ export class AppIpc extends ProductWindowIpcService {
   async collectNativeDiagnostics(workspaceId: unknown) {
     assertProductWindowSender(getIpcContext().event)
     if (typeof workspaceId !== 'string' || !workspaceId) throw new Error('Invalid workspace')
-    return collectDesktopNativeDiagnostics(workspaceId)
+    const appServerRuntime = (() => {
+      try {
+        return getIpcServiceDeps().appServerRuntime
+      } catch {
+        return undefined
+      }
+    })()
+    return collectDesktopNativeDiagnostics(workspaceId, appServerRuntime)
   }
 
   /** Applies a changed native engine switch through the normal quit barrier. */
