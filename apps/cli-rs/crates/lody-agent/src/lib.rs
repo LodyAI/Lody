@@ -5,6 +5,7 @@ mod capabilities_probe;
 pub mod extensions;
 mod history_replay;
 pub mod launch;
+pub mod login_shell_env;
 mod managed_runtime;
 pub mod node_runtime;
 pub mod protocol;
