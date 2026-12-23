@@ -629,6 +629,8 @@ pub enum AppQuery {
     ListGlobalSkills {
         home_dir: PathBuf,
         known_fingerprint: Option<String>,
+        data_dir: Option<PathBuf>,
+        magpie_gateway_url: Option<String>,
     },
     ListWorktreeFiles {
         workspace_id: WorkspaceId,

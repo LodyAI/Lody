@@ -2722,11 +2722,15 @@ impl DaemonRuntime {
             AppQuery::ListGlobalSkills {
                 home_dir,
                 known_fingerprint,
+                data_dir,
+                magpie_gateway_url,
             } => {
-                let listing = self
-                    .deps
-                    .worktree
-                    .list_global_skills(&home_dir, known_fingerprint.as_deref())?;
+                let listing = self.deps.worktree.list_global_skills(
+                    &home_dir,
+                    known_fingerprint.as_deref(),
+                    data_dir.as_deref(),
+                    magpie_gateway_url.as_deref(),
+                )?;
                 Ok(AppResponse::ProjectSkillsListed(listing))
             }
             AppQuery::ListWorktreeFiles {
