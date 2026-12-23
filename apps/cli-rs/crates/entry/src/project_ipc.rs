@@ -1285,13 +1285,22 @@ async fn handle_project_control_inner(
                         {
                             branches.push(def.clone());
                         }
-                        json!({
+                        let mut obj = json!({
                             "git": true,
                             "branches": branches,
                             "currentBranch": summary.current_branch,
                             "defaultBranch": summary.default_branch,
                             "githubRepoFullName": summary.github_repo_full_name,
-                        })
+                        });
+                        if let Some(map) = obj.as_object_mut() {
+                            if let Some(remote) = summary.remote_repo {
+                                map.insert("remoteRepo".to_owned(), json!(remote));
+                            }
+                            if let Some(host) = summary.unmatched_remote_host {
+                                map.insert("unmatchedRemoteHost".to_owned(), json!(host));
+                            }
+                        }
+                        obj
                     } else {
                         json!({ "git": false })
                     };
