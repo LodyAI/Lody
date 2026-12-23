@@ -263,6 +263,15 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<QueuedDraftItem>>;
+    fn is_message_queue_paused(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(self
+            .read_session_meta(workspace_id, session_id)?
+            .is_some_and(|meta| meta.queue_paused))
+    }
     fn set_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,
@@ -1723,6 +1732,14 @@ pub trait DataPlaneSyncPort: Send + Sync {
         _machine_id: &str,
     ) -> PortResult<Option<Vec<Value>>> {
         Ok(None)
+    }
+
+    fn read_private_machine_provider_setup_configs(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        Ok(Vec::new())
     }
 
     /// Reads `agentConfig` entries staged in an unmigrated (`version == 1 && !migrated`)

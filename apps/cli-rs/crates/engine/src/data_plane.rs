@@ -445,6 +445,7 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["providerRateLimitsRefresh"] = json!(1);
     crate::sorbet_capabilities::advertise(&mut caps);
     caps["managedRuntimeUpdates"] = json!(1);
+    caps["agentAccountProfiles"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -1597,6 +1598,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
             return self.owner_list_agent_configs(workspace_id);
         }
         Ok(None)
+    }
+
+    fn read_private_machine_provider_setup_configs(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<Vec<Value>> {
+        if machine_id == self.machine_id().0
+            && self.data_dir().is_some()
+            && self.is_ordinary_workspace(workspace_id)
+        {
+            return self.owner_list_provider_setup_configs(workspace_id);
+        }
+        Ok(Vec::new())
     }
 
     fn read_unmigrated_private_machine_agent_configs(

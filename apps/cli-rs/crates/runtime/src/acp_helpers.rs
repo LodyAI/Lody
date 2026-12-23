@@ -265,6 +265,8 @@ fn normalize_cli_and_agent_type(
 }
 
 pub(crate) fn parse_agent_config_record(config_id: &str, raw: &Value) -> AgentConfigRecord {
+    let raw = lody_ports::strip_managed_profile_legacy_guards(raw);
+    let raw = &raw;
     let (cli_type, agent_type) = normalize_cli_and_agent_type(
         raw.get("cliType").and_then(Value::as_str),
         raw.get("agentType").and_then(Value::as_str),
@@ -583,30 +585,53 @@ pub(crate) fn run_authenticate_acp(
             "agent session principal cannot authenticate host ACP providers",
         ));
     }
-    let (cfg, setup_attempt) = match &request.action {
-        lody_ports::AcpAuthenticateAction::Start { config_id, .. } => (
-            Some(runtime.resolve_agent_config(&request.workspace_id, config_id)?),
-            crate::machine_agent_config::pending_provider_setup_attempt(
+    let (cfg, profile, setup_attempt) = match &request.action {
+        lody_ports::AcpAuthenticateAction::Start { config_id, .. } => {
+            let (cfg, profile) = runtime.resolve_agent_config_with_profile(
+                &request.workspace_id,
+                config_id,
+                true,
+            )?;
+            let setup_attempt = crate::machine_agent_config::pending_provider_setup_attempt(
                 runtime,
                 &request.workspace_id,
                 config_id,
-            ),
-        ),
+            );
+            (Some(cfg), profile, setup_attempt)
+        }
         lody_ports::AcpAuthenticateAction::Cancel { .. }
         | lody_ports::AcpAuthenticateAction::SubmitCode { .. }
-        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None),
+        | lody_ports::AcpAuthenticateAction::SubmitInput { .. } => (None, None, None),
+    };
+    let auth_lease = if let Some(ref resolved) = profile {
+        Some(
+            crate::managed_profile::process_lease::register_profile_process(
+                &resolved.profile_dir,
+                true,
+                false,
+                "agent account",
+            )?,
+        )
+    } else {
+        None
     };
     let mut outcome =
         runtime
             .deps
             .artifacts
             .authenticate_acp(cfg.as_ref(), request, on_progress)?;
+    if let Some(mut lease) = auth_lease {
+        lease.abandon_before_spawn();
+    }
     if outcome.disposition == "authenticated"
         && let lody_ports::AcpAuthenticateAction::Start {
             config_id,
             method_id,
         } = &request.action
     {
+        if let Some(ref resolved) = profile {
+            runtime.mark_agent_profile_ready(resolved)?;
+        }
         if outcome.agent_type == "sorbet" {
             crate::sorbet_rpc::after_sorbet_sign_in(
                 runtime,

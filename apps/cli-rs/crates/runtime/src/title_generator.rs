@@ -5,11 +5,12 @@ use crate::acp_helpers::parse_agent_config_record;
 use crate::loro_session_runner::LoroTurnSettlement;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use crate::{DaemonDependencies, DaemonRuntime};
+#[cfg(test)]
+use lody_ports::AcpSpawnSpec;
 use lody_ports::{
-    AcpEventSink, AcpInboundEvent, AcpSessionPort, AcpSpawnSpec, AgentConfigRecord,
-    DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, PortError, PortResult,
-    SessionGenerateTitleErrorCode, SessionGenerateTitleOutcome, SessionGenerateTitleRequest,
-    WorkspaceId,
+    AcpEventSink, AcpInboundEvent, AcpSessionPort, AgentConfigRecord, DataPlanePushSink,
+    DataPlaneRoom, DataPlaneSyncPort, PortError, PortResult, SessionGenerateTitleErrorCode,
+    SessionGenerateTitleOutcome, SessionGenerateTitleRequest, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
 use parking_lot::{Mutex, RwLock};
@@ -98,6 +99,7 @@ pub(crate) struct AutoTitleContext {
     shutdown_token: CancellationToken,
     in_flight: Arc<Mutex<BTreeSet<(String, String)>>>,
     owned_tokio: Option<Arc<tokio::runtime::Runtime>>,
+    data_dir: Option<PathBuf>,
 }
 
 impl AutoTitleContext {
@@ -114,6 +116,7 @@ impl AutoTitleContext {
             shutdown_token: runtime.root_cancel.clone(),
             in_flight: Arc::clone(&runtime.auto_title_in_flight),
             owned_tokio: runtime.owned_tokio.clone(),
+            data_dir: runtime.project_catalog_data_dir.clone(),
         }
     }
 }
@@ -669,9 +672,16 @@ fn acp_owns_session_title_generation(
 fn resolve_session_agent_config(
     deps: &DaemonDependencies,
     dp: &Arc<dyn DataPlaneSyncPort>,
+    data_dir: Option<&std::path::Path>,
     workspace_id: &WorkspaceId,
     meta_fields: &serde_json::Map<String, Value>,
-) -> Result<AgentConfigRecord, String> {
+) -> Result<
+    (
+        AgentConfigRecord,
+        Option<crate::managed_profile::ResolvedAgentProfile>,
+    ),
+    String,
+> {
     if let Some(config_id) = meta_fields
         .get("agentConfigId")
         .and_then(Value::as_str)
@@ -679,7 +689,38 @@ fn resolve_session_agent_config(
         .filter(|s| !s.is_empty())
     {
         return match dp.read_agent_config(workspace_id, &deps.machine_id.0, config_id) {
-            Ok(Some(raw)) => Ok(parse_agent_config_record(config_id, &raw)),
+            Ok(Some(raw)) => {
+                let mut cfg = parse_agent_config_record(config_id, &raw);
+                let binding = crate::managed_profile::parse_provider_account_binding(&raw)
+                    .map_err(|e| e.message)?;
+                let profile = if let Some(data_dir) =
+                    crate::managed_profile::resolve_profile_data_dir(data_dir)
+                {
+                    if let Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(
+                        profile,
+                    )) = crate::managed_profile::resolve_profile_for_provider(
+                        &data_dir,
+                        &workspace_id.0,
+                        &deps.machine_id.0,
+                        &cfg,
+                        &binding,
+                        false,
+                    )
+                    .map_err(|e| e.message)?
+                    {
+                        cfg.env
+                            .insert(profile.home_env_key().to_string(), profile.home_string());
+                        Some(profile)
+                    } else {
+                        None
+                    }
+                } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
+                    return Err("Managed account profile data directory unavailable".to_string());
+                } else {
+                    None
+                };
+                Ok((cfg, profile))
+            }
             Ok(None) => Err(
                 "The session provider configuration is unavailable on this machine.".to_string(),
             ),
@@ -698,15 +739,18 @@ fn resolve_session_agent_config(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Session has no configured agent type.".to_string())?;
-    Ok(AgentConfigRecord {
-        id: format!("{cli_type}:{agent_type}"),
-        cli_type: cli_type.to_string(),
-        agent_type: agent_type.to_string(),
-        name: agent_type.to_string(),
-        env: BTreeMap::new(),
-        custom_acp: None,
-        runtime_overrides: None,
-    })
+    Ok((
+        AgentConfigRecord {
+            id: format!("{cli_type}:{agent_type}"),
+            cli_type: cli_type.to_string(),
+            agent_type: agent_type.to_string(),
+            name: agent_type.to_string(),
+            env: BTreeMap::new(),
+            custom_acp: None,
+            runtime_overrides: None,
+        },
+        None,
+    ))
 }
 
 fn read_session_history_for_title(
@@ -752,6 +796,7 @@ fn can_auto_title_overwrite(meta_fields: &serde_json::Map<String, Value>) -> boo
 fn run_isolated_title_prompt(
     runtime: &DaemonRuntime,
     cfg: &AgentConfigRecord,
+    managed_profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
     prompt_text: &str,
     timeout: Duration,
 ) -> Result<Option<String>, (SessionGenerateTitleErrorCode, String)> {
@@ -773,21 +818,6 @@ fn run_isolated_title_prompt(
         path: workdir.clone(),
     };
 
-    let mut spec: AcpSpawnSpec = runtime
-        .deps
-        .artifacts
-        .resolve_acp_launch_spec(cfg, &workdir, Vec::new())
-        .map_err(|err| {
-            (
-                SessionGenerateTitleErrorCode::ProviderUnavailable,
-                err.message,
-            )
-        })?;
-    spec.resume_session_id = None;
-    spec.mcp_mounts.clear();
-    spec.env
-        .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
-
     let (sink, done_rx) = TitleCollectorSink::new();
     let cancel_watcher = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let sink_cancel = Arc::clone(&sink);
@@ -800,16 +830,26 @@ fn run_isolated_title_prompt(
         None
     };
 
-    let session = runtime
-        .deps
-        .acp
-        .launch_session(&spec, sink.clone())
-        .map_err(|err| {
-            if let Some(w) = &cancel_watcher {
-                w.abort();
-            }
-            (SessionGenerateTitleErrorCode::GenerationFailed, err.message)
-        })?;
+    let session = crate::managed_profile::launch_acp_session_with_profile(
+        &runtime.deps,
+        cfg,
+        &workdir,
+        Vec::new(),
+        managed_profile,
+        |spec| {
+            spec.resume_session_id = None;
+            spec.mcp_mounts.clear();
+            spec.env
+                .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
+        },
+        |spec| runtime.deps.acp.launch_session(spec, sink.clone()),
+    )
+    .map_err(|err| {
+        if let Some(w) = &cancel_watcher {
+            w.abort();
+        }
+        (SessionGenerateTitleErrorCode::GenerationFailed, err.message)
+    })?;
 
     let send_res = session.send_prompt(prompt_text);
     if let Err(err) = send_res {
@@ -897,13 +937,14 @@ pub(crate) fn generate_session_title_rpc(
         ));
     }
 
-    let cfg = match resolve_session_agent_config(
+    let (cfg, managed_profile) = match resolve_session_agent_config(
         &runtime.deps,
         dp,
+        runtime.project_catalog_data_dir.as_deref(),
         &request.workspace_id,
         &meta_fields,
     ) {
-        Ok(cfg) => cfg,
+        Ok(pair) => pair,
         Err(msg) => {
             return Ok(SessionGenerateTitleOutcome::err(
                 sid,
@@ -923,7 +964,13 @@ pub(crate) fn generate_session_title_rpc(
     };
 
     let prompt = build_recent_history_title_prompt(&digest);
-    match run_isolated_title_prompt(runtime, &cfg, &prompt, TITLE_REGENERATION_TIMEOUT) {
+    match run_isolated_title_prompt(
+        runtime,
+        &cfg,
+        managed_profile.as_ref(),
+        &prompt,
+        TITLE_REGENERATION_TIMEOUT,
+    ) {
         Ok(Some(title)) => Ok(SessionGenerateTitleOutcome::ok(sid, title)),
         Ok(None) => Ok(SessionGenerateTitleOutcome::err(
             sid,
@@ -979,6 +1026,7 @@ pub(crate) fn persist_agent_pushed_title(
 async fn run_isolated_title_prompt_async(
     deps: Arc<DaemonDependencies>,
     cfg: AgentConfigRecord,
+    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     prompt_text: String,
     timeout: Duration,
     cancel: CancellationToken,
@@ -1003,23 +1051,21 @@ async fn run_isolated_title_prompt_async(
     let launch_workdir = workdir.clone();
     let launch_sink = Arc::clone(&sink);
     let launch_res = tokio::task::spawn_blocking(move || {
-        let mut spec: AcpSpawnSpec = launch_deps
-            .artifacts
-            .resolve_acp_launch_spec(&cfg, &launch_workdir, Vec::new())
-            .map_err(|err| {
-                (
-                    SessionGenerateTitleErrorCode::ProviderUnavailable,
-                    err.message,
-                )
-            })?;
-        spec.resume_session_id = None;
-        spec.mcp_mounts.clear();
-        spec.env
-            .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
-        let session = launch_deps
-            .acp
-            .launch_session(&spec, launch_sink)
-            .map_err(|err| (SessionGenerateTitleErrorCode::GenerationFailed, err.message))?;
+        let session = crate::managed_profile::launch_acp_session_with_profile(
+            &launch_deps,
+            &cfg,
+            &launch_workdir,
+            Vec::new(),
+            managed_profile.as_ref(),
+            |spec| {
+                spec.resume_session_id = None;
+                spec.mcp_mounts.clear();
+                spec.env
+                    .insert("LODY_TITLE_AGENT".to_string(), "1".to_string());
+            },
+            |spec| launch_deps.acp.launch_session(spec, launch_sink),
+        )
+        .map_err(|err| (SessionGenerateTitleErrorCode::GenerationFailed, err.message))?;
         if let Err(err) = session.send_prompt(&prompt_text) {
             session
                 .terminate()
@@ -1086,6 +1132,7 @@ async fn run_auto_title_async(
 
     let prep_dp = Arc::clone(&ctx.data_plane);
     let prep_deps = Arc::clone(&ctx.deps);
+    let prep_data_dir = ctx.data_dir.clone();
     let prep_ws = workspace_id.clone();
     let prep_sid = session_id.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -1121,8 +1168,14 @@ async fn run_auto_title_async(
             }
             extract_title_history_turn_text(entry).map(|(_, text)| text)
         })?;
-        let cfg = match resolve_session_agent_config(&prep_deps, &prep_dp, &prep_ws, &meta_fields) {
-            Ok(cfg) => cfg,
+        let (cfg, managed_profile) = match resolve_session_agent_config(
+            &prep_deps,
+            &prep_dp,
+            prep_data_dir.as_deref(),
+            &prep_ws,
+            &meta_fields,
+        ) {
+            Ok(pair) => pair,
             Err(msg) => {
                 lody_telemetry::tracing::debug!(
                     session_id = %prep_sid,
@@ -1135,13 +1188,13 @@ async fn run_auto_title_async(
         if acp_owns_session_title_generation(&cfg, &prep_dp, &prep_ws, &prep_deps.machine_id.0) {
             return None;
         }
-        Some((cfg, first_user_prompt))
+        Some((cfg, managed_profile, first_user_prompt))
     })
     .await
     .ok()
     .flatten();
 
-    let Some((cfg, task_prompt)) = prepared else {
+    let Some((cfg, managed_profile, task_prompt)) = prepared else {
         return;
     };
     if cancel.is_cancelled() {
@@ -1157,6 +1210,7 @@ async fn run_auto_title_async(
     let Some(result) = run_isolated_title_prompt_async(
         Arc::clone(&ctx.deps),
         cfg,
+        managed_profile,
         prompt,
         timeout,
         cancel.clone(),

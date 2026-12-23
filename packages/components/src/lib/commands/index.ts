@@ -1,4 +1,12 @@
-export type { Command, CommandCategory, KeyBinding, KeyScope, Platform, Runtime } from './types';
+export type {
+  Command,
+  CommandCategory,
+  CommandPaletteVisibility,
+  KeyBinding,
+  KeyScope,
+  Platform,
+  Runtime,
+} from './types';
 export { commands } from './registry';
 export type { CommandRegistry } from './registry';
 export {
@@ -26,6 +34,9 @@ export {
   useCommandPaletteState,
   getCommandPaletteOpen,
   setCommandPaletteOpen,
+  getCommandPaletteReturnFocus,
+  clearCommandPaletteReturnFocus,
+  readFocusedReturnElement,
 } from './palette-state';
 export { formatKeyBinding, formatKeyParts } from './format';
 export { canonicalizeBinding } from './key-matcher';
