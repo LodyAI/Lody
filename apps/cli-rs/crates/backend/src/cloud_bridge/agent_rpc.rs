@@ -68,6 +68,7 @@ fn is_safe_machine_rpc_method(method: &str) -> bool {
             | "local-project/git-state"
             | "local-project/list-branches"
             | "session/live-status"
+            | "machine/memory"
             | "machine/provider-rate-limits-refresh"
             | "file/list-dir"
             | "file/preview"

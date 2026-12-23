@@ -312,6 +312,11 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/memory" => {
+            context
+                .service
+                .memory_provider_rpc(principal, workspace_id, false, params)
+        }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
         "file/preview"
         | "file/download-chunk"
