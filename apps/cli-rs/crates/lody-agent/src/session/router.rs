@@ -189,9 +189,8 @@ pub(crate) fn parse_session_update(update: &Value) -> ParsedSessionUpdate {
                 .unwrap_or("")
                 .to_string();
             let activity = match state.as_str() {
-                "working" | "running" | "waiting_permission" | "requires_action" => {
-                    Some(AcpNativeActivity::Running)
-                }
+                "working" | "running" => Some(AcpNativeActivity::Running),
+                "waiting_permission" | "requires_action" => Some(AcpNativeActivity::RequiresAction),
                 "background" => Some(AcpNativeActivity::Background),
                 "idle" => Some(AcpNativeActivity::Idle),
                 _ => None,

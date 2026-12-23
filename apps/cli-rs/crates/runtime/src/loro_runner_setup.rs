@@ -26,6 +26,17 @@ impl DaemonRuntime {
         .with_local_e2ee_control(Arc::clone(&self.local_e2ee_control))
         .with_tonbo_hold(Arc::clone(&self.tonbo_hold));
         runner.mcp_workspace_trust = Some(self.mcp_workspace_trust());
+        // Weak: the data plane holds the sampler.
+        let (slots, data_plane) = (Arc::downgrade(&runner.slots), Arc::downgrade(&dp_for_hook));
+        self.machine_monitor
+            .set_agent_source(Box::new(move |workspace_id| {
+                match (slots.upgrade(), data_plane.upgrade()) {
+                    (Some(slots), Some(data_plane)) => {
+                        loro_session_runner::resident_agents(&slots, &*data_plane, workspace_id)
+                    }
+                    _ => Vec::new(),
+                }
+            }));
         runner.set_archived_sessions(Arc::clone(&self.archived_sessions));
         let dp_for_auto_title = Arc::clone(&dp_for_hook);
         let workspaces_for_wake = Arc::clone(&self.workspaces);
@@ -129,6 +140,13 @@ impl DaemonRuntime {
     pub fn set_history_sync_timeout(&self, timeout: Duration) {
         if let Some(runner) = &self.loro_runner {
             runner.set_history_sync_timeout(timeout);
+        }
+    }
+
+    /// How long a turn offered ahead of its message waits for that message.
+    pub fn set_offered_message_wait(&self, wait: Duration) {
+        if let Some(runner) = &self.loro_runner {
+            runner.set_offered_message_wait(wait);
         }
     }
 

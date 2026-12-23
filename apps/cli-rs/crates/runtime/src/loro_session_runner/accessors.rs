@@ -7,9 +7,10 @@ use crate::kernel_action_exec::{
     forward_loro_permission_reply, is_turn_scoped_acp_event, map_idle_acp_event_to_kernel,
 };
 use crate::loro_session_lifecycle::{
-    SupervisorWakeCallback, collect_active_session_ids, collect_busy_or_draining_session_ids,
-    wait_for_slot_drain_finish,
+    SessionSlotMap, SupervisorWakeCallback, collect_active_session_ids,
+    collect_busy_or_draining_session_ids, wait_for_slot_drain_finish,
 };
+use crate::machine_monitor::ResidentAgent;
 use crate::session_history_sink::{
     PermissionOwner, active_turn_id, publish_running_presence_for_slot,
 };
@@ -29,6 +30,64 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::{Notify, mpsc};
+
+/// The agent processes a Workspace's Sessions keep running, for the machine monitor.
+pub(crate) fn resident_agents(
+    slots: &Mutex<SessionSlotMap>,
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &str,
+) -> Vec<ResidentAgent> {
+    let workspace = WorkspaceId(workspace_id.to_string());
+    let candidates: Vec<_> = slots
+        .lock()
+        .iter()
+        .filter(|((ws, _), _)| ws == workspace_id)
+        .map(|((_, session_id), slot)| (session_id.clone(), Arc::clone(slot)))
+        .collect();
+    candidates
+        .into_iter()
+        .filter_map(|(session_id, slot)| {
+            let (pid, status, last_activity_at_ms) = {
+                let guard = slot.lock();
+                let warm = guard.warm.as_ref()?;
+                if warm.exited.load(Ordering::SeqCst) {
+                    return None;
+                }
+                let (status, last_activity) = match &guard.state.phase {
+                    SessionPhase::Idle { .. } => ("idle", None),
+                    SessionPhase::Preparing { .. } => ("initializing", None),
+                    SessionPhase::Running(turn) => {
+                        let status = if turn.cancelling {
+                            "stopping"
+                        } else if turn.pending_permissions.is_empty() {
+                            "running"
+                        } else {
+                            "waiting_permission"
+                        };
+                        (status, Some(turn.last_output_at_ms))
+                    }
+                    SessionPhase::Settling { .. } => ("finalizing", None),
+                    SessionPhase::Archived => ("stopping", None),
+                };
+                (warm.port.process_id()?, status, last_activity)
+            };
+            let meta = data_plane
+                .read_session_meta_entry(&workspace, &session_id)
+                .debug_on_err("machine_monitor.read_session_meta")
+                .flatten();
+            let named = |value: &String| (!value.is_empty()).then(|| value.clone());
+            Some(ResidentAgent {
+                parent_session_id: meta.as_ref().and_then(|m| m.parent_session_id.clone()),
+                cli_type: meta.as_ref().and_then(|m| named(&m.cli_type)),
+                agent_type: meta.as_ref().and_then(|m| named(&m.agent_type)),
+                session_id,
+                status,
+                last_activity_at_ms,
+                pid,
+            })
+        })
+        .collect()
+}
 
 impl LoroSessionRunner {
     pub(crate) fn with_data_dir(mut self, data_dir: Option<PathBuf>) -> Self {
@@ -68,6 +127,52 @@ impl LoroSessionRunner {
 
     pub(crate) fn current_tonbo_hold(&self) -> Arc<TonboHoldManager> {
         Arc::clone(&self.tonbo_hold.read())
+    }
+
+    /// Restores the idle ACP pump after any exit path of `execute_turn` when a live warm agent
+    /// remains in `SessionPhase::Idle`, or clears stale out-of-turn activity and releases its
+    /// Tonbo hold if no pump can run (archived, ownership lost, shutdown, or exited warm agent).
+    pub(super) fn reconcile_post_turn_idle_pump(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        slot: &Arc<Mutex<SessionSlot>>,
+    ) {
+        let should_spawn = {
+            let mut guard = slot.lock();
+            if !matches!(guard.state.phase, SessionPhase::Idle { .. }) {
+                false
+            } else {
+                let can_pump = !self.shutdown_token.is_cancelled()
+                    && !guard.ownership_lost
+                    && !guard.state.is_archived()
+                    && guard
+                        .warm
+                        .as_ref()
+                        .is_some_and(|w| !w.exited.load(Ordering::SeqCst));
+                if !can_pump {
+                    if let SessionPhase::Idle {
+                        retained_turn: Some(retained),
+                        ..
+                    } = &mut guard.state.phase
+                    {
+                        retained.late_activity_until_ms = None;
+                    }
+                    guard.state.native_activity = lody_kernel::NativeSessionActivity::Unsupported;
+                    guard.sync_work_hold(session_id);
+                    false
+                } else {
+                    guard.idle_pump.is_none()
+                }
+            }
+        };
+        if should_spawn {
+            self.spawn_idle_pump_if_warm(
+                workspace_id.clone(),
+                session_id.to_string(),
+                Arc::clone(slot),
+            );
+        }
     }
 
     pub(crate) async fn reply_permission(
@@ -426,6 +531,36 @@ impl LoroSessionRunner {
         let mut flush_ticker = tokio::time::interval(STREAM_FLUSH_INTERVAL);
         flush_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            let late_deadline = {
+                let guard = slot.lock();
+                match &guard.state.phase {
+                    SessionPhase::Idle {
+                        retained_turn: Some(retained),
+                        ..
+                    } => retained.late_activity_until_ms,
+                    _ => None,
+                }
+            };
+            if let Some(until) = late_deadline {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                if now_ms >= until {
+                    let actions = self.step_slot(
+                        &slot,
+                        &session_id,
+                        KernelEvent::AdvanceClock { now_ms },
+                        "idle_late_activity_expired",
+                    );
+                    for action in &actions {
+                        self.execute_background_or_config_action(&slot, &sink, action)
+                            .await;
+                    }
+                    continue;
+                }
+            }
+            let late_sleep_ms = late_deadline.map(|until| {
+                let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                until.saturating_sub(now_ms).min(250)
+            });
             tokio::select! {
                 _ = stop_wait.notified() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
@@ -433,6 +568,19 @@ impl LoroSessionRunner {
                 }
                 _ = flush_ticker.tick() => {
                     self.flush_subagent_batch(&workspace_id, &session_id);
+                }
+                () = tokio::time::sleep(Duration::from_millis(late_sleep_ms.unwrap_or(250))), if late_sleep_ms.is_some() => {
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    let actions = self.step_slot(
+                        &slot,
+                        &session_id,
+                        KernelEvent::AdvanceClock { now_ms },
+                        "idle_late_activity_tick",
+                    );
+                    for action in &actions {
+                        self.execute_background_or_config_action(&slot, &sink, action)
+                            .await;
+                    }
                 }
                 maybe_ev = rx.recv() => {
                     let Some((ev_gen, ev)) = maybe_ev.map(TaggedAcpEvent::into_parts) else {

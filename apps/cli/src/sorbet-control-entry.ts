@@ -26,7 +26,7 @@ export async function runSorbetControlCommand(raw: {
   if (raw.method === SORBET_STORE_MIRROR_METHOD) {
     return await readSorbetStore(getSorbetDataDirectory());
   }
-  const machineWide = raw.method.startsWith('sorbet/host-settings-');
+  const machineWide = /^sorbet\/(?:host-settings|plugins)-/u.test(raw.method);
   const operation = SorbetRemoteControlOperationSchema.parse({
     method: raw.method,
     params: { ...raw.params, ...(machineWide ? {} : { configId }) },
@@ -69,6 +69,14 @@ export async function runSorbetControlCommand(raw: {
           includeTools: operation.params.includeTools === true,
         }),
       };
+    case 'sorbet/plugins-scan':
+      return { type, scan: await sorbet.scanPlugins(operation.params) };
+    case 'sorbet/plugins-config-get':
+      return { type, config: await sorbet.getPluginsConfig() };
+    case 'sorbet/plugins-config-update':
+      return { type, config: await sorbet.updatePluginsConfig(operation.params.patch) };
+    case 'sorbet/plugins-entry-configure':
+      return { type, config: await sorbet.configurePluginEntry(operation.params) };
     default:
       throw new Error(`Unsupported Sorbet control method: ${type}`);
   }

@@ -1267,6 +1267,10 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
+                    let auto_svc: Arc<dyn ApplicationService> = Arc::clone(&runtime);
+                    bridge.set_remote_automation_hook(Some(
+                        lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
+                    ));
                     if host_env.local_supervisor_identity().is_some()
                         && lody_backend::current_rust_daemon_platform().is_some()
                     {
@@ -1363,8 +1367,16 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
+                #[cfg(feature = "connected")]
+                if let Some(bridge) = cloud_bridge.as_ref() {
+                    let hold = Arc::clone(runtime.tonbo_hold());
+                    bridge.set_on_working_presence_heartbeat(Some(Arc::new(move || {
+                        hold.mark_activity("session-working-heartbeat");
+                    })));
+                }
                 runtime.tonbo_hold().mark_activity("daemon-start");
                 runtime.start_managed_runtime_updates();
+                runtime.start_sqlite_repo_maintenance(effective_data_dir.clone());
                 #[cfg(feature = "connected")]
                 let external_shutdown = Some(daemon_shutdown.clone());
                 #[cfg(not(feature = "connected"))]
@@ -1408,6 +1420,7 @@ fn main() -> ExitCode {
                     if let Some(bridge) = cloud_bridge.take() {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
+                        bridge.set_remote_automation_hook(None);
                         bridge.set_remote_upgrade_hook(None, None);
                         bridge.set_remote_upgrade_status_hooks(None, None);
                         drop(bridge);

@@ -387,7 +387,8 @@ pub(crate) fn evict_archived_idle_slot(
     let mut map = slots.lock();
     let should_evict = map.get(&key).is_some_and(|slot| {
         let guard = slot.lock();
-        !guard.ownership_lost && guard.state.is_archived() && !guard.drain_active
+        // A stopping slot belongs to its stopper, which schedules what arrives meanwhile.
+        !guard.ownership_lost && !guard.stopping && guard.state.is_archived() && !guard.drain_active
     });
     if should_evict {
         map.remove(&key);

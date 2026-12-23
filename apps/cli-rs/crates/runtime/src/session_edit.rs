@@ -100,7 +100,11 @@ pub(crate) fn session_terminate(
         .as_ref()
         .ok_or_else(|| PortError::capability_unavailable("sessionTerminate"))?;
     runtime.block_on_sync("tokio runtime unavailable", async {
-        runner.stop_session_runtime(workspace_id, &session_id).await;
+        if runner.stop_session_runtime(workspace_id, &session_id).await {
+            runner
+                .reschedule_if_owned_in_meta(workspace_id, &session_id)
+                .await;
+        }
         Ok(())
     })?;
     Ok(json!({ "type": "session/terminate_response", "sessionId": session_id, "success": true }))

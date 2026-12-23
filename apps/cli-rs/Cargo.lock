@@ -2873,6 +2873,7 @@ dependencies = [
  "parking_lot",
  "portable-pty",
  "reqwest 0.13.5",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",

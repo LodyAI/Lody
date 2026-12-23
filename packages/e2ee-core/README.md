@@ -240,9 +240,9 @@ Tests use fixed synthetic vectors, real SQLite, real P-384, ML-DSA-65 and X-Wing
 processes. The `test/generate-*.py` scripts regenerate synthetic vectors, except that
 `ledger-v2-vector.json` is never regenerated after the [ledger freeze](INVARIANTS.md).
 `ledger-rejections-v1-vector.json` extends that chain with records that each break one rule of
-formats-v1 §2–§4; add a case there when a ledger rule is added. `pq-boundary-vector.json` holds
-published ML-DSA-65, ML-KEM-768 and P-384 boundary cases chosen by
-`test/select-pq-boundary-vectors.py`.
+formats-v1 §2–§4; add a case there when a ledger rule is added, and copy the file to loro-repo,
+whose Rust tests run the same bytes. `pq-boundary-vector.json` holds published ML-DSA-65,
+ML-KEM-768 and P-384 boundary cases chosen by `test/select-pq-boundary-vectors.py`.
 
 
 Streams adapters and the Lab use the workspace catalog version. Node hosts can share

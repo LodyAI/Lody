@@ -446,10 +446,10 @@ import {
   type ContextChipAction,
   type ContextChipAutoDeliveryAction,
   type PrCiRun,
-  type WorkspaceLocationKind,
 } from './session-info-chips';
 import {
   resolveSessionInfoBarAutoDeliveryAction,
+  resolveSessionInfoBarContext,
   resolveSessionInfoBarGitHubActionIds,
   shouldDisableSessionInfoBarGitHubActionForHydration,
 } from './session-info-action-state';
@@ -3458,32 +3458,41 @@ export const SessionChatInterface = memo(
           provider: externalHistoryProviderLabel ?? 'external',
         })
       : undefined;
-    // Resolve local project metadata for header display
-    const resolvedLocalProjectMeta = useMemo(() => {
-      const proj = session.project as { kind?: string; localProjectId?: string } | undefined;
-      if (proj?.kind !== 'local' || !proj.localProjectId) return null;
-      return sessionMachineLocalProjects[proj.localProjectId as LocalProjectId] ?? null;
-    }, [session.project, sessionMachineLocalProjects]);
+    // Resolve local project metadata for header display. The daemon writes live
+    // project and worktree metadata to the workspace owner, so prefer it over a
+    // child session's creation-time snapshot.
+    const workspaceProject = workspaceSession?.project ?? session.project;
+    const isWorkspaceWorktree = workspaceSession?.isWorktree ?? session.isWorktree;
+    const resolvedLocalProjectMeta =
+      workspaceProject?.kind === 'local'
+        ? (sessionMachineLocalProjects[workspaceProject.localProjectId] ?? null)
+        : null;
     const sessionWorkspacePath = useMemo(() => {
       return resolveSessionWorkspacePath({
         sessionId: session.id,
-        ownerSessionId: session.parentSessionId,
-        isWorktree: session.isWorktree,
+        ownerSessionId: session.parentSessionId ?? workspaceSession?.id,
+        isWorktree: isWorkspaceWorktree,
         dotlodyPath: machineDotlodyPath,
-        project: session.project,
+        project: workspaceProject,
         localProjectRootPath: resolvedLocalProjectMeta?.rootPath,
-        repoFullName: resolveProjectGitHubRepo(session.project) ?? session.repoFullName,
-        legacyWorkspacePath: sessionMachine?.workspacePaths?.[session.id],
+        repoFullName:
+          resolveProjectGitHubRepo(workspaceProject) ??
+          workspaceSession?.repoFullName ??
+          session.repoFullName,
+        legacyWorkspacePath:
+          (workspaceSession ? sessionMachine?.workspacePaths?.[workspaceSession.id] : undefined) ??
+          sessionMachine?.workspacePaths?.[session.id],
       });
     }, [
+      isWorkspaceWorktree,
       machineDotlodyPath,
       resolvedLocalProjectMeta?.rootPath,
       session.id,
-      session.isWorktree,
       session.parentSessionId,
-      session.project,
       session.repoFullName,
       sessionMachine,
+      workspaceProject,
+      workspaceSession,
     ]);
     const composerAgent = useMemo(
       () => agentSwitch.resolveComposerAgent(queuedEdit),
@@ -7620,53 +7629,22 @@ export const SessionChatInterface = memo(
     // publishes every changed Member). `getSessionGitHubState` already reads
     // the workspace-owner fields that `projectRunMetaPatch` aggregates across
     // every Member, including its committed-diff fallback for mixed groups.
-    const selectedMemberInPlace =
-      selectedProjectMemberRow?.access === 'additional' ||
-      selectedProjectMemberRow?.access === 'link';
-    const infoBarProjectName = sessionProjectRun
-      ? repoFullName || selectedProjectMemberRow?.path || null
-      : repoFullName || resolvedLocalProjectMeta?.name || null;
-    const infoBarBranch = sessionProjectRun
-      ? (selectedProjectMemberRow?.branch ?? null)
-      : session.branchName?.trim() || null;
-    const infoBarWorkspaceLocation = useMemo<{
-      kind: WorkspaceLocationKind;
-      path?: string | null;
-    } | null>(() => {
-      if (sessionProjectRun && selectedProjectMemberRow) {
-        const base = sessionWorkspacePath?.replace(/[\\/]+$/, '');
-        return {
-          kind: selectedMemberInPlace
-            ? 'folder'
-            : repoFullName && !isGitLabContext
-              ? 'github-worktree'
-              : 'worktree',
-          // A Member used in place lives outside the conversation's main
-          // directory; the snapshot does not carry its host path, so do not
-          // pretend the mount path is copyable.
-          path: selectedMemberInPlace || !base ? null : `${base}/${selectedProjectMemberRow.path}`,
-        };
-      }
-      if (session.isWorktree) {
-        return {
-          kind: repoFullName && !isGitLabContext ? 'github-worktree' : 'worktree',
-          path: sessionWorkspacePath,
-        };
-      }
-      return resolvedLocalProjectMeta ? { kind: 'folder', path: sessionWorkspacePath } : null;
-    }, [
-      isGitLabContext,
-      repoFullName,
-      resolvedLocalProjectMeta,
-      selectedMemberInPlace,
+    const {
+      projectName: infoBarProjectName,
+      branch: infoBarBranch,
+      workspaceLocation: infoBarWorkspaceLocation,
+      diffStat: infoBarDiffStat,
+    } = resolveSessionInfoBarContext({
+      isProjectRun: Boolean(sessionProjectRun),
       selectedProjectMemberRow,
-      session.isWorktree,
-      sessionProjectRun,
-      sessionWorkspacePath,
-    ]);
-    const infoBarDiffStat = sessionProjectRun
-      ? (selectedProjectMemberRow?.diff ?? null)
-      : changesDiffStat;
+      repoFullName,
+      isGitLabContext,
+      isWorktree: isWorkspaceWorktree,
+      workspacePath: sessionWorkspacePath,
+      localProjectName: resolvedLocalProjectMeta?.name,
+      branchName: workspaceSession?.branchName?.trim() || session.branchName?.trim() || null,
+      changesDiffStat,
+    });
 
     const activePrMergeQueueEnabled = Boolean(activePrData?.pullRequest.mergeQueue?.enabled);
     const activePrQueuedForMerge = Boolean(activePrData?.pullRequest.mergeQueue?.inQueue);
@@ -9710,143 +9688,148 @@ export const SessionChatInterface = memo(
                                 <GenuiDiagnosticsContext.Provider value={genuiDiagnostics.record}>
                                   <GenuiStateContext.Provider value={genuiStateTracker.record}>
                                     <GenuiCapabilitiesContext.Provider value={genuiCapabilities}>
-                                    <SessionChatStream
-                                      key={session.id}
-                                      ref={chatStreamRef}
-                                      sessionId={session?.id}
-                                      workspaceId={workspaceId}
-                                      showSenderIdentity={isMultiMember}
-                                      view={conversationView}
-                                      isVisible={isVisible}
-                                      unreadEntry={unreadEntry}
-                                      sessionCreatedAt={session?.createdAt}
-                                      dividerLabel={sessionDividerLabel}
-                                      {...stylex.props(styles.stream)}
-                                      leadingContent={openedByConversationStart}
-                                      emptyState={chatStreamEmptyState}
-                                      trailingContent={
-                                        unsentFirstMessage ? undefined : (
-                                          <>
-                                            {pendingMessages.trailingContent}
-                                            {autoDeliveryStatus || continuation.views.length > 0 ? (
-                                              // The stream's trailing row is full-bleed, so the
-                                              // automation notes mount one shared conversation column.
-                                              <ConversationColumn
-                                                {...stylex.props(styles.continuationNotesColumn)}
-                                              >
-                                                {autoDeliveryStatus ? (
-                                                  <SessionAutoDeliveryNote
-                                                    status={autoDeliveryStatus}
-                                                    now={continuationNow}
-                                                    compact={isMobile}
-                                                    busy={continuation.busy}
-                                                    options={continuation.autoDeliverOptions}
-                                                    onOptionsChange={
-                                                      continuation.supported
-                                                        ? (next) =>
-                                                            void continuation.setAutoDeliver(next)
-                                                        : undefined
-                                                    }
-                                                    onTurnOff={
-                                                      continuation.supported
-                                                        ? () =>
-                                                            void continuation.setAutoDeliver(false)
-                                                        : undefined
-                                                    }
-                                                    onDismiss={
-                                                      continuation.supported
-                                                        ? () =>
-                                                            void continuation.setAutoDeliver(false)
-                                                        : undefined
-                                                    }
-                                                    onResume={() => {
-                                                      void setTreeCollaborationStopped(
-                                                        session.id,
-                                                        false
-                                                      )
-                                                        .then(continuation.refresh)
-                                                        .catch(() =>
-                                                          toast.error(
-                                                            t('sessions.relations.controlFailed')
-                                                          )
-                                                        );
-                                                    }}
-                                                  />
-                                                ) : null}
-                                                {continuation.views.map((view) => (
-                                                  <SessionContinuationNote
-                                                    key={view.id}
-                                                    view={
-                                                      continuation.error
-                                                        ? { ...view, block: 'unavailable' }
-                                                        : view
-                                                    }
-                                                    now={continuationNow}
-                                                    compact={isMobile}
-                                                    statusUnavailable={continuation.error}
-                                                    onCancel={continuation.cancel}
-                                                    onResume={() => {
-                                                      void setTreeCollaborationStopped(
-                                                        session.id,
-                                                        false
-                                                      )
-                                                        .then(continuation.refresh)
-                                                        .catch(() =>
-                                                          toast.error(
-                                                            t('sessions.relations.controlFailed')
-                                                          )
-                                                        );
-                                                    }}
-                                                  />
-                                                ))}
-                                              </ConversationColumn>
-                                            ) : null}
-                                          </>
-                                        )
-                                      }
-                                      localUserMessages={pendingMessages.localUserMessages}
-                                      agentActivityLabel={agentActivityLabel}
-                                      agentActivityTone={agentActivityTone}
-                                      agentActivityShimmer={agentActivityShimmer}
-                                      liveTurnActivity={liveTurnActivity}
-                                      historyLive={historyLive}
-                                      presenceLastOutputAt={presenceLastOutputAt}
-                                      onFileDiffClick={onFileDiffClick}
-                                      onFilePathClick={
-                                        onFilePathClick ? handleFilePathClick : undefined
-                                      }
-                                      onOpenHtmlFile={handleOpenHtmlAttachment}
-                                      onOpenFileAttachment={onOpenFileAttachment}
-                                      onAnnotateImage={
-                                        isArchivedSession ? undefined : handleAnnotateImage
-                                      }
-                                      messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
-                                      assistantActions={assistantQuickActions}
-                                      assistantActionsMessageId={
-                                        latestCompletedProposedPlan?.entryId
-                                      }
-                                      onCopyContext={(messageId) => {
-                                        void handleCopyConversationHistory(messageId);
-                                      }}
-                                      onForkAsText={(messageId) => {
-                                        void handleForkAsText(messageId);
-                                      }}
-                                      onForkLastAssistant={onForkLastAssistant}
-                                      forkDraftUserId={currentUser?.id}
-                                      forkWorktreeAvailability={forkWorktreeAvailability}
-                                      onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
-                                      onEditLastUser={
-                                        editableLastUserMessageId ? handleEditLastUser : undefined
-                                      }
-                                      editMentionContext={editMentionContext}
-                                      onResendUndelivered={handleResendUndelivered}
-                                      capacityRetry={capacityRetry ?? undefined}
-                                      forkingAssistantMessageId={forkingAssistantMessageId}
-                                      onNavigateSession={onNavigateSession}
-                                      conversationFontSize={conversationFontSize}
-                                      suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
-                                      outlineOverlayRoot={outlineOverlayRoot}
-                                    />
+                                      <SessionChatStream
+                                        key={session.id}
+                                        ref={chatStreamRef}
+                                        sessionId={session?.id}
+                                        workspaceId={workspaceId}
+                                        showSenderIdentity={isMultiMember}
+                                        view={conversationView}
+                                        isVisible={isVisible}
+                                        unreadEntry={unreadEntry}
+                                        sessionCreatedAt={session?.createdAt}
+                                        dividerLabel={sessionDividerLabel}
+                                        {...stylex.props(styles.stream)}
+                                        leadingContent={openedByConversationStart}
+                                        emptyState={chatStreamEmptyState}
+                                        trailingContent={
+                                          unsentFirstMessage ? undefined : (
+                                            <>
+                                              {pendingMessages.trailingContent}
+                                              {autoDeliveryStatus ||
+                                              continuation.views.length > 0 ? (
+                                                // The stream's trailing row is full-bleed, so the
+                                                // automation notes mount one shared conversation column.
+                                                <ConversationColumn
+                                                  {...stylex.props(styles.continuationNotesColumn)}
+                                                >
+                                                  {autoDeliveryStatus ? (
+                                                    <SessionAutoDeliveryNote
+                                                      status={autoDeliveryStatus}
+                                                      now={continuationNow}
+                                                      compact={isMobile}
+                                                      busy={continuation.busy}
+                                                      options={continuation.autoDeliverOptions}
+                                                      onOptionsChange={
+                                                        continuation.supported
+                                                          ? (next) =>
+                                                              void continuation.setAutoDeliver(next)
+                                                          : undefined
+                                                      }
+                                                      onTurnOff={
+                                                        continuation.supported
+                                                          ? () =>
+                                                              void continuation.setAutoDeliver(
+                                                                false
+                                                              )
+                                                          : undefined
+                                                      }
+                                                      onDismiss={
+                                                        continuation.supported
+                                                          ? () =>
+                                                              void continuation.setAutoDeliver(
+                                                                false
+                                                              )
+                                                          : undefined
+                                                      }
+                                                      onResume={() => {
+                                                        void setTreeCollaborationStopped(
+                                                          session.id,
+                                                          false
+                                                        )
+                                                          .then(continuation.refresh)
+                                                          .catch(() =>
+                                                            toast.error(
+                                                              t('sessions.relations.controlFailed')
+                                                            )
+                                                          );
+                                                      }}
+                                                    />
+                                                  ) : null}
+                                                  {continuation.views.map((view) => (
+                                                    <SessionContinuationNote
+                                                      key={view.id}
+                                                      view={
+                                                        continuation.error
+                                                          ? { ...view, block: 'unavailable' }
+                                                          : view
+                                                      }
+                                                      now={continuationNow}
+                                                      compact={isMobile}
+                                                      statusUnavailable={continuation.error}
+                                                      onCancel={continuation.cancel}
+                                                      onResume={() => {
+                                                        void setTreeCollaborationStopped(
+                                                          session.id,
+                                                          false
+                                                        )
+                                                          .then(continuation.refresh)
+                                                          .catch(() =>
+                                                            toast.error(
+                                                              t('sessions.relations.controlFailed')
+                                                            )
+                                                          );
+                                                      }}
+                                                    />
+                                                  ))}
+                                                </ConversationColumn>
+                                              ) : null}
+                                            </>
+                                          )
+                                        }
+                                        localUserMessages={pendingMessages.localUserMessages}
+                                        agentActivityLabel={agentActivityLabel}
+                                        agentActivityTone={agentActivityTone}
+                                        agentActivityShimmer={agentActivityShimmer}
+                                        liveTurnActivity={liveTurnActivity}
+                                        historyLive={historyLive}
+                                        presenceLastOutputAt={presenceLastOutputAt}
+                                        onFileDiffClick={onFileDiffClick}
+                                        onFilePathClick={
+                                          onFilePathClick ? handleFilePathClick : undefined
+                                        }
+                                        onOpenHtmlFile={handleOpenHtmlAttachment}
+                                        onOpenFileAttachment={onOpenFileAttachment}
+                                        onAnnotateImage={
+                                          isArchivedSession ? undefined : handleAnnotateImage
+                                        }
+                                        messageFileDiffEntriesByTurn={messageFileDiffEntriesByTurn}
+                                        assistantActions={assistantQuickActions}
+                                        assistantActionsMessageId={
+                                          latestCompletedProposedPlan?.entryId
+                                        }
+                                        onCopyContext={(messageId) => {
+                                          void handleCopyConversationHistory(messageId);
+                                        }}
+                                        onForkAsText={(messageId) => {
+                                          void handleForkAsText(messageId);
+                                        }}
+                                        onForkLastAssistant={onForkLastAssistant}
+                                        forkDraftUserId={currentUser?.id}
+                                        forkWorktreeAvailability={forkWorktreeAvailability}
+                                        onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
+                                        onEditLastUser={
+                                          editableLastUserMessageId ? handleEditLastUser : undefined
+                                        }
+                                        editMentionContext={editMentionContext}
+                                        onResendUndelivered={handleResendUndelivered}
+                                        capacityRetry={capacityRetry ?? undefined}
+                                        forkingAssistantMessageId={forkingAssistantMessageId}
+                                        onNavigateSession={onNavigateSession}
+                                        conversationFontSize={conversationFontSize}
+                                        suppressStickyAutoScrollRef={suppressStickyAutoScrollRef}
+                                        outlineOverlayRoot={outlineOverlayRoot}
+                                      />
                                     </GenuiCapabilitiesContext.Provider>
                                   </GenuiStateContext.Provider>
                                 </GenuiDiagnosticsContext.Provider>
