@@ -1601,7 +1601,7 @@ pub async fn poll_gitlab_targets(
             .push(spec.clone());
     }
 
-    let host_summaries: Vec<PrPollPassSummary> = stream::iter(by_host.into_iter())
+    let host_summaries: Vec<PrPollPassSummary> = stream::iter(by_host)
         .map(|(instance_id, host_targets)| {
             let rt = runtime.clone();
             let store = Arc::clone(&store);
@@ -1712,8 +1712,8 @@ async fn poll_gitlab_host(
         return Ok(summary);
     };
 
-    let mut groups: BTreeMap<(String, String), Vec<(String, GitLabMrTargetSpec, String)>> =
-        BTreeMap::new();
+    type RepoTargetBatch = Vec<(String, GitLabMrTargetSpec, String)>;
+    let mut groups: BTreeMap<(String, String), RepoTargetBatch> = BTreeMap::new();
     for t_key in selected {
         if let Some((spec, lane)) = parsed_map.remove(&t_key) {
             groups

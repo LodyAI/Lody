@@ -28,7 +28,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -37,6 +37,7 @@ use tokio::net::TcpListener;
 struct SyncTrackingProjects {
     records: Arc<Mutex<BTreeMap<LocalProjectId, LocalProjectRecord>>>,
     sync_calls: Arc<AtomicUsize>,
+    synced: Arc<tokio::sync::Notify>,
 }
 
 impl SyncTrackingProjects {
@@ -44,6 +45,7 @@ impl SyncTrackingProjects {
         Self {
             records: Arc::new(Mutex::new(BTreeMap::new())),
             sync_calls: Arc::new(AtomicUsize::new(0)),
+            synced: Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -76,6 +78,7 @@ impl ProjectStorePort for SyncTrackingProjects {
         summary: &LocalProjectGitSummary,
     ) -> PortResult<bool> {
         self.sync_calls.fetch_add(1, Ordering::SeqCst);
+        self.synced.notify_waiters();
         let mut guard = self.records.lock();
         let Some(rec) = guard.get_mut(project_id) else {
             return Ok(false);
@@ -613,14 +616,14 @@ async fn mount_refreshes_workspace_local_project_git_metadata_once_in_background
     let (runtime, _hub, _auto, _poller) = make_runtime(&tmp, Arc::clone(&projects));
 
     let ws = WorkspaceId("ws_cloud".to_owned());
+    let notified = projects.synced.notified();
     runtime
         .attach_workspace(&ws, Some(WorkspaceSecurityMode::Plaintext))
         .expect("attach workspace");
 
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while projects.sync_calls.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(3), notified)
+        .await
+        .expect("background git metadata refresh ran");
     assert_eq!(projects.sync_calls.load(Ordering::SeqCst), 1);
     let refreshed = projects.get_project(&proj.project_id).unwrap().unwrap();
     assert_eq!(
