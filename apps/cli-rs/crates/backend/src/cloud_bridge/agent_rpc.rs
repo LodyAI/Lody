@@ -1,5 +1,6 @@
 //! Ordinary workspaces use the existing workspace-scoped JSON RPC streams.
 //! Configuration content travels in sealed prepare/execute exchanges.
+use super::automation_rpc::{MACHINE_AUTOMATION_CONTROL_METHOD, SESSION_AUTOMATION_CONTROL_METHOD};
 use super::code_collab_v3_streams::{
     CodeCollabV3StreamsAuthCache, is_code_collab_v3_remote_method,
     parse_rpc_request_batch_with_raw_sizes,
@@ -123,6 +124,8 @@ fn is_supported_method(method: &str) -> bool {
             | "machine/bug-report"
             | "machine/restart"
             | "machine/upgrade"
+            | MACHINE_AUTOMATION_CONTROL_METHOD
+            | SESSION_AUTOMATION_CONTROL_METHOD
             | "machine/acp-binary-status"
             | "machine/acp-binary-install"
             | "machine/acp-authenticate"
@@ -294,6 +297,16 @@ impl CloudCoordinator {
             self.ctx.provider_check.is_some(),
             self.ctx.preview_control.is_some(),
         )
+    }
+
+    pub(super) fn published_agent_capabilities_for_workspace(&self, ws: &str) -> Vec<&'static str> {
+        let mut caps = self.published_agent_capabilities().to_vec();
+        if self.workspace_stream_mode(ws) == super::WorkspaceStreamMode::Plaintext
+            && self.session.remote_automation_handshake().0
+        {
+            caps.push("remoteAutomationControl");
+        }
+        caps
     }
 
     pub(super) async fn setup_control(
@@ -553,13 +566,13 @@ impl CloudCoordinator {
             link.auth.mark_auth_healthy(snap.generation);
             let sync = Arc::clone(&self.ctx.sync_port);
             let workspace = WorkspaceId(ws.clone());
-            let caps = self.published_agent_capabilities();
+            let caps = self.published_agent_capabilities_for_workspace(ws);
             if !matches!(
                 tokio::task::spawn_blocking(move || {
                     sync.control_machine_agents_with_capabilities(
                         &workspace,
                         json!({"action":"list"}),
-                        caps,
+                        &caps,
                     )
                 })
                 .await,
@@ -964,6 +977,42 @@ impl CloudCoordinator {
                     "success": true,
                     "message": "pong",
                 })),
+                MACHINE_AUTOMATION_CONTROL_METHOD => {
+                    Some(self.handle_machine_automation_control(link))
+                }
+                SESSION_AUTOMATION_CONTROL_METHOD => {
+                    if let Ok(permit) = safe_slots.clone().try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let params = req["params"].clone();
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                                return;
+                            }
+                            match owner
+                                .handle_session_automation_control(&scope, &params)
+                                .await
+                            {
+                                Ok(result) => response["result"] = result,
+                                Err(err) => {
+                                    response["error"] = json!({
+                                        "code": "request_failed",
+                                        "message": err,
+                                    });
+                                }
+                            }
+                            owner.send_provider_result(&scope, &target, &response).await;
+                        });
+                        continue;
+                    }
+                    response["error"] = json!({
+                        "code": "request_failed",
+                        "message": "Automation control worker busy; retry."
+                    });
+                    None
+                }
                 "machine/bug-report" => {
                     if let Ok(permit) = safe_slots.clone().try_acquire_owned() {
                         let owner = self.clone();
@@ -1750,6 +1799,8 @@ mod tests {
             "machine/bug-report",
             "machine/restart",
             "machine/upgrade",
+            "machine/automation-control",
+            "session/automation-control",
             "session/dispatch-turn",
             "session/fork",
             "session/generate-title",

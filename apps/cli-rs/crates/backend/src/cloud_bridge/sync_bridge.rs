@@ -164,6 +164,18 @@ impl CloudSyncBridge {
         guard.on_restart = on_restart;
     }
 
+    pub fn set_remote_automation_hook(
+        &self,
+        hook: Option<super::automation_rpc::RemoteAutomationControlHook>,
+    ) {
+        self.remote_lifecycle.write().automation.hook = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn has_remote_automation_hook(&self) -> bool {
+        self.remote_lifecycle.read().automation.hook.is_some()
+    }
+
     pub fn set_remote_upgrade_hook(
         &self,
         hook: Option<PrepareManagedUpgradeHook>,
