@@ -11,6 +11,7 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
@@ -19,6 +20,8 @@ import { getIpcServices, onIpcEvent } from '@/lib/electron-ipc-client';
 import {
   DEFAULT_VSCODE_THEME_SELECTION,
   applyVSCodeThemeCssVariables,
+  beginThemeTransitionSuppression,
+  cancelThemeTransitionSuppression,
   createLodyVSCodeShikiThemeName,
   getBundledVSCodeThemeByIdSync,
   getCachedBundledVSCodeThemes,
@@ -226,19 +229,55 @@ function LodyThemeProvider({
       ? (nativeSystemTheme ?? browserResolvedTheme)
       : theme;
 
+  const lastAppliedThemeRef = useRef<{
+    resolvedTheme: ResolvedTheme;
+    palette: typeof palette;
+  } | null>(null);
+  const followsBrowserSystemThemeRef = useRef(false);
+
+  useIsomorphicLayoutEffect(() => {
+    followsBrowserSystemThemeRef.current = !palette && theme === 'system';
+  }, [palette, theme]);
+
   useEffect(() => {
     return onIpcEvent('app.nativeTheme', (resolved) => {
       setNativeSystemTheme(resolved);
     });
   }, []);
 
-  useIsomorphicLayoutEffect(() => {
-    const root = window.document.documentElement;
+  // Register on mount (before parent `NextThemesProvider`'s `useEffect`) so
+  // OS color-scheme changes install the transition guard synchronously before
+  // `next-themes`'s own `matchMedia` listener mutates `.dark` on `<html>`.
+  useEffect(() => {
+    if (typeof window.matchMedia !== 'function') {
+      return undefined;
+    }
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+    const handleColorSchemeChange = () => {
+      if (!followsBrowserSystemThemeRef.current) return;
+      const finish = beginThemeTransitionSuppression(window.document.documentElement);
+      finish({ flush: false });
+    };
+    if (typeof mediaQuery.addEventListener === 'function') {
+      mediaQuery.addEventListener('change', handleColorSchemeChange);
+      return () => {
+        mediaQuery.removeEventListener('change', handleColorSchemeChange);
+      };
+    }
+    if (typeof mediaQuery.addListener === 'function') {
+      mediaQuery.addListener(handleColorSchemeChange);
+      return () => {
+        mediaQuery.removeListener(handleColorSchemeChange);
+      };
+    }
+    return undefined;
+  }, []);
 
-    root.classList.remove('light', 'dark', ...UI_PALETTE_CLASSES);
-    root.classList.add(resolvedTheme, ...uiPaletteClassNames(resolvedTheme));
-    root.style.colorScheme = !palette && theme === 'system' ? 'light dark' : resolvedTheme;
-  }, [palette, resolvedTheme, theme]);
+  useEffect(() => {
+    return () => {
+      cancelThemeTransitionSuppression(window.document.documentElement);
+    };
+  }, []);
 
   // On Electron, keep the OS-drawn window chrome (notably the Windows title bar)
   // matching the in-app theme. Preserve `system` as the native source. This
@@ -266,30 +305,52 @@ function LodyThemeProvider({
 
   useIsomorphicLayoutEffect(() => {
     const root = window.document.documentElement;
-    const activeThemeId = getActiveVSCodeThemeId(resolvedTheme);
-    if (!activeThemeId) {
-      return undefined;
-    }
+    const lastApplied = lastAppliedThemeRef.current;
+    const shouldSuppressTransitions =
+      lastApplied !== null &&
+      (lastApplied.resolvedTheme !== resolvedTheme || lastApplied.palette !== palette);
+    const finishTransitionSuppression = shouldSuppressTransitions
+      ? beginThemeTransitionSuppression(root)
+      : undefined;
+    lastAppliedThemeRef.current = { resolvedTheme, palette };
 
-    const activeTheme = palette?.theme ?? getBundledVSCodeThemeByIdSync(activeThemeId);
-    if (!activeTheme) {
-      return undefined;
-    }
-    const application = applyVSCodeThemeCssVariables(root, activeTheme);
-
+    let application: ReturnType<typeof applyVSCodeThemeCssVariables> | undefined;
     const previous = new Map<string, string>();
-    for (const [name, value] of themeTokenCssVariables(palette?.tokens)) {
-      previous.set(name, root.style.getPropertyValue(name));
-      root.style.setProperty(name, value);
+
+    try {
+      root.classList.remove('light', 'dark', ...UI_PALETTE_CLASSES);
+      root.classList.add(resolvedTheme, ...uiPaletteClassNames(resolvedTheme));
+
+      const activeThemeId = getActiveVSCodeThemeId(resolvedTheme);
+      const activeTheme =
+        palette?.theme ??
+        (activeThemeId ? getBundledVSCodeThemeByIdSync(activeThemeId) : undefined);
+
+      if (activeTheme) {
+        application = applyVSCodeThemeCssVariables(root, activeTheme);
+      }
+
+      for (const [name, value] of themeTokenCssVariables(palette?.tokens)) {
+        previous.set(name, root.style.getPropertyValue(name));
+        root.style.setProperty(name, value);
+      }
+    } finally {
+      finishTransitionSuppression?.();
     }
+
     return () => {
       for (const [name, value] of previous) {
         if (value) root.style.setProperty(name, value);
         else root.style.removeProperty(name);
       }
-      application.dispose();
+      application?.dispose();
     };
   }, [resolvedTheme, palette]);
+
+  useIsomorphicLayoutEffect(() => {
+    const root = window.document.documentElement;
+    root.style.colorScheme = !palette && theme === 'system' ? 'light dark' : resolvedTheme;
+  }, [palette, resolvedTheme, theme]);
 
   const setTheme = useCallback(
     (nextTheme: Theme) => {
