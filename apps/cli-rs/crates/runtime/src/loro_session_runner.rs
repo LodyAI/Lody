@@ -1518,6 +1518,26 @@ impl LoroSessionRunner {
         } else {
             false
         };
+        if workspace_encrypted
+            && raw_turn_input_cfg
+                .as_ref()
+                .and_then(|cfg| cfg.get("_lodyAutomation"))
+                .is_some_and(|v| !v.is_null())
+            && !turn_verified
+        {
+            self.finish_simple_failure(
+                workspace_id,
+                session_id,
+                &turn_id,
+                &assistant_id,
+                "Encrypted workspace refused unsigned automation input.",
+                slot,
+                &sink,
+            )
+            .await;
+            roost_steer::clear_slot_active_assistant_id(slot);
+            return;
+        }
         let external_mcp_mounts = resolve_external_mcp_for_turn(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
