@@ -1162,6 +1162,9 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
     }
 
     // 3) Restart interruption: started_at set with no live registry entry finishes as interrupted without relaunch.
+    // Due far ahead, so only the explicit tick below sees it and the background scheduler cannot
+    // start the run before the test marks it as started.
+    let later = now2 + 3_600_000;
     let restart_wait = auto_store
         .register_run(
             &scope,
@@ -1174,15 +1177,15 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
                 env: None,
                 reason: Some("restarted".to_string()),
             },
-            now2 + 10,
+            later,
         )
         .unwrap();
     auto_store
-        .claim_wait(&scope, &restart_wait.id, now2 + 10)
+        .claim_wait(&scope, &restart_wait.id, later)
         .unwrap();
     assert!(
         auto_store
-            .claim_run_start(&scope, &restart_wait.id, now2 + 10)
+            .claim_run_start(&scope, &restart_wait.id, later)
             .unwrap()
     );
     runtime
@@ -1190,7 +1193,7 @@ async fn managed_run_fast_exit_delivers_once_cancel_kills_process_and_restart_in
             &local_caller(),
             AppCommand::TickWorkspaceSchedulers {
                 workspace_id: ws.clone(),
-                now_ms: Some(now2 + 20),
+                now_ms: Some(later + 10),
             },
         )
         .await

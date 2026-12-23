@@ -356,6 +356,19 @@ fn setup_reconcile_runtime() -> (
     Arc<ReconcileTestInbox>,
     Arc<VirtualClock>,
 ) {
+    setup_reconcile_runtime_with(Arc::new(FakeAcpLauncher {
+        cancel_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    }))
+}
+
+fn setup_reconcile_runtime_with(
+    acp: Arc<dyn AcpLauncherPort>,
+) -> (
+    DaemonRuntime,
+    Arc<LoroEngineHub>,
+    Arc<ReconcileTestInbox>,
+    Arc<VirtualClock>,
+) {
     let mid = MachineId("m-reconcile-1".to_string());
     let hub = LoroEngineHub::in_memory(mid.clone());
     let inbox = Arc::new(ReconcileTestInbox::default());
@@ -382,9 +395,7 @@ fn setup_reconcile_runtime() -> (
             github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
-            acp: Arc::new(FakeAcpLauncher {
-                cancel_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            }),
+            acp,
             pty: Arc::new(lody_ports::UnavailablePtyPort),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: None,
@@ -395,6 +406,50 @@ fn setup_reconcile_runtime() -> (
     )
     .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>);
     (runtime, hub, inbox, clock)
+}
+
+/// Finishes every prompt, so a session is idle again once its turn has run.
+struct FinishingAcpLauncher;
+struct FinishingAcpSession(Arc<dyn AcpEventSink>);
+
+impl AcpLauncherPort for FinishingAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        4
+    }
+    fn launch_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        Ok(Box::new(FinishingAcpSession(sink)))
+    }
+}
+
+impl AcpSessionPort for FinishingAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-finishing"
+    }
+    fn send_prompt(&self, _: &str) -> PortResult<()> {
+        let sink = Arc::clone(&self.0);
+        drop(tokio::spawn(async move {
+            sink.on_acp_event(lody_ports::AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        }));
+        Ok(())
+    }
+    fn steer(&self, _: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::Applied)
+    }
+    fn reply_permission(&self, _: &PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        Ok(())
+    }
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
 }
 
 fn seed_session_meta(hub: &LoroEngineHub, ws: &WorkspaceId, sid: &str, backend: &str) {
@@ -3901,7 +3956,9 @@ async fn offline_remote_completion_signaled_in_meta_reconciles_and_wakes_parent_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_then_human_message_unpauses_and_delivers_pending_receipt_once() {
-    let (runtime, hub, inbox, clock) = setup_reconcile_runtime();
+    // Delivery waits for the human turn to end, so this agent has to end it.
+    let (runtime, hub, inbox, clock) =
+        setup_reconcile_runtime_with(Arc::new(FinishingAcpLauncher));
     let ws = WorkspaceId("ws-inbox-human-resume".into());
     seed_session_meta(&hub, &ws, "sess-caller", "loro");
     seed_session_meta(&hub, &ws, "sess-never-paused", "loro");
