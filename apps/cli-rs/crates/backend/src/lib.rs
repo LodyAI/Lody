@@ -16,6 +16,7 @@ pub mod e2ee_mount_fsm;
 mod e2ee_streams_crypto;
 pub mod e2ee_streams_rpc;
 mod github_catalog;
+pub mod identity_restore;
 pub mod loro_streams;
 pub mod roost_transport;
 pub mod sync_fsm;
@@ -77,6 +78,12 @@ pub use e2ee_streams_rpc::{
     E2eeRpcRequestHandler, E2eeRpcTokenSource, E2eeStreamsRpcTransport, MonotonicStreamCursor,
     WorkspaceAccessRpcTokenSource, e2ee_rpc_req_stream_id, e2ee_rpc_req_stream_url,
     e2ee_rpc_res_stream_id, e2ee_rpc_res_stream_url, validate_e2ee_rpc_stream_url,
+};
+pub use identity_restore::{
+    CLI_EXIT_CODE_AUTH_FAILURE, CLI_EXIT_CODE_RETRYABLE_STARTUP,
+    MACHINE_IDENTITY_RESTORE_INTENT_FILE, MachineIdentityRestoreError,
+    MachineIdentityRestoreIntent, apply_pending_machine_identity_restore,
+    cancel_prepared_machine_identity_restore, prepare_machine_identity_restore,
 };
 pub use lody_core::ServerProfile;
 pub use lody_core::profile::{
