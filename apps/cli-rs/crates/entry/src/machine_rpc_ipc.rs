@@ -415,6 +415,17 @@ async fn dispatch_local_machine_rpc_payload(
         | "plugin/mutate"
         | "plugin/attachment-search"
         | "plugin/attachment-resolve" => {
+            match crate::machine_rpc_ops::workspace_is_encrypted(
+                &st.service,
+                &caller,
+                &workspace_id,
+            )
+            .await
+            {
+                Ok(true) => return rpc_err_200("e2ee_feature_unavailable"),
+                Ok(false) => {}
+                Err(err) => return rpc_port_err(&err),
+            }
             if serde_json::to_vec(&payload).is_ok_and(|bytes| bytes.len() > 262_144) {
                 return rpc_port_err(&PortError::new(
                     PortErrorKind::InvalidInput,
@@ -846,5 +857,99 @@ mod tests {
         assert_eq!(val["accepted"], true);
         assert_eq!(val["disposition"], "accepted");
         assert!(val.get("error").is_none());
+    }
+
+    #[tokio::test]
+    async fn local_plugin_rpc_refuses_encrypted_workspace() {
+        use axum::body::to_bytes;
+        use lody_app::{
+            AppCommand, AppQuery, AppResponse, ApplicationService, AttachedWorkspaceView,
+            WorkspaceSecurityMode,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct EncryptedWorkspaceService {
+            plugin_called: AtomicBool,
+        }
+
+        impl ApplicationService for EncryptedWorkspaceService {
+            fn query(
+                &self,
+                _caller: &VerifiedPrincipal,
+                query: AppQuery,
+            ) -> PortResult<AppResponse> {
+                match query {
+                    AppQuery::ListAttachedWorkspaces => Ok(AppResponse::AttachedWorkspacesListed {
+                        workspaces: vec![AttachedWorkspaceView {
+                            workspace_id: WorkspaceId("ws-enc".to_string()),
+                            security_mode: WorkspaceSecurityMode::Encrypted {
+                                genesis_hash: "gen-1".to_string(),
+                            },
+                            active_session_count: 0,
+                        }],
+                    }),
+                    _ => unreachable!(),
+                }
+            }
+
+            fn execute(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _command: AppCommand,
+            ) -> PortResult<AppResponse> {
+                unreachable!()
+            }
+
+            fn plugin_machine_rpc(
+                &self,
+                _caller: &VerifiedPrincipal,
+                _workspace_id: &WorkspaceId,
+                _scope_grant: Option<Value>,
+                _method: &str,
+                _params: &Value,
+            ) -> PortResult<Value> {
+                self.plugin_called.store(true, Ordering::SeqCst);
+                Ok(json!({ "type": "plugin/catalog", "installations": [] }))
+            }
+        }
+
+        let svc = Arc::new(EncryptedWorkspaceService {
+            plugin_called: AtomicBool::new(false),
+        });
+        let mcp_dispatcher = Arc::new(crate::mcp_http::McpDispatcher::new(
+            Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            "0.0.0-test",
+        ));
+        let st = Arc::new(ServerState {
+            service: Arc::clone(&svc) as Arc<dyn ApplicationService>,
+            mcp_dispatcher,
+            data_plane: None,
+            machine_id: "m-enc".to_string(),
+            local_user_id: Arc::new(parking_lot::RwLock::new("u-1".to_string())),
+            data_dir: std::env::temp_dir(),
+            home_dir: String::new(),
+            version: "0.0.0-test".to_string(),
+            token: "tok".to_string(),
+            supervisor: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            task_tracker: tokio_util::task::TaskTracker::new(),
+        });
+
+        let payload = json!({
+            "machineId": "m-enc",
+            "workspaceId": "ws-enc",
+            "method": "plugin/catalog",
+            "params": {}
+        });
+        let resp = dispatch_local_machine_rpc_payload(st, payload, 128).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["ok"], false, "{body}");
+        assert_eq!(body["error"], "e2ee_feature_unavailable", "{body}");
+        assert!(
+            !svc.plugin_called.load(Ordering::SeqCst),
+            "encrypted workspace plugin request must not dispatch to plaintext worker"
+        );
     }
 }

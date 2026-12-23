@@ -132,4 +132,80 @@ describe('createRustPluginWorker', () => {
       rmSync(dataDir, { recursive: true, force: true });
     }
   });
+
+  it('enforces approval on plugin/control over machine-rpc except inspect', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'lody-plugin-worker-approval-'));
+    try {
+      const approvedRequests: object[] = [];
+      const w = startWorker({
+        dataDir,
+        approve: async (req) => {
+          approvedRequests.push(req);
+          return false;
+        },
+      });
+
+      const inspectRes = await w.call({
+        id: 1,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-1',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/control',
+          workspaceId: 'ws-1',
+          machineId: 'm-1',
+          params: { action: 'inspect', pluginId: 'instabox' },
+        },
+      });
+      expect(inspectRes.ok).toBe(true);
+      expect(approvedRequests).toHaveLength(0);
+
+      const deniedEnable = await w.call({
+        id: 2,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-1',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/control',
+          workspaceId: 'ws-1',
+          machineId: 'm-1',
+          params: { action: 'enable', pluginId: 'instabox' },
+        },
+      });
+      expect(deniedEnable.ok).toBe(false);
+      expect(deniedEnable.code).toBe('forbidden');
+      expect(deniedEnable.error).toBe('plugin_approval_required');
+      expect(approvedRequests).toHaveLength(1);
+
+      const catalog = await w.call({
+        id: 3,
+        kind: 'machine-rpc',
+        workspaceId: 'ws-1',
+        machineId: 'm-1',
+        userId: 'u-1',
+        machineOwner: true,
+        request: {
+          method: 'plugin/catalog',
+          workspaceId: 'ws-1',
+          machineId: 'm-1',
+          params: {},
+        },
+      });
+      expect(catalog.ok).toBe(true);
+      const installations = (
+        catalog.result as { installations: Array<{ manifest: { id: string }; enabled: boolean }> }
+      ).installations;
+      const instabox = installations.find((i) => i.manifest.id === 'instabox');
+      expect(instabox?.enabled).toBe(false);
+
+      const stopRes = await w.call({ id: 4, kind: 'shutdown' });
+      expect(stopRes.ok).toBe(true);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
 });

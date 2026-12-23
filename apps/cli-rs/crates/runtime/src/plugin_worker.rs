@@ -210,15 +210,18 @@ fn resolve_worker_binary_and_script(
 fn handle_host_rpc_request(
     dp: Option<&Arc<dyn DataPlaneSyncPort>>,
     method: &str,
-    _params: &Value,
+    params: &Value,
 ) -> Result<Value, String> {
     match method {
         "project-config" => {
             if dp.is_none() {
                 return Err("Workspace configuration unavailable".to_string());
             }
+            if params.get("changes").is_some_and(|v| !v.is_null()) {
+                return Err("Project-scoped plugin config writes are unavailable".to_string());
+            }
             // No shipped internal extension defines project-scoped config fields today;
-            // return an empty object cleanly until Flock project-config writes are needed.
+            // return an empty object cleanly for reads until Flock project-config writes are needed.
             Ok(json!({}))
         }
         other => Err(format!("Unsupported plugin host RPC method: {other}")),
@@ -255,17 +258,14 @@ impl PluginWorkerSupervisor {
         let host = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())?;
         let owner_key = (user_id.to_string(), host.data_dir.clone());
 
-        let old_worker = {
-            let mut guard = self.active.lock();
-            if let Some(w) = guard.as_ref()
-                && w.owner_key == owner_key
-                && w.is_alive()
-            {
-                return Ok((Arc::clone(&w.stdin), Arc::clone(&w.pending)));
-            }
-            guard.take()
-        };
-        if let Some(old) = old_worker {
+        let mut guard = self.active.lock();
+        if let Some(w) = guard.as_ref()
+            && w.owner_key == owner_key
+            && w.is_alive()
+        {
+            return Ok((Arc::clone(&w.stdin), Arc::clone(&w.pending)));
+        }
+        if let Some(old) = guard.take() {
             let shutdown_id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
             old.shutdown(shutdown_id);
         }
@@ -295,6 +295,11 @@ impl PluginWorkerSupervisor {
                         | "TEMP"
                         | "TMPDIR"
                         | "LANG"
+                        | "DISPLAY"
+                        | "WAYLAND_DISPLAY"
+                        | "XAUTHORITY"
+                        | "XDG_RUNTIME_DIR"
+                        | "DBUS_SESSION_BUS_ADDRESS"
                         | "SSL_CERT_FILE"
                         | "SSL_CERT_DIR"
                         | "NODE_EXTRA_CA_CERTS"
@@ -431,7 +436,7 @@ impl PluginWorkerSupervisor {
             reader: Some(reader),
             stderr_thread: Some(stderr_thread),
         };
-        *self.active.lock() = Some(worker);
+        *guard = Some(worker);
         Ok((stdin_slot, pending))
     }
 
@@ -528,7 +533,12 @@ impl PluginWorkerSupervisor {
         {
             obj.insert("scopeGrant".to_string(), grant);
         }
-        self.send_and_wait(ctx, user_id, frame, MACHINE_RPC_TIMEOUT)
+        let timeout = if method == "plugin/control" {
+            PLUGIN_CONTROL_TIMEOUT
+        } else {
+            MACHINE_RPC_TIMEOUT
+        };
+        self.send_and_wait(ctx, user_id, frame, timeout)
     }
 
     pub(crate) fn call_plugin_control(

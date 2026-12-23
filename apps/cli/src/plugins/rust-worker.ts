@@ -8,6 +8,7 @@ import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import type { PluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { formatErrorMessage } from '@/utils/format-error';
+import { installCliHttpGlobalDispatcher } from '@/utils/http-transport';
 import { rootLogger, routeLoggerToStderr } from '@/utils/logger';
 import {
   makePluginApproval,
@@ -204,6 +205,18 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
       });
       return;
     }
+    if (frame.request.method === 'plugin/control' && frame.request.params.action !== 'inspect') {
+      const approved = await approve(frame.request).catch(() => false);
+      if (!approved) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'plugin_approval_required',
+        });
+        return;
+      }
+    }
     try {
       const runtime = await getRuntime(frame.workspaceId, frame.machineId);
       const result = await runtime.runPromise(
@@ -348,6 +361,7 @@ function isDirectEntry(): boolean {
 
 if (isDirectEntry()) {
   routeLoggerToStderr();
+  installCliHttpGlobalDispatcher();
   const worker = createRustPluginWorker();
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     process.on(sig, () => {

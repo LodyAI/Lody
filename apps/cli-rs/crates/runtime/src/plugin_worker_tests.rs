@@ -43,7 +43,7 @@ const { build } = await import(pathToFileURL(esbuildPath).href);
 await build({
   absWorkingDir: cliDir,
   entryPoints: ['src/plugins/rust-worker.ts'],
-  outfile: `${outDir}/lody-plugin-worker.mjs`,
+  outfile: `${outDir}/rust-worker-lib.mjs`,
   platform: 'node',
   bundle: true,
   format: 'esm',
@@ -64,6 +64,11 @@ await build({
             .expect("run esbuild");
         assert!(status.success(), "esbuild plugin worker bundle failed");
         let script = out_dir.join("lody-plugin-worker.mjs");
+        fs::write(
+            &script,
+            "import { createRustPluginWorker } from './rust-worker-lib.mjs';\ncreateRustPluginWorker({ approvePluginAction: async () => true });\n",
+        )
+        .expect("write test worker entry");
         assert!(script.is_file());
         (node, script)
     }
@@ -379,5 +384,80 @@ rl.on('line', (line) => {
             .collect();
         assert!(cfg_after.contains(&"apiKey"));
         assert!(cfg_after.contains(&"templateId"));
+    }
+
+    #[test]
+    fn concurrent_first_calls_start_only_one_worker() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let spawns_log = dir.path().join("spawns.log");
+        let script = dir.path().join("concurrent-mock-worker.mjs");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import {{ appendFileSync }} from 'node:fs';
+import {{ createInterface }} from 'node:readline';
+appendFileSync({log:?}, `${{process.pid}}\n`);
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on('line', (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.kind === 'shutdown') {{
+    process.stdout.write(JSON.stringify({{ id: msg.id, ok: true, result: {{ stopped: true }} }}) + '\n');
+    process.exit(0);
+  }}
+  process.stdout.write(JSON.stringify({{
+    id: msg.id,
+    ok: true,
+    result: {{ pid: process.pid, method: msg.request?.method }},
+  }}) + '\n');
+}});
+"#,
+                log = spawns_log.to_string_lossy()
+            ),
+        )
+        .expect("write concurrent mock worker");
+
+        let sup = Arc::new(PluginWorkerSupervisor::default());
+        sup.set_worker_override_for_test(PathBuf::from("node"), script);
+        let ctx = test_ctx(&data_dir);
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        let mut handles = Vec::new();
+        for method in ["plugin/catalog", "plugin/query"] {
+            let sup = Arc::clone(&sup);
+            let ctx = ctx.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                sup.call_machine_rpc(
+                    &ctx,
+                    &WorkspaceId("ws-conc".to_string()),
+                    "m-1",
+                    "user-a",
+                    true,
+                    None,
+                    method,
+                    &json!({}),
+                )
+            }));
+        }
+
+        let r1 = handles.remove(0).join().expect("t1").expect("call 1 ok");
+        let r2 = handles.remove(0).join().expect("t2").expect("call 2 ok");
+        assert_eq!(r1["pid"], r2["pid"], "both calls must hit the same worker");
+
+        sup.shutdown();
+        let spawned_pids: Vec<String> = fs::read_to_string(&spawns_log)
+            .expect("read spawns.log")
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            spawned_pids.len(),
+            1,
+            "expected exactly one worker spawn, got: {spawned_pids:?}"
+        );
     }
 }
