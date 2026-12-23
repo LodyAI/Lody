@@ -7,8 +7,9 @@ use lody_app_protocol::{
     ClientStatusDto, DaemonStartParams, DaemonStatusResult, DaemonStopParams, DaemonStopResult,
     E2eeStateDto, FileResolveLocalParams, FileResolveLocalResult, HostAuthTokenParams,
     HostAuthTokenResult, HostKekUnwrapParams, HostKekUnwrapResult, HostKekWrapParams,
-    HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult, MachineRpcParams,
-    MachineRpcResult, McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
+    HostKekWrapResult, HostPasskeyAssertParams, HostPasskeyAssertResult,
+    HostRecoveryFileDialogParams, HostRecoveryFileDialogResult, MachineRpcParams, MachineRpcResult,
+    McpCallToolParams, McpCallToolResult, McpListToolsParams, McpListToolsResult,
     McpToolDescriptor, PreviewEndpointInfo, PreviewEndpointReportParams,
     PreviewEndpointReportResult, PreviewEndpointRevokeParams, PreviewEndpointRevokeResult,
     PreviewEndpointStatusParams, PreviewEndpointStatusResult, ProfileSwitchParams,
@@ -18,7 +19,8 @@ use lody_app_protocol::{
 use lody_client::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientHostBridge, ClientReply,
     ClientStartConfig, ClientStatus, E2eeState, ExternalDocBridgePort, KekCustodyPort,
-    LodyClientPort, PasskeyAssertionPort, SessionEvent,
+    LodyClientPort, PasskeyAssertionOutcome, PasskeyAssertionPort, PasskeyRegistrationOutcome,
+    RecoveryFileDialogPort, SessionEvent,
 };
 use lody_core::{
     BackendCapabilities, BackendNetworkPolicy, OFFICIAL_CLOUD_SERVER_ID, ServerId, ServerProfile,
@@ -27,7 +29,7 @@ use lody_core::{
 use lody_ports::{ClockPort, IdGeneratorPort, PortError, PortErrorKind, PortResult, WorkspaceId};
 use parking_lot::{Mutex, RwLock};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -96,20 +98,55 @@ impl RemoteDesktopHostBridge {
     }
 
     /// Sends a direct `host/passkey-assert` reverse request to `DesktopHost`.
+    /// Interactive prompts (Touch ID, phone QR) wait without a fixed timeout;
+    /// non-interactive availability probes keep the default reverse-RPC timeout.
     pub async fn passkey_assert(
         &self,
         params: HostPasskeyAssertParams,
     ) -> PortResult<HostPasskeyAssertResult> {
+        let is_probe = params.mode.as_deref() == Some("available");
         let value = serde_json::to_value(params)
             .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
-        let res = self
-            .coordinator
-            .send_reverse_request(lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT, value)
-            .await?;
+        let res = if is_probe {
+            self.coordinator
+                .send_reverse_request(lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT, value)
+                .await?
+        } else {
+            self.coordinator
+                .send_reverse_request_with_timeout(
+                    lody_app_protocol::METHOD_HOST_PASSKEY_ASSERT,
+                    value,
+                    None,
+                )
+                .await?
+        };
         serde_json::from_value(res).map_err(|e| {
             PortError::new(
                 PortErrorKind::Internal,
                 format!("invalid host/passkey-assert response: {e}"),
+            )
+        })
+    }
+
+    /// Sends a direct `host/recovery-file-dialog` reverse request to `DesktopHost`.
+    pub async fn recovery_file_dialog(
+        &self,
+        params: HostRecoveryFileDialogParams,
+    ) -> PortResult<HostRecoveryFileDialogResult> {
+        let value = serde_json::to_value(params)
+            .map_err(|e| PortError::new(PortErrorKind::InvalidInput, e.to_string()))?;
+        let res = self
+            .coordinator
+            .send_reverse_request_with_timeout(
+                lody_app_protocol::METHOD_HOST_RECOVERY_FILE_DIALOG,
+                value,
+                None,
+            )
+            .await?;
+        serde_json::from_value(res).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("invalid host/recovery-file-dialog response: {e}"),
             )
         })
     }
@@ -249,6 +286,7 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
                     .iter()
                     .map(|id| BASE64_STANDARD.encode(id))
                     .collect(),
+                ..Default::default()
             })
             .await?;
         BASE64_STANDARD
@@ -259,6 +297,193 @@ impl PasskeyAssertionPort for RemoteDesktopHostBridge {
                     format!("invalid base64 in host/passkey-assert response: {e}"),
                 )
             })
+    }
+
+    async fn is_available(&self) -> PortResult<bool> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                mode: Some("available".to_string()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(res.available.unwrap_or(false))
+    }
+
+    async fn default_label(&self) -> PortResult<String> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                mode: Some("available".to_string()),
+                ..Default::default()
+            })
+            .await?;
+        Ok(res
+            .default_label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "This device".to_string()))
+    }
+
+    async fn register_vault_passkey(
+        &self,
+        rp_id: &str,
+        user_handle: &[u8],
+        user_name: &str,
+        prf_input: &[u8],
+        exclude_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyRegistrationOutcome>> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                rp_id: rp_id.to_string(),
+                mode: Some("register".to_string()),
+                user_handle_b64: Some(BASE64_STANDARD.encode(user_handle)),
+                user_name: Some(user_name.to_string()),
+                prf_input_b64: Some(BASE64_STANDARD.encode(prf_input)),
+                exclude_credential_ids_b64: Some(
+                    exclude_credential_ids
+                        .iter()
+                        .map(|id| BASE64_STANDARD.encode(id))
+                        .collect(),
+                ),
+                ..Default::default()
+            })
+            .await?;
+        if res.cancelled == Some(true) {
+            return Ok(None);
+        }
+        let cred_b64 = res.credential_id_b64.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "missing credentialIdB64 in host/passkey-assert register response",
+            )
+        })?;
+        let credential_id = BASE64_STANDARD.decode(cred_b64.as_bytes()).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("invalid credentialIdB64 in host/passkey-assert response: {e}"),
+            )
+        })?;
+        let prf_output = match res.prf_output_b64 {
+            Some(b64) => {
+                let raw = Zeroizing::new(BASE64_STANDARD.decode(b64.as_bytes()).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("invalid prfOutputB64 in host/passkey-assert response: {e}"),
+                    )
+                })?);
+                let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "prfOutputB64 must be 32 bytes")
+                })?;
+                Some(arr)
+            }
+            None => None,
+        };
+        Ok(Some(PasskeyRegistrationOutcome {
+            credential_id,
+            user_verified: res.user_verified.unwrap_or(true),
+            prf_enabled: res.prf_enabled.unwrap_or(false),
+            prf_output,
+            attestation_object: None,
+            client_data_json: None,
+        }))
+    }
+
+    async fn authenticate_vault_passkey(
+        &self,
+        rp_id: &str,
+        prf_input: &[u8],
+        allow_credential_ids: &[Vec<u8>],
+    ) -> PortResult<Option<PasskeyAssertionOutcome>> {
+        let res = self
+            .passkey_assert(HostPasskeyAssertParams {
+                rp_id: rp_id.to_string(),
+                mode: Some("authenticate".to_string()),
+                prf_input_b64: Some(BASE64_STANDARD.encode(prf_input)),
+                allow_credential_ids_b64: allow_credential_ids
+                    .iter()
+                    .map(|id| BASE64_STANDARD.encode(id))
+                    .collect(),
+                ..Default::default()
+            })
+            .await?;
+        if res.cancelled == Some(true) {
+            return Ok(None);
+        }
+        let cred_b64 = res.credential_id_b64.ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Internal,
+                "missing credentialIdB64 in host/passkey-assert authenticate response",
+            )
+        })?;
+        let credential_id = BASE64_STANDARD.decode(cred_b64.as_bytes()).map_err(|e| {
+            PortError::new(
+                PortErrorKind::Internal,
+                format!("invalid credentialIdB64 in host/passkey-assert response: {e}"),
+            )
+        })?;
+        let user_handle = match res.user_handle_b64 {
+            Some(b64) if !b64.is_empty() => {
+                Some(BASE64_STANDARD.decode(b64.as_bytes()).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("invalid userHandleB64 in host/passkey-assert response: {e}"),
+                    )
+                })?)
+            }
+            _ => None,
+        };
+        let prf_output = match res.prf_output_b64 {
+            Some(b64) => {
+                let raw = Zeroizing::new(BASE64_STANDARD.decode(b64.as_bytes()).map_err(|e| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        format!("invalid prfOutputB64 in host/passkey-assert response: {e}"),
+                    )
+                })?);
+                let arr: [u8; 32] = raw.as_slice().try_into().map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "prfOutputB64 must be 32 bytes")
+                })?;
+                Some(arr)
+            }
+            None => None,
+        };
+        Ok(Some(PasskeyAssertionOutcome {
+            credential_id,
+            user_handle,
+            user_verified: res.user_verified.unwrap_or(false),
+            prf_enabled: res.prf_enabled.unwrap_or(prf_output.is_some()),
+            prf_output,
+            authenticator_data: None,
+            client_data_json: None,
+            signature: None,
+        }))
+    }
+}
+
+#[async_trait]
+impl RecoveryFileDialogPort for RemoteDesktopHostBridge {
+    async fn choose_save_path(&self, default_path: &str) -> PortResult<Option<String>> {
+        let res = self
+            .recovery_file_dialog(HostRecoveryFileDialogParams {
+                mode: "save".to_string(),
+                default_path: Some(default_path.to_string()),
+            })
+            .await?;
+        if res.canceled {
+            return Ok(None);
+        }
+        Ok(res.file_path.filter(|p| !p.trim().is_empty()))
+    }
+
+    async fn choose_open_path(&self) -> PortResult<Option<String>> {
+        let res = self
+            .recovery_file_dialog(HostRecoveryFileDialogParams {
+                mode: "open".to_string(),
+                default_path: None,
+            })
+            .await?;
+        if res.canceled {
+            return Ok(None);
+        }
+        Ok(res.file_path.filter(|p| !p.trim().is_empty()))
     }
 }
 
@@ -343,6 +568,10 @@ impl ClientHostBridge for RemoteDesktopHostBridge {
     }
 
     fn passkey(&self) -> Option<&dyn PasskeyAssertionPort> {
+        Some(self)
+    }
+
+    fn recovery_file_dialog(&self) -> Option<&dyn RecoveryFileDialogPort> {
         Some(self)
     }
 }
@@ -475,6 +704,7 @@ pub struct StubLodyClientPort {
     events_tx: broadcast::Sender<ClientEvent>,
     seq: AtomicU64,
     active_workspace: Mutex<Option<WorkspaceId>>,
+    attached_workspaces: Mutex<BTreeSet<WorkspaceId>>,
     started: Mutex<bool>,
 }
 
@@ -488,6 +718,7 @@ impl StubLodyClientPort {
             events_tx,
             seq: AtomicU64::new(1),
             active_workspace: Mutex::new(None),
+            attached_workspaces: Mutex::new(BTreeSet::new()),
             started: Mutex::new(false),
         }
     }
@@ -516,6 +747,12 @@ impl LodyClientPort for StubLodyClientPort {
     async fn start(&self, config: ClientStartConfig) -> PortResult<()> {
         *self.started.lock() = true;
         *self.active_workspace.lock() = config.initial_workspace_id.clone();
+        let mut attached = self.attached_workspaces.lock();
+        attached.clear();
+        if let Some(ws) = &config.initial_workspace_id {
+            attached.insert(ws.clone());
+        }
+        drop(attached);
         self.push_event(ClientEventKind::Status(ClientStatus::Ready {
             active_workspace: config.initial_workspace_id,
         }));
@@ -524,6 +761,9 @@ impl LodyClientPort for StubLodyClientPort {
 
     async fn set_active(&self, workspace_id: Option<WorkspaceId>) -> PortResult<()> {
         *self.active_workspace.lock() = workspace_id.clone();
+        if let Some(ws) = &workspace_id {
+            self.attached_workspaces.lock().insert(ws.clone());
+        }
         self.push_event(ClientEventKind::Status(ClientStatus::Ready {
             active_workspace: workspace_id,
         }));
@@ -532,6 +772,7 @@ impl LodyClientPort for StubLodyClientPort {
 
     async fn stop(&self) -> PortResult<()> {
         *self.started.lock() = false;
+        self.attached_workspaces.lock().clear();
         self.push_event(ClientEventKind::Status(ClientStatus::Stopped));
         Ok(())
     }
@@ -547,12 +788,31 @@ impl LodyClientPort for StubLodyClientPort {
                 action,
                 workspace_id,
                 ..
-            } => json!({
-                "domain": "workspace",
-                "action": action,
-                "workspaceId": workspace_id,
-                "activeWorkspace": *self.active_workspace.lock(),
-            }),
+            } => {
+                let mut attached_set = self.attached_workspaces.lock();
+                if action == "attach"
+                    && let Some(ws) = &workspace_id
+                {
+                    attached_set.insert(ws.clone());
+                } else if (action == "detach" || action == "close")
+                    && let Some(ws) = &workspace_id
+                {
+                    attached_set.remove(ws);
+                }
+                let is_attached = workspace_id
+                    .as_ref()
+                    .is_some_and(|ws| attached_set.contains(ws));
+                let attached_list: Vec<WorkspaceId> = attached_set.iter().cloned().collect();
+                drop(attached_set);
+                json!({
+                    "domain": "workspace",
+                    "action": action,
+                    "workspaceId": workspace_id,
+                    "attached": is_attached,
+                    "attachedWorkspaces": attached_list,
+                    "activeWorkspace": *self.active_workspace.lock(),
+                })
+            }
             ClientCommand::Session {
                 action,
                 workspace_id,

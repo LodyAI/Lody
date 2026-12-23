@@ -254,7 +254,7 @@ describe('MessageHandler machine registration', () => {
         dshProviderIsolation: 1,
         terminalNotifications: 1,
         memoryProviders: 5,
-        gitHostControl: 2,
+        gitHostControl: 3,
         sessionHistory: 5,
         sessionHistoryIncremental: 2,
         sessionHistoryInspection: 2,

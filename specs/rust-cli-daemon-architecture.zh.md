@@ -180,5 +180,5 @@ Web、手机和 Electron 继续使用 TypeScript，`@lody/shared`、`@lody/e2ee-
   [`apps/electron/src/main/services/cli-service.ts`](../apps/electron/src/main/services/cli-service.ts) 和
   [`apps/cli/vite.config.ts`](../apps/cli/vite.config.ts)。
 - 规模：`apps/cli/src` 非测试代码 604 个文件、约 19.5 万行，测试 352 个文件、约 18 万行；CLI 对 `@lody/shared` 有 939 处引用。
-- 未验证：本变更只有设计，没有 Rust 代码，也没有内存或性能测量。本仓库目前没有 native 引擎的接入代码，数据平面的描述只依据已批准的 Spec。`@opencode/codemode` 的内部实现未核查。
+- 未验证：本 Spec 没有记录内存或性能测量。`@opencode/codemode` 的内部实现未核查。
 - 配套的 `.ryugi/artifacts/` 文档、白板和 Crate 沙盘是早期方案的记录；与本文不一致处以本文为准。

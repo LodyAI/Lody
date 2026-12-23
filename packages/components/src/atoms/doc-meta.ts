@@ -1081,7 +1081,21 @@ export const docMetaSubscriptionAtom = atomEffect((get, set) => {
     (event) => {
       if (cancelled) return;
       if (event.kind === 'doc-metadata') {
-        const patch = event.patch as Record<string, unknown>;
+        let patch = event.patch as Record<string, unknown>;
+        // A sync batch can deliver the legacy whole row after its individual
+        // fields. The watch patch then carries the old archive flag even though
+        // the Repo has the right value. Repeating archive emits no change.
+        if (
+          event.by !== 'local' &&
+          'isArchived' in patch &&
+          isSessionDocRoomId(event.docId) &&
+          runtime.repo.metadataMode === 'legacy'
+        ) {
+          const field = runtime.repo.getMeta().getEntry(['m', event.docId, 'isArchived']);
+          if (field && field.data !== patch.isArchived) {
+            patch = { ...patch, isArchived: field.data ?? null };
+          }
+        }
         // Local writes have already been accepted by Meta Flock. Coalesce
         // same-turn (or explicit batch) writes into one Jotai update ahead of
         // any delayed reconnect/catch-up timer batch.

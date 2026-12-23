@@ -427,6 +427,13 @@ type GitHubProfile = {
   htmlUrl?: string;
 };
 
+export type RedemptionNotEligibleReason =
+  | 'yearly_early_bird'
+  | 'founder_offer'
+  | 'monthly_discount_active'
+  | 'gift_subscription'
+  | 'existing_discount';
+
 export type MonthlyDiscount = {
   startsAt: number;
   pending: boolean;
@@ -957,12 +964,12 @@ export type CloudApi = {
         }
       | { status: 'gift_redeemed'; endsAt: number; durationMonths: number }
       | { status: 'checkout_required'; url: string }
+      | { status: 'subscription_not_eligible'; reason?: RedemptionNotEligibleReason }
       | {
           status:
             | 'invalid_code'
             | 'rate_limited'
             | 'workspace_already_plus'
-            | 'subscription_not_eligible'
             | 'checkout_in_progress'
             | 'redemption_in_progress'
             | 'transfer_in_progress';

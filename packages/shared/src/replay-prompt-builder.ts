@@ -12,6 +12,7 @@
 
 import type { MessageContent, ToolCallContent, ResumeFromExternalChatHistoryMeta } from './ai';
 import type { SessionHistoryInput } from './schema';
+import { describeForkedConversationForReplay } from './forked-conversation';
 import { isAgentSwitchedEntry } from './session-agent-switch';
 
 const DEFAULT_MAX_CHARS = 100_000;
@@ -278,6 +279,9 @@ function extractTextFromItem(item: MessageContent, pass: GenerationPass): string
       return item.entries?.length
         ? `[Plan]\n${item.entries.map((e) => `- [${e.status}] ${e.content}`).join('\n')}`
         : null;
+    case 'file':
+    case 'local_attachment':
+      return describeForkedConversationForReplay(item);
     default:
       return null;
   }

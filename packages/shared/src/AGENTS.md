@@ -118,6 +118,10 @@ permission responses (`outcome.e2eeIntent`, kind `4`) verify at execution.
 - Wire schemas are strict: unknown fields fail validation, never pass through.
   `.brand()` marks branded id types; transport-local DTOs stay separate from
   durable history shapes.
+- `planSessionImageCompression` keeps screenshots, PNG, WebP, transparent,
+  animated, and long (`>= 3:1`) images lossless at original dimensions (`supportsTrueLossless`
+  only for verified bit-exact encoders, never browser Canvas WebP) and routes
+  oversized protected or animated inputs to `fallback-file`.
 - ACP extension dictionaries retain declared `_meta`/extension keys; closed
   execution configuration still selects declared fields.
 - `resolveSessionAcpTargetId` never returns `pendingAcpFork` (prevents resume/archive hijacking parent threads); use `resolveForkableAcpOrigin` for native fork and `resolveSessionAcpIdentity` for dispatch mode.

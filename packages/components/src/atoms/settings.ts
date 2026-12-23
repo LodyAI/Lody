@@ -5,7 +5,7 @@ import type { CodeCollabAllChangesScope, MachineId, SupportedLanguage } from '@l
 import type { AppActionLink } from '@lody/shared/session-link';
 import type { MobileKeyboardAction } from '@/lib/mobile-keyboard-action';
 import { isSymbolFontFamily } from '@/lib/local-fonts';
-import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tabs';
+import { SETTINGS_DEFAULT_TAB, type SettingsTabId } from '@/components/settings/settings-tab-ids';
 
 /** Automatically load external HTTPS images in GitHub review content on this device. */
 export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
@@ -262,8 +262,8 @@ export const electronSessionCompletionNotificationsEnabledAtom = atomWithStorage
   true
 );
 
-// Desktop app, per computer: while this window is focused, the Host that finishes
-// one of your turns skips the mobile push (published as `desktop-foreground` presence).
+// Desktop app, per computer: while the app is open (computer awake and unlocked), Hosts
+// skip your mobile pushes (published as `desktop-foreground` presence).
 export const electronSuppressMobilePushWhenFocusedAtom = atomWithStorage<boolean>(
   'lody-electron-suppress-mobile-push-when-focused',
   true

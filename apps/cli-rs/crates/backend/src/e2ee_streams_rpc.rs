@@ -473,7 +473,7 @@ impl E2eeStreamsRpcTransport {
         Ok(fresh)
     }
 
-    fn invalidate_token(&self, workspace_id: &str) {
+    pub fn invalidate_token(&self, workspace_id: &str) {
         self.cached_tokens.lock().remove(workspace_id);
     }
 

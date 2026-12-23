@@ -392,6 +392,7 @@ describe('ElectronSessionCompletionNotifier', () => {
           kind: 'conversation',
           conversationTitle: 'Windows fix',
           projectName: 'lody',
+          replyPreview: 'Fixed the Windows path handling.',
         },
         createdAt: Date.now() + 200,
       });
@@ -404,7 +405,7 @@ describe('ElectronSessionCompletionNotifier', () => {
         sessionId: 's1',
         workspaceSlug: 'ws-1',
         title: 'Windows fix',
-        body: 'lody',
+        body: 'lody\nFixed the Windows path handling.',
         allowWhileForeground: true,
       })
     );

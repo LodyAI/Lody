@@ -320,10 +320,7 @@ owner decisions that this document keeps.
   and [`apps/cli/vite.config.ts`](../apps/cli/vite.config.ts).
 - Size: `apps/cli/src` has 604 non-test files with about 195,000 lines and 352 test
   files with about 180,000 lines; the CLI references `@lody/shared` 939 times.
-- Not validated: this change is design only, with no Rust code and no memory or
-  performance measurement. This repository currently contains no integration code
-  for the native engine, so the data plane is described from the approved Spec alone.
-  The internals of `@opencode/codemode` were not inspected.
+- Not validated: this Spec records no memory or performance measurement. The internals of `@opencode/codemode` were not inspected.
 - The companion document, whiteboard and crate explorer under `.ryugi/artifacts/`
   record the earlier proposal. Where they differ from this document, this document
   governs.

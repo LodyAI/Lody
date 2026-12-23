@@ -163,5 +163,5 @@ before this change, and the next contributor will have to route a topic out
 before adding a rule.
 
 Supersedes the foot described in
-[the reader layout note](2026-09-09-session-share-dialog-and-reader-layout.md);
+[the reader layout note](../../archived/feature/2026-09-09-session-share-dialog-and-reader-layout.md);
 that note's dialog decisions are unchanged.

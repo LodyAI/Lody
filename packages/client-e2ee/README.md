@@ -17,22 +17,14 @@ mailbox/epoch adapters and dedicated content/RPC grants. The public host verifie
 approval, membership, device and key scope; network projections and local receipts
 never authorize access. No additional backend API or ledger format is introduced.
 
-The remote history capability uses the existing device-credential history endpoint
-to qualify the prefix before an approved snapshot. It captures the borrowed credential
-before I/O, keeps one checkpoint across pages, and checks the live account and fixed
-workspace/genesis on every response. The portable host verifies and saves the public
-signed pages in its existing identity/session-bound evidence store for offline reopen.
-It does not replace approval originals, custody, feed origin or rollback pins.
-
 `personalCloudDatabases(scope, 'mobile' | 'web')` defines stable names outside
 ordinary replica caches. The platform namespace is a composition constant, never
 a recovery option. Reopening retains the ledger/custody mode. Only the approved
 installation's submission partition may be created on its first session after
-restart. Missing protection requires desktop reapproval; it never creates a new
+restart. Missing protection requires a new approval or recovery; it never creates a new
 identity implicitly. Logout and ordinary cache cleanup retain identity originals.
 
-Machine-policy administration is absent until a portable implementation exists.
-This does not disable RPC to an already authorized paired machine. Optional
+Optional
 features must report unsupported instead of substituting ordinary transports.
 
 Tests cover account changes during I/O, original/scope checks, relay projections,
@@ -95,11 +87,12 @@ Recovery screens receive distinct errors for service outages, local storage
 failures, concurrent backup changes and invalid recovery credentials. Web workspace
 recovery uses the same error codes as vault recovery.
 
-Pairing ports and recovery RPCs retry explicit HTTP 502, 503 or 504 at most twice,
-after 60 ms and 150 ms. Each attempt checks the original account or login before
-sending and after settlement. The delay counts against the call's 30 s pairing or
-90 s recovery timeout. Service refusals, canceled operations and HTTP 560 fail
-immediately.
+Cloud, pairing and recovery calls retry explicit HTTP 502, 503 or 504 at most three times,
+after up to 100 ms, 300 ms and 800 ms (each randomly shortened by up to half). Each attempt
+checks the original account or login before
+sending and after settlement. The delay counts against the call's timeout: 90 s for
+recovery, 30 s for the rest. Service refusals, canceled operations and other statuses
+such as HTTP 560 fail immediately.
 
 `makeRecoveryWorkspaces` is the shared per-workspace setup and restore engine.
 The caller passes `platform: 'web' | 'mobile'`, the passkey port, and the closed
@@ -110,8 +103,7 @@ committed and verified setup is recoverable. Pending, conflict, and failure stay
 unfinished. Entry pins use `lody-e2ee:<platform>:v1:entry-pins`, derived only from
 that platform constant. Passkey PRF and recovery-file secrets stay inside the
 scoped operation. Web's `makeWebRecovery` adds the browser passkey port. Mobile's
-`makeMobileRecoveryWorkspaces` fixes `platform: 'mobile'` and is not used by the
-current account screen.
+`makeMobileRecoveryWorkspaces` fixes `platform: 'mobile'`.
 
 Optional account-pairing requester composition reuses each runtime's existing
 owned host and retained offer. Relay history is verified by the public host before
@@ -121,6 +113,13 @@ Web recovery uses `personalEntryRecovery` on the existing facade. Its setup comm
 borrows one labelled reader and releases exactly that label; other readers and
 independent workspaces remain usable. Restore reuses the original offer/identity,
 and only a verified committed outcome makes the entry pin ready.
+
+### Partial restore
+
+A partial restore also makes the entry pin ready, although the current workspace key is
+still missing. Its journal stays partial, so restoring that workspace again finishes it.
+The recovery plan then lists the workspace as covered, and `recoveryWorkspacesPort.restore`
+restores only uncovered workspaces, so that port does not offer it again.
 
 ## Transport composition
 
@@ -154,7 +153,7 @@ archives originals only after verified settlement or its explicit no-reservation
 receipt. Closing/logout preserves the journal; reopening Begin returns the same
 command and Resume finishes an interrupted delivery.
 
-[Pairing ownership and service boundaries](../../.agents/notes/proposed/feature/2026-10-27-e2ee-remote-machine-pairing.md)
+[Pairing ownership and service boundaries](../../.agents/notes/implemented/feature/2026-10-27-e2ee-remote-machine-pairing.md)
 explain why admission and machine-confirmed readiness remain separate. Tests use
 real signatures, ledger replay, IndexedDB transactions and HPKE with synthetic
 network boundaries; iOS 16.4 device and deployed Web acceptance remain separate.

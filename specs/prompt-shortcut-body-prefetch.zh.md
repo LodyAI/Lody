@@ -18,4 +18,4 @@ Runtime 会跨目录更新串行处理后台正文加载。前台调用不会排
 - 调度与工作区生命周期：`packages/components/src/providers/prompt-shortcut-provider.tsx`。
 - 授权、串行化与请求合并：`packages/shared/src/prompt-shortcuts/runtime.ts`。
 - 本地持久化：`packages/shared/src/prompt-shortcuts/local-store.ts` 与 `sync.ts`。
-- 行为覆盖：`packages/shared/tests/prompt-shortcut-runtime.test.ts` 与 `packages/components/tests/prompt-shortcut-provider.test.tsx`。
+- 行为覆盖：`packages/components/tests/prompt-shortcut-provider.test.tsx`。

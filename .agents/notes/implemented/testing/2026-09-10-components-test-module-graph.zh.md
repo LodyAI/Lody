@@ -27,7 +27,7 @@ Vitest 的 `collect` 阶段——导入测试文件并求值其传递图——�
 - `new URL(\`./files/${name}.svg\`, import.meta.url)` 会让 Vite 急切地把整个图标目录（324 个 SVG
   模块）glob 进 `FileIcon` 的每一个消费者。对 bundle 而言这是正确的（它本来就要产出这些资源），
   因此把这两处调用移到 `file-icons/asset-url.ts`，测试配置只为该模块设置 alias 到桩实现。把整个
-  `file-icons` 入口替换为桩被否决，因为 `file-tree-virtual-rows.test.tsx` 会真实地验证其组件缓存。
+  `file-icons` 入口替换为桩被否决，因为当时有一个测试（后已移除）会真实地验证其组件缓存。
 - 测试配置移除了 `vite-plugin-top-level-await`（Node 与 Vitest 原生支持顶层 await；loro WASM 套件
   在没有它的情况下也通过），并用显式 alias 取代 `vite-tsconfig-paths`，因为 `tsconfig` 的通配映射
   `"*": ["./*"]` 会让该插件为每个模块中的每个裸 specifier 探测文件系统。`vite.config.ts` 保留两者：

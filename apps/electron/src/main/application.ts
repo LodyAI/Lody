@@ -30,6 +30,7 @@ import { disposeIpcServices, registerIpcServices } from './ipc/register-services
 import { initAppServerCutoverSwitch } from './app-server-cutover-switch'
 import { initNativeEngineSwitch } from './native-engine-switch'
 import {
+  focusMainWindow,
   openMainWindow,
   openOrFocusMainWindow,
   reloadMainWindowForDevbar,
@@ -39,12 +40,13 @@ import {
 import { resolveProcessMainWindowRuntimePolicy } from './window-runtime-policy'
 import {
   getMainWindow,
+  getPreferredConversationWindow,
   isAppQuitting,
   productWindows,
   setAppQuitting,
   setWindowsTrayAvailable
 } from './window-state'
-import { CliService } from './services/cli-service'
+import { CliService, resolveUserProcessEnv } from './services/cli-service'
 import { createElectronStorageGuard } from './services/storage-guard-electron'
 import { observeCliStorageWriteFailures } from './services/storage-guard-cli'
 import type { DesktopExecutionHost } from './services/desktop-execution-host'
@@ -326,6 +328,7 @@ export function startApplication(
             controlApiOrigin: trustedAuthUrl
           }),
       getLocalAgentAutoStartEnabled: () => cliService.getCliAutoStartEnabled(),
+      resolveUserProcessEnv,
       spawnEnvOverrides: isLocalPlatform()
         ? { LODY_PLATFORM: mainPlatformKind }
         : {
@@ -342,6 +345,8 @@ export function startApplication(
             LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
           },
       getCutoverSwitch: () => appServerCutover,
+      probeDaemonState: () => cliService.probeLocalDaemonState(),
+      resetDaemonE2eeIdentity: (message) => cliService.resetLocalE2eeIdentity(message),
       onAgentSubsystemStateChanged: () => {
         cliService.syncExternalCliState()
         if (
@@ -360,7 +365,10 @@ export function startApplication(
         ? appServerRuntime.getAgentSubsystemCliState(options)
         : null
     )
-    const notificationService = new NotificationService(() => getMainWindow())
+    const notificationService = new NotificationService(
+      (options) => getPreferredConversationWindow(options),
+      focusMainWindow
+    )
     const windowsTrayService = new WindowsTrayService({
       iconPath: trayIcon,
       productName: PRODUCT_NAME,
@@ -479,7 +487,9 @@ export function startApplication(
         await appServerRuntime.start().catch(() => false)
         if (isAppQuitting()) return
         if (appServerRuntime.isHostControlActive) {
-          await appServerRuntime.setAgentSubsystemEnabled(cliService.getCliAutoStartEnabled())
+          await appServerRuntime.initializeWorkspaceAndAgent(() =>
+            cliService.getCliAutoStartEnabled()
+          )
           return
         }
       }
@@ -652,7 +662,7 @@ export function startApplication(
 export function handleDesktopLaunch(event: DesktopLaunchEvent): void {
   if (event.url) handleDeepLink(event.url)
   if (event.activate) {
-    const window = getMainWindow()
+    const window = getPreferredConversationWindow()
     if (window && !window.isDestroyed()) openOrFocusMainWindow({ icon })
   }
 }

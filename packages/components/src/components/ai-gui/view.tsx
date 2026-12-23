@@ -31,7 +31,7 @@ import * as stylex from '@stylexjs/stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { button as buttonTokens } from '@lody/ui/button/button.tokens.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
-import { control, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
+import { control, duration, ease, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import {
   messageActionButtonTheme,
   messageActionInkTheme,
@@ -149,13 +149,20 @@ import { currentWorkspaceIdAtom } from '@/atoms';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
-import { machineSupportsSubagentCancellation, machineSupportsSubagentEvents } from '@lody/shared';
+import {
+  isForkedConversationBlock,
+  machineSupportsSubagentCancellation,
+  machineSupportsSubagentEvents,
+} from '@lody/shared';
 import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
 import { toIntlLocaleOrEn } from '@/lib/intl-locale';
 import type { EngineRow, EntryAnchorRequest } from '@/lib/conversation-scroll/types';
-import { EngineConversationScroller } from './conversation-list/engine-conversation-scroller';
+import {
+  EngineConversationScroller,
+  prefersReducedMotion,
+} from './conversation-list/engine-conversation-scroller';
 import type {
   ConversationListHandle,
   ConversationRowComponentProps,
@@ -256,7 +263,7 @@ import { UserMessageEditor, type UserMessageEditorProps } from './user-message-e
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import type { SkillMentionAgent } from '@/components/mentions/mention-skill-source';
 import type { Mention as MentionRange } from '@/ui/mention/index';
-import { resolvePermissionRecord } from './permission-record';
+import { isPendingPermissionRequest, resolvePermissionRecord } from './permission-record';
 import {
   hasSeparatePlanItem,
   hasUnansweredPlanApproval,
@@ -278,6 +285,7 @@ import {
   formatToolCommand,
   isToolCommandEcho,
   isToolSearchTitle,
+  stripInlineMarkdownBackticks,
 } from './tool-call-command';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import {
@@ -400,8 +408,11 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { useStableNow } from '@/hooks/use-stable-now';
 import {
   buildAssistantTurnTimingRows,
+  formatAssistantTurnOutputTpsNumber,
   formatSilenceCompact,
   formatTurnClockTime,
+  formatWorkedDuration,
+  resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
   type AssistantTurnTimingRow,
@@ -511,7 +522,7 @@ const EMPTY_GALLERY_ENTRIES: readonly SessionImageGalleryEntry[] = [];
  * Colours read the app theme's variables; sizes keep the existing scale.
  * Opacity declarations must match the locked compiler's exact HSL or color-mix
  * expression. Legacy conversions still need per-state visual verification;
- * `style/MIGRATION.md` owns that contract.
+ * `style/README.md` owns that contract.
  *
  * Retained dark variants and child-spacing utilities preserve their current
  * theme selectors, DOM ownership and cascade until those contracts are migrated.
@@ -566,15 +577,26 @@ const viewStyles = stylex.create({
     borderColor: 'hsl(var(--border) / 1)',
     backgroundColor: {
       default: 'var(--color-white)',
-      '@media (hover: hover)': { default: null, ':hover': 'var(--color-white)' },
+      '@media (hover: hover)': { default: null, ':hover': themeColors.secondary },
     },
     color: 'hsl(var(--foreground) / 1)',
     boxShadow: '0 0.5px 1px 1px rgba(0, 0, 0, 0.04)',
+    transitionProperty: {
+      default: 'background-color, border-color, color, transform',
+      '@media (prefers-reduced-motion: reduce)': 'background-color, border-color, color',
+    },
+    transitionDuration: duration.fast,
+    transitionTimingFunction: ease.standard,
+    transform: {
+      default: null,
+      ':active': 'scale(0.96)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
   },
   scrollLatestDark: {
     backgroundColor: {
-      default: 'hsl(var(--secondary) / 1)',
-      '@media (hover: hover)': { default: null, ':hover': 'var(--color-white)' },
+      default: themeColors.secondary,
+      '@media (hover: hover)': { default: null, ':hover': themeColors.hover },
     },
     color: 'hsl(var(--secondary-foreground) / 1)',
     boxShadow: 'none',
@@ -798,6 +820,32 @@ const viewStyles = stylex.create({
     left: 0,
     right: 0,
     bottom: themeSpace[4],
+    zIndex: 6,
+  },
+  scrollToLatestMotion: {
+    display: 'inline-flex',
+    transformOrigin: 'center bottom',
+    transitionProperty: {
+      default: 'opacity, transform',
+      '@media (prefers-reduced-motion: reduce)': 'opacity',
+    },
+    transitionTimingFunction: ease.standard,
+  },
+  scrollToLatestVisible: {
+    opacity: 1,
+    transform: {
+      default: 'translate3d(0, 0, 0) scale(1)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    transitionDuration: duration.regular,
+  },
+  scrollToLatestHidden: {
+    opacity: 0,
+    transform: {
+      default: 'translate3d(0, 6px, 0) scale(0.95)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
+    },
+    transitionDuration: duration.fast,
   },
   justifyEnd: { display: 'flex', justifyContent: 'flex-end' },
 
@@ -1315,10 +1363,12 @@ const viewStyles = stylex.create({
   },
 
   /* ── The assistant turn's shell ───────────────────────────────────────── */
-  turnShell: { width: '100%' },
+  turnShell: { width: '100%', minWidth: 0, maxWidth: '100%' },
   turnShellWide: { overflowX: 'auto' },
   turnProse: {
-    maxWidth: '800px',
+    width: '100%',
+    minWidth: 0,
+    maxWidth: 'min(800px, 100%)',
     overflowWrap: 'break-word',
   },
   turnProseForeground: { color: themeColors.foreground },
@@ -2053,6 +2103,8 @@ export interface SessionChatStreamViewProps {
   assistantActions?: AssistantMessageAction[];
   assistantActionsMessageId?: string | null;
   onCopyContext?: (messageId: string) => void;
+  /** Starts a new Session from the history through this message, carried as text. */
+  onForkAsText?: (messageId: string) => void;
   forkDraftUserId?: string;
   onForkLastAssistant?: (
     turnId: string,
@@ -2096,6 +2148,7 @@ export const SessionChatActionContext = createContext<{
   openFileAttachment?: (file: SessionFilePayload, sessionId: SessionId) => boolean;
   openLocalFile?: (path: string, options?: { pathKind: 'canonical' }) => void;
   copyContext?: (messageId: string) => void;
+  forkAsText?: (messageId: string) => void;
   forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
 const ForkDraftSourceContext = createContext<string | undefined>(undefined);
@@ -3387,6 +3440,156 @@ const CONVERSATION_VIEWPORT_STYLE = {
   paddingTop: 'calc(var(--conversation-top-inset, 0px) + 1.5rem)',
 } as const;
 
+export const SCROLL_TO_LATEST_THRESHOLD_PX = 120;
+
+const SCROLL_TO_LATEST_EXIT_MS = 140;
+const SCROLL_TO_LATEST_REDUCED_EXIT_MS = 20;
+
+/**
+ * Shows the scroll-to-bottom FAB only when the viewport has genuine scrollable
+ * content beyond the threshold (excluding any synthetic reply-room spacer) AND
+ * either the reader has scrolled meaningfully away from the bottom or temporary
+ * disclosure-collapse reply room is holding follow open near the end of a long
+ * conversation.
+ */
+export function shouldShowScrollToLatestFab({
+  scrollHeight,
+  clientHeight,
+  scrollTop,
+  replyRoomHeight = 0,
+  isSticky,
+}: {
+  scrollHeight: number;
+  clientHeight: number;
+  scrollTop: number;
+  replyRoomHeight?: number;
+  isSticky: boolean;
+}): boolean {
+  if (isSticky) return false;
+  if (
+    !Number.isFinite(scrollHeight) ||
+    !Number.isFinite(clientHeight) ||
+    !Number.isFinite(scrollTop) ||
+    clientHeight <= 0
+  ) {
+    return false;
+  }
+  const safeReplyRoom =
+    Number.isFinite(replyRoomHeight) && replyRoomHeight > 0 ? replyRoomHeight : 0;
+  const effectiveScrollHeight = Math.max(0, scrollHeight - safeReplyRoom);
+  if (effectiveScrollHeight <= clientHeight + SCROLL_TO_LATEST_THRESHOLD_PX) {
+    return false;
+  }
+  if (safeReplyRoom > 0) {
+    return true;
+  }
+  const distanceFromBottom = effectiveScrollHeight - Math.max(0, scrollTop) - clientHeight;
+  return distanceFromBottom > SCROLL_TO_LATEST_THRESHOLD_PX;
+}
+
+function ScrollToLatestFab({
+  visible,
+  isDark,
+  working,
+  ariaLabel,
+  onClick,
+}: {
+  visible: boolean;
+  isDark: boolean;
+  working: boolean;
+  ariaLabel: string;
+  onClick: () => void;
+}) {
+  const [mounted, setMounted] = useState(visible);
+  const [shown, setShown] = useState(visible);
+
+  if (visible && !mounted) {
+    setMounted(true);
+  }
+
+  useEffect(() => {
+    if (!visible) {
+      setShown(false);
+      return undefined;
+    }
+    if (prefersReducedMotion() || typeof requestAnimationFrame === 'undefined') {
+      setShown(true);
+      return undefined;
+    }
+    let innerFrame: number | null = null;
+    const outerFrame = requestAnimationFrame(() => {
+      innerFrame = requestAnimationFrame(() => setShown(true));
+    });
+    return () => {
+      cancelAnimationFrame(outerFrame);
+      if (innerFrame !== null) cancelAnimationFrame(innerFrame);
+    };
+  }, [visible]);
+
+  useEffect(() => {
+    if (visible || !mounted) return undefined;
+    const exitMs = prefersReducedMotion()
+      ? SCROLL_TO_LATEST_REDUCED_EXIT_MS
+      : SCROLL_TO_LATEST_EXIT_MS;
+    const timer = window.setTimeout(() => setMounted(false), exitMs);
+    return () => window.clearTimeout(timer);
+  }, [mounted, visible]);
+
+  if (!mounted) return null;
+
+  return (
+    /* Full-bleed overlay; ConversationColumn carries the shared
+       horizontal gutter so the button lines up with the composer. */
+    <div inert={!visible || undefined} {...stylex.props(viewStyles.scrollToLatestOverlay)}>
+      <ConversationColumn className={stylex.props(viewStyles.justifyEnd).className}>
+        <div
+          data-scroll-to-latest-state={visible && shown ? 'visible' : 'hidden'}
+          onTransitionEnd={(event) => {
+            if (
+              !visible &&
+              event.target === event.currentTarget &&
+              event.propertyName === 'opacity'
+            ) {
+              setMounted(false);
+            }
+          }}
+          {...stylex.props(
+            viewStyles.scrollToLatestMotion,
+            visible && shown ? viewStyles.scrollToLatestVisible : viewStyles.scrollToLatestHidden
+          )}
+        >
+          <Button
+            variant="secondary"
+            icon
+            data-scroll-to-latest={visible ? '' : undefined}
+            xstyle={[
+              stylex.defaultMarker(),
+              viewStyles.scrollLatest,
+              isDark && viewStyles.scrollLatestDark,
+            ]}
+            onClick={onClick}
+            aria-label={ariaLabel}
+          >
+            {working ? (
+              <Spinner
+                {...stylex.props(scrollToLatestStyles.icon, scrollToLatestStyles.workingSpinner)}
+                aria-hidden="true"
+              />
+            ) : null}
+            <ArrowDown
+              {...stylex.props(
+                scrollToLatestStyles.icon,
+                working && scrollToLatestStyles.workingArrow
+              )}
+              aria-hidden="true"
+            />
+          </Button>
+        </div>
+      </ConversationColumn>
+    </div>
+  );
+}
+
 const INITIAL_SCROLLER_STATE: ConversationScrollerState = {
   scrollElement: null,
   revealed: false,
@@ -3453,6 +3656,7 @@ export const SessionChatStreamView = forwardRef<
       onForkLastAssistant,
       forkDraftUserId,
       onCopyContext,
+      onForkAsText,
       forkWorktreeAvailability = 'hidden',
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
@@ -4078,19 +4282,38 @@ export const SessionChatStreamView = forwardRef<
     // conversation content continues past the bottom edge. The reply room under
     // an anchored message is blank space, not content, so it does not count.
     const [hasContentBelow, setHasContentBelow] = useState(false);
+    const [canShowScrollToLatest, setCanShowScrollToLatest] = useState(false);
+    const replyRoomRef = useRef<HTMLElement | null>(null);
+    const isStickyRef = useLatestRef(isSticky);
     const syncHasContentBelow = useCallback(() => {
       const viewport = scrollViewportElement;
-      if (!viewport) return;
-      const replyRoom = viewport.querySelector<HTMLElement>(
-        ':scope > [data-conversation-reply-room]'
-      );
-      const below =
-        viewport.scrollHeight -
-        viewport.scrollTop -
-        viewport.clientHeight -
-        (replyRoom?.offsetHeight ?? 0);
+      if (!viewport) {
+        replyRoomRef.current = null;
+        setHasContentBelow(false);
+        setCanShowScrollToLatest(false);
+        return;
+      }
+      let replyRoom = replyRoomRef.current;
+      if (!replyRoom || replyRoom.parentElement !== viewport) {
+        replyRoom = viewport.querySelector<HTMLElement>(':scope > [data-conversation-reply-room]');
+        replyRoomRef.current = replyRoom;
+      }
+      const scrollHeight = viewport.scrollHeight;
+      const clientHeight = viewport.clientHeight;
+      const scrollTop = viewport.scrollTop;
+      const replyRoomHeight = replyRoom?.offsetHeight ?? 0;
+      const below = scrollHeight - scrollTop - clientHeight - replyRoomHeight;
       setHasContentBelow(below > 1);
-    }, [scrollViewportElement]);
+      setCanShowScrollToLatest(
+        shouldShowScrollToLatestFab({
+          scrollHeight,
+          clientHeight,
+          scrollTop,
+          replyRoomHeight,
+          isSticky: isStickyRef.current,
+        })
+      );
+    }, [isStickyRef, scrollViewportElement]);
 
     // Sticky summary bar for expanded work groups ("Working" / "Worked for …" and
     // expanded tool/thought activity groups). Computed purely from row metadata
@@ -4280,8 +4503,24 @@ export const SessionChatStreamView = forwardRef<
     );
 
     const syncStickyWorkGroupRef = useLatestRef(syncStickyWorkGroup);
+    // Content also grows or shrinks without a scroll (a streaming reply under
+    // an anchored message, a resized window, a reply-room change, or a sticky
+    // transition); re-measure on both desktop and mobile so the scroll-to-latest
+    // FAB and bottom fade stay accurate. Scroll updates themselves flow through
+    // `EngineConversationScroller`'s `onScroll` (`handleStreamScroll`).
+    useLayoutEffect(() => {
+      syncHasContentBelow();
+    }, [isSticky, syncHasContentBelow, virtualRows.length]);
+
     useEffect(() => {
-      if (!scrollViewportElement) return undefined;
+      if (!scrollViewportElement) {
+        replyRoomRef.current = null;
+        return undefined;
+      }
+      const replyRoom = scrollViewportElement.querySelector<HTMLElement>(
+        ':scope > [data-conversation-reply-room]'
+      );
+      replyRoomRef.current = replyRoom;
       const syncMetrics = () => {
         if (typeof window !== 'undefined') {
           const parsedRoot = parseFloat(getComputedStyle(document.documentElement).fontSize);
@@ -4297,23 +4536,22 @@ export const SessionChatStreamView = forwardRef<
         syncStickyWorkGroupRef.current();
       };
       syncMetrics();
-      const observer = new ResizeObserver(syncMetrics);
+      syncHasContentBelow();
+      const observer = new ResizeObserver((entries) => {
+        syncHasContentBelow();
+        if (entries.some((entry) => entry.target !== replyRoom)) {
+          syncMetrics();
+        }
+      });
       observer.observe(scrollViewportElement);
       const content = scrollViewportElement.firstElementChild;
       if (content) observer.observe(content);
-      return () => observer.disconnect();
-    }, [scrollViewportElement, syncStickyWorkGroupRef]);
-
-    // Content also grows or shrinks without a scroll (a streaming reply under
-    // an anchored message, a resized window); re-measure on those too.
-    useEffect(() => {
-      if (isMobile || !scrollViewportElement) return undefined;
-      const observer = new ResizeObserver(syncHasContentBelow);
-      observer.observe(scrollViewportElement);
-      const content = scrollViewportElement.firstElementChild;
-      if (content) observer.observe(content);
-      return () => observer.disconnect();
-    }, [isMobile, scrollViewportElement, syncHasContentBelow]);
+      if (replyRoom) observer.observe(replyRoom);
+      return () => {
+        observer.disconnect();
+        replyRoomRef.current = null;
+      };
+    }, [scrollViewportElement, syncHasContentBelow, syncStickyWorkGroupRef]);
 
     const handleOutlinePreview = useCallback(
       (outlineIndex: number) => {
@@ -4696,6 +4934,7 @@ export const SessionChatStreamView = forwardRef<
     const chatActionContextValue = useMemo(
       () => ({
         copyContext: onCopyContext,
+        forkAsText: onForkAsText,
         forkForEdit: onForkLastAssistant,
         openLocalFile: onFilePathClick,
         ...(sendMessage ? { sendMessage } : {}),
@@ -4704,6 +4943,7 @@ export const SessionChatStreamView = forwardRef<
       }),
       [
         onCopyContext,
+        onForkAsText,
         onForkLastAssistant,
         onOpenFileAttachment,
         onOpenHtmlFile,
@@ -5043,45 +5283,13 @@ export const SessionChatStreamView = forwardRef<
                         enableArrivalIntent
                       />
                     )}
-                    {showScrollToLatest && !isSticky && (
-                      /* Full-bleed overlay; ConversationColumn carries the shared
-                 horizontal gutter so the button lines up with the composer. */
-                      <div {...stylex.props(viewStyles.scrollToLatestOverlay)}>
-                        <ConversationColumn
-                          className={stylex.props(viewStyles.justifyEnd).className}
-                        >
-                          <Button
-                            variant="secondary"
-                            icon
-                            data-scroll-to-latest=""
-                            xstyle={[
-                              stylex.defaultMarker(),
-                              viewStyles.scrollLatest,
-                              resolvedTheme === 'dark' && viewStyles.scrollLatestDark,
-                            ]}
-                            onClick={scrollToBottom}
-                            aria-label={t('sessions.scrollToLatest')}
-                          >
-                            {isScrollToLatestWorking ? (
-                              <Spinner
-                                {...stylex.props(
-                                  scrollToLatestStyles.icon,
-                                  scrollToLatestStyles.workingSpinner
-                                )}
-                                aria-hidden="true"
-                              />
-                            ) : null}
-                            <ArrowDown
-                              {...stylex.props(
-                                scrollToLatestStyles.icon,
-                                isScrollToLatestWorking && scrollToLatestStyles.workingArrow
-                              )}
-                              aria-hidden="true"
-                            />
-                          </Button>
-                        </ConversationColumn>
-                      </div>
-                    )}
+                    <ScrollToLatestFab
+                      visible={showScrollToLatest && !isSticky && canShowScrollToLatest}
+                      isDark={resolvedTheme === 'dark'}
+                      working={isScrollToLatestWorking}
+                      ariaLabel={t('sessions.scrollToLatest')}
+                      onClick={scrollToBottom}
+                    />
                     <ImagePreviewDialog
                       open={
                         findSessionImageGalleryEntryIndex(activeGalleryEntries, activeImageKey) !==
@@ -5179,6 +5387,49 @@ export const MessageRowView = memo(function MessageRowView({
   // is only ever a system or user message.
   return null;
 });
+
+/** Names the conversation this one continues from, natively or as text. */
+const ForkOriginNotice = ({
+  sourceSessionId,
+  sourceTitle,
+  onNavigateSession,
+}: {
+  sourceSessionId: SessionId;
+  sourceTitle: string;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+}) => {
+  const { t } = useTranslation();
+  return (
+    <div
+      {...stylex.props(
+        activityTypography.footnote,
+        viewStyles.noticeRow,
+        viewStyles.mutedForeground75
+      )}
+    >
+      <DashedNoticeRule />
+      {/* min-w-0 on the wrapper + truncate on the button: a long source
+          title ellipsizes inside the column instead of pushing past it and
+          clipping at the pane edge. Truncation must live on the button —
+          on the wrapper the whole button is one atomic inline box, so the
+          ellipsis would replace the entire title. */}
+      <span {...stylex.props(viewStyles.noticeSourceRow)}>
+        <span {...stylex.props(viewStyles.noticeSourcePrefix)}>
+          {t('sessions.systemNotices.forkOrigin.prefix', 'This conversation was forked from')}
+        </span>
+        <button
+          type="button"
+          title={sourceTitle}
+          {...stylex.props(viewStyles.noticeSourceButton)}
+          onClick={() => onNavigateSession?.({ sessionId: sourceSessionId })}
+        >
+          {sourceTitle}
+        </button>
+      </span>
+      <DashedNoticeRule />
+    </div>
+  );
+};
 
 /**
  * Renders system messages (e.g., system notices like resume_from_external_chat_history)
@@ -5751,34 +6002,11 @@ export const SystemNoticeView = ({
         | undefined;
       if (!meta) return null;
       return (
-        <div
-          {...stylex.props(
-            activityTypography.footnote,
-            viewStyles.noticeRow,
-            viewStyles.mutedForeground75
-          )}
-        >
-          <DashedNoticeRule />
-          {/* min-w-0 on the wrapper + truncate on the button: a long source
-              title ellipsizes inside the column instead of pushing past it and
-              clipping at the pane edge. Truncation must live on the button —
-              on the wrapper the whole button is one atomic inline box, so the
-              ellipsis would replace the entire title. */}
-          <span {...stylex.props(viewStyles.noticeSourceRow)}>
-            <span {...stylex.props(viewStyles.noticeSourcePrefix)}>
-              {t('sessions.systemNotices.forkOrigin.prefix', 'This conversation was forked from')}
-            </span>
-            <button
-              type="button"
-              title={meta.sourceTitle}
-              {...stylex.props(viewStyles.noticeSourceButton)}
-              onClick={() => onNavigateSession?.({ sessionId: meta.sourceSessionId })}
-            >
-              {meta.sourceTitle}
-            </button>
-          </span>
-          <DashedNoticeRule />
-        </div>
+        <ForkOriginNotice
+          sourceSessionId={meta.sourceSessionId}
+          sourceTitle={meta.sourceTitle}
+          onNavigateSession={onNavigateSession}
+        />
       );
     }
     case 'session_settled': {
@@ -6981,7 +7209,11 @@ const UserMessageRowView = ({
     [isSavingEdit, message, onEdit]
   );
 
-  return (
+  const forkContext = message.items.some(isForkedConversationBlock)
+    ? message.inputConfig?.forkContext
+    : undefined;
+
+  const row = (
     <div
       {...stylex.props(conversationSurface.userRow, isMobile && conversationSurface.mobileUserRow)}
     >
@@ -7316,6 +7548,20 @@ const UserMessageRowView = ({
       ) : null}
     </div>
   );
+
+  // The first message carries the forked history, so the origin reads above it.
+  return forkContext ? (
+    <>
+      <ForkOriginNotice
+        sourceSessionId={forkContext.sourceSessionId as SessionId}
+        sourceTitle={forkContext.sourceTitle}
+        onNavigateSession={onNavigateSession}
+      />
+      {row}
+    </>
+  ) : (
+    row
+  );
 };
 
 function UserMessageAuthorAvatar({
@@ -7479,12 +7725,21 @@ type AssistantTurnUsageRow = {
   title?: string;
 };
 
-/** Tokens and estimated cost this turn consumed, in compact product-language units. */
-const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => {
+/** Tokens, average output rate, and estimated cost this turn consumed. */
+const AssistantTurnUsageRows = ({
+  usage,
+  durationMs,
+}: {
+  usage: SessionTurnTokenUsage;
+  durationMs?: number | null;
+}) => {
   const { t, i18n } = useTranslation();
   const locale = toIntlLocaleOrEn(i18n.resolvedLanguage ?? i18n.language);
   const exact = new Intl.NumberFormat(locale);
   const costUSD = usage.costUSD;
+  const outputTps = resolveAssistantTurnOutputTps(usage, durationMs);
+  const outputTpsRate =
+    outputTps === null ? '' : formatAssistantTurnOutputTpsNumber(outputTps, locale);
   /* Per-turn costs are small enough that cents hide the number; keep two
      fraction digits and spend more only where they carry information. */
   const formatCost = (value: number): string => {
@@ -7522,6 +7777,22 @@ const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => 
         write: exact.format(usage.cacheCreationInputTokens),
       }),
     },
+    ...(outputTps !== null && outputTpsRate
+      ? [
+          {
+            key: 'speed',
+            label: t('sessions.turnConfig.outputSpeed', 'Output speed'),
+            value: outputTps,
+            display: t('sessions.turnConfig.outputSpeedValue', '{{rate}} tok/s', {
+              rate: outputTpsRate,
+            }),
+            title: t(
+              'sessions.turnConfig.outputSpeedHint',
+              "Average output tokens per second over the turn's effective duration, including reasoning and tool calls."
+            ),
+          },
+        ]
+      : []),
     ...(typeof costUSD === 'number'
       ? [
           {
@@ -7547,6 +7818,7 @@ const AssistantTurnUsageRows = ({ usage }: { usage: SessionTurnTokenUsage }) => 
           <div
             key={row.key}
             data-turn-cost={row.key === 'cost' ? '' : undefined}
+            data-turn-speed={row.key === 'speed' ? '' : undefined}
             {...stylex.props(activityTypography.caption, viewStyles.turnMetaRow)}
           >
             <dt {...stylex.props(viewStyles.turnMetaLabel)}>{row.label}</dt>
@@ -7995,7 +8267,12 @@ const AssistantTurnConfigInfoButton = ({
           ) : null}
         </dl>
         <AssistantTurnTimingRows message={message} isLive={isLive} />
-        {tokenUsage ? <AssistantTurnUsageRows usage={tokenUsage} /> : null}
+        {tokenUsage ? (
+          <AssistantTurnUsageRows
+            usage={tokenUsage}
+            durationMs={isLive ? null : resolveSessionHistoryDurationMs(message)}
+          />
+        ) : null}
       </Popover.Content>
     </Popover.Root>
   );
@@ -8146,6 +8423,20 @@ const ActivityGroupHeader = ({
   if (summary.commandCount > 0) {
     parts.push(t('sessions.toolActivity.commands', { count: summary.commandCount }));
   }
+  if (summary.pendingApprovalCommandCount > 0) {
+    parts.push(
+      t('sessions.toolActivity.pendingCommands', {
+        count: summary.pendingApprovalCommandCount,
+        defaultValue:
+          summary.pendingApprovalCommandCount === 1
+            ? 'Wants to run 1 command'
+            : 'Wants to run {{count}} commands',
+      })
+    );
+  }
+  if (summary.pendingApprovalOtherCount > 0) {
+    parts.push(t('sessions.toolActivity.pendingApproval', 'Pending approval'));
+  }
   if (summary.readFileCount > 0) {
     parts.push(t('sessions.toolActivity.readFiles', { count: summary.readFileCount }));
   }
@@ -8201,10 +8492,7 @@ const WorkedGroupHeader = ({
      so keeping it here too would print the same "Worked for 12s" twice, a few
      rows apart. The header falls back to its existing no-duration copy. */
   const effectiveDurationMs = isMobile ? null : durationMs;
-  const durationLabel =
-    effectiveDurationMs === null
-      ? ''
-      : formatDurationCompact(effectiveDurationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(effectiveDurationMs, durationUnitLabels);
   const label = isLive
     ? t('sessions.working', 'Working')
     : durationLabel
@@ -8559,8 +8847,7 @@ const LiveTurnDurationLabel = ({
      no DOM write. */
   const now = useStableNow(LIVE_TURN_DURATION_SAMPLE_MS);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  if (durationMs === null) return null;
-  const duration = formatDurationCompact(durationMs, getDurationUnitLabels(t));
+  const duration = formatWorkedDuration(durationMs, getDurationUnitLabels(t));
   if (!duration) return null;
   return <>{t('sessions.workedFor', { duration, defaultValue: 'Worked for {{duration}}' })}</>;
 };
@@ -8577,7 +8864,7 @@ const LiveActivityLabel = ({ label, message }: { label: string; message: LiveAct
   const liveness = useRunningTurnLiveness(now.getTime());
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  const duration = durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const duration = formatWorkedDuration(durationMs, durationUnitLabels);
   if (!duration) return <>{label}</>;
   /* A long quiet stretch is not proof of a stuck turn (a lint gate can run
      for minutes), so this only states the fact; the turn popover carries the
@@ -8625,7 +8912,7 @@ const AssistantForkButton = ({
 }) => {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
-  const { copyContext } = useContext(SessionChatActionContext);
+  const { copyContext, forkAsText } = useContext(SessionChatActionContext);
   const button = (
     <Button
       type="button"
@@ -8655,6 +8942,7 @@ const AssistantForkButton = ({
       worktreeAvailability={worktreeAvailability}
       nativeForkAvailable={!!onFork && !isForking}
       onEditInFork={onEditInFork}
+      onForkAsText={forkAsText ? () => forkAsText(turnId) : undefined}
       onCopyContext={copyContext ? () => copyContext(turnId) : undefined}
       onSelect={(destination) => onFork?.(turnId, destination)}
     >
@@ -8706,8 +8994,7 @@ export const AssistantTurnFooter = ({
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveSessionHistoryDurationMs(message);
-  const durationLabel =
-    durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(durationMs, durationUnitLabels);
   const showFinishedMetadata = message.finished === true;
   const showStreamingContextCopy = !showFinishedMetadata && !!copyContext;
   /* Mobile: no completion timestamp — model meta + Worked-for already carry
@@ -10687,7 +10974,9 @@ export const LocalAttachmentCard = ({
             ? available
               ? t('sessions.localAttachmentDownload', 'Download from original computer')
               : t('sessions.localAttachmentOnly', 'Available only on the original computer')
-            : undefined)
+            : isForkedConversationBlock(attachment)
+              ? t('sessions.forkAsText.historyFile', 'Forked conversation history')
+              : undefined)
       }
       actionIcon={
         remote && (available || opening) ? (
@@ -10973,7 +11262,8 @@ const renderUserContent = (
   }
 };
 
-const sanitizeToolTitle = (title: string) => normalizeWorktreeTitle(title).trim().replace(/`/g, '');
+const sanitizeToolTitle = (title: string) =>
+  stripInlineMarkdownBackticks(normalizeWorktreeTitle(title)).trim();
 
 const extractFilePathFromTitle = (title: string, label: string) => {
   const sanitized = sanitizeToolTitle(title);
@@ -10987,8 +11277,15 @@ const extractFilePathFromTitle = (title: string, label: string) => {
 
 const TOOL_TITLE_LEADING_WORD = /^([A-Z][a-z]+)(?=[\s:(])/;
 
-const toolVerbStatus = (status: ToolCallMessage['status']): ToolVerbStatus =>
-  status === 'pending' || status === 'in_progress' ? 'running' : 'done';
+const toolVerbStatus = (
+  status: ToolCallMessage['status'],
+  isAwaitingApproval = false
+): ToolVerbStatus =>
+  isAwaitingApproval
+    ? 'pending_approval'
+    : status === 'pending' || status === 'in_progress'
+      ? 'running'
+      : 'done';
 
 /** The verb, brightened, shimmering while the step runs. */
 const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => {
@@ -11772,7 +12069,9 @@ const ToolCallCard = memo(function ToolCallCard({
       : t('sessions.toolCall.fallbackTitle', 'Tool call');
 
   const isFailed = toolCall.status === 'failed';
-  const isRunning = toolCall.status === 'in_progress';
+  const isAwaitingApproval = isPendingPermissionRequest(toolCall.permissionRequest);
+  const isRunning = !isAwaitingApproval && toolCall.status === 'in_progress';
+  const resolvedVerbStatus = toolVerbStatus(toolCall.status, isAwaitingApproval);
   const titleColorStyle = isFailed ? viewStyles.toolCallStatusDanger : false;
 
   const isFileAction = toolCall.kind === 'read' || toolCall.kind === 'edit';
@@ -11822,7 +12121,7 @@ const ToolCallCard = memo(function ToolCallCard({
       if (text.length > 96) continue;
       if (isToolCommandEcho(text, commandLines)) continue;
       terminalTitleBlockIndex = index;
-      terminalTitleFromContent = text;
+      terminalTitleFromContent = sanitizeToolTitle(text);
       break;
     }
   }
@@ -12019,7 +12318,7 @@ const ToolCallCard = memo(function ToolCallCard({
                 )}
               >
                 {kindMeta && isToolTitleVerb(kindMeta.label) ? (
-                  <ToolVerb word={kindMeta.label} status={toolVerbStatus(toolCall.status)} />
+                  <ToolVerb word={kindMeta.label} status={resolvedVerbStatus} />
                 ) : kindMeta ? (
                   kindMeta.displayLabel(t)
                 ) : (
@@ -12073,7 +12372,7 @@ const ToolCallCard = memo(function ToolCallCard({
           ) : (
             <ToolTitleWithHighlight
               title={displayTitle}
-              status={toolVerbStatus(toolCall.status)}
+              status={resolvedVerbStatus}
               verb={commandVerb}
               className={
                 stylex.props(

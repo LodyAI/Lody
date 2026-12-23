@@ -444,6 +444,7 @@ export function mapSessionMetaToSessionListRow(
     historyBackend: resolveSessionHistoryBackendKind(session),
     repoFullName: repoIdentity?.fullName ?? null,
     repoProvider: repoIdentity?.provider ?? null,
+    repoBaseUrl: repoIdentity?.provider === 'gitlab' ? (repoIdentity.baseUrl ?? null) : null,
     branchName,
     prUrl: prInfo.url,
     prNumber: prInfo.number,
@@ -673,7 +674,7 @@ export function placeWorkspaceSessionsWithOpeners(
   const openerRowBySessionId = new Map<string, string | null>();
   const taskGroupFields = new Map<
     string,
-    Pick<SessionListRow, 'repoFullName' | 'repoProvider' | 'projectGroup'>
+    Pick<SessionListRow, 'repoFullName' | 'repoProvider' | 'repoBaseUrl' | 'projectGroup'>
   >();
   const addTask = (task: SessionListRow, groupKey: string) => {
     groupBySessionId.set(task.sessionId, groupKey);
@@ -682,6 +683,7 @@ export function placeWorkspaceSessionsWithOpeners(
       taskGroupFields.set(groupKey, {
         repoFullName: task.repoFullName ?? null,
         repoProvider: task.repoProvider ?? null,
+        repoBaseUrl: task.repoBaseUrl ?? null,
         projectGroup: task.projectGroup ?? null,
       });
     }

@@ -46,12 +46,13 @@ pub use e2ee_attachment::{
 };
 pub use e2ee_endpoints::{ConvexMethodKind, E2eeConvexEndpoint};
 pub use e2ee_runtime::{
-    AtRestKeyRing, BlindE2eeBackendFactory, LoroE2eeRuntimeEngine, VerifiedPinProof,
-    WorkspaceModePins, encode_key_bundle_cbor,
+    AtRestKeyRing, BlindE2eeBackendFactory, LocalAgentE2eeControlPort, LoroE2eeRuntimeEngine,
+    VerifiedPinProof, WorkspaceModePins, encode_key_bundle_cbor,
 };
 pub use host_bridge::{
     ClientHostBridge, KekCustodyPort, PasskeyAssertionOutcome, PasskeyAssertionPort,
-    PasskeyRegistrationOutcome, RemoteFeatureRpcReply, RemoteMachineRpcPort,
+    PasskeyRegistrationOutcome, RecoveryFileDialogPort, RemoteFeatureRpcReply,
+    RemoteMachineRpcPort,
 };
 pub use lody_mobile_projection::{
     RUNTIME_ENGINE_NAME, RUNTIME_ERROR_CODE_INVALID_PARAMS, RUNTIME_ERROR_CODE_NOT_READY,

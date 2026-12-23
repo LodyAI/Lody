@@ -128,6 +128,8 @@ impl DataPlaneSyncPort for MetaCaptureDataPlane {
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: fields
                 .get("historyBackend")
@@ -598,6 +600,8 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         branch_name: Some(format!("session/{sid}")),
         parent_session_id: None,
         repo_full_name: None,
+        gitlab_base_url: None,
+        gitlab_repo_path: None,
         acp_session_id: None,
         history_backend: None,
         message_queue_updated_at: None,
@@ -1079,6 +1083,7 @@ fn setup_handoff_runner_with_dp(
         Duration::from_millis(60),
     )
     .with_data_dir(Some(data_dir.to_path_buf()));
+    runner.set_offered_message_wait(std::time::Duration::ZERO);
     runner.set_push_sink(Arc::clone(&push_sink) as Arc<dyn lody_ports::DataPlanePushSink>);
     (
         hub, runner, acp_state, prompt_rx, term_rx, push_sink, meta_rx, ws,
@@ -2016,6 +2021,8 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
                     branch_name: Some("lody/s_tomb_late".to_string()),
                     parent_session_id: None,
                     repo_full_name: None,
+                    gitlab_base_url: None,
+                    gitlab_repo_path: None,
                     acp_session_id: None,
                     history_backend: None,
                     message_queue_updated_at: None,
@@ -2258,6 +2265,10 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
                     }],
                     unlinked_pr_keys: std::collections::BTreeSet::new(),
                     pr_link_raw_keys: Vec::new(),
+                    discovery_branch: None,
+                    local_project_id: None,
+                    discovery_repos: Vec::new(),
+                    last_message_at_ms: None,
                 },
                 lody_ports::MachinePrPollSessionMeta {
                     session_id: SessionId("s-pr-child".to_string()),
@@ -2266,6 +2277,10 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
                     linked_pull_requests: Vec::new(),
                     unlinked_pr_keys: std::collections::BTreeSet::new(),
                     pr_link_raw_keys: Vec::new(),
+                    discovery_branch: None,
+                    local_project_id: None,
+                    discovery_repos: Vec::new(),
+                    last_message_at_ms: None,
                 },
             ]))
         }

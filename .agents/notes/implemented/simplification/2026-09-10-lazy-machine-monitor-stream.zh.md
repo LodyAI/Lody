@@ -18,6 +18,5 @@ Translation: current
 ## 证据与验证
 
 - `packages/components/src/providers/workspace-machine-monitor-transport.ts`
-- `packages/components/tests/workspace-machine-monitor-transport.test.ts`
 
-回归测试证明：仅工作区 attach 不会创建 machine-monitor 传输层；第一个观察者会创建一个；最后一个观察者会关闭它；之后新的观察者会创建一个全新的传输层。
+目前没有随仓库提交的测试固定这套由观察者驱动的传输层生命周期。

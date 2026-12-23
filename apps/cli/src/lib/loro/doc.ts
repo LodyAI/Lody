@@ -6862,6 +6862,7 @@ export class SessionDocument implements LoroDocument<Omit<SessionDocMeta, 'histo
               scheduleName: notification.presentation.scheduleName,
               projectName: notification.presentation.projectName,
               pullRequestNumber: notification.presentation.pullRequestNumber,
+              replyPreview: notification.presentation.replyPreview,
             }
           : undefined,
       },

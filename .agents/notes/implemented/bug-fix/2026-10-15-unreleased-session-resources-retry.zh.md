@@ -17,4 +17,4 @@ SIGKILL 发送失败后仍等待有上限的终止预算。POSIX 只有可见成
 
 ## 验证限制
 
-`packages/shared/tests/process.test.ts` 使用注入进程表与时钟； `apps/cli/src/session/session-terminate-cleanup.test.ts` 覆盖并行终止。 真实 Windows taskkill 和各主机 ps 解析仍需独立验收。
+`packages/shared/tests/process.test.ts` 使用注入进程表与时钟； `apps/cli/src/session/session-termination.test.ts` 覆盖并行终止。 真实 Windows taskkill 和各主机 ps 解析仍需独立验收。

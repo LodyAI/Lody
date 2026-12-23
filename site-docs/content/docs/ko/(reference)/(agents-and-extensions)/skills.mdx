@@ -1,0 +1,82 @@
+---
+title: 스킬
+description: 표준 스킬 디렉터리에서 프로젝트 및 머신 전역 SKILL.md 지침을 자동 탐색하고, 읽기 전용 skills-lock.json 항목을 확인하며, @ 또는 $로 스킬을 호출하세요.
+---
+
+# 스킬
+
+Lody는 프로젝트와 에이전트가 실행되는 머신에서 `SKILL.md` 파일이 담긴 재사용 가능한 에이전트 스킬(Agent Skills)을 자동으로 탐색합니다. Lody에서 스킬은 **읽기 전용**입니다. Lody가 스킬을 스캔·렌더링하고 참조 시 경로를 확장해 주며, 파일 설치와 편집은 저장소나 CLI 도구가 담당합니다.
+
+<Callout type="idea" title="Lody 공식 설치형 스킬을 찾고 계신가요?">
+Grok Bot, Muse, Claude Code, Codex 같은 외부 에이전트나 봇에 Lody 사용법과 `lody` CLI 작업 위임 방법을 익히게 하려면 [Lody Skills(`LodyAI/skills`)](/ko/docs/lody-skills)를 참고하세요.
+</Callout>
+
+## Lody가 스킬을 스캔하는 위치
+
+| 범위 | 표준 스캔 디렉터리 | 참고 |
+| --- | --- | --- |
+| **프로젝트 (Project)** | `.agents/skills`, `.claude/skills`, `.codex/skills` | 로컬 프로젝트 디렉터리 또는 GitHub 저장소의 기본 브랜치에서 스캔합니다. 일치하는 런타임의 프로바이더 전용 디렉터리(`.agent/skills`, `.dsh/skills`, `.minimax/skills` 등)도 함께 탐색합니다. |
+| **전역 (Global)** | `~/.agents/skills`, `~/.claude/skills`, `~/.codex/skills` | 대상 머신에서 데몬을 실행하는 OS 사용자 기준으로 스캔합니다. 머신별로 적용되며 활성 ACP 프로바이더가 지원하는 디렉터리만 필터링됩니다(Codex는 `~/.codex/skills/.system` 아래의 내장 시스템 스킬도 함께 표시). |
+| **`skills-lock.json`** | 저장소 루트의 `skills-lock.json` | 설치된 스킬 디렉터리를 gitignore하고 `skills-lock.json`만 커밋하는 GitHub 저장소의 경우, Lody가 선언된 락파일 항목을 읽기 전용 메타데이터(소스, ref/커밋, 로컬 항목의 저장소 내 `SKILL.md`)로 표시합니다. |
+
+<Callout type="info" title="gitignore된 스킬 디렉터리와 워크트리 setup">
+로컬 프로젝트는 디스크에 존재하는 gitignore된 스킬 디렉터리도 자동으로 스캔합니다. 반면 `skills-lock.json`을 사용하는 GitHub 저장소에서는 잠긴 외부 스킬이 Git 트리에 실체화되어 있지 않으므로 [워크트리 setup](/ko/docs/worktrees) 단계에서 설치되기 전까지 `$` 멘션에서 제외됩니다.
+
+```bash
+# 워크트리 setup 스크립트 예시 (Settings → Projects → [repo] → Worktree setup)
+npx -y skills install --frozen-lockfile
+```
+</Callout>
+
+## 최소 `SKILL.md` 템플릿
+
+스캔 대상 스킬 디렉터리 안에 폴더를 만들고 YAML frontmatter와 함께 `SKILL.md`(예: `.agents/skills/code-review/SKILL.md`)를 작성하세요.
+
+```markdown
+---
+name: code-review
+display_name: Code Review
+description: Audit a pull request for correctness, security, and regressions.
+---
+
+1. Read the full diff and linked issue before commenting.
+2. Report P0/P1 findings with file paths and concrete reproduction steps.
+```
+
+- `name`은 `$code-review`로 호출할 때 사용하는 정식 트리거 이름입니다.
+- `display_name`(선택 사항)은 멘션 토큰은 `$name`으로 유지하면서 스킬 목록에 표시할 친숙한 라벨을 지정합니다.
+
+## `@` 또는 `$`로 스킬 호출하기
+
+어떤 프롬프트에든 두 가지 방법으로 스킬을 첨부할 수 있습니다.
+
+- **`$`**(한중일 입력기에서는 **`￥`** 또는 **`¥`**)를 입력해 스킬 선택기로 바로 이동하고 이름 또는 표시 이름으로 필터링합니다.
+- **`@`**를 입력하고 **Skills**를 선택하거나 6개 멘션 카테고리 전체에서 바로 검색합니다.
+
+<MentionPreview locale="ko" kind="skill" />
+
+작성기에 간결한 `$skill-name` 칩이 삽입되며, 메시지를 보내면 선택한 에이전트가 불러와 따를 수 있도록 Lody가 일치하는 `SKILL.md` 경로를 확장합니다. 선택기는 활성 ACP 프로바이더와 호환되는 디렉터리로 결과를 필터링합니다.
+
+## 탐색, 새로고침 및 심볼릭 링크 규칙
+
+- **데스크톱 및 웹:** **Settings → Projects**에서 프로젝트를 선택하고 **Skills** 탭으로 전환하면 소스 경로별로 묶인 스킬을 둘러보고 렌더링된 `SKILL.md`를 읽을 수 있습니다.
+- **모바일(iOS / Android):** 채팅 입력창에서 `$` 또는 `@`로 프로젝트 및 머신 전역 스킬을 바로 호출할 수 있습니다.
+- **캐싱 및 오프라인 보기:** Lody는 스킬 메타데이터를 로컬에 캐시하고 백그라운드에서 새로 고칩니다. 머신이 오프라인일 때도 캐시된 항목이 오래됨 표시와 함께 계속 보입니다.
+- **심볼릭 링크:** 프로젝트 루트나 사용자 홈 디렉터리 경계 안을 가리키는 심볼릭 링크만 따라가며, 안전하지 않거나 깨진 심볼릭 링크는 자동으로 건너뜁니다.
+
+## 다음 단계
+
+<Cards>
+  <Card href="/ko/docs/lody-skills" title="Lody Skills">
+    `LodyAI/skills`에서 공식 `lody`와 `lody-cli` 스킬을 외부 에이전트와 봇에 설치합니다.
+  </Card>
+  <Card href="/ko/docs/mention" title="멘션 (@ & $)">
+    파일, 세션, 에이전트 역할, 이슈, PR, 스킬 등 6가지 멘션 유형을 모두 살펴봅니다.
+  </Card>
+  <Card href="/ko/docs/worktrees" title="워크트리 및 Setup 스크립트">
+    새 워크트리가 시작될 때 잠긴 스킬과 프로젝트 의존성을 자동으로 설치합니다.
+  </Card>
+  <Card href="/ko/docs/mcp" title="MCP 서버">
+    재사용 가능한 `SKILL.md` 지침을 외부 MCP 도구와 결합합니다.
+  </Card>
+</Cards>

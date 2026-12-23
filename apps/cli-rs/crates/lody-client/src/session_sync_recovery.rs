@@ -2,34 +2,56 @@
 //! types, and per-session refresh gating for `WorkspaceSessionCoordinator`
 //! (`REQ-E2EE-27..28`, `REQ-SYNC-01..04`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use lody_mobile_projection::RoostHistorySyncState;
-use lody_mobile_projection::roost_history::RawRoostTurn;
+use lody_mobile_projection::roost_history::{
+    RawRoostTurn, RoostProjectionOptions, reconstruct_roost_entries_with_options,
+};
+use lody_mobile_projection::{
+    RoostHistorySyncState, SessionLiveStatusBanner, doc_fields_from_meta, session_present,
+};
 use lody_ports::{ClockPort, PortError, PortErrorKind, SessionId, WorkspaceId};
+use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
 use loro_repo_client::loro_repo_types::{
-    RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoostQuery,
+    RemoteHealthState, RemoteStatus, RepoError, RoomKey, RoomKind, RoostQuery, WritePrecondition,
 };
 use loro_repo_client::{ClientError, Namespace, ReadMode};
 use parking_lot::{Mutex, RwLock};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog_sync::WorkspaceCatalogCoordinator;
+use crate::catalog_sync::{WorkspaceCatalogCoordinator, map_to_flock_rows, scan_flock_room_all};
+use crate::commands::is_precondition_failed;
 use crate::e2ee::{ClientE2eeEngine, E2eeStateV2};
 use crate::error::{is_streams_http_403_client_err, map_client_err};
 use crate::event_bus::ClientEventBus;
 use crate::port::WorkspaceRolePolicy;
-use crate::rooms::{DEFAULT_REMOTE_ID, session_doc, session_doc_id, session_roost_id};
-use crate::roost_index_client::clear_room_unconfirmed_uploads_matching;
-use crate::rpc::roost_access::{CustodyVerdict, resolve_e2ee_custody_state};
+use crate::rooms::{
+    DEFAULT_REMOTE_ID, session_doc, session_doc_id, session_roost_id, wire_value_from_json,
+};
+use crate::roost_index_client::{
+    PendingRoostDispatchRecord, clear_room_unconfirmed_uploads_matching,
+    ensure_client_roost_index_caught_up, load_pending_roost_dispatches, load_suppressed_turn_ids,
+    load_unconfirmed_uploads, remove_pending_roost_dispatch,
+    resolve_authoritative_primary_turn_ids, roost_supersessions_sealed, take_burned_primary,
+};
+use crate::rpc::roost_access::{
+    CustodyVerdict, RoostReadSync, find_latest_roost_user_turn, is_doc_soft_deleted,
+    resolve_e2ee_custody_state,
+};
+use crate::rpc::roost_write::{
+    MonotonicLatestDecision, MonotonicLatestPullState,
+    evaluate_monotonic_latest_user_msg_for_other_biz, meta_fields_mark_turn_retired,
+    remove_mq_item_doc_cas, roost_turn_is_active_user_turn_raw,
+};
+use crate::rpc::{S3_S4_CAS_RETRIES, trimmed_str};
 use crate::session_sync::WorkspaceSessionCoordinator;
 use crate::session_sync_roost::{
-    ROOST_E2EE_CATCHUP_TIMEOUT_MS, RemoteSessionHealth, RoostBlockedSyncDecision,
+    ROOST_E2EE_CATCHUP_TIMEOUT_MS, RemoteSessionHealth, RoostBlockedSyncDecision, RoostReadError,
     classify_blocked_sync_decision, classify_remote_session_health, e2ee_sealing_is_held,
     healthy_roost_sync_state, retrying_roost_sync_state,
 };
@@ -37,6 +59,18 @@ use crate::session_sync_roost::{
 /// Maximum concurrent background session recovery/observer refreshes per workspace (`REQ-SYNC-01`).
 /// Foreground `openSession` / `ensureSession` / `loadOlderSession` bypass this semaphore completely.
 pub(crate) const MAX_BACKGROUND_RECOVERY_PERMITS: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct EmissionEdgeSignature {
+    pub(crate) status: String,
+    pub(crate) send_ready: Option<bool>,
+    pub(crate) control_ready: Option<bool>,
+    pub(crate) awaiting_user_since: Option<i64>,
+    pub(crate) live_status: Option<SessionLiveStatusBanner>,
+    pub(crate) is_working: bool,
+    pub(crate) history_sync_phase: Option<String>,
+    pub(crate) history_sync_write_blocked: Option<bool>,
+}
 
 const REMOTE_STATUS_RESUBSCRIBE_BASE_MS: u64 = 250;
 const REMOTE_STATUS_RESUBSCRIBE_MAX_MS: u64 = 4_000;
@@ -298,11 +332,87 @@ pub(crate) fn extract_mcp_server_ids_from_entry(entry: &Value) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomPushConfirm {
+    Confirmed,
+    BlockedOrRefused,
+    Retryable,
+}
+
+async fn push_and_confirm_rooms_5point(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    rooms: &[RoomKey],
+) -> RoomPushConfirm {
+    if rooms.is_empty() {
+        return RoomPushConfirm::Confirmed;
+    }
+    if ns.is_receive_halted() {
+        return RoomPushConfirm::BlockedOrRefused;
+    }
+    // Sync pushes a whole stream. A sibling's retry must not publish a rejected
+    // primary before its supersession has been sealed in the same outbox.
+    for room in rooms.iter().filter(|r| r.kind == RoomKind::RoostStream) {
+        match roost_supersessions_sealed(&ns.roost(room.id.clone())).await {
+            Ok(true) => {}
+            Ok(_) => return RoomPushConfirm::BlockedOrRefused,
+            Err(_) => return RoomPushConfirm::Retryable,
+        }
+    }
+    let report = match tokio::time::timeout(
+        Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
+        ns.sync_rooms(rooms.to_vec(), Some(DEFAULT_REMOTE_ID), false),
+    )
+    .await
+    {
+        Ok(Ok(report)) => report,
+        Ok(Err(err)) => {
+            if ns.is_receive_halted() || is_streams_http_403_client_err(&err) {
+                return RoomPushConfirm::BlockedOrRefused;
+            }
+            return RoomPushConfirm::Retryable;
+        }
+        Err(_) => return RoomPushConfirm::Retryable,
+    };
+    if ns.is_receive_halted() {
+        return RoomPushConfirm::BlockedOrRefused;
+    }
+    let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await else {
+        return RoomPushConfirm::Retryable;
+    };
+    let Some(ws_status) = find_workspace_remote_status(workspace_id, &statuses) else {
+        return RoomPushConfirm::Retryable;
+    };
+    // Electron 5-point confirmation (`native-roost-client.ts:1736-1757`).
+    let health_ok = matches!(
+        ws_status.health,
+        RemoteHealthState::Idle
+            | RemoteHealthState::CatchingUp
+            | RemoteHealthState::Current
+            | RemoteHealthState::ProtectionBlocked
+    );
+    let empty_protection_block = ws_status.health == RemoteHealthState::ProtectionBlocked
+        && ws_status.blocked_rooms.is_empty();
+    let target_blocked = ws_status
+        .blocked_rooms
+        .iter()
+        .any(|b| rooms.contains(&b.room));
+    let unexplained_report_block = report.blocked_rooms > 0 && ws_status.blocked_rooms.is_empty();
+    if ws_status.paused || empty_protection_block || target_blocked || unexplained_report_block {
+        return RoomPushConfirm::BlockedOrRefused;
+    }
+    if health_ok {
+        RoomPushConfirm::Confirmed
+    } else {
+        RoomPushConfirm::Retryable
+    }
+}
+
 /// Confirms via a bounded push + Electron's 5-point `remote_status` verification that
 /// `{ws}:sh:{sid}` has drained its outbox, then clears non-in-flight `lody_mc_supp_v1`
 /// `UnconfirmedUpload` records (`REQ-E2EE-19`, `REQ-WRITE-14`).
 ///
-/// Returns `Ok(true)` if at least one suppression record was cleared (caller should re-read
+/// Returns `true` if at least one suppression record was cleared (caller should re-read
 /// the Roost window so newly confirmed turns become visible immediately).
 pub(crate) async fn try_drain_and_clear_unconfirmed_uploads<F>(
     ns: &Namespace,
@@ -318,50 +428,662 @@ where
         return false;
     }
     let roost_id = session_roost_id(workspace_id, session_id);
-    let roost_room = RoomKey::new(RoomKind::RoostStream, roost_id.clone());
-    let Ok(Ok(report)) = tokio::time::timeout(
-        Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
-        ns.sync_rooms(vec![roost_room.clone()], Some(DEFAULT_REMOTE_ID), false),
-    )
-    .await
-    else {
-        return false;
-    };
-    if ns.is_receive_halted() {
+    let roost = ns.roost(roost_id.clone());
+    let roost_room = RoomKey::new(RoomKind::RoostStream, roost_id);
+    if push_and_confirm_rooms_5point(ns, workspace_id, &[roost_room]).await
+        != RoomPushConfirm::Confirmed
+    {
         return false;
     }
-    let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await else {
-        return false;
-    };
-    let Some(ws_status) = find_workspace_remote_status(workspace_id, &statuses) else {
-        return false;
-    };
-    // Electron 5-point confirmation (`native-roost-client.ts:1736-1757`).
-    let health_ok = matches!(
-        ws_status.health,
-        RemoteHealthState::Idle
-            | RemoteHealthState::CatchingUp
-            | RemoteHealthState::Current
-            | RemoteHealthState::ProtectionBlocked
-    );
-    let empty_protection_block = ws_status.health == RemoteHealthState::ProtectionBlocked
-        && ws_status.blocked_rooms.is_empty();
-    let target_blocked = ws_status.blocked_rooms.iter().any(|b| b.room == roost_room);
-    let unexplained_report_block = report.blocked_rooms > 0 && ws_status.blocked_rooms.is_empty();
-    let confirmed = !ws_status.paused
-        && health_ok
-        && !empty_protection_block
-        && !target_blocked
-        && !unexplained_report_block;
-    if !confirmed {
-        return false;
-    }
-    let roost = ns.roost(roost_id);
     matches!(
-        clear_room_unconfirmed_uploads_matching(&roost, allowed_turn_ids, sample_in_flight_turn_ids)
-            .await,
+        clear_room_unconfirmed_uploads_matching(
+            &roost,
+            allowed_turn_ids,
+            sample_in_flight_turn_ids,
+        )
+        .await,
         Ok(cleared) if cleared > 0
     )
+}
+
+/// Outcome of draining `lody_mc_supp_v1` `supp:` and `disp:` records on a healthy online refresh.
+#[derive(Debug, Default)]
+pub(crate) struct DrainRoostRecoveryOutcome {
+    pub cleared_suppressed: bool,
+    pub published_meta: bool,
+    pub has_remaining_dispatches: bool,
+    pub remote_recovered_to_ready: bool,
+    pub cleared_turn_ids: Vec<String>,
+}
+
+enum PendingDispatchMetaAction {
+    Done,
+    NeedsMetaUpload,
+    RetryLater,
+    SkipWithoutRetry,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_pending_dispatch_meta_cas(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    catalog_coord: Option<&Arc<WorkspaceCatalogCoordinator>>,
+    disp: &PendingRoostDispatchRecord,
+    now_ms: u64,
+    encrypted: bool,
+    local_owner_hex: Option<&str>,
+) -> PendingDispatchMetaAction {
+    let Some(cat) = catalog_coord else {
+        return PendingDispatchMetaAction::SkipWithoutRetry;
+    };
+    let roost_id = session_roost_id(workspace_id, session_id);
+    let roost = ns.roost(roost_id.clone());
+    let roost_room = RoomKey::new(RoomKind::RoostStream, roost_id);
+    let doc_id = session_doc_id(session_id);
+    let turn_id = disp.logical_turn_id.as_str();
+    let owner_lower = local_owner_hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let empty_loaded = HashMap::new();
+
+    if ensure_client_roost_index_caught_up(&roost, encrypted)
+        .await
+        .is_err()
+    {
+        return PendingDispatchMetaAction::RetryLater;
+    }
+    let suppressed = match load_suppressed_turn_ids(&roost).await {
+        Ok(set) => set,
+        Err(_) => return PendingDispatchMetaAction::RetryLater,
+    };
+    // Suppression is temporary. An in-flight retry or failed cleanup can
+    // hide the only candidate without retiring it.
+    if disp
+        .physical_turn_id
+        .as_ref()
+        .is_some_and(|tid| suppressed.contains(&tid.to_ascii_lowercase()))
+    {
+        return PendingDispatchMetaAction::RetryLater;
+    }
+    let roost_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex: owner_lower.clone(),
+        suppressed_turn_ids: suppressed,
+        authoritative_primary_by_business_id: None,
+    };
+    let target_set = HashSet::from([turn_id.to_string()]);
+    let target_resolved = match resolve_authoritative_primary_turn_ids(
+        &roost,
+        &target_set,
+        &empty_loaded,
+        &roost_opts,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => return PendingDispatchMetaAction::RetryLater,
+    };
+    if target_resolved.eliminated_business_ids.contains(turn_id) {
+        return PendingDispatchMetaAction::Done;
+    }
+    let target_primary_lower = disp
+        .physical_turn_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .or_else(|| target_resolved.authoritative.get(turn_id).cloned());
+    let Some(ref target_tid) = target_primary_lower else {
+        return PendingDispatchMetaAction::RetryLater;
+    };
+    match roost_turn_is_active_user_turn_raw(
+        &roost,
+        target_tid,
+        turn_id,
+        &roost_opts,
+        &target_resolved.authoritative,
+    )
+    .await
+    {
+        Ok(true) => {}
+        Ok(false) => return PendingDispatchMetaAction::Done,
+        Err(_) => return PendingDispatchMetaAction::RetryLater,
+    }
+
+    let mut pull_state = MonotonicLatestPullState::default();
+    for _attempt in 0..S3_S4_CAS_RETRIES {
+        let Ok(scan) = scan_flock_room_all(cat.repo_client(), workspace_id, RoomKey::meta()).await
+        else {
+            return PendingDispatchMetaAction::RetryLater;
+        };
+        let meta_rows = map_to_flock_rows(&scan.rows);
+        if !session_present(&meta_rows, &doc_id) {
+            return if is_doc_soft_deleted(&meta_rows, &doc_id) {
+                PendingDispatchMetaAction::Done
+            } else {
+                PendingDispatchMetaAction::RetryLater
+            };
+        }
+        let fields: BTreeMap<String, Value> = doc_fields_from_meta(&meta_rows, &doc_id)
+            .into_iter()
+            .collect();
+        if fields.get("isArchived").and_then(Value::as_bool) == Some(true)
+            || fields.get("isDeleted").and_then(Value::as_bool) == Some(true)
+        {
+            return PendingDispatchMetaAction::Done;
+        }
+        if meta_fields_mark_turn_retired(&fields, turn_id) {
+            return PendingDispatchMetaAction::Done;
+        }
+
+        let prev_updated = fields
+            .get("messageQueueUpdatedAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let next_updated = if prev_updated > 0 {
+            now_ms.max(prev_updated.saturating_add(1))
+        } else {
+            now_ms
+        };
+        let cur_activity = fields
+            .get("lastUserActivityAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let next_activity = cur_activity.max(now_ms);
+        let cur_latest = trimmed_str(fields.get("latestUserMsgId"));
+
+        if cur_latest.as_deref() == Some(turn_id) {
+            return PendingDispatchMetaAction::NeedsMetaUpload;
+        }
+
+        let decision = match cur_latest {
+            None => MonotonicLatestDecision::SetLatest,
+            Some(other_biz) if meta_fields_mark_turn_retired(&fields, &other_biz) => {
+                MonotonicLatestDecision::SetLatest
+            }
+            Some(other_biz) => {
+                let pull_room = roost_room.clone();
+                match evaluate_monotonic_latest_user_msg_for_other_biz(
+                    &roost,
+                    &other_biz,
+                    target_primary_lower.as_deref(),
+                    cur_activity,
+                    now_ms,
+                    true,
+                    false,
+                    encrypted,
+                    owner_lower.as_deref(),
+                    &mut pull_state,
+                    || async move {
+                        let pulled = tokio::time::timeout(
+                            Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
+                            ns.sync_rooms(vec![pull_room], Some(DEFAULT_REMOTE_ID), true),
+                        )
+                        .await;
+                        if ns.is_receive_halted() {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "e2ee_receive_halted",
+                            ));
+                        }
+                        match pulled {
+                            Ok(Ok(report)) if report.blocked_rooms == 0 => Ok(()),
+                            Ok(Ok(_)) => Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "roost_room_blocked",
+                            )),
+                            Ok(Err(err)) if is_streams_http_403_client_err(&err) => {
+                                Err(PortError::new(PortErrorKind::Forbidden, "roost_forbidden"))
+                            }
+                            _ => Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "roost_meta_cas_pull_timeout",
+                            )),
+                        }
+                    },
+                )
+                .await
+                {
+                    Ok(decision) => decision,
+                    Err(RoostReadError::ReceiveHalted) => {
+                        return PendingDispatchMetaAction::SkipWithoutRetry;
+                    }
+                    Err(RoostReadError::Port(err)) if err.kind == PortErrorKind::Forbidden => {
+                        return PendingDispatchMetaAction::SkipWithoutRetry;
+                    }
+                    Err(_) => return PendingDispatchMetaAction::RetryLater,
+                }
+            }
+        };
+
+        match decision {
+            MonotonicLatestDecision::SetLatest => {}
+            MonotonicLatestDecision::KeepNewer => {
+                // A strictly newer active turn already won `:meta.latestUserMsgId`; do not regress it.
+                return PendingDispatchMetaAction::Done;
+            }
+            MonotonicLatestDecision::UnverifiedMissing => {
+                return PendingDispatchMetaAction::RetryLater;
+            }
+        }
+
+        let Ok(v_updated) = wire_value_from_json(&json!(next_updated)) else {
+            return PendingDispatchMetaAction::RetryLater;
+        };
+        let Ok(v_activity) = wire_value_from_json(&json!(next_activity)) else {
+            return PendingDispatchMetaAction::RetryLater;
+        };
+        let Ok(v_latest) = wire_value_from_json(&Value::String(turn_id.to_string())) else {
+            return PendingDispatchMetaAction::RetryLater;
+        };
+        let ops = vec![
+            set_doc_meta_field(&doc_id, "messageQueueUpdatedAt", v_updated),
+            set_doc_meta_field(&doc_id, "lastUserActivityAt", v_activity),
+            set_doc_meta_field(&doc_id, "latestUserMsgId", v_latest),
+        ];
+        let pre = WritePrecondition::Cas {
+            expected_room_tx_id: scan.room_tx_id,
+        };
+        match ns.meta().batch(ops, Some(pre)).await {
+            Ok(_) => return PendingDispatchMetaAction::NeedsMetaUpload,
+            Err(err) if is_precondition_failed(&err) => continue,
+            Err(_) => return PendingDispatchMetaAction::RetryLater,
+        }
+    }
+    PendingDispatchMetaAction::RetryLater
+}
+
+/// Checks whether `{ws}:sh:{sid}` has any retryable (non-403, non-in-flight) durable pending
+/// `:meta` dispatch records in `lody_mc_supp_v1` (local SQLite scan only, 0 network I/O).
+pub(crate) async fn has_retryable_pending_roost_dispatches(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    in_flight_turn_ids: &HashSet<String>,
+) -> bool {
+    let roost = ns.roost(session_roost_id(workspace_id, session_id));
+    let Ok(dispatches) = load_pending_roost_dispatches(&roost).await else {
+        return false;
+    };
+    if dispatches.is_empty() {
+        return false;
+    }
+    let blocked_403: HashSet<String> = load_unconfirmed_uploads(&roost)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|rec| rec.last_error_403)
+        .map(|rec| rec.physical_turn_id.to_ascii_lowercase())
+        .collect();
+    dispatches.iter().any(|disp| {
+        let phys = disp.physical_turn_id.as_deref();
+        !phys.is_some_and(|tid| in_flight_turn_ids.contains(tid) || blocked_403.contains(tid))
+    })
+}
+
+/// Evaluates post-pull `lody_mc_supp_v1` `supp:` / `disp:` drain or retryable-dispatch checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_post_pull_roost_recovery<F>(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    catalog_coord: Option<&Arc<WorkspaceCatalogCoordinator>>,
+    allowed_suppressed_turn_ids: &HashSet<String>,
+    now_ms: u64,
+    encrypted: bool,
+    local_owner_hex: Option<&str>,
+    pull_once: bool,
+    remote: bool,
+    read_only_role: bool,
+    sealing_held: bool,
+    remote_sync_failed: bool,
+    sync_had_zero_blocked_rooms: bool,
+    sync_phase: &str,
+    sample_in_flight_turn_ids: F,
+) -> DrainRoostRecoveryOutcome
+where
+    F: Fn() -> HashSet<String>,
+{
+    if !pull_once || !remote || read_only_role || sealing_held {
+        return DrainRoostRecoveryOutcome::default();
+    }
+    if !remote_sync_failed && sync_phase == "ready" {
+        return try_drain_unconfirmed_and_pending_dispatches(
+            ns,
+            workspace_id,
+            session_id,
+            catalog_coord,
+            allowed_suppressed_turn_ids,
+            now_ms,
+            encrypted,
+            local_owner_hex,
+            sample_in_flight_turn_ids,
+        )
+        .await;
+    }
+    if remote_sync_failed && sync_phase == "retrying" {
+        // When `pull_only: true` succeeded with 0 blocked rooms, `sync_phase == "retrying"` may
+        // be solely due to a prior failed push leaving `ws_status.health == Retrying` (which
+        // `pull_only: true` never clears!). Attempt an active bounded push drain once so recovery
+        // converges immediately as soon as transient 503 clears.
+        let can_attempt_outbox_drain = if sync_had_zero_blocked_rooms {
+            ns.remote_status(Some(DEFAULT_REMOTE_ID))
+                .await
+                .ok()
+                .and_then(|statuses| {
+                    find_workspace_remote_status(workspace_id, &statuses)
+                        .map(|st| !st.paused && st.health == RemoteHealthState::Retrying)
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if can_attempt_outbox_drain {
+            let mut outcome = try_drain_unconfirmed_and_pending_dispatches(
+                ns,
+                workspace_id,
+                session_id,
+                catalog_coord,
+                allowed_suppressed_turn_ids,
+                now_ms,
+                encrypted,
+                local_owner_hex,
+                sample_in_flight_turn_ids,
+            )
+            .await;
+            if !outcome.has_remaining_dispatches
+                && let Ok(statuses) = ns.remote_status(Some(DEFAULT_REMOTE_ID)).await
+                && let Some(ws_status) = find_workspace_remote_status(workspace_id, &statuses)
+                && remote_status_prevents_ready(ws_status).is_none()
+            {
+                outcome.remote_recovered_to_ready = true;
+            }
+            return outcome;
+        }
+        let in_flight = sample_in_flight_turn_ids();
+        let has_remaining_dispatches =
+            has_retryable_pending_roost_dispatches(ns, workspace_id, session_id, &in_flight).await;
+        return DrainRoostRecoveryOutcome {
+            has_remaining_dispatches,
+            ..DrainRoostRecoveryOutcome::default()
+        };
+    }
+    DrainRoostRecoveryOutcome::default()
+}
+
+/// Drains unconfirmed Roost uploads (`supp:`) AND durable pending `manageMessageQueue(send)` `:meta`
+/// before publishing monotonic `:meta.latestUserMsgId` and confirming `[:meta]` (`P1-4`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn try_drain_unconfirmed_and_pending_dispatches<F>(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    catalog_coord: Option<&Arc<WorkspaceCatalogCoordinator>>,
+    allowed_suppressed_turn_ids: &HashSet<String>,
+    now_ms: u64,
+    encrypted: bool,
+    local_owner_hex: Option<&str>,
+    sample_in_flight_turn_ids: F,
+) -> DrainRoostRecoveryOutcome
+where
+    F: Fn() -> HashSet<String>,
+{
+    let mut outcome = DrainRoostRecoveryOutcome::default();
+    if ns.is_receive_halted() {
+        return outcome;
+    }
+    let roost_id = session_roost_id(workspace_id, session_id);
+    let roost = ns.roost(roost_id.clone());
+
+    let Ok(pre_unconfirmed) = load_unconfirmed_uploads(&roost).await else {
+        outcome.has_remaining_dispatches = true;
+        return outcome;
+    };
+    let blocked_403_phys: HashSet<String> = pre_unconfirmed
+        .iter()
+        .filter(|rec| rec.last_error_403)
+        .map(|rec| rec.physical_turn_id.to_ascii_lowercase())
+        .collect();
+
+    if !allowed_suppressed_turn_ids.is_empty() {
+        outcome.cleared_suppressed = try_drain_and_clear_unconfirmed_uploads(
+            ns,
+            workspace_id,
+            session_id,
+            allowed_suppressed_turn_ids,
+            &sample_in_flight_turn_ids,
+        )
+        .await;
+    }
+
+    let Ok(dispatches) = load_pending_roost_dispatches(&roost).await else {
+        return outcome;
+    };
+    if dispatches.is_empty() {
+        return outcome;
+    }
+
+    let in_flight = sample_in_flight_turn_ids();
+    let eligible: Vec<PendingRoostDispatchRecord> = dispatches
+        .into_iter()
+        .filter(|disp| {
+            let phys = disp.physical_turn_id.as_deref();
+            !phys.is_some_and(|tid| in_flight.contains(tid) || blocked_403_phys.contains(tid))
+        })
+        .collect();
+    if eligible.is_empty() {
+        return outcome;
+    }
+
+    // Check before changing queue ownership, as well as immediately before sync.
+    match roost_supersessions_sealed(&roost).await {
+        Ok(true) => {}
+        Ok(_) => return outcome,
+        Err(_) => {
+            outcome.has_remaining_dispatches = true;
+            return outcome;
+        }
+    }
+    // Complete any deferred `mq` item removal (and post-removal `burn:` cleanup) BEFORE pushing
+    // `[roost, doc]` and BEFORE publishing `:meta.latestUserMsgId` (`P1-4`).
+    let doc = session_doc(ns, session_id);
+    let mut ready_dispatches: Vec<PendingRoostDispatchRecord> = Vec::with_capacity(eligible.len());
+    for disp in eligible {
+        if let Some(ref mq_id) = disp.mq_item_id {
+            match remove_mq_item_doc_cas(&doc, ReadMode::LocalOnly, mq_id, true).await {
+                Ok(_) => {
+                    if let Some(ref burn_key) = disp.burned_mq_key
+                        && take_burned_primary(&roost, burn_key).await.is_err()
+                    {
+                        outcome.has_remaining_dispatches = true;
+                        continue;
+                    }
+                }
+                Err(err) if err.kind == PortErrorKind::Forbidden => continue,
+                Err(_) => {
+                    outcome.has_remaining_dispatches = true;
+                    continue;
+                }
+            }
+        } else if let Some(ref burn_key) = disp.burned_mq_key
+            && take_burned_primary(&roost, burn_key).await.is_err()
+        {
+            outcome.has_remaining_dispatches = true;
+            continue;
+        }
+        ready_dispatches.push(disp);
+    }
+    if ready_dispatches.is_empty() {
+        return outcome;
+    }
+
+    let pre_meta_rooms = [
+        RoomKey::new(RoomKind::RoostStream, roost_id),
+        RoomKey::doc(session_doc_id(session_id)),
+    ];
+    match push_and_confirm_rooms_5point(ns, workspace_id, &pre_meta_rooms).await {
+        RoomPushConfirm::Confirmed => {}
+        RoomPushConfirm::BlockedOrRefused => return outcome,
+        RoomPushConfirm::Retryable => {
+            outcome.has_remaining_dispatches = true;
+            return outcome;
+        }
+    }
+
+    let eligible_phys: HashSet<String> = ready_dispatches
+        .iter()
+        .filter_map(|d| d.physical_turn_id.as_ref().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    if !eligible_phys.is_empty()
+        && matches!(
+            clear_room_unconfirmed_uploads_matching(
+                &roost,
+                &eligible_phys,
+                &sample_in_flight_turn_ids,
+            )
+            .await,
+            Ok(cleared) if cleared > 0
+        )
+    {
+        outcome.cleared_suppressed = true;
+    }
+
+    // Pull `:meta` once so monotonic CAS sees the latest remote `latestUserMsgId` / retirement state.
+    let meta_pull = tokio::time::timeout(
+        Duration::from_millis(SUPP_DRAIN_PUSH_TIMEOUT_MS),
+        ns.sync_rooms(vec![RoomKey::meta()], Some(DEFAULT_REMOTE_ID), true),
+    )
+    .await;
+    if ns.is_receive_halted() {
+        return outcome;
+    }
+    match meta_pull {
+        Ok(Ok(report)) if report.blocked_rooms == 0 => {}
+        Ok(Ok(_)) => return outcome,
+        Ok(Err(err)) if is_streams_http_403_client_err(&err) => return outcome,
+        _ => {
+            outcome.has_remaining_dispatches = true;
+            return outcome;
+        }
+    }
+
+    let mut needs_meta_upload: Vec<String> = Vec::new();
+    for disp in &ready_dispatches {
+        match publish_pending_dispatch_meta_cas(
+            ns,
+            workspace_id,
+            session_id,
+            catalog_coord,
+            disp,
+            now_ms,
+            encrypted,
+            local_owner_hex,
+        )
+        .await
+        {
+            PendingDispatchMetaAction::Done => {
+                if remove_pending_roost_dispatch(&roost, &disp.logical_turn_id)
+                    .await
+                    .is_ok()
+                {
+                    outcome.cleared_turn_ids.push(disp.logical_turn_id.clone());
+                } else {
+                    outcome.has_remaining_dispatches = true;
+                }
+            }
+            PendingDispatchMetaAction::NeedsMetaUpload => {
+                needs_meta_upload.push(disp.logical_turn_id.clone());
+            }
+            PendingDispatchMetaAction::RetryLater => {
+                outcome.has_remaining_dispatches = true;
+            }
+            PendingDispatchMetaAction::SkipWithoutRetry => {}
+        }
+    }
+
+    if !needs_meta_upload.is_empty() {
+        match push_and_confirm_rooms_5point(ns, workspace_id, &[RoomKey::meta()]).await {
+            RoomPushConfirm::Confirmed => {
+                outcome.published_meta = true;
+                for tid in needs_meta_upload {
+                    if remove_pending_roost_dispatch(&roost, &tid).await.is_ok() {
+                        outcome.cleared_turn_ids.push(tid);
+                    } else {
+                        outcome.has_remaining_dispatches = true;
+                    }
+                }
+            }
+            RoomPushConfirm::BlockedOrRefused => {}
+            RoomPushConfirm::Retryable => {
+                outcome.has_remaining_dispatches = true;
+            }
+        }
+    }
+    outcome
+}
+
+/// Returns `true` only when a `:s:<sid>` snapshot contains at least one non-empty value or
+/// container, ignoring empty schema-initialized root maps/lists created by cold `ensure_room`.
+pub(crate) fn doc_has_meaningful_data(val: &Value) -> bool {
+    let Some(map) = val.as_object() else {
+        return !val.is_null();
+    };
+    map.values().any(|v| match v {
+        Value::Null => false,
+        Value::Array(arr) => !arr.is_empty(),
+        Value::Object(obj) => !obj.is_empty(),
+        _ => true,
+    })
+}
+
+/// Backfills off-window `last_known_user_mcp_server_ids` when >40 non-user tail turns push
+/// the latest user turn out of the loaded window (`REQ-CONS-08`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_fallback_user_mcp_ids(
+    ns: &Namespace,
+    workspace_id: &WorkspaceId,
+    session_id: &SessionId,
+    latest_roost: &[RawRoostTurn],
+    latest_has_more: bool,
+    encrypted: bool,
+    local_owner_hex: Option<String>,
+    suppressed_turn_ids: HashSet<String>,
+    authoritative_primary_by_business_id: &HashMap<String, String>,
+) -> Result<Option<Option<Vec<String>>>, RoostReadError> {
+    let proj_opts = RoostProjectionOptions {
+        encrypted,
+        local_owner_hex: local_owner_hex.clone(),
+        suppressed_turn_ids,
+        authoritative_primary_by_business_id: (!authoritative_primary_by_business_id.is_empty())
+            .then(|| authoritative_primary_by_business_id.clone()),
+    };
+    let window_entries = reconstruct_roost_entries_with_options(latest_roost, &proj_opts);
+    if window_entries
+        .iter()
+        .any(|e| e.get("role").and_then(Value::as_str) == Some("user"))
+    {
+        return Ok(Some(None));
+    }
+    if !latest_has_more {
+        return Ok(None);
+    }
+    match find_latest_roost_user_turn(
+        ns,
+        workspace_id,
+        session_id,
+        RoostReadSync::LocalOnly,
+        encrypted,
+        local_owner_hex,
+    )
+    .await
+    {
+        Ok(Some(user_entry)) => Ok(Some(Some(extract_mcp_server_ids_from_entry(&user_entry)))),
+        Ok(None) => Ok(Some(None)),
+        Err(RoostReadError::ReceiveHalted) => Err(RoostReadError::ReceiveHalted),
+        Err(RoostReadError::Port(_)) => Ok(None),
+    }
 }
 
 /// Computes capped exponential backoff for repeated session recovery attempts.

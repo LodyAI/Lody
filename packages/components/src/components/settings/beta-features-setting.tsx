@@ -166,16 +166,22 @@ export function BetaFeaturesSection() {
       </CompactRow>
 
       <CompactRow
-        label={t('settings.beta.rustDaemon', 'Rust daemon for new machines (experimental)')}
+        label={t(
+          'settings.beta.rustDaemon',
+          'Install the Rust version of Lody on new machines (experimental)'
+        )}
         info={t(
           'settings.beta.rustDaemonHelper',
-          'Install commands for new macOS and Linux machines use the experimental Rust daemon from the nightly channel. Windows commands are unchanged.'
+          'Install commands you copy for macOS and Linux machines install the experimental Rust version from the nightly channel. This does not change this computer, and Windows commands stay the same.'
         )}
       >
         <Switch
           checked={rustDaemonEnabled}
           onCheckedChange={setRustDaemonEnabled}
-          aria-label={t('settings.beta.rustDaemon', 'Rust daemon for new machines (experimental)')}
+          aria-label={t(
+            'settings.beta.rustDaemon',
+            'Install the Rust version of Lody on new machines (experimental)'
+          )}
         />
       </CompactRow>
 

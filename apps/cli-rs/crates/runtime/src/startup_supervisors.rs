@@ -31,6 +31,16 @@ pub(crate) fn has_active_local_supervisor_work(
         Err(err) => ignore_unwired(Err(err))?,
     }
 
+    match runtime
+        .deps
+        .inbox
+        .pending_operation_receipts(workspace_id, &runtime.deps.machine_id.0)
+    {
+        Ok(ops) if !ops.is_empty() => return Ok(true),
+        Ok(_) => {}
+        Err(err) => ignore_unwired(Err(err))?,
+    }
+
     Ok(false)
 }
 

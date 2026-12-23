@@ -2,8 +2,8 @@
 
 This package contains platform-neutral composition contracts. The optional
 `PlatformE2eeWorkspaces` port supports developer creation and public ledger
-inspection with persistent host custody. It never enables document transports;
-see the [workspace bootstrap guide](../../.agents/docs/e2ee-workspace-bootstrap.md).
+inspection with persistent host custody. The port alone enables no document transport;
+only its optional `runtime` opens protected content. See the [workspace bootstrap guide](../../.agents/docs/e2ee-workspace-bootstrap.md).
 
 Cloud analytics across desktop, web, mobile, and CLI is on by default and
 follows one unified account-level usage sharing switch. Application events
@@ -94,13 +94,14 @@ validation; none inherit this macOS result. All-platform Beta remains unaccepted
 
 The optional runtime member methods submit a native signed KeyPackage, inspect
 pending applications, approve/reject, revoke an invitation and reconcile key
-installation. Email automatic admission and link approval remain distinct.
+installation. Every approval is explicit, for email and link invitations alike;
+unattended automatic approval is disabled.
 Callers must retain the original request on a lost response; membership and key
 readiness are separate. Credentials and private keys never cross this port.
 
 ## Encrypted machine sharing
 
-`E2eeMachineSharingTransport` is an unconnected host transport interface using the
+`E2eeMachineSharingTransport` is a host transport interface using the
 canonical `@lody/cloud-api` DTOs. It supplies no provider or renderer capability.
 The host retains exact original frames, reconciles uncertain writes, verifies
 only the latest v4 policy with monotonic local pins and owns execution freshness before using the core

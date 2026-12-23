@@ -358,6 +358,8 @@ async fn d04_loro_runner_rpc_meta_and_doc_cancel_target_id_dedup_pause_inbox_and
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: None,
@@ -3497,4 +3499,45 @@ mod wave_b_controls {
         );
         runtime.shutdown().await;
     }
+}
+
+/// `session/dispatch-turn` can beat the client's own write of the message. A reply written
+/// before the message arrives is concurrent with it and can sort first on every device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_offered_before_its_message_arrives_replies_after_it() {
+    let fx = super::session_fork::Fixture::new();
+    let (offered, other) = ("sess-offered", "sess-other");
+    for sid in [offered, other] {
+        fx.seed_session_meta(sid, "loro", Vec::new());
+    }
+    let caller = VerifiedPrincipal::LocalHost {
+        caller_pid: None,
+        account_id: None,
+    };
+    let turn = serde_json::from_value(json!({
+        "turnId": "u1", "prompt": "u1", "configOptionValues": {}, "status": "pending",
+    }))
+    .expect("turn");
+    let disposition = fx
+        .runtime
+        .dispatch_session_turn(&caller, &fx.ws, &SessionId(offered.to_string()), turn)
+        .expect("offer");
+    assert_eq!(disposition, "accepted");
+    // A whole turn of another Session runs meanwhile: long enough for the offered one.
+    fx.sync_user_message(other, "u-other");
+    fx.wait_roost_turn_handled(other, "u-other").await;
+    let history = || {
+        fx.hub
+            .read_loro_session_history_entries(&fx.ws, offered)
+            .expect("history")
+    };
+    assert!(history().is_empty(), "written too early: {:?}", history());
+
+    fx.sync_user_message(offered, "u1");
+    fx.wait_roost_turn_handled(offered, "u1").await;
+    let roles: Vec<_> = history()
+        .iter()
+        .map(|entry| entry["role"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert_eq!(roles, ["user", "assistant"]);
 }

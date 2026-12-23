@@ -273,8 +273,10 @@ const LOCAL_PROJECT_SKILLS_DISPLAY_NAMES_PROTOCOL_VERSION = 2;
 export const SESSION_TITLE_REGENERATION_PROTOCOL_VERSION = 1;
 /** Base `machine/git-host-control` protocol (list/discover/upsert/remove/test). */
 export const GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION = 1;
-/** Daemon answers `machine/git-host-control` v2 (adds MR details/actions and repo/branch browsing + managed GitLab worktrees). */
-export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 2;
+/** `machine/git-host-control` v2 (MR details/actions, repo/branch browsing, and managed GitLab worktrees). */
+export const GIT_HOST_CONTROL_MR_PROTOCOL_VERSION = 2;
+/** Daemon answers `machine/git-host-control` v3 (adds read-only `list-github-prs` and `list-gitlab-mrs` overview queries). */
+export const GIT_HOST_CONTROL_PROTOCOL_VERSION = 3;
 /** Daemon supports switching to another Agent Config on the same machine for the next turn. */
 export const SESSION_AGENT_SWITCH_PROTOCOL_VERSION = 1;
 
@@ -318,10 +320,10 @@ export function machineSupportsMemoryProviders(
   );
 }
 
-/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos). */
+/** Whether the daemon supports `machine/git-host-control` (v1: host settings; v2: MR review + managed repos; v3: repo PR/MR listing). */
 export function machineSupportsGitHostControl(
   machine: MachineProtocolCapabilityCarrier | null | undefined,
-  minimumVersion: 1 | 2 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
+  minimumVersion: 1 | 2 | 3 = GIT_HOST_CONTROL_BASE_PROTOCOL_VERSION
 ): boolean {
   return machineSupportsProtocolCapability(
     machine,

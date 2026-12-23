@@ -40,7 +40,7 @@ assumption that `to` accepts a complete href. TanStack resolves `to` as a path a
 adds the directory slash to its last segment, even when that segment is a fragment.
 Helper-only tests could not detect this integration failure.
 
-`SiteFrameworkLink` now normalizes the href, then supplies `url.pathname` as `to`,
+`SiteAnchor` (`site-docs/components/site-anchor.tsx`) now normalizes the href, then supplies `url.pathname` as `to`,
 the router's parsed query as `search`, and the fragment without `#` as `hash`.
 Absolute site hrefs retain native navigation. The
 [app-owned navigation boundary](2026-09-14-docs-web-app-links-leave-the-spa.md)

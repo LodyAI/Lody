@@ -740,6 +740,12 @@ fn start_paired_daemon(
     }
 }
 
+fn daemon_version() -> &'static str {
+    option_env!("LODY_BUILD_RELEASE_VERSION")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cli_log_level, cli_args) = match doctor::extract_global_log_level(&args) {
@@ -780,7 +786,7 @@ fn main() -> ExitCode {
             }
         };
         if p == DispatchPlan::PrintVersion {
-            println!("lody {}", env!("CARGO_PKG_VERSION"));
+            println!("lody {}", daemon_version());
             return ExitCode::SUCCESS;
         }
         Some(p)
@@ -799,6 +805,61 @@ fn main() -> ExitCode {
     );
     let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
     let ids: Arc<dyn IdGeneratorPort> = Arc::new(SystemIdGenerator::new());
+    #[cfg(feature = "connected")]
+    if matches!(
+        &plan,
+        Some(DispatchPlan::RunDaemonForeground {
+            paired_workspace: None,
+            ..
+        })
+    ) {
+        let cloud_env = cloud_env_from_host(&host_env);
+        if cloud_env.is_cloud_platform {
+            let net = lody_ports::BackendNetworkPolicy {
+                custom_ca_bundle_path: env_ca_bundle_path(&host_env),
+                https_proxy: cloud_env.https_proxy.clone(),
+                no_proxy: cloud_env.no_proxy.clone(),
+                connect_timeout_ms: Some(10_000),
+            };
+            if let Ok(endpoints) = lody_backend::resolve_cloud_auth_endpoints(
+                &host_env.data_dir,
+                &cloud_env,
+                None,
+                net.clone(),
+                net,
+            ) {
+                match lody_backend::apply_pending_machine_identity_restore(
+                    &endpoints.effective_data_dir,
+                    Some(&endpoints.site_url),
+                    &endpoints.network,
+                    false,
+                ) {
+                    Ok(Some(restored_id)) => {
+                        if let Err(err) = build_identity_store(
+                            &host_env,
+                            &endpoints.effective_data_dir,
+                            endpoints.has_isolated_backend_profile,
+                            Arc::clone(&clock),
+                        )
+                        .persist_machine_id(&lody_ports::MachineId(restored_id), true)
+                        {
+                            eprintln!(
+                                "warning: restored machine-id anchor refresh failed: {}",
+                                err.message
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "Machine identity restore could not finish. Its intent and available recovery files are retained; inspect this error before changing credentials. {err}"
+                        );
+                        return ExitCode::from(err.startup_exit_code() as u8);
+                    }
+                }
+            }
+        }
+    }
     #[cfg(feature = "connected")]
     if let Some(
         DispatchPlan::StartDaemonBackground {
@@ -858,7 +919,7 @@ fn main() -> ExitCode {
             backend,
             remote_sync,
         },
-        cloud_bridge,
+        mut cloud_bridge,
     ) = if matches!(
         plan,
         Some(DispatchPlan::Login { .. } | DispatchPlan::Logout { .. })
@@ -995,11 +1056,7 @@ fn main() -> ExitCode {
             }
         }
         DispatchPlan::StopDaemon => {
-            match stop_running_daemon(
-                &effective_data_dir,
-                &host_env.locks_dir(&effective_data_dir),
-                clock.as_ref(),
-            ) {
+            match stop_running_daemon(&effective_data_dir, clock.as_ref()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("{err}");
@@ -1020,7 +1077,7 @@ fn main() -> ExitCode {
             match run_daemon_runner_foreground(
                 &effective_data_dir,
                 &current_exe,
-                env!("CARGO_PKG_VERSION"),
+                daemon_version(),
                 clock.as_ref(),
             ) {
                 Ok(()) => {
@@ -1198,6 +1255,95 @@ fn main() -> ExitCode {
                 #[cfg(feature = "connected")]
                 let daemon_shutdown = tokio_util::sync::CancellationToken::new();
                 #[cfg(feature = "connected")]
+                let remote_restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                #[cfg(feature = "connected")]
+                if let Some(ref bridge) = cloud_bridge {
+                    let flag = Arc::clone(&remote_restart_requested);
+                    let cancel = daemon_shutdown.clone();
+                    bridge.set_remote_lifecycle(
+                        "daemon",
+                        Some(Arc::new(move || {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            cancel.cancel();
+                        })),
+                    );
+                    let auto_svc: Arc<dyn ApplicationService> = Arc::clone(&runtime);
+                    bridge.set_remote_automation_hook(Some(
+                        lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
+                    ));
+                    if host_env.local_supervisor_identity().is_some()
+                        && lody_backend::current_rust_daemon_platform().is_some()
+                    {
+                        let upgrade_data_dir = effective_data_dir.clone();
+                        let status_data_dir = effective_data_dir.clone();
+                        let phase_data_dir = effective_data_dir.clone();
+                        let phase_clock = Arc::clone(&clock);
+                        lody_telemetry::ResultObserveExt::log_debug_if_err(
+                            lody_entry::clear_stale_waiting_upgrade_outcome(
+                                &effective_data_dir,
+                                clock.now_epoch_ms().as_i64(),
+                            ),
+                            "daemon_upgrade.clear_stale_waiting",
+                        );
+                        engine_hub.set_managed_daemon_updates(true);
+                        bridge.set_remote_upgrade_hook(
+                            Some(Arc::new(
+                                move |prep: lody_backend::PreparedManagedUpgrade| {
+                                    let switch_policy = if prep.switch_policy == "immediate" {
+                                        lody_entry::SwitchPolicy::Immediate
+                                    } else {
+                                        lody_entry::SwitchPolicy::WhenIdle
+                                    };
+                                    lody_entry::queue_pending_upgrade(
+                                        &upgrade_data_dir,
+                                        lody_entry::PendingUpgradeOp {
+                                            operation_id: prep.operation_id,
+                                            candidate: lody_entry::ReleaseSpec {
+                                                version: prep.version,
+                                                executable_path: prep.executable_path,
+                                                sha256_hex: prep.sha256_hex,
+                                            },
+                                            switch_policy,
+                                        },
+                                    )
+                                    .map_err(|e| e.message)
+                                },
+                            )),
+                            Some(daemon_version().to_string()),
+                        );
+                        bridge.set_remote_upgrade_status_hooks(
+                            Some(Arc::new(move |mid: &str, ver: &str| {
+                                lody_entry::read_daemon_update_status(&status_data_dir, mid, ver)
+                                    .and_then(|opt| match opt {
+                                        Some(status) => serde_json::to_value(status).ok().map(Some),
+                                        None => Some(None),
+                                    })
+                            })),
+                            Some(Arc::new(
+                                move |op_id: &str,
+                                      phase: &str,
+                                      target_ver: &str,
+                                      reason: Option<String>| {
+                                    let kind = if phase == "waiting" {
+                                        lody_entry::UpgradeOutcomeKind::Waiting
+                                    } else {
+                                        lody_entry::UpgradeOutcomeKind::PreparationFailed
+                                    };
+                                    lody_entry::record_upgrade_wait_outcome(
+                                        &phase_data_dir,
+                                        op_id,
+                                        kind,
+                                        target_ver,
+                                        reason,
+                                        phase_clock.now_epoch_ms().as_i64(),
+                                    )
+                                    .map_err(|e| e.message)
+                                },
+                            )),
+                        );
+                    }
+                }
+                #[cfg(feature = "connected")]
                 let rpc_supervisor = match e2ee_bundle.start_streams_rpc_supervisor(
                     Arc::clone(&runtime),
                     lody_backend::E2eeRpcLiveMode::Sse,
@@ -1221,7 +1367,16 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
+                #[cfg(feature = "connected")]
+                if let Some(bridge) = cloud_bridge.as_ref() {
+                    let hold = Arc::clone(runtime.tonbo_hold());
+                    bridge.set_on_working_presence_heartbeat(Some(Arc::new(move || {
+                        hold.mark_activity("session-working-heartbeat");
+                    })));
+                }
                 runtime.tonbo_hold().mark_activity("daemon-start");
+                runtime.start_managed_runtime_updates();
+                runtime.start_sqlite_repo_maintenance(effective_data_dir.clone());
                 #[cfg(feature = "connected")]
                 let external_shutdown = Some(daemon_shutdown.clone());
                 #[cfg(not(feature = "connected"))]
@@ -1230,7 +1385,7 @@ fn main() -> ExitCode {
                     &effective_data_dir,
                     &home_dir,
                     host_env.platform.namespace(),
-                    env!("CARGO_PKG_VERSION"),
+                    daemon_version(),
                     !host_env.mcp_http_disabled,
                     svc,
                     Some(data_plane),
@@ -1260,14 +1415,46 @@ fn main() -> ExitCode {
                         "failed to suspend engine storage during daemon shutdown"
                     );
                 }
+                #[cfg(feature = "connected")]
+                {
+                    if let Some(bridge) = cloud_bridge.take() {
+                        bridge.set_e2ee_provider(None);
+                        bridge.set_remote_lifecycle("daemon", None);
+                        bridge.set_remote_automation_hook(None);
+                        bridge.set_remote_upgrade_hook(None, None);
+                        bridge.set_remote_upgrade_status_hooks(None, None);
+                        drop(bridge);
+                    }
+                    drop(e2ee_bundle);
+                }
                 drop(engine_hub);
                 drop(runtime);
-                serve_res
+                #[cfg(feature = "connected")]
+                let restart = remote_restart_requested.load(std::sync::atomic::Ordering::SeqCst);
+                #[cfg(not(feature = "connected"))]
+                let restart = false;
+                serve_res.map(|()| restart)
             });
             // Bound runtime teardown so a wedged blocking thread cannot stall process exit.
             tokio_rt.shutdown_timeout(std::time::Duration::from_secs(1));
             match exit_res {
-                Ok(()) => {
+                Ok(true) => {
+                    let supervised = host_env.local_supervisor_identity().is_some();
+                    if supervised {
+                        record_daemon_exit(42, Some("remote restart"));
+                        ExitCode::from(42)
+                    } else if let Err(err) =
+                        start_daemon_detached(&effective_data_dir, clock.as_ref())
+                    {
+                        record_daemon_exit(1, Some(&format!("remote restart failed: {err}")));
+                        eprintln!("remote restart failed: {err}");
+                        ExitCode::FAILURE
+                    } else {
+                        record_daemon_exit(0, Some("remote restart respawned"));
+                        ExitCode::SUCCESS
+                    }
+                }
+                Ok(false) => {
                     record_daemon_exit(0, None);
                     ExitCode::SUCCESS
                 }

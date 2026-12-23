@@ -1,0 +1,114 @@
+---
+title: Coming from Codex or Claude Code
+description: Keep your existing Codex or Claude Code subscription and CLI habits, import local history, and gain isolated parallel worktrees, visual diff review, and cross-device control.
+---
+
+# Coming from Codex or Claude Code
+
+<Callout type="info" title="TL;DR">
+You keep your existing Codex / Claude Code subscriptions, API keys, MCP servers, skills, and repository files. Lody runs those exact runtimes on your own machine behind an isolated-worktree workspace you can review and control from desktop, browser, or phone.
+</Callout>
+
+## What stays the same
+
+- **Subscriptions & keys:** Sign in with your own Claude or OpenAI account (or custom endpoint) directly on your machine — no proxy markup.
+- **Local execution:** Your code stays on your computer or servers; the agent runs through the local Lody daemon.
+- **Terminal workflow:** Keep using `claude` or `codex` in the terminal whenever you want. Run `lody app .` in any repo folder to open that exact directory in Lody desktop, and import your existing CLI chat history into Lody.
+- **Repo instructions & skills:** `CLAUDE.md`, `AGENTS.md`, and local skill folders (`.agents/skills`, `.claude/skills`, `.codex/skills`) continue to work automatically.
+
+## Mental-model mapping
+
+| What you do in CLI today | How it works in Lody |
+| --- | --- |
+| Open a terminal tab and run `claude` / `codex` | Start a [Session](/docs/session) (or run `lody app .` from your terminal) |
+| Run 2–3 terminals on the same repo and worry about clobbering files | GitHub and GitLab sessions get an isolated [Worktree](/docs/worktrees) and branch automatically; turn on **Worktree** for local projects |
+| Scroll terminal output to see what changed | Inspect structured per-round [Diffs & Line Comments](/docs/diff-viewer) |
+| Copy-paste terminal logs or screenshots to teammates | [Hand off the live session](/docs/session-handoff) so a teammate continues in the same thread & worktree |
+| Type `/model` or remember flags per project | Open the [`/` Slash Command Hub](/docs/slash-commands) or save presets as [Agent Roles](/docs/agent-roles) |
+| Wait at your desk for a long run or permission prompt | Approve permissions, inspect diffs, and steer turns from [iOS / Android](/docs/mobile) |
+
+## What Lody adds visually
+
+Instead of watching raw terminal scrollback, every completed round gives you an interactive edited-files summary and diff review surface:
+
+<ConversationDiffPreview locale="en" />
+
+## 6-step migration checklist
+
+<Steps>
+<Step>
+
+### 1. Install Lody Desktop (or CLI on your dev box)
+
+Follow [Quick Start](/docs/quickstart) — the desktop app bundles and starts the local daemon automatically.
+
+</Step>
+<Step>
+
+### 2. Connect Claude Code & Codex in AI Providers
+
+Open **Settings → AI Providers**, add **Claude Code** and/or **Codex** (both are Lody-managed and auto-updated), sign in, and click **Test**. You can even configure multiple isolated account profiles. See [AI Providers](/docs/ai-providers).
+
+</Step>
+<Step>
+
+### 3. Add your project and sync existing CLI history
+
+Run `lody app .` inside a repository (or add it in **Settings → Projects**). Lody can import your existing local Codex and Claude Code session history so you don't lose ongoing threads. See [Local Projects](/docs/local-project#sync-existing-agent-history).
+
+</Step>
+<Step>
+
+### 4. Finish one real task with per-round review
+
+Use [Your First Session](/docs/first-session) to experience live **Steer**, per-round diffs, line comments, and the `/` Slash Command Hub.
+
+</Step>
+<Step>
+
+### 5. Connect GitHub or GitLab for parallel worktrees
+
+Connect [GitHub](/docs/github) or [GitLab](/docs/gitlab) so every new session spins up an isolated worktree, tracks CI, and lets you enable [Auto Delivery](/docs/automations).
+
+</Step>
+<Step>
+
+### 6. Save your favorite setups as Agent Roles
+
+Turn combinations you repeat (e.g., Opus Reviewer, Fast Codex Fixer) into reusable [Agent Roles](/docs/agent-roles) you can invoke with `@role`.
+
+</Step>
+</Steps>
+
+## When plain terminal CLI is still better
+
+- Quick one-line shell queries or piping stdin/stdout in Unix scripts (`cat err.log | claude -p ...`).
+- Minimal SSH environments where you don't want a background daemon installed.
+
+## FAQ
+
+### Does Lody wrap or limit Claude Code / Codex capabilities?
+
+No. Lody maintains first-class ACP adapters for both Claude Code and Codex with full support for live steering, `AskUserQuestion`, Fast / Ultrafast mode, background tasks, Goals, and context compaction. See [Advanced Session Capabilities](/docs/claude-codex-capabilities) and [ACP Feature Support](/docs/acp-feature-support).
+
+### Can I mix Claude Code, Codex, and other agents in the same workspace?
+
+Yes. Run Claude Code, Codex, Antigravity, Kimi Code, Pi, DeepSeek Harness, or any ACP Registry runtime side by side — and even switch agents mid-session with automatic context handover.
+
+### Will Lody break my existing `claude` or `codex` CLI setup?
+
+No. Lody manages its own isolated runtimes and worktrees under `~/.lody/` without modifying your global terminal binaries or existing git checkouts.
+
+## Next
+
+<Cards>
+  <Card href="/docs/quickstart" title="Quick Start">
+    Install Lody and connect your first provider in 3 minutes.
+  </Card>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Manage built-in providers, multi-account profiles, and custom ACP commands.
+  </Card>
+  <Card href="/docs/acp-feature-support" title="ACP Feature Support Matrix">
+    Compare capabilities across every built-in provider side by side.
+  </Card>
+</Cards>

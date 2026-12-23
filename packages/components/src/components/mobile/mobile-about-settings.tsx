@@ -26,6 +26,11 @@ import { openExternalUrl } from '@/lib/native-browser';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 import { getDownloadPageUrl, getWebsiteUrl } from '@/lib/lody-urls';
 import { LODY_APP_INFO_UPDATED_EVENT, readNativeAppInfo } from '@/lib/native-app-info';
+import { collectClientBuildInfo } from '@/lib/client-build-info';
+import {
+  formatRuntimeDiagnostics,
+  resolveAboutDisplayVersion,
+} from '@/components/settings/about-version';
 import { MobileSettingsFoldPanels } from './mobile-settings-fold-panels';
 import {
   MobileSettingsRow,
@@ -77,14 +82,6 @@ function readNativeAppVersion(): string | null {
   const version = readNativeAppInfo().version;
   return typeof version === 'string' && version.trim().length > 0 ? version : null;
 }
-
-// Build-time linked client version injected by the web build (undefined in the
-// native mobile build, where Capacitor's version takes precedence). Lets the
-// narrow-web About panel — which renders this mobile layout — show a version.
-const APP_VERSION =
-  typeof __APP_VERSION__ !== 'undefined' && __APP_VERSION__.length > 0 ? __APP_VERSION__ : null;
-const BUILD_DATE = typeof __BUILD_DATE__ !== 'undefined' ? __BUILD_DATE__ : 'development';
-const GIT_COMMIT = typeof __GIT_COMMIT__ !== 'undefined' ? __GIT_COMMIT__ : 'unknown';
 
 function formatBuildDate(isoDate: string): string {
   if (isoDate === 'development') {
@@ -209,12 +206,22 @@ export function MobileAboutSettings() {
     }
   }, []);
 
+  const buildInfo = collectClientBuildInfo();
+  const buildDate = buildInfo.buildDate ?? 'development';
+  const gitCommit = buildInfo.build ?? 'unknown';
+
   const phase = updaterState?.phase;
   const isChecking = phase === 'checking';
   const isDownloaded = phase === 'downloaded';
   const showStatus =
     phase === 'up_to_date' || phase === 'error' || phase === 'downloading' || phase === 'disabled';
-  const aboutVersion = nativeAppVersion ?? updaterState?.currentVersion ?? APP_VERSION;
+  const aboutVersion =
+    nativeAppVersion ??
+    resolveAboutDisplayVersion({
+      updaterVersion: updaterState?.currentVersion,
+      appVersion: buildInfo.appVersion,
+    });
+  const runtimeDiagnostics = formatRuntimeDiagnostics();
   const showDeveloperModeSwitch = developerModeEnabled || revealTaps >= DEVELOPER_MODE_REVEAL_TAPS;
 
   return (
@@ -228,7 +235,7 @@ export function MobileAboutSettings() {
               </MobileSettingsRow>
             ) : null}
             <MobileSettingsRow label={t('settings.about.buildDate')}>
-              <span {...stylex.props(styles.value)}>{formatBuildDate(BUILD_DATE)}</span>
+              <span {...stylex.props(styles.value)}>{formatBuildDate(buildDate)}</span>
             </MobileSettingsRow>
             {/* The reveal target is the commit row, not the version row: the
              version row only renders when a version is known (absent on narrow
@@ -238,7 +245,7 @@ export function MobileAboutSettings() {
               label={t('settings.about.commitHash')}
               onClick={() => setRevealTaps((count) => count + 1)}
             >
-              <span {...stylex.props(styles.value)}>{GIT_COMMIT}</span>
+              <span {...stylex.props(styles.value)}>{gitCommit}</span>
             </MobileSettingsRow>
           </MobileSettingsRowGroup>
         </MobileSettingsSection>
@@ -347,6 +354,13 @@ export function MobileAboutSettings() {
                     aria-label={t('settings.about.developerMode', 'Developer mode')}
                   />
                 </MobileSettingsRow>
+                {developerModeEnabled && runtimeDiagnostics ? (
+                  <MobileSettingsRow label={t('settings.about.runtimeDiagnostics', 'Runtime')}>
+                    <span data-text-selectable {...stylex.props(styles.value)}>
+                      {runtimeDiagnostics}
+                    </span>
+                  </MobileSettingsRow>
+                ) : null}
               </MobileSettingsRowGroup>
             </MobileSettingsSection>
           ) : null}

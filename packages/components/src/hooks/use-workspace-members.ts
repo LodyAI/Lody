@@ -11,7 +11,7 @@ import {
 } from '@/lib/workspace-sender-identity';
 import { useResolvedWorkspaceScope } from './use-resolved-workspace-scope';
 import { useTranslation } from 'react-i18next';
-import { useAuthClient } from '../providers/convex-provider';
+import { useOptionalAuthClient } from '../providers/convex-provider';
 
 export type WorkspaceMember = {
   userId: string;
@@ -22,16 +22,14 @@ export type WorkspaceMember = {
   image?: string | null;
 };
 
-const noopUseAuthClient = () => null;
-
 /** Directory labels are optional metadata, never membership or grant authority. */
 export function useWorkspaceMembers() {
   const platform = useContext(PlatformContext);
   const scope = useResolvedWorkspaceScope();
   const accountId = useWorkspaceLocalAccountId();
   const { t } = useTranslation();
-  const useAuthClientIfMounted = platform ? useAuthClient : noopUseAuthClient;
-  const authClient = useAuthClientIfMounted();
+  const optionalAuthClient = useOptionalAuthClient();
+  const authClient = platform ? optionalAuthClient : null;
   const activeOrgState = authClient?.useActiveOrganization();
   const activeOrganization = activeOrgState?.data;
   const isPending = activeOrgState?.isPending ?? false;

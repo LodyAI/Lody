@@ -2369,5 +2369,7 @@ export type SessionTurnInputConfig = Partial<ACPTurnConfig> & {
   _lodyDeliveryKind?: import('./message-schemas').SessionHistoryDeliveryKind;
   /** Standalone fire-and-forget creation: no completion receipt returns to the creator, so completion alerts the human. */
   _lodyStandaloneCreate?: true;
+  /** Source of a conversation forked as text. Display only and unsigned; never an execution input. */
+  forkContext?: import('./forked-conversation').ForkedConversationContext;
 };
 import type { OperationCompletionContent, OperationProgressContent } from './session-orchestration';

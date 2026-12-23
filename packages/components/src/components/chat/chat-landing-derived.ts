@@ -676,14 +676,47 @@ export function getChatLandingVisibleComposerStatus<TMessage>({
   return selectedMachineProjectStatus ?? null;
 }
 
-export type ChatLandingPreSelectionIntent = {
-  context: 'local' | 'github' | 'chat' | 'group' | undefined;
-  machine: string | undefined;
-  project: string | undefined;
-  repo: string | undefined;
+export type ChatLandingContext = 'local' | 'github' | 'gitlab' | 'chat' | 'group';
+
+/** URL selection fields shared by `/chat`, mobile base context, and `ChatLanding` pre-selection. */
+export type ChatLandingSelectionParams = {
+  context?: ChatLandingContext;
+  machine?: string;
+  project?: string;
+  repo?: string;
+  /** GitLab host base URL; only meaningful with `context: 'gitlab'`. */
+  baseUrl?: string;
   /** Project group id; only meaningful with `context: 'group'`. */
-  group?: string | undefined;
+  group?: string;
 };
+
+export function pickChatLandingSelectionParams(
+  source: ChatLandingSelectionParams | null | undefined
+): ChatLandingSelectionParams {
+  if (!source) return {};
+  return {
+    ...(source.context !== undefined ? { context: source.context } : {}),
+    ...(source.machine !== undefined ? { machine: source.machine } : {}),
+    ...(source.project !== undefined ? { project: source.project } : {}),
+    ...(source.repo !== undefined ? { repo: source.repo } : {}),
+    ...(source.baseUrl !== undefined ? { baseUrl: source.baseUrl } : {}),
+    ...(source.group !== undefined ? { group: source.group } : {}),
+  };
+}
+
+export function hasChatLandingSelectionParams(
+  params: ChatLandingSelectionParams | null | undefined
+): boolean {
+  if (!params) return false;
+  return (
+    params.context !== undefined ||
+    params.machine !== undefined ||
+    params.project !== undefined ||
+    params.repo !== undefined ||
+    params.baseUrl !== undefined ||
+    params.group !== undefined
+  );
+}
 
 /** Identity of one URL-named selection (pre-selection intent or mirrored state). */
 export function buildChatLandingPreSelectionKey({
@@ -691,23 +724,19 @@ export function buildChatLandingPreSelectionKey({
   machine,
   project,
   repo,
+  baseUrl,
   group,
-}: ChatLandingPreSelectionIntent): string {
-  // A group id is appended only when present, so existing keys keep their shape.
+}: ChatLandingSelectionParams): string {
+  // Optional suffixes are appended only when present, so existing keys keep their shape.
   const base = `${context}|${machine}|${project}|${repo}`;
-  return group ? `${base}|${group}` : base;
+  const withBaseUrl = baseUrl ? `${base}|${baseUrl}` : base;
+  return group ? `${withBaseUrl}|${group}` : withBaseUrl;
 }
 
 /** Search-parameter contract of the `/$workspaceName/chat` route. */
-export type ChatLandingSearch = {
+export type ChatLandingSearch = ChatLandingSelectionParams & {
   /** Installation advice survives the desktop settings route-to-modal handoff. */
   github_install_error?: string;
-  context?: 'local' | 'github' | 'chat' | 'group';
-  machine?: string;
-  project?: string;
-  repo?: string;
-  /** Project group id, with `context: 'group'`. */
-  group?: string;
   pinSection?: string;
 };
 
@@ -718,6 +747,7 @@ export function parseChatLandingSearch(search: Record<string, unknown>): ChatLan
     context:
       search.context === 'local' ||
       search.context === 'github' ||
+      search.context === 'gitlab' ||
       search.context === 'chat' ||
       search.context === 'group'
         ? search.context
@@ -725,6 +755,7 @@ export function parseChatLandingSearch(search: Record<string, unknown>): ChatLan
     machine: typeof search.machine === 'string' ? search.machine : undefined,
     project: typeof search.project === 'string' ? search.project : undefined,
     repo: typeof search.repo === 'string' ? search.repo : undefined,
+    baseUrl: typeof search.baseUrl === 'string' ? search.baseUrl : undefined,
     group: typeof search.group === 'string' ? search.group : undefined,
     pinSection:
       typeof search.pinSection === 'string' && search.pinSection ? search.pinSection : undefined,
@@ -767,40 +798,45 @@ export function getSelectedLocalProjectKey(
   return `${machineId}:${localProjectId}`;
 }
 
-export type ChatLandingEffectiveSelection = {
-  contextType: 'local' | 'github' | 'chat' | 'group';
-  machineId: string | null;
-  localProjectId: string | null;
-  repoFullName: string | null;
-  /** Selected Project group, with `contextType: 'group'`. */
-  projectGroupId?: string | null;
-};
+export type ChatLandingEffectiveSelection =
+  | { kind: 'incomplete' }
+  | { kind: 'chat' }
+  | { kind: 'group'; projectId: string }
+  | { kind: 'local'; machineId: string; localProjectId: string }
+  | { kind: 'github'; repoFullName: string }
+  | { kind: 'gitlab'; machineId: string; remoteRepo: GitLabRepoRef };
 
 /**
  * The chat-route search params that truthfully name the composer's current
- * selection. An incomplete selection (a context with nothing chosen yet) maps
- * to an empty search: the URL then names nothing rather than something stale.
+ * selection. An incomplete selection maps to an empty search: the URL then
+ * names nothing rather than something stale.
  */
-export function getChatLandingSelectionSearch({
-  contextType,
-  machineId,
-  localProjectId,
-  repoFullName,
-  projectGroupId,
-}: ChatLandingEffectiveSelection): ChatLandingSearch {
-  if (contextType === 'chat') {
-    return { context: 'chat' };
+export function getChatLandingSelectionSearch(
+  selection: ChatLandingEffectiveSelection
+): ChatLandingSearch {
+  switch (selection.kind) {
+    case 'chat':
+      return { context: 'chat' };
+    case 'group':
+      return { context: 'group', group: selection.projectId };
+    case 'local':
+      return { context: 'local', machine: selection.machineId, project: selection.localProjectId };
+    case 'github':
+      return { context: 'github', repo: selection.repoFullName };
+    case 'gitlab':
+      return {
+        context: 'gitlab',
+        machine: selection.machineId,
+        repo: selection.remoteRepo.repoPath,
+        baseUrl: selection.remoteRepo.baseUrl,
+      };
+    case 'incomplete':
+      return {};
+    default: {
+      const _exhaustive: never = selection;
+      return _exhaustive;
+    }
   }
-  if (contextType === 'group' && projectGroupId) {
-    return { context: 'group', group: projectGroupId };
-  }
-  if (contextType === 'local' && machineId && localProjectId) {
-    return { context: 'local', machine: machineId, project: localProjectId };
-  }
-  if (contextType === 'github' && repoFullName) {
-    return { context: 'github', repo: repoFullName };
-  }
-  return {};
 }
 
 export type ChatLandingSelectionSyncDecision = 'skip' | 'arm' | 'sync';

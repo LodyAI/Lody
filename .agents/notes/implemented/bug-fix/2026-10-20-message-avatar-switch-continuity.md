@@ -100,7 +100,7 @@ labels without relaxing stale-access protections on authorization queries.
 
 ## Verification and limits
 
-`tests/avatar-cache.test.ts`, `tests/use-stable-avatar-src.test.tsx`,
+`tests/avatar-cache.test.ts`, `tests/cached-avatar-img.test.ts`,
 `tests/user-message-sender-identity.test.tsx`, and
 `tests/session-pending-message-row.test.tsx` cover original first display, warmed
 and restored offline return, decoding failure, first-commit source arrival/removal,

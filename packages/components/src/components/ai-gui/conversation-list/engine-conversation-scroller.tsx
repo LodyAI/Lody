@@ -79,7 +79,7 @@ function inputScrollsNestedElement(
   return false;
 }
 
-const prefersReducedMotion = (): boolean => {
+export const prefersReducedMotion = (): boolean => {
   try {
     return globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches === true;
   } catch {

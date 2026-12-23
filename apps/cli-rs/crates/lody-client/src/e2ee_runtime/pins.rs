@@ -232,6 +232,24 @@ impl WorkspaceModePins {
     pub fn is_empty(&self) -> bool {
         self.pins.read().is_empty()
     }
+
+    /// Removes a workspace's pin during an explicit identity reset (no-op if already absent).
+    pub(super) fn remove_pin_for_reset(
+        &self,
+        expected_server_id: &str,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        let mut guard = self.pins.write();
+        if guard.remove(workspace_id).is_none() {
+            return Ok(());
+        }
+        let path_opt = self.pin_store_path.read().clone();
+        if let Some(ref path) = path_opt {
+            let iso = self.isolation.read();
+            persist_pins_atomically(path, expected_server_id, &guard, &iso.corrupt_entries)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default)]

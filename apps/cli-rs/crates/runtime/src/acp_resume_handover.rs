@@ -152,6 +152,13 @@ pub(crate) fn is_resumable_session_fallback_error(err: &PortError) -> bool {
     }
 }
 
+fn is_auth_failure(err: &PortError) -> bool {
+    matches!(
+        err.acp_failure(),
+        Some(AcpFailure::AuthRequired { .. } | AcpFailure::AgentRpc { code: -32000, .. })
+    )
+}
+
 /// Check whether the entry immediately preceding `trigger_turn_id` (or the latest user turn if
 /// `trigger_turn_id` is not yet present) is already a `resume_from_external_chat_history` notice.
 pub(crate) fn has_recent_resume_notice(entries: &[Value], trigger_turn_id: &str) -> bool {
@@ -578,6 +585,12 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             )
         })
         .flatten();
+    let replay_failed_fork = pending_fork.is_some()
+        && crate::session_fork::pending_fork_replays_on_failure(
+            data_plane.as_ref(),
+            req.workspace_id,
+            req.session_id,
+        );
     let create_replay_plan = if !switching_agent && resume_owned.is_none() && pending_fork.is_none()
     {
         prepare_create_history_replay(
@@ -603,11 +616,13 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             crate::session_fork::launch_pending_fork_port(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 fork,
                 req.session_config.clone(),
                 acp_sink,
+                req.gitlab_config_entries.to_vec(),
             )
             .await
         }
@@ -615,12 +630,14 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             launch_loro_acp_session_port_with_policy(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts.clone(),
                 resume_owned.clone(),
                 req.session_config.clone(),
                 acp_sink,
                 !switching_agent && resume_owned.is_some(),
+                req.gitlab_config_entries.to_vec(),
             )
             .await
         }
@@ -637,9 +654,10 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             })
         }
         Err(err)
-            if !switching_agent
+            if (!switching_agent
                 && resume_owned.is_some()
-                && is_resumable_session_fallback_error(&err) =>
+                && is_resumable_session_fallback_error(&err))
+                || (replay_failed_fork && !is_auth_failure(&err)) =>
         {
             let assistant_id = format!("assistant-{trigger_turn_id}");
 
@@ -685,12 +703,14 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             let fresh_port = launch_loro_acp_session_port_with_policy(
                 Arc::clone(req.deps),
                 req.cfg.clone(),
+                req.managed_profile.cloned(),
                 req.cwd.to_path_buf(),
                 mcp_mounts,
                 None,
                 req.session_config.clone(),
                 fresh_sink,
                 false,
+                req.gitlab_config_entries.to_vec(),
             )
             .await
             .map_err(|fallback_err| fallback_err.message().to_string())?;
@@ -717,12 +737,7 @@ pub(crate) async fn spawn_or_resume_acp_agent(
             })
         }
         Err(err) => {
-            if matches!(err.acp_failure(), Some(AcpFailure::AuthRequired { .. }))
-                || matches!(
-                    err.acp_failure(),
-                    Some(AcpFailure::AgentRpc { code: -32000, .. })
-                )
-            {
+            if is_auth_failure(&err) {
                 let assistant_id = format!("assistant-{trigger_turn_id}");
                 sink.record_chat_failed_notice(
                     trigger_turn_id,
@@ -749,6 +764,7 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub workspace_id: WorkspaceId,
     pub session_id: String,
     pub cfg: lody_ports::AgentConfigRecord,
+    pub managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
     pub meta: LoroMetaSessionInfo,
     pub turn_id: String,
     pub switching_agent: bool,
@@ -756,6 +772,7 @@ pub(crate) struct PrepareAgentSpawnArgs {
     pub fingerprint: String,
     pub external_mcp_mounts: Vec<McpServerMount>,
     pub mcp_selection_digest: String,
+    pub gitlab_config_entries: Vec<(String, String)>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
     pub slot: Arc<Mutex<SessionSlot>>,
@@ -787,10 +804,12 @@ pub(crate) async fn run_cancellable_prepare_agent_spawn(
                 workspace_id: &args.workspace_id,
                 session_id: &args.session_id,
                 cfg: &args.cfg,
+                managed_profile: args.managed_profile.as_ref(),
                 cwd: &args.cwd,
                 fingerprint: &args.fingerprint,
                 external_mcp_mounts: &args.external_mcp_mounts,
                 mcp_selection_digest: &args.mcp_selection_digest,
+                gitlab_config_entries: &args.gitlab_config_entries,
                 resume_session_id: resume_owned.as_deref(),
                 session_config: args.session_config.clone(),
                 generation: args.generation,

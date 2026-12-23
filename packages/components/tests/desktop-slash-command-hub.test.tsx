@@ -37,6 +37,11 @@ import {
   stripSlashTriggerSpan,
   type SlashHubScope,
 } from '../src/lib/slash-hub-trigger';
+import {
+  addSlashHubUsage,
+  computeSlashHubUsageScores,
+  SLASH_HUB_USAGE_HALF_LIFE_MS,
+} from '../src/lib/slash-hub-usage';
 import { createTestI18n, withTestI18n } from './test-i18n';
 
 const testI18n = createTestI18n();
@@ -231,6 +236,28 @@ describe('slash-hub-trigger pure rules', () => {
     } finally {
       host.remove();
     }
+  });
+});
+
+describe('slash-hub usage decay', () => {
+  it('folds repeat picks into one decaying score, so a stale habit yields to a fresh pick and fades out', () => {
+    const week = SLASH_HUB_USAGE_HALF_LIFE_MS;
+    let records = addSlashHubUsage({}, 'val:model:opus', 0);
+    records = addSlashHubUsage(records, 'model:opus', 0);
+    records = addSlashHubUsage(records, 'model:opus', 0);
+    expect(records).toEqual({ 'model:opus': { score: 3, at: 0 } });
+
+    records = addSlashHubUsage(records, 'prompt:release', 2 * week);
+    expect(Object.fromEntries(computeSlashHubUsageScores(records, 2 * week))).toEqual({
+      'model:opus': 0.75,
+      'prompt:release': 1,
+    });
+
+    // 3 × 2^-9 ≈ 0.006 and 1 × 2^-7 ≈ 0.008: both below the ranking floor.
+    expect(computeSlashHubUsageScores(records, 9 * week).size).toBe(0);
+    expect(addSlashHubUsage(records, 'share:team', 9 * week)).toEqual({
+      'share:team': { score: 1, at: 9 * week },
+    });
   });
 });
 
@@ -1224,5 +1251,84 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     await dispatchKey('Enter');
     expect(onSelectProject).not.toHaveBeenCalled();
     expect(getInput().value).toBe('check /loroloro');
+  });
+
+  it('ranks a picked Prompt above unused built-in share actions on the next search, without passing an exact match or an exact agent command', async () => {
+    const controller: SlashHubSessionController = {
+      surface: 'session',
+      currentMachineId: machineA,
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        share: {
+          onPublicLink: vi.fn(),
+          team: { status: 'available', label: 'Share with team…', onShare: vi.fn() },
+        },
+      },
+    };
+    const sharePrompt = {
+      value: 'prompt-shortcut:share-public',
+      label: 'share-public',
+      insertText: '/share-public',
+      kind: 'prompt_shortcut' as const,
+      icon: 'prompt_shortcut' as const,
+      title: '/share-public',
+      hint: 'Publish and post the link',
+    };
+    const promptShortcutSource = {
+      enabled: true,
+      status: 'ready' as const,
+      getCandidates: () => [sharePrompt],
+    };
+    const promptId = 'prompt:prompt-shortcut:share-public';
+    const renderedIds = () =>
+      Array.from(getHub()!.querySelectorAll('[data-slash-item-id]')).map((node) =>
+        node.getAttribute('data-slash-item-id')
+      );
+    const open = async (key: string, availableCommands?: Array<{ name: string }>) => {
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            createElement(Harness, {
+              key,
+              initialValue: '/share',
+              controller,
+              promptShortcutSource,
+              availableCommands,
+            }),
+            testI18n
+          )
+        );
+      });
+    };
+
+    await open('before-pick');
+    expect(renderedIds()).toEqual([
+      'cat:session-share',
+      'share:team',
+      promptId,
+      'share:public-link',
+      'cat:session-actions',
+    ]);
+    await dispatchKey('ArrowDown');
+    await dispatchKey('ArrowDown');
+    await dispatchKey('Enter');
+    expect(getInput().value).toBe('/share-public ');
+
+    // Exact matches keep leading; among prefix matches the picked Prompt now comes first.
+    await open('after-prompt-pick');
+    expect(renderedIds()).toEqual([
+      'cat:session-share',
+      promptId,
+      'share:team',
+      'share:public-link',
+      'cat:session-actions',
+    ]);
+    await dispatchKey('Enter');
+    expect(getInput().value).toBe('/share ');
+
+    // A heavily picked local exact match still never passes the agent's exact `/share`.
+    await open('exact-command', [{ name: 'share' }]);
+    expect(renderedIds().slice(0, 3)).toEqual(['command:share', 'cat:session-share', promptId]);
   });
 });

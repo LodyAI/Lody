@@ -12,8 +12,8 @@ path = "src/main.rs"
 
 [features]
 default = []
-connected = ["dep:lody-backend"]
-dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody"]
+connected = ["dep:lody-backend", "dep:lody", "lody/connected"]
+dev-custody = ["lody-core/dev-custody", "lody-backend?/dev-custody", "lody?/dev-custody"]
 
 [dependencies]
 async-trait.workspace = true
@@ -21,6 +21,7 @@ base64.workspace = true
 clap.workspace = true
 fd-lock.workspace = true
 hex.workspace = true
+lody = { path = "../lody", optional = true }
 lody-agent.workspace = true
 lody-app.workspace = true
 lody-app-protocol.workspace = true

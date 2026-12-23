@@ -1,0 +1,380 @@
+//! `session/terminate` and `session/edit-and-resend`, following the TS
+//! `SessionEditAndResendService`. An edit replaces the last user message and everything
+//! after it; the replacement opens the agent with native `session/fork` at the reply before
+//! that message, or with replayed history when the agent cannot fork there.
+
+use crate::DaemonRuntime;
+use crate::loro_session_runner::LoroSessionRunner;
+use lody_app::{PortError, PortErrorKind, PortResult, VerifiedPrincipal, WorkspaceId};
+use lody_ports::LoroSessionDocMutation;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TerminateParams {
+    session_id: String,
+    /// Added by the plaintext owner path.
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EditParams {
+    session_id: String,
+    expected_user_turn_id: String,
+    replacement_user_turn_id: String,
+    requested_by_user_id: String,
+    timestamp: String,
+    input_config: Map<String, Value>,
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+/// A TS `SessionEditAndResendErrorCode` and its message.
+type Refusal = (&'static str, String);
+
+fn refusal(code: &'static str, message: &str) -> Refusal {
+    (code, message.to_string())
+}
+
+/// An encrypted member can only act in their own name.
+fn require_own_name(principal: &VerifiedPrincipal, named: Option<&str>) -> PortResult<()> {
+    match principal {
+        VerifiedPrincipal::EncryptedMember { account_id, .. }
+            if named.is_some_and(|named| named != account_id.0) =>
+        {
+            Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_feature_requester",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn internal(err: PortError) -> Refusal {
+    ("INTERNAL_ERROR", err.message().to_string())
+}
+
+/// Neither method is an agent tool: an agent must not stop or rewrite a Session.
+fn parse<T: DeserializeOwned>(
+    principal: &VerifiedPrincipal,
+    params: Value,
+    method: &str,
+) -> PortResult<T> {
+    if matches!(principal, VerifiedPrincipal::AgentSession { .. }) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            format!("{method} is not available to agents"),
+        ));
+    }
+    serde_json::from_value(params).map_err(|err| {
+        PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid {method} params: {err}"),
+        )
+    })
+}
+
+pub(crate) fn session_terminate(
+    runtime: &DaemonRuntime,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: Value,
+) -> PortResult<Value> {
+    let params: TerminateParams = parse(principal, params, "session/terminate")?;
+    require_own_name(principal, params.user_id.as_deref())?;
+    let session_id = params.session_id;
+    if session_id.trim().is_empty() {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "params.sessionId must not be empty",
+        ));
+    }
+    let runner = runtime
+        .loro_runner
+        .as_ref()
+        .ok_or_else(|| PortError::capability_unavailable("sessionTerminate"))?;
+    runtime.block_on_sync("tokio runtime unavailable", async {
+        if runner.stop_session_runtime(workspace_id, &session_id).await {
+            runner
+                .reschedule_if_owned_in_meta(workspace_id, &session_id)
+                .await;
+        }
+        Ok(())
+    })?;
+    Ok(json!({ "type": "session/terminate_response", "sessionId": session_id, "success": true }))
+}
+
+pub(crate) fn session_edit_and_resend(
+    runtime: &DaemonRuntime,
+    principal: &VerifiedPrincipal,
+    workspace_id: &WorkspaceId,
+    params: Value,
+) -> PortResult<Value> {
+    let params: EditParams = parse(principal, params, "session/edit-and-resend")?;
+    let named = params.user_id.as_deref();
+    require_own_name(principal, named)?;
+    require_own_name(principal, Some(&params.requested_by_user_id))?;
+    let outcome = runtime.block_on_sync("tokio runtime unavailable", async {
+        Ok(match &runtime.loro_runner {
+            Some(runner) => edit_and_resend(runner, workspace_id, &params).await,
+            None => Err(refusal("INTERNAL_ERROR", "Session storage is unavailable.")),
+        })
+    })?;
+    let mut response = json!({
+        "type": "session/edit-and-resend_response",
+        "sessionId": params.session_id,
+        "replacementUserTurnId": params.replacement_user_turn_id,
+        "success": outcome.is_ok(),
+    });
+    if let Err((code, message)) = outcome {
+        response["error"] = json!({ "code": code, "message": message });
+    }
+    Ok(response)
+}
+
+async fn edit_and_resend(
+    runner: &LoroSessionRunner,
+    workspace_id: &WorkspaceId,
+    params: &EditParams,
+) -> Result<(), Refusal> {
+    let session_id = params.session_id.as_str();
+    let expected = params.expected_user_turn_id.as_str();
+    let replacement = params.replacement_user_turn_id.as_str();
+    if session_id.is_empty() || replacement.is_empty() || replacement == expected {
+        return Err(refusal(
+            "USER_TURN_NOT_EDITABLE",
+            "Use a new turn id for edit and resend.",
+        ));
+    }
+    // One rewrite of a Session at a time; a second one then sees the turn it replaced.
+    let _editing = runner
+        .steer_lock_for(workspace_id, session_id)
+        .lock_owned()
+        .await;
+    let data_plane = &runner.data_plane;
+    let meta = data_plane
+        .read_session_meta_entry(workspace_id, session_id)
+        .map_err(internal)?
+        .ok_or_else(|| refusal("SESSION_NOT_FOUND", "Session not found."))?;
+    if meta.machine_id != runner.deps.machine_id.0 {
+        return Err(refusal(
+            "MACHINE_ACCESS_DENIED",
+            "Session belongs to another machine.",
+        ));
+    }
+    if meta.is_archived || meta.is_deleted {
+        return Err(refusal("SESSION_ARCHIVED", "The session is archived."));
+    }
+    if meta.cli_type != "builtin" || !matches!(meta.agent_type.as_str(), "codex" | "claude") {
+        return Err(refusal(
+            "UNSUPPORTED_AGENT",
+            "Only builtin Codex and Claude sessions support edit and resend.",
+        ));
+    }
+    let is_roost = meta.history_backend.as_deref() == Some("roost");
+    let history = if is_roost {
+        data_plane.roost_read_raw_entries(workspace_id, session_id)
+    } else {
+        data_plane.read_loro_session_history_entries(workspace_id, session_id)
+    }
+    .map_err(internal)?;
+    let last_user = history
+        .iter()
+        .rev()
+        .find(|entry| text(entry, "role") == Some("user"))
+        .and_then(|entry| text(entry, "id"));
+    // The reply to an accepted request was lost: the turn is already there.
+    if last_user == Some(replacement) {
+        runner.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+        return Ok(());
+    }
+    if last_user != Some(expected) {
+        return Err(refusal(
+            "STALE_USER_TURN",
+            "The message is no longer the last one.",
+        ));
+    }
+    let tail = editable_tail(&history, expected)
+        .ok_or_else(|| refusal("USER_TURN_NOT_EDITABLE", "This message cannot be edited."))?;
+    let fields = data_plane
+        .read_session_meta_fields_map(workspace_id, session_id)
+        .map_err(internal)?
+        .unwrap_or_default();
+    if fields
+        .get("latestGoal")
+        .is_some_and(|goal| text(goal, "status") == Some("active"))
+    {
+        return Err(refusal(
+            "ACTIVE_AUTOMATION",
+            "Pause or clear the active goal before editing.",
+        ));
+    }
+    if runner
+        .observed_active_turn_id(workspace_id, session_id)
+        .is_some_and(|turn_id| turn_id != expected)
+    {
+        return Err(refusal(
+            "ACTIVE_AUTOMATION",
+            "The agent is working on another turn.",
+        ));
+    }
+
+    let mut input_config = tail.input_config;
+    input_config.extend(params.input_config.clone());
+    input_config.remove("resume");
+    input_config.insert("cliType".to_string(), json!(meta.cli_type));
+    input_config.insert("agentType".to_string(), json!(meta.agent_type));
+    if let Some(config_id) = &meta.agent_config_id {
+        input_config.insert("agentConfigId".to_string(), json!(config_id));
+    }
+    let prompt = prompt_text(&params.input_config)
+        .ok_or_else(|| refusal("USER_TURN_NOT_EDITABLE", "The edited message is empty."))?;
+
+    // The provider session to fork: the current one, or the one an earlier edit or fork
+    // has not opened yet.
+    let source = meta.acp_session_id.clone().or_else(|| {
+        fields
+            .get("pendingAcpFork")
+            .and_then(|fork| text(fork, "sourceAcpSessionId"))
+            .map(ToOwned::to_owned)
+    });
+    let pending_fork = tail.fork_turn_id.zip(source).map(|(turn_id, source)| {
+        json!({
+            "sourceAcpSessionId": source,
+            "forkSessionTurnId": turn_id,
+            "replayOnFailure": true,
+        })
+    });
+
+    runner.stop_session_runtime(workspace_id, session_id).await;
+    let now_ms = runner.deps.clock.now_epoch_ms().as_i64();
+    let meta_fields = BTreeMap::from([
+        ("acpSessionId".to_string(), Value::Null),
+        (
+            "pendingAcpFork".to_string(),
+            pending_fork.unwrap_or(Value::Null),
+        ),
+        ("status".to_string(), json!({ "type": "idle" })),
+        ("latestUserMsgId".to_string(), json!(replacement)),
+        (
+            "lastHandledUserMsgId".to_string(),
+            json!(tail.previous_user_turn_id),
+        ),
+        ("processingUserMsgId".to_string(), Value::Null),
+        ("lastCanceledTurn".to_string(), Value::Null),
+        ("lastMessageAt".to_string(), json!(now_ms)),
+    ]);
+    runner
+        .history_sink_for(workspace_id, session_id, is_roost)
+        .replace_editable_tail(
+            LoroSessionDocMutation::ReplaceEditableTail {
+                from_turn_id: expected.to_string(),
+                turn_id: replacement.to_string(),
+                user_id: params.requested_by_user_id.clone(),
+                text: prompt,
+                input_config: Value::Object(input_config),
+                timestamp: params.timestamp.clone(),
+            },
+            meta_fields,
+        )
+        .await
+        .map_err(|detail| ("HISTORY_WRITE_FAILED", detail))?;
+    runner.schedule_session_drain(workspace_id.clone(), session_id.to_string());
+    Ok(())
+}
+
+fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+/// The typed prompt, else the text of the input blocks. `None` for an empty message.
+fn prompt_text(input_config: &Map<String, Value>) -> Option<String> {
+    let blocks = input_config
+        .get("inputBlocks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let prompt = input_config
+        .get("prompt")
+        .and_then(Value::as_str)
+        .filter(|prompt| !prompt.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            blocks
+                .iter()
+                .filter(|block| text(block, "type") == Some("text"))
+                .filter_map(|block| text(block, "text"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    (!prompt.trim().is_empty() || !blocks.is_empty()).then_some(prompt)
+}
+
+struct EditableTail {
+    /// `acpTurnId` of the reply before the message; `None` for the first message.
+    fork_turn_id: Option<String>,
+    previous_user_turn_id: Option<String>,
+    input_config: Map<String, Value>,
+}
+
+/// TS `resolveEditableTail` for the last user turn `expected`: not parked or steered, and
+/// preceded by a finished reply with a provider boundary, or by nothing.
+fn editable_tail(history: &[Value], expected: &str) -> Option<EditableTail> {
+    let index = history
+        .iter()
+        .rposition(|entry| text(entry, "id") == Some(expected))?;
+    let turn = &history[index];
+    let input_config = turn
+        .get("inputConfig")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if matches!(
+        text(turn, "status"),
+        Some("pending_apply" | "delivery_unknown")
+    ) || input_config
+        .get("_lodyDeliveryKind")
+        .and_then(Value::as_str)
+        == Some("steer")
+    {
+        return None;
+    }
+    let prefix = &history[..index];
+    let mut fork_turn_id = None;
+    for entry in prefix.iter().rev() {
+        if text(entry, "role") == Some("user")
+            || crate::session_fork::is_agent_switched_entry(entry)
+        {
+            return None;
+        }
+        if text(entry, "role") != Some("assistant") {
+            continue;
+        }
+        if entry.get("finished") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        fork_turn_id = Some(
+            text(entry, "acpTurnId")
+                .filter(|id| !id.is_empty())?
+                .to_owned(),
+        );
+        break;
+    }
+    let previous_user_turn_id = prefix
+        .iter()
+        .rev()
+        .find(|entry| text(entry, "role") == Some("user"))
+        .and_then(|entry| text(entry, "id"))
+        .map(ToOwned::to_owned);
+    Some(EditableTail {
+        fork_turn_id,
+        previous_user_turn_id,
+        input_config,
+    })
+}

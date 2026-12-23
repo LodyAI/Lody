@@ -17,3 +17,7 @@ Parent shared source contracts also apply.
 - rawOutput shapes are per-provider payload quirks (Codex aggregated output,
   Claude Code string output for search tools, Pi truncated flag); treat shape
   detection as best-effort and prefer explicit fields over guesses.
+- An imported turn is identified by its hash, and the Rust engine must derive the same
+  one or a second import creates conflicts. A change to what a replay becomes also
+  changes `apps/cli-rs/crates/runtime/src/history_import` and re-records the fixtures both
+  sides test against (`apps/cli/tests/history-import-goldens.test.ts`).

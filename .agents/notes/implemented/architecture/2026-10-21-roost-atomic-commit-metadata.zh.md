@@ -110,5 +110,5 @@ site-docs/fumadocs pretypecheck 错误阻塞，未记为通过。
 
 更正（2026-10-22）：上述 site-docs 错误来自为整个 workspace 设置通用的
 NAPI_RS_NATIVE_LIBRARY_PATH，导致 Rolldown 加载了 Roost 二进制，不能认定为独立的
-基线 bug。[owner 投影调查](../../proposed/architecture/2026-10-22-roost-owner-incremental-projection.zh.md)
+基线 bug。[owner 投影调查](2026-10-22-roost-owner-incremental-projection.zh.md)
 记录了清除全局覆盖后的验证。Native 尚未发布的 API 及协调发包要求仍然存在。

@@ -654,58 +654,50 @@ export const projectEntityTransitionsToLegacyNotifications = (
 
       case 'terminal': {
         const { terminal, ownerToolCallId, isInitial } = transition;
-        const hasOutputOrExit = terminal.outputTail.length > 0 || terminal.exitStatus !== undefined;
-        if (!hasOutputOrExit && ownerToolCallId !== undefined) {
-          break;
-        }
-        const toolCallId = ownerToolCallId ?? `terminal:${terminal.terminalId}`;
-        const isStandalone = ownerToolCallId === undefined;
-        const isChild = transition.scope.kind === 'child';
+        // A terminal header can precede its owning tool call. Keep it in the entity
+        // store until there is output or an exit to avoid a second, orphaned row.
+        if (!terminal.outputTail && !terminal.exitStatus) break;
 
-        if (isChild) {
-          const childPayload: Record<string, unknown> = {
-            sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
-            toolCallId,
-            ...(isStandalone && isInitial
-              ? { title: terminal.command || 'Terminal', kind: 'execute' }
-              : {}),
-            ...(isStandalone ? { status: mapTerminalStatusToToolStatus(terminal.status) } : {}),
-            ...(hasOutputOrExit
-              ? {
-                  rawOutput: {
-                    output: terminal.outputTail,
-                    truncated: terminal.truncated,
-                    ...(terminal.exitStatus?.exitCode != null
-                      ? { exit_code: terminal.exitStatus.exitCode }
-                      : {}),
-                  },
-                }
-              : {}),
+        const isStandalone = ownerToolCallId === undefined;
+        const tool = {
+          sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
+          toolCallId: ownerToolCallId ?? `terminal:${terminal.terminalId}`,
+          // The first visible standalone update may follow a metadata-only header.
+          ...(isStandalone
+            ? {
+                title: terminal.command || 'Terminal',
+                kind: 'execute',
+                status: mapTerminalStatusToToolStatus(terminal.status),
+              }
+            : {}),
+        };
+
+        if (transition.scope.kind === 'child') {
+          const childPayload = {
+            ...tool,
+            rawOutput: {
+              output: terminal.outputTail,
+              truncated: terminal.truncated,
+              ...(terminal.exitStatus?.exitCode != null
+                ? { exit_code: terminal.exitStatus.exitCode }
+                : {}),
+            },
           };
           out.push(
             wrapSubagentOutput(rootSessionId, transition.scope.sessionId, childPayload as never)
           );
         } else {
-          const rootPayload: Record<string, unknown> = {
-            sessionUpdate: isStandalone && isInitial ? 'tool_call' : 'tool_call_update',
-            toolCallId,
-            ...(isStandalone && isInitial
-              ? { title: terminal.command || 'Terminal', kind: 'execute' }
-              : {}),
-            ...(isStandalone ? { status: mapTerminalStatusToToolStatus(terminal.status) } : {}),
-            ...(hasOutputOrExit
-              ? {
-                  content: [
-                    {
-                      type: 'terminal_output',
-                      output: terminal.outputTail,
-                      stream: terminal.stream,
-                      truncated: terminal.truncated,
-                      ...(terminal.exitStatus ? { exitStatus: terminal.exitStatus } : {}),
-                    },
-                  ],
-                }
-              : {}),
+          const rootPayload = {
+            ...tool,
+            content: [
+              {
+                type: 'terminal_output',
+                output: terminal.outputTail,
+                stream: terminal.stream,
+                truncated: terminal.truncated,
+                ...(terminal.exitStatus ? { exitStatus: terminal.exitStatus } : {}),
+              },
+            ],
           };
           out.push({
             sessionId: transition.scope.sessionId,

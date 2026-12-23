@@ -323,7 +323,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                     },
                 })
             }
-            SorbetControlCommand::HostSettingsUpdate { patch } => {
+            SorbetControlCommand::HostSettingsUpdate { patch, .. } => {
                 Ok(SorbetControlResult::HostSettingsUpdate {
                     settings: SorbetHostSettings {
                         sandbox_mode: patch.sandbox_mode,
@@ -332,7 +332,24 @@ impl SorbetControlPort for RecordingSorbetControl {
                         approval_reviewer: patch.approval_reviewer.flatten(),
                         default_child_model: patch.default_child_model.flatten(),
                         harness_feedback: patch.harness_feedback,
+                        ..Default::default()
                     },
+                })
+            }
+            SorbetControlCommand::PluginsScan { workspace, .. } => {
+                Ok(SorbetControlResult::PluginsScan {
+                    scan: json!({ "workspace": workspace, "entries": [] }),
+                })
+            }
+            SorbetControlCommand::PluginsConfigGet => {
+                Ok(SorbetControlResult::PluginsConfigGet { config: json!({}) })
+            }
+            SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+            }
+            SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                Ok(SorbetControlResult::PluginsEntryConfigure {
+                    config: json!({ "entries": { "echo": entry } }),
                 })
             }
         }
@@ -829,6 +846,16 @@ async fn e2ee_sorbet_providers_create_full_loop_and_all_10_commands_execute_with
                 }
             }),
         ),
+        ("sorbet/plugins-scan", json!({ "workspace": "/work" })),
+        ("sorbet/plugins-config-get", json!({})),
+        (
+            "sorbet/plugins-config-update",
+            json!({ "patch": { "discovery": { "piUser": true } } }),
+        ),
+        (
+            "sorbet/plugins-entry-configure",
+            json!({ "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" } }),
+        ),
     ];
 
     for (idx, (m, p)) in extra_cases.into_iter().enumerate() {
@@ -862,7 +889,15 @@ async fn e2ee_sorbet_providers_create_full_loop_and_all_10_commands_execute_with
     }
 
     let recorded = h.sorbet.recorded_commands();
-    assert_eq!(recorded.len(), 10);
+    assert_eq!(recorded.len(), 14);
+    // Clearing an override needs the explicit null, and plugin settings pass through unread.
+    assert_eq!(
+        serde_json::to_value(&recorded[13]).expect("plugin command"),
+        json!({
+            "method": "sorbet/plugins-entry-configure",
+            "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" }
+        })
+    );
 
     // Verify StoreMirrorSink wrote sanitized sorbetStore rows to Machine Flock with zero secrets.
     let (mut flock, bundle_json) = read_sorbet_mirror_flock(&h.hub, &h.workspace_id, &h.machine_id);
@@ -882,8 +917,8 @@ async fn negative_security_rejects_bad_config_tampered_intent_v1_secret_and_all_
 {
     let h = build_harness();
 
-    // 1. All 10 E2eeLocalOnlyMethod invocations fail closed with Forbidden.
-    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 10);
+    // 1. All 11 E2eeLocalOnlyMethod invocations fail closed with Forbidden.
+    assert_eq!(E2EE_LOCAL_ONLY_METHODS.len(), 11);
     for local_method in E2EE_LOCAL_ONLY_METHODS {
         let m = local_method.as_str();
         let params = json!({ "sessionId": "s-1" });

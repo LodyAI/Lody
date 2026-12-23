@@ -55,7 +55,7 @@ Design, invariants I1–I8 and the coverage lemma:
 - A viewport without a layout box (`display: none` tab, collapsed panel) pauses the
   engine through the scroller's `hidden` prop, fed from the host's `isVisible`: no
   transaction, measurement or `onScroll` until shown, then the kept intent is written.
-  A host that keeps a stream mounted off screen must pass it. Restored `savedSizes`
+  A host that keeps a stream mounted off screen must pass it. Restored `SavedSizes`
   and pre-hide sizes are warm estimates only: `Geometry` advances its measurement
   epoch on mount, reshow and layout-version changes so mounted rows are synchronously
   re-measured from the live DOM before paint, while `snapshot()` preserves

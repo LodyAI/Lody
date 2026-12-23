@@ -82,7 +82,7 @@ html.light .site-frame {
   flex-shrink: 0;
 }
 
-.site-frame :focus-visible {
+.site-frame :focus-visible:not(.lody-app-preview input, .lody-app-preview textarea) {
   outline: 2px solid hsl(var(--landing-primary));
   outline-offset: 4px;
 }

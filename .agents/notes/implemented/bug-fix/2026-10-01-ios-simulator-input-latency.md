@@ -18,7 +18,7 @@ guest execution or promise low latency on a slow network.
 ## Ownership and constraints
 
 This refines the [simulator panel](../architecture/2026-09-27-ios-simulator-panel.md).
-`h264-flow.ts` owns credit, dependency-safe resets and the existing one-second IDR
+`DeviceH264Flow` (`apps/cli/src/device-preview/gateway.ts`) owns credit, dependency-safe resets and the existing one-second IDR
 cooldown. An IDR can follow in-flight packets on the ordered connection; previous
 packets remain charged until cumulatively acknowledged. Actual send still observes
 byte/frame limits, pacing and oldest-frame age. Native corruption recovery must

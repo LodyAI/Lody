@@ -91,7 +91,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Browser',
     openApp: 'Open app',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Native',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Early access',
       title: 'Lody Nightly',
@@ -119,7 +119,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '浏览器',
     openApp: '打开应用',
     appStoreHref: APP_STORE_HREF_ZH,
-    iosNativeLabel: 'TestFlight · 原生版',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: '早期预览版',
       title: 'Lody Nightly',
@@ -146,7 +146,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '瀏覽器',
     openApp: '開啟應用程式',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · 原生版',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: '搶先體驗版',
       title: 'Lody Nightly',
@@ -173,7 +173,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'ブラウザー',
     openApp: 'アプリを開く',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · ネイティブ版',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'アーリーアクセス',
       title: 'Lody Nightly',
@@ -201,7 +201,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: '브라우저',
     openApp: '앱 열기',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · 네이티브 버전',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: '얼리 액세스',
       title: 'Lody Nightly',
@@ -229,7 +229,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Navegador',
     openApp: 'Abrir aplicación',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Versión nativa',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Acceso anticipado',
       title: 'Lody Nightly',
@@ -257,7 +257,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Navigateur',
     openApp: "Ouvrir l'application",
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Version native',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Accès anticipé',
       title: 'Lody Nightly',
@@ -285,7 +285,7 @@ const copy: Record<DownloadLocale, DownloadCopy> = {
     browserName: 'Браузер',
     openApp: 'Открыть приложение',
     appStoreHref: APP_STORE_HREF_EN,
-    iosNativeLabel: 'TestFlight · Нативная версия',
+    iosNativeLabel: 'TestFlight',
     nightly: {
       eyebrow: 'Ранний доступ',
       title: 'Lody Nightly',

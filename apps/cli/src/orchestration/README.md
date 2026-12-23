@@ -93,7 +93,7 @@ Shared SQLite `busy` failures stop the current retry/prepare pass: another recei
 Session admission locks retain waiters and holders until zero references. Projected
 receipt caches follow SQLite identities/statuses; release retries own a private receipt.
 
-`session-execution-service.ts` calls`session-execution-service.ts` calls the actual prompt primitive while holding admission.
+`session-execution-service.ts` calls the actual prompt primitive while holding admission.
 A batch is one system history item plus one model input, even when details require pages.
 Inline context intentionally previews at most 50 members and 64 KiB; batch_get reads all fixed members.
 `batch-page.ts` returns complete large members in bounded JSON fragments. The execution
@@ -192,7 +192,7 @@ shape strictly
 ## Chain depth cap
 
 Automatic receipt continuations keep
-`Math.max(current, sessionLastChainDepth, ...memberDepths)` without adding a hop, so
+`Math.max(current, sessionChainDepth, ...depths)` without adding a hop, so
 receiving a delegated target's completion receipt does not accumulate hops across
 back-and-forth exchanges while chained dispatches (`A -> B -> C -> ...`) still advance
 by one per hop and an older idle receipt cannot regress a Session below an intervening
@@ -242,7 +242,7 @@ turns and timeouts do not acquire a user-stop cause.
 When a single or batch `lody_session_create` item specifies `standalone: true`, the
 coordinator marks the item terminal (`status: 'succeeded', standalone: true`, without
 `assistantTurnId` per the XOR schema) as soon as its target input is durable, without
-waiting for an assistant reply or inserting an Inbox wake-up receipt. `OperationStore.finish`
+waiting for an assistant reply or inserting an Inbox wake-up receipt. `LodyOperationStore.finish`
 atomically persists the terminal `items_json` snapshot alongside `completion_json` so
 reconciliation stops polling, and `operation_progress` maps standalone terminal items to
 `'created'` (settled once published) rather than prematurely reporting `'succeeded'`.

@@ -1,6 +1,6 @@
 # E2EE v1 Wire and Persisted Formats (Post-Quantum Revision)
 
-Status: draft · Phase 1 byte-level format specification for whitepaper 0.21 ([proposal](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [whitepaper](whitepaper.md))
+Status: approved · Phase 1 byte-level format specification for whitepaper 0.21 ([proposal](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md), [whitepaper](whitepaper.md)) · [approval](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23)
 Translation: current
 
 [中文](formats-v1.zh.md)
@@ -22,10 +22,10 @@ All CBOR encodings use deterministic CBOR (RFC 8949 §4.2 / DAG-CBOR). Decoders 
 | **Ledger record** | `uint` (`0..2^53-1`), `bstr`, definite `array`, `false`, `true`, `null` (no maps, text, floats, tags, negative ints) | `8,192` | `8` | `32` | `4,096` |
 | **Possession evidence** | Same as ledger record | `16,384` | `8` | `32` | `4,096` |
 | **State digest input** | Same as ledger record | `8,192` | `8` | `32` | `4,096` |
-| **Snapshot v7 / Retained v7** | Same as ledger record | Unbounded (client download budget applies; chunks ≤ `2,097,152`) | `8` | `32` | Bounded only by total snapshot / retained budget |
+| **Snapshot v7 / Retained v7** | Same as ledger record | No format cap; a caller budget applies (snapshot: download budget, §7.2; retained: local budget, §8.1); chunks ≤ `2,097,152` | `8` | `32` | Bounded only by total snapshot / retained budget |
 | **Machine-sharing outer plaintext (§18.2)** | Same as ledger record | `269,312` (`256 KiB + 7,168 B`) | `8` | `32` | `262,144` |
 | **Machine-sharing inner policy (§18.2)** | Same as ledger record | `262,144` (`256 KiB`) | `8` | `4,096` | `256` |
-| **Recovery vault / Client custody AAD** | Full DAG-CBOR (adds UTF-8 `tstr` and canonically sorted `map`) | `262,144` (vault) / bounded by AAD fields (custody) | `8` | — | — |
+| **Recovery vault / Client custody AAD** | Full DAG-CBOR (adds UTF-8 `tstr` and canonically sorted `map`) | `262,144` (vault) / bounded by AAD fields (custody) | `8` (Rust vault decoder) | — | — |
 
 ### 1.2 Domain Strings, Integers, and Identifiers
 
@@ -189,7 +189,7 @@ A cloud machine generates a standard `KeyBundle` (§3.1) and its `cloudDeviceId`
 - Each of the five component digests MUST NOT match any previously admitted device's or cloud machine's digest for that component.
 - Furthermore, `controlP384KeyDigest` and `signingP384KeyDigest` MUST be distinct from each other and from every P-384 key (control or device) of every previously admitted device or cloud machine.
 - Among active devices and cloud machines, each `transportKeyDigest` belongs to at most one of them (implied by historical uniqueness).
-- A violation fails with `replay`.
+- A violation fails with `replay`. The one exception: a bundle whose own `controlP384PublicKey` equals its `signingPublicKey` already fails §3.1 rule 3 with `invalid-key`.
 
 ---
 
@@ -270,6 +270,20 @@ Genesis and ordinary bodies are unambiguously distinguished by length (`6` vs `3
 
 Tag 14's `machineId` uses the same strict UTF-8 `bstr(1..256)` rules as tag 4 (§1.2). Tags 14–16 are specified in §4.8. Tag 4 with `kind = 1` and `replaces == null` additionally fails with `invalid-operation` when `machineId` is currently active in `cloudMachines`, so an active `machineId` is unique across active `kind = 1` devices and active cloud machines in both directions.
 
+**Epoch commitment and history packet (tags 7, 8, 11, 12, 16).** For epoch `e >= 1` with key `K_e`:
+
+```text
+commitment = SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || u32be(e) || K_e(32))
+packet(72) = nonce(24) || XChaCha20-Poly1305(key = K_e, nonce, aad, plaintext = K_prev(32))   // ciphertext(32) || tag(16)
+```
+
+- `historyPacket`: `K_prev = K_{e-1}`, `aad = "lody-e2ee/epoch-history/v1\0" || genesis(32) || u32be(e)`.
+- `baseKeyPacket` (tag 11): `K_prev = K_{baseEpoch}`, `aad = "lody-e2ee/epoch-abandon-history/v1\0" || genesis(32) || u32be(e) || u32be(baseEpoch)`.
+- Epoch `0` uses the shorter commitment of §4.2 and has no packet.
+- Ledger replay checks only the packet length and that `commitment` was never used before (`replay`); only a holder of `K_e` can check the commitment and open the packet.
+
+Tag 11 additionally fails with `invalid-operation` when `baseEpoch` was itself abandoned by an earlier tag 11.
+
 ### 4.5 Capability Declarations and Device Limits
 
 - **Mandatory position-1 capability declaration (v2 ledger verifier rule)**:
@@ -278,14 +292,15 @@ Tag 14's `machineId` uses the same strict UTF-8 `bstr(1..256)` rules as tag 4 (�
   - **Writer behavior**: any writer appending to a v2 ledger at `position == 1` automatically emits `[9, [1, 2]]` at position `1` first before signing subsequent operations (such as member admission at position `2+`).
 - **Capability 2 rules (amended for 0.21)**:
   - Enables tag 11 (`abandonEpoch`).
-  - Per-membership limits: at most **32 active devices** and **128 lifetime device admissions** (including the founding/joining device and all device kinds). An atomic machine replacement (`tag 4`, `kind = 1`, `replaces != null`) consumes 1 lifetime slot and 0 additional active slots. Over-limit admissions fail with `device-quota-exceeded`.
+  - Per-membership limits: at most **32 active devices** and **128 lifetime device admissions** (including the founding/joining device and all device kinds). An atomic machine replacement (`tag 4`, `kind = 1`, `replaces != null`) consumes 1 lifetime slot and 0 additional active slots, and sets `rotationRequired = true`. Over-limit admissions fail with `device-quota-exceeded`.
   - **Guest amendment**: under capability 2, a `guest` membership may admit `personal` (`0`) and `recovery` (`2`) devices, NEVER `machine` (`1`) devices.
 - **Workspace-wide active-device cap (v1 base rule)**: after applying any operation, the total number of active devices across the workspace MUST be `<= 4,096`. An atomic machine replacement preserves the active count and therefore succeeds at 4,096; any other admission at 4,096 fails with `device-quota-exceeded`.
 - **Workspace-wide cloud-machine caps (v1 base rule)**: after applying any operation, `cloudMachines` MUST hold `<= 64` active rows and `<= 512` rows in total (active or retired, i.e. lifetime admissions). An in-place rekey (tag 14, `replaces != null`) consumes `0` active slots and `1` lifetime slot, so it succeeds at 64 active. Over-limit tag 14 admissions fail with `device-quota-exceeded`. These caps are independent of the 4,096 active-device cap and of the capability-2 per-membership `32` / `128` caps: cloud machines belong to no membership and count toward none of those.
 - **Org-key recipient set**: recipients for epoch-key staging and backfill are all **org-key-holding active devices**. Under v1 (base + capabilities `1` and `2`), all defined device kinds (`0 = personal`, `1 = machine`, `2 = recovery`) hold org keys; semantics are unchanged. Cloud machines are not devices: they never receive the org key `K_e` or any `historyPacket`, and are excluded from every staging recipient set (§15) and backfill queue.
-- **Pre-GA cutover for the cloud-machine registry**: tags 14–16, `cloudMachines`, `cloudMachinesRoot` (§6.3), and the 23-element `SnapshotV7` (§7.1) enter the v1 base with unchanged version numbers (`recordVersion = 2`, `stateDigestVersion = 1`, `snapshotVersion = 7`, no new capability). Pre-cutover builds (shipped v5 builds including `v0.119.0` and `nightly.3`, and dev builds with the 18-element `SnapshotV7` up to `8fe41cf1a`) compute different digests and snapshots under the same numbers, and cutover does not rely on them persisting a local halt. Instead, (1) every pre-cutover E2EE workspace is recreated with a new `genesis`, so old clients hold cached state only for retired workspaces that never advance, and (2) the hosted backend enforces a minimum client version that rejects every online request from pre-cutover builds.
+- **Pre-GA cutover for the cloud-machine registry**: tags 14–16, `cloudMachines`, `cloudMachinesRoot` (§6.3), and the 23-element `SnapshotV7` (§7.1) enter the v1 base with unchanged version numbers (`recordVersion = 2`, `stateDigestVersion = 1`, `snapshotVersion = 7`, no new capability). Pre-cutover builds (shipped v5 builds including `v0.119.0` and `nightly.3`, and dev builds with the 18-element `SnapshotV7` up to `8fe41cf1a`) compute different digests and snapshots under the same numbers, and cutover does not rely on them persisting a local halt. Instead, the cutover relies on two operational steps outside this repository: (1) recreating every pre-cutover E2EE workspace with a new `genesis`, so that old clients hold cached state only for retired workspaces that never advance, and (2) a minimum client version at the hosted service that rejects every online request from pre-cutover builds. This repository does not prove that either step has been carried out.
 - **Post-freeze extension and fail-closed rules**:
   - **Fail-closed**: any unknown device `kind` (`>= 3`), unknown operation tag, or unknown capability code MUST fail immediately and stop. An unknown capability MUST return `upgrade-required` and halt **before** computing any derived state, authorization-state digest, or key-recipient set at or after the declaration's position. Verifiers MUST NOT skip unknown records and MUST NOT treat an unknown device `kind` as any known `kind`.
+    - *Error codes differ by implementation (both reject the input).* TypeScript reports `unknown-operation` for an unknown tag, `invalid-operation` for an unknown `kind` in a record, and `canonical` for one in a snapshot. Rust reports `upgrade-required` for all three. Both report `unknown-operation` for the retired tag 2.
   - **Authorization halt after `upgrade-required`**: once a personal-device or machine host has seen `upgrade-required` for a workspace, it MUST persist that state across restarts until an upgraded client re-verifies the ledger. While in that state it MUST NOT:
     - authorize execution intents or schedules (§14), serve machine RPC (§12), accept new content frames (§11), or deliver any key, including epoch-key envelopes (§13);
     - seal or publish new content frames or snapshots (§11; keep drafts local only), sign or send execution intents (§14), send RPC requests (§12), `rpc-secret` envelopes (§19.2), or session-share deliveries (§19.3);
@@ -324,7 +339,7 @@ Tag 14's `machineId` uses the same strict UTF-8 `bstr(1..256)` rules as tag 4 (�
 
 ### 4.8 Tags 14–16 (Cloud-Machine Registry)
 
-Platform-hosted cloud machines are recorded in a dedicated `cloudMachines` table, separate from `devices`. Each row ever admitted keeps `cloudDeviceId`, `active`, `generationId`, `machineId`, and the machine's `KeyBundle` (§6.2 `CloudMachineLeaf`, §7.1 `[18..22]`); rows are never deleted. Cloud machines hold no role and belong to no membership; they never sign ledger records (§4.3), never receive `K_e` (§4.5), and are not counted against device caps.
+Platform-hosted cloud machines are recorded in a dedicated `cloudMachines` table, separate from `devices`. Each row ever admitted keeps `cloudDeviceId`, `active`, `generationId`, `machineId`, the five component digests (§3.3), and the 97-byte `signingPublicKey`; the full `KeyBundle` is kept only while the row is active (§6.2 `CloudMachineLeaf`, §7.1 `[18..22]`). Rows are never deleted. Cloud machines hold no role and belong to no membership; they never sign ledger records (§4.3), never receive `K_e` (§4.5), and are not counted against device caps.
 
 - **Authority (tags 14, 15, 16)**: the signer MUST be an active `personal` (`kind = 0`) device of an `owner` or `admin` membership; otherwise the record fails with `unauthorized`.
 - **Tag 14 (`admitCloudMachine`)** `[14, keyBundle, possessionDigest(32), machineId(bstr 1..256), replaces(cloudDeviceId(32) | null)]`:
@@ -565,19 +580,19 @@ SnapshotV7 = [
 ```
 
 **Verification rules on decode:**
-1. **Version and capabilities check (identical to full replay)**: if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt; `snapshotVersion < 7` fails with `unknown-version`. For `snapshotVersion == 7`, validate `capabilities` is strictly ascending nonzero `u32` (at most 16); if any declared capability code is unsupported by this client, fail immediately with `upgrade-required` and enter the §4.5 authorization halt.
+1. **Version and capabilities check (identical to full replay)**: if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt; `snapshotVersion < 7` fails with `unknown-version`. For `snapshotVersion == 7`, validate `capabilities` is strictly ascending nonzero `u32` (at most 16); if any declared capability code is unsupported by this client, fail immediately with `upgrade-required` and enter the §4.5 authorization halt. Then `suiteId != 1` fails with `unknown-version`, and `position >= 1` without both capabilities `1` and `2` fails with `invalid-operation` (§4.5).
 2. **Table ordering and alignment**:
    - Key-sorted tables (`[7] membershipsTable` by `membershipId`, `[8] devicesTable` by `deviceId`, `[9] machineBindingsTable` by `deviceIndex`, `[14] closedJoinsTable` by `deviceId || requestId`, `[17] abandonmentLinks` by `epoch`, `[18] cloudMachinesTable` by `cloudDeviceId`) MUST be strictly ascending with no duplicates.
    - Positionally aligned columns (`[10]`–`[13]`, `[15]`, `[16]`, `[19]`–`[22]`) are **never** required to have ascending values; verify exact row counts (`N_d`, `N_a`, `E + 1`, `E`, `N_c`, `N_ca`, where `N_c` is the number of rows of `[18]` and `N_ca` the number of its active rows), alignment, and digests below. When `N_c == 0`, `[18]`–`[22]` are all empty `bstr`. *(Required test vector: two devices whose `deviceId`s are ascending while their raw public key bytes are descending.)*
    - `[9] machineBindingsTable` MUST have an entry for every row in `devicesTable` with `kind == 1` (active or retired) and no entry for `kind != 1`.
    - `[16] epochHistoryPackets` slot `e - 1` holds the 72-byte packet for epoch `e` (whether from tag 7, 8, 11, 12, or 16); when `[17] abandonmentLinks` has an entry `(e, baseEpoch)`, the §6.2 `EpochLeaf` for epoch `e` is the 112-byte form `u32be(e) || commitment || packet || u32be(baseEpoch)`.
-3. **Structural invariants**: `N_a <= 4,096`, `N_ca <= 64`, `N_c <= 512`, `N_m >= 1`, unique `owner` with ≥ 1 active personal/recovery device, unique active `userId`s, unique active `machineId`s across active `kind = 1` devices and active rows of `[18]` together, unique `epochCommitments`, valid `abandonmentLinks` (requiring capability 2 when non-empty), and `N_j == N_m - 1`. *(Invariant basis for `N_j == N_m - 1`: genesis creates exactly one membership without a tag 1 join, every subsequent membership is created by tag 1 recording one closed join, and neither memberships nor closed joins are ever deleted.)*
+3. **Structural invariants**: `N_a <= 4,096`, `N_ca <= 64`, `N_c <= 512`, `N_m >= 1`, unique `owner` with ≥ 1 active personal/recovery device, unique active `userId`s, unique active `machineId`s across active `kind = 1` devices and active rows of `[18]` together, unique `epochCommitments`, valid `abandonmentLinks` (requiring capability 2 when non-empty; each `baseEpoch < epoch - 1` and not itself abandoned by an earlier link), and `N_j == N_m - 1`. Every device's `membershipId` MUST be in `[7]`, no active device may belong to a `removed` membership, and every closed join's `deviceId` MUST be in `[8]`. *(Invariant basis for `N_j == N_m - 1`: genesis creates exactly one membership without a tag 1 join, every subsequent membership is created by tag 1 recording one closed join, and neither memberships nor closed joins are ever deleted.)*
 4. For every device `i` (`0 <= i < N_d`): validate `deviceSigningKeys[i]` with strict P-384 preflight (§2.2) and verify `SHA-256(deviceSigningKeys[i]) == signingP384KeyDigest`. Likewise for every cloud machine `i` (`0 <= i < N_c`): validate `cloudMachineSigningKeys[i]` with strict P-384 preflight and verify `SHA-256(cloudMachineSigningKeys[i]) == signingP384KeyDigest` of row `i` of `[18]`.
-5. For every active device `a` (`0 <= a < N_a`): validate `activeControlKeys[a]` and `activeEncryptionKeys[a]` as in §3.1 (including `controlP384 != signingP384`), verify all four remaining component digests match `devicesTable`, and verify `deviceId` (§3.2) matches `devicesTable`. Likewise for every active cloud machine `a` (`0 <= a < N_ca`): validate the full `KeyBundle` from `[19]`–`[22]` as in §3.1, verify the four remaining component digests match its `[18]` row, and verify the recomputed `cloudDeviceId` (§3.2) matches that row.
+5. For every active device `a` (`0 <= a < N_a`): validate `activeControlKeys[a]`, `activeEncryptionKeys[a]`, and `activeTransportKeys[a]` as in §3.1 (including `controlP384 != signingP384`), verify all four remaining component digests match `devicesTable`, and verify `deviceId` (§3.2) matches `devicesTable`. Likewise for every active cloud machine `a` (`0 <= a < N_ca`): validate the full `KeyBundle` from `[19]`–`[22]` as in §3.1, verify the four remaining component digests match its `[18]` row, and verify the recomputed `cloudDeviceId` (§3.2) matches that row.
 6. Verify global identity and component-key uniqueness (§3.3) across all `N_d` rows of `devicesTable` and all `N_c` rows of `cloudMachinesTable` together.
 7. Recompute `stateDigest` (§6, including `cloudMachinesRoot`) from the decoded tables and verify it equals the expected checkpoint `stateDigest`.
 
-Failure codes: rules 2–3 fail with `canonical`, rules 4–5 with `invalid-key`, rule 6 with `replay`, and rule 7 with `state-digest-mismatch`. `SnapshotManifestV7` (§7.2) and `RetainedStateV7` (§8.1, which embeds the 23-element `SnapshotV7`) keep their schemas.
+Failure codes: except for the codes named in rule 1, rules 2–3 fail with `canonical`, rules 4–5 with `invalid-key`, rule 6 with `replay`, and rule 7 with `state-digest-mismatch`. `SnapshotManifestV7` (§7.2) and `RetainedStateV7` (§8.1, which embeds the 23-element `SnapshotV7`) keep their schemas.
 
 ### 7.2 Chunking (`<= 2 MiB`)
 
@@ -600,11 +615,15 @@ Failure codes: rules 2–3 fail with `canonical`, rules 4–5 with `invalid-key`
 - **Download budget enforcement (covering transport receive, manifest, and chunks)**:
   1. Let `B` be the client's local download budget:
      - At an **authenticated checkpoint position `p`** — uniformly defined across all entry paths as `p = parentPosition + 1 = checkpointPosition` (for machine pairing, link invitation, and email anchor recovery, `p = checkpointPosition`; for account pairing, the client verifies the admission record against the MAC-pinned `admissionRecordHash`, walks `previousHash` strictly backward to the nearest `tag 13` checkpoint or genesis, and takes `p = parentPosition + 1 = checkpointPosition`): `B = (p + 1) * 4,096 B`.
-     - On **unauthenticated email-invitation first use** (which runs **after** `tag 1` commits, without an out-of-band checkpoint anchor): `B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432` (**32 MiB**, `maxChunks = 16`, manifest cap `64 + 16 * 32 = 576 B`), and the unauthenticated suffix download after the latest checkpoint is capped at **`<= 128` records and `<= 8 MiB`** (one hot segment). If a server-advertised snapshot exceeds `B`, fail closed with `snapshot-budget-exceeded` (never raise `B` from server headers). Because `tag 1` has already been committed (so a new link invitation would fail as `replay`), recovery attaches an Admin-provided **out-of-band checkpoint anchor** `(genesisHash, checkpointPosition, checkpointHash)` pointing to the **nearest checkpoint before the original `tag 1` admission** (or genesis `0`): the client keeps its existing key material, request, device, and membership, unlocks `B = (p + 1) * 4,096 B`, replays from that checkpoint to verify its original `tag 1` admission (request, membership, and own device public keys), and catches up to the head without submitting a new `tag 1`.
+     - On **unauthenticated email-invitation first use** (which runs **after** `tag 1` commits, without an out-of-band checkpoint anchor): `B = EMAIL_FIRST_USE_SNAPSHOT_BUDGET_BYTES = 33,554,432` (**32 MiB**, `maxChunks = 16`, manifest cap `64 + 16 * 32 = 576 B`), and the unauthenticated suffix download after the latest checkpoint is capped at **`<= 128` records and `<= 8 MiB`** (one hot segment). If a newer checkpoint appears before the client catches up, it MAY restart from that checkpoint at most twice, with fresh budgets. If a server-advertised snapshot exceeds `B`, fail closed with `snapshot-budget-exceeded` (never raise `B` from server headers). Because `tag 1` has already been committed (so a new link invitation would fail as `replay`), recovery attaches an Admin-provided **out-of-band checkpoint anchor** `(genesisHash, checkpointPosition, checkpointHash)` pointing to the **nearest checkpoint before the original `tag 1` admission** (or genesis `0`): the client keeps its existing key material, request, device, and membership, unlocks `B = (p + 1) * 4,096 B`, replays from that checkpoint to verify its original `tag 1` admission (request, membership, and own device public keys), and catches up to the head without submitting a new `tag 1`.
      - *Budget trade-off (email first use):* **16 MiB** (`8` chunks) matches the planning budget but rejects legitimate maximal 4,096-device workspaces (~14 MiB active) after ~4 years of device rotation; **64 MiB** (`32` chunks) doubles unauthenticated mobile DoS memory pressure (~2–3× wire size during CBOR decode). **32 MiB (Recommended)** covers a maximal 4,096-device workspace plus >10 years of retired-device and epoch history (~18 MiB headroom) while keeping unauthenticated first-use downloads bounded on mobile devices.
      - Derive `maxChunks = ceil(B / 2,097,152)` and cap the **manifest response itself** separately at `64 + maxChunks * 32` raw bytes (`<= 576 B` under the 32 MiB email budget) before reading and while streaming (manifest bytes are not charged against chunk budget `B`). See [checkpoint joins](snapshot-join.md#snapshot-read-interface-cloud-api) for the streamed HTTP snapshot routes (`manifest` / `chunks`) and `history` (`fromIndex`) contract.
   2. After decoding the manifest, if `snapshotVersion > 7`, fail immediately with `upgrade-required` (NOT `unknown-version`) and enter the §4.5 authorization halt (`snapshotVersion < 7` fails with `unknown-version`). Otherwise require `0 < totalBytes <= B`, `chunkSize == 2,097,152`, `totalChunks = ceil(totalBytes / 2,097,152)`, and `chunkDigests.length == totalChunks * 32`.
-  3. Budget `B` applies to **all chunk download attempts combined**: as each chunk `i` streams from the HTTP chunk route, reject non-`identity` `Content-Encoding` and missing/malformed/over-budget `Content-Length` before reading, charge every received byte immediately without refund on failure or retry so cumulative received chunk bytes never exceed `min(B, totalBytes)`, abort immediately on overrun, require exact byte length (`2,097,152` for `i < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152` for `i == totalChunks - 1`), and verify `chunkDigest[i]` before retaining the chunk.
+  3. Budget `B` limits the **snapshot size** (`totalBytes <= B`); retained chunk bytes never exceed `totalBytes`. As each chunk `i` streams from the HTTP chunk route, abort as soon as it exceeds its expected length, require exact byte length (`2,097,152` for `i < totalChunks - 1`; `totalBytes - (totalChunks - 1) * 2,097,152` for `i == totalChunks - 1`), and verify `chunkDigest[i]` before retaining the chunk.
+     - **Transfer cap (separate from `B`)**: the shared client downloader (`packages/e2ee-client`) caps the chunk bytes received over the network in one download, retries included (manifest bytes are not counted), at `min(3 * B, max(3 * totalBytes, 4 MiB))`; beyond it the download fails with `oversize`. It charges every received byte as it arrives, without refund for rejected or aborted chunks, and does not request a chunk the remaining cap cannot cover. It tries each chunk at most 3 times and keeps verified chunks for a later download, which starts with a fresh cap.
+     - **Response headers**: before reading a manifest or chunk body, the shared client downloader rejects a non-`identity` `Content-Encoding` and a missing, malformed, or over-limit `Content-Length`.
+     - *Scope*: the transfer-cap and response-header rules above describe the shared client downloader only. They make no statement about other snapshot readers.
+     - *Rust clients*: the hosts in `apps/cli-rs` (including the mobile library) do not download snapshots yet. They replay the ledger from genesis, so steps 1–4 do not run there.
   4. After all `totalChunks` chunks arrive (retained bytes `== totalBytes`), reassemble `snapshotBytes`, decode `SnapshotV7`, and atomically replace stored snapshot and anchor only after `stateDigest` matches.
 
 ---
@@ -615,7 +634,7 @@ Retained state is local-only (never exchanged across parties).
 
 ### 8.1 Encoding (`RetainedStateV7`)
 
-7-element canonical CBOR array (same unbounded ledger CBOR subset):
+7-element canonical CBOR array (same ledger CBOR subset, no format size cap). The caller may set a local byte budget; the default on decode is `max(64 MiB, (position + 2) * 4,096 B + 16 MiB)`, and on encode `max(64 MiB, (position + 2) * 4,096 B + 32 * K + len(epochPublications) + 4,096 B)`:
 
 ```text
 RetainedStateV7 = [
@@ -632,8 +651,8 @@ RetainedStateV7 = [
 
 ### 8.2 Integrity Check Decision: Reuse Canonical `stateDigest`
 
-- **Decision**: `exportVerifiedState(view)` returns the canonical `stateDigest` (§6), and `restoreVerifiedState({ bytes, genesis, position, head, stateDigest? })` fails immediately with `upgrade-required` (NOT `unknown-version`) and enters the §4.5 authorization halt on any higher `retainedVersion > 7` or embedded `snapshotVersion > 7`, runs the same capability check as full replay (`upgrade-required` on any unsupported capability), and recomputes that same canonical `stateDigest` from the decoded `snapshotV7` tables when `stateDigest` is supplied, failing with `state-digest-mismatch` on difference.
-- **Rationale & historical `hashes` integrity**: Keeps a single `stateDigest` definition across checkpoints, safety codes, and retained-state restore; avoids a parallel hash-over-wrapper convention; and hashing the Merkle leaves at startup costs under ~2 ms even at the 4,096-device cap. Because `stateDigest` covers `head` at `position` but not historical `hashes[i]` (`i < position`), a machine MUST NOT halt on a fork claim against a historical `hashes[i]` from restored state without either (a) reconstructing `hashes` from its pinned join anchor (or genesis) and persisted suffix records, or (b) re-verifying the `previousHash` chain backward from `head` to `i` over persisted records before triggering a halt. Local-only fields (`verificationSource`, `joinAnchor`, `hashes`, `epochPublications`) also remain structurally validated on decode (`hashes.at(-1) == head`, `hashesOffset + K - 1 == position`, `epochPublications` hashes present in `hashes`).
+- **Decision**: `exportVerifiedState(view, budget?)` returns `{ bytes, genesis, head, length, stateDigest }` with the canonical `stateDigest` (§6), and `restoreVerifiedState({ bytes, genesis, head, length, stateDigest?, budget? })` (`position = length - 1`) fails immediately with `upgrade-required` (NOT `unknown-version`) and enters the §4.5 authorization halt on any higher `retainedVersion > 7` or embedded `snapshotVersion > 7`, runs the same capability check as full replay (`upgrade-required` on any unsupported capability), and recomputes that same canonical `stateDigest` from the decoded `snapshotV7` tables when `stateDigest` is supplied, failing with `state-digest-mismatch` on difference. Because these are the device's own bytes, restore applies the §7.1 structure, digest, and uniqueness rules but does not repeat the strict curve-point, X-Wing, and Ed25519 key validation (§2.2, §3.1) that ran when the state was first verified.
+- **Rationale & historical `hashes` integrity**: Keeps a single `stateDigest` definition across checkpoints, safety codes, and retained-state restore; avoids a parallel hash-over-wrapper convention; and the startup cost of rehashing the Merkle leaves is linear in the number of rows (about 35–80 ms for 4,096 device rows with the TypeScript SHA-256 in one Node.js measurement). Because `stateDigest` covers `head` at `position` but not historical `hashes[i]` (`i < position`), a machine MUST NOT halt on a fork claim against a historical `hashes[i]` from restored state without either (a) reconstructing `hashes` from its pinned join anchor (or genesis) and persisted suffix records, or (b) re-verifying the `previousHash` chain backward from `head` to `i` over persisted records before triggering a halt. Local-only fields (`verificationSource`, `joinAnchor`, `hashes`, `epochPublications`) also remain structurally validated on decode (`hashes.at(-1) == head`, `hashesOffset + K - 1 == position`, `epochPublications` hashes present in `hashes`).
 
 ---
 
@@ -654,7 +673,7 @@ Recovery vault outer file (`["vault-v1", 1, vaultId, serviceLocator, U]`), entry
 | `encryptionPrivate` | `bstr` | Exact `32 B` | R's X-Wing seed |
 | `credentialSecret` | `bstr` | Exact `32 B` | Independent secret for `lody-e2ee/recovery-credential/v2\0` |
 | `generation` | `uint` | `>= 0` | Recovery device generation counter |
-| `trust` | `map` | `{ source: tstr(1..2048), genesisRecord: bstr(<= 8192), head: tstr(64 hex), length: uint(>= 1) }` | Authenticated ledger trust anchor (`genesisRecord` is a v2 genesis record) |
+| `trust` | `map` | `{ source: tstr(1..2048), genesisRecord: bstr(<= 8192), head: tstr(64 hex), length: uint(>= 1) }` | Authenticated ledger trust anchor (`genesisRecord` is a v2 genesis record). The `source` limit counts UTF-8 bytes in Rust and UTF-16 code units in TypeScript |
 
 **Import verification**: derive `controlPublicKey` and `signingPublicKey` from `signatureSeed`, derive Ed25519 public key from `transportPrivate` and require equality with `transportPublic`, derive X-Wing public key from `encryptionPrivate` and require equality with `encryptionPublic`, and recompute `deviceId` (§3.2) and require equality with `deviceId`. Wipe `signatureSeed`, `transportPrivate`, `encryptionPrivate`, and `credentialSecret` after use.
 
@@ -679,6 +698,8 @@ ClientCustodyAad = encodeDagCbor([
 ])
 ```
 
+This is the wrapping format of the Web client and of the Capacitor mobile plugins named below. The native iOS and Android apps protect their local keys in their own formats, which this section does not define ([client custody](client-custody.md) says which runtime uses which; labels in §20).
+
 **Decision on `signing-private-key` rename**: **Rename `signing-private-key` to `transport-private-key`** and add `signature-seed`.
 
 **Rationale**:
@@ -697,7 +718,7 @@ ClientCustodyAad = encodeDagCbor([
 | `rotation-candidate` | Rotation | `271 + len(record)` B bound payload (see below) |
 
 **Bound inner plaintext layouts for epoch purposes** (same layout used by both client custody and Node custody; `device` becomes `deviceId(32)`):
-- **`installed-epoch-key` (`161 B` fixed, `MAX_PROTECTED_EPOCH_BYTES = 8,192`)**:
+- **`installed-epoch-key` (`161 B` fixed; the stored protected blob is at most `MAX_PROTECTED_EPOCH_BYTES = 8,192`)**:
   ```text
   InstalledEpochKeyBody (161 B) =
     "lody-e2ee/local-epoch-key/v1\0" (29 B)
@@ -708,7 +729,7 @@ ClientCustodyAad = encodeDagCbor([
     || epochKey(32)
   ```
   On unwrap, core verifies exact length, purpose prefix, `genesis`, `deviceId`, `epoch`, and `commitment` against the verified ledger, AND recomputes `commitEpochKey(genesis, epoch, epochKey)` from the trailing `epochKey` (`epoch == 0`: `SHA-256("lody-e2ee/epoch-key/v1\0" || epochKey(32))` per §4.2; `epoch > 0`: `SHA-256("lody-e2ee/epoch-key/v1\0" || genesis(32) || epoch(u32be) || epochKey(32))`, matching `packages/e2ee-core/src/internal/keys/history.ts`) requiring exact equality with `commitment` before returning `epochKey`.
-- **`rotation-candidate` (`271 + len(record)` B, `MAX_BLOB = 24,576`)**:
+- **`rotation-candidate` (`271 + len(record)` B; the stored protected blob is at most `MAX_BLOB = 24,576`)**:
   ```text
   RotationCandidateBody (271 + len(record) B) =
     "lody-e2ee/local-epoch-candidate/v1\0" (35 B)
@@ -728,9 +749,16 @@ ClientCustodyAad = encodeDagCbor([
 
 ### 10.1.1 Device-local binding slots
 
-Every device-local binding names the device by `deviceId(32)` (§3.2), never by the Ed25519 transport public key or any other public key. This covers the `ClientCustodyAad` device slot, the device slot of `InstalledEpochKeyBody` and `RotationCandidateBody`, and the device column of each Node SQLite store that is bound to one workspace and device (`installed_key_meta.recipient`, `epoch_rotation_meta.publisher`, and the distribution, receive and repair journals' `sender` / `recipient`), stored as lowercase hex. Local data written under an earlier binding is not migrated or read: a store whose workspace matches but whose device slot differs fails as incompatible local key data, never as a ledger verdict. The shared bytes are pinned by `device-local-binding-vector.json`, whose `deviceId` differs from the transport public key of the same KeyBundle so that a swap changes the bytes.
+Every device-local binding names the device by `deviceId(32)` (§3.2), never by the Ed25519 transport public key or any other public key. This covers the `ClientCustodyAad` device slot, the device slot of `InstalledEpochKeyBody` and `RotationCandidateBody`, and the device column of each Node SQLite store that is bound to one workspace and device (`installed_key_meta.recipient`, `epoch_rotation_meta.publisher`, and the distribution, receive and repair journals' `sender` / `recipient`), stored as lowercase hex. The clients and CLIs do not migrate or read local data written under an earlier binding (the shared Rust library has a conversion function for it, `import_legacy_custody`, which no Lody host calls): a store whose workspace matches but whose device slot differs fails as incompatible local key data, never as a ledger verdict. The shared bytes are pinned by `device-local-binding-vector.json`, whose `deviceId` differs from the transport public key of the same KeyBundle so that a swap changes the bytes.
 
 ### 10.2 Node Custody (Desktop and CLI)
+
+- **Sealed blob** (shared by every Node custody blob, at most `32,768 B` in total):
+  ```text
+  NodeCustodyBlob = Header || XChaCha20-Poly1305(KEK, nonce, AAD = Header).ciphertext || tag(16)
+  Header          = "lody-e2ee/desktop-custody/v1\0" || u16be(len(context)) || context || nonce(24)
+  ```
+  `context` is `NodeDeviceAad` below for the device body; the body without its trailing 32-byte key for the two epoch bodies of §10.1; and `"lody-e2ee/local-device-credential/v1\0" || genesis(32) || deviceId(32)` for the `32 B` device access credential. The Rust clients and the Rust CLI use the same framing.
 
 - **Device body (`112 B`, up from `80 B`)**:
   ```text
@@ -748,16 +776,17 @@ Every device-local binding names the device by `deviceId(32)` (§3.2), never by 
     || encryptionPublicKey(1216)
     || kindByte(1)              // 0 = personal, 1 = machine
   ```
+  The TypeScript Node custody accepts kind `personal` only with `os-keystore` protection of the KEK; kind `machine` also accepts `file` protection.
 
 ---
 
 ## 11. Content Frames v1
 
-Content frame v1 replaces content frame v0 with no v0 reader.
+Content frame v1 replaces content frame v0 with no v0 reader in Lody clients and CLIs. The shared Rust library still contains the v0 codec for other protocol profiles; the Lody profile selects v1.
 
 ### 11.1 Wire Layout
 
-- **Non-snapshot purposes (`1, 3, 5, 6, 7, 8, 9, 10`)**:
+- **Non-snapshot purposes (`1, 3, 5, 6, 7, 8, 9, 10, 11`)**:
   ```text
   HeaderPrefix (39 B) =
     version(u8 = 1)
@@ -784,7 +813,7 @@ Content frame v1 replaces content frame v0 with no v0 reader.
     || u16be(len(continuationOffset))
     || continuationOffset(1..65535 bytes in 0x21..0x7e, excluding "now" and "-1")
   ```
-  Overhead: `175 + 2 + len(continuationOffset)` bytes. Under the SDK's 4,096-byte sealing-overhead limit, the maximum `continuationOffset` length is `3,918 B` (down from `3,950 B`).
+  Overhead: `175 + 2 + len(continuationOffset)` bytes. Under the SDK's 4,096-byte sealing-overhead limit, the maximum `continuationOffset` length is `3,918 B` (down from `3,950 B`): `4,096 - 175 - 2 - 1`, where the last byte is the Streams binding's own header marker.
 
 ### 11.2 Contexts, Key Derivation, AAD, and Signature (`/v1` Domains)
 
@@ -808,7 +837,7 @@ Content frame v1 replaces content frame v0 with no v0 reader.
   Let `unsignedFrame = headerPrefix || nonce(24) || ciphertext || tag(16)`.
   - Empty/absent `additionalData`: signs `lody-content-signature/v1\0 || C || unsignedFrame`
   - Non-empty `additionalData`: signs `lody-content-signature-bound/v1\0 || C || u16be(len(additionalData)) || additionalData || unsignedFrame`
-- Readers resolve `signerDeviceId` in verified ledger `deviceHistory` to obtain the device's registered 97-byte `signingPublicKey`, run strict P-384 preflight (§2.2) and verify the signature before AEAD decryption.
+- Readers resolve `signerDeviceId` in verified ledger `deviceHistory` to obtain the device's registered 97-byte `signingPublicKey`, run strict P-384 preflight (§2.2) and verify the signature before AEAD decryption. The only exception is a notification receiver that holds just the subkey (§12.1).
 
 ---
 
@@ -830,8 +859,9 @@ A push notification for an encrypted workspace carries a Content Frame v1 so the
 
 - Scope: `docEpoch = 0`, resource `notification`, purpose `11`, `genesis` and `epoch` of the workspace epoch whose key sealed it. Key: the ordinary non-document leaf, `info = "lody-content-key/v1\0" || C`. That 32-byte leaf is the **notification subkey**; a client may store only it (for example in a notification extension) instead of the epoch key. It cannot open any other purpose or epoch.
 - `additionalData` (binding, mandatory): `"lody-notification/v1\0" || u16be(len) || recipientUserId || u16be(len) || eventId`, UTF-8, each id `1..256 B`. `eventId` is the same value the relay delivers beside the frame.
-- Plaintext: UTF-8 JSON `{"v":1,"title":string,"body":string}`; `title <= 240 B`, `body <= 600 B` (UTF-8). A sealed frame is at most `175 + 240 + 600 + ~40` bytes, so base64url stays under 1.5 KB and the whole APNs or FCM payload stays under 4096 B. Receivers reject other versions or oversized text.
+- Plaintext: UTF-8 JSON `{"v":1,"title":string,"body":string}`; `title <= 240 B`, `body <= 600 B` (UTF-8). The fixed JSON is `28 B`, so text without JSON escapes gives a frame of at most `175 + 28 + 240 + 600 = 1,043 B`, or 1,391 base64url characters, which leaves room in a 4,096 B APNs or FCM payload. *Known gap:* the limits apply to the unescaped text, and the encoder does not bound the escaped JSON. Text full of control characters (6 bytes each when escaped) can produce a frame of about 5.2 KB, which does not fit such a payload. Receivers reject other versions or oversized text.
 - Trust: AEAD alone shows that a holder of the epoch (or subkey) produced the text, not which device; verify the signature against the ledger signer where the host can. Notification text is display-only and grants nothing.
+- Implementation state: the codec and the iOS and Android receivers exist, but no host in this repository seals notification frames yet.
 - Reference vector: `packages/e2ee-core/test/notification-v1-vector.json`, generated by an independent Python implementation.
 
 ## 13. Epoch-Key Envelopes (`epoch-env/v3`)
@@ -878,10 +908,10 @@ ExecutionIntentV2SigningBytes =
 Signed with the device's `signingPublicKey` (ECDSA-P384/SHA-384 low-S, `96 B`, §2.4).
 
 **Scope boundary (cryptographic layer vs product-layer normalization):**
-This specification defines only the **cryptographic layer**: how a **pre-normalized** intent object is serialized to canonical JSON, hashed to `contentDigest`, and bound into `ExecutionIntentV2SigningBytes`. Product-layer normalization (input projection, legacy config conversion, signing-eligibility checks, and schedule definition parsing/validation) is non-cryptographic versioned product logic owned by `packages/shared` (`turnExecutionContent` / `isMemberSignableInput` in `packages/shared/src/e2ee-execution-intent.ts`, `queuedInputEvidence` in `packages/shared/src/session-input.ts`, and `scheduleDeclarationSubject` / `scheduleDefinitionFingerprint` in `packages/shared/src/schedule-registry.ts`) and verified by TypeScript unit tests.
+This specification defines only the **cryptographic layer**: how a **pre-normalized** intent object is serialized to canonical JSON, hashed to `contentDigest`, and bound into `ExecutionIntentV2SigningBytes`. Product-layer normalization (input projection, legacy config conversion, signing-eligibility checks, and schedule definition parsing/validation) is non-cryptographic versioned product logic owned by `packages/shared` (`turnExecutionContent` / `isMemberSignableInput` in `packages/shared/src/e2ee-execution-intent.ts`, `queuedInputEvidence` in `packages/shared/src/session-input.ts`, and `scheduleDeclarationSubject` / `scheduleDefinitionFingerprint` in `packages/shared/src/schedule-registry.ts`) and verified by TypeScript unit tests. The Rust CLI carries a port of the input normalization (`apps/cli-rs/crates/lody-core/src/e2ee/execution_intent_normalize.rs`), tested against fixtures generated from the TypeScript code.
 
 **Canonical JSON & Number Serialization:**
-Given a pre-normalized JSON object, canonical JSON (`canonicalIntentJson` / `canonicalScheduleJson`) performs a JSON round-trip (recursively omitting `undefined` object properties and turning non-finite numbers into `null`), rebuilds every plain object with sorted keys via `Object.fromEntries`, serializes via compact UTF-8 `JSON.stringify` (no extra whitespace), and computes `contentDigest = SHA-256(utf8(canonicalJson(obj)))`:
+Given a pre-normalized JSON object, canonical JSON (`canonicalIntentJson` / `canonicalScheduleJson`) recursively omits `undefined` object properties and turns non-finite numbers into `null` (the first by a JSON round-trip, the second directly, with the same result for plain JSON data), rebuilds every plain object with sorted keys via `Object.fromEntries`, serializes via compact UTF-8 `JSON.stringify` (no extra whitespace), and computes `contentDigest = SHA-256(utf8(canonicalJson(obj)))`:
 1. **Key order (ECMAScript `OrdinaryOwnPropertyKeys`):**
    - Canonical array-index keys — canonical base-10 integer strings `"0"` through `"4294967294"` (`0` to `2^32 - 2`, no leading zeros except `"0"`) — first, in **numeric ascending** order;
    - All remaining keys in **UTF-16 code-unit ascending** order (`a < b`).
@@ -891,6 +921,9 @@ Given a pre-normalized JSON object, canonical JSON (`canonicalIntentJson` / `can
 - **`kind = 1` (`memberInput`) and `kind = 2` (`machineInput`):**
   - **Subject fields:** `targetMachineId` = target machine's `machineId` (non-empty); `scope` = `sessionId`; `messageId` = turn ID.
   - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ v: 1, input: <normalized turn input>, derivedFrom?: <present when defined>, scheduleRun?: <present when defined> })))`.
+- **`kind = 1` on a signed RPC request (used only between the Rust clients and the Rust CLI):**
+  - **Subject fields:** `scope` = the request's session ID, local project ID or, for a machine-wide method, the machine ID; `messageId` = the request ID.
+  - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ v: 1, method, params })))`, where `params` omits `e2eeIntent`. The Rust CLI requires it for `sorbet/*` methods and for write methods outside the encrypted feature set. A turn dispatch uses the turn shape above.
 - **`kind = 3` (`scheduleDeclaration`):**
   - **Subject fields:** `targetMachineId = definition.machineId`; `scope = definition.scheduleId`; `messageId = manualRunKey ? "manual:" + manualRunKey : "definition"`.
   - **`contentDigest`:** `SHA-256(utf8(canonicalJson({ definition: <normalized execution definition>, prompt: <string>, message?: <present when set> })))`.
@@ -933,13 +966,14 @@ All objects below use ECDSA-P384/SHA-384 low-S (`96 B`, `192` lowercase hex char
 
 ### 15.1 Fork-Claim Resolution
 
-Per [proposal §9](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine from starting new inputs for that workspace until the owner resolves the conflict.
+Per [proposal §9](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md#9-fork-detection), a conflicting ledger claim from a device of the machine owner's own membership halts the machine from starting new inputs for that workspace until the owner resolves the conflict.
 
-- **Authentication and delivery:** After confirming the machine's chain (e.g., via safety codes), an active `personal` (`kind = 0`) device of the machine owner's membership signs a `ForkClaimResolutionV1` (`lody-e2ee/fork-resolution/v1\0`, §15 table) with its **ECDSA-P384 device signature** (`96 B`, §2.4) and delivers it over the machine's RPC / `MachineFlock` control channel. *Rationale:* fork-claim resolution is a leaf-level operational device message, consistent with the settled rule "composite signatures for control-plane authority, P-384 for leaf messages"; lifting a local machine halt is a live real-time action with no harvest-now-forge-later risk, works for both remote/headless and local machines, and cannot be forged by the hosted backend.
+- **Authentication and delivery:** After confirming the machine's chain (e.g., via safety codes), an active `personal` (`kind = 0`) device of the machine owner's membership signs a `ForkClaimResolutionV1` (`lody-e2ee/fork-resolution/v1\0`, §15 table) with its **ECDSA-P384 device signature** (`96 B`, §2.4) and delivers it as the encrypted machine RPC `machine/resolve-fork-claim`, over Streams or iroh. The owner lists pending conflicts with `machine/list-fork-conflicts`. *Rationale:* fork-claim resolution is a leaf-level operational device message, consistent with the settled rule "composite signatures for control-plane authority, P-384 for leaf messages"; lifting a local machine halt is a live real-time action with no harvest-now-forge-later risk, works for both remote/headless and local machines, and cannot be forged by the hosted backend.
 - **Machine verification, conflict matching, and persistence (anti-replay):** While halted for normal inputs, the machine still accepts this single owner-authenticated control message, verifying ledger freshness, checking that `workspaceId`, `genesis`, and `targetMachineDeviceId` match its own workspace/device, checking that `resolverDeviceId` is an active `kind = 0` personal device of its own `ownerMembershipId` on its verified ledger, and verifying the ECDSA-P384 signature. The machine MUST match `(workspaceId, genesis, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` against its **currently pending** owner-membership conflicts and clear **only** that exact matching conflict:
   - If the conflict was already resolved previously, re-delivering the signed resolution is idempotent (returns the prior resolution outcome) and MUST NOT clear any other pending conflict or resume execution.
   - The machine resumes normal inputs **only when zero pending owner-membership conflicts remain** for that workspace.
-  - Each resolved conflict is persisted keyed by `(workspaceId, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` so that exact conflict never halts the machine again (even when a schedule declaration re-verifies it on its next run), while inputs carrying that conflicting claim remain permanently refused. (If safety-code comparison shows the *machine* itself is on the wrong fork, the owner resets/re-pairs the machine instead of issuing a resolution.)
+  - Each resolved conflict is persisted keyed by `(workspaceId, genesis, conflictSignerDeviceId, conflictPosition, localHead, claimedHead)` so that exact conflict never halts the machine again (even when a schedule declaration re-verifies it on its next run), while inputs carrying that conflicting claim remain permanently refused. (If safety-code comparison shows the *machine* itself is on the wrong fork, the owner resets/re-pairs the machine instead of issuing a resolution.)
+- **Coverage:** the TypeScript CLI implements this section. It does not describe the optional Rust daemon yet.
 
 ---
 
@@ -987,11 +1021,23 @@ SHA-256(utf8(JSON.stringify([
 ```
 - **NUL-byte serialization distinction:** Because `"lody-e2ee/machine-summary/v2\0"` is element `0` **inside** `JSON.stringify([...])`, `JSON.stringify` serializes `\0` as the 6-character ASCII JSON escape `\u0000` (`5c 75 30 30 30 30`), NOT a raw `0x00` byte. By contrast, `machine-offer/v2` and `machine-bootstrap/v2` (§15) prepend the raw domain string ending in a literal `0x00` byte **before** `utf8(JSON.stringify([...]))`. Both existing byte layouts are normative and MUST be preserved verbatim.
 
+- **Pasted command and claim MAC:** the pasted command is the unpadded base64url of the offer's JSON object. The object also carries `claimSecret` (64 lowercase hex, `32 B` random), which is outside the signature and is never sent to the relay. The machine returns `claimMac` with its material:
+  ```text
+  materialDigestHex = hex(SHA-256(utf8(JSON.stringify([
+    material.version, material.pairingSessionId, material.machineId, material.deviceId,
+    material.possessionEvidenceHex, material.credentialHash, material.bindingSignature, material.protection,
+  ]))))
+  claimMac = hex(HMAC-SHA256(claimSecret,
+    "lody-e2ee/remote-machine-claim-mac/v1\0" || pairingSessionId || 0x00 || genesisHash || 0x00 || materialDigestHex))
+  ```
+  All values are UTF-8 text except the raw `claimSecret` key. The approving device shows the summary and signs the first admission only after this MAC verifies; otherwise it fails with `pairing_mac_invalid`. An admission request it already signed may be resumed without the MAC.
+
 ### 16.2 Same-Machine Handoff (`/e2ee/pairing` Local Socket, `version: 2`)
 
 Carried over the same-user local control socket (never through the server):
 - **`prepare` request**: `{ version: 2, type: "prepare", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), membershipId(32 hex), pairingSessionId(32 hex) }`. Drops `genesisRecordHex`.
 - **`prepare` response** (also used as `material` in `RemoteMachineStatus`): `{ ok: true, version: 2, type: "prepare", machineId, pairingSessionId(32 hex), deviceId(64 hex), possessionEvidenceHex(<= 32768 hex chars), credentialHash(64 hex), bindingSignature(192 hex), protection: "os-keystore" | "file" }`. The approving device extracts `KeyBundle` from `possessionEvidenceHex`, verifies both evidence signatures and `deviceId`, and computes `possessionDigest`.
+- **Other replies**: `prepare` may return `{ ok: true, type: "prepare-superseded", machineId, pairingSessionId(32 hex) }`; `activate` returns `{ ok: true, type: "activate" }`; a failure is `{ ok: false, error }`.
 - **`activate` request**: `{ version: 2, type: "activate", machineId, accountId, workspaceId, genesisHash(64 hex), approverDeviceId(64 hex), approverSigningPublicKey(194 hex), checkpointPosition(uint), checkpointHash(64 hex), pairingSessionId(32 hex), machineDeviceId(64 hex) }`.
 - **Anchor rule for `activate`'s checkpoint fields and relationship to remote machine pairing (§16.1):**
   - *Distinct transport paths:* Same-machine pairing (§16.2) uses the local socket (`prepare` → `activate`); remote machine pairing (§16.1) uses pasted `RemoteMachineOffer` commands and never sends a local `activate` request.
@@ -1012,7 +1058,7 @@ Canonical DAG-CBOR 7-tuple (max encoded bytes raised from `1 MiB` to `2 MiB` = `
 ```text
 PairingRequestV2 = [
   "lody-e2ee/pair-request/v2",
-  account,    // tstr (1..256)
+  account,    // tstr (1..256; see the length note below)
   lookupId,   // bstr(16)
   direction,  // tstr ("requester-shows" | "approver-shows")
   deviceName, // tstr (1..128)
@@ -1028,6 +1074,7 @@ PairingRequestRowV2 = [
 ```
 
 - Rows drop `signingPublicKey` and `encryptionPublicKey` because `possessionEvidence` already carries `KeyBundle` and `targetMembershipId` (treated as unconfirmed until admission verifies).
+- **Length unit of `account` and `deviceName`:** the TypeScript codec counts UTF-16 code units; the Rust codec counts UTF-8 bytes. *Known gap:* a non-ASCII `deviceName` of more than 128 UTF-8 bytes can pass the first and fail the second.
 - `requestTag` (`32 B`) = `HMAC-SHA256(requestKey, encodeDagCbor(PairingRequestV2))`.
 - `requestDigest` (`32 B`) = `SHA-256(encodeDagCbor(PairingRequestV2))`.
 
@@ -1131,9 +1178,10 @@ PairingApprovalRowV2 = [
   4. Decode outer `MachineSharingPlaintextV4` and inner `MachineSharingPolicyV4`.
   5. **Binding, signer, and version checks**:
      - `sameBinding(policy, binding)`: `workspaceId`, `genesisHash`, `machineId`, `ownerMembershipId`, and `generation` in `policy` MUST equal the receiver's verified ledger/binding values.
-     - `policy.signerDeviceId == opened.header.device` (inner signer MUST equal outer frame signer) AND `opened.author.memberInstance == policy.ownerMembershipId`.
+     - `policy.signerDeviceId == opened.header.signerDeviceId` (inner signer MUST equal outer frame signer) AND `opened.author.memberInstance == policy.ownerMembershipId`.
      - `policy.revision == expectedHead.revision`; if a local `previous` high-water pin exists, require `policy.revision >= previous.revision` and `(policy.revision == previous.revision) => (digest == previous.digest)`.
   6. **Composite trust-root check**: validate `signerKeyBundle` (§3.1), recompute `signerDeviceId = deviceId(signerKeyBundle)` (§3.2), require `signerDeviceId == policy.signerDeviceId`, verify `signerDeviceId` exists in verified `deviceHistory` as a `personal` device of `ownerMembershipId` (valid even after revocation), verify `owner` is active and not `guest`, and verify `compositeSignature` over `policyBytes` with `ctx = "lody-e2ee/machine-sharing/v4\0"`.
+- **Coverage:** the TypeScript code follows this verification order. The order does not describe the optional Rust daemon yet.
 
 ---
 
@@ -1143,7 +1191,7 @@ These formats (implemented in LodyAI/Lody#3795) move `rpc-secret` and session-sh
 
 ### 19.1 X-Wing Sealed Box (`@lody/e2ee-core/protocol`)
 
-Single-shot, anonymous-sender sealed box for arbitrary-length plaintext. X-Wing HPKE wrapping/unwrapping of the one-time 32-byte content key `K` runs in WebAssembly, while the payload ChaCha20-Poly1305 runs in JavaScript (`@noble/ciphers/chacha.js`); when working WebAssembly is unavailable, the entire v2 sealed box fails closed as `unavailable` (no pure-JavaScript fallback for X-Wing).
+Single-shot, anonymous-sender sealed box for arbitrary-length plaintext. X-Wing HPKE wrapping/unwrapping of the one-time 32-byte content key `K` runs in WebAssembly, while the payload ChaCha20-Poly1305 runs in JavaScript (`@noble/ciphers/chacha.js`); when working WebAssembly is unavailable, the entire v2 sealed box fails closed as `unavailable` (no pure-JavaScript fallback for X-Wing). This describes the TypeScript package; the Rust clients and the Rust CLI run both layers natively.
 - Recipient key: random `32 B` `seed` → `1,216 B` X-Wing `publicKey` (ML-KEM-768 `1,184 B` || X25519 `32 B`).
 - Wire layout (`1,184 B` fixed overhead):
   ```text
@@ -1178,16 +1226,19 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 - **`sealed` length limits** (`LodyAI/Lody#3795` at `818b51849`; v2 `sealed` is NOT constrained by the shared 16,384-char base64url validator):
   - **Default (`packages/shared/src/rpc-secret.ts`)**: `1,579..17,984` base64url chars (`16,384 + 1,600`).
   - **Automation encrypted responses (`packages/shared/src/automations/control.ts`)**: dedicated override raising the maximum to `67,136` base64url chars (`65,536 + 1,600`).
+  - **Sorbet control results (`packages/shared/src/local-machine-rpc.ts`)**: at most `525,888` (`524,288 + 1,600`).
+  - **Git host control (`packages/shared/src/git-host.ts`)**: requests at most `132,672` (`131,072 + 1,600`), results at most `4,195,904` (`4,194,304 + 1,600`).
+  - **Agent configuration control (`packages/shared/src/agent-config-control.ts`)**: at most `8,388,608` (8 MiB, with no added overhead).
 - **HPKE `info`**: `lody-machine-rpc-secret/v2\0` (UTF-8).
 - **AAD** (HPKE and payload AEAD): UTF-8 `rpc-secret-envelope-v2\0<keyId>\0<context>`, binding the version label, `keyId`, and the call site's context string.
 - **Negotiation and direction rules** (proposal §12):
-  - Machines advertise `rpcSecretV2: 1`. A client uses `rpc-secret` only toward a machine that advertises it and only with working WebAssembly; otherwise it fails with `rpc_secret_peer_unsupported` ("Update Lody on that machine") and sends nothing. `machine/acp-authenticate/start` and `machine/sorbet-control/prepare` MUST send `rpcSecretVersion: 2`; a machine refuses either without it with the same error.
+  - Machines advertise `rpcSecretV2: 1`. A client uses `rpc-secret` only toward a machine that advertises it and only with a working X-Wing implementation. Without that advertisement it fails with `rpc_secret_peer_unsupported` ("Update Lody on that machine"); a TypeScript client without WebAssembly fails with `e2ee_wasm_unavailable`. It sends nothing in either case. `machine/acp-authenticate/start` and `machine/sorbet-control/prepare` MUST send `rpcSecretVersion: 2`; a machine refuses either without it with `rpc_secret_peer_unsupported`.
   - Requests encrypt to the machine's issued public key; responses encrypt to the caller's `responseKey`; a business request is never retried under the other version.
   - Encrypted workspaces (`machine/acp-interaction`, `e2eeAcpInteraction: 2`) use the same format on both sides.
 
 ### 19.3 Session-Share Delivery v2
 
-- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), the only delivery key a share request carries. Version 1 (RSA-2048 OAEP) is retired: approvers refuse a request without the X-Wing key or without WebAssembly instead of falling back, and CLIs never open a v1 envelope, so the server cannot downgrade delivery. The hosted-issued automation and preview `responseKey` is an X-Wing key.
+- **Public key**: `2,432` lowercase hex chars (`1,216 B` X-Wing public key), the only delivery key a TypeScript CLI's share request carries. Version 1 (RSA-2048 OAEP) is retired: approvers refuse a request without the X-Wing key or without WebAssembly instead of falling back, and the TypeScript CLI never opens a v1 envelope, so the server cannot downgrade delivery to it. Approvers never seal v1. This paragraph does not describe the optional Rust daemon yet. The hosted-issued automation and preview `responseKey` is an X-Wing key.
 - **Envelope** (JSON):
   ```json
   {
@@ -1226,7 +1277,7 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 | `lody-e2ee/recovery-credential/v2\0` | A | Recovery R credential HKDF info (unchanged) |
 | `lody-content-hkdf/v1\0` | B | Content frame v1 HKDF-SHA-256 salt |
 | `lody-document-key/v1\0` | B | Document purpose (`1, 2, 3, 4, 10`) HKDF info prefix |
-| `lody-content-key/v1\0` | B | Non-document purpose (`5, 6, 7, 8, 9`) HKDF info prefix |
+| `lody-content-key/v1\0` | B | Non-document purpose (`5, 6, 7, 8, 9, 11`) HKDF info prefix |
 | `lody-content-aad/v1\0` | B | Unbound content frame v1 AEAD AAD prefix |
 | `lody-content-aad-bound/v1\0` | B | Bound content frame v1 AEAD AAD prefix |
 | `lody-content-signature/v1\0` | B | Unbound content frame v1 signature prefix |
@@ -1251,6 +1302,26 @@ JSON objects with unpadded base64url strings (`^[A-Za-z0-9_-]+$`):
 | `lody-e2ee/local-epoch-candidate/v1\0` | A | Bound inner plaintext prefix for `rotation-candidate` custody payload |
 | `lody-machine-rpc-secret/v2\0` | B | `rpc-secret` v2 X-Wing sealed-box HPKE `info` |
 | `lody-share-delivery/v2\0` | B | Session-share delivery v2 X-Wing sealed-box HPKE `info` |
+| `lody-notification/v1\0` | B | Notification frame `additionalData` prefix (§12.1) |
+| `lody-e2ee/remote-machine-claim-mac/v1\0` | B | Remote machine pairing claim MAC message prefix (§16.1) |
+| `lody-e2ee/member-join-request-mac/v1\0` | B | HMAC-SHA-256 message prefix binding a member key package to an invitation link's `#fragment` secret |
+| `lody-e2ee/member-join-request/v1\0` | B | SHA-256 prefix deriving a link invitation's `requestId` |
+| `lody-e2ee/member-join-request/email/v1\0` | B | SHA-256 prefix deriving an email invitation's `requestId` |
+| `lody-e2ee/safety-number/v1\0` | B | SHA-256 prefix of the displayed safety number |
+| `lody-e2ee/desktop-custody/v1\0` | A | Node custody sealed-blob header (§10.2) |
+| `lody-e2ee/local-device-credential/v1\0` | A | Node custody device-credential context (§10.2) |
+| `lody-e2ee/vault-v1/<purpose>\0` | A | Recovery vault key-derivation label ([recovery vault](recovery-vault.md)) |
+| `lody-e2ee/vault-v1/prf-input\0` | A | Recovery vault passkey PRF input |
+| `loro-streams-crdt-payload-protection/v2\0` | B | Streams SDK payload-protection binding (defined by the SDK, checked by the content codec) |
+
+The table lists the domains of exchanged and persisted formats. These labels also exist in the code:
+
+- **Identifier derivation** (SHA-256 prefixes, computed and compared only by the deriving side): `lody-e2ee/local-epoch-delivery/v0`, `lody-e2ee/local-distribution-task/v0:`, `lody-e2ee/account-pairing-session/v1\0`, `lody-e2ee/member-submit-receipt/v1\0`, `lody-e2ee/creation-installation/v1\0`, `lody-e2ee/recovery-personal-join/v1\0`, and, in the Rust client, `lody-e2ee/member-mailbox-id/v1\0` and `lody-e2ee/machine-mailbox-id/v1\0`.
+- **Platform key wrapping and self-checks:** `lody-e2ee/client-custody/key-probe/v1`, `lody-e2ee/client-custody/probe/v1\0`, `lody-e2ee/keystore-probe/v1\0`, `lody-e2ee/mobile-kek/v1\0`, `lody-mobile-custody/v1\0`, `lody-kek-scope/v1`, `lody/desktop-host/kek/v1`, `lody/desktop-host/daemon-cli-key/v1`, `lody-client/host-kek-wrap/v1\0`, `lody-e2ee/machine-subkek/v1\0`, `lody-e2ee/machine-kek-wrap/v1\0`, `lody-e2ee/custody-state/<name>/v1` and `lody/namespace-at-rest-key/v1\0`.
+- **JSON context labels** (first element of an AAD, context or hash-input array): `lody-encrypted-attachment-v1`, `lody-share-delivery-v2`, `lody-e2ee-acp-input-v1`, `lody-e2ee-acp-response-v1`, `lody-e2ee-agent-config-operation-v1`, `lody-e2ee-agent-config-outcome-v1`, `lody-e2ee-sorbet-secret-v2` (Rust CLI only), `lody-e2ee/client-credential-pin/v1\0`, and `lody-e2ee-recovery-file/v2` and `lody-e2ee-recovery-bundle-v1` for the password-encrypted recovery files of the iOS app and the Rust client; and the hash prefix `lody-session-share-access-v1:` of a session-share reader secret.
+- **Retired:** the v0 content domains remain only in the shared Rust library (§11), and `lody-e2ee-machine-offer-v1` only in the schema that reads old remote-pairing rows. This list does not name every retired label.
+
+The native iOS and Android apps also seal local caches and notification subkeys under their own local labels, which this registry does not list.
 
 ---
 
@@ -1277,8 +1348,8 @@ All 14 layout choices below are settled under owner delegation for the v1 pre-fr
 
 ## Evidence
 
-- Proposal: [post-quantum signatures and checkpointed ledger](../../.agents/notes/proposed/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
-- Cloud-machine registry (§4.8, Track 1 of the scoped cloud-machines proposal in PR #3807): `.agents/notes/proposed/architecture/2026-12-04-e2ee-scoped-cloud-machines.md`
+- Proposal: [post-quantum signatures and checkpointed ledger](../../.agents/notes/implemented/architecture/2026-12-03-e2ee-pq-signatures-and-checkpoints.md)
+- Cloud-machine registry (§4.8, Track 1 of the scoped cloud-machines proposal): PR #3807
 - Whitepaper and companion Specs: [whitepaper 0.21](whitepaper.md), [foundations](../e2ee-foundations.md), [control-plane availability](control-plane-availability.md), [recovery vault](recovery-vault.md), [client custody](client-custody.md), [checkpoint joins](snapshot-join.md), [machine sharing](machine-sharing.md), [Roost stream format](../roost-streams-format.md)
 - Inspected v0/pre-0.21 implementation: `packages/e2ee-core/src/internal/foundation/{cbor,bytes,content-format,execution-intent,device-credential-binding}.ts`, `packages/e2ee-core/src/internal/ledger/{records,policy,replay,snapshot-codec,machine-id}.ts`, `packages/e2ee-core/src/internal/keys/{envelope,staging,reports}.ts`, `packages/e2ee-core/src/internal/crypto/hpke.ts`, `packages/e2ee-core/src/internal/pairing/index.ts`, `packages/e2ee-core/src/internal/machine-sharing.ts`, `packages/e2ee-core/src/internal/recovery/{identity,vault,crypto}.ts`, `packages/e2ee-core/src/host/staging.ts`, `packages/e2ee-core/src/services/client-custody.ts`, `packages/e2ee-core/src/adapters/node-custody/index.ts`, `packages/e2ee-client/src/member.ts`, `packages/loro-streams-rpc/src/e2ee-wire.ts`, `packages/shared/src/{e2ee-execution-intent,e2ee-remote-pairing,e2ee-local-pairing}.ts`, `apps/cli/src/lib/e2ee/workspace-legacy.ts`
-- Validation status: draft specification only; not yet implemented or checked against independent vectors.
+- Validation status: draft specification; implemented in `packages/e2ee-core` and checked against the independent vectors in `packages/e2ee-core/test/`.

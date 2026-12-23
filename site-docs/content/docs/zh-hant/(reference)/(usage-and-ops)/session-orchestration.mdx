@@ -1,0 +1,80 @@
+---
+title: Agent 工作階段控制
+description: Lody 內建跨工作階段 MCP 編排工具參考：訊息投遞模式（queue / steer / interrupt）、父子層級與 standalone、settle 以及 16 跳委派深度上限。
+---
+
+# Agent 工作階段控制
+
+每個在 Lody 中執行的 Agent 都會自動獲得一組 **Lody 內建 MCP 工具**，用於建立、查詢、引導其他 Lody 工作階段並彙整它們的執行結果。
+
+<Callout type="info" title="我應該看哪一頁？">
+
+- 自己同時開多個並行任務 → [推薦工作流程](/zh-hant/docs/workflow)
+- 多 Agent 協作實戰（協調者、`@工作階段` 引用、跨機器角色配合） → [多 Agent 協作](/zh-hant/docs/agent-collaboration)
+- 把進行中的工作階段直接交給人類同事接管 → [工作階段交接](/zh-hant/docs/session-handoff)
+- Lody 內建跨工作階段 MCP 控制面參考（工具清單、投遞模式、父子層級與上限） → **本頁**
+
+</Callout>
+
+<Callout type="idea" title="這些 MCP 工具由 Agent 呼叫，無需人工手敲">
+你不需要在輸入框裡輸入 `lody_session_create` 或 `lody_session_chat`。只要用自然語言說明如何拆分任務（以及偏好的 Agent 角色、模型或推理檔位），協調 Agent 就會自動呼叫下方工具完成編排。
+</Callout>
+
+## 內建跨工作階段控制 MCP 工具
+
+| MCP 工具 | 用途 |
+| --- | --- |
+| `lody_session_create` | 在已授權的機器與專案上建立單個或批次子工作階段 / 獨立工作階段，支援指定 Agent 角色或明確模型、模式與設定項 |
+| `lody_session_create_options` | 建立工作階段前偵測目標機器與 Provider 可用的模式、模型和執行設定選項 |
+| `lody_session_chat` | 向既有工作階段傳送單條或批次訊息，支援 `queue`、`steer` 與 `interrupt` 三種投遞模式 |
+| `lody_session_history` | 讀取其他可存取工作階段的有界可見對話紀錄 |
+| `lody_session_list` | 依關鍵字、機器、Provider、角色、封存狀態或發起者篩選工作區工作階段 |
+| `lody_session_status_many` | 一次呼叫批次檢查多個工作階段的目前執行狀態 |
+| `lody_session_manage` | 管理工作階段中繼資料與關係：重新命名、封存、`set_parent`、`settle` 以及目前工作階段 PR 操作 |
+| `lody_session_queue` | 檢視或管理目標工作階段中等待處理的排隊訊息 |
+| `lody_session_cancel` | 取消目標工作階段中正在執行的輪次 |
+| `lody_operation` | 追蹤並等待批次跨工作階段操作與委派回執（也可在終端機用 [`lody operation list`](/zh-hant/docs/cli-automation#lody-operation) 檢視） |
+
+此外，Agent 還可透過唯讀工具 `lody_catalog`（查詢 `machines`、`projects`、`agent_configs`、`agent_roles`、`mcp_servers`）發現工作區資源，並透過 `lody_help` 按需檢視各工具的完整參數說明。
+
+## 訊息投遞模式（`lody_session_chat`）
+
+當一個 Agent 向另一個正在忙碌的工作階段發訊息時，`deliveryMode` 決定投遞行為：
+
+| 模式 | 目標工作階段忙碌時的行為 | 確認與排序說明 |
+| --- | --- | --- |
+| **`queue`**（預設） | 追加到目標工作階段的排隊佇列，待目前輪次結束後依序執行 | 回傳 `queued`，不附帶停止確認；嚴格保持佇列先後順序 |
+| **`steer`** | 請求執行中的 Agent 在目前輪次中途調整方向 | 若目標 Provider 支援引導則併入目前輪次；不支援或參數不同時回退到 `queue` |
+| **`interrupt`** | 先將訊息排入佇列，再請求僅停止觀測到的那一輪（需要具備停止該工作階段的權限） | 回傳 `interrupt_requested`（舊輪次可能仍在收尾）；佇列中更早的訊息仍排在新訊息之前 |
+
+## 父子層級、`standalone: true` 與 `settle`
+
+Lody 用父子折疊結構管理編排出的子任務，避免側邊欄被大量未讀紅點淹沒：
+
+- **子工作階段正常完成保持安靜**：委派出的子工作階段會把完成回執靜默回傳給協調 Agent，**不會**為你點亮未讀紅點；只有權限核准或執行失敗才會立即提醒你。
+- **獨立發起的任務（`standalone: true`）**：以 `standalone: true` 建立的工作階段以「發後即忘」方式執行，不掛在父工作階段回執鏈下，完成後會正常點亮未讀提示。
+- **彈性調整父子歸屬（`set_parent`）**：你（透過側欄 `⋯` 選單、工作階段頂欄選單或資訊列關係面板）和 Agent（`lody_session_manage` → `set_parent`）都可以將獨立工作階段掛到父工作階段下、遷移到另一個父工作階段或拆分為獨立工作階段，同時完整保留建立來源紀錄。
+- **折疊狀態彙整與 `settle`**：收起父工作階段列時，隱藏子工作階段的關注狀態（等待核准、執行中、失敗、未讀）會自動向上彙整到父列指示器。子工作階段完成後，你或協調 Agent 可以將其標記為 **`settle`（已結算）** 或封存，從待關注清單中收起。
+
+## 安全邊界與 16 跳委派限制
+
+- **16 跳委派鏈上限**：每次委派觸發的輪次消耗 1 跳，整條鏈最多 **16 跳**。從第 **8 跳** 起，Lody 會在操作快照中附帶剩餘預算提醒；到達第 **16 跳** 的輪次仍可讀取已回傳的結果並向你回報，但不能再新建工作階段或繼續傳送跨工作階段訊息——你發出的下一條人工訊息會開啟全新的計數鏈。
+- **資料邊界**：Agent 只能檢查其權限範圍內的 Lody 工作階段紀錄與工作區目錄，不會越權存取外部資料。
+- **非無限背景排程器**：委派等待受逾時約束；若子工作階段在逾時後才完成，結果仍會保留在該子工作階段中。需要定時重複執行或等待外部條件時，請使用 [排程任務](/zh-hant/docs/scheduled-tasks) 與 [自動化](/zh-hant/docs/automations)。
+
+## 下一步
+
+<Cards>
+  <Card href="/zh-hant/docs/agent-collaboration" title="多 Agent 協作">
+    檢視協調者分派、跨儲存庫排查與審查修復循環等實用編排案例。
+  </Card>
+  <Card href="/zh-hant/docs/agent-roles" title="Agent 角色">
+    預設機器、Provider、模型與提示詞，方便協調 Agent 精準委派。
+  </Card>
+  <Card href="/zh-hant/docs/automations" title="自動化">
+    設定 JavaScript 條件等待、長指令監控與 Auto Delivery 自動交付。
+  </Card>
+  <Card href="/zh-hant/docs/mcp" title="MCP 伺服器">
+    在內建工具之外接入 15 個官方整合與自訂 MCP 伺服器。
+  </Card>
+</Cards>

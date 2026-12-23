@@ -940,6 +940,13 @@ describe('session MCP input schemas', () => {
           expect.objectContaining({
             type: 'object',
             properties: expect.objectContaining({
+              kind: expect.objectContaining({ const: 'gitlab', type: 'string' }),
+              repo: expect.objectContaining({ type: 'string' }),
+            }),
+          }),
+          expect.objectContaining({
+            type: 'object',
+            properties: expect.objectContaining({
               kind: expect.objectContaining({ const: 'local', type: 'string' }),
               projectId: expect.objectContaining({ type: 'string' }),
             }),
@@ -1380,6 +1387,70 @@ describe('session MCP input schemas', () => {
       undefined
     ).input;
     expect(botPlainDispatch.useCurrentSessionAsParent).toBe(false);
+  });
+
+  it('inherits GitLab workContext for Role creates and maps explicit GitLab workContext into CLI options', () => {
+    const frozenInputConfig = {} as SessionTurnInputConfig;
+    const input = {
+      operationId: 'role-review-gitlab-1',
+      prompt: 'Review this MR.',
+      agentRoleId: 'reviewer',
+    } as const;
+    const requester = {
+      machineId: 'current-machine',
+      project: {
+        kind: 'gitlab' as const,
+        remoteRepo: {
+          provider: 'gitlab' as const,
+          baseUrl: 'https://git.corp.internal/gitlab',
+          repoPath: 'platform/sub/api',
+        },
+        branch: 'release/1.2',
+      },
+    };
+
+    const inherited = resolveMcpSessionCreate(
+      input,
+      { chainDepth: 0, frozenInputConfig },
+      requester,
+      agentRole()
+    ).input;
+    expect(inherited.workContext).toEqual({
+      kind: 'gitlab',
+      repo: 'platform/sub/api',
+      baseUrl: 'https://git.corp.internal/gitlab',
+      branch: 'release/1.2',
+    });
+    expect(inherited).not.toHaveProperty('useCurrentSessionAsParent');
+    expect(
+      SessionCreateToolInputSchema.safeParse({
+        operationId: 'gitlab-roundtrip',
+        prompt: 'Review this MR.',
+        workContext: inherited.workContext,
+      }).success
+    ).toBe(true);
+    expect(
+      buildMcpCreateOptions(inherited, {
+        sessionId: 'current-session',
+        machineId: 'current-machine',
+      })
+    ).toMatchObject({
+      gitlabRepo: 'platform/sub/api',
+      gitlabBaseUrl: 'https://git.corp.internal/gitlab',
+      branch: 'release/1.2',
+      machine: 'remote-machine',
+    });
+
+    const withoutBaseUrl = buildMcpCreateOptions(
+      {
+        operationId: 'gitlab-default-host',
+        prompt: 'Inspect repo',
+        workContext: { kind: 'gitlab', repo: 'group/repo' },
+      },
+      { sessionId: 'current-session', machineId: 'current-machine' }
+    );
+    expect(withoutBaseUrl.gitlabRepo).toBe('group/repo');
+    expect(withoutBaseUrl).not.toHaveProperty('gitlabBaseUrl');
   });
 
   it('requires only that the Role id exists in the workspace catalog', () => {

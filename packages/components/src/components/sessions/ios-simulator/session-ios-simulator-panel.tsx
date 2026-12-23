@@ -1314,7 +1314,15 @@ function PanelController(p: PanelProps) {
         sessionId: isAndroid ? `android:${scopedSessionId}` : scopedSessionId,
       }
     : null;
-  const cacheKey = `${platform}:${user?.id ?? ''}:${runtime?.workspaceId ?? ''}:${scopedSessionId}:${session.machineId}`;
+  const cacheScope: cache.DevicePreviewCacheScope = {
+    platform,
+    userId: user?.id ?? '',
+    workspaceId: runtime?.workspaceId ?? null,
+    sessionId: session.id,
+    ...(instanceId ? { instanceId } : {}),
+    machineId: session.machineId,
+  };
+  const cacheKey = cache.buildDevicePreviewCacheKey(cacheScope);
   const defaultQuality: shared.AndroidEmulatorQuality = isLocal ? 'clear' : 'balanced';
 
   const [initial] = useState(() => cache.readDevicePreviewSnapshot<Partial<PanelState>>(cacheKey));
@@ -1464,16 +1472,20 @@ function PanelController(p: PanelProps) {
 
   useEffect(() => {
     const { catalog, status, viewerState, viewerDiagnostics, chosenUdid, turns, viewMode } = st;
-    cache.rememberDevicePreviewSnapshot(cacheKey, {
-      catalog,
-      status,
-      viewerState,
-      viewerDiagnostics,
-      chosenUdid,
-      turns,
-      viewMode,
-    });
-  }, [cacheKey, st]);
+    cache.rememberDevicePreviewSnapshot(
+      cacheKey,
+      {
+        catalog,
+        status,
+        viewerState,
+        viewerDiagnostics,
+        chosenUdid,
+        turns,
+        viewMode,
+      },
+      cacheScope
+    );
+  }, [cacheKey, cacheScope.instanceId, cacheScope.machineId, cacheScope.platform, cacheScope.sessionId, cacheScope.userId, cacheScope.workspaceId, st]);
 
   const devices = st.catalog.phase === 'ready' ? st.catalog.devices : [];
   const selectedUdid = M.resolveIosSimulatorSelection(devices, {

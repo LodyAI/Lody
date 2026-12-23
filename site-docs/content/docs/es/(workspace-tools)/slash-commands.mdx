@@ -1,0 +1,96 @@
+---
+title: "Centro de comandos /"
+description: "Usa el Centro de comandos / de escritorio para ajustar la configuración de ejecución a mitad de frase, lanzar acciones de conversación en inglés, chino o pinyin, insertar Prompts guardados e invocar comandos ACP del agente."
+---
+
+# Centro de comandos `/`
+
+Escribe `/` —o `、` en teclados chinos— en el compositor para abrir el **Centro de comandos `/` (Slash Command Hub)** unificado de Lody. Desde un solo menú pensado para el teclado puedes cambiar modelos y Roles de agente a mitad de frase, ejecutar cualquier acción del menú `⋯` de la conversación, insertar Prompts guardados del espacio de trabajo e invocar comandos ACP ofrecidos por el agente.
+
+<SlashCommandsPreview locale="es" />
+
+## Cómo abrirlo
+
+- **En el compositor:** Escribe `/` o `、` al principio de una línea o después de un espacio.
+- **En cualquier parte de la sesión:** Pulsa `/` mientras el foco esté fuera de un campo editable para enfocar el compositor y abrir el centro de comandos de inmediato.
+- **Navegar y confirmar:** Usa `↑` / `↓` para resaltar una entrada, `Enter` para aplicarla o abrir un ámbito y `Escape` para cerrar.
+
+## Los cuatro pilares
+
+El centro reúne 21 ámbitos integrados, cualquier control dinámico ACP `config:<id>` anunciado por el entorno activo, accesos directos de raíz (**Adjuntar**, **Plan**, **Fast**, **Programar**) y búsqueda en vivo desde la raíz `/`.
+
+### 1. Controles de configuración de ejecución
+
+Ajusta cómo se ejecutará el siguiente turno sin tocar el ratón:
+
+| Ámbito | Qué controla |
+| --- | --- |
+| `/model` | Cambia el modelo activo (p. ej., `/model:opus`) |
+| `/role` | Aplica un preajuste de [Rol de agente](/es/docs/agent-roles) o menciónalo con `@` |
+| `/agent` | Cambia el Proveedor de IA / configuración de agente de la sesión |
+| `/reasoning` | Cambia el esfuerzo de razonamiento o pensamiento |
+| `/permission` | Cambia el modo de permisos de la sesión |
+| `/mcp` | Habilita o deshabilita [servidores MCP](/es/docs/mcp) para la sesión |
+| `/usage` | Inspecciona la cuota de suscripción actual y el estado de uso |
+| `/machine` | Cambia la [Máquina](/es/docs/machines) de destino |
+| `/project` | Selecciona o cambia el proyecto o repositorio vinculado |
+| `/branch` | Selecciona o cambia la rama de la sesión |
+| `config:<id>` | Opciones dinámicas de configuración ACP anunciadas por el entorno activo |
+
+En la raíz `/`, también tienes alternadores directos de un solo paso para **Adjuntar (Attach)** (añadir archivos o imágenes), **Plan** (alternar modo Plan), **Fast** (alternar modo Fast cuando es compatible) y **Programar (Schedule)** ([programar este mensaje](/es/docs/scheduled-tasks)).
+
+<Callout type="idea" title="Trucos avanzados de teclado">
+- **Sintaxis con dos puntos a mitad de frase:** Escribe `/model:opus` o `/role:reviewer` en cualquier lugar tras un espacio: Lody aplica el ajuste y elimina limpiamente el token de tu prompt.
+- **Encadenar varios cambios (`⇧Enter`):** Pulsa `Shift+Enter` en una selección para aplicarla y volver directo a la raíz `/` para el siguiente ajuste.
+- **Mencionar en lugar de cambiar (`⌥Enter`):** Resalta un Rol de agente en `/role` y pulsa `Alt/Option+Enter` para insertar una `@mención` en lugar de cambiar el rol activo de la sesión.
+- **Selección múltiple de servidores MCP (`⌘Enter`):** Dentro de `/mcp`, activa o desactiva servidores y pulsa `Cmd/Ctrl+Enter` para confirmar.
+- **Deshacer el último cambio de configuración (`⌘Z`):** Pulsa `Cmd/Ctrl+Z` justo después de una modificación del centro para revertir el cambio previo de configuración de ejecución.
+</Callout>
+
+### 2. Todas las acciones de conversación `⋯`
+
+Cada acción del menú `⋯` de la sesión se puede buscar directamente desde la raíz `/`, o dentro de los ámbitos `/session-actions`, `/status`, `/snooze`, `/fork`, `/automation`, `/share`, `/copy` y `/open`.
+
+La búsqueda funciona en **inglés, chino y pinyin**:
+
+| Acción | Ejemplos de consulta |
+| --- | --- |
+| Marcar como resuelta | `settle`, `wancheng`, `完成` |
+| Posponer para más tarde | `snooze`, `shaohou`, `稍后` |
+| Bifurcar sesión | `fork`, `fencha`, `分叉` |
+| Alternar Auto Delivery | `auto-delivery`, `zidongjiaofu`, `自动交付` |
+| Compartir, copiar, abrir, archivar, fijar | `share`, `copy`, `open`, `archive`, `pin` |
+
+### 3. Atajos de prompt (Prompt Shortcuts)
+
+<SettingsSpotlightPreview locale="es" target="prompts" />
+
+Los [Atajos de prompt](/es/docs/prompt-shortcuts) (`/prompts`) son plantillas de prompts reutilizables del espacio de trabajo gestionadas en **Configuración → Prompts**. Al seleccionar uno, expande su cuerpo editable y sus [`@menciones`, `$skills` y `#issues`](/es/docs/mention) incrustadas en el editor, filtrados automáticamente por alcance de proyecto, máquina y agente.
+
+### 4. Comandos ACP del agente
+
+Cuando el compositor está vacío, `/commands` (y la búsqueda desde la raíz `/`) incluye los comandos slash anunciados por el Proveedor de IA activo mediante ACP —por ejemplo `/review`, `/compact` o `/undo`, según el entorno y la versión instalada.
+
+Dado que los comandos del agente se almacenan en caché por Proveedor de IA en cada máquina, actualiza la lista tras actualizar una CLI o cambiar su entorno:
+
+- **En Lody:** Abre **Configuración → Proveedores de IA**, localiza el proveedor y haz clic en actualizar.
+- **Desde la CLI:** Ejecuta `lody agent-config refresh-capabilities <idOrName>` en la máquina propietaria.
+
+Consulta [Proveedores de IA](/es/docs/ai-providers) y [CLI: Agentes, MCP, Today y Automatizaciones](/es/docs/cli-automation) para más detalles.
+
+## Siguiente paso
+
+<Cards>
+  <Card href="/es/docs/prompt-shortcuts" title="Atajos de prompt">
+    Crea plantillas `/comando` con alcance de proyecto/máquina/agente y menciones integradas.
+  </Card>
+  <Card href="/es/docs/mention" title="Menciones (@ y $)">
+    Referencia archivos, sesiones, Roles de agente, Issues, PRs y Skills en línea.
+  </Card>
+  <Card href="/es/docs/keyboard-shortcuts" title="Atajos de teclado">
+    Explora la Paleta de comandos completa, navegación entre sesiones y atajos globales.
+  </Card>
+  <Card href="/es/docs/agent-roles" title="Roles de agente">
+    Crea preajustes reutilizables que puedes aplicar con /role o delegar con @role.
+  </Card>
+</Cards>

@@ -21,7 +21,6 @@ import {
 } from './sparkle-packaging.mjs'
 import {
   assertPackagedAppServerBinary,
-  isAppServerPackagingRequired,
   resolveBuilderReleaseChannel
 } from './app-server-packaging.mjs'
 import {
@@ -41,8 +40,7 @@ export function prepareAndVerifyPackagedRustCli({
   hostPlatform = process.platform,
   env = process.env,
   fsImpl = fs,
-  spawn = spawnSync,
-  warn
+  spawn = spawnSync
 }) {
   const rustCheck = assertPackagedRustCliBinary({
     packedCliDir,
@@ -52,8 +50,7 @@ export function prepareAndVerifyPackagedRustCli({
     required: isRustCliPackagingRequired(env),
     hostPlatform,
     fsImpl,
-    spawn,
-    warn
+    spawn
   })
   if (rustCheck.present) {
     console.log(`[rust-cli] verified packaged binary at ${rustCheck.binaryPath}`)
@@ -101,7 +98,6 @@ export function prepareAndVerifyPackagedAppServer({
     platform,
     arch: archName,
     channel,
-    required: isAppServerPackagingRequired(env),
     hostPlatform,
     fsImpl,
     spawn
@@ -121,10 +117,6 @@ export function prepareAndVerifyPackagedAppServer({
         `[app-server] codesigned macOS binary with hardened runtime (identity=${signInfo.identity})`
       )
     }
-  } else if (appServerCheck.shipped) {
-    console.log(
-      `[app-server] skipped lody-app-server verification for ${platform}-${archName} (not staged and LODY_REQUIRE_APP_SERVER is not set)`
-    )
   }
   return appServerCheck
 }
@@ -774,6 +766,7 @@ function assertPackagedSorbetRuntime(packedSorbetDir, { platform, arch }) {
     path.join('dist', 'acp-service.js'),
     path.join('dist', 'build-id'),
     path.join('dist', 'filesystem-worker.js'),
+    path.join('dist', 'image-worker.js'),
     path.join('dist', 'isolate-worker.mjs'),
     path.join('dist', 'plugin', 'codemode.js'),
     path.join('dist', 'plugin', 'runtime.js'),

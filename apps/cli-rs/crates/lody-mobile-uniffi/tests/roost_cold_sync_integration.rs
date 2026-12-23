@@ -33,13 +33,14 @@ use lody_core::{
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_projection::{
-    CheckTurnQuotaResult, CreateSessionResult, QuotaReason, SendTurnResult,
+    CheckTurnQuotaResult, CreateSessionRejectReason, CreateSessionResult, QuotaReason,
+    RetryPendingInputResult, RetryPendingInputState, SendTurnResult,
 };
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
     SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::repo_meta::set_doc_meta_field;
+use loro_repo_client::loro_repo_types::repo_meta::{mark_doc_deleted, set_doc_meta_field};
 use loro_repo_client::loro_repo_types::{
     ClientRequest, DocNodeKind, DocRootContainerKind, DocSchema, FlockKey, FlockOp, RoomKey,
     RoostBatchWrite, RoostQuery, WirePatch, WirePatternSeg, WireValue,
@@ -1643,13 +1644,14 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
         );
 
         // (d) Under `:meta` HTTP 403 (`SimFault::Forbidden`), BOTH `createSession(preferRoost: true)`
-        //     and `createTab` on a Roost parent MUST fail closed with `Forbidden` without writing `:meta`.
+        //     and `createTab` on a Roost parent MUST fail closed with structured
+        //     `CreateSessionResult::Rejected { reason: None }` without writing `:meta` (zero pre-`:meta` HardErr).
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
             .await;
         let sid_403 = SessionId("11111111-1111-4111-8111-111111111106".to_string());
-        let err_403 = rt_b
-            .runtime_call(
+        let res_403: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
                 Some(&ws),
                 "createSession",
                 json!({
@@ -1661,13 +1663,17 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
                 }),
             )
             .await
-            .expect_err("createSession(preferRoost: true) must fail closed on :meta 403");
-        assert_eq!(err_403.kind, PortErrorKind::Forbidden);
+            .expect(
+                "createSession(preferRoost: true) must return structured Rejected on :meta 403",
+            ),
+        )
+        .expect("decode createSession 403");
+        assert_eq!(res_403, CreateSessionResult::Rejected { reason: None });
         assert!(read_session_meta_fields(&ns_b, &sid_403).await.is_empty());
 
         let sid_tab_403 = SessionId("11111111-1111-4111-8111-111111111107".to_string());
-        let tab_err_403 = rt_b
-            .runtime_call(
+        let tab_res_403: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
                 Some(&ws),
                 "createTab",
                 json!({
@@ -1678,8 +1684,10 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
                 }),
             )
             .await
-            .expect_err("createTab on Roost parent must fail closed on :meta 403");
-        assert_eq!(tab_err_403.kind, PortErrorKind::Forbidden);
+            .expect("createTab on Roost parent must return structured Rejected on :meta 403"),
+        )
+        .expect("decode createTab 403");
+        assert_eq!(tab_res_403, CreateSessionResult::Rejected { reason: None });
         assert!(
             read_session_meta_fields(&ns_b, &sid_tab_403)
                 .await
@@ -1687,13 +1695,15 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
         );
 
         // (e) Under `:meta` HTTP 503 (`SimFault::Retryable`), BOTH `createSession(preferRoost: true)`
-        //     and `createTab(preferRoost: true)` MUST fail closed with `Unavailable` without writing `:meta`.
+        //     and `createTab(preferRoost: true)` MUST fail closed with retryable
+        //     `CreateSessionResult::Rejected { reason: Some(MetadataNotReady) }` without writing `:meta`
+        //     (so iOS `OutboxDispatcher.swift` retries cleanly instead of deadlocking in `unknown`).
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
             .await;
         let sid_503 = SessionId("11111111-1111-4111-8111-111111111108".to_string());
-        let err_503 = rt_b
-            .runtime_call(
+        let res_503: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
                 Some(&ws),
                 "createSession",
                 json!({
@@ -1705,13 +1715,20 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
                 }),
             )
             .await
-            .expect_err("createSession(preferRoost: true) must fail closed on :meta 503");
-        assert_eq!(err_503.kind, PortErrorKind::Unavailable);
+            .expect("createSession(preferRoost: true) returns retryable Rejected on :meta 503"),
+        )
+        .expect("decode createSession 503");
+        assert_eq!(
+            res_503,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MetadataNotReady),
+            }
+        );
         assert!(read_session_meta_fields(&ns_b, &sid_503).await.is_empty());
 
         let sid_tab_503 = SessionId("11111111-1111-4111-8111-111111111109".to_string());
-        let tab_err_503 = rt_b
-            .runtime_call(
+        let tab_res_503: CreateSessionResult = serde_json::from_value(
+            rt_b.runtime_call(
                 Some(&ws),
                 "createTab",
                 json!({
@@ -1723,8 +1740,15 @@ fn warm_client_create_session_and_tab_strictly_pull_meta_on_downgrade_deletion_a
                 }),
             )
             .await
-            .expect_err("createTab(preferRoost: true) must fail closed on :meta 503");
-        assert_eq!(tab_err_503.kind, PortErrorKind::Unavailable);
+            .expect("createTab(preferRoost: true) returns retryable Rejected on :meta 503"),
+        )
+        .expect("decode createTab 503");
+        assert_eq!(
+            tab_res_503,
+            CreateSessionResult::Rejected {
+                reason: Some(CreateSessionRejectReason::MetadataNotReady),
+            }
+        );
         assert!(
             read_session_meta_fields(&ns_b, &sid_tab_503)
                 .await
@@ -1973,5 +1997,587 @@ fn soft_deleted_machine_tombstone_blocks_roost_writes_and_session_creation() {
         drop(eng_a);
         drop(std::fs::remove_dir_all(&dir_b));
         drop(std::fs::remove_dir_all(&dir_a));
+    });
+}
+
+/// Regression for PR #4870 warm-session `:meta` freshness & `steerTurnStatuses` in `retryPendingInput`:
+/// 1. Warm Loro session on Engine B (stale local `:meta`): Engine A consumes `mq` and sets
+///    `lastHandledUserMsgId` / `steerTurnStatuses["u-steer-done"] = "handled"` in remote `:meta`;
+///    Engine B `retryPendingInput` pulls fresh `:meta` and returns `Settled` (never false `NotSaved`).
+/// 2. Warm Roost session on Engine B (stale local `:meta`): Engine A sets `isArchived = true` in
+///    remote `:meta`; Engine B `retryPendingInput` reloads `:meta` after pull and rejects with
+///    `Conflict("session_not_ready")`.
+#[test]
+fn warm_session_retry_pending_input_pulls_fresh_meta_for_roost_retirement_and_archive() {
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("warm-retry-meta-a");
+        let dir_b = make_temp_dir("warm-retry-meta-b");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-warm-retry-meta".to_string());
+        let sid_retire = SessionId("33333333-3333-4333-8333-333333333301".to_string());
+        let sid_roost = SessionId("33333333-3333-4333-8333-333333333302".to_string());
+
+        let sid_deleted = SessionId("33333333-3333-4333-8333-333333333303".to_string());
+        let sid_loro = SessionId("33333333-3333-4333-8333-333333333304".to_string());
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new([0x93u8; 32]));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new([0x94u8; 32]));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+
+        let (eng_a, client_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, client_b, rt_b) = start_runtime(
+            &dir_b,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+        )
+        .await;
+        attach_workspace(&rt_a, &ws).await;
+        attach_workspace(&rt_b, &ws).await;
+
+        let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+        let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+        let v5_caps = json!({ "sessionHistory": 5 });
+        seed_machine(&ns_a, &ws, "m-warm", v5_caps, None).await;
+        seed_session_meta(&ns_a, &sid_retire, "m-warm", true).await;
+        seed_session_meta(&ns_a, &sid_roost, "m-warm", true).await;
+        seed_session_meta(&ns_a, &sid_deleted, "m-warm", true).await;
+        seed_session_meta(&ns_a, &sid_loro, "m-warm", false).await;
+        let _ = ns_a.sync_all(None).await.expect("a push initial");
+
+        // Warm Engine B with local `:meta` before Engine A applies remote transitions.
+        let _ = ns_b
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), true)
+            .await
+            .expect("b pull initial meta");
+
+        // Engine A remotely retires `u-roost-mq-done` & `u-roost-steer-done`, and archives `sid_roost`.
+        ns_a.meta()
+            .batch(
+                vec![
+                    mark_doc_deleted(session_doc_id(&sid_deleted)),
+                    mark_doc_deleted(session_doc_id(&sid_loro)),
+                    set_doc_meta_field(
+                        format!("session-{}", sid_retire.0),
+                        "lastHandledUserMsgId",
+                        wire_val(&json!("u-roost-mq-done")),
+                    ),
+                    set_doc_meta_field(
+                        format!("session-{}", sid_retire.0),
+                        "steerTurnStatuses",
+                        wire_val(&json!({ "u-roost-steer-done": "handled" })),
+                    ),
+                    set_doc_meta_field(
+                        format!("session-{}", sid_roost.0),
+                        "isArchived",
+                        wire_val(&json!(true)),
+                    ),
+                ],
+                None,
+            )
+            .await
+            .expect("a mutate remote meta");
+        let _ = ns_a
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await
+            .expect("a push updated meta");
+
+        // 1. Warm Roost session on Engine B MUST pull fresh `:meta` and return `Settled` (not `NotSaved`).
+        for tid in ["u-roost-mq-done", "u-roost-steer-done"] {
+            let res: RetryPendingInputResult = serde_json::from_value(
+                rt_b.runtime_call(
+                    Some(&ws),
+                    "retryPendingInput",
+                    json!({ "sessionId": sid_retire.0, "inputId": tid }),
+                )
+                .await
+                .expect("warm roost retry"),
+            )
+            .expect("decode warm roost retry");
+            assert_eq!(
+                res.state,
+                RetryPendingInputState::Settled,
+                "warm Roost retryPendingInput for {tid} must pull fresh :meta and return Settled"
+            );
+        }
+
+        // A live capability pull can reveal a session tombstone after a warm local read.
+        ns_a.meta()
+            .batch(vec![mark_doc_deleted(session_doc_id(&sid_retire))], None)
+            .await
+            .expect("delete on A");
+        ns_a.sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await
+            .expect("push deletion");
+        let deleted = rt_b
+            .runtime_call(
+                Some(&ws),
+                "controlTurn",
+                json!({
+                    "sessionId": sid_retire.0, "machineId": "m-warm", "action": "steer",
+                    "turnId": "asst-old", "messageId": "q-stale",
+                }),
+            )
+            .await
+            .expect_err("cannot steer a session deleted by the peer");
+        assert_eq!(deleted.kind, PortErrorKind::NotFound);
+
+        // A terminal result clears the pending input without dispatching it.
+        for sid in [&sid_roost, &sid_deleted] {
+            let result = rt_b
+                .runtime_call(
+                    Some(&ws),
+                    "retryPendingInput",
+                    json!({ "sessionId": sid.0, "inputId": "u-roost-arch" }),
+                )
+                .await
+                .expect("retired Roost session");
+            assert_eq!(result, json!({"state": "terminal"}));
+        }
+        // Neither a Loro tombstone nor a cache miss proves a deleted Roost session.
+        for id in [sid_loro.0.as_str(), "33333333-3333-4333-8333-333333333305"] {
+            let err = rt_b
+                .runtime_call(
+                    Some(&ws),
+                    "retryPendingInput",
+                    json!({ "sessionId": id, "inputId": "u-missing" }),
+                )
+                .await
+                .expect_err("unknown session");
+            assert_eq!(err.kind, PortErrorKind::NotFound);
+        }
+
+        drop(rt_b.stop().await);
+        drop(rt_a.stop().await);
+        drop(eng_b);
+        drop(eng_a);
+        drop(std::fs::remove_dir_all(&dir_b));
+        drop(std::fs::remove_dir_all(&dir_a));
+    });
+}
+
+#[derive(Clone, Copy)]
+enum ScriptedRpcMode {
+    RejectDispatch,
+    SteerApplied,
+}
+
+struct ScriptedRpcPort {
+    mode: ScriptedRpcMode,
+}
+
+#[async_trait]
+impl RemoteMachineRpcPort for ScriptedRpcPort {
+    async fn send_feature_rpc(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &MachineId,
+        _request_id: &str,
+        method: &str,
+        _params: Value,
+        _e2ee_intent: Option<String>,
+    ) -> PortResult<RemoteFeatureRpcReply> {
+        match (self.mode, method) {
+            (ScriptedRpcMode::RejectDispatch, "session/dispatch-turn") => Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "machine_offline",
+            )),
+            (ScriptedRpcMode::SteerApplied, "session/steer") => Ok(RemoteFeatureRpcReply {
+                result: json!({ "applied": true }),
+                responder_device_id: "dev-peer".to_string(),
+            }),
+            _ => Ok(RemoteFeatureRpcReply {
+                result: json!({ "ok": true, "accepted": true }),
+                responder_device_id: "dev-peer".to_string(),
+            }),
+        }
+    }
+}
+
+struct ScriptedHostBridge {
+    rpc: ScriptedRpcPort,
+}
+
+#[async_trait]
+impl ClientHostBridge for ScriptedHostBridge {
+    async fn current_auth_token(&self, _server_id: &ServerId) -> PortResult<Option<String>> {
+        Ok(Some("tok-auth-cold".to_string()))
+    }
+    fn remote_machine_rpc(&self) -> Option<&dyn RemoteMachineRpcPort> {
+        Some(&self.rpc)
+    }
+}
+
+async fn start_runtime_with_rpc(
+    dir: &std::path::Path,
+    streams_url: Option<String>,
+    streams_backend: Option<Arc<dyn StreamsBackend>>,
+    e2ee: Arc<PlaintextE2eeEngine>,
+    mode: ScriptedRpcMode,
+) -> (Arc<RepoEngine>, Arc<RepoClient>, Arc<LodyClientRuntime>) {
+    let engine = match streams_backend {
+        Some(backend) => RepoEngine::open_dir_with_streams_backend(dir, None, backend)
+            .expect("open real RepoEngine with SimStreamsCloud"),
+        None => RepoEngine::open_dir(dir).expect("open real RepoEngine"),
+    };
+    let client = engine.connect_in_process(ClientOptions::default());
+    let profile = test_profile(streams_url);
+    let runtime = Arc::new(LodyClientRuntime::new(
+        client.clone(),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(ScriptedHostBridge {
+            rpc: ScriptedRpcPort { mode },
+        }),
+        e2ee as Arc<dyn ClientE2eeEngine>,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    ));
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.to_path_buf(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start runtime");
+    (engine, client, runtime)
+}
+
+async fn read_supp_records(roost: &loro_repo_client::RoostHandle) -> Vec<Value> {
+    let wire = roost
+        .read(
+            RoostQuery::IndexScan {
+                table: "lody_mc_supp_v1".to_string(),
+                start_b64: Some(STANDARD.encode(b"supp:")),
+                end_b64: Some(STANDARD.encode(b"supp;")),
+                limit: 128,
+                reverse: false,
+            },
+            ReadMode::LocalOnly,
+        )
+        .await
+        .expect("scan lody_mc_supp_v1");
+    let val: Value = serde_json::to_value(WireValue(wire)).expect("encode supp scan");
+    let root = val.get("data").unwrap_or(&val);
+    let mut out = Vec::new();
+    if let Some(entries) = root
+        .get("entries")
+        .or_else(|| root.get("rows"))
+        .and_then(Value::as_array)
+    {
+        for row in entries {
+            if let Some(vb64) = row
+                .get("value_b64")
+                .or_else(|| row.get("value"))
+                .and_then(Value::as_str)
+                && let Ok(bytes) = STANDARD.decode(vb64)
+                && let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
+            {
+                out.push(parsed);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn p1_2_applied_roost_guide_steer_upload_failure_returns_unknown_and_recovers_visibility() {
+    shared_test_runtime().block_on(async {
+        let dir_a = make_temp_dir("p1-2-a");
+        let dir_b = make_temp_dir("p1-2-b");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-p1-2".to_string());
+        let sid_roost = SessionId("66666666-6666-4666-8666-666666666601".to_string());
+        let seed_a = [0x41u8; 32];
+        let seed_b = [0x42u8; 32];
+
+        let e2ee_a = Arc::new(PlaintextE2eeEngine::new(seed_a));
+        let e2ee_b = Arc::new(PlaintextE2eeEngine::new(seed_b));
+        e2ee_a.set_plaintext(&ws);
+        e2ee_b.set_plaintext(&ws);
+
+        let (eng_a, client_a, rt_a) = start_runtime(
+            &dir_a,
+            Some(ds_url.clone()),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_a),
+        )
+        .await;
+        let (eng_b, client_b, rt_b) = start_runtime_with_rpc(
+            &dir_b,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee_b),
+            ScriptedRpcMode::SteerApplied,
+        )
+        .await;
+        attach_workspace(&rt_a, &ws).await;
+        attach_workspace(&rt_b, &ws).await;
+
+        let ns_a = client_a.namespace(&ws.0, NamespaceConfig::default());
+        let ns_b = client_b.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine(&ns_a, &ws, "m-steer", json!({ "sessionHistory": 5 }), None).await;
+        seed_session_meta(&ns_a, &sid_roost, "m-steer", true).await;
+
+        // Seed active streaming assistant turn in Roost session so `guide=true` applies.
+        let roost_a = ns_a.roost(session_roost_id(&ws, &sid_roost));
+        let _ = seal_roost_turn(
+            &roost_a,
+            seed_a,
+            "message",
+            "a-active-roost",
+            "primary",
+            json!({
+                "id": "a-active-roost",
+                "role": "assistant",
+                "status": "streaming",
+                "timestamp": "2026-01-01T00:00:00.000Z",
+                "items": [{ "type": "text", "text": "thinking" }],
+            }),
+        )
+        .await;
+        let _ = ns_a.sync_all(None).await.expect("a push seeded session");
+
+        // Roost open foreground session: `session/steer` returns `{ applied: true }` while
+        // `:sh:` AppendBatch hits 503 -> MUST return `Unknown`, keep `supp:<T>` in `lody_mc_supp_v1`,
+        // then `retryPendingInput` drains upload, clears suppression, and makes the turn visible!
+        let mut rx_b = rt_b.subscribe_events().await.expect("subscribe b");
+        let _ = rt_b
+            .runtime_call(Some(&ws), "openSession", json!({ "sessionId": sid_roost.0 }))
+            .await
+            .expect("open roost session");
+        let _ = drain_latest_session_snapshot(&mut rx_b, &sid_roost.0);
+        let sh_pat = format!("%3Ash%3A{}", sid_roost.0);
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_pat, Some(SimFault::Retryable))
+            .await;
+        let steer_roost: SendTurnResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "sessionId": sid_roost.0,
+                    "id": "u-steer-roost",
+                    "text": "steer roost applied under 503",
+                    "guide": true,
+                }),
+            )
+            .await
+            .expect("roost guide sendTurn"),
+        )
+        .expect("decode steer_roost");
+        assert!(
+            matches!(steer_roost, SendTurnResult::Unknown { ref id, .. } if id == "u-steer-roost"),
+            "applied Roost guide steer with unconfirmed upload must return Unknown, got {steer_roost:?}"
+        );
+
+        let roost_b = ns_b.roost(session_roost_id(&ws, &sid_roost));
+        let supp_before = read_supp_records(&roost_b).await;
+        assert!(
+            supp_before
+                .iter()
+                .any(|r| r["business_id"].as_str() == Some("u-steer-roost")),
+            "unconfirmed Roost guide steer must retain suppression marker until retry drains upload; got {supp_before:?}"
+        );
+        let _ = drain_latest_session_snapshot(&mut rx_b, &sid_roost.0);
+
+        // Daemon marks `steerTurnStatuses["u-steer-roost"] = "processing"`, fault clears, retry drains!
+        ns_a.meta()
+            .batch(
+                vec![set_doc_meta_field(
+                    session_doc_id(&sid_roost),
+                    "steerTurnStatuses",
+                    wire_val(&json!({ "u-steer-roost": "processing" })),
+                )],
+                None,
+            )
+            .await
+            .expect("daemon marks roost steer processing");
+        let _ = ns_a
+            .sync_rooms(vec![RoomKey::meta()], Some("default"), false)
+            .await
+            .expect("push steerTurnStatuses");
+        cloud
+            .set_sticky_fault(SimOp::AppendBatch, &sh_pat, None)
+            .await;
+
+        let retry_roost: RetryPendingInputResult = serde_json::from_value(
+            rt_b.runtime_call(
+                Some(&ws),
+                "retryPendingInput",
+                json!({ "sessionId": sid_roost.0, "inputId": "u-steer-roost" }),
+            )
+            .await
+            .expect("retry roost steer"),
+        )
+        .expect("decode retry_roost");
+        assert_eq!(retry_roost.state, RetryPendingInputState::Accepted);
+
+        let supp_after = read_supp_records(&roost_b).await;
+        assert!(
+            !supp_after
+                .iter()
+                .any(|r| r["business_id"].as_str() == Some("u-steer-roost")),
+            "retryPendingInput must clear lody_mc_supp_v1 after upload confirms; got {supp_after:?}"
+        );
+        let live_snap = drain_latest_session_snapshot(&mut rx_b, &sid_roost.0)
+            .expect("retryPendingInput must emit refreshed live session snapshot");
+        let entry_ids: Vec<&str> = live_snap["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e["id"].as_str())
+            .collect();
+        assert!(
+            entry_ids.contains(&"u-steer-roost"),
+            "recovered applied guide turn must be visible in live session snapshot; got {entry_ids:?}"
+        );
+
+        drop(rt_b.stop().await);
+        drop(rt_a.stop().await);
+        drop(eng_b);
+        drop(eng_a);
+        drop(std::fs::remove_dir_all(&dir_b));
+        drop(std::fs::remove_dir_all(&dir_a));
+    });
+}
+
+#[test]
+fn p1_3_p1_4_p1_5_create_pre_meta_rpc_accepted_false_and_catalog_not_sent() {
+    shared_test_runtime().block_on(async {
+        let dir = make_temp_dir("p1-345");
+        let cloud = SimStreamsCloud::new();
+        let ds_url = "http://sim.test".to_string();
+        let ws = WorkspaceId("ws-p1-345".to_string());
+        let sid_roost = SessionId("77777777-7777-4777-8777-777777777701".to_string());
+
+        let e2ee = Arc::new(PlaintextE2eeEngine::new([0x51u8; 32]));
+        e2ee.set_plaintext(&ws);
+        let (eng, client, rt) = start_runtime_with_rpc(
+            &dir,
+            Some(ds_url),
+            Some(Arc::clone(&cloud) as Arc<dyn StreamsBackend>),
+            Arc::clone(&e2ee),
+            ScriptedRpcMode::RejectDispatch,
+        )
+        .await;
+        attach_workspace(&rt, &ws).await;
+
+        let ns = client.namespace(&ws.0, NamespaceConfig::default());
+        seed_machine(&ns, &ws, "m-345", json!({ "sessionHistory": 5 }), None).await;
+        seed_session_meta(&ns, &sid_roost, "m-345", true).await;
+        let _ = ns.sync_all(None).await.expect("push initial");
+
+        // P1-3: duplicate sessionId -> `Unknown { session: None }`, invalid UUID -> `Rejected { reason: None }`
+        //       (ZERO pre-`:meta` HardErr!).
+        let dup_res: CreateSessionResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "sessionId": sid_roost.0,
+                    "machineId": "m-345",
+                    "agentConfigId": "cfg-codex",
+                }),
+            )
+            .await
+            .expect("duplicate createSession must return Unknown"),
+        )
+        .expect("decode dup_res");
+        assert_eq!(dup_res, CreateSessionResult::Unknown { session: None });
+
+        let bad_uuid: CreateSessionResult = serde_json::from_value(
+            rt.runtime_call(
+                Some(&ws),
+                "createSession",
+                json!({
+                    "sessionId": "not-a-valid-uuid",
+                    "machineId": "m-345",
+                    "agentConfigId": "cfg-codex",
+                }),
+            )
+            .await
+            .expect("invalid UUID createSession must return Rejected"),
+        )
+        .expect("decode bad_uuid");
+        assert_eq!(bad_uuid, CreateSessionResult::Rejected { reason: None });
+
+        // P1-4: direct Roost and Roost replay under offline machine
+        //       MUST emit explicit `"rpcAccepted": false` (`Some(false)`, never omitted).
+        for (label, sid, tid) in [
+            ("roost-direct", &sid_roost, "u-rpc-false-roost"),
+            ("roost-replay", &sid_roost, "u-rpc-false-roost"),
+        ] {
+            let raw = rt
+                .runtime_call(
+                    Some(&ws),
+                    "sendTurn",
+                    json!({
+                        "sessionId": sid.0,
+                        "id": tid,
+                        "text": "offline machine rpcAccepted false check",
+                    }),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("[{label}] sendTurn failed: {e:?}"));
+            assert_eq!(
+                raw.get("rpcAccepted"),
+                Some(&json!(false)),
+                "[{label}] raw JSON must explicitly emit rpcAccepted=false; got {raw}"
+            );
+            let parsed: SendTurnResult = serde_json::from_value(raw).expect("decode SendTurnResult");
+            assert!(
+                matches!(
+                    parsed,
+                    SendTurnResult::Accepted {
+                        rpc_accepted: Some(false),
+                        ..
+                    }
+                ),
+                "[{label}] expected Accepted(rpc_accepted=Some(false)), got {parsed:?}"
+            );
+        }
+
+        // P1-5: missing `/shortcut:...` and `@role:...` catalog preflight failures MUST return
+        //       structured `SendTurnResult::NotSent` (not `HardErr(InvalidInput)`).
+        for (text, expected_reason, tid) in [
+            ("/shortcut:missing-sc run it", "shortcut_unavailable", "u-miss-sc"),
+            ("@role:missing-role review it", "role_unavailable", "u-miss-role"),
+        ] {
+            let res: SendTurnResult = serde_json::from_value(
+                rt.runtime_call(
+                    Some(&ws),
+                    "sendTurn",
+                    json!({
+                        "sessionId": sid_roost.0,
+                        "id": tid,
+                        "text": text,
+                    }),
+                )
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("catalog preflight [{expected_reason}] must return NotSent, got {e:?}")
+                }),
+            )
+            .expect("decode catalog NotSent");
+            assert!(
+                matches!(res, SendTurnResult::NotSent { ref reason, .. } if reason == expected_reason),
+                "expected NotSent({expected_reason}), got {res:?}"
+            );
+        }
+
+        drop(rt.stop().await);
+        drop(eng);
+        drop(std::fs::remove_dir_all(&dir));
     });
 }

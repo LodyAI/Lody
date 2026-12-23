@@ -2,7 +2,7 @@ import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { collectSitePaths, isSitemapPath } from './site-paths.mjs';
+import { collectSitePaths, isSitemapPath, localePrefix, SITE_LOCALES } from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -217,6 +217,36 @@ export function finalizePrerenderHtmlTree(clientRoot) {
   return files.length;
 }
 
+/** Retired docs slugs that were consolidated into canonical pages (301 across all 8 locales). */
+export const RETIRED_DOC_SLUG_REDIRECTS = [
+  ['quota', 'usage-and-quota'],
+  ['copy-md', 'session'],
+  ['session-search', 'session'],
+  ['session-tabs', 'session'],
+  ['image-input', 'file-attachments'],
+  ['image-output', 'file-attachments'],
+  ['diff-comments', 'diff-viewer'],
+  ['parallel-agents', 'workflow'],
+  ['encrypted-workspaces', 'team'],
+  ['encrypted-workspaces-ledger', 'team'],
+  ['encrypted-workspaces-security-code', 'team'],
+  ['cloud-machine', 'machines'],
+  ['lody-agent', 'ai-providers'],
+  ['cli-runtimes', 'ai-providers'],
+];
+
+export function retiredDocRedirects(locales = SITE_LOCALES) {
+  return locales
+    .flatMap((locale) => {
+      const prefix = localePrefix(locale);
+      return RETIRED_DOC_SLUG_REDIRECTS.flatMap(([from, to]) => [
+        `${prefix}/docs/${from} ${prefix}/docs/${to}/ 301\n`,
+        `${prefix}/docs/${from}.html ${prefix}/docs/${to}/ 301\n`,
+      ]);
+    })
+    .join('');
+}
+
 // Old search results still link to .html. Only redirect known public pages.
 export function legacyPageRedirects(paths) {
   return paths
@@ -230,7 +260,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const count = finalizePrerenderHtmlTree(clientRoot);
   writeFileSync(
     path.join(clientRoot, '_redirects'),
-    legacyPageRedirects(collectSitePaths(packageRoot))
+    legacyPageRedirects(collectSitePaths(packageRoot)) + retiredDocRedirects()
   );
   console.log(`Finalized modulepreload on ${count} prerendered HTML files`);
 }

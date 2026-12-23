@@ -72,10 +72,10 @@ import {
   ClipboardList,
   ListTodo,
   Github,
+  GitPullRequest,
   Link2,
   ListFilter,
   MessageSquareMore,
-  ArrowLeft,
   Plus,
   Search,
   Settings,
@@ -498,26 +498,7 @@ const shellStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /** The archive glyph, and the arrow that replaces it while hovered. */
   glyphFull: { width: '100%', height: '100%' },
-  archiveRest: {
-    display: {
-      default: 'block',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'none',
-      },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'none',
-    },
-  },
-  archiveBack: {
-    display: {
-      default: 'none',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'block',
-      },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'block',
-    },
-  },
   /** The desktop workspace row. */
   desktopIdentity: {
     display: 'flex',
@@ -589,7 +570,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey = 'home' | 'bot' | 'archive' | 'schedules' | 'today';
+export type LoroSidebarNavKey = 'home' | 'bot' | 'archive' | 'schedules' | 'today' | 'prs';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -864,6 +845,8 @@ export interface LoroSidebarProps {
   onSchedulesClicked?: () => void;
   /** Shows the Today entry (specs/today-outline.md). */
   onTodayClicked?: () => void;
+  /** Shows the Pull Requests overview entry. */
+  onPullRequestsClicked?: () => void;
   onSettingsClicked?: () => void;
   onSettingsIntent?: () => void;
   settingsIcon?: ReactNode;
@@ -1249,8 +1232,8 @@ export function NavButton({
   label,
   icon,
   onClick,
-  badge,
   action,
+  badge,
   shortcut,
 }: {
   active: boolean;
@@ -1258,14 +1241,14 @@ export function NavButton({
   label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
+  /** Unread/attention count badge rendered next to the label. */
+  badge?: number;
   /**
    * The row's command binding (registry syntax), shown as key caps at the row's
    * end while it is hovered or focused, so the resting sidebar stays quiet.
    * Follows the live binding, so a rebound key is what it teaches.
    */
   shortcut?: string | null;
-  /** Optional trailing count. Omitted (not zero-rendered) when there is nothing to report. */
-  badge?: number;
   /**
    * Trailing control (e.g. Tasks' quick-add `+`). A sibling of the row button,
    * never a child: a button inside a button is invalid markup, and the browser
@@ -1441,6 +1424,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onArchiveClicked,
   onSchedulesClicked,
   onTodayClicked,
+  onPullRequestsClicked,
   onSettingsClicked,
   onSettingsIntent,
   settingsIcon,
@@ -1478,6 +1462,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   const newChatBinding = useCommandBinding('session.new');
   const searchBinding = useCommandBinding('palette.toggle');
   const todayBinding = useCommandBinding('today.open');
+  const prsBinding = useCommandBinding('prs.open');
   const { canGoBack } = useNavigationAvailability();
   const mergedFilterLabels = useMemo(
     () => ({ ...defaultLabels.filter, ...(labels?.filter ?? {}) }),
@@ -2208,6 +2193,16 @@ export const LoroSidebar = memo(function LoroSidebar({
               shortcut={todayBinding}
             />
           ) : null}
+          {onPullRequestsClicked ? (
+            <NavButton
+              active={activeNav === 'prs'}
+              isMobile={isMobile}
+              label={t('prs.nav', 'Pull Requests')}
+              icon={<GitPullRequest {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />}
+              onClick={onPullRequestsClicked}
+              shortcut={prsBinding}
+            />
+          ) : null}
           {onSchedulesClicked && schedulesAllowed ? (
             <NavButton
               active={activeNav === 'schedules'}
@@ -2524,37 +2519,32 @@ export const LoroSidebar = memo(function LoroSidebar({
               </Menu.Content>
             </Menu.Root>
 
-            {/* While Archive is open, its button returns to the previous page
-                (Home when there is no history). */}
-            {activeNav === 'archive' ? (
-              <IconButton
-                label={t('archive.leave', 'Leave Archive')}
-                title={t('archive.leave', 'Leave Archive')}
-                active
-                className={stylex.props(stylex.defaultMarker()).className}
-                onClick={() => {
-                  if (canGoBack && commands.execute('nav.back')) return;
-                  if (canGoBack) {
-                    window.history.back();
-                    return;
-                  }
-                  onHomeClicked?.();
-                }}
-              >
-                <Archive
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveRest).className}
-                />
-                <ArrowLeft
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveBack).className}
-                />
-              </IconButton>
-            ) : (
-              <IconButton label={t('archive.title', 'Archive')} onClick={onArchiveClicked}>
-                <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-              </IconButton>
-            )}
+            {/* Keep the Archive icon steady while active; WebArchiveScreen's
+                header owns the explicit back affordance. Clicking the active
+                icon still returns cleanly to the previous page or Home. */}
+            <IconButton
+              label={
+                activeNav === 'archive'
+                  ? t('archive.leave', 'Leave Archive')
+                  : t('archive.title', 'Archive')
+              }
+              title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
+              active={activeNav === 'archive'}
+              onClick={
+                activeNav === 'archive'
+                  ? () => {
+                      if (canGoBack && commands.execute('nav.back')) return;
+                      if (canGoBack) {
+                        window.history.back();
+                        return;
+                      }
+                      onHomeClicked?.();
+                    }
+                  : onArchiveClicked
+              }
+            >
+              <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+            </IconButton>
 
             <IconButton
               label={t('settings.title', 'Settings')}

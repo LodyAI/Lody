@@ -1,4 +1,5 @@
-import type { SessionId } from '@lody/shared';
+import type { SessionFilePayload, SessionId } from '@lody/shared';
+import type { DiffCommentFocusTarget } from '../session-conversation-diff-types';
 import {
   isSplittableSidePanelKind,
   isSplittableSidePanelTabId,
@@ -7,6 +8,42 @@ import {
   type SidePanelKind,
   type SplittableSidePanelTabId,
 } from './registry';
+
+export type ViewerTab =
+  | {
+      readonly id: string;
+      readonly type: 'file';
+      readonly filePath: string;
+      readonly fileId?: string;
+      readonly label: string;
+      readonly startLine?: number;
+      readonly endLine?: number;
+      readonly focusRequestSeq?: number;
+      readonly htmlPreviewRequestSeq?: number;
+      /**
+       * Project mode: opened from a conversation hosted in the panel, read from
+       * that conversation's own workspace. Never persisted.
+       */
+      readonly ownerSessionId?: SessionId;
+    }
+  | {
+      readonly id: string;
+      readonly type: 'diff';
+      readonly turnId: string;
+      readonly filePaths: string[];
+      readonly focusFilePath: string | null;
+      readonly focusComment?: DiffCommentFocusTarget | null;
+      readonly focusRequestSeq: number;
+      readonly mode?: 'conversation' | 'base';
+      readonly label: string;
+    }
+  | {
+      readonly id: string;
+      readonly type: 'attachment';
+      readonly file: SessionFilePayload;
+      readonly sessionId: SessionId;
+      readonly label: string;
+    };
 
 export type SidePanelTabSplit = readonly [SplittableSidePanelTabId, SplittableSidePanelTabId];
 
@@ -47,9 +84,7 @@ export function groupSidePanelVisualSlots<T>(
   split: SidePanelTabSplit | null
 ): SidePanelVisualSlot<T>[] {
   const byId = new Map(items.map((item) => [getId(item), item]));
-  const effectiveSplit = split
-    ? getEffectiveSidePanelTabSplit(split, items.map(getId))
-    : null;
+  const effectiveSplit = split ? getEffectiveSidePanelTabSplit(split, items.map(getId)) : null;
   const slots: SidePanelVisualSlot<T>[] = [];
   let emittedSplit = false;
   for (const item of items) {
@@ -276,10 +311,7 @@ export function resolveSidePanelDropIntent(args: {
 
   if (detachable) {
     const outsideViewport =
-      pointerX < 0 ||
-      pointerY < 0 ||
-      pointerX > viewport.width ||
-      pointerY > viewport.height;
+      pointerX < 0 || pointerY < 0 || pointerX > viewport.width || pointerY > viewport.height;
     const verticalDistance =
       pointerY < barRect.top
         ? barRect.top - pointerY
@@ -327,7 +359,8 @@ export function resolveSidePanelDropIntent(args: {
         const middle = (slot.left + slot.right) / 2;
         return {
           kind: 'split',
-          split: pointerX < middle ? [draggedSplittableId, slot.id] : [slot.id, draggedSplittableId],
+          split:
+            pointerX < middle ? [draggedSplittableId, slot.id] : [slot.id, draggedSplittableId],
         };
       }
     }
@@ -364,13 +397,9 @@ export function isSameDropIntent(a: SidePanelTabDropIntent, b: SidePanelTabDropI
     case 'detach':
       return b.kind === 'detach' && a.tabId === b.tabId;
     case 'reorder':
-      return (
-        b.kind === 'reorder' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex
-      );
+      return b.kind === 'reorder' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex;
     case 'unsplit':
-      return (
-        b.kind === 'unsplit' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex
-      );
+      return b.kind === 'unsplit' && a.tabId === b.tabId && a.targetSlotIndex === b.targetSlotIndex;
     case 'split':
       return b.kind === 'split' && a.split[0] === b.split[0] && a.split[1] === b.split[1];
   }
@@ -409,4 +438,14 @@ export function formatDetachedPanelWindowTitle(params: {
   const primary = primaryParts.join(' · ');
   if (contextParts.length === 0) return primary;
   return `${primary} — ${contextParts.join(' · ')}`;
+}
+
+export function formatPrTabDisplayTitle(
+  prTab: { readonly provider?: 'github' | 'gitlab'; readonly prNumber: number },
+  prTitle?: string | null
+): string {
+  const prefix = prTab.provider === 'gitlab' ? '!' : '#';
+  const base = `${prefix}${prTab.prNumber}`;
+  const trimmed = prTitle?.trim();
+  return trimmed ? `${base} ${trimmed}` : base;
 }

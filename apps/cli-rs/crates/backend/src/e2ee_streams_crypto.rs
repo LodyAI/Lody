@@ -353,14 +353,21 @@ pub(super) fn open_streams_payload_for_controller(
         },
         &aad,
         |_epoch, signer_device_id| {
-            let dev = ledger
-                .devices
-                .get(signer_device_id)
+            let signing_pk = snap
+                .ledger_view
+                .as_ref()
+                .and_then(|view| view.historical_device_signing_key(signer_device_id))
+                .or_else(|| {
+                    ledger
+                        .devices
+                        .get(signer_device_id)
+                        .map(|dev| dev.key_bundle.signing_public_key())
+                })
                 .ok_or_else(|| ContentError {
                     kind: ContentErrorKind::Unauthorized,
-                    message: "unknown or revoked signer device".to_string(),
+                    message: "unknown signer device".to_string(),
                 })?;
-            <[u8; 97]>::try_from(dev.key_bundle.signing_public_key()).map_err(|_| ContentError {
+            <[u8; 97]>::try_from(signing_pk).map_err(|_| ContentError {
                 kind: ContentErrorKind::CryptoAuthFailed,
                 message: "invalid signer public key length".to_string(),
             })

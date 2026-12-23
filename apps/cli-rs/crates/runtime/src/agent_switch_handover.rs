@@ -7,6 +7,7 @@
 //! structured `[Tool: ...]` / `[Diff: ...]` evidence, referenced files, and
 //! an idempotent `agent_switched` notice written after switched meta commits.
 
+use crate::loro_prompt_blocks::is_forked_conversation_block;
 use crate::session_history_sink::LoroHistorySink;
 use crate::text::non_empty_trimmed;
 use lody_ports::{
@@ -319,6 +320,25 @@ fn extract_tool_block_has_text(block: &Value) -> bool {
         .is_some()
 }
 
+/// Where the history of a conversation forked as text lies; the replay is bounded
+/// and cannot carry it. Matches `packages/shared/src/forked-conversation.ts`.
+fn describe_forked_conversation_for_replay(item: &Value) -> Option<String> {
+    let field = |name: &str| item.get(name).and_then(Value::as_str);
+    if !is_forked_conversation_block(item) {
+        return None;
+    }
+    let location = match field("path") {
+        Some(path) => path.to_string(),
+        None => {
+            let prefix: String = field("fileId")?.chars().take(8).collect();
+            format!(".lody/attachments/{prefix}-{}", field("fileName")?)
+        }
+    };
+    Some(format!(
+        "[Earlier conversation this one was forked from: {location}]"
+    ))
+}
+
 fn extract_agent_switch_raw_parts(
     entry: &Value,
     paths: &mut BoundedPathCollector,
@@ -449,6 +469,9 @@ fn extract_agent_switch_raw_parts(
                             prose_parts.push(format!("[Plan]\n{}", lines.join("\n")));
                         }
                     }
+                }
+                "file" | "local_attachment" => {
+                    prose_parts.extend(describe_forked_conversation_for_replay(item));
                 }
                 "thought" => {}
                 _ => {}
@@ -1159,6 +1182,42 @@ mod tests {
         assert!(!res.prompt_text.contains("raw terminal output"));
         assert!(!res.prompt_text.contains("current turn prompt"));
         assert!(!res.prompt_text.contains("partial own reply"));
+    }
+
+    #[test]
+    fn replay_points_to_the_forked_history_and_ignores_other_files() {
+        let mut first = user_turn("t1", "continue");
+        first["items"] = json!([
+            {
+                "type": "file",
+                "fileId": "0123456789abcdef",
+                "fileName": "Synthetic source.md",
+                "mimeType": "text/vnd.lody.forked-conversation+markdown"
+            },
+            {
+                "type": "local_attachment",
+                "kind": "file",
+                "path": "/tmp/other/Local source.md",
+                "mimeType": "text/vnd.lody.forked-conversation+markdown"
+            },
+            {
+                "type": "file",
+                "fileId": "fedcba9876543210",
+                "fileName": "notes.md",
+                "mimeType": "text/markdown"
+            },
+            { "type": "text", "text": "continue" }
+        ]);
+        let entries = vec![first, user_turn("t2", "next")];
+        let res = build_bounded_replay(&entries, Some("s1"), Some("t2"), 4_000, 256, 512);
+        assert!(res.prompt_text.contains(
+            "[Earlier conversation this one was forked from: .lody/attachments/01234567-Synthetic source.md]"
+        ));
+        assert!(
+            res.prompt_text
+                .contains("forked from: /tmp/other/Local source.md]")
+        );
+        assert!(!res.prompt_text.contains("notes.md"));
     }
 
     #[test]

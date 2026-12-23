@@ -1208,6 +1208,23 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   let webAttachGeneration = 0;
   const pendingWebAttaches = new Set<Promise<void>>();
   const pendingCloudRejoins = new Set<Promise<void>>();
+  const sessionStoreSyncRetriers = new Map<SessionId, () => Promise<void>>();
+  const rejoinTrackedRoomBinding = (
+    binding: { rejoin: () => Promise<void> },
+    label: string
+  ): Promise<void> => {
+    if (disposePromise) return Promise.resolve();
+    // Timeout ends this wait, not SDK work. Disposal joins raw attempts via `pendingCloudRejoins`.
+    const rejoin = binding.rejoin().finally(() => {
+      pendingCloudRejoins.delete(rejoin);
+    });
+    pendingCloudRejoins.add(rejoin);
+    return withTimeout(
+      rejoin,
+      CLOUD_REJOIN_TIMEOUT_MS,
+      `Timeout rejoining room binding (${label})`
+    ).catch(() => undefined);
+  };
   // loro-repo registers a transport synchronously when addTransport starts and
   // only resolves after routing live rooms, so an in-flight add is already live.
   // Generations do not wait for each other, so adds of several generations can
@@ -5606,18 +5623,11 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
           ...(verifyLive ? { verifyLive: true } : {}),
         }),
       isClosing: () => !!disposePromise,
-      rejoin: (entry) => {
-        // Timeout ends this wait, not SDK work. Disposal joins raw attempts.
-        const rejoin = entry.subscription.rejoin().finally(() => {
-          pendingCloudRejoins.delete(rejoin);
-        });
-        pendingCloudRejoins.add(rejoin);
-        return withTimeout(
-          rejoin,
-          CLOUD_REJOIN_TIMEOUT_MS,
-          `Timeout rejoining cloud binding (room=${entry.room.kind}:${entry.room.id})`
-        ).catch(() => undefined);
-      },
+      rejoin: (entry) =>
+        rejoinTrackedRoomBinding(
+          entry.subscription,
+          `room=${entry.room.kind}:${entry.room.id}`
+        ),
     });
     cloudReconnectLoop = createLocalReconnectLoop({
       canRun: canRunCloudReconnect,
@@ -6481,6 +6491,22 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     };
 
     sharedWindowDocuments.set(roomId, sessionDoc);
+    const retryStoreSync = async (): Promise<void> => {
+      if (disposed || disposePromise) {
+        return;
+      }
+      if (roomSub) {
+        const binding = readinessBindingForDocRoom(roomSub, roomId);
+        if (binding.status !== 'detached') {
+          await rejoinTrackedRoomBinding(binding, `room=doc:${roomId}`);
+        }
+        return;
+      }
+      if (syncLeaseCount > 0) {
+        startSync();
+      }
+    };
+    sessionStoreSyncRetriers.set(sessionId, retryStoreSync);
     void firstSynced.catch(() => {});
 
     return {
@@ -6510,6 +6536,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
       sessionData,
       dispose: () => {
         disposed = true;
+        if (sessionStoreSyncRetriers.get(sessionId) === retryStoreSync) {
+          sessionStoreSyncRetriers.delete(sessionId);
+        }
         docRoomReadinessRebinders.delete(rebindReadinessBinding);
         sharedWindowDocuments.delete(roomId);
         materializedSessionIds.delete(sessionId);
@@ -7748,6 +7777,12 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
     },
     prepareSessionTarget: (sessionId, machineId) =>
       targetRouter.prepareSessionTarget(sessionId, machineId),
+    retrySessionSync: async (sessionId, machineId) => {
+      if (disposePromise) return;
+      await targetRouter.prepareSessionTarget(sessionId, machineId).catch(() => undefined);
+      if (disposePromise) return;
+      await sessionStoreSyncRetriers.get(sessionId)?.();
+    },
     resolveMachineTargetPlane: (machineId, options) =>
       targetRouter.resolvePlaneForMachine(machineId, {
         timeoutMs: options?.timeoutMs ?? LOCAL_MACHINE_ID_READY_TIMEOUT_MS,

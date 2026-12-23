@@ -214,6 +214,11 @@ export type MentionCategory = {
   /** When true, bare `@` pins this in-memory category's top candidates above category rows. */
   pinOnRoot?: boolean;
   /**
+   * When true, this category renders a side detail column on desktop and keeps
+   * the split-frame width reserved during loading, empty, or filtered-empty states.
+   */
+  hasDetail?: boolean;
+  /**
    * Candidates for a term inside this category. Lazy on purpose: ranking the
    * file index is the expensive one, and a query aimed at another category
    * must not pay for it. `limit` is passed down to the source so the aggregate
@@ -260,6 +265,36 @@ export type MentionMenuView =
       term: string;
       candidates: MentionCandidate[];
     };
+
+function findEnabledFileCategory(
+  categories: readonly MentionCategory[]
+): MentionCategory | undefined {
+  return categories.find((entry) => entry.id === 'file' && entry.status !== 'disabled');
+}
+
+/**
+ * Resolve the parent step for a slash-containing `@` file query (`@src/a/b` ->
+ * `@src/a/` -> `@file:`, and `@file:src/a/b` -> `@src/a/` or `@file:`).
+ * Non-file namespaces such as `@issue:ui/mention` return `null`.
+ */
+export function resolveFilePathNavigateBack(
+  categories: readonly MentionCategory[],
+  trigger: string,
+  search: string
+): string | null {
+  if (trigger !== MENTION_TRIGGER) return null;
+  const fileCategory = findEnabledFileCategory(categories);
+  if (!fileCategory) return null;
+  const namespaced = parseMentionNamespaceSearch(search);
+  if (namespaced !== null && namespaced.namespace !== fileCategory.namespace) return null;
+  const pathTerm = namespaced ? namespaced.term : search;
+  if (!pathTerm.includes('/')) return null;
+  const trimmed = pathTerm.replace(/\/+$/, '');
+  const lastSlash = trimmed.lastIndexOf('/');
+  return lastSlash > 0
+    ? `${trigger}${trimmed.slice(0, lastSlash + 1)}`
+    : getCategoryNavigateText(fileCategory);
+}
 
 /** The drill-down text that opens a category's second level. */
 export function getCategoryNavigateText(category: Pick<MentionCategory, 'namespace'>): string {
@@ -329,6 +364,21 @@ export function selectMentionMenuView(
         category,
         term,
         candidates: category.status === 'disabled' ? [] : category.getCandidates(term),
+      };
+    }
+  }
+
+  // A slash-delimited query (`@src/components/mentions/` or `@src/foo`) is a
+  // file-path drill-down rather than a cross-category search: keep it in the
+  // Files level so the back header stays visible and rows drop redundant labels.
+  if (search.includes('/')) {
+    const fileCategory = findEnabledFileCategory(categories);
+    if (fileCategory) {
+      return {
+        level: 'category',
+        category: fileCategory,
+        term: search,
+        candidates: fileCategory.getCandidates(search),
       };
     }
   }
@@ -926,6 +976,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
         directTrigger: SKILL_MENTION_TRIGGER,
         label: t('mention.category.skill.label', 'Skills'),
         icon: 'skill',
+        hasDetail: true,
         ...sourceCategoryFields('skill', skill),
         getCandidates: (term, limit) =>
           buildSkillCandidates(
@@ -975,6 +1026,7 @@ export function useMentionCategories(sources: MentionCategorySources): MentionCa
         namespace: 'role',
         label: t('mention.category.agentRole.label', 'Agent Roles'),
         icon: 'agent_role',
+        hasDetail: true,
         ...sourceCategoryFields('agentRole', agentRole),
         getCandidates: (term, limit) =>
           buildAgentRoleCandidates(agentRole.items, term, limit, (item) => {

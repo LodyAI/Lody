@@ -26,7 +26,7 @@ changes the displayed ceiling. A generic object-size error lists applicable size
 limits because the encoder does not identify the object kind. HTTP errors without structured causes
 use operation-specific advice instead of guessed authentication failures.
 
-This extends the [sharing implementation](../feature/2026-09-09-session-sharing.md)
+This extends the [sharing implementation](../../archived/feature/2026-09-09-session-sharing.md)
 and [sharing intent](../../../../specs/session-sharing.md). It does not change
 publication authority, retry state or storage contracts.
 

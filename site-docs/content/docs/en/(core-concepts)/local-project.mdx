@@ -1,91 +1,119 @@
 ---
 title: Local Projects
-description: Add local working directories to Lody so desktop, web, and mobile clients can sync project chat history, file diffs, branches, and worktrees.
+description: Add local directories to Lody for offline-ready desktop sessions, optional Git worktrees, Codex and Claude Code history sync, team sharing, and remote mobile/web access.
 ---
 
 # Local Projects
 
-Lody supports adding any local working directory as a project. We recommend using the desktop app
-for this workflow. After a local project is added, Lody keeps it in sync across devices in real
-time, including chat history, file-diff views, Git branches, and per-session worktrees.
+Any folder on a connected machine can be added to Lody as a **Local Project** — no GitHub or GitLab setup required. Once added, its sessions, per-round diffs, Git branches, and worktrees stay synced across desktop, web, and mobile in real time.
 
-## Add a Local Project
+## Add a local project
 
-Lody supports multiple ways to add one:
+<SettingsSpotlightPreview locale="en" target="projects" />
 
-- In the desktop app, click the add button next to `My Projects`. This opens the local file picker,
-  where you can choose a directory to add.
-- In non-desktop environments such as servers, use the [CLI project commands](/docs/cli#project-commands),
-  for example `lody project add [path]`.
+<Tabs items={['Desktop', 'Mobile', 'CLI']}>
+<Tab value="Desktop">
 
-## Local-first availability
+1. Open **Settings → Projects** and click the **Add** button in the top-right corner.
+2. Pick the target machine and select your folder in the directory picker.
 
-On the desktop app, projects and sessions already available on the local machine remain usable when
-the network is unavailable. You can open them from the local workspace catalog, read their history,
-and continue working. Changes made locally are retained and sync when the connection returns.
+**Fastest shortcut from a terminal:** run `lody app .` inside any project directory to launch Lody Desktop straight into the New Chat composer bound to that folder.
 
-Cloud-only actions, such as opening a project on another machine or fetching new GitHub data, still
-need a network connection. Removing a project from a different device also requires its owning
-machine to be online.
+</Tab>
+<Tab value="Mobile">
 
-## Worktrees on Local Projects
+1. Open **Settings → Projects** in the iOS or Android app.
+2. Tap the **Add** button in the top-right corner, select one of your online computers, and browse its folders remotely.
 
-Local projects now use the same worktree workflow as GitHub-linked projects:
+</Tab>
+<Tab value="CLI">
 
-- Each session gets its own isolated worktree, created automatically on demand.
-- When the session is archived, the worktree is reclaimed automatically.
-- A new worktree first fetches the selected branch from its remote and starts from whichever of the local branch and the remote is newer. If they have diverged it starts from the local branch, and if the fetch fails it starts from the branch already on the machine; the conversation shows a notice whenever the two differ or the fetch fails. If you pick a remote branch, the worktree starts from it and the notice mentions any local commits it leaves out. Your own branches and checkout are not changed.
+On headless servers or from any shell, register a directory directly:
 
-See [Worktrees](/docs/worktrees) for the full layout and rationale.
+```bash
+lody project add /path/to/your-project
+```
 
-## Sync Code Agent History (Codex, Claude Code, and more)
+On desktop machines, you can also open the current folder straight into Lody Desktop:
 
-If you have been using Codex or Claude Code directly on a local project, Lody can pull that
-existing conversation history in and continue it from any device.
+```bash
+lody app .
+```
 
-- Open **Settings → Projects**, pick the local project, and trigger a manual sync to import
-  history for the agents Lody detects on that machine.
-- Once a project is synced, new conversations started in Lody are mirrored back to the
-  corresponding CLI (Claude Code, Codex, and other supported ACP-based agents), so both sides
-  stay in step.
-- Opening an imported conversation refreshes its latest content on demand, so you always see
-  what the underlying CLI has.
+See [CLI Reference](/docs/cli) for all `lody project` commands.
 
-## Team Visibility for Non-GitHub Projects
+</Tab>
+</Tabs>
 
-Local projects are private by default — only you can see them, even after joining a workspace.
+## Local-first offline access
 
-To collaborate on a project that does not live on GitHub:
+On Lody Desktop, local projects and sessions already on your computer stay usable even when you lose internet connectivity. You can open them from your local workspace catalog, browse conversation history, review diffs, and keep working; local edits sync automatically once you reconnect.
 
-1. Open **Settings → Projects**.
-2. Pick the local project.
-3. Toggle team visibility on.
+Cloud-dependent operations — such as opening a project hosted on a different machine, fetching fresh GitHub data, or removing a project from another device while its owning machine is offline — still require a network connection.
 
-Teammates can then see the project in their sidebar and start sessions against it. As with
-[shared machines](/docs/team#team-machine-visibility), only the project owner can change the
-visibility setting, and turning it off immediately hides the project from other members.
+## Worktrees on local Git projects
 
-## Remote Access to Local Projects
+Git-backed local projects support the same isolated [worktree workflow](/docs/worktrees) as GitHub and GitLab repositories, but sessions work in your original folder by default. Turn on **Worktree** in the composer to give a session its own worktree, which is reclaimed on archive without modifying your original checkout or branches. Do this whenever several sessions run on the same project at once.
 
-From a different device (web, mobile, or another desktop) you can inspect a local project on its
-owning machine without having to be in front of it:
+When creating a worktree from a branch, Lody fetches the remote first and picks the starting commit cleanly:
 
-- Browse the current Git branch state of the project.
-- Start a worktree on the remote machine directly, then continue the work from wherever you are.
+| Branch state when creating worktree | Starting commit | Notice shown |
+| --- | --- | --- |
+| Local & remote synced, or one is cleanly ahead | Whichever of local or remote is newer | Notice shown when the two differ |
+| Local and remote have diverged | Local branch | Notice shown explaining divergence |
+| Remote fetch fails (offline or auth issue) | Local branch already on disk | Notice shown that fetch failed |
+| You explicitly select a remote branch | Selected remote branch | Notice shown if local same-name branch has unpushed commits |
 
-This makes phone-driven and laptop-on-the-go workflows work the same way for local projects as
-they do for GitHub-linked ones.
+## Sync Existing Agent History
 
-## Remove a Project from Another Device
+If you already used **Codex**, **Claude Code**, or another supported CLI agent directly on a local directory, Lody can import that existing history so you can continue those threads from any device:
 
-You can remove one of your local projects from desktop or mobile even when the folder belongs to a
-different device.
+1. Open **Settings → Projects**, pick the local project, and trigger a manual sync to import detected CLI conversations on that machine.
+2. Once synced, new sessions started in Lody mirror back to the corresponding CLI so both sides stay aligned.
+3. Opening an imported session refreshes its latest turns from the underlying CLI on demand.
 
-The owning device must be online because Lody sends the delete request to that machine. Before
-removing the project, Lody archives its sessions and asks the owning machine to clean up the
-project's worktree setup. Removing a project from Lody does not delete the original project folder.
+For deeper details on bidirectional CLI session sync and inspection commands, see [CLI Sessions & History Sync](/docs/cli-sessions).
 
-## Current Limitations
+## Team visibility & remote access
 
-- Local projects cannot push to remote branches directly yet, but you can still ask the agent to
-  handle the related Git operations for you.
+Local projects are **private by default** — even inside a shared workspace, teammates cannot see your folders unless you share them explicitly.
+
+### Share a local project with your team
+
+1. Open **Settings → Projects** and select the local project.
+2. Turn on **Share project with team…**.
+3. Make sure the owning machine is also shared under **Settings → Machines** (see [Machines & Connections](/docs/machines) and [Team & Permissions](/docs/team)). Lody warns you if project sharing is on while its machine is still private.
+
+Only the project owner can change visibility, and turning sharing off immediately hides the project from other workspace members.
+
+### Remote access from phone, web, or another laptop
+
+As long as the owning machine is online, you can work on a local project from any other device:
+
+- Browse the project's current Git branches remotely.
+- Launch a fresh isolated worktree on the owning machine and review diffs or approve permissions from [mobile](/docs/mobile) or web.
+
+## Remove a project from another device
+
+You can unlink one of your local projects from desktop or mobile even when the folder lives on a different computer. The owning machine must be online so Lody can archive its sessions and clean up managed worktree metadata. Removing a project from Lody **never deletes** your original project folder on disk.
+
+## Current limitations
+
+- Pushing branches directly from the session UI is built for GitHub and GitLab integrations. For local-only Git projects, ask the agent to push (or connect [GitHub](/docs/github) / [GitLab](/docs/gitlab) for native PR/MR workflows).
+
+## Next
+
+<Cards>
+  <Card href="/docs/worktrees" title="Worktrees">
+    Configure per-project setup/cleanup scripts and learn how managed worktrees are cleaned up.
+  </Card>
+  <Card href="/docs/cli-sessions" title="CLI Sessions & History Sync">
+    Deep dive into importing and mirroring Codex and Claude Code terminal sessions.
+  </Card>
+  <Card href="/docs/machines" title="Machines & Connections">
+    Manage desktop daemons, remote servers, and team machine sharing.
+  </Card>
+  <Card href="/docs/from-codex-claude-code" title="Coming from Codex or Claude Code">
+    Map your existing terminal workflow directly onto Lody.
+  </Card>
+</Cards>

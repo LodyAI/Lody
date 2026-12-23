@@ -47,6 +47,9 @@ local verified ledger for a longer window:
 - **Machine sharing is unchanged.** Another member's execution keeps both the
   15-minute grant and the sharing policy's cache limit.
 
+These windows, and the ordinary 15-minute ledger refresh, are implemented in the Node
+CLI only. The time bounds in this Spec do not cover the Rust daemon yet.
+
 ## Changed bound
 
 During an outage, a revocation the machine has not received can take effect as late
@@ -61,13 +64,15 @@ reads for up to 24 hours.
 
 ## What counts as an outage
 
-The rule is whether the reply carries an explicit refusal, not its HTTP status.
+The rule is whether the reply carries an explicit refusal. An explicit refusal wins
+over any HTTP status. Without one, a 4xx status other than 408 and 429 also counts
+as a refusal.
 
 | Result of the latest read                                                                           | Effect                                   |
 | --------------------------------------------------------------------------------------------------- | ---------------------------------------- |
-| No reply, timeout, 5xx, 429, a server error with no business error code                             | Outage: the window applies               |
+| No reply, timeout, 5xx, 408, 429, a server error with no business error code                        | Outage: the window applies               |
 | Failure partway through a paged read                                                                | Outage: the read failed                  |
-| Explicit refusal: removed, revoked, unauthorized, including an expired sign-in                      | The window ends at once                  |
+| Explicit refusal: removed, revoked, unauthorized, including an expired sign-in; any other 4xx       | The window ends at once                  |
 | A reply the client cannot understand, a reply that fails verification or moves the ledger backwards | Treated as a refusal: nothing is relaxed |
 
 ## Existing Specs
@@ -100,7 +105,7 @@ allowed while the bridge it needs has already detached.
 - `authority-clock.ts` uses the greater wall/monotonic elapsed time, with no
   one-minute disagreement cutoff. Synthetic coverage includes 30-minute suspend,
   three-minute NTP rollback and exact execution/read expiry boundaries.
-- The notice is a runtime issue shown by `lody daemon status`. Approved for GA as implemented (2026-11-24 owner decision); desktop and mobile UI outage banners are explicitly deferred Post-GA.
-- Executed validation: `apps/cli/tests/e2ee-runtime.test.ts` ("backend outage windows")
+- The notice is a runtime issue shown by `lody daemon status`. Approved for GA as implemented (2026-11-24 owner decision); desktop and mobile UI outage banners are explicitly deferred Post-GA. The desktop sidebar has since gained an offline mark that shows how long this machine can still execute; mobile has none.
+- Executed validation: `apps/cli/tests/e2ee-runtime-execution.test.ts` ("backend outage windows")
   and `apps/cli/tests/lody-fleet-local-catalog.test.ts`, on synthetic ledgers with injected
   clocks. No real backend outage was run.

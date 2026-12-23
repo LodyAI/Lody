@@ -2,7 +2,7 @@ import { type ComponentProps, type ReactElement, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { tooltip as tooltipTokens } from '@lody/ui/tooltip/tooltip.tokens.stylex';
-import { Copy, Folder, PencilLine } from 'lucide-react';
+import { Copy, Folder, MessageSquareShare, PencilLine } from 'lucide-react';
 
 import { WorktreeIcon } from '@/components/icons/worktree-icon';
 import { Menu } from '@/ui/menu';
@@ -141,10 +141,12 @@ function DestinationRow({
 export function SessionForkDestinationList({
   worktreeAvailability,
   onSelect,
+  onForkAsText,
   onCopyContext,
   onEditInFork,
   nativeForkAvailable = true,
 }: {
+  onForkAsText?: () => void;
   onCopyContext?: () => void;
   onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
@@ -181,21 +183,34 @@ export function SessionForkDestinationList({
           onSelect={onEditInFork}
         />
       )}
+      {(onForkAsText || onCopyContext) && (nativeForkAvailable || onEditInFork) && (
+        <Menu.Separator />
+      )}
+      {onForkAsText && (
+        <DestinationRow
+          testId="fork-as-text"
+          icon={MessageSquareShare}
+          label={t('sessions.forkAsText.action', 'Fork conversation as text')}
+          description={t(
+            'sessions.forkAsText.hint',
+            'Starts a new conversation with the history through this message attached as text. You can switch project and agent. File changes aren’t carried over.'
+          )}
+          disabled={false}
+          onSelect={onForkAsText}
+        />
+      )}
       {onCopyContext && (
-        <>
-          {(nativeForkAvailable || onEditInFork) && <Menu.Separator />}
-          <DestinationRow
-            testId="fork-copy-context"
-            icon={Copy}
-            label={t('sessions.copyContextMarkdown', 'Copy context as Markdown')}
-            description={t(
-              'sessions.copyContextMarkdownHint',
-              'Copy the conversation through this message'
-            )}
-            disabled={false}
-            onSelect={onCopyContext}
-          />
-        </>
+        <DestinationRow
+          testId="fork-copy-context"
+          icon={Copy}
+          label={t('sessions.copyContextMarkdown', 'Copy context as Markdown')}
+          description={t(
+            'sessions.copyContextMarkdownHint',
+            'Copy the conversation through this message'
+          )}
+          disabled={false}
+          onSelect={onCopyContext}
+        />
       )}
     </>
   );
@@ -209,6 +224,7 @@ export function SessionForkDestinationMenu({
   disabled = false,
   onSelect,
   tooltip,
+  onForkAsText,
   onCopyContext,
   onEditInFork,
   nativeForkAvailable,
@@ -216,6 +232,7 @@ export function SessionForkDestinationMenu({
   align = 'start',
 }: {
   children: ReactElement;
+  onForkAsText?: () => void;
   onCopyContext?: () => void;
   onEditInFork?: () => void;
   nativeForkAvailable?: boolean;
@@ -255,6 +272,7 @@ export function SessionForkDestinationMenu({
         <SessionForkDestinationList
           worktreeAvailability={worktreeAvailability}
           nativeForkAvailable={nativeForkAvailable}
+          onForkAsText={onForkAsText}
           onCopyContext={onCopyContext}
           onEditInFork={onEditInFork}
           onSelect={onSelect}

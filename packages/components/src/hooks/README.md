@@ -348,7 +348,7 @@ memos built on it actually hit.
 Catalog `upsert`/`remove` resolve on durability because a dialog that awaited the
 upload sat open for the whole round trip, and the row it had already written showed
 up in the catalog underneath it — so the open create form reported its own name as
-taken (`resolveAgentRoleNameCheckExemption`) moments before closing on success.
+taken moments before closing on success.
 
 Hiding a private Agent Role in the UI is not an access check, and an availability
 rule copied into a component is one that can drift into a silent fallback; both stay
@@ -399,7 +399,7 @@ first paint stays local while later Flock events remain deduplicated.
 
 ## `use-safe-area-insets.ts`
 
-`DropdownMenuContent` and `PopoverContent` run this hook even when closed, so a
+The product menu's `Menu.Content` runs this hook even when closed, so a
 session switch mounts hundreds of subscribers. A per-instance `getComputedStyle`
 would force a full-document style recalculation after the commit dirtied style.
 

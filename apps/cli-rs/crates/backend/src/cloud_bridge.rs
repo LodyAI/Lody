@@ -1,13 +1,18 @@
 mod agent_rpc;
 mod auth_reload;
+mod automation_rpc;
+mod bug_report;
 mod code_collab_envelope;
 mod code_collab_v3_streams;
+pub mod daemon_upgrade;
 mod e2ee_routing;
+mod git_host_rpc;
 mod provider;
 mod registration;
 mod remote_dispatch;
 mod schedule_sync;
 mod session_control;
+mod sorbet_rpc;
 mod sync_bridge;
 mod today_pending;
 use crate::cloud_link::{
@@ -21,9 +26,14 @@ use crate::loro_streams::{
 };
 use crate::sync_fsm::{CloudSyncEffect, CloudSyncMachine};
 use auth_reload::CloudSessionRuntime;
-pub use auth_reload::InMemoryCredentialReloader;
+pub use auth_reload::{
+    InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
+    RecordUpgradePhaseHook,
+};
+pub use automation_rpc::RemoteAutomationControlHook;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+pub use daemon_upgrade::{PreparedManagedUpgrade, current_rust_daemon_platform};
 use lody_ports::{
     DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, ErrorDisposition,
     LoroMetaSessionInfo, PortError, PortErrorKind, PortResult, RemoteCatalogBootstrap,
@@ -37,6 +47,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 pub use sync_bridge::CloudSyncBridge;
+use sync_bridge::{
+    WorkingPresenceHeartbeatCallback, is_working_session_presence_status, room_backoff_label,
+};
 use tokio_util::sync::CancellationToken;
 
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -79,15 +92,6 @@ struct PushRetryGuard {
 impl Drop for PushRetryGuard {
     fn drop(&mut self) {
         self.entry.retry_scheduled.store(false, Ordering::SeqCst);
-    }
-}
-
-fn room_backoff_label(room: &DataPlaneRoom) -> String {
-    match room {
-        DataPlaneRoom::Meta => "meta".to_string(),
-        DataPlaneRoom::Doc { doc_id } => format!("doc:{doc_id}"),
-        DataPlaneRoom::FlockDoc { flock_doc_id } => format!("flock:{flock_doc_id}"),
-        DataPlaneRoom::RoostStream { session_id } => format!("roost:{session_id}"),
     }
 }
 
@@ -165,6 +169,7 @@ struct CloudCoordinator {
     known_cloud_workspaces: Mutex<BTreeMap<String, String>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
+    on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
     registration: registration::CloudRegistrationTracker,
     registration_wakeup_tx: tokio::sync::watch::Sender<u64>,
@@ -2196,16 +2201,13 @@ impl CloudCoordinator {
                 online: true,
             });
         }
-        if mode == WorkspaceStreamMode::Encrypted {
-            return Ok(());
+        let active_sessions = self.active_session_presence_for_heartbeat(workspace_id, mode);
+        if active_sessions
+            .iter()
+            .any(|(_, st)| is_working_session_presence_status(st))
+        {
+            self.notify_working_presence_heartbeat();
         }
-        let active_sessions: Vec<(String, Value)> = {
-            let map = self.active_session_presence.lock();
-            map.iter()
-                .filter(|((ws, _), _)| ws == workspace_id)
-                .map(|((_, sid), st)| (sid.clone(), st.clone()))
-                .collect()
-        };
         for (sid, status) in active_sessions {
             if let Ok(Some(b64)) = self.ctx.sync_port.encode_session_presence(
                 &self.ctx.machine_id,
@@ -2584,6 +2586,14 @@ impl CloudCoordinator {
                 return Err(err);
             }
         };
+        if let Err(err) = self
+            .ctx
+            .sync_port
+            .mark_remote_room_bootstrapped(&WorkspaceId(workspace_id.to_string()), &mf_room)
+        {
+            Err::<(), _>(err).log_warn_if_err("cloud_bridge.mark_mf_bootstrapped");
+        }
+        (self.ctx.room_changed_notifier)(&WorkspaceId(workspace_id.to_string()), &mf_room);
 
         let live_effects = self
             .sync_machines
@@ -2721,48 +2731,8 @@ impl DataPlanePushSink for CloudSyncHandle {
     }
 
     fn push_session_presence(&self, workspace_id: &str, session_id: &str, status: Option<Value>) {
-        if self.coordinator.workspace_stream_mode(workspace_id) == WorkspaceStreamMode::Encrypted {
-            return;
-        }
-        {
-            let mut active = self.coordinator.active_session_presence.lock();
-            let key = (workspace_id.to_string(), session_id.to_string());
-            match &status {
-                Some(v) => {
-                    active.insert(key, v.clone());
-                }
-                None => {
-                    active.remove(&key);
-                }
-            }
-        }
-        let Some(link) = self.coordinator.workspace_link_for(workspace_id) else {
-            return;
-        };
-        let Ok(snap) = link.auth.current() else {
-            return;
-        };
-        let now_ms = self.coordinator.ctx.clock.now_epoch_ms().as_u64();
-        let Ok(Some(b64)) = self.coordinator.ctx.sync_port.encode_session_presence(
-            &self.coordinator.ctx.machine_id,
-            &self.coordinator.presence_instance_id,
-            session_id,
-            status.as_ref(),
-            now_ms,
-        ) else {
-            return;
-        };
-        let Ok(raw) = STANDARD.decode(&b64) else {
-            return;
-        };
-        let url = presence_stream_url(&snap.gateway_base_url, workspace_id);
-        let coord = Arc::clone(&self.coordinator);
-        self.rt.spawn(async move {
-            coord
-                .post_with_auth_retry(&link, &url, raw)
-                .await
-                .log_warn_if_err("cloud_bridge.push_session_presence");
-        });
+        self.coordinator
+            .push_session_presence_inner(&self.rt, workspace_id, session_id, status);
     }
 
     fn retain_room_observer(&self, workspace_id: &str, room: DataPlaneRoom) {

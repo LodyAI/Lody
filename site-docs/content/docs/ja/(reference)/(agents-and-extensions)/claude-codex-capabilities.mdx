@@ -1,0 +1,101 @@
+---
+title: 高度なセッション機能
+description: 実行中ターンのライブステア、AskUserQuestion カード、Fast・Ultrafast モード、永続的な Goal Mode、バックグラウンド / スケジュールタスクパネル、フォローアップ提案など、Claude Code・Codex をはじめとする各プロバイダーの高度な機能を解説します。
+---
+
+# 高度なセッション機能
+
+Lody はセッション初期化時に各ランタイムの対応機能を検出し、会話 UI 上に高度なコントロールを自動で表示します。これらの主要機能は **Claude Code** と **Codex** が先導しており、Kimi Code、DeepSeek Harness、Grok、Pi、Dimcode、MiniMax Code など他の組み込みプロバイダーでも多くがサポートされています。プロバイダー別の完全な対応状況は [ACP 機能サポート](/ja/docs/acp-feature-support)をご覧ください。
+
+<Callout type="idea" title="アップグレード後に機能が表示されない場合">
+**Settings → AI Providers** を開いて対象設定の **Refresh** をクリックするか、所有マシン上で `lody agent-config refresh-capabilities <idOrName>` を実行してください。
+</Callout>
+
+## 実行中のタスクをステアする
+
+エージェントがターンの途中で意図しない方向へ進み始めたときや、追加の制約を思い出したとき、**ステア（Steer）**を使うと進行中の作業をキャンセルせずにアクティブなターンへ指示を注入できます。
+
+- **自動ステア：** **Settings → Preferences → Queued message behavior** を **Steer** に設定すると、エージェントが稼働中に送信したメッセージが自動的にアクティブターンへステアされます。
+- **手動ステア：** デフォルトを **Queue** にしている場合は、先頭のキュー済みメッセージで **Steer** をクリックすると即座にアクティブターンを軌道修正できます。
+- **適用確認（Pending）：** プロバイダーが指示の取り込みを確定するまで **Pending** 状態として表示され、確定後に同じターン内へ更新された方向性がストリーミングされます。
+- **ステア非対応時や設定変更を含む場合：** **Settings → Preferences** の **Force interrupt and send when steering isn't supported** をオンにすると、ライブステアを宣言しないプロバイダーでは自動で割り込み（Interrupt）にフォールバックします。ステア対応プロバイダーでも、キューに入れたメッセージでモデル・モード・設定オプションを変更している場合、Lody はその上書き設定を失わないよう Pending に留め、**Interrupt & send** を選べるようにします。
+- **バックグラウンドタスクは保持：** Claude Code でメインターンをステアしても、稼働中のバックグラウンドタスクが自動でキャンセルされることはありません。新しい方針に沿うかどうかは Claude Code 側が判断します。
+
+## AskUserQuestion
+
+番号付き質問をただのテキストで並べる代わりに、対応エージェントはターン途中で一時停止し、単一選択、複数選択チェックボックス、任意の自由記述欄を備えた構造化 **AskUserQuestion** カードを提示します。回答を送信すると、その構造化データを受け取ってターンが即座に再開します。
+
+<AskQuestionPreview locale="ja" />
+
+## Fast・Ultrafast モード
+
+アクティブなモデルとプロバイダーが高速推論ティアに対応している場合、コンポーザーの実行設定バーに速度トグル（⚡）が表示されます。クリックすると 3 段階が切り替わります。
+
+**`Off` → `Fast` → `Ultrafast (2.5×)`**
+
+- 上位ティアほどトークンあたりのコストは高くなりますが、ターンのレイテンシを短縮できます。
+- 選択はセッション単位で保持され、次に送信するメッセージから適用されます。
+- トグルは選択中の構成が速度ティアを広告している場合にのみ表示されます。
+
+<FastModePreview locale="ja" />
+
+## Goal Mode
+
+**Goal Mode** はセッションに永続的なマルチターン目標バナーを固定し、経過時間とトークン予算を追跡しながらエージェントが複数ターンにわたり明確なゴールへ向かって作業を続けられるようにします。
+
+- バナーのコントロールから、アクティブなゴールをいつでも **Pause**、**Resume**、または **Clear** できます。
+- Claude Code、Codex、DeepSeek Harness、Dimcode、MiniMax Code でサポートされています。
+- **Codex** でまだマシン上にて有効化されていない場合は、先に Codex 側で機能を有効にしてください。
+
+```bash
+codex features enable goals
+```
+
+<GoalPreview locale="ja" />
+
+## バックグラウンドタスクとフォローアップ提案
+
+### バックグラウンドタスクパネル vs スケジュールタスクパネル
+
+Lody はプロバイダーの ACP タスク宣言から読み取り専用の進捗パネルを直接描画します。プロバイダーは次の 2 種類のうちどちらか一方を宣言します（両方を宣言する組み込みプロバイダーはありません）。
+
+| パネル | 対応プロバイダー | Lody での表示内容 |
+| --- | --- | --- |
+| **バックグラウンドタスク** | Claude Code、Codex、Kimi Code、DeepSeek Harness | 実行中のサブエージェントやバックグラウンドシェルコマンドを表示するインラインパネル（`Waiting on N background tasks`）、現在のアクターと実行中ツール、完了後のトークン数・ツール数付き折りたたみサマリー。 |
+| **スケジュールタスク** | Grok | 今後の待機中実行を一覧表示するコンポーザー上部のバナー（`Session will continue · N scheduled tasks pending`）。ライブカウントダウン、**Wakeup** / **Scheduled** / **Recurring** バッジ、説明を表示。 |
+
+いずれのパネルも読み取り専用の進捗表示であり、個別のサブタスクをキャンセルする機能ではありません。
+
+### フォローアップ提案（Codex）
+
+Plan モード以外で返信が正常完了した後、Codex は空のコンポーザー内に次のプロンプト候補を表示できます。
+
+- デスクトップでは **Tab**、モバイルでは **Apply** を押すと提案がコンポーザーへ展開され、送信前に編集できます。
+- デフォルトで有効になっており、返信ごとにセッションモデルへ 1 回追加リクエストを行うため使用量にカウントされます。
+- 無効化したい場合は **Settings → AI Providers → [Codex] → Environment Variables** を開き、次を追加してください。
+
+```text
+CODEX_ACP_PROMPT_SUGGESTIONS=false
+```
+
+## スラッシュコマンド、ファイル、生成画像
+
+- **スラッシュコマンド**（`/review`、`/compact`、`/model`、`/mcp`、およびプロバイダー公開の ACP コマンド）は統合された[スラッシュコマンドハブ](/ja/docs/slash-commands)から利用できます。
+- **ファイル入力と生成画像出力**（スレッドへアップロードされる Codex 画像生成レスポンスを含む）については[ファイルと画像の添付](/ja/docs/file-attachments)をご覧ください。
+
+## 次のステップ
+
+<Cards>
+  <Card href="/ja/docs/acp-feature-support" title="ACP 機能サポート一覧">
+    すべての組み込みプロバイダーの標準 ACP と Lody 拡張機能を一覧で比較します。
+  </Card>
+  <Card href="/ja/docs/slash-commands" title="スラッシュコマンドハブ">
+    `/` からモデル、ロール、MCP サーバー、プロンプト、エージェントコマンドを切り替えます。
+  </Card>
+  <Card href="/ja/docs/file-attachments" title="ファイルと画像の添付">
+    スクリーンショット、CSV、ドキュメントを添付し、エージェント生成画像をインライン確認します。
+  </Card>
+  <Card href="/ja/docs/ai-providers" title="AI Providers">
+    環境変数、機能リフレッシュ、分離プロファイルを管理します。
+  </Card>
+</Cards>

@@ -1,0 +1,101 @@
+---
+title: Advanced Session Capabilities
+description: Live mid-turn steering, AskUserQuestion cards, Fast and Ultrafast modes, durable Goals, background and scheduled tasks, and follow-up suggestions across Claude Code, Codex, and other providers.
+---
+
+# Advanced Session Capabilities
+
+Lody detects each runtime's capabilities when a session initializes and surfaces advanced controls directly in the conversation UI. These flagship features are led by **Claude Code** and **Codex**, and many are also supported by other built-in providers such as Kimi Code, DeepSeek Harness, Grok, Pi, Dimcode, and MiniMax Code—see [ACP Feature Support](/docs/acp-feature-support) for the full provider-by-provider breakdown.
+
+<Callout type="idea" title="Capability missing after an upgrade?">
+Open **Settings → AI Providers** and click **Refresh** on that configuration, or run `lody agent-config refresh-capabilities <idOrName>` on the owning machine.
+</Callout>
+
+## Steer a Running Task
+
+When an agent is mid-turn and heading down the wrong path—or you remember an extra constraint—**Steer** injects guidance into the active turn without cancelling work already done.
+
+- **Automatic steering:** set **Settings → Preferences → Queued message behavior** to **Steer** so messages you send while the agent is busy steer the active turn automatically.
+- **On-demand steering:** if your default is **Queue**, click **Steer** on the first queued message to redirect the active turn immediately.
+- **Pending confirmation:** Lody keeps a steer marked **Pending** until the provider confirms it has committed the instruction, then streams the updated direction into the same turn.
+- **When steering is unavailable or settings differ:** enable **Force interrupt and send when steering isn't supported** in **Settings → Preferences** to fall back to interrupting automatically on providers that do not declare live steering. Even on steering-capable providers, if your queued message changes the model, mode, or config options, Lody leaves it pending so you can use **Interrupt & send** without losing those overrides.
+- **Background tasks preserved:** steering the main turn in Claude Code does not automatically cancel running background tasks—Claude Code decides whether they still fit the new direction.
+
+## AskUserQuestion
+
+Instead of dumping numbered questions in plain text, supported agents pause mid-turn and present structured **AskUserQuestion** cards with single-select choices, multi-select checkboxes, and optional free-text answers. Submit your choice and the turn resumes immediately with your structured response.
+
+<AskQuestionPreview locale="en" />
+
+## Fast & Ultrafast Mode
+
+When the active model and provider advertise accelerated inference tiers, a speed toggle (⚡) appears in the composer run-config bar. Clicking it cycles across three tiers:
+
+**`Off` → `Fast` → `Ultrafast (2.5×)`**
+
+- Higher tiers reduce turn latency at higher per-token cost.
+- Your selection persists per session and applies to the next message you send.
+- The toggle only appears when the selected configuration advertises speed tiers.
+
+<FastModePreview locale="en" />
+
+## Goal Mode
+
+**Goal Mode** pins a durable, multi-turn objective banner to the session so the agent keeps working toward a clear target across turns while tracking elapsed time and token budget.
+
+- Use the banner controls to **Pause**, **Resume**, or **Clear** an active goal at any time.
+- Supported by Claude Code, Codex, DeepSeek Harness, Dimcode, and MiniMax Code.
+- For **Codex**, enable the feature in Codex first if it is not yet active on your machine:
+
+```bash
+codex features enable goals
+```
+
+<GoalPreview locale="en" />
+
+## Background Tasks & Follow-up Suggestions
+
+### Background tasks vs. scheduled task panels
+
+Lody renders read-only progress panels directly from the provider's ACP task declarations. Providers advertise one of two task panels (no built-in provider declares both):
+
+| Panel | Providers | What Lody shows |
+| --- | --- | --- |
+| **Background tasks** | Claude Code, Codex, Kimi Code, DeepSeek Harness | Inline panel showing active subagents or background shell commands (`Waiting on N background tasks`), current actor and running tool, and a collapsible summary with token and tool counts once finished. |
+| **Scheduled tasks** | Grok | Banner above the composer listing pending future runs (`Session will continue · N scheduled tasks pending`), with live countdowns, **Wakeup** / **Scheduled** / **Recurring** badges, and descriptions. |
+
+Both panels are read-only progress indicators; they do not cancel individual sub-tasks.
+
+### Follow-up suggestions (Codex)
+
+After a successful reply outside Plan mode, Codex can display a suggested next prompt inside the empty composer:
+
+- Press **Tab** on desktop or tap **Apply** on mobile to drop the suggestion into the composer and edit it before sending.
+- Suggestions are enabled by default and make one extra call to the session model per reply, which counts toward your usage.
+- To disable follow-up suggestions, open **Settings → AI Providers → [Codex] → Environment Variables** and add:
+
+```text
+CODEX_ACP_PROMPT_SUGGESTIONS=false
+```
+
+## Slash Commands, Files & Generated Images
+
+- **Slash commands** (such as `/review`, `/compact`, `/model`, `/mcp`, and provider-exported ACP commands) live in the unified [Slash Command Hub](/docs/slash-commands).
+- **File inputs and generated image outputs** (including Codex image-generation responses uploaded back into the thread) are covered in [Files & Image Attachments](/docs/file-attachments).
+
+## Next
+
+<Cards>
+  <Card href="/docs/acp-feature-support" title="ACP Feature Support Matrix">
+    Compare every built-in provider's standard ACP and Lody extension capabilities side by side.
+  </Card>
+  <Card href="/docs/slash-commands" title="Slash Command Hub">
+    Switch models, roles, MCP servers, prompts, and agent commands from `/`.
+  </Card>
+  <Card href="/docs/file-attachments" title="Files & Image Attachments">
+    Attach screenshots, CSVs, and documents, and inspect agent-generated images inline.
+  </Card>
+  <Card href="/docs/ai-providers" title="AI Providers">
+    Configure environments, refresh capabilities, and manage isolated profiles.
+  </Card>
+</Cards>

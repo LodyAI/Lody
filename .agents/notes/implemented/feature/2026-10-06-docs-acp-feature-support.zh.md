@@ -7,7 +7,7 @@ Language: [English](2026-10-06-docs-acp-feature-support.md)
 ## 摘要
 
 从 Codex 或 Claude Code 迁移过来的读者，此前只能翻适配器源码才能知道 Lody 各内置 provider
-支持哪些能力。文档站在两种语言下提供 `(migrating)/acp-feature-support`：先简要说明 ACP 与
+支持哪些能力。文档站在两种语言下提供 `(reference)/(agents-and-extensions)/acp-feature-support`：先简要说明 ACP 与
 `acp-extension-core` 的 `_meta.lody` 契约，再用一张 provider × 功能矩阵列出标准 ACP 可选
 能力和十项面向用户的 v1 Agent 扩展能力。矩阵来自已发布适配器与外部 ACP 服务的能力常量、
 `InitializeResponse` 和源码，是文档快照而非运行时探测，因此 provider 升级后可能滞后，需要
@@ -23,8 +23,7 @@ Language: [English](2026-10-06-docs-acp-feature-support.md)
 
 ## 决策
 
-- 新增 `site-docs/content/docs/{en,zh}/(migrating)/acp-feature-support.mdx`，并写入两个
-  `(migrating)/meta.json`。在迁移页正文和「下一步」卡片中加入链接。这是对
+- 提供 `site-docs/content/docs/{en,zh}/(reference)/(agents-and-extensions)/acp-feature-support.mdx`。在迁移页正文和「下一步」卡片中加入链接。这是对
   [信息架构记录](2026-10-01-docs-information-architecture.zh.md)所定义读者路径分组的扩展。
 - 说明 ACP、`acp-extension-core` 的协商模型和 `_meta.lody` 能力键，并链接协议官网与公开
   契约仓库。

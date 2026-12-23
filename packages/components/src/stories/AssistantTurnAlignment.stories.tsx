@@ -31,10 +31,12 @@ import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { conversation } from '@lody/views/conversation/tokens.stylex';
+import { themeColors } from '@/style/theme-colors.stylex';
 import { conversationFontSizeAtom } from '@/atoms/settings';
 import { InterfaceFontController } from '@/components/interface-font-controller';
 import { ForceMobileLayoutProvider } from '@/hooks/use-mobile';
 import { SessionPinContext } from '@/components/sessions/session-pin-context';
+import { PermissionPrompt } from '@/components/sessions/floating-permission-request';
 import { createConversationViewFromHistory, type ConversationView } from '@/lib/conversation-view';
 const alignmentSceneStyles = stylex.create({
   viewport: {
@@ -51,6 +53,35 @@ const alignmentSceneStyles = stylex.create({
     backgroundColor: 'hsl(var(--background) / 1)',
     height,
   }),
+  approvalShell: {
+    display: 'flex',
+    flexDirection: 'column',
+    height: '560px',
+    width: '100%',
+    backgroundColor: themeColors.background,
+  },
+  approvalStream: {
+    flex: 1,
+    minHeight: 0,
+    overflow: 'hidden',
+  },
+  approvalDock: {
+    width: '100%',
+    maxWidth: 'calc(48rem + 36px)',
+    marginInline: 'auto',
+    paddingInline: '18px',
+    paddingBottom: '16px',
+    boxSizing: 'border-box',
+  },
+  wideTableShell: {
+    width: '680px',
+    height: '460px',
+    marginInline: 'auto',
+    backgroundColor: themeColors.background,
+    borderWidth: '1px',
+    borderStyle: 'dashed',
+    borderColor: themeColors.border,
+  },
 });
 
 const storyLayout = stylex.create({
@@ -858,6 +889,55 @@ export const DesktopScrollToLatestWaiting: Story = {
     const visibleButton = await leaveScrollToLatestVisible(canvasElement, viewport);
     await expect(visibleButton.querySelector('.lucide-arrow-down')).not.toBeNull();
   },
+};
+
+const shortConversationItems: ChatStreamItem[] = [
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 0,
+    message: {
+      id: 'short-user-1',
+      role: 'user',
+      timestamp: '2026-09-19T00:00:00Z',
+      items: [{ type: 'text', text: 'Summarize the latest lint check result.' }],
+    },
+  },
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 1,
+    message: {
+      id: 'short-assistant-1',
+      role: 'assistant',
+      timestamp: '2026-09-19T00:00:02Z',
+      endedAt: Date.parse('2026-09-19T00:00:05Z'),
+      read: true,
+      finished: true,
+      items: [
+        {
+          type: 'text',
+          text: 'All checks passed cleanly with zero warnings across `@lody/components`.',
+        },
+      ],
+    },
+  },
+];
+
+export const ShortConversationNoScrollFab: Story = {
+  args: { sessionId, items: shortConversationItems, renderMessageRow },
+  render: () => (
+    <div {...stylex.props(storyLayout.frame2)}>
+      <SessionChatStreamView
+        items={shortConversationItems}
+        sessionId={sessionId}
+        xstyle={alignmentSceneStyles.fill}
+        renderMessageRow={renderMessageRow}
+        lastAssistantMessageId="short-assistant-1"
+        lastCompletedAssistantMessageId="short-assistant-1"
+      />
+    </div>
+  ),
 };
 
 export const DesktopFinishedTurn: Story = {
@@ -1850,6 +1930,125 @@ export const AdjacentThoughtsAndTools: Story = {
           />
         </div>
       </Provider>
+    );
+  },
+};
+
+/**
+ * Pending-approval command turn (`demo-codex` shape): the activity header uses
+ * pending wording ("Wants to run 1 command"), the command card strips raw outer
+ * and embedded backticks (such as ``Run `pnpm --filter @relay/web test ...` ``),
+ * and sub-second elapsed durations never flash `(Worked for 0s)`.
+ */
+export const PendingCommandApproval: Story = {
+  args: { sessionId, items: [], renderMessageRow },
+  globals: { theme: 'light', locale: 'en' },
+  render: () => {
+    const permission = {
+      requestId: 'demo-codex-req-1',
+      _meta: {
+        permission: {
+          version: 1,
+          title: 'Run command?',
+          description: 'demo-codex wants to run the web test suite before committing.',
+        },
+      },
+      options: [
+        { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' as const },
+        { optionId: 'allow_session', name: 'Allow for session', kind: 'allow_always' as const },
+        { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' as const },
+      ],
+    };
+    const pendingToolCall: Extract<MessageContent, { type: 'tool_call' }> = {
+      type: 'tool_call',
+      toolCallId: 'demo-codex-cmd-1',
+      kind: 'execute',
+      status: 'pending',
+      title: 'Run `pnpm --filter @relay/web test -- --watch=false`',
+      content: [],
+      permissionRequest: permission,
+    };
+    const startedMs = Date.now() - 250;
+    const message: SessionHistoryParsed = {
+      id: 'demo-codex-pending-approval',
+      role: 'assistant',
+      timestamp: new Date(startedMs).toISOString(),
+      startedAt: startedMs,
+      read: true,
+      finished: false,
+      items: [
+        {
+          type: 'text',
+          text: 'I will verify the web test suite before applying the final patch.',
+          messagePhase: 'commentary',
+        },
+        pendingToolCall,
+      ],
+    };
+    return (
+      <WithRuntime>
+        <div {...stylex.props(alignmentSceneStyles.approvalShell)}>
+          <div {...stylex.props(alignmentSceneStyles.approvalStream)}>
+            <SessionChatStreamView
+              sessionId={sessionId}
+              items={[{ type: 'message', sessionId, message, turnIndex: 0 }]}
+              lastAssistantMessageId={message.id}
+              renderMessageRow={renderMessageRow}
+              agentActivityLabel="Waiting for your permission"
+              agentActivityTone="warning"
+              agentActivityShimmer={false}
+            />
+          </div>
+          <div {...stylex.props(alignmentSceneStyles.approvalDock)}>
+            <PermissionPrompt
+              toolCall={pendingToolCall}
+              permission={permission}
+              onSelect={() => undefined}
+              onStop={() => undefined}
+            />
+          </div>
+        </div>
+      </WithRuntime>
+    );
+  },
+};
+
+/** Wide Markdown table inside a conversation turn must scroll horizontally within the column. */
+export const WideMarkdownTableInTurn: Story = {
+  args: { sessionId, items: [], renderMessageRow },
+  globals: { theme: 'light', locale: 'en' },
+  render: () => {
+    const tableMarkdown = [
+      '### Release verification matrix',
+      '',
+      '| Service | Package | Owner | Environment | Commit SHA | Region | Latency p50 | Latency p99 | Error Rate | Rollout Stage | Verification Command | Notes |',
+      '| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: | --- | --- | --- |',
+      '| web-gateway | `@relay/web` | frontend-core | staging-us-east-1 | `a94f31bc7e2d` | us-east-1 | 18ms | 64ms | 0.02% | Canary 25% | `pnpm --filter @relay/web test -- --watch=false` | Horizontal scroll stays inside the reading column |',
+      '| sync-worker | `@relay/sync` | runtime-team | prod-eu-west-1 | `8b2c409fa10e` | eu-west-1 | 11ms | 42ms | 0.00% | Stable 100% | `pnpm --filter @relay/sync test -- --run` | Verified after schema migration |',
+      '| edge-proxy | `@relay/edge` | infra-core | prod-ap-east-1 | `3d77f891cc42` | ap-east-1 | 7ms | 29ms | 0.01% | Stable 100% | `pnpm --filter @relay/edge typecheck` | All health probes green |',
+    ].join('\n');
+    const message: SessionHistoryParsed = {
+      id: 'demo-codex-wide-table',
+      role: 'assistant',
+      timestamp: '2026-12-22T12:00:00.000Z',
+      startedAt: Date.parse('2026-12-22T12:00:00.000Z'),
+      endedAt: Date.parse('2026-12-22T12:00:00.400Z'),
+      read: true,
+      finished: true,
+      items: [{ type: 'text', text: tableMarkdown }],
+    };
+    return (
+      <WithRuntime>
+        <div {...stylex.props(alignmentSceneStyles.wideTableShell)}>
+          <SessionChatStreamView
+            sessionId={sessionId}
+            items={[{ type: 'message', sessionId, message, turnIndex: 0 }]}
+            lastAssistantMessageId={message.id}
+            lastCompletedAssistantMessageId={message.id}
+            renderMessageRow={renderMessageRow}
+          />
+        </div>
+      </WithRuntime>
     );
   },
 };

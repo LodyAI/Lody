@@ -1,9 +1,13 @@
+#[path = "git_hosts/mod.rs"]
+pub mod git_hosts;
 #[path = "mcp_feedback_runtime.rs"]
 mod mcp_feedback_runtime;
 #[path = "mcp_simulator_runtime.rs"]
-mod mcp_simulator_runtime;
+pub(crate) mod mcp_simulator_runtime;
 #[path = "mcp_today_runtime.rs"]
 mod mcp_today_runtime;
+#[path = "session_edit.rs"]
+mod session_edit;
 
 use crate::invocation_context::{
     resolve_active_invocation_context, resolve_session_exists_in_workspace,
@@ -14,9 +18,9 @@ use crate::{
     ts_schedule_sync_gate,
 };
 use lody_app::{
-    AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, McpHttpEndpointConfig,
-    PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink, UserId, VerifiedPrincipal,
-    WorkspaceId,
+    AppCommand, AppQuery, AppResponse, ApplicationService, ErrorCode, LocalProjectId,
+    McpHttpEndpointConfig, PortError, PortErrorKind, PortResult, SessionId, TerminalEventSink,
+    UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
 };
 use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress, AcpBinaryProgress,
@@ -26,6 +30,7 @@ use lody_ports::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 fn e2ee_pairing_unavailable() -> PortError {
@@ -33,6 +38,48 @@ fn e2ee_pairing_unavailable() -> PortError {
 }
 
 impl ApplicationService for DaemonRuntime {
+    fn verify_session_machine_access(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        requester_user_id: &str,
+    ) -> PortResult<bool> {
+        let requester = requester_user_id.trim();
+        if requester.is_empty() {
+            return Ok(false);
+        }
+        let local_project_id = self
+            .data_plane
+            .as_ref()
+            .and_then(|dp| {
+                dp.read_session_meta_entry(workspace_id, &session_id.0)
+                    .ok()
+                    .flatten()
+            })
+            .and_then(|meta| meta.local_project_id)
+            .map(|pid| pid.trim().to_string())
+            .filter(|pid| !pid.is_empty())
+            .map(LocalProjectId);
+        let backend = self.deps.backend.as_ref().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Machine access verification is unavailable.",
+            )
+        })?;
+        match backend
+            .control_plane()
+            .verify_machine_access(&lody_ports::MachineAccessCheck {
+                workspace_id: workspace_id.clone(),
+                requester_user_id: UserId(requester.to_string()),
+                machine_id: Some(self.deps.machine_id.clone()),
+                local_project_id,
+            }) {
+            Ok(lody_ports::MachineAccessDecision::Allowed) => Ok(true),
+            Ok(lody_ports::MachineAccessDecision::Denied { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn verified_session_control(
         &self,
         caller: &VerifiedPrincipal,
@@ -42,9 +89,14 @@ impl ApplicationService for DaemonRuntime {
     ) -> PortResult<Value> {
         use crate::e2ee_gateway::e2ee_gateway_dispatch as rpc;
         match method {
+            "session/dispatch-turn" => rpc::session_dispatch_turn(self, caller, ws, &params),
             "session/cancel" => rpc::session_cancel(self, caller, ws, &params),
             "session/steer" => rpc::session_steer(self, caller, ws, &params),
             "session/withdraw-input" => rpc::session_withdraw_input(self, caller, ws, &params),
+            "session/terminate" => session_edit::session_terminate(self, caller, ws, params),
+            "session/edit-and-resend" => {
+                session_edit::session_edit_and_resend(self, caller, ws, params)
+            }
             _ => Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "unsupported session control",
@@ -150,6 +202,153 @@ impl ApplicationService for DaemonRuntime {
         self.provider_rpc(ws, method, params, host, binary, auth)
     }
 
+    fn memory_provider_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        relayed: bool,
+        params: &Value,
+    ) -> PortResult<Value> {
+        let registry = self.memory_providers_registry();
+        let host: Option<Arc<dyn crate::memory_providers::MemoryProviderHost>> =
+            self.data_plane.as_ref().map(|dp| {
+                let runtime = self.clone();
+                let caller_owned = caller.clone();
+                let ws_owned = workspace_id.clone();
+                let mid = self.deps.machine_id.0.clone();
+                let dp_for_unselect = Arc::clone(dp);
+                let unselect_fn: crate::memory_providers::UnselectPiExtensionsFn =
+                    Arc::new(move |paths: &[String]| {
+                        let dropped: std::collections::HashSet<&str> =
+                            paths.iter().map(String::as_str).collect();
+                        let configs =
+                            dp_for_unselect.list_machine_agent_configs(&ws_owned, &mid)?;
+                        for mut cfg in configs {
+                            if cfg.get("agentType").and_then(Value::as_str) != Some("pi") {
+                                continue;
+                            }
+                            let Some(selected) = cfg
+                                .get("runtimeOverrides")
+                                .and_then(|o| o.get("piExtensions"))
+                                .and_then(Value::as_array)
+                            else {
+                                continue;
+                            };
+                            let kept: Vec<Value> = selected
+                                .iter()
+                                .filter(|v| v.as_str().is_none_or(|path| !dropped.contains(path)))
+                                .cloned()
+                                .collect();
+                            if kept.len() == selected.len() {
+                                continue;
+                            }
+                            if let Some(overrides) = cfg
+                                .get_mut("runtimeOverrides")
+                                .and_then(Value::as_object_mut)
+                            {
+                                if kept.is_empty() {
+                                    overrides.remove("piExtensions");
+                                } else {
+                                    overrides
+                                        .insert("piExtensions".to_string(), Value::Array(kept));
+                                }
+                                if overrides.is_empty()
+                                    && let Some(obj) = cfg.as_object_mut()
+                                {
+                                    obj.remove("runtimeOverrides");
+                                }
+                            }
+                            machine_agent_config::control_machine_agent_config(
+                                &runtime,
+                                &caller_owned,
+                                &ws_owned,
+                                serde_json::json!({
+                                    "action": "upsert",
+                                    "config": cfg,
+                                }),
+                            )?;
+                        }
+                        Ok(())
+                    });
+                Arc::new(crate::memory_providers::WorkspaceMemoryProviderHost::new(
+                    Arc::clone(dp),
+                    workspace_id.clone(),
+                    self.deps.machine_id.0.clone(),
+                    unselect_fn,
+                )) as Arc<dyn crate::memory_providers::MemoryProviderHost>
+            });
+        let params_owned = params.clone();
+        self.block_on_sync("tokio runtime unavailable for machine/memory", async move {
+            Ok(registry.handle_request(&params_owned, relayed, host).await)
+        })
+    }
+
+    fn list_machine_pi_extensions(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        config_id: Option<&str>,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot scan Pi extensions",
+            ));
+        }
+        let provider_env = if let Some(cid) = config_id {
+            let dp = self
+                .data_plane
+                .clone()
+                .or_else(|| self.data_plane_slot.read().clone())
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Provider config is not a builtin Pi provider on this machine.",
+                    )
+                })?;
+            let Some(cfg) = dp.read_agent_config(workspace_id, &self.deps.machine_id.0, cid)?
+            else {
+                return Ok(serde_json::json!({
+                    "success": false,
+                    "error": "Provider config is not a builtin Pi provider on this machine.",
+                }));
+            };
+            if cfg["cliType"].as_str() != Some("builtin") || cfg["agentType"].as_str() != Some("pi")
+            {
+                return Ok(serde_json::json!({
+                    "success": false,
+                    "error": "Provider config is not a builtin Pi provider on this machine.",
+                }));
+            }
+            let env_map: std::collections::BTreeMap<String, String> = cfg
+                .get("env")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(env_map)
+        } else {
+            None
+        };
+        match self
+            .deps
+            .artifacts
+            .discover_pi_extensions(provider_env.as_ref())
+        {
+            Ok(discovery) => Ok(serde_json::json!({
+                "success": true,
+                "discovery": discovery,
+            })),
+            Err(err) => Ok(serde_json::json!({
+                "success": false,
+                "error": err.message,
+            })),
+        }
+    }
+
     fn refresh_acp_capabilities(
         &self,
         caller: &VerifiedPrincipal,
@@ -192,6 +391,19 @@ impl ApplicationService for DaemonRuntime {
             .is_some_and(|rh| rh.trigger_cloud_recheck())
     }
 
+    fn proxy_remote_machine_rpc(
+        &self,
+        input: lody_ports::RemoteMachineRpcProxyInput,
+    ) -> PortResult<Value> {
+        let Some(rh) = self.remote_sync_handle_cloned() else {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "remote_rpc_unavailable",
+            ));
+        };
+        rh.proxy_remote_machine_rpc(input)
+    }
+
     fn notify_data_plane_room_changed(
         &self,
         workspace_id: &WorkspaceId,
@@ -199,6 +411,10 @@ impl ApplicationService for DaemonRuntime {
     ) {
         self.handle_data_plane_room_changed(workspace_id, room);
         ts_schedule_sync_gate::handle_schedule_room_changed(self, workspace_id, room);
+    }
+
+    fn refresh_local_project_git_metadata(&self) {
+        Self::refresh_local_project_git_metadata(self);
     }
 
     fn bootstrap_trusted_local_workspace_supervisor(
@@ -214,7 +430,7 @@ impl ApplicationService for DaemonRuntime {
     }
 
     fn machine_monitor_sampler(&self) -> Option<Arc<dyn MachineMonitorSampler>> {
-        Some(Arc::clone(&self.machine_monitor))
+        Some(self.machine_monitor.clone())
     }
 
     fn machine_status(
@@ -267,6 +483,26 @@ impl ApplicationService for DaemonRuntime {
         Ok("not-owned".to_string())
     }
 
+    fn dispatch_session_turn_with_origin(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        session_id: &SessionId,
+        turn: lody_ports::LoroPendingUserTurn,
+        input_origin: Option<&str>,
+    ) -> PortResult<String> {
+        self.tonbo_hold.mark_activity("rpc:session/dispatch-turn");
+        if let Some(runner) = &self.loro_runner {
+            return runner.offer_rpc_turn_with_origin(
+                workspace_id,
+                &session_id.0,
+                turn,
+                input_origin,
+            );
+        }
+        Ok("not-owned".to_string())
+    }
+
     fn steer_session_rpc(
         &self,
         caller: &VerifiedPrincipal,
@@ -284,6 +520,12 @@ impl ApplicationService for DaemonRuntime {
         } else {
             None
         }
+    }
+
+    fn project_history(&self) -> Option<Arc<dyn lody_app::ProjectHistoryPort>> {
+        Some(Arc::new(
+            crate::history_import::service::RuntimeProjectHistory::new(self.clone()),
+        ))
     }
 
     fn session_fork(&self) -> Option<Arc<dyn lody_app::SessionForkPort>> {
@@ -445,6 +687,143 @@ impl ApplicationService for DaemonRuntime {
         self.request_preview(caller, ws, method, params)
     }
 
+    fn plugin_machine_rpc(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot invoke plugin RPCs",
+            ));
+        }
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_machine_rpc(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            !caller.is_remote(),
+            scope_grant,
+            method,
+            params,
+        )
+    }
+
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        machine_owner: bool,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot invoke plugin RPCs",
+            ));
+        }
+        let resolver = self
+            .encrypted_plugin_root_resolver
+            .read()
+            .clone()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let encrypted_root = resolver
+            .encrypted_plugin_root(workspace_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_encrypted_machine_rpc(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            machine_owner,
+            &encrypted_root,
+            scope_grant,
+            method,
+            params,
+        )
+    }
+
+    fn plugin_control_http(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        body: &Value,
+    ) -> PortResult<Value> {
+        if caller.is_remote() || matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "only local host may call /plugin/control",
+            ));
+        }
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        if let Some(enc_ws_id) = body
+            .get("encryptedWorkspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_ws = WorkspaceId(enc_ws_id.to_string());
+            let resolver = self
+                .encrypted_plugin_root_resolver
+                .read()
+                .clone()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Encrypted workspace not running",
+                    )
+                })?;
+            let encrypted_root = resolver.encrypted_plugin_root(&target_ws)?.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+            return self.plugin_worker.call_encrypted_plugin_control(
+                &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+                &target_ws,
+                &self.deps.machine_id.0,
+                &user_id,
+                &encrypted_root,
+                body,
+            );
+        }
+        self.plugin_worker.call_plugin_control(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            body,
+        )
+    }
+
     fn revoke_preview_candidate(
         &self,
         _caller: &VerifiedPrincipal,
@@ -477,6 +856,16 @@ impl ApplicationService for DaemonRuntime {
         params: Value,
     ) -> PortResult<Value> {
         machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
+    }
+
+    fn control_sorbet(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        crate::sorbet_rpc::control_sorbet(self, caller, workspace_id, method, params)
     }
 
     fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
@@ -566,6 +955,38 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn ios_simulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_ios_simulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
+        )
+    }
+
+    fn android_emulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_android_emulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
+        )
+    }
+
     fn propose_schedule_with_options(
         &self,
         caller: &VerifiedPrincipal,
@@ -594,6 +1015,14 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn list_dsh_providers(
+        &self,
+        _caller: &VerifiedPrincipal,
+        workspace_id: Option<&WorkspaceId>,
+    ) -> PortResult<Vec<(String, String)>> {
+        crate::machine_agent_config::list_dsh_providers(self, workspace_id)
+    }
+
     fn code_collab_extended_rpc(
         &self,
         caller: &VerifiedPrincipal,
@@ -609,5 +1038,164 @@ impl ApplicationService for DaemonRuntime {
             method,
             params,
         )
+    }
+
+    fn control_machine_git_host(
+        &self,
+        caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        params: Value,
+    ) -> PortResult<Value> {
+        let data_dir = match self.project_catalog_data_dir.clone() {
+            Some(dir) => dir,
+            None => lody_env::HostEnv::from_process()
+                .map(|env| env.data_dir)
+                .map_err(|err| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        format!("Lody data directory is not configured: {err}"),
+                    )
+                })?,
+        };
+        let service = git_host_service_for_dir(data_dir, Arc::clone(&self.deps.clock));
+        let local_projects = match self.query(caller, AppQuery::ListProjects {}) {
+            Ok(AppResponse::ProjectsListed { projects }) => projects
+                .into_iter()
+                .map(|p| git_hosts::types::LocalProjectDiscoveryHint {
+                    name: p.name,
+                    root_path: p.root_path.display().to_string(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let allow_machine_owner_gh = matches!(
+            caller,
+            VerifiedPrincipal::LocalHost { .. } | VerifiedPrincipal::EncryptedMember { .. }
+        );
+        self.block_on_sync(
+            "tokio runtime unavailable for git-host-control",
+            async move {
+                Ok(service
+                    .execute_control_operation(params, &local_projects, allow_machine_owner_gh)
+                    .await)
+            },
+        )
+    }
+}
+
+pub(crate) fn git_host_service_for_dir(
+    data_dir: std::path::PathBuf,
+    clock: Arc<dyn ClockPort>,
+) -> Arc<git_hosts::GitHostService> {
+    static SERVICES: std::sync::OnceLock<
+        parking_lot::Mutex<
+            std::collections::HashMap<std::path::PathBuf, Arc<git_hosts::GitHostService>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let map = SERVICES.get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock();
+    Arc::clone(
+        guard
+            .entry(data_dir.clone())
+            .or_insert_with(|| Arc::new(git_hosts::GitHostService::new(data_dir, clock))),
+    )
+}
+
+impl DaemonRuntime {
+    pub(crate) fn memory_providers_registry(
+        &self,
+    ) -> Arc<crate::memory_providers::MemoryProviderRegistry> {
+        Arc::clone(self.memory_providers.get_or_init(|| {
+            Arc::new(crate::memory_providers::MemoryProviderRegistry::production(
+                self.project_catalog_data_dir.as_deref(),
+                Arc::clone(&self.deps.clock),
+            ))
+        }))
+    }
+
+    pub(crate) fn block_on_sync<T>(
+        &self,
+        unavailable_msg: &str,
+        fut: impl std::future::Future<Output = PortResult<T>>,
+    ) -> PortResult<T> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else if let Some(rt) = &self.owned_tokio {
+                rt.block_on(fut)
+            } else {
+                Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "single-threaded tokio runtime cannot block_in_place",
+                ))
+            }
+        } else if let Some(rt) = &self.owned_tokio {
+            rt.block_on(fut)
+        } else {
+            Err(PortError::new(PortErrorKind::Internal, unavailable_msg))
+        }
+    }
+
+    pub(crate) fn resolve_project_root_for_query(
+        &self,
+        workspace_id: &WorkspaceId,
+        local_project_id: Option<&LocalProjectId>,
+        explicit_root: Option<PathBuf>,
+    ) -> PortResult<PathBuf> {
+        if let Some(root) = explicit_root {
+            return Ok(root);
+        }
+        if let Some(pid) = local_project_id {
+            match crate::project_ops::with_project_store(&self.deps, workspace_id, |store| {
+                store.get_project(pid)
+            }) {
+                Ok(Some(rec)) => return Ok(rec.root_path),
+                Ok(None) => {
+                    return Err(PortError::new(
+                        PortErrorKind::NotFound,
+                        format!("local project '{}' not found", pid.0),
+                    ));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "missing localProjectId or rootPath",
+        ))
+    }
+
+    pub(crate) fn probe_local_project_member_query(
+        &self,
+        workspace_id: &WorkspaceId,
+        local_project_id: &LocalProjectId,
+    ) -> PortResult<AppResponse> {
+        let resolved_root =
+            self.resolve_project_root_for_query(workspace_id, Some(local_project_id), None)?;
+        if matches!(
+            self.resolve_workspace_mode(workspace_id)?,
+            WorkspaceSecurityMode::Encrypted { .. }
+        ) {
+            let canonical =
+                std::fs::canonicalize(&resolved_root).unwrap_or_else(|_| resolved_root.clone());
+            let raw = canonical.to_string_lossy();
+            let normalized = if cfg!(windows) && raw.len() == 3 && raw.ends_with(":\\") {
+                raw.into_owned()
+            } else {
+                raw.trim_end_matches(['/', '\\']).to_string()
+            };
+            let digest = <sha2::Sha256 as sha2::Digest>::digest(normalized.as_bytes());
+            if format!("local-project-{}", &hex::encode(digest)[..24]) != local_project_id.0 {
+                return Err(PortError::new(
+                    PortErrorKind::NotFound,
+                    "Project group member is unavailable",
+                ));
+            }
+        }
+        Ok(AppResponse::ProjectLocalMemberProbe(
+            self.deps
+                .worktree
+                .probe_local_project_member(&resolved_root),
+        ))
     }
 }
