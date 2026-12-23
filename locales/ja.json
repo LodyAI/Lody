@@ -2886,6 +2886,7 @@
   "sessions.toolContent.downloadBlob": "ファイルをダウンロード",
   "sessions.toolContent.sharedImage": "共有された画像",
   "sessions.toolContent.generatedImage": "生成された画像",
+  "sessions.toolContent.imageNotSaved": "画像は保存されていません",
   "sessions.toolKind.read": "読み取り",
   "sessions.toolKind.edit": "編集",
   "sessions.toolKind.delete": "削除",

@@ -3056,6 +3056,7 @@
   "sessions.toolContent.downloadBlob": "下载文件",
   "sessions.toolContent.sharedImage": "共享的图片",
   "sessions.toolContent.generatedImage": "生成的图片",
+  "sessions.toolContent.imageNotSaved": "图片未保存",
   "sessions.toolKind.read": "读取",
   "sessions.toolKind.edit": "编辑",
   "sessions.toolKind.delete": "删除",

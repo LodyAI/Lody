@@ -2886,6 +2886,7 @@
   "sessions.toolContent.downloadBlob": "Скачать файл",
   "sessions.toolContent.sharedImage": "Общее изображение",
   "sessions.toolContent.generatedImage": "Сгенерированное изображение",
+  "sessions.toolContent.imageNotSaved": "Изображение не сохранено",
   "sessions.toolKind.read": "Чтение",
   "sessions.toolKind.edit": "Редактирование",
   "sessions.toolKind.delete": "Удаление",

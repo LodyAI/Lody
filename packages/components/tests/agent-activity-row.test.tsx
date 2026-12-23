@@ -614,6 +614,66 @@ describe('live agent status', () => {
     expect(taskStop.textContent).toBe('{"task_id":"b7q2"}');
   });
 
+  it('shows the image a tool saved in its step, and says when an image was not saved', async () => {
+    await render(
+      liveTurn([
+        {
+          type: 'tool_call',
+          toolCallId: 'screenshot-1',
+          title: 'Take screenshot',
+          kind: 'other',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'image',
+                data: '',
+                mimeType: 'image/png',
+                _meta: {
+                  lody: {
+                    sessionImage: {
+                      imageId: 'tool-screenshot',
+                      mimeType: 'image/png',
+                      fileName: 'tool-image.png',
+                      sizeBytes: 68,
+                    },
+                  },
+                },
+              },
+            },
+            {
+              type: 'content',
+              content: {
+                type: 'image',
+                data: '',
+                mimeType: 'image/png',
+                _meta: { lody: { imageOmitted: true } },
+              },
+            },
+          ],
+        },
+      ]),
+      { label: 'Working' }
+    );
+    const button = (text: string) =>
+      [...container.querySelectorAll('button')].find((candidate) =>
+        candidate.textContent?.includes(text)
+      )!;
+    await expandActivityGroup();
+    if (button('Take screenshot').getAttribute('aria-expanded') !== 'true') {
+      await act(async () => button('Take screenshot').click());
+    }
+    const sheet = container.querySelector('[data-tool-detail-sheet]');
+    const sections = [...(sheet?.children ?? [])];
+    expect(sections).toHaveLength(2);
+    // The saved image loads through the conversation's image reader; this test has no
+    // image backend, so the reader reports the load failure with its Retry action.
+    expect(sections[0]!.textContent).toContain('Unable to load image');
+    expect(sections[0]!.textContent).toContain('Retry');
+    expect(sections[1]!.textContent).toBe('Image not saved');
+  });
+
   it('shows a shell step text result verbatim instead of reflowing it as Markdown', async () => {
     // Pi sessions recorded before its results became terminal output stored
     // them as plain text content.

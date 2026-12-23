@@ -20,7 +20,8 @@ conversion. A real authenticated Kimi request has not been verified.
 [Kimi PR #20](https://github.com/LodyAI/acp-extension-kimi/pull/20) fixes the source
 conversion (`packages/acp-extension-kimi/packages/acp-server/src/convert.ts`). It keeps
 the original output for non-media or unrecognized arrays and still sends `rawOutput`. Lody's existing [tool-image history policy](2026-10-11-drop-tool-images-from-history.md)
-removes structured images rather than persisting or displaying them. A generic
+originally removed structured images; it now shows each one as a saved session image
+or a "not saved" marker, never as encoded text. A generic
 base64 heuristic in Lody could discard legitimate text and is not required for this
 known provider format. Existing stored results are not rewritten.
 

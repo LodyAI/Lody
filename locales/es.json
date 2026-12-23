@@ -2886,6 +2886,7 @@
   "sessions.toolContent.downloadBlob": "Descargar archivo",
   "sessions.toolContent.sharedImage": "Imagen compartida",
   "sessions.toolContent.generatedImage": "Imagen generada",
+  "sessions.toolContent.imageNotSaved": "Imagen no guardada",
   "sessions.toolKind.read": "Leer",
   "sessions.toolKind.edit": "Editar",
   "sessions.toolKind.delete": "Eliminar",
