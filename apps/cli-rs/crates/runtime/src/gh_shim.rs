@@ -1339,7 +1339,7 @@ mod tests {
         fs::write(
             &fake_git,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--exec-path\" ]; then echo '{}'; exit 0; fi\nif [ \"$1\" = \"config\" ]; then exit 1; fi\nif [ \"$1\" = \"credential\" ]; then exit 0; fi\nprintf '%s\\n' \"$* | SSH=$GIT_SSH_COMMAND\" >> '{}'\nif [ \"$1\" = \"ls-remote\" ]; then exit 0; fi\nif [ \"$1\" = \"remote-ext\" ]; then exit 0; fi\nexit 1\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--exec-path\" ]; then echo '{}'; exit 0; fi\nif [ \"$1\" = \"config\" ]; then exit 1; fi\nif [ \"$1\" = \"credential\" ]; then cat > /dev/null; exit 0; fi\nprintf '%s\\n' \"$* | SSH=$GIT_SSH_COMMAND\" >> '{}'\nif [ \"$1\" = \"ls-remote\" ]; then exit 0; fi\nif [ \"$1\" = \"remote-ext\" ]; then exit 0; fi\nexit 1\n",
                 exec_dir.display(),
                 log_file.display()
             ),

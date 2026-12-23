@@ -3053,6 +3053,7 @@
   "sessions.toolContent.downloadBlob": "Download blob",
   "sessions.toolContent.sharedImage": "Shared image",
   "sessions.toolContent.generatedImage": "Generated image",
+  "sessions.toolContent.imageNotSaved": "Image not saved",
   "sessions.toolKind.read": "Read",
   "sessions.toolKind.edit": "Edit",
   "sessions.toolKind.delete": "Delete",

@@ -12,7 +12,7 @@ Kimi 可能把含有 Base64 图片的媒体工具结果生成为一整段 JSON �
 
 ## 边界与取舍
 
-[Kimi PR #20](https://github.com/LodyAI/acp-extension-kimi/pull/20) 修复源码中的转换（`packages/acp-extension-kimi/packages/acp-server/src/convert.ts`）。非媒体结果和无法识别的数组保留原有表示方式，`rawOutput` 也继续发送。Lody 现有的[工具图片历史策略](2026-10-11-drop-tool-images-from-history.zh.md)会移除结构化图片，而不是保存或显示它们。在 Lody 中通用地识别 Base64 可能误删正常文本，对已知的供应商格式也没有必要。已有的历史记录不会被改写。
+[Kimi PR #20](https://github.com/LodyAI/acp-extension-kimi/pull/20) 修复源码中的转换（`packages/acp-extension-kimi/packages/acp-server/src/convert.ts`）。非媒体结果和无法识别的数组保留原有表示方式，`rawOutput` 也继续发送。Lody 现有的[工具图片历史策略](2026-10-11-drop-tool-images-from-history.zh.md)最初会移除结构化图片；现在会把每张图片显示为已保存的会话图片或“未保存”标记，不会显示为编码文本。在 Lody 中通用地识别 Base64 可能误删正常文本，对已知的供应商格式也没有必要。已有的历史记录不会被改写。
 
 ## 交付与证据
 

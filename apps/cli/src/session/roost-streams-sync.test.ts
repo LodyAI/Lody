@@ -52,6 +52,8 @@ type FakeStreamServer = {
   setWriteBlocked(status: 403 | 507 | null): void;
   setRequireToken(token: string | null): void;
   setHidePrefixBytes(count: number): void;
+  /** Serves one body per read and holds reads from `offset` until `null`; resolves once one is held. */
+  holdReadsFrom(offset: number | null): Promise<void>;
 };
 
 function createFakeStreamServer(baseUrl = 'https://streams.invalid'): FakeStreamServer {
@@ -70,6 +72,8 @@ function createFakeStreamServer(baseUrl = 'https://streams.invalid'): FakeStream
   let writeBlockedStatus: 403 | 507 | null = null;
   let requiredToken: string | null = null;
   let hidePrefixBytes = 0;
+  let heldFrom: number | null = null;
+  let reportHeld = () => {};
 
   const ensureEntry = (key: string) => {
     let entry = streams.get(key);
@@ -228,19 +232,32 @@ function createFakeStreamServer(baseUrl = 'https://streams.invalid'): FakeStream
         init?.signal?.addEventListener('abort', onAbort, { once: true });
       });
     }
-    const slice = entry.bodies.filter((_, index) => entry.offsets[index]! >= effectiveFrom);
+    if (heldFrom !== null && effectiveFrom >= heldFrom) {
+      reportHeld();
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('Aborted', 'AbortError')),
+          { once: true }
+        );
+      });
+    }
+    const slice = entry.bodies
+      .filter((_, index) => entry.offsets[index]! >= effectiveFrom)
+      .slice(0, heldFrom === null ? undefined : 1);
     const merged = new Uint8Array(slice.reduce((sum, item) => sum + item.byteLength, 0));
     let pos = 0;
     for (const item of slice) {
       merged.set(item, pos);
       pos += item.byteLength;
     }
+    const nextOffset = heldFrom === null ? entry.totalBytes : effectiveFrom + merged.byteLength;
     return new Response(merged, {
       status: 200,
       headers: {
         'Content-Type': 'application/octet-stream',
-        'Stream-Next-Offset': formatOffset(entry.totalBytes),
-        'Stream-Up-To-Date': 'true',
+        'Stream-Next-Offset': formatOffset(nextOffset),
+        ...(nextOffset >= entry.totalBytes ? { 'Stream-Up-To-Date': 'true' } : {}),
       },
     });
   };
@@ -266,6 +283,12 @@ function createFakeStreamServer(baseUrl = 'https://streams.invalid'): FakeStream
     },
     setHidePrefixBytes(count) {
       hidePrefixBytes = count;
+    },
+    holdReadsFrom(offset) {
+      heldFrom = offset;
+      return new Promise((resolve) => {
+        reportHeld = resolve;
+      });
     },
   };
 }
@@ -463,6 +486,154 @@ describe('RoostStreamsSync (Native Effect explicit mode)', () => {
         expect(getOffsets[0]).toBe(savedNextOffset);
       } finally {
         await sync2.close();
+      }
+    });
+  });
+
+  it('downloads a stream once more when Roost 0.4.0 left its cursor behind, across a crash and without losing unsent turns', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const dbPath = join(dir, 'upgrade.sqlite3');
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const streamPath = `/ds/lody/${encodeURIComponent(physicalStreamId)}`;
+      const remoteId = roostStreamsSyncRemoteId('lody', physicalStreamId);
+      const cursorKey = { table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE, key: remoteId };
+
+      const peer = await openNativeOwner(join(dir, 'peer.sqlite3'), 32);
+      const peerStream = peer.client.stream(localStreamId);
+      const peerTurns: Uint8Array[] = [];
+      const peerItems: Uint8Array[][] = [];
+      for (const n of [1, 2, 3]) {
+        const created = await peerStream.create([], JSON.stringify({ peer: n }));
+        peerTurns.push(created.updates[0]!.turnId);
+        const pulled = await peerStream.pullPendingBatch({ remoteId }, { maxBytes: 1024 * 1024 });
+        peerItems.push(pulled!.items);
+        await peerStream.confirmPendingBatch({ remoteId }, pulled!.receipt);
+        server.appendRaw('lody', physicalStreamId, encodeRoostStreamItems(pulled!.items));
+      }
+      await peer.release();
+      const remote = server.streams.get(streamPath)!;
+
+      // 0.4.0 applied turn 1, skipped 2 and 3, and still stored the end of the stream.
+      const before = await openNativeOwner(dbPath, 31);
+      const beforeStream = before.client.stream(localStreamId);
+      await beforeStream.importRemoteBatch({ remoteId }, { items: peerItems[0]!, partial: true });
+      const unsent = (await beforeStream.create([], JSON.stringify({ local: 'unsent' })))
+        .updates[0]!.turnId;
+      const legacyCursor = {
+        version: 1,
+        streamUrl: `${server.baseUrl}${streamPath}`,
+        nextOffset: formatOffset(remote.totalBytes),
+        updatedAtMs: 1,
+      };
+      await beforeStream.compareAndWriteIndex(
+        [{ ...cursorKey, value: null }],
+        [{ ...cursorKey, value: new TextEncoder().encode(JSON.stringify(legacyCursor)) }]
+      );
+      await before.release();
+
+      const open = async () => {
+        const owner = await openNativeOwner(dbPath, 31);
+        const sync = new RoostStreamsSyncLegacy({
+          workspaceId,
+          streamsBaseUrl: server.baseUrl,
+          webSocketEnabled: false,
+          auth: () => Effect.succeed('tok-upgrade'),
+          isOwned: async () => true,
+          acquireOwner: async () => ({ ...owner, release: async () => {} }),
+          resolveLocalStream: async () => localStreamId,
+          fetch: server.fetch,
+          logger: getDefaultLogger(),
+          idleUnsubscribeMs: 0,
+        });
+        server.requests.length = 0;
+        return {
+          sync,
+          stream: owner.client.stream(localStreamId),
+          readOffsets: () =>
+            server.requests.filter((req) => req.method === 'GET').map((req) => req.offset),
+          close: async () => {
+            await sync.close();
+            await owner.release();
+          },
+        };
+      };
+
+      // The process ends after the first page of the recovery.
+      const held = server.holdReadsFrom(remote.offsets[1]!);
+      const crashed = await open();
+      const interrupted = crashed.sync.syncSession(sessionId).catch(() => false);
+      await held;
+      expect(crashed.readOffsets()[0]).toBe('-1');
+      await crashed.close();
+      await interrupted;
+      void server.holdReadsFrom(null);
+
+      const recovered = await open();
+      try {
+        await expect(recovered.sync.syncSession(sessionId)).resolves.toBe(true);
+        expect(recovered.readOffsets()[0]).toBe(formatOffset(remote.offsets[1]!));
+        for (const turnId of [...peerTurns, unsent]) {
+          expect((await recovered.stream.readTurn(turnId)).kind).toBe('found');
+        }
+        const uploaded = remote.bodies.slice(3).flatMap((body) => decodeRoostStreamItems(body));
+        expect(uploaded).toHaveLength(1);
+      } finally {
+        await recovered.close();
+      }
+
+      const restarted = await open();
+      try {
+        await expect(restarted.sync.syncSession(sessionId)).resolves.toBe(true);
+        expect(new Set(restarted.readOffsets())).toEqual(
+          new Set([formatOffset(remote.totalBytes)])
+        );
+        expect(remote.bodies).toHaveLength(4);
+      } finally {
+        await restarted.close();
+      }
+    });
+  });
+
+  it('does not recreate a stream that a 0.4.0 cursor proves is gone', async () => {
+    await withTempDir(async (dir) => {
+      const server = createFakeStreamServer();
+      const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+      const owner = await openNativeOwner(join(dir, 'gone.sqlite3'), 33);
+      const stream = owner.client.stream(localStreamId);
+      await stream.create([], JSON.stringify({ local: 'unsent' }));
+      const cursorKey = {
+        table: ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
+        key: roostStreamsSyncRemoteId('lody', physicalStreamId),
+      };
+      const legacyCursor = {
+        version: 1,
+        streamUrl: `${server.baseUrl}/ds/lody/${encodeURIComponent(physicalStreamId)}`,
+        nextOffset: formatOffset(100),
+        updatedAtMs: 1,
+      };
+      await stream.compareAndWriteIndex(
+        [{ ...cursorKey, value: null }],
+        [{ ...cursorKey, value: new TextEncoder().encode(JSON.stringify(legacyCursor)) }]
+      );
+      const sync = new RoostStreamsSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-gone'),
+        isOwned: async () => true,
+        acquireOwner: async () => ({ ...owner, release: async () => {} }),
+        resolveLocalStream: async () => localStreamId,
+        fetch: server.fetch,
+        logger: getDefaultLogger(),
+        idleUnsubscribeMs: 0,
+      });
+      try {
+        await expect(sync.syncSession(sessionId)).resolves.toBe(false);
+        expect(server.streams.size).toBe(0);
+      } finally {
+        await sync.close();
+        await owner.release();
       }
     });
   });

@@ -532,6 +532,15 @@ async fn loro_config_rejections_persist_visible_chat_failed_without_secrets_or_c
     let secret_key_val = "sk-live-secret-99999999";
 
     let hub = LoroEngineHub::open_dir(&data_dir, mid.clone()).expect("open hub");
+    // The first Machine Flock sync has completed.
+    lody_ports::DataPlaneSyncPort::mark_remote_room_bootstrapped(
+        &*hub,
+        &ws,
+        &lody_ports::DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, mid.0),
+        },
+    )
+    .expect("mark first sync");
     let project = FlockProjectStore::local(Arc::clone(&hub))
         .register_project("chat-failed-proj", &project_dir)
         .expect("register project");
