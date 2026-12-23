@@ -453,6 +453,7 @@ fn quota_and_overload_settlements_emit_recovery_receipts_and_wake_on_capacity() 
         cancelled: false,
         user_stop: false,
         error_message: None,
+        latest_usage: None,
     };
     assert!(!maybe_handle_turn_settlement_for_capacity(
         &deps, &*hub, &user_done
