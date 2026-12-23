@@ -965,24 +965,44 @@ impl CloudCoordinator {
                     });
                     None
                 }
-                "machine/upgrade" => Some(self.handle_machine_upgrade(&req["params"])),
-                "machine/status" => {
-                    let (launch_mode, _, _) = self.session.remote_lifecycle();
-                    let lifecycle =
-                        lody_ports::MachineLifecycleCapability::unsupported_for_mode(&launch_mode);
-                    let mut status = json!({
-                        "type": "machine/status_response",
-                        "machineId": mid,
-                        "success": true,
-                        "lifecycle": lifecycle,
-                    });
-                    if let Some(mut r) = self.machine_resources().await {
-                        status["resources"] = r["resources"].take();
-                        if req["params"]["includeDisk"] == true && r.get("disk").is_some() {
-                            status["disk"] = r["disk"].take();
-                        }
+                "machine/upgrade" => {
+                    if let Ok(permit) = safe_slots.clone().try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let params = req["params"].clone();
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                                return;
+                            }
+                            let (result, trigger) =
+                                owner.handle_machine_upgrade(&scope, &params).await;
+                            response["result"] = result;
+                            owner.send_provider_result(&scope, &target, &response).await;
+                            if let Some(trigger) = trigger {
+                                // Tie the wait task to coordinator shutdown, not this workspace link,
+                                // so link teardown during a long `when-idle` wait does not cancel it.
+                                let waiter_owner = owner.clone();
+                                let waiter_cancel = owner.root_cancel.clone();
+                                drop(tokio::spawn(async move {
+                                    waiter_owner
+                                        .execute_prepared_upgrade_trigger(
+                                            &waiter_cancel,
+                                            trigger,
+                                            Duration::from_secs(1),
+                                        )
+                                        .await;
+                                }));
+                            }
+                        });
+                        continue;
                     }
-                    Some(status)
+                    response["error"] = json!({
+                        "code": "request_failed",
+                        "message": "Machine lifecycle worker busy; retry."
+                    });
+                    None
                 }
                 super::sorbet_rpc::METHOD => {
                     self.start_sorbet_control(
@@ -995,6 +1015,7 @@ impl CloudCoordinator {
                     );
                     continue;
                 }
+                "machine/status" => Some(self.handle_machine_status(link, &req["params"]).await),
                 m if is_safe_machine_rpc_method(m) => {
                     self.start_safe_machine_rpc(
                         link,
