@@ -105,6 +105,7 @@ impl AcpSessionPort for ForkAcpSession {
                         "name": "Allow once",
                         "kind": "allow_once",
                     })],
+                    meta: None,
                 });
             });
             return Ok(());
