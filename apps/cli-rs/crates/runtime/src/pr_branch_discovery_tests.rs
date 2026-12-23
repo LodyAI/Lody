@@ -1166,3 +1166,71 @@ async fn supervisor_loop_does_not_block_on_hanging_github_poller() {
     release_tx.send_replace(true);
     scope.shutdown(std::time::Duration::from_secs(2)).await;
 }
+
+#[tokio::test]
+async fn idle_workspace_runs_one_pass_and_stays_quiet_until_target_appears() {
+    let tmp = TempDir::new().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let client = Arc::new(StubGithubClient {
+        seen_queries: Arc::clone(&seen),
+        results: Arc::new(Mutex::new(Vec::new())),
+        on_call: None,
+    });
+    let (rt, hub, _) = make_runtime(&tmp, client);
+    let ws = WorkspaceId("ws-idle-quiet".to_owned());
+    let bg = crate::pr_poller_runner::PrPollBgRunner::default();
+    let scope = crate::TaskScope::root("idle-quiet-test");
+    let spawner = scope.spawner();
+    let wake = Arc::new(tokio::sync::Notify::new());
+    let now_ms = 1_700_000_000_000;
+
+    // Initial pass runs once and schedules nothing (returns None, does NOT wake).
+    assert_eq!(
+        bg.maybe_start(&rt, &ws, &spawner, &wake, now_ms).await,
+        None
+    );
+    scope.shutdown(std::time::Duration::from_secs(2)).await;
+
+    let scope2 = crate::TaskScope::root("idle-quiet-test-2");
+    let spawner2 = scope2.spawner();
+    // Advance clock well past the old 10s fallback: must NOT start a second pass
+    // or schedule a wakeup when there are no targets.
+    assert_eq!(
+        bg.maybe_start(&rt, &ws, &spawner2, &wake, now_ms + 60_000)
+            .await,
+        None
+    );
+    // Also check wake_notify was NOT triggered.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), wake.notified())
+            .await
+            .is_err(),
+        "idle pass must not wake the supervisor"
+    );
+
+    // Once a new target appears, maybe_start launches a pass immediately.
+    seed_session(
+        &hub,
+        &ws,
+        "s-appears",
+        json!({
+            "machineId": "mach_disc",
+            "userId": "u1",
+            "branchName": "feat/new",
+            "project": { "kind": "github", "repoFullName": "acme/widget" }
+        }),
+    );
+    assert_eq!(
+        bg.maybe_start(&rt, &ws, &spawner2, &wake, now_ms + 61_000)
+            .await,
+        None
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), wake.notified())
+        .await
+        .expect("pass runs once a target appears");
+    assert_eq!(
+        *seen.lock(),
+        vec![("acme/widget".to_owned(), "feat/new".to_owned())]
+    );
+    scope2.shutdown(std::time::Duration::from_secs(2)).await;
+}

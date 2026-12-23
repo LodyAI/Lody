@@ -101,9 +101,11 @@ fn norm_base(raw: &str) -> String {
     raw.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+/// Stable per-target key (no `lastMessageAt` so rows never grow unboundedly).
+/// Prefixed with `{workspace_id}:` so `clear_workspace_state` prunes it cleanly.
 fn discovery_target_key(t: &DiscoveryTarget) -> String {
     format!(
-        "discover:{}:{}:{}:{}:{}:{}:{}:{}",
+        "{}:discover:{}:{}:{}:{}:{}:{}",
         t.workspace_id.0,
         t.session_id.0,
         t.member_id.as_deref().unwrap_or(""),
@@ -111,8 +113,11 @@ fn discovery_target_key(t: &DiscoveryTarget) -> String {
         norm_base(&t.base_url),
         t.repo_path.to_ascii_lowercase(),
         t.branch,
-        t.last_message_at_ms.unwrap_or(-1),
     )
+}
+
+fn discovery_fingerprint(t: &DiscoveryTarget) -> String {
+    t.last_message_at_ms.unwrap_or(-1).to_string()
 }
 
 /// Desired discovery refresh interval matching TS `pr-poller-config.ts`,
@@ -965,12 +970,24 @@ pub async fn discover_github_branches(
                 let t_key = discovery_target_key(&t);
                 let scope = format!("{}:{}", t.workspace_id.0, t.owner_user_id.0);
                 let lane = format!("discover:{scope}:{}", t.repo_path.to_ascii_lowercase());
-                let last_success = match deps.pr_poller_store.read_target_last_success(&t_key) {
+                let fp = discovery_fingerprint(&t);
+                let stored_fp = match deps.pr_poller_store.read_discovery_fingerprint(&t_key) {
                     Ok(v) => v,
                     Err(err) if err.kind == PortErrorKind::Unavailable => {
                         return Ok((true, map, candidates, pre_next));
                     }
                     Err(err) => return Err(err),
+                };
+                let last_success = if stored_fp.as_deref() == Some(fp.as_str()) {
+                    match deps.pr_poller_store.read_target_last_success(&t_key) {
+                        Ok(v) => v,
+                        Err(err) if err.kind == PortErrorKind::Unavailable => {
+                            return Ok((true, map, candidates, pre_next));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
                 };
                 let Some(interval_ms) =
                     discovery_refresh_interval(&t, last_success.is_some(), now_ms)
@@ -1148,6 +1165,9 @@ pub async fn discover_github_branches(
                             deps_w
                                 .pr_poller_store
                                 .write_target_last_success(&tk_c, now_ms)?;
+                            deps_w
+                                .pr_poller_store
+                                .write_discovery_fingerprint(&tk_c, &discovery_fingerprint(&t_c))?;
                         }
                         ApplyDiscoveryOutcome::DroppedStale
                         | ApplyDiscoveryOutcome::WriteFailed => {}
@@ -1270,12 +1290,24 @@ async fn discover_gitlab_host(
                 let t_key = discovery_target_key(&t);
                 let scope = gitlab_scope_key(&inst_id, &t.workspace_id, &t.owner_user_id.0);
                 let lane = format!("discover:{}", gitlab_lane_key(&scope, &t.repo_path));
-                let last_success = match deps.pr_poller_store.read_target_last_success(&t_key) {
+                let fp = discovery_fingerprint(&t);
+                let stored_fp = match deps.pr_poller_store.read_discovery_fingerprint(&t_key) {
                     Ok(v) => v,
                     Err(err) if err.kind == PortErrorKind::Unavailable => {
                         return Ok((true, map, candidates, pre_next));
                     }
                     Err(err) => return Err(err),
+                };
+                let last_success = if stored_fp.as_deref() == Some(fp.as_str()) {
+                    match deps.pr_poller_store.read_target_last_success(&t_key) {
+                        Ok(v) => v,
+                        Err(err) if err.kind == PortErrorKind::Unavailable => {
+                            return Ok((true, map, candidates, pre_next));
+                        }
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    None
                 };
                 let Some(interval_ms) =
                     discovery_refresh_interval(&t, last_success.is_some(), now_ms)
@@ -1473,6 +1505,9 @@ async fn discover_gitlab_host(
                             deps_w
                                 .pr_poller_store
                                 .write_target_last_success(&tk_c, now_ms)?;
+                            deps_w
+                                .pr_poller_store
+                                .write_discovery_fingerprint(&tk_c, &discovery_fingerprint(&t_c))?;
                         }
                         ApplyDiscoveryOutcome::DroppedStale
                         | ApplyDiscoveryOutcome::WriteFailed => {}
