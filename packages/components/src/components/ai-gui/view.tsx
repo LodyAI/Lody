@@ -145,7 +145,11 @@ import { currentWorkspaceIdAtom } from '@/atoms';
 import { getAgentMetaByIdAtomFamily } from '@/atoms/agents';
 import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
 import { authTokenAtom, runtimeAtom } from '@/atoms/runtime';
-import { machineSupportsSubagentCancellation, machineSupportsSubagentEvents } from '@lody/shared';
+import {
+  isForkedConversationBlock,
+  machineSupportsSubagentCancellation,
+  machineSupportsSubagentEvents,
+} from '@lody/shared';
 import { scrollDebug } from '@/hooks/scroll-debug-log';
 import { readSessionTurnTokenUsage, type SessionTurnTokenUsage } from '@lody/shared/session-data';
 import { formatCompactNumber, formatUsdAmount } from '@/lib/format-compact-number';
@@ -252,7 +256,7 @@ import { UserMessageEditor, type UserMessageEditorProps } from './user-message-e
 import type { MentionProjectSource } from '@/components/mentions/mention-project-file-source';
 import type { SkillMentionAgent } from '@/components/mentions/mention-skill-source';
 import type { Mention as MentionRange } from '@/ui/mention/index';
-import { resolvePermissionRecord } from './permission-record';
+import { isPendingPermissionRequest, resolvePermissionRecord } from './permission-record';
 import {
   hasSeparatePlanItem,
   hasUnansweredPlanApproval,
@@ -274,6 +278,7 @@ import {
   formatToolCommand,
   isToolCommandEcho,
   isToolSearchTitle,
+  stripInlineMarkdownBackticks,
 } from './tool-call-command';
 import { formatDurationCompact, getDurationUnitLabels } from '@/lib/format-duration';
 import {
@@ -399,6 +404,7 @@ import {
   formatAssistantTurnOutputTpsNumber,
   formatSilenceCompact,
   formatTurnClockTime,
+  formatWorkedDuration,
   resolveAssistantTurnOutputTps,
   resolveTurnLiveness,
   resolveTurnSilenceMs,
@@ -1305,10 +1311,12 @@ const viewStyles = stylex.create({
   },
 
   /* ── The assistant turn's shell ───────────────────────────────────────── */
-  turnShell: { width: '100%' },
+  turnShell: { width: '100%', minWidth: 0, maxWidth: '100%' },
   turnShellWide: { overflowX: 'auto' },
   turnProse: {
-    maxWidth: '800px',
+    width: '100%',
+    minWidth: 0,
+    maxWidth: 'min(800px, 100%)',
     overflowWrap: 'break-word',
   },
   turnProseForeground: { color: themeColors.foreground },
@@ -2043,6 +2051,8 @@ export interface SessionChatStreamViewProps {
   assistantActions?: AssistantMessageAction[];
   assistantActionsMessageId?: string | null;
   onCopyContext?: (messageId: string) => void;
+  /** Starts a new Session from the history through this message, carried as text. */
+  onForkAsText?: (messageId: string) => void;
   forkDraftUserId?: string;
   onForkLastAssistant?: (
     turnId: string,
@@ -2086,6 +2096,7 @@ export const SessionChatActionContext = createContext<{
   openFileAttachment?: (file: SessionFilePayload, sessionId: SessionId) => boolean;
   openLocalFile?: (path: string, options?: { pathKind: 'canonical' }) => void;
   copyContext?: (messageId: string) => void;
+  forkAsText?: (messageId: string) => void;
   forkForEdit?: SessionChatStreamViewProps['onForkLastAssistant'];
 }>({});
 const ForkDraftSourceContext = createContext<string | undefined>(undefined);
@@ -3444,6 +3455,7 @@ export const SessionChatStreamView = forwardRef<
       onForkLastAssistant,
       forkDraftUserId,
       onCopyContext,
+      onForkAsText,
       forkWorktreeAvailability = 'hidden',
       onForkWorktreeMenuOpen,
       forkingAssistantMessageId,
@@ -4696,6 +4708,7 @@ export const SessionChatStreamView = forwardRef<
     const chatActionContextValue = useMemo(
       () => ({
         copyContext: onCopyContext,
+        forkAsText: onForkAsText,
         forkForEdit: onForkLastAssistant,
         openLocalFile: onFilePathClick,
         ...(sendMessage ? { sendMessage } : {}),
@@ -4704,6 +4717,7 @@ export const SessionChatStreamView = forwardRef<
       }),
       [
         onCopyContext,
+        onForkAsText,
         onForkLastAssistant,
         onOpenFileAttachment,
         onOpenHtmlFile,
@@ -5181,6 +5195,49 @@ export const MessageRowView = memo(function MessageRowView({
   // is only ever a system or user message.
   return null;
 });
+
+/** Names the conversation this one continues from, natively or as text. */
+const ForkOriginNotice = ({
+  sourceSessionId,
+  sourceTitle,
+  onNavigateSession,
+}: {
+  sourceSessionId: SessionId;
+  sourceTitle: string;
+  onNavigateSession?: (target: SessionNavigationTarget) => void;
+}) => {
+  const { t } = useTranslation();
+  return (
+    <div
+      {...stylex.props(
+        activityTypography.footnote,
+        viewStyles.noticeRow,
+        viewStyles.mutedForeground75
+      )}
+    >
+      <DashedNoticeRule />
+      {/* min-w-0 on the wrapper + truncate on the button: a long source
+          title ellipsizes inside the column instead of pushing past it and
+          clipping at the pane edge. Truncation must live on the button —
+          on the wrapper the whole button is one atomic inline box, so the
+          ellipsis would replace the entire title. */}
+      <span {...stylex.props(viewStyles.noticeSourceRow)}>
+        <span {...stylex.props(viewStyles.noticeSourcePrefix)}>
+          {t('sessions.systemNotices.forkOrigin.prefix', 'This conversation was forked from')}
+        </span>
+        <button
+          type="button"
+          title={sourceTitle}
+          {...stylex.props(viewStyles.noticeSourceButton)}
+          onClick={() => onNavigateSession?.({ sessionId: sourceSessionId })}
+        >
+          {sourceTitle}
+        </button>
+      </span>
+      <DashedNoticeRule />
+    </div>
+  );
+};
 
 /**
  * Renders system messages (e.g., system notices like resume_from_external_chat_history)
@@ -5729,34 +5786,11 @@ const SystemNoticeView = ({
         | undefined;
       if (!meta) return null;
       return (
-        <div
-          {...stylex.props(
-            activityTypography.footnote,
-            viewStyles.noticeRow,
-            viewStyles.mutedForeground75
-          )}
-        >
-          <DashedNoticeRule />
-          {/* min-w-0 on the wrapper + truncate on the button: a long source
-              title ellipsizes inside the column instead of pushing past it and
-              clipping at the pane edge. Truncation must live on the button —
-              on the wrapper the whole button is one atomic inline box, so the
-              ellipsis would replace the entire title. */}
-          <span {...stylex.props(viewStyles.noticeSourceRow)}>
-            <span {...stylex.props(viewStyles.noticeSourcePrefix)}>
-              {t('sessions.systemNotices.forkOrigin.prefix', 'This conversation was forked from')}
-            </span>
-            <button
-              type="button"
-              title={meta.sourceTitle}
-              {...stylex.props(viewStyles.noticeSourceButton)}
-              onClick={() => onNavigateSession?.({ sessionId: meta.sourceSessionId })}
-            >
-              {meta.sourceTitle}
-            </button>
-          </span>
-          <DashedNoticeRule />
-        </div>
+        <ForkOriginNotice
+          sourceSessionId={meta.sourceSessionId}
+          sourceTitle={meta.sourceTitle}
+          onNavigateSession={onNavigateSession}
+        />
       );
     }
     case 'session_settled': {
@@ -6910,7 +6944,11 @@ const UserMessageRowView = ({
     [isSavingEdit, message, onEdit]
   );
 
-  return (
+  const forkContext = message.items.some(isForkedConversationBlock)
+    ? message.inputConfig?.forkContext
+    : undefined;
+
+  const row = (
     <div
       {...stylex.props(conversationSurface.userRow, isMobile && conversationSurface.mobileUserRow)}
     >
@@ -7246,6 +7284,20 @@ const UserMessageRowView = ({
         />
       ) : null}
     </div>
+  );
+
+  // The first message carries the forked history, so the origin reads above it.
+  return forkContext ? (
+    <>
+      <ForkOriginNotice
+        sourceSessionId={forkContext.sourceSessionId as SessionId}
+        sourceTitle={forkContext.sourceTitle}
+        onNavigateSession={onNavigateSession}
+      />
+      {row}
+    </>
+  ) : (
+    row
   );
 };
 
@@ -8108,6 +8160,20 @@ const ActivityGroupHeader = ({
   if (summary.commandCount > 0) {
     parts.push(t('sessions.toolActivity.commands', { count: summary.commandCount }));
   }
+  if (summary.pendingApprovalCommandCount > 0) {
+    parts.push(
+      t('sessions.toolActivity.pendingCommands', {
+        count: summary.pendingApprovalCommandCount,
+        defaultValue:
+          summary.pendingApprovalCommandCount === 1
+            ? 'Wants to run 1 command'
+            : 'Wants to run {{count}} commands',
+      })
+    );
+  }
+  if (summary.pendingApprovalOtherCount > 0) {
+    parts.push(t('sessions.toolActivity.pendingApproval', 'Pending approval'));
+  }
   if (summary.readFileCount > 0) {
     parts.push(t('sessions.toolActivity.readFiles', { count: summary.readFileCount }));
   }
@@ -8163,10 +8229,7 @@ const WorkedGroupHeader = ({
      so keeping it here too would print the same "Worked for 12s" twice, a few
      rows apart. The header falls back to its existing no-duration copy. */
   const effectiveDurationMs = isMobile ? null : durationMs;
-  const durationLabel =
-    effectiveDurationMs === null
-      ? ''
-      : formatDurationCompact(effectiveDurationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(effectiveDurationMs, durationUnitLabels);
   const label = isLive
     ? t('sessions.working', 'Working')
     : durationLabel
@@ -8521,8 +8584,7 @@ const LiveTurnDurationLabel = ({
      no DOM write. */
   const now = useStableNow(LIVE_TURN_DURATION_SAMPLE_MS);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  if (durationMs === null) return null;
-  const duration = formatDurationCompact(durationMs, getDurationUnitLabels(t));
+  const duration = formatWorkedDuration(durationMs, getDurationUnitLabels(t));
   if (!duration) return null;
   return <>{t('sessions.workedFor', { duration, defaultValue: 'Worked for {{duration}}' })}</>;
 };
@@ -8539,7 +8601,7 @@ const LiveActivityLabel = ({ label, message }: { label: string; message: LiveAct
   const liveness = useRunningTurnLiveness(now.getTime());
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveLiveSessionHistoryDurationMs(message, now.getTime());
-  const duration = durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const duration = formatWorkedDuration(durationMs, durationUnitLabels);
   if (!duration) return <>{label}</>;
   /* A long quiet stretch is not proof of a stuck turn (a lint gate can run
      for minutes), so this only states the fact; the turn popover carries the
@@ -8587,7 +8649,7 @@ const AssistantForkButton = ({
 }) => {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
-  const { copyContext } = useContext(SessionChatActionContext);
+  const { copyContext, forkAsText } = useContext(SessionChatActionContext);
   const button = (
     <Button
       type="button"
@@ -8617,6 +8679,7 @@ const AssistantForkButton = ({
       worktreeAvailability={worktreeAvailability}
       nativeForkAvailable={!!onFork && !isForking}
       onEditInFork={onEditInFork}
+      onForkAsText={forkAsText ? () => forkAsText(turnId) : undefined}
       onCopyContext={copyContext ? () => copyContext(turnId) : undefined}
       onSelect={(destination) => onFork?.(turnId, destination)}
     >
@@ -8668,8 +8731,7 @@ export const AssistantTurnFooter = ({
   const fileDiffs = fileDiffOverride ?? message.fileDiff ?? EMPTY_EDITED_FILE_ENTRIES;
   const durationUnitLabels = getDurationUnitLabels(t);
   const durationMs = resolveSessionHistoryDurationMs(message);
-  const durationLabel =
-    durationMs === null ? '' : formatDurationCompact(durationMs, durationUnitLabels);
+  const durationLabel = formatWorkedDuration(durationMs, durationUnitLabels);
   const showFinishedMetadata = message.finished === true;
   const showStreamingContextCopy = !showFinishedMetadata && !!copyContext;
   /* Mobile: no completion timestamp — model meta + Worked-for already carry
@@ -10625,7 +10687,9 @@ export const LocalAttachmentCard = ({
             ? available
               ? t('sessions.localAttachmentDownload', 'Download from original computer')
               : t('sessions.localAttachmentOnly', 'Available only on the original computer')
-            : undefined)
+            : isForkedConversationBlock(attachment)
+              ? t('sessions.forkAsText.historyFile', 'Forked conversation history')
+              : undefined)
       }
       actionIcon={
         remote && (available || opening) ? (
@@ -10899,7 +10963,8 @@ const renderUserContent = (
   }
 };
 
-const sanitizeToolTitle = (title: string) => normalizeWorktreeTitle(title).trim().replace(/`/g, '');
+const sanitizeToolTitle = (title: string) =>
+  stripInlineMarkdownBackticks(normalizeWorktreeTitle(title)).trim();
 
 const extractFilePathFromTitle = (title: string, label: string) => {
   const sanitized = sanitizeToolTitle(title);
@@ -10913,8 +10978,15 @@ const extractFilePathFromTitle = (title: string, label: string) => {
 
 const TOOL_TITLE_LEADING_WORD = /^([A-Z][a-z]+)(?=[\s:(])/;
 
-const toolVerbStatus = (status: ToolCallMessage['status']): ToolVerbStatus =>
-  status === 'pending' || status === 'in_progress' ? 'running' : 'done';
+const toolVerbStatus = (
+  status: ToolCallMessage['status'],
+  isAwaitingApproval = false
+): ToolVerbStatus =>
+  isAwaitingApproval
+    ? 'pending_approval'
+    : status === 'pending' || status === 'in_progress'
+      ? 'running'
+      : 'done';
 
 /** The verb, brightened, shimmering while the step runs. */
 const ToolVerb = ({ word, status }: { word: string; status: ToolVerbStatus }) => {
@@ -11698,7 +11770,9 @@ const ToolCallCard = memo(function ToolCallCard({
       : t('sessions.toolCall.fallbackTitle', 'Tool call');
 
   const isFailed = toolCall.status === 'failed';
-  const isRunning = toolCall.status === 'in_progress';
+  const isAwaitingApproval = isPendingPermissionRequest(toolCall.permissionRequest);
+  const isRunning = !isAwaitingApproval && toolCall.status === 'in_progress';
+  const resolvedVerbStatus = toolVerbStatus(toolCall.status, isAwaitingApproval);
   const titleColorStyle = isFailed ? viewStyles.toolCallStatusDanger : false;
 
   const isFileAction = toolCall.kind === 'read' || toolCall.kind === 'edit';
@@ -11748,7 +11822,7 @@ const ToolCallCard = memo(function ToolCallCard({
       if (text.length > 96) continue;
       if (isToolCommandEcho(text, commandLines)) continue;
       terminalTitleBlockIndex = index;
-      terminalTitleFromContent = text;
+      terminalTitleFromContent = sanitizeToolTitle(text);
       break;
     }
   }
@@ -11945,7 +12019,7 @@ const ToolCallCard = memo(function ToolCallCard({
                 )}
               >
                 {kindMeta && isToolTitleVerb(kindMeta.label) ? (
-                  <ToolVerb word={kindMeta.label} status={toolVerbStatus(toolCall.status)} />
+                  <ToolVerb word={kindMeta.label} status={resolvedVerbStatus} />
                 ) : kindMeta ? (
                   kindMeta.displayLabel(t)
                 ) : (
@@ -11999,7 +12073,7 @@ const ToolCallCard = memo(function ToolCallCard({
           ) : (
             <ToolTitleWithHighlight
               title={displayTitle}
-              status={toolVerbStatus(toolCall.status)}
+              status={resolvedVerbStatus}
               verb={commandVerb}
               className={
                 stylex.props(

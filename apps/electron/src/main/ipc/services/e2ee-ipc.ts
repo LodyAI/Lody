@@ -1193,7 +1193,12 @@ export class E2eeIpc extends ProductWindowIpcService {
     return { ...result, items }
   }
   @IpcMethod()
-  async approveMemberJoin(workspaceId: string, requestId: string, mode: 'automatic' | 'explicit') {
+  async approveMemberJoin(
+    workspaceId: string,
+    requestId: string,
+    mode: 'automatic' | 'explicit',
+    keyPackageHex: string
+  ) {
     const id = sender()
     const scope = this.memberScope(workspaceId)
     if (mode !== 'explicit') throw new Error('e2ee_invalid-input')
@@ -1204,7 +1209,12 @@ export class E2eeIpc extends ProductWindowIpcService {
       access,
       cloud.client.memberRead({ ...access, requestId })
     )
-    if (material.workspaceId !== workspaceId || material.requestId !== requestId)
+    // The administrator approved one reviewed package; the relay may now return another.
+    if (
+      material.workspaceId !== workspaceId ||
+      material.requestId !== requestId ||
+      material.keyPackageHex !== keyPackageHex
+    )
       throw new Error('e2ee_conflict')
     await this.appendWriterPrefix(workspaceId, cloud, () =>
       scope((owner) =>
@@ -3670,6 +3680,7 @@ export class E2eeIpc extends ProductWindowIpcService {
     method?: RecoveryUnlockMethod
     password?: string
     label?: string
+    allowOtherDevice?: true
     /** Passkey only: also back up this workspace with the vault just opened, so the
      * person sees two passkey prompts (register, then the PRF assertion) instead of three. */
     backupWorkspaceId?: string
@@ -3688,7 +3699,7 @@ export class E2eeIpc extends ProductWindowIpcService {
             systemVersion: process.getSystemVersion()
           })
       )
-      const port = this.passkeyPort()
+      const port = this.passkeyPort(input?.allowOtherDevice === true ? 'standard' : 'preferLocal')
       const backupWorkspaceId = input?.backupWorkspaceId
       if (
         backupWorkspaceId !== undefined &&
@@ -3975,9 +3986,10 @@ export class E2eeIpc extends ProductWindowIpcService {
     )
     return { outcome: 'begun' as const, vaultId: begun.vaultId }
   }
-  private passkeyPort() {
+  private passkeyPort(registration: 'standard' | 'preferLocal' = 'standard') {
     const owner = BrowserWindow.fromWebContents(getIpcContext().event.sender)
     return desktopPasskeyPort({
+      preferLocalRegistration: registration === 'preferLocal',
       packaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
       appPath: app.getAppPath(),

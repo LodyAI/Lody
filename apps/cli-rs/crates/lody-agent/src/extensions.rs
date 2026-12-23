@@ -111,6 +111,7 @@ pub struct LodyExtensionCapabilities {
     pub session_fork_at_turn: bool,
     pub session_title: bool,
     pub subagents_cancel: bool,
+    pub subagent_events: bool,
 }
 
 /// Normalizes leading `_` on extension methods so `_lody/*` and `lody/*` match uniformly.
@@ -154,6 +155,7 @@ pub fn build_v2_client_extension_meta() -> Value {
     });
     json!({
         lody_meta_keys::ELICITATION: { "version": 1, "answerNotes": true },
+        lody_meta_keys::SUBAGENT_EVENTS: { "version": 1 },
         lody_meta_keys::PROMPT_SUGGESTIONS: { "version": 1 },
         lody_meta_keys::GOAL: goal,
         "lody": {
@@ -360,6 +362,11 @@ pub fn parse_lody_extension_capabilities(
             s.get("version").and_then(Value::as_u64) == Some(1)
                 && s.get("cancel").and_then(Value::as_bool) == Some(true)
         });
+    let subagent_events =
+        read_lody_extension_meta(m, lody_meta_keys::SUBAGENT_EVENTS, "subagentEvents")
+            .and_then(|v| v.get("version"))
+            .and_then(Value::as_u64)
+            == Some(1);
 
     LodyExtensionCapabilities {
         session_activity,
@@ -370,6 +377,7 @@ pub fn parse_lody_extension_capabilities(
         session_fork_at_turn,
         session_title,
         subagents_cancel,
+        subagent_events,
     }
 }
 

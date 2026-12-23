@@ -14,6 +14,10 @@ import { Toast } from '../src/feedback/toast';
 import { roleForTone } from '../src/feedback/tone';
 import { all, classesOf, mount, one, step, type Mounted } from './dom';
 
+const customToastStyles = stylex.create({
+  viewport: { position: 'fixed', insetBlockEnd: '16px', insetInlineEnd: '16px' },
+});
+
 /** See `menu.test.tsx`: the same loosened call the primitives make. */
 function classesFor(...styles: readonly unknown[]): string[] {
   const props = stylex.props as (...args: readonly unknown[]) => { className?: string };
@@ -183,11 +187,59 @@ describe('Toast', () => {
     // product has to be able to replace.
     expect(one('[role="region"]').getAttribute('aria-label')).toBe('通知');
   });
+
+  test('BaseProvider and Viewport support a custom toast surface without default viewport geometry', async () => {
+    vi.useFakeTimers();
+    const manager = Toast.createManager();
+    function CustomList() {
+      const { toasts } = Toast.useToast();
+      return (
+        <>
+          {toasts.map((item) => (
+            <Toast.Root key={item.id} toast={item} data-custom-toast="">
+              <Toast.Title />
+            </Toast.Root>
+          ))}
+        </>
+      );
+    }
+    mounted = await mount(
+      <Toast.BaseProvider toastManager={manager} timeout={1500}>
+        <Toast.Viewport xstyle={customToastStyles.viewport} label="Custom toasts">
+          <CustomList />
+        </Toast.Viewport>
+      </Toast.BaseProvider>
+    );
+
+    await act(async () => {
+      manager.add({ id: 'save', title: 'Saving…', type: 'loading', timeout: 0 });
+    });
+    const region = one('[role="region"]');
+    expect(region.getAttribute('aria-label')).toBe('Custom toasts');
+    expect(classesOf(region)).not.toEqual(expect.arrayContaining(classesFor(surface.viewport)));
+    expect(one('[data-custom-toast]').textContent).toBe('Saving…');
+
+    await act(async () => {
+      manager.update('save', { title: 'Saved', type: 'success', timeout: 1500 });
+    });
+    expect(one('[data-custom-toast]').textContent).toBe('Saved');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1600);
+    });
+    expect(document.body.querySelector('[data-custom-toast]')).toBeNull();
+  });
 });
 
 describe('Spinner', () => {
   test('host translation updates defaults without overriding explicit or decorative labels', async () => {
-    const view = (label: string) => <SpinnerLabelContext value={label}><Spinner /><Spinner label="Saving" /><Spinner label={null} /></SpinnerLabelContext>;
+    const view = (label: string) => (
+      <SpinnerLabelContext value={label}>
+        <Spinner />
+        <Spinner label="Saving" />
+        <Spinner label={null} />
+      </SpinnerLabelContext>
+    );
     mounted = await mount(view('Loading...'));
     await step(() => mounted!.root.render(view('加载中...')));
     const glyphs = mounted.container.querySelectorAll('svg');

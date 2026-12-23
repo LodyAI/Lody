@@ -83,7 +83,11 @@ import {
   listWorkspaceProjects,
   readWorkspaceFlockRowsFromFlock,
 } from '@lody/shared';
-import { encodeSessionFilePath, resolveSessionPullRequests } from '@lody/shared';
+import {
+  encodeSessionFilePath,
+  isForkedConversationBlock,
+  resolveSessionPullRequests,
+} from '@lody/shared';
 import { SessionAutomationAuthority } from '@/session/session-automation-authority';
 import { isWorktreeSessionMeta, type SessionFileRoot } from '@lody/shared';
 import type { CodeCollabAllChangesPolicy } from '@/lib/code-collab/file-index-scan-core';
@@ -384,6 +388,7 @@ import {
   buildAttachmentPromptText,
   buildUnavailableAttachmentPromptText,
   ensureAttachmentsGitExcluded,
+  readForkedConversationPromptText,
 } from '@/lib/session-file-attachments';
 import { deriveRepoIdFromGitHubRepo } from '@/utils/github';
 import { localProjectsLegacy } from '@lody/shared/node/local-project';
@@ -2909,7 +2914,8 @@ export class MessageHandler {
    * `<workspace>/.lody/attachments/<fileId8>-<sanitized name>` and return ACP
    * resource links that reference each by file URI. Idempotent:
    * an existing file whose sha256 matches is reused without re-downloading
-   * (user-resend scenario). File contents are never inlined into the prompt.
+   * (user-resend scenario). File contents are never inlined into the prompt, except
+   * a conversation forked as text: its history is the user's input, not a file reference.
    */
   private async materializeSessionFileAttachments(args: {
     workspaceId: WorkspaceId;
@@ -3037,6 +3043,14 @@ export class MessageHandler {
         this.enqueueSessionFileBackfill(storageSessionId, block.fileId);
       }
 
+      const forkedConversation = isForkedConversationBlock(block)
+        ? await readForkedConversationPromptText(destPath)
+        : undefined;
+      if (forkedConversation) {
+        promptBlocks.push({ type: 'text', text: forkedConversation });
+        continue;
+      }
+
       promptBlocks.push({
         type: 'resource_link',
         uri: pathToFileURL(destPath).href,
@@ -3146,8 +3160,14 @@ export class MessageHandler {
           mimeType: block.mimeType,
           size: resolved.sizeBytes,
         };
-        localAttachmentBlocks.push(linkBlock);
-        primary.push(linkBlock);
+        const forkedConversation = isForkedConversationBlock(block)
+          ? await readForkedConversationPromptText(resolved.path)
+          : undefined;
+        const contentBlock: ContentBlock = forkedConversation
+          ? { type: 'text', text: forkedConversation }
+          : linkBlock;
+        localAttachmentBlocks.push(contentBlock);
+        primary.push(contentBlock);
         attachmentSlots.push({
           kind: 'local',
           primaryBlocks: primary,
@@ -3258,7 +3278,7 @@ export class MessageHandler {
     }
 
     // Materialize human→agent file attachments under `<workspace>/.lody/attachments/`
-    // and reference them with ACP resource links (never inline their contents).
+    // and reference them with ACP resource links; only a forked conversation is inlined.
     const fileAttachmentBlocks = await this.materializeSessionFileAttachments({
       workspaceId: args.workspaceId,
       sessionId: args.sessionId,

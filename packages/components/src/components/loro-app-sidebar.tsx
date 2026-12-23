@@ -56,7 +56,6 @@ import { useOpenToday } from '@/components/today/use-open-today';
 import { getCommandKeybindings, useCommand } from '@/lib/commands';
 import {
   DEFAULT_GITHUB_BASE_URL,
-  buildSessionPullRequestIndex,
   machineSupportsLocalProjectRemovalProtocol,
   remoteRepoKey,
   resolveSessionHistoryBackendKind,
@@ -77,10 +76,7 @@ import {
   type StatusViewLayoutInput,
   type StatusViewSession,
 } from '@lody/shared';
-import {
-  resolveSessionRepoIdentity,
-  type SessionRepoNavigationTarget,
-} from '@/lib/session-repo';
+import { resolveSessionRepoIdentity, type SessionRepoNavigationTarget } from '@/lib/session-repo';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import {
@@ -4505,24 +4501,6 @@ export function LoroAppSidebar({
     },
     [closeMobileDrawer, router, workspaceSlug]
   );
-  const pullRequestsAttentionCount = useMemo(() => {
-    const scopedSessions =
-      taskOwnerFilter === null
-        ? allActiveSessions
-        : allActiveSessions.filter((session) =>
-            isSessionInTaskOwnerFilter(session, taskOwnerFilter)
-          );
-    const items = buildSessionPullRequestIndex({
-      sessions: scopedSessions,
-      nowMs: statusViewInput.nowMs,
-      liveSessionStatuses,
-    });
-    let count = 0;
-    for (const item of items) {
-      if (item.needsAttention) count += 1;
-    }
-    return count;
-  }, [allActiveSessions, liveSessionStatuses, statusViewInput.nowMs, taskOwnerFilter]);
   const handleToggleProjectGroupCollapsed = useCallback(
     (groupKey: string) => {
       setRepoCollapseState((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
@@ -5688,7 +5666,6 @@ export function LoroAppSidebar({
             params: { workspaceName: workspaceSlug },
           });
         }}
-        pullRequestsAttentionCount={pullRequestsAttentionCount}
         onDocsClicked={handleDocsClicked}
         onGithubClicked={handleGithubClicked}
         onJoinCommunityClicked={handleJoinCommunityClicked}

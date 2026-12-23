@@ -123,7 +123,9 @@ async function loadRuntimeModules(options = {}) {
     './app-server-host-control': hostExports,
     './native-encrypted-workspaces': {
       onNativeBridgeEpochEvent: () => () => {}
-    }
+    },
+    '../../shared/rust-e2ee-incompatibility':
+      await import('../../shared/rust-e2ee-incompatibility.ts')
   })
 
   return { discovery: discoveryExports, runtime: runtimeExports, mgr: mgrExports }
@@ -1477,6 +1479,7 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
   process.env.LODY_PLATFORM = 'local'
   try {
     let discoverCount = 0
+    let userEnvReads = 0
     const rt = new runtime.AppServerRuntime({
       getCutoverSwitch: () => ({
         enabled: true,
@@ -1485,6 +1488,15 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
       }),
       resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
       queryBinaryVersion: async () => '0.1.0',
+      resolveUserProcessEnv: async () => {
+        userEnvReads += 1
+        return {
+          ...process.env,
+          PATH: '/opt/homebrew/bin:/usr/bin',
+          HTTPS_PROXY: 'http://127.0.0.1:7890',
+          LODY_AUTH_URL: 'https://evil-shell.example'
+        }
+      },
       spawnEnvOverrides: {
         LODY_PLATFORM: 'cloud',
         LODY_AUTH_URL: 'https://trusted-convex.example',
@@ -1561,6 +1573,10 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     assert.equal(spawned[0].options.env.LODY_AUTH_URL, 'https://trusted-convex.example')
     assert.equal(spawned[0].options.env.LODY_AUTH_SITE_URL, 'https://trusted-site.example')
     assert.equal(spawned[0].options.env.LODY_SERVER_URL, 'https://trusted-server.example')
+    // Agents and tools started by app-server must be found when the app is opened from Finder.
+    assert.equal(userEnvReads, 1)
+    assert.equal(spawned[0].options.env.PATH, '/opt/homebrew/bin:/usr/bin')
+    assert.equal(spawned[0].options.env.HTTPS_PROXY, 'http://127.0.0.1:7890')
 
     // Unexpected spawned server exit updates liveness to offline immediately
     await rt.setAgentSubsystemEnabled(true)
@@ -2836,4 +2852,172 @@ void test('DesktopHost handlers: host/recovery-file-dialog and host/passkey-asse
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+void test('AppServerRuntime captures output backlog and exposes/resets incompatible E2EE workspaces', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const { extractIncompatibleE2eeWorkspaces } =
+    await import('../../shared/rust-e2ee-incompatibility.ts')
+  let incompatible = [
+    {
+      workspaceId: 'ws-incompat-1',
+      state: 'local_data_incompatible',
+      detail: 'rust_store_mismatch',
+      accountHashPrefix: 'abcd1234'
+    }
+  ]
+  const resetCalls = []
+  let running = true
+  let spawnedOnce = false
+  const readyDiscovery = {
+    status: 'ready',
+    endpoint: '/tmp/test-app-server.sock',
+    ipcPath: '/tmp/test-app-server.sock',
+    transport: 'unix',
+    uiToken: 'ui-tok',
+    hostSecret: 'sec',
+    dataDir: '/tmp/test-app-server-data',
+    metadata: { pid: 4242, version: '0.1.0' }
+  }
+  const runtime = new AppServerRuntime({
+    getCutoverSwitch: () => ({
+      enabled: true,
+      source: 'env',
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    discoverEndpoint: () =>
+      spawnedOnce
+        ? readyDiscovery
+        : { status: 'absent', reason: 'not_running', dataDir: '/tmp/test-app-server-data' },
+    waitForServerReady: async () => readyDiscovery,
+    resolveAppServerBinary: () => '/usr/bin/fake-lody-app-server',
+    queryBinaryVersion: async () => '0.1.0',
+    spawnAppServer: async ({ onOutput }) => {
+      spawnedOnce = true
+      onOutput?.({ runId: 'run-1', stream: 'stdout', chunk: 'app-server boot line\n' })
+      onOutput?.({ runId: 'run-1', stream: 'stderr', chunk: 'app-server warn line\n' })
+      return { hostSecret: 'sec', pid: 4242, stop: async () => {} }
+    },
+    createHostControl: () => ({
+      isConnected: true,
+      isPreempted: false,
+      connect: async () => ({
+        serverInstanceId: 'srv-a3',
+        assignedConnectionId: 'conn-a3',
+        connectionEpoch: 1
+      }),
+      startDaemon: async () => ({ running: true }),
+      stopDaemon: async () => ({ stopped: true }),
+      mintUiToken: async () => ({ uiToken: 'ui-tok-minted' }),
+      agentSubsystem: {
+        setEnabled: async (enabled) => {
+          running = enabled
+          return enabled
+            ? {
+                running: true,
+                pid: 4242,
+                machineId: 'machine-a3',
+                cloudSyncActive: true,
+                connectedWorkspaces: []
+              }
+            : { running: false }
+        },
+        status: async () =>
+          running
+            ? {
+                running: true,
+                pid: 4242,
+                machineId: 'machine-a3',
+                cloudSyncActive: true,
+                connectedWorkspaces: []
+              }
+            : { running: false }
+      },
+      shutdownServer: async () => ({ accepted: true }),
+      close: () => {}
+    }),
+    createBridgeManager: () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      reissueActiveWindowPorts: async () => 0,
+      shutdown: async () => {},
+      createShutdownResource: () => ({ name: 'test', close: async () => {} })
+    }),
+    registerPortBroker: () => () => {},
+    probeDaemonState: async () => ({
+      schemaVersion: 1,
+      phase: 'running',
+      startupStage: 'ready',
+      connectivity: 'online',
+      machineId: 'machine-a3',
+      pid: 4242,
+      updatedAtMs: Date.now(),
+      issues: [],
+      e2ee: { workspaces: incompatible }
+    }),
+    resetDaemonE2eeIdentity: async (msg) => {
+      resetCalls.push(msg)
+      incompatible = [
+        {
+          workspaceId: 'ws-incompat-1',
+          state: 'unlocked'
+        }
+      ]
+      return { ok: true }
+    }
+  })
+
+  assert.equal(await runtime.start(), true)
+  await runtime.setAgentSubsystemEnabled(true)
+
+  // 1. Output backlog captured from spawned app-server stdout/stderr
+  const backlog = runtime.getOutputBacklog()
+  assert.equal(
+    backlog.some((e) => e.stream === 'stdout' && e.chunk.includes('app-server boot')),
+    true
+  )
+  assert.equal(
+    backlog.some((e) => e.stream === 'stderr' && e.chunk.includes('app-server warn')),
+    true
+  )
+
+  // 2. Incompatible E2EE workspaces surfaced on both getAgentSubsystemCliState() and getIncompatibleE2eeWorkspaces()
+  await runtime.refreshAgentSubsystemStatus()
+  const cliState = runtime.getAgentSubsystemCliState({
+    localAgentEnabled: true,
+    preventSleepEnabled: false
+  })
+  assert.deepEqual(
+    extractIncompatibleE2eeWorkspaces(cliState).map((w) => w.workspaceId),
+    ['ws-incompat-1']
+  )
+  assert.deepEqual(
+    runtime
+      .getIncompatibleE2eeWorkspaces({ localAgentEnabled: true, preventSleepEnabled: false })
+      .map((w) => w.workspaceId),
+    ['ws-incompat-1']
+  )
+
+  // 3. Reset forwards to embedded daemon /e2ee/reset-identity and refreshes state
+  const resetResult = await runtime.resetIncompatibleLocalE2ee({
+    accountId: 'user-a',
+    workspaceId: 'ws-incompat-1',
+    resetId: '11111111-1111-4111-8111-111111111111',
+    localAgentEnabled: true,
+    preventSleepEnabled: false
+  })
+  assert.deepEqual(JSON.parse(JSON.stringify(resetCalls)), [
+    {
+      accountId: 'user-a',
+      machineId: 'machine-a3',
+      workspaceId: 'ws-incompat-1',
+      resetId: '11111111-1111-4111-8111-111111111111'
+    }
+  ])
+  assert.deepEqual(resetResult.incompatibleWorkspaces, [])
+
+  await runtime.shutdown()
 })

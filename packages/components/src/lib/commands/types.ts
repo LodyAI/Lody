@@ -44,6 +44,8 @@ export type CommandCategory =
   | 'Help'
   | 'Other';
 
+export type CommandPaletteVisibility = 'always' | 'searchOnly' | 'never';
+
 export type Command = {
   /** Unique stable identifier. Convention: dot-separated, e.g. `sidebar.toggle`. */
   id: string;
@@ -70,8 +72,16 @@ export type Command = {
    * applicability is conditional. For lifecycle-bound commands prefer mounting/unmounting.
    */
   when?: () => boolean;
-  /** Hide from command palette. Still bound and still invokable via `execute()`. */
+  /** Hide from command palette and keyboard shortcuts settings. Still bound and still invokable via `execute()`. */
   hidden?: boolean;
+  /**
+   * Controls visibility in the ⌘K Command Palette without hiding the command from
+   * Keyboard Shortcuts settings or disabling its keybinding:
+   * - `'always'` (default): shown in both default unfiltered results and search results.
+   * - `'searchOnly'`: omitted from default unfiltered results, still findable via search.
+   * - `'never'`: never listed in the Command Palette (e.g. `palette.toggle`).
+   */
+  paletteVisibility?: CommandPaletteVisibility;
   /**
    * Let this command's keybinding fire even while a text-editing scope is active
    * (see `registerKeyScope`). Off by default so a new app command can never

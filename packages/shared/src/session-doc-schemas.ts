@@ -303,6 +303,8 @@ const acpSessionConfigSchema = schema
       agentRoleSnapshot: schema.Any({ required: false }),
       chainDepth: schema.Number({ required: false }),
       _lodyAutomation: schema.Any({ required: false }),
+      /** Source of a conversation forked as text; display only. */
+      forkContext: schema.Any({ required: false }),
     },
     { required: false }
   )

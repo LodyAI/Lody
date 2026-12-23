@@ -1528,13 +1528,19 @@ describe('Today to-dos and the selection bar', () => {
     expect(ctx.bar()).not.toBeNull();
     await ctx.click(ctx.barButton('Turn into to-do'));
     expect(ctx.rows()[0]).toEqual(['write the spec', 'todo']);
+    expect(ctx.row(0).querySelector('[data-today-bullet]')).toBeNull();
     expect(ctx.row(0).querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe(
       'false'
     );
     await ctx.click(ctx.barButton('Mark as done'));
+    expect(ctx.row(0).querySelector('[data-today-bullet]')).toBeNull();
+    expect(ctx.row(0).querySelector('[role="checkbox"]')?.getAttribute('aria-checked')).toBe(
+      'true'
+    );
     await ctx.click(ctx.barButton('Back to plain text'));
     expect(ctx.rows()[0]).toEqual(['write the spec', undefined]);
     expect(ctx.row(0).querySelector('[role="checkbox"]')).toBeNull();
+    expect(ctx.row(0).querySelector('[data-today-bullet]')).not.toBeNull();
     await ctx.click(ctx.barButton('Convert to task'));
     expect(ctx.converted).toEqual([ctx.store.getSnapshot().visible[0]!.id]);
     await ctx.click(ctx.barButton('Delete'));
@@ -1588,6 +1594,75 @@ describe('Today to-dos and the selection bar', () => {
     expect(quiet()).not.toBeNull();
     await act(async () => ctx.controller.activate(ctx.store, empty, 'end'));
     expect(quiet()).toBeNull();
+    ctx.done();
+  });
+
+  it('replaces the bullet with a single checkbox on desktop to-dos while keeping selection-bar anchoring, context menu, and drag-to-reorder', async () => {
+    const ctx = await render('- [ ] first task\nplain note');
+    const [firstId, secondId] = ctx.store.getSnapshot().visible.map((node) => node.id);
+    const todoRow = ctx.row(0);
+    const plainRow = ctx.row(1);
+    const checkbox = todoRow.querySelector<HTMLElement>('[role="checkbox"]')!;
+    expect(todoRow.querySelector('[data-today-bullet]')).toBeNull();
+    expect(checkbox).not.toBeNull();
+    expect(plainRow.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(plainRow.querySelector('[role="checkbox"]')).toBeNull();
+
+    // Selection bar anchors to the checkbox rather than falling back to the outer row edge.
+    ctx.surface.getBoundingClientRect = () => new DOMRect(0, 0, 500, 400);
+    todoRow.getBoundingClientRect = () => new DOMRect(40, 100, 400, 28);
+    plainRow.getBoundingClientRect = () => new DOMRect(40, 128, 400, 28);
+    checkbox.getBoundingClientRect = () => new DOMRect(52, 100, 16, 28);
+    await act(async () => ctx.controller.selectBlocks(ctx.store, [firstId!]));
+    expect(ctx.bar()?.style.left).toBe('52px');
+
+    // Right-clicking the checkbox opens the node menu at the pointer coordinates.
+    const menus: Array<[string, unknown]> = [];
+    ctx.controller.onNodeMenu = (_store, nodeId, anchor) => menus.push([nodeId, anchor]);
+    await act(async () => {
+      checkbox.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          cancelable: true,
+          clientX: 60,
+          clientY: 112,
+        })
+      );
+    });
+    expect(menus).toEqual([[firstId!, { x: 60, y: 112 }]]);
+
+    // A non-drag pointer click on the checkbox toggles done without zooming or block-selecting.
+    const zoomed: string[] = [];
+    ctx.controller.onZoom = (_store, nodeId) => zoomed.push(nodeId);
+    await act(async () => ctx.controller.clearBlockSelection());
+    await act(async () => {
+      checkbox.dispatchEvent(pointer('pointerdown', { clientX: 56, clientY: 112, buttons: 1 }));
+      window.dispatchEvent(pointer('pointerup', { clientX: 56, clientY: 112, buttons: 0 }));
+      checkbox.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    });
+    expect(ctx.store.outline.getNode(firstId!)?.todo).toBe('done');
+    expect(zoomed).toEqual([]);
+    expect(ctx.controller.getBlockSelection()).toBeNull();
+    await ctx.click(checkbox);
+    expect(ctx.store.outline.getNode(firstId!)?.todo).toBe('todo');
+
+    // Dragging the checkbox past the threshold reorders the to-do without toggling its checked state.
+    const day = ctx.surface.querySelector<HTMLElement>('[data-today-date]')!;
+    day.getBoundingClientRect = () => new DOMRect(0, 80, 500, 200);
+    const prevElementsFromPoint = document.elementsFromPoint;
+    document.elementsFromPoint = () => [plainRow, day];
+    try {
+      await act(async () => {
+        checkbox.dispatchEvent(pointer('pointerdown', { clientX: 56, clientY: 112, buttons: 1 }));
+        window.dispatchEvent(pointer('pointermove', { clientX: 56, clientY: 150, buttons: 1 }));
+        window.dispatchEvent(pointer('pointerup', { clientX: 56, clientY: 150, buttons: 0 }));
+        checkbox.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      });
+    } finally {
+      document.elementsFromPoint = prevElementsFromPoint;
+    }
+    expect(ctx.store.getSnapshot().visible.map((node) => node.id)).toEqual([secondId, firstId]);
+    expect(ctx.store.outline.getNode(firstId!)?.todo).toBe('todo');
     ctx.done();
   });
 
@@ -1781,6 +1856,18 @@ describe('Today focus view', () => {
     expect(ctx.store.outline.getNode(ctx.id('b'))).toBeDefined();
     await block('ArrowLeft', { altKey: true });
     expect(ctx.events).toEqual(['out']);
+    ctx.done();
+  });
+
+  it('keeps an interactive checkbox (without a bullet) on a zoomed desktop to-do title', async () => {
+    const ctx = await zoomed('- [ ] launch checklist\n  subtask', 'launch checklist');
+    const titleRow = ctx.surface.querySelectorAll<HTMLElement>('[data-today-node]')[0]!;
+    const checkbox = titleRow.querySelector<HTMLElement>('[role="checkbox"]')!;
+    expect(titleRow.querySelector('[data-today-bullet]')).toBeNull();
+    expect(checkbox.getAttribute('aria-checked')).toBe('false');
+    await act(async () => checkbox.click());
+    expect(ctx.store.outline.getNode(ctx.id('launch checklist'))?.todo).toBe('done');
+    expect(checkbox.getAttribute('aria-checked')).toBe('true');
     ctx.done();
   });
 
@@ -2787,7 +2874,7 @@ describe('Today mobile surface', () => {
     ctx.done();
   });
 
-  it('gives every row a tree slot (• leaf Focus, ▸/▾ parent fold) and to-dos a separate checkbox', async () => {
+  it('gives plain rows a bullet, parents a fold toggle, and leaf to-dos a single checkbox without a duplicate bullet', async () => {
     const ctx = await renderMobile(
       '- [ ] parent task\n  child one\n  child two\n- [ ] leaf task\nplain item'
     );
@@ -2800,7 +2887,7 @@ describe('Today mobile surface', () => {
     );
     expect(parent.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
     const leafTodo = rows()[3]!;
-    expect(leafTodo.querySelector('[data-today-bullet]')).not.toBeNull();
+    expect(leafTodo.querySelector('[data-today-bullet]')).toBeNull();
     expect(leafTodo.querySelector('[data-today-mobile-todo-gutter]')).not.toBeNull();
     expect(leafTodo.querySelector('[data-today-mobile-fold]')).toBeNull();
     const plain = rows()[4]!;
@@ -2823,10 +2910,17 @@ describe('Today mobile surface', () => {
     ).toBe('false');
     expect(ctx.events).toEqual([]);
 
-    await act(async () => rows()[1]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
+    await act(async () => rows()[1]!.querySelector<HTMLElement>('[role="checkbox"]')!.click());
+    expect(ctx.store.getSnapshot().visible[1]?.todo).toBe('done');
     await act(async () => rows()[2]!.querySelector<HTMLElement>('[data-today-bullet]')!.click());
     const visible = ctx.store.getSnapshot().visible;
-    expect(ctx.events).toEqual([`zoom:${visible[1]!.id}`, `zoom:${visible[2]!.id}`]);
+    expect(ctx.events).toEqual([`zoom:${visible[2]!.id}`]);
+
+    // Multi-select keeps both the select circle and the to-do checkbox on leaf to-dos.
+    await act(async () => ctx.controller.beginMultiSelect(ctx.store, [visible[1]!.id]));
+    const selectedLeafTodo = rows()[1]!;
+    expect(selectedLeafTodo.querySelector('[data-today-mobile-select]')).not.toBeNull();
+    expect(selectedLeafTodo.querySelector('[role="checkbox"]')).not.toBeNull();
     ctx.done();
   });
 

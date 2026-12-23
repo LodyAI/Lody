@@ -493,7 +493,9 @@ revokes the new Rs it admitted, then marks the unfinished vault `retired`. The u
 start again.
 
 This Spec promises that revocation only for an abandon on the starting device, and only for
-workspaces whose local intents that device can read.
+workspaces whose local intents that device can read. Any other device can still retire the
+unfinished vault, but it says that it could not confirm the revocation and points to a new
+replacement, which revokes every earlier R.
 
 **Workspaces this device cannot act on.** A device can only act on workspaces it belongs
 to. Others are named in step 1, and the user may pair the device first or continue. If they

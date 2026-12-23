@@ -430,6 +430,97 @@ describe('instabox machine plugin', () => {
     }
   });
 
+  it('passes an ephemeral registrationToken from provision and installDaemon input without requiring stored config', async () => {
+    const execBodies: Array<{ cmd: string; envs?: Record<string, string> }> = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.endsWith('/v1/machines') && method === 'POST') {
+        return toResponse({
+          status: 202,
+          body: {
+            id: 'op_create_ephemeral',
+            machineId: 'm_ephemeral',
+            type: 'create',
+            state: 'succeeded',
+            error: null,
+            machine: {
+              id: 'm_ephemeral',
+              name: 'lody-eph123',
+              state: 'running',
+              runtime: { ready: true },
+            },
+          },
+        });
+      }
+      if (url.endsWith('/v1/machines/m_ephemeral') && method === 'GET') {
+        return toResponse({
+          body: {
+            id: 'm_ephemeral',
+            name: 'lody-eph123',
+            state: 'running',
+            runtime: { ready: true },
+          },
+        });
+      }
+      if (url.endsWith('/v1/machines/m_ephemeral/exec') && method === 'POST') {
+        execBodies.push(body as { cmd: string; envs?: Record<string, string> });
+        return toResponse({ body: { exitCode: 0, stdout: 'Daemon connected.' } });
+      }
+      throw new Error('unexpected request ' + method + ' ' + url);
+    };
+    try {
+      const env = context({ apiKey: 'ibk_test' });
+      await mutationFor(INSTABOX_DESCRIPTOR_IDS.provision)(env.ctx, {
+        templateId: 'agent-browser',
+        registrationToken: 'lody_pair_ephemeral_create',
+      });
+      await mutationFor(INSTABOX_DESCRIPTOR_IDS.installDaemon)(env.ctx, {
+        registrationToken: 'lody_pair_ephemeral_reinstall',
+      });
+      expect(execBodies).toHaveLength(2);
+      expect(execBodies[0]!.envs).toEqual({ LODY_BOOTSTRAP_AUTH: 'lody_pair_ephemeral_create' });
+      expect(execBodies[0]!.cmd).toContain('--auth "$LODY_BOOTSTRAP_AUTH"');
+      expect(execBodies[1]!.envs).toEqual({
+        LODY_BOOTSTRAP_AUTH: 'lody_pair_ephemeral_reinstall',
+      });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  it('inspects bootstrap output in attachOnly mode without starting a second install', async () => {
+    const execBodies: Array<{ cmd: string }> = [];
+    const original = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      if (url.endsWith('/v1/machines/m_1') && method === 'GET') {
+        return toResponse({ body: { id: 'm_1', state: 'running', runtime: { ready: true } } });
+      }
+      if (url.endsWith('/v1/machines/m_1/exec') && method === 'POST') {
+        execBodies.push(body as { cmd: string });
+        return toResponse({ body: { exitCode: 1, stdout: 'Installed, but sign-in failed' } });
+      }
+      throw new Error('unexpected request ' + method + ' ' + url);
+    };
+    try {
+      const { ctx } = context({ apiKey: 'ibk_test' }, 'm_1');
+      const result = (await mutationFor(INSTABOX_DESCRIPTOR_IDS.installDaemon)(ctx, {
+        attachOnly: true,
+      })) as { exitCode: number | null; output: string };
+      expect(result.exitCode).toBe(1);
+      expect(result.output).toContain('sign-in failed');
+      expect(execBodies).toHaveLength(1);
+      expect(execBodies[0]!.cmd).not.toContain('nohup bash -lc');
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
   it('treats a deleted sandbox as cleared in status queries', async () => {
     const original = globalThis.fetch;
     globalThis.fetch = async (input) => {

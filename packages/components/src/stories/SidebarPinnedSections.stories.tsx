@@ -149,9 +149,9 @@ function PinnedSectionsPlayground({
     <div {...stylex.props(previewStyles.row)}>
       <div {...stylex.props(themeStyles.glyph)}>
         <LoroSidebar
-          workspaceName="Loro"
+          workspaceName="Lody"
           userEmail="demo@example.com"
-          workspaces={[{ id: 'ws-1', name: 'Loro' }]}
+          workspaces={[{ id: 'ws-1', name: 'Lody' }]}
           currentWorkspaceId="ws-1"
           repoSections={[]}
           chats={[]}
@@ -238,9 +238,9 @@ function HiddenByScopeDemo() {
     <div {...stylex.props(previewStyles.row)}>
       <div {...stylex.props(themeStyles.glyph)}>
         <LoroSidebar
-          workspaceName="Loro"
+          workspaceName="Lody"
           userEmail="demo@example.com"
-          workspaces={[{ id: 'ws-1', name: 'Loro' }]}
+          workspaces={[{ id: 'ws-1', name: 'Lody' }]}
           currentWorkspaceId="ws-1"
           repoSections={[]}
           chats={[]}

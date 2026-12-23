@@ -339,8 +339,8 @@ const CATEGORIES: MentionCategory[] = [
   category('file', 'file', 'Files', 'file', FILES),
   category('issue', 'issue', 'Issues', 'issue', ISSUES),
   category('pr', 'pr', 'Pull Requests', 'pr', []),
-  category('skill', 'skill', 'Skills', 'skill', SKILLS, { directTrigger: '$' }),
-  category('agent_role', 'role', 'Agent Roles', 'agent_role', AGENT_ROLES),
+  category('skill', 'skill', 'Skills', 'skill', SKILLS, { directTrigger: '$', hasDetail: true }),
+  category('agent_role', 'role', 'Agent Roles', 'agent_role', AGENT_ROLES, { hasDetail: true }),
   category('session', 'session', 'Sessions', 'session', SESSION_CANDIDATES),
   category('command', 'cmd', 'Commands', 'command', COMMANDS, { directTrigger: '/' }),
 ];
@@ -473,6 +473,7 @@ const FLOATING_CATEGORIES: MentionCategory[] = CATEGORIES.map((entry) =>
   entry.id === 'skill'
     ? category('skill', 'skill', 'Skills', 'skill', [...SYSTEM_SKILLS, ...SKILLS], {
         directTrigger: '$',
+        hasDetail: true,
       })
     : entry
 );
@@ -487,12 +488,14 @@ function FloatingHarness({
   menuSide,
   preparedShortcut = false,
   categories = FLOATING_CATEGORIES,
+  chipRow,
 }: {
   atTop?: boolean;
   mainComposer?: boolean;
   menuSide?: 'top' | 'bottom';
   preparedShortcut?: boolean;
   categories?: MentionCategory[];
+  chipRow?: React.ReactNode;
 }) {
   const [loading, setLoading] = React.useState(false);
   const shortcutCategories: MentionCategory[] = [
@@ -528,12 +531,16 @@ function FloatingHarness({
     <div {...stylex.props(harness.floatingPage, atTop && harness.floatingPageTop)}>
       <div data-mention-frame="" {...stylex.props(harness.composerFrame)}>
         <div {...stylex.props(harness.chipRow)}>
-          <Button variant="secondary" size="mini">
-            codex-happy
-          </Button>
-          <Button variant="secondary" size="mini">
-            Choose project
-          </Button>
+          {chipRow ?? (
+            <>
+              <Button variant="secondary" size="mini">
+                codex-happy
+              </Button>
+              <Button variant="secondary" size="mini">
+                Choose project
+              </Button>
+            </>
+          )}
         </div>
         <Mention
           triggers={['@', '$', '/']}
@@ -897,6 +904,76 @@ export const FloatingInComposer: Story = {
 export const MainComposerAboveFrame: Story = {
   args: { search: '' },
   render: () => <FloatingHarness mainComposer />,
+};
+
+const ASYNC_LOADING_SOURCES = {
+  issue: 'issuePr',
+  skill: 'skill',
+} as const;
+
+function AsyncLoadingHarness() {
+  const [loaded, setLoaded] = React.useState({ issue: false, skill: false });
+  const timersRef = React.useRef<number[]>([]);
+
+  const clearTimers = React.useCallback(() => {
+    for (const id of timersRef.current) window.clearTimeout(id);
+    timersRef.current = [];
+  }, []);
+
+  React.useEffect(() => clearTimers, [clearTimers]);
+
+  const scheduleLoad = React.useCallback((key: keyof typeof ASYNC_LOADING_SOURCES) => {
+    const id = window.setTimeout(() => {
+      setLoaded((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
+    }, 650);
+    timersRef.current.push(id);
+  }, []);
+
+  const categories = React.useMemo<MentionCategory[]>(
+    () =>
+      FLOATING_CATEGORIES.map((entry) => {
+        if (entry.id !== 'issue' && entry.id !== 'skill') return entry;
+        if (loaded[entry.id]) return entry;
+        const key = entry.id;
+        return {
+          ...entry,
+          status: 'loading',
+          activation: { sourceKey: ASYNC_LOADING_SOURCES[key], activate: () => scheduleLoad(key) },
+          getCandidates: () => [],
+        };
+      }),
+    [loaded, scheduleLoad]
+  );
+
+  return (
+    <FloatingHarness
+      mainComposer
+      categories={categories}
+      chipRow={
+        <>
+          <Button
+            variant="secondary"
+            size="mini"
+            onClick={() => {
+              clearTimers();
+              setLoaded({ issue: false, skill: false });
+            }}
+          >
+            Reset loading
+          </Button>
+          <Button variant="secondary" size="mini" disabled>
+            Issues: {loaded.issue ? 'ready' : 'cold'} · Skills: {loaded.skill ? 'ready' : 'cold'}
+          </Button>
+        </>
+      }
+    />
+  );
+}
+
+/** Simulates cold async loading for Issues (408px) and Skills (536px split frame). */
+export const MainComposerAsyncLoading: Story = {
+  args: { search: '' },
+  render: () => <AsyncLoadingHarness />,
 };
 
 /** The main composer's top caret menu with a full Role catalog and varied prompts. */

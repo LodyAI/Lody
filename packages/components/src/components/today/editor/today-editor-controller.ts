@@ -899,14 +899,16 @@ export class TodayEditorController {
   }
 
   /**
-   * Bullet pressed: after 5px it drags the node (or the whole block selection
-   * it belongs to) to any day of the stream; a press without movement zooms into the node.
+   * Handle pressed (bullet or desktop to-do checkbox): after 5px it drags the
+   * node (or the whole block selection it belongs to) to any day of the stream;
+   * a press without movement zooms/selects unless `options.onClick === 'none'`.
    */
   beginNodeDrag(
     store: TodayPageStore,
     nodeId: TodayNodeId,
     bullet: HTMLElement,
-    start: { clientX: number; clientY: number }
+    start: { clientX: number; clientY: number },
+    options?: { onClick?: 'zoom' | 'none'; onDragged?: () => void }
   ) {
     if (this._readOnly) return;
     const day = bullet.closest('[data-today-date]');
@@ -938,7 +940,7 @@ export class TodayEditorController {
         page.outline.setCollapsed(parentId as TodayNodeId, false);
       }, DRAG_UNFOLD_DELAY_MS);
     };
-    const finish = (commit: boolean) => {
+    const finish = (commit: boolean, aborted = false) => {
       view.removeEventListener('pointermove', move);
       view.removeEventListener('pointerup', up);
       view.removeEventListener('pointercancel', cancel);
@@ -960,8 +962,9 @@ export class TodayEditorController {
             : { ...ghost, x: start.clientX, y: start.clientY, settling: true }
         );
       } else if (wasDragging) this.notify();
+      if (wasDragging && !aborted) options?.onDragged?.();
       if (drop) this.dropAt(into, drop, ids, undefined, store);
-      if (commit && !wasDragging) {
+      if (commit && !wasDragging && options?.onClick !== 'none') {
         if (this.onZoom) this.onZoom(store, nodeId);
         else if (!this.isBlockSelected(store, nodeId)) this.selectBlocks(store, [nodeId]);
       }
@@ -1012,7 +1015,7 @@ export class TodayEditorController {
     view.addEventListener('pointercancel', cancel);
     view.addEventListener('blur', cancel);
     view.addEventListener('keydown', key, true);
-    this.stopPointer = () => finish(false);
+    this.stopPointer = () => finish(false, true);
   }
 
   beginTouchNodeDrag(

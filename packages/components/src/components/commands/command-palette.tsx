@@ -1,10 +1,12 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useRouter } from '@tanstack/react-router';
 import { useAtomValue, useSetAtom } from 'jotai';
 import type { SessionId } from '@lody/shared';
 import {
+  clearCommandPaletteReturnFocus,
   commands,
+  getCommandPaletteReturnFocus,
   useCommandPaletteState,
   useCommands,
   type Command,
@@ -19,6 +21,7 @@ import { useVisibleSessionMetas } from '@/hooks/use-visible-session-metas';
 import { useVisibleLocalProjects } from '@/hooks/use-visible-local-projects';
 import { useStableNow } from '@/hooks/use-stable-now';
 import type { SessionListEntry } from '@/lib/session-visibility';
+import type { VisibleLocalProjectEntry } from '@/lib/visible-local-project-index';
 import { formatCompactRelativeTime } from '@/lib/format-relative-time';
 import {
   CommandPaletteView,
@@ -32,23 +35,145 @@ import {
   resolveSessionProjectLabel,
 } from './command-palette-session-result';
 import { fuzzyMatch } from './fuzzy-match';
-import {
-  useConversationSearch,
-  type FlatConversationSearchHit,
-} from './use-conversation-search';
+import { useConversationSearch, type FlatConversationSearchHit } from './use-conversation-search';
 
-// Default ordering for the no-query view (flat list, no group headings).
+// Default ordering for the no-query view: surface high-frequency session, navigation,
+// workspace, and view actions right below Recent chats.
 const CATEGORY_ORDER: CommandCategory[] = [
-  'Navigation',
   'Session',
-  'Editor',
-  'View',
+  'Navigation',
   'Workspace',
+  'View',
+  'Editor',
   'Help',
   'Other',
 ];
 
+// Within each category, lift flagship everyday actions above alphabetical order.
+const DEFAULT_COMMAND_PRIORITY: Partial<Record<string, number>> = {
+  'session.new': 10,
+  'session.searchCurrent': 20,
+  'session.renameCurrent': 30,
+  'session.toggleCurrentPinned': 40,
+  'session.newTabOrTerminal': 50,
+  'session.togglePlan': 60,
+  'session.copyCurrentBranch': 70,
+  'session.copyUrl': 80,
+  'session.archiveCurrent': 90,
+  'today.open': 10,
+  'nav.back': 20,
+  'nav.forward': 30,
+  'session.nextTab': 40,
+  'session.previousTab': 50,
+  'session.previousVisible': 60,
+  'session.nextVisible': 70,
+  'schedules.open': 10,
+  'schedules.new': 20,
+  'workspace.openSettings': 30,
+  'schedules.pause': 40,
+  'sidebar.toggle': 10,
+  'session.toggleExplorerSidebar': 20,
+  'session.toggleTerminal': 30,
+  'layout.toggleZenMode': 40,
+  'app.cycleTheme': 50,
+  'session.focusInput': 10,
+  'session.openSlashHub': 20,
+  'session.saveCurrentFile': 30,
+};
+
+const MAX_DEFAULT_RECENT_SESSIONS = 4;
 const MAX_SESSION_RESULTS = 8;
+
+function sessionActivityMs(session: SessionListEntry): number {
+  const raw = session.lastMessageAt ?? session.createdAt;
+  if (raw == null) return 0;
+  const ms = typeof raw === 'number' ? raw : new Date(raw).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function commandPriority(id: string): number {
+  return DEFAULT_COMMAND_PRIORITY[id] ?? 1000;
+}
+
+export function buildCommandPaletteResults({
+  query,
+  commands: availableCommands,
+  sessions,
+  localProjects,
+  recentSessionsHeading,
+  resolveLabel,
+  toCommandResult,
+  toSessionResult,
+  skipAvailabilityCheck = false,
+}: {
+  query: string;
+  commands: readonly Command[];
+  sessions: readonly SessionListEntry[];
+  localProjects: Map<string, VisibleLocalProjectEntry>;
+  recentSessionsHeading: string;
+  resolveLabel: (cmd: Command) => string;
+  toCommandResult: (cmd: Command, grouped?: boolean) => PaletteResult;
+  toSessionResult: (session: SessionListEntry, group?: string) => PaletteResult;
+  /** True when the caller already snapshotted `isCommandAvailable` at palette open time. */
+  skipAvailabilityCheck?: boolean;
+}): PaletteResult[] {
+  const trimmedQuery = query.trim();
+  const visibleCommands = availableCommands.filter(
+    (cmd) =>
+      !cmd.hidden &&
+      cmd.paletteVisibility !== 'never' &&
+      (skipAvailabilityCheck || isCommandAvailable(cmd))
+  );
+
+  if (trimmedQuery.length === 0) {
+    const recentSessionResults = sessions
+      .filter((session) => !session.parentSessionId)
+      .sort((a, b) => sessionActivityMs(b) - sessionActivityMs(a))
+      .slice(0, MAX_DEFAULT_RECENT_SESSIONS)
+      .map((session) => toSessionResult(session, recentSessionsHeading));
+
+    const rankCategory = (c?: CommandCategory) => {
+      const i = CATEGORY_ORDER.indexOf(c ?? 'Other');
+      return i === -1 ? CATEGORY_ORDER.length : i;
+    };
+    const defaultCommands = visibleCommands
+      .filter((cmd) => cmd.paletteVisibility !== 'searchOnly')
+      .sort(
+        (a, b) =>
+          rankCategory(a.category) - rankCategory(b.category) ||
+          commandPriority(a.id) - commandPriority(b.id) ||
+          resolveLabel(a).localeCompare(resolveLabel(b))
+      )
+      .map((cmd) => toCommandResult(cmd, true));
+
+    return [...recentSessionResults, ...defaultCommands];
+  }
+
+  const scored: Array<{ result: PaletteResult; score: number }> = [];
+  for (const cmd of visibleCommands) {
+    const score = fuzzyMatch(trimmedQuery, `${resolveLabel(cmd)} ${cmd.id}`);
+    if (score !== null) scored.push({ result: toCommandResult(cmd), score });
+  }
+
+  const sessionScored: Array<{ result: PaletteResult; score: number }> = [];
+  for (const session of sessions) {
+    let best: number | null = null;
+    // Match the displayed project/repo label too (covers local project names, not
+    // just `repoFullName`), so a session is findable by what the row shows.
+    const projectLabel = resolveSessionProjectLabel(session, localProjects) ?? '';
+    for (const text of [session.title ?? '', projectLabel, session.branchName ?? '']) {
+      if (!text) continue;
+      const score = fuzzyMatch(trimmedQuery, text);
+      if (score !== null && (best === null || score > best)) best = score;
+    }
+    if (best !== null) sessionScored.push({ result: toSessionResult(session), score: best });
+  }
+  sessionScored.sort((a, b) => b.score - a.score);
+
+  return [...scored, ...sessionScored.slice(0, MAX_SESSION_RESULTS)]
+    .sort((a, b) => b.score - a.score)
+    .map((entry) => entry.result);
+}
 
 export function CommandPalette() {
   const { t, i18n } = useTranslation();
@@ -58,6 +183,7 @@ export function CommandPalette() {
   const setJumpTarget = useSetAtom(conversationSearchJumpTargetAtom);
   const [open, setOpen] = useCommandPaletteState();
   const [query, setQuery] = useState('');
+  const pendingRunFrameRef = useRef<number | null>(null);
   const all = useCommands();
   const { sessions } = useVisibleSessionMetas();
   const { projects: localProjects } = useVisibleLocalProjects({ syncMachineFlock: false });
@@ -66,6 +192,21 @@ export function CommandPalette() {
 
   const trimmedQuery = query.trim();
   const isSearching = trimmedQuery.length > 0;
+
+  // Reset search input on any close path (Esc, backdrop click, or ⌘K toggle-close).
+  useEffect(() => {
+    if (!open) setQuery('');
+  }, [open]);
+
+  useEffect(
+    () => () => {
+      if (pendingRunFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingRunFrameRef.current);
+        pendingRunFrameRef.current = null;
+      }
+    },
+    []
+  );
 
   const handleOpenChange = useCallback(
     (next: boolean) => {
@@ -78,6 +219,24 @@ export function CommandPalette() {
   const runCommand = useCallback(
     (id: string) => {
       handleOpenChange(false);
+      if (pendingRunFrameRef.current !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(pendingRunFrameRef.current);
+        pendingRunFrameRef.current = null;
+      }
+      const cmd = commands.get(id);
+      if (!cmd) return;
+      // Commands whose `when()` gates on `!isPopupOpen()` (e.g. session slot jumps) cannot
+      // pass while the palette dialog is still in the DOM; defer them one frame instead of
+      // retrying commands whose `run()` threw synchronously.
+      if (cmd.when && !isCommandAvailable(cmd)) {
+        if (typeof requestAnimationFrame === 'function') {
+          pendingRunFrameRef.current = requestAnimationFrame(() => {
+            pendingRunFrameRef.current = null;
+            commands.execute(id);
+          });
+        }
+        return;
+      }
       commands.execute(id);
     },
     [handleOpenChange]
@@ -151,7 +310,7 @@ export function CommandPalette() {
   );
 
   const toSessionResult = useCallback(
-    (session: SessionListEntry): PaletteResult => {
+    (session: SessionListEntry, group?: string): PaletteResult => {
       const lastActivityValue = session.lastMessageAt ?? session.createdAt ?? null;
       return {
         kind: 'session',
@@ -161,74 +320,56 @@ export function CommandPalette() {
         shortcut: null,
         trailing:
           lastActivityValue != null ? formatCompactRelativeTime(lastActivityValue, now) : null,
+        group,
         run: () => openSession(session.id),
       };
     },
     [localProjects, now, openSession, t]
   );
 
-  // Only surface commands that can actually fire in the current view. Each command declares
-  // a `when()` predicate (built-in placeholders use `when: () => false`; session actions gate
-  // on an active session), so the palette respects it the way VS Code's does. Re-evaluated
-  // whenever the registry changes or the palette (re)opens — `open` in the deps refreshes the
-  // predicates at open time. The keyboard-shortcuts settings page is unaffected (it lists all
-  // commands so they stay rebindable even when inactive).
-  const visibleCommands = useMemo(
-    () => (open ? all.filter((cmd) => !cmd.hidden && isCommandAvailable(cmd)) : []),
-    [all, open]
-  );
+  // Snapshot availability once when the palette opens (before Dialog mounts into the DOM
+  // and makes `isPopupOpen()` return true), so `searchOnly` slot jumps and session nav
+  // commands stay findable even if unrelated commands register/unregister while open.
+  const openSnapshotIdsRef = useRef<Set<string> | null>(null);
+  const wasOpenForSnapshotRef = useRef(false);
+  if (open && !wasOpenForSnapshotRef.current) {
+    openSnapshotIdsRef.current = new Set(all.filter(isCommandAvailable).map((cmd) => cmd.id));
+  } else if (!open && wasOpenForSnapshotRef.current) {
+    openSnapshotIdsRef.current = null;
+  }
+  wasOpenForSnapshotRef.current = open;
 
-  // Single flat, relevance-ordered result list — no category groups. With no query we show
-  // commands in a sensible default order; while searching, commands and conversations are
-  // scored by the same fuzzy matcher and interleaved purely by score.
+  const availableCommands = useMemo(() => {
+    if (!open) return [];
+    const snapshotIds = openSnapshotIdsRef.current;
+    return all.filter((cmd) => snapshotIds?.has(cmd.id) || isCommandAvailable(cmd));
+  }, [all, open]);
+
   const results = useMemo<PaletteResult[]>(() => {
-    if (!isSearching) {
-      const rank = (c?: CommandCategory) => {
-        const i = CATEGORY_ORDER.indexOf(c ?? 'Other');
-        return i === -1 ? CATEGORY_ORDER.length : i;
-      };
-      return [...visibleCommands]
-        .sort(
-          (a, b) =>
-            rank(a.category) - rank(b.category) || resolveLabel(a).localeCompare(resolveLabel(b))
-        )
-        .map((cmd) => toCommandResult(cmd, true));
-    }
-
-    const scored: Array<{ result: PaletteResult; score: number }> = [];
-
-    for (const cmd of visibleCommands) {
-      const score = fuzzyMatch(trimmedQuery, `${resolveLabel(cmd)} ${cmd.id}`);
-      if (score !== null) scored.push({ result: toCommandResult(cmd), score });
-    }
-
-    const sessionScored: Array<{ result: PaletteResult; score: number }> = [];
-    for (const session of sessions) {
-      let best: number | null = null;
-      // Match the displayed project/repo label too (covers local project names, not
-      // just `repoFullName`), so a session is findable by what the row shows.
-      const projectLabel = resolveSessionProjectLabel(session, localProjects) ?? '';
-      for (const text of [session.title ?? '', projectLabel, session.branchName ?? '']) {
-        if (!text) continue;
-        const score = fuzzyMatch(trimmedQuery, text);
-        if (score !== null && (best === null || score > best)) best = score;
-      }
-      if (best !== null) sessionScored.push({ result: toSessionResult(session), score: best });
-    }
-    sessionScored.sort((a, b) => b.score - a.score);
-
-    return [...scored, ...sessionScored.slice(0, MAX_SESSION_RESULTS)]
-      .sort((a, b) => b.score - a.score)
-      .map((entry) => entry.result);
+    if (!open) return [];
+    return buildCommandPaletteResults({
+      query: trimmedQuery,
+      commands: availableCommands,
+      sessions,
+      localProjects,
+      recentSessionsHeading: t('commands.palette.recentSessions', {
+        defaultValue: 'Recent chats',
+      }),
+      resolveLabel,
+      toCommandResult,
+      toSessionResult,
+      skipAvailabilityCheck: true,
+    });
   }, [
-    isSearching,
+    availableCommands,
     localProjects,
+    open,
     resolveLabel,
     sessions,
+    t,
     toCommandResult,
     toSessionResult,
     trimmedQuery,
-    visibleCommands,
   ]);
 
   const contentGroups = useMemo<ConversationSearchDisplayGroup[]>(
@@ -350,6 +491,13 @@ export function CommandPalette() {
         defaultValue: 'Search commands and chats...',
       }),
       empty: t('commands.palette.empty', { defaultValue: 'No results found.' }),
+      emptyTitle: t('commands.palette.emptyTitle', { defaultValue: 'No matching results' }),
+      emptyForQuery: (searchQuery: string) =>
+        t('commands.palette.emptyForQuery', {
+          query: searchQuery,
+          defaultValue: 'No commands or chats match “{{query}}”.',
+        }),
+      clearSearch: t('commands.palette.clearSearch', { defaultValue: 'Clear search' }),
       navigate: t('commands.palette.hintNavigate', { defaultValue: 'Navigate' }),
       select: t('commands.palette.hintSelect', { defaultValue: 'Select' }),
       close: t('commands.palette.hintClose', { defaultValue: 'Close' }),
@@ -366,6 +514,8 @@ export function CommandPalette() {
       results={results}
       labels={labels}
       conversationSearch={conversationSearchView}
+      getReturnFocusElement={getCommandPaletteReturnFocus}
+      onReturnFocusHandled={clearCommandPaletteReturnFocus}
     />
   );
 }
