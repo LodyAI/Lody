@@ -525,7 +525,7 @@ fn parse_optional_bool_flag(params: &Value, key: &str) -> PortResult<bool> {
     }
 }
 
-fn read_daemon_update_status(
+pub fn read_daemon_update_status(
     data_dir: &Path,
     machine_id: &str,
     cli_version: &str,
@@ -552,6 +552,7 @@ fn read_daemon_update_status(
     }
     if let Some(outcome) = state.last_outcome {
         let phase = match outcome.outcome {
+            crate::runner::UpgradeOutcomeKind::Waiting => "waiting",
             crate::runner::UpgradeOutcomeKind::Applied => {
                 if cli_version != outcome.running_version {
                     "unconfirmed"

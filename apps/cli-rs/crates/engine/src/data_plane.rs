@@ -1737,11 +1737,19 @@ impl DataPlaneSyncPort for LoroEngineHub {
             .get(&(workspace_id.clone(), registration.machine_id.clone()))
             .and_then(std::sync::Weak::upgrade)
             .filter(|_| encrypted);
-        let protocol_capabilities = match snapshot.as_ref() {
+        let mut protocol_capabilities = match snapshot.as_ref() {
             Some(ctx) => e2ee_capabilities(&ctx.0, ctx.1),
             None if encrypted => encrypted_machine_protocol_capabilities(),
             None => default_machine_protocol_capabilities(),
         };
+        if !encrypted
+            && self
+                .managed_daemon_updates
+                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.hosts_any_encrypted_workspace()
+        {
+            protocol_capabilities["managedDaemonUpdates"] = json!(1);
+        }
 
         let mut fields: Vec<(&str, Value)> = vec![
             ("id", json!(registration.machine_id)),
