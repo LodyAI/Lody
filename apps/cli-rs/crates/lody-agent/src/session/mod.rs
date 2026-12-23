@@ -227,7 +227,11 @@ pub(crate) struct ConnState {
     pub pending_rpc: PendingRpcTable,
     pub steer_waiters: PendingSteerTable,
     pub pending_permissions: HashMap<String, Value>,
+    pub pending_permission_requests: HashMap<String, (Value, bool)>,
     pub pending_elicitations: HashMap<String, Value>,
+    pub turn_saw_assistant_output: bool,
+    pub antigravity_verification_error: Option<&'static str>,
+    pub close_session_on_shutdown: bool,
     pub quirks: ProviderQuirks,
     pub router_obs: RouterObservationState,
     pub advertises_session_activity: bool,
@@ -248,7 +252,11 @@ impl ConnState {
             pending_rpc: PendingRpcTable::default(),
             steer_waiters: PendingSteerTable::default(),
             pending_permissions: HashMap::new(),
+            pending_permission_requests: HashMap::new(),
             pending_elicitations: HashMap::new(),
+            turn_saw_assistant_output: false,
+            antigravity_verification_error: None,
+            close_session_on_shutdown: false,
             quirks: ProviderQuirks::from_adapter_id(adapter_id),
             router_obs: RouterObservationState::default(),
             advertises_session_activity: false,
@@ -298,6 +306,7 @@ impl ConnState {
     }
 
     fn drain_cancelled_interactions(&mut self, effects: &mut Vec<ConnEffect>) {
+        self.pending_permission_requests.clear();
         for (_, raw_id) in self.pending_permissions.drain() {
             effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
         }
@@ -306,8 +315,36 @@ impl ConnState {
         }
     }
 
+    pub(crate) fn drain_newly_auto_approved_permissions(&mut self) -> Vec<ConnEffect> {
+        let mut effects = Vec::new();
+        let mut resolved = Vec::new();
+        for (req_id, (req_params, was_automatic)) in &mut self.pending_permission_requests {
+            let outcome = self.quirks.auto_permission_outcome(req_params, true);
+            let is_automatic = outcome.is_some();
+            if let Some(outcome) = outcome
+                && !*was_automatic
+            {
+                resolved.push((req_id.clone(), outcome));
+            }
+            // Unrelated config updates must not drain a request queued while already auto-approving.
+            *was_automatic = is_automatic;
+        }
+        for (req_id, outcome) in resolved {
+            self.pending_permission_requests.remove(&req_id);
+            if let Some(raw_id) = self.pending_permissions.remove(&req_id) {
+                effects.push(ConnEffect::WriteJson(json!({
+                    "jsonrpc": "2.0",
+                    "id": raw_id,
+                    "result": { "outcome": outcome },
+                })));
+            }
+        }
+        effects
+    }
+
     fn drain_terminal(&mut self, failure: &AcpFailure, effects: &mut Vec<ConnEffect>) {
         self.pending_permissions.clear();
+        self.pending_permission_requests.clear();
         self.pending_elicitations.clear();
         let rpc_waiters = self.pending_rpc.drain_all();
         if !rpc_waiters.is_empty() {
@@ -489,6 +526,8 @@ impl ConnState {
                             v2_prompt_accepted: false,
                         };
                         self.last_op_phase = AcpPhase::Prompt;
+                        self.turn_saw_assistant_output = false;
+                        self.antigravity_verification_error = None;
                         effects.push(ConnEffect::WriteJson(payload));
                         Ok(effects)
                     }
@@ -577,6 +616,7 @@ impl ConnState {
                 outcome_json,
             } => {
                 if let Some(raw_id) = self.pending_permissions.remove(&request_id) {
+                    self.pending_permission_requests.remove(&request_id);
                     effects.push(ConnEffect::WriteJson(json!({
                         "jsonrpc": "2.0",
                         "id": raw_id,
@@ -587,6 +627,7 @@ impl ConnState {
             }
             ConnEvent::RemoteCancelRequest { request_id } => {
                 if let Some(raw_id) = self.pending_permissions.remove(&request_id) {
+                    self.pending_permission_requests.remove(&request_id);
                     effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
                 }
                 if let Some(raw_id) = self.pending_elicitations.remove(&request_id) {
@@ -671,6 +712,8 @@ impl ConnState {
                             session_id,
                         };
                         self.last_op_phase = AcpPhase::Running;
+                        self.turn_saw_assistant_output = false;
+                        self.antigravity_verification_error = None;
                         for ev in router::flush_quirks_turn_end(&mut self.quirks) {
                             effects.push(ConnEffect::EmitEvent(ev));
                         }
@@ -691,6 +734,9 @@ impl ConnState {
                                     && !matches!(failure, AcpFailure::AuthRequired { .. })
                                 {
                                     failure = AcpFailure::TurnCancelled;
+                                }
+                                if matches!(failure, AcpFailure::AuthRequired { .. }) {
+                                    self.close_session_on_shutdown = true;
                                 }
                                 let message = match &failure {
                                     AcpFailure::AgentRpc { message, .. } => message.clone(),
