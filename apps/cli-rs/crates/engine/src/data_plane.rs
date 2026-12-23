@@ -413,6 +413,9 @@ fn default_machine_protocol_capabilities() -> Value {
         "bugReportClientLog": 1,
         "machineIdentityRestore": 1,
     });
+    caps["androidEmulator"] = json!(1);
+    caps["androidEmulatorQuality"] = json!(1);
+    caps["androidEmulatorShutdown"] = json!(1);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))

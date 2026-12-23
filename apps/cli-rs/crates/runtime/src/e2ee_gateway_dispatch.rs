@@ -289,6 +289,12 @@ fn dispatch(
             params.clone(),
             lody_app::DevicePreviewCallerPath::EncryptedRemote,
         ),
+        "android-emulator/control" => context.service.android_emulator_control(
+            principal,
+            workspace_id,
+            params.clone(),
+            lody_app::DevicePreviewCallerPath::EncryptedRemote,
+        ),
         "project/probe-local-member" => {
             let local_project_id = params
                 .get("localProjectId")

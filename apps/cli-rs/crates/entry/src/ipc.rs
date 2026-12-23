@@ -2337,6 +2337,14 @@ async fn serve_local_daemon_inner(
                                 lody_app::DevicePreviewCallerPath::PlaintextRemote,
                             );
                         }
+                        if method == "android-emulator/control" {
+                            return svc.android_emulator_control(
+                                &caller,
+                                ws,
+                                params,
+                                lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                            );
+                        }
                         if !svc.has_web_preview() {
                             return Err(PortError::capability_unavailable("previewControl"));
                         }
@@ -2691,6 +2699,14 @@ async fn serve_local_daemon_inner(
                     })?;
                     if method == "ios-simulator/control" {
                         return svc.ios_simulator_control(
+                            &caller,
+                            ws,
+                            params,
+                            lody_app::DevicePreviewCallerPath::PlaintextRemote,
+                        );
+                    }
+                    if method == "android-emulator/control" {
+                        return svc.android_emulator_control(
                             &caller,
                             ws,
                             params,

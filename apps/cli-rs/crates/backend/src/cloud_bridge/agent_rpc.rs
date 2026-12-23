@@ -96,6 +96,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
             | "session/preview-status"
             | "session/preview-revoke"
             | "ios-simulator/control"
+            | "android-emulator/control"
             | "session/cancel"
             | "session/steer"
             | "session/withdraw-input"
@@ -193,6 +194,9 @@ pub(super) fn published_agent_capabilities_for(
             "iosSimulatorControls",
             "iosSimulatorExterior",
             "iosSimulatorShutdown",
+            "androidEmulator",
+            "androidEmulatorQuality",
+            "androidEmulatorShutdown",
         ],
         (true, false) => &[
             "machineAgentConfig",
@@ -210,6 +214,9 @@ pub(super) fn published_agent_capabilities_for(
             "iosSimulatorControls",
             "iosSimulatorExterior",
             "iosSimulatorShutdown",
+            "androidEmulator",
+            "androidEmulatorQuality",
+            "androidEmulatorShutdown",
         ],
         (false, false) => &["machineAgentConfig", "machineDiskStatus", "rpcSecretV2"],
     }
@@ -694,7 +701,8 @@ impl CloudCoordinator {
                 | "session/preview-create"
                 | "session/preview-status"
                 | "session/preview-revoke"
-                | "ios-simulator/control" => {
+                | "ios-simulator/control"
+                | "android-emulator/control" => {
                     if let Some(handler) = self.ctx.preview_control.clone()
                         && let Ok(permit) = preview_slots.clone().try_acquire_owned()
                     {
@@ -710,7 +718,9 @@ impl CloudCoordinator {
                             if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
                                 return;
                             }
-                            let is_ios = method == "ios-simulator/control";
+                            let is_device_preview = method == "ios-simulator/control"
+                                || method == "android-emulator/control";
+                            let method_for_ctx = method.clone();
                             let response_key = args.get("responseKey").cloned();
                             let proof_request_id = args
                                 .pointer("/proof/requestId")
@@ -727,7 +737,7 @@ impl CloudCoordinator {
                             .await
                             {
                                 Ok(Ok(mut result)) => {
-                                    if is_ios
+                                    if is_device_preview
                                         && let Some(viewer_url) = result
                                             .pointer("/preview/viewerUrl")
                                             .and_then(Value::as_str)
@@ -744,7 +754,7 @@ impl CloudCoordinator {
                                             let sid = session_id
                                                 .ok_or_else(|| "missing sessionId".to_string())?;
                                             let ctx = serde_json::to_string(&json!([
-                                                "ios-simulator/control",
+                                                method_for_ctx,
                                                 ws_for_ctx,
                                                 machine_id_owned,
                                                 sid,
