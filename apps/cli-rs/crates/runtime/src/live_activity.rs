@@ -645,8 +645,12 @@ impl LiveActivitySyncCoordinator {
                     last_lifecycle,
                     last_attention_count,
                 } => {
-                    let preview =
-                        self.build_summary_for_user(workspace_id, user_id, &previous_items);
+                    let Some((encrypted, preview)) = self
+                        .build_summary_for_user_blocking(workspace_id, user_id, previous_items)
+                        .await
+                    else {
+                        return LiveActivitySyncResult::not_sent("unknown_security_mode");
+                    };
                     let semantic_key = build_live_activity_semantic_key(&preview);
                     if last_semantic_key.as_deref() == Some(semantic_key.as_str()) {
                         return LiveActivitySyncResult::not_sent("unchanged");
@@ -694,8 +698,13 @@ impl LiveActivitySyncCoordinator {
 
                     match rx_opt {
                         None => {
-                            self.execute_sync(workspace_id, user_id, previous_items, Some(preview))
-                                .await
+                            self.execute_sync(
+                                workspace_id,
+                                user_id,
+                                Vec::new(),
+                                Some((encrypted, preview)),
+                            )
+                            .await
                         }
                         Some((rx, should_spawn, remaining_ms)) => {
                             if should_spawn {
@@ -744,20 +753,19 @@ impl LiveActivitySyncCoordinator {
         );
     }
 
-    fn build_summary_for_user(
+    /// Reads the workspace security mode once and builds the summary inside
+    /// `spawn_blocking`. Fails closed (`None`) when the security mode is `Unknown`
+    /// or unreadable so encrypted titles can never leak as plaintext.
+    async fn build_summary_for_user_blocking(
         &self,
         workspace_id: &WorkspaceId,
         user_id: &str,
-        previous_items: &[LiveActivityConversationItem],
-    ) -> LiveActivityBuiltSummary {
-        let encrypted = matches!(
-            self.engine.read_workspace_security_mode(workspace_id),
-            Ok(WorkspaceSecurityMode::Encrypted { .. })
-        );
-        let sessions = self
-            .data_plane
-            .list_workspace_session_meta_fields(workspace_id)
-            .unwrap_or_default();
+        previous_items: Vec<LiveActivityConversationItem>,
+    ) -> Option<(bool, LiveActivityBuiltSummary)> {
+        let engine = Arc::clone(&self.engine);
+        let data_plane = Arc::clone(&self.data_plane);
+        let ws = workspace_id.clone();
+        let uid = user_id.to_string();
         let running = self
             .running_sessions
             .lock()
@@ -771,16 +779,30 @@ impl LiveActivitySyncCoordinator {
             .cloned()
             .unwrap_or_default();
         let now_ms = self.clock.now_epoch_ms().0 as i64;
-        build_live_activity_summary(
-            workspace_id,
-            user_id,
-            &sessions,
-            &running,
-            &perms,
-            previous_items,
-            now_ms,
-            encrypted,
-        )
+        tokio::task::spawn_blocking(move || {
+            let encrypted = match engine.read_workspace_security_mode(&ws) {
+                Ok(WorkspaceSecurityMode::Plaintext) => false,
+                Ok(WorkspaceSecurityMode::Encrypted { .. }) => true,
+                Ok(WorkspaceSecurityMode::Unknown) | Err(_) => return None,
+            };
+            let sessions = data_plane
+                .list_workspace_session_meta_fields(&ws)
+                .unwrap_or_default();
+            let summary = build_live_activity_summary(
+                &ws,
+                &uid,
+                &sessions,
+                &running,
+                &perms,
+                &previous_items,
+                now_ms,
+                encrypted,
+            );
+            Some((encrypted, summary))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn execute_sync(
@@ -788,11 +810,11 @@ impl LiveActivitySyncCoordinator {
         workspace_id: &WorkspaceId,
         user_id: &str,
         previous_items: Vec<LiveActivityConversationItem>,
-        prebuilt: Option<LiveActivityBuiltSummary>,
+        prebuilt: Option<(bool, LiveActivityBuiltSummary)>,
     ) -> LiveActivitySyncResult {
         let key = (workspace_id.0.clone(), user_id.to_string());
         let result = self
-            .execute_sync_once(workspace_id, user_id, &previous_items, prebuilt)
+            .execute_sync_once(workspace_id, user_id, previous_items, prebuilt)
             .await;
 
         let (waiters, follow_up) = {
@@ -835,8 +857,8 @@ impl LiveActivitySyncCoordinator {
         &self,
         workspace_id: &WorkspaceId,
         user_id: &str,
-        previous_items: &[LiveActivityConversationItem],
-        prebuilt: Option<LiveActivityBuiltSummary>,
+        previous_items: Vec<LiveActivityConversationItem>,
+        prebuilt: Option<(bool, LiveActivityBuiltSummary)>,
     ) -> LiveActivitySyncResult {
         if self.disposed.load(Ordering::SeqCst) {
             return LiveActivitySyncResult::not_sent("disposed");
@@ -848,10 +870,18 @@ impl LiveActivitySyncCoordinator {
             return LiveActivitySyncResult::not_sent("notifications_disabled");
         }
 
-        let encrypted = matches!(
-            self.engine.read_workspace_security_mode(workspace_id),
-            Ok(WorkspaceSecurityMode::Encrypted { .. })
-        );
+        let (encrypted, summary) = match prebuilt {
+            Some(pair) => pair,
+            None => {
+                let Some(pair) = self
+                    .build_summary_for_user_blocking(workspace_id, user_id, previous_items)
+                    .await
+                else {
+                    return LiveActivitySyncResult::not_sent("unknown_security_mode");
+                };
+                pair
+            }
+        };
         if encrypted {
             let owner = tokio::task::spawn_blocking({
                 let backend = Arc::clone(&backend);
@@ -872,8 +902,6 @@ impl LiveActivitySyncCoordinator {
             }
         }
 
-        let summary = prebuilt
-            .unwrap_or_else(|| self.build_summary_for_user(workspace_id, user_id, previous_items));
         let semantic_key = build_live_activity_semantic_key(&summary);
         let key = (workspace_id.0.clone(), user_id.to_string());
         if self
@@ -1041,6 +1069,8 @@ mod tests {
     struct StubEngine {
         inner: lody_engine::RepoEngineClient,
         encrypted_workspaces: Mutex<BTreeSet<String>>,
+        unknown_workspaces: Mutex<BTreeSet<String>>,
+        error_workspaces: Mutex<BTreeSet<String>>,
     }
 
     impl EnginePort for StubEngine {
@@ -1051,6 +1081,15 @@ mod tests {
             &self,
             ws: &WorkspaceId,
         ) -> PortResult<WorkspaceSecurityMode> {
+            if self.error_workspaces.lock().contains(&ws.0) {
+                return Err(lody_ports::PortError::new(
+                    lody_ports::PortErrorKind::Unavailable,
+                    "security mode unreadable",
+                ));
+            }
+            if self.unknown_workspaces.lock().contains(&ws.0) {
+                return Ok(WorkspaceSecurityMode::Unknown);
+            }
             if self.encrypted_workspaces.lock().contains(&ws.0) {
                 Ok(WorkspaceSecurityMode::Encrypted {
                     genesis_hash: "07".repeat(32),
@@ -1108,6 +1147,8 @@ mod tests {
         let stub_engine = Arc::new(StubEngine {
             inner: lody_engine::RepoEngineClient::new(Arc::clone(&hub)),
             encrypted_workspaces: Mutex::new(BTreeSet::new()),
+            unknown_workspaces: Mutex::new(BTreeSet::new()),
+            error_workspaces: Mutex::new(BTreeSet::new()),
         });
         let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
         let port = Arc::new(RecordingLiveActivityPort::default());
@@ -1363,5 +1404,65 @@ mod tests {
         assert_eq!(reqs[0].items[0].title, "New Task");
         assert!(reqs[0].items[0].permission_request_id.is_none());
         assert!(reqs[0].items[0].permission_command.is_none());
+    }
+
+    #[tokio::test]
+    async fn unknown_or_errored_security_mode_fails_closed_without_sending() {
+        let (coord, hub, stub_engine, _clock, port) = make_coordinator(Some("owner-1"), 0);
+
+        // 1. WorkspaceSecurityMode::Unknown -> must fail closed and send nothing.
+        let ws_unknown = WorkspaceId("ws-unknown-mode".into());
+        stub_engine
+            .unknown_workspaces
+            .lock()
+            .insert(ws_unknown.0.clone());
+        hub.create_loro_session_meta(
+            &ws_unknown,
+            "s-u",
+            &BTreeMap::from([
+                ("id".into(), json!("s-u")),
+                ("userId".into(), json!("owner-1")),
+                ("title".into(), json!("Secret if encrypted")),
+                ("status".into(), json!({ "type": "running" })),
+                ("lastRunningSeen".into(), json!(1_700_000_000_000_i64)),
+            ]),
+        )
+        .unwrap();
+        coord.mark_session_running(&ws_unknown, "s-u");
+        let r_unknown = coord.sync(&ws_unknown, "owner-1", false).await;
+        assert!(
+            !r_unknown.sent,
+            "Unknown security mode must fail closed and not send"
+        );
+        assert!(
+            port.requests.lock().is_empty(),
+            "no request may be sent when security mode is Unknown"
+        );
+
+        // 2. Read error from read_workspace_security_mode -> must fail closed and send nothing.
+        let ws_err = WorkspaceId("ws-err-mode".into());
+        stub_engine.error_workspaces.lock().insert(ws_err.0.clone());
+        hub.create_loro_session_meta(
+            &ws_err,
+            "s-e",
+            &BTreeMap::from([
+                ("id".into(), json!("s-e")),
+                ("userId".into(), json!("owner-1")),
+                ("title".into(), json!("Secret on read error")),
+                ("status".into(), json!({ "type": "running" })),
+                ("lastRunningSeen".into(), json!(1_700_000_000_000_i64)),
+            ]),
+        )
+        .unwrap();
+        coord.mark_session_running(&ws_err, "s-e");
+        let r_err = coord.sync(&ws_err, "owner-1", false).await;
+        assert!(
+            !r_err.sent,
+            "security mode read error must fail closed and not send"
+        );
+        assert!(
+            port.requests.lock().is_empty(),
+            "no request may be sent when security mode read fails"
+        );
     }
 }
