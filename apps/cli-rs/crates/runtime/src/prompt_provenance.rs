@@ -933,7 +933,14 @@ mod tests {
             Some("u_owner"),
             true,
         );
-        assert_eq!(d_foreign.sender_header, None);
+        // Another member's machine signed it. The turn gate decides whether it may run at all;
+        // when it does, the agent is told that no human wrote it.
+        assert!(
+            d_foreign
+                .sender_header
+                .as_deref()
+                .is_some_and(|header| header.contains("sent by another agent"))
+        );
 
         let d_machine = resolve_turn_prompt_decorations(
             &dp,
