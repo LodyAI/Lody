@@ -650,7 +650,9 @@ impl LoroSessionRunner {
         }
     }
 
-    /// Idempotently removes the on-disk git worktree owned by a permanently deleted root session.
+    /// Idempotently removes leftover requester operation rows, legacy
+    /// `sessionLaunchConfig` Flock rows, and the on-disk git worktree owned by
+    /// a permanently deleted session.
     async fn cleanup_deleted_session_worktree(
         &self,
         workspace_id: &WorkspaceId,
@@ -658,6 +660,30 @@ impl LoroSessionRunner {
     ) {
         if info.machine_id != self.deps.machine_id.0 {
             return;
+        }
+        {
+            let inbox = Arc::clone(&self.deps.inbox);
+            let dp = Arc::clone(&self.data_plane);
+            let ws = workspace_id.clone();
+            let mid = self.deps.machine_id.0.clone();
+            let sid = info.session_id.clone();
+            if let Ok(deleted_launch_cfg) = tokio::task::spawn_blocking(move || {
+                inbox
+                    .delete_requester_session_operations(&sid)
+                    .log_debug_if_err("loro_runner.deleted_session_operations_cleanup");
+                dp.delete_machine_flock_session_launch_config(&ws, &mid, &sid)
+                    .unwrap_or(false)
+            })
+            .await
+                && deleted_launch_cfg
+            {
+                self.notify_room(
+                    &workspace_id.0,
+                    DataPlaneRoom::FlockDoc {
+                        flock_doc_id: format!("{}:mf:{}", workspace_id.0, self.deps.machine_id.0),
+                    },
+                );
+            }
         }
         // Child sessions inherit their parent's worktree and never own one.
         if info.parent_session_id.is_some() {
