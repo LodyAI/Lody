@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "connected")]
+mod startup_auth_recovery;
+
 use lody::doctor;
 #[cfg(all(feature = "connected", test))]
 use lody::env_ca_bundle_path_from_lookup;
@@ -468,6 +471,63 @@ struct ResolvedBackendComposition {
     remote_sync: Option<Arc<dyn RemoteSyncBridge>>,
 }
 
+/// Validates stored standalone-daemon credentials at startup; clears a rejected `credentials.json`
+/// only when it still holds the rejected token and returns the TS recovery exit code (`44` when
+/// retryable, or `auth_failure_exit_code`). Offline/unreachable backends are left untouched.
+#[cfg(feature = "connected")]
+fn validate_startup_daemon_credentials(host_env: &HostEnv) -> Option<ExitCode> {
+    let cloud_env = cloud_env_from_host(host_env);
+    if !cloud_env.is_cloud_platform {
+        return None;
+    }
+    let net = lody_ports::BackendNetworkPolicy {
+        custom_ca_bundle_path: env_ca_bundle_path(host_env),
+        https_proxy: cloud_env.https_proxy.clone(),
+        no_proxy: cloud_env.no_proxy.clone(),
+        connect_timeout_ms: Some(10_000),
+    };
+    let Ok(endpoints) = lody_backend::resolve_cloud_auth_endpoints(
+        &host_env.data_dir,
+        &cloud_env,
+        None,
+        net.clone(),
+        net,
+    ) else {
+        return None;
+    };
+    let electron_managed = startup_auth_recovery::is_electron_managed_host(host_env);
+    let auth_failure_exit_code = startup_auth_recovery::auth_failure_exit_code_for_host(host_env);
+    let Some(creds) = lody_backend::read_cloud_credentials(&endpoints.effective_data_dir) else {
+        if electron_managed && lody_env::electron_session_token().is_none() {
+            eprintln!(
+                "Electron session is not ready yet (no CLI credentials and no desktop session token). Exiting so the desktop app can retry."
+            );
+            return Some(ExitCode::from(
+                lody_backend::CLI_EXIT_CODE_RETRYABLE_STARTUP as u8,
+            ));
+        }
+        return None;
+    };
+    match lody_backend::validate_cli_token_blocking(&endpoints, &creds.token) {
+        lody_backend::ValidateCliTokenOutcome::Invalid { reason } => {
+            let recovery = startup_auth_recovery::recover_rejected_startup_credential(
+                &endpoints.effective_data_dir,
+                &creds.token,
+                false,
+                electron_managed,
+                auth_failure_exit_code,
+            );
+            eprintln!(
+                "Startup credential rejected ({reason}): {}",
+                recovery.reason
+            );
+            Some(ExitCode::from(recovery.exit_code))
+        }
+        lody_backend::ValidateCliTokenOutcome::Valid { .. }
+        | lody_backend::ValidateCliTokenOutcome::Unreachable { .. } => None,
+    }
+}
+
 #[cfg(feature = "connected")]
 fn resolve_connected_composition(
     host_env: &HostEnv,
@@ -893,11 +953,20 @@ fn main() -> ExitCode {
                 ..
             }
         )
-    ) && let Some(session_token) = lody_env::electron_session_token()
-        && let Err(err) = bootstrap_electron_session(&host_env, &session_token, &clock)
-    {
-        eprintln!("Electron bootstrap login failed: {}", err.message);
-        return ExitCode::FAILURE;
+    ) {
+        if let Some(session_token) = lody_env::electron_session_token()
+            && let Err(err) = bootstrap_electron_session(&host_env, &session_token, &clock)
+        {
+            let recovery = startup_auth_recovery::resolve_bootstrap_login_failure(
+                startup_auth_recovery::is_electron_managed_host(&host_env),
+                startup_auth_recovery::auth_failure_exit_code_for_host(&host_env),
+            );
+            eprintln!("{}: {}", recovery.reason, err.message);
+            return ExitCode::from(recovery.exit_code);
+        }
+        if let Some(code) = validate_startup_daemon_credentials(&host_env) {
+            return code;
+        }
     }
     #[cfg(not(feature = "connected"))]
     if matches!(

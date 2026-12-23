@@ -38,7 +38,8 @@ pub use cloud_bridge::{
 };
 pub use cloud_config::{
     CloudCredentials, CloudEnvConfig, CloudSessionConfig, ElectronSessionBootstrap,
-    bootstrap_credentials_from_electron_session_blocking, canonical_http_origin,
+    RejectedCredentialCleanupResult, bootstrap_credentials_from_electron_session_blocking,
+    canonical_http_origin, clear_rejected_cloud_credentials,
     mint_in_memory_credentials_from_electron_session_blocking, read_cloud_credentials,
     validate_in_memory_cli_api_key_blocking,
 };

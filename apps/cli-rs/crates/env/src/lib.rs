@@ -707,6 +707,14 @@ impl HostEnv {
         })
     }
 
+    /// Whether this process was launched by Electron's desktop bootstrap flow (`LODY_ELECTRON_BOOTSTRAP=1`).
+    #[must_use]
+    pub fn is_electron_bootstrap(&self) -> bool {
+        self.inherited_env
+            .get("LODY_ELECTRON_BOOTSTRAP")
+            .is_some_and(|v| v == "1")
+    }
+
     /// Whether terminal ANSI colors are permitted by `NO_COLOR` and `TERM`.
     #[must_use]
     pub fn terminal_color_allowed(&self) -> bool {
