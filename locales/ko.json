@@ -6077,6 +6077,7 @@
   "sessions.fileActions.missingHelp": "파일이 이동되었거나 삭제되었을 수 있습니다. 미리보기를 새로 고침하고 위치를 확인해 주세요.",
   "sessions.fileActions.permissionHelp": "Lody가 이 파일에 접근할 수 없습니다. 파일 권한과 시스템 개인 정보 보호 설정을 확인해 주세요.",
   "sessions.fileActions.editorHelp": "선택한 에디터가 설치되어 있고 설정의 명령어가 올바른지 확인해 주세요. 파일 관리자에서 파일을 직접 확인할 수도 있습니다.",
+  "sessions.fileActions.runnableHelp": "프로그램, 설치 파일, 스크립트를 기본 앱으로 열면 바로 실행되므로 Lody는 열지 않습니다. 파일 관리자에서 파일을 표시하세요.",
   "sessions.fileActions.systemOpenHelp": "파일 관리자에서 파일을 열어 보세요. 시스템 오류를 확인하려면 아래 세부 정보를 복사하세요.",
   "sessions.fileActions.copyErrorDetails": "오류 세부 정보 복사",
   "sessions.fileActions.revealFailed": "파일 위치를 열 수 없습니다.",

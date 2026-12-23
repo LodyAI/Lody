@@ -6364,6 +6364,7 @@
   "sessions.fileActions.missingHelp": "檔案可能已被移動或刪除。請重新整理預覽並檢查其位置。",
   "sessions.fileActions.permissionHelp": "Lody 無法存取此檔案。請檢查檔案權限與系統隱私權設定。",
   "sessions.fileActions.editorHelp": "請確認已安裝所選編輯器，並檢查「設定」中的指令是否正確。您也可以在檔案管理員中顯示該檔案。",
+  "sessions.fileActions.runnableHelp": "程式、安裝套件和指令碼用預設應用程式開啟會直接執行，所以 Lody 不會這樣開啟。請在檔案管理員中顯示該檔案。",
   "sessions.fileActions.systemOpenHelp": "請嘗試從檔案管理員開啟此檔案。複製下方詳細資訊以檢視系統錯誤。",
   "sessions.fileActions.copyErrorDetails": "複製錯誤詳細資訊",
   "sessions.fileActions.revealFailed": "無法顯示該檔案。",

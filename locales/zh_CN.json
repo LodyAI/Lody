@@ -6366,6 +6366,7 @@
   "sessions.fileActions.missingHelp": "文件可能已移动或删除，请刷新预览并检查文件位置。",
   "sessions.fileActions.permissionHelp": "Lody 无权访问此文件，请检查文件权限及系统隐私设置。",
   "sessions.fileActions.editorHelp": "请确认所选编辑器已安装，并检查设置中的启动命令。也可以先在文件管理器中显示该文件。",
+  "sessions.fileActions.runnableHelp": "程序、安装包和脚本用默认应用打开会直接运行，所以 Lody 不会这样打开。请在文件管理器中显示该文件。",
   "sessions.fileActions.systemOpenHelp": "请尝试从文件管理器打开此文件，或复制错误详情查看系统返回的具体原因。",
   "sessions.fileActions.copyErrorDetails": "复制错误详情",
   "sessions.fileActions.revealFailed": "无法在文件管理器中显示该文件。",
