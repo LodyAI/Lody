@@ -1325,6 +1325,7 @@ impl DaemonRuntime {
                 model_id,
                 mode_id,
                 config_option_values: BTreeMap::new(),
+                resolve_additional_directories: None,
             })
         } else {
             None

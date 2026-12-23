@@ -645,6 +645,25 @@ pub(crate) fn open_session_with_policy(
             .and_then(encode_v2_initial_config_options)
     };
 
+    let supports_additional_directories = negotiated
+        .raw_init_result
+        .get("agentCapabilities")
+        .and_then(|c| c.get("sessionCapabilities"))
+        .and_then(|s| s.get("additionalDirectories"))
+        .is_some_and(|v| !v.is_null());
+    let additional_directories = match spec
+        .session_config
+        .as_ref()
+        .and_then(|c| c.resolve_additional_directories.as_ref())
+    {
+        Some(resolver) => resolver
+            .resolve(supports_additional_directories)
+            .map_err(|err| AcpFailure::ProtocolNegotiation {
+                detail: err.message().to_owned(),
+            })?,
+        None => Vec::new(),
+    };
+
     let try_existing = |method: &str,
                         existing_sid: &str,
                         is_v2_resume: bool|
@@ -653,6 +672,12 @@ pub(crate) fn open_session_with_policy(
         params.insert("sessionId".to_string(), json!(existing_sid));
         params.insert("cwd".to_string(), json!(spec.cwd));
         params.insert("mcpServers".to_string(), json!(mcp_servers));
+        if !additional_directories.is_empty() {
+            params.insert(
+                "additionalDirectories".to_string(),
+                json!(additional_directories),
+            );
+        }
         if is_v2_resume {
             params.insert("replayFrom".to_string(), json!({ "type": "start" }));
             if let Some(cfg_opts) = setup_v2_config_options() {
@@ -725,6 +750,12 @@ pub(crate) fn open_session_with_policy(
             let mut params = serde_json::Map::new();
             params.insert("cwd".to_string(), json!(spec.cwd));
             params.insert("mcpServers".to_string(), json!(mcp_servers));
+            if !additional_directories.is_empty() {
+                params.insert(
+                    "additionalDirectories".to_string(),
+                    json!(additional_directories),
+                );
+            }
             if let Some(cfg_opts) = setup_v2_config_options() {
                 params.insert("configOptions".to_string(), Value::Array(cfg_opts));
             }

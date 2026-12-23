@@ -194,6 +194,8 @@ pub(crate) struct LoroHistorySink {
     /// Coalesces non-terminal content-only tool updates per `tool_call_id` so streamed
     /// `tool_call_content_chunk` snapshots flush on the stream timer within budget.
     pub pending_tool_details: Arc<Mutex<crate::subagent_batcher::PendingToolDetailBuffer>>,
+    pub worktree: Option<Arc<dyn lody_ports::WorktreePort>>,
+    pub data_dir: Option<std::path::PathBuf>,
 }
 
 impl LoroHistorySink {
@@ -2236,6 +2238,7 @@ pub(crate) fn session_startup_config_from_turn(
         model_id,
         mode_id,
         config_option_values,
+        resolve_additional_directories: None,
     })
 }
 
@@ -2410,6 +2413,8 @@ mod tests {
             is_roost: true,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
             pending_tool_details: Arc::new(Mutex::new(Default::default())),
+            worktree: None,
+            data_dir: None,
         };
         assert!(reconcile_loro_session_startup_processing(&sink, false, &meta, "started").await);
         let updated = hub.read_session_meta_entry(&ws, sid).unwrap().unwrap();
@@ -2655,6 +2660,8 @@ rl.on("line", (line) => {
                 writer: None,
                 unconfirmed_write_error: Arc::new(Mutex::new(None)),
                 pending_tool_details: Arc::new(Mutex::new(Default::default())),
+                worktree: None,
+                data_dir: None,
             };
             sink.mark_turn_processing(turn_id, assistant_id, 2_000, "2026-12-12T00:00:00Z", None)
                 .await;

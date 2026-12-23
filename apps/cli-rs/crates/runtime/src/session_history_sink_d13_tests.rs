@@ -1201,6 +1201,8 @@ mod cases {
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
             pending_tool_details: Arc::new(Mutex::new(Default::default())),
+            worktree: None,
+            data_dir: None,
         };
 
         // Failed assistant output write must record unconfirmed error and skip false room notifications.
@@ -1441,6 +1443,8 @@ mod cases {
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
             pending_tool_details: Arc::new(Mutex::new(Default::default())),
+            worktree: None,
+            data_dir: None,
         };
 
         // Stream 200 growing content snapshots (~100 KiB final text) with periodic flushes every 10 chunks.
@@ -1610,6 +1614,8 @@ mod cases {
                 writer: None,
                 unconfirmed_write_error: Arc::new(Mutex::new(None)),
                 pending_tool_details: Arc::new(Mutex::new(Default::default())),
+                worktree: None,
+                data_dir: None,
             };
 
             sink.mark_turn_seen(turn_id).await;

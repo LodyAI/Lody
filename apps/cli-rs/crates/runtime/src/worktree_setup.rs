@@ -188,7 +188,88 @@ async fn map_setup_result(
     }
 }
 
+/// One git worktree member of a project group that may need its setup script run.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectGroupSetupMember {
+    pub path: String,
+    pub branch: String,
+    pub script_project: ScriptProject,
+    pub repo_full_name: Option<String>,
+    pub existed: bool,
+}
+
+/// Setup plan and base-branch refresh notices collected while materializing a project group.
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectGroupSetupPlan {
+    pub owner: LoroMetaSessionInfo,
+    pub members: Vec<ProjectGroupSetupMember>,
+    pub base_refresh_notices: Vec<(String, String)>,
+}
+
+/// Emits any base-branch refresh notices and runs each member's setup script serially in order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn set_up_project_group_worktrees(
+    deps: &Arc<DaemonDependencies>,
+    data_dir: Option<&Path>,
+    meta: &LoroMetaSessionInfo,
+    plan: &ProjectGroupSetupPlan,
+    group_dir: &Path,
+    turn_id: &str,
+    sink: &LoroHistorySink,
+    cancel: &CancellationToken,
+) -> SetupOutcome {
+    for (source, message) in &plan.base_refresh_notices {
+        sink.record_agent_warning(source, message).await;
+    }
+    let is_child = meta.parent_session_id.is_some();
+    let resumed = meta.acp_session_id.is_some();
+    for member in &plan.members {
+        if member.existed && (is_child || resumed) {
+            continue;
+        }
+        let member_workdir = group_dir.join(&member.path);
+        let result = match resolve_script(
+            deps,
+            data_dir,
+            ScriptPhase::Setup,
+            &member.script_project,
+            &plan.owner,
+            sink,
+        )
+        .await
+        {
+            Ok(Some(config)) => {
+                run_worktree_script(WorktreeScript {
+                    phase: ScriptPhase::Setup,
+                    config: &config,
+                    workdir: &member_workdir,
+                    branch: &member.branch,
+                    repo_full_name: member.repo_full_name.as_deref(),
+                    local_project_id: member.script_project.local_id(),
+                    sink,
+                    before_turn_id: Some(turn_id),
+                    cancel,
+                })
+                .await
+            }
+            Ok(None) => Ok(()),
+            Err(message) => Err(ScriptError::Failed(message)),
+        };
+        match result {
+            Ok(()) => {}
+            Err(ScriptError::Cancelled) => return SetupOutcome::Cancelled,
+            Err(ScriptError::Failed(message)) if resumed => {
+                sink.record_agent_warning("sessionWorkspaceResumeDegraded", &message)
+                    .await;
+            }
+            Err(ScriptError::Failed(message)) => return SetupOutcome::Failed(message),
+        }
+    }
+    SetupOutcome::Ready
+}
+
 /// Where a project keeps its scripts. GitLab projects have none.
+#[derive(Debug, Clone)]
 pub(crate) enum ScriptProject {
     Local(String),
     Github(String),

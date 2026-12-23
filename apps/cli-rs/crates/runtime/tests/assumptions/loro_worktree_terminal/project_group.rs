@@ -221,6 +221,10 @@ async fn project_group_session_edits_two_repositories_and_continues_after_restar
         panic!("expected a diff page");
     };
     let page = serde_json::to_value(page).expect("page");
+    assert_eq!(
+        page["base"], "project",
+        "header must not expose raw group:… commits: {page}"
+    );
     let paths: Vec<_> = page["entries"]
         .as_array()
         .expect("entries")
@@ -234,6 +238,10 @@ async fn project_group_session_edits_two_repositories_and_continues_after_restar
             json!({ "path": path, "inlineBudgetBytes": 65536 }),
         );
         let detail = serde_json::to_value(detail).expect("detail");
+        assert_eq!(
+            detail["base"], "project",
+            "detail base must be project: {detail}"
+        );
         assert_eq!(detail["details"][0]["status"], "ok", "{detail}");
         let patch = detail["details"][0]["inlinePatch"]["blocks"][0]["data"]
             .as_str()
@@ -300,6 +308,236 @@ async fn project_group_with_an_unavailable_member_creates_nothing() {
             &["for-each-ref", "--format=%(refname:short)", "refs/heads"]
         ),
         "main"
+    );
+    started.runtime.shutdown().await;
+}
+
+/// Each newly created member repository runs its setup script in order before the first Agent,
+/// and a local member whose upstream is strictly ahead starts from the refreshed remote ref.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_group_runs_member_setup_scripts_and_refreshes_local_base_branch() {
+    let fx = Fixture::new();
+    let (web_root, web) = fx.repository("web");
+    let (_api_root, api) = fx.repository("api");
+
+    // Advance origin/main ahead of local main on `web`.
+    let bare_web = fx.temp.path().join("bare-web.git");
+    std::fs::create_dir_all(&bare_web).expect("bare");
+    run_git(&bare_web, &["init", "--bare", "-b", "main"]);
+    run_git(
+        &web_root,
+        &["remote", "add", "origin", bare_web.to_str().unwrap()],
+    );
+    run_git(&web_root, &["push", "-u", "origin", "main"]);
+    let pusher = fx.temp.path().join("pusher");
+    run_git(
+        fx.temp.path(),
+        &["clone", bare_web.to_str().unwrap(), "pusher"],
+    );
+    run_git(&pusher, &["config", "user.email", "test@example.invalid"]);
+    run_git(&pusher, &["config", "user.name", "Test"]);
+    std::fs::write(pusher.join("from-remote.txt"), "fresh\n").expect("remote file");
+    run_git(&pusher, &["add", "from-remote.txt"]);
+    run_git(&pusher, &["commit", "-m", "remote ahead"]);
+    run_git(&pusher, &["push", "origin", "main"]);
+
+    // Save local setup scripts for both members.
+    let order_log = fx.temp.path().join("setup-order.log");
+    for (name, id) in [("web", &web), ("api", &api)] {
+        let dir = fx
+            .temp
+            .path()
+            .join("data")
+            .join("local-project-setup")
+            .join(&id.0);
+        std::fs::create_dir_all(&dir).expect("setup dir");
+        let cmd = format!(
+            "printf '%s\\n' '{name}' >> '{}' && printf '%s' \"$LODY_WORKTREE_BRANCH\" > setup-ran.txt",
+            order_log.display()
+        );
+        std::fs::write(
+            dir.join("setup.json"),
+            json!({ "scripts": { "bash": cmd } }).to_string(),
+        )
+        .expect("write setup.json");
+    }
+
+    fx.create_session(json!({
+        "web": local_member(0, "web", &web),
+        "api": local_member(1, "api", &api),
+    }));
+
+    let started = fx.start();
+    assert_eq!(fx.send(&started.runtime, "turn-1").await, "handled");
+    let dir = fx.group_dir();
+
+    // Base-branch refresh: `web` starts from the newer remote commit.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("web/from-remote.txt"))
+            .ok()
+            .as_deref(),
+        Some("fresh\n"),
+        "web worktree must start from refreshed origin/main"
+    );
+    assert_eq!(
+        fx.meta()["projectRun"]["members"]["web"]["base"],
+        "refs/remotes/origin/main"
+    );
+
+    // Setup scripts ran serially in order before the agent started.
+    assert_eq!(
+        std::fs::read_to_string(&order_log).unwrap_or_default(),
+        "web\napi\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("web/setup-ran.txt")).unwrap_or_default(),
+        "lody/0a1b2c3d-4e5"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("api/setup-ran.txt")).unwrap_or_default(),
+        "lody/0a1b2c3d-4e5"
+    );
+
+    // Second turn on resumed session must not re-run setup scripts.
+    assert_eq!(fx.send(&started.runtime, "turn-2").await, "handled");
+    assert_eq!(
+        std::fs::read_to_string(&order_log).unwrap_or_default(),
+        "web\napi\n"
+    );
+    started.runtime.shutdown().await;
+}
+
+/// A project group with a Git submodule member checks out the parent first, materializes
+/// the submodule on a session branch pinned to the gitlink commit, diffs edits inside it,
+/// and resumes cleanly after restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_group_materializes_and_diffs_git_submodule_member() {
+    let fx = Fixture::new();
+    let (web_root, web) = fx.repository("web");
+    let (api_root, api) = fx.repository("api");
+    let canonical_api = std::fs::canonicalize(&api_root).expect("canonical api");
+    let api_commit = run_git(&api_root, &["rev-parse", "HEAD"]);
+    run_git(
+        &web_root,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            canonical_api.to_str().unwrap(),
+            "deps/api",
+        ],
+    );
+    run_git(&web_root, &["commit", "-m", "add api submodule"]);
+
+    fx.create_session(json!({
+        "web": local_member(0, "web", &web),
+        "api": {
+            "o": 1,
+            "src": { "kind": "local", "machineId": MACHINE, "localProjectId": api.0 },
+            "placement": { "kind": "submodule", "parent": "web", "path": "deps/api" },
+            "path": "web/deps/api",
+            "base": "gitlink",
+        },
+    }));
+
+    let first = fx.start();
+    assert_eq!(fx.send(&first.runtime, "turn-1").await, "handled");
+    let dir = fx.group_dir();
+    let sub_dir = dir.join("web/deps/api");
+    let branch = "lody/0a1b2c3d-4e5";
+    assert_eq!(run_git(&sub_dir, &["branch", "--show-current"]), branch);
+    let meta = fx.meta();
+    assert_eq!(meta["projectRun"]["members"]["api"]["branch"], branch);
+    assert_eq!(meta["projectRun"]["members"]["api"]["base"], api_commit);
+    assert_eq!(meta["projectRun"]["members"]["api"]["access"], "worktree");
+
+    std::fs::write(sub_dir.join("sub.txt"), "hello sub\n").expect("write sub");
+    let CodeCollabV3DiffResponse::Ok(page) = fx.diff(&first.runtime, json!({})) else {
+        panic!("expected a diff page");
+    };
+    let page = serde_json::to_value(page).expect("page");
+    let paths: Vec<_> = page["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        paths.contains(&"web/deps/api/sub.txt"),
+        "expected submodule file in diff: {paths:?}"
+    );
+    let detail = fx.diff(
+        &first.runtime,
+        json!({ "path": "web/deps/api/sub.txt", "inlineBudgetBytes": 65536 }),
+    );
+    let detail = serde_json::to_value(detail).expect("detail");
+    assert_eq!(detail["details"][0]["status"], "ok", "{detail}");
+    let patch = detail["details"][0]["inlinePatch"]["blocks"][0]["data"]
+        .as_str()
+        .expect("patch");
+    let patch = base64::engine::general_purpose::STANDARD
+        .decode(patch)
+        .expect("base64");
+    assert!(String::from_utf8_lossy(&patch).contains("+hello sub"));
+
+    first.runtime.shutdown().await;
+    let second = fx.start();
+    assert_eq!(fx.send(&second.runtime, "turn-2").await, "handled");
+    assert_eq!(run_git(&sub_dir, &["branch", "--show-current"]), branch);
+    second.runtime.shutdown().await;
+}
+
+/// Plain folder members are passed to the Agent via `additionalDirectories` without creating
+/// a symlink when the Agent advertises `sessionCapabilities.additionalDirectories`, and fall
+/// back to a symlink (`access: "link"`) when it does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_group_passes_plain_folder_as_additional_directory_when_agent_supports_it() {
+    let fx = Fixture::new();
+    let (_web_root, web) = fx.repository("web");
+    let notes_root = fx.temp.path().join("notes");
+    std::fs::create_dir_all(&notes_root).expect("notes");
+    std::fs::write(notes_root.join("todo.md"), "todo\n").expect("note");
+    let canonical_notes = std::fs::canonicalize(&notes_root).expect("canonical notes");
+    let notes = fx.register("notes", &notes_root);
+    fx.create_session(json!({
+        "web": local_member(0, "web", &web),
+        "notes": local_member(1, "notes", &notes),
+    }));
+
+    let started = fx.start();
+    started
+        .acp
+        .supports_additional_directories
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(fx.send(&started.runtime, "turn-1").await, "handled");
+
+    let dir = fx.group_dir();
+    assert!(
+        !dir.join("notes").exists() && std::fs::symlink_metadata(dir.join("notes")).is_err(),
+        "plain folder must not be symlinked when agent supports additionalDirectories"
+    );
+    let meta = fx.meta();
+    assert_eq!(
+        meta["projectRun"]["members"]["notes"]["access"],
+        "additional"
+    );
+    let passed = started
+        .acp
+        .additional_directories
+        .lock()
+        .expect("additional_directories")
+        .clone();
+    assert_eq!(
+        passed,
+        vec![vec![canonical_notes.to_string_lossy().into_owned()]]
+    );
+    let prompt = started.acp.prompts.lock().expect("prompts")[0].clone();
+    assert!(
+        prompt.contains(
+            "access additional; additional directory member:notes supplied to the Provider"
+        ),
+        "{prompt}"
     );
     started.runtime.shutdown().await;
 }

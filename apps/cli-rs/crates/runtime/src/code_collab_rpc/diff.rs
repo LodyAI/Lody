@@ -421,7 +421,7 @@ impl DiffContext<'_> {
             });
         }
         Ok(Ok(CodeCollabOpenDiffManifestResponse::Ok {
-            base: Some(base),
+            base: Some(super::project_group::display_base(&base).to_owned()),
             entries,
             next_cursor: (end < paths.len()).then(|| format!("{page_id}:{end}")),
         }))

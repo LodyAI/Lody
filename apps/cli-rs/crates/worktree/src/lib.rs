@@ -543,6 +543,16 @@ impl WorktreePort for GitWorktreeManager {
         project_group::link_member(group_dir, dir, target)
     }
 
+    fn reconcile_project_group_member_link(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+        additional: bool,
+    ) -> PortResult<bool> {
+        project_group::reconcile_member_link(group_dir, dir, target, additional)
+    }
+
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {
         use lody_telemetry::ResultObserveExt as _;
         if !lease.worktree_path.exists() || is_worktree_dirty(&lease.worktree_path) {
