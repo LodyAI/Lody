@@ -9634,5 +9634,8 @@
   "settings.agentRoles.errors.nameRequired": "Donnez un nom à ce rôle.",
   "settings.mcp.errors.nameRequired": "Donnez un nom à ce serveur.",
   "settings.projectGroups.wizard.details.membersRequired": "Ajoutez au moins un dossier ou un dépôt.",
-  "settings.projectGroups.wizard.details.nameRequired": "Donnez un nom à ce projet."
+  "settings.projectGroups.wizard.details.nameRequired": "Donnez un nom à ce projet.",
+  "sessions.fileDiff.viewModeLabel": "Mode d’affichage",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "Fichier"
 }

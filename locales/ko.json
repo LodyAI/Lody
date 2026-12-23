@@ -9634,5 +9634,8 @@
   "settings.agentRoles.errors.nameRequired": "역할 이름을 입력해 주세요.",
   "settings.mcp.errors.nameRequired": "서버 이름을 입력해 주세요.",
   "settings.projectGroups.wizard.details.membersRequired": "폴더 또는 저장소를 하나 이상 추가해 주세요.",
-  "settings.projectGroups.wizard.details.nameRequired": "프로젝트 이름을 입력해 주세요."
+  "settings.projectGroups.wizard.details.nameRequired": "프로젝트 이름을 입력해 주세요.",
+  "sessions.fileDiff.viewModeLabel": "보기 모드",
+  "sessions.fileDiff.viewModeDiff": "Diff",
+  "sessions.fileDiff.viewModeFile": "파일"
 }

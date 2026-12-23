@@ -19,6 +19,7 @@ vi.mock('../src/hooks/use-github-review-comments', () => ({
   }),
 }));
 import { TestCloudPlatformProvider } from './test-platform';
+import { SessionChangesSidebar } from '../src/components/sessions/session-changes-sidebar';
 import {
   SessionConversationDiffPanel,
   shouldOpenDiffFileByDefault,
@@ -122,6 +123,7 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
       unobserve() {}
       disconnect() {}
     };
+    HTMLElement.prototype.scrollTo = vi.fn();
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -377,5 +379,128 @@ describe('SessionConversationDiffPanel All Changes scope', () => {
     expect(container.textContent).toContain('second-diff.ts');
     expect(initDirectory).not.toHaveBeenCalled();
     expect(transportActivateFlags.every((flag) => flag === false)).toBe(true);
+  });
+
+  it('shows a Diff | File segmented toggle in the header and switches to full file on click', async () => {
+    const onOpenFile = vi.fn();
+    await render({
+      scope: 'uncommitted',
+      focusFilePath: 'worktree.txt',
+      onOpenFile,
+    });
+
+    const toggleGroup = container.querySelector('[aria-label="View mode"]');
+    expect(toggleGroup).not.toBeNull();
+    const diffButton = [...toggleGroup!.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'Diff'
+    );
+    const fileButton = [...toggleGroup!.querySelectorAll('button')].find(
+      (btn) => btn.textContent === 'File'
+    );
+    expect(diffButton?.getAttribute('aria-pressed')).toBe('true');
+    expect(fileButton?.getAttribute('aria-pressed')).toBe('false');
+
+    await act(async () => {
+      diffButton?.click();
+    });
+    expect(onOpenFile).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fileButton?.click();
+    });
+    expect(onOpenFile).toHaveBeenCalledWith('worktree.txt');
+  });
+});
+
+describe('SessionChangesSidebar metric deduplication and diff opening', () => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    await initI18n('en');
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    container.remove();
+  });
+
+  const countOccurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+
+  it('keeps right-aligned header +N/-M unified with the single file row without duplicating on the sole category', async () => {
+    const onOpenChangesDiff = vi.fn();
+    await act(async () => {
+      root.render(
+        <SessionChangesSidebar
+          ready
+          synced
+          changeEntries={[{ filePath: 'src/auth.ts', add: 24, del: 11 }]}
+          changeFilePaths={['src/auth.ts']}
+          onOpenChangesDiff={onOpenChangesDiff}
+        />
+      );
+    });
+
+    const text = container.textContent ?? '';
+    // Header total + file row each render +24 / −11 once in the right-aligned
+    // column; the sole single-file Code category omits the redundant 3rd copy.
+    expect(countOccurrences(text, '+24')).toBe(2);
+    expect(countOccurrences(text, '−11')).toBe(2);
+
+    const fileRow = container.querySelector<HTMLButtonElement>(
+      'button[data-id="change:src/auth.ts"]'
+    );
+    expect(fileRow).not.toBeNull();
+    await act(async () => {
+      fileRow?.click();
+    });
+    expect(onOpenChangesDiff).toHaveBeenCalledWith('src/auth.ts', ['src/auth.ts']);
+  });
+
+  it('omits duplicate category totals for a single category and single-file categories', async () => {
+    await act(async () => {
+      root.render(
+        <SessionChangesSidebar
+          ready
+          synced
+          changeEntries={[
+            { filePath: 'src/a.ts', add: 10, del: 5 },
+            { filePath: 'src/b.ts', add: 14, del: 6 },
+          ]}
+          changeFilePaths={['src/a.ts', 'src/b.ts']}
+          onOpenChangesDiff={() => undefined}
+        />
+      );
+    });
+
+    const singleCatText = container.textContent ?? '';
+    expect(countOccurrences(singleCatText, '+24')).toBe(1);
+    expect(countOccurrences(singleCatText, '−11')).toBe(1);
+
+    await act(async () => {
+      root.render(
+        <SessionChangesSidebar
+          ready
+          synced
+          changeEntries={[
+            { filePath: 'src/a.ts', add: 10, del: 5 },
+            { filePath: 'src/b.ts', add: 14, del: 6 },
+            { filePath: 'tests/a.test.ts', add: 7, del: 2 },
+          ]}
+          changeFilePaths={['src/a.ts', 'src/b.ts', 'tests/a.test.ts']}
+          onOpenChangesDiff={() => undefined}
+        />
+      );
+    });
+
+    const multiCatText = container.textContent ?? '';
+    expect(countOccurrences(multiCatText, '+31')).toBe(1);
+    expect(countOccurrences(multiCatText, '+24')).toBe(1);
+    expect(countOccurrences(multiCatText, '+7')).toBe(1);
   });
 });

@@ -4,6 +4,8 @@ import { useId, useMemo, useState, type ComponentType, type ReactNode } from 're
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
+import { Toggle } from '@lody/ui/toggle';
+import { ToggleGroup } from '@lody/ui/toggle-group';
 import { space } from '@lody/ui/tokens/scales.stylex';
 import type { FileTreeItem } from '@lody/shared';
 import {
@@ -69,14 +71,23 @@ const styles = stylex.create({
   scope: { display: 'flex', height: '100%', flexDirection: 'column' },
   header: {
     display: 'flex',
-    height: '40px',
+    height: '36px',
     flexShrink: 0,
     alignItems: 'center',
     gap: space[2],
     borderBottomWidth: '1px',
     borderBottomStyle: 'solid',
     borderBottomColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
-    paddingInline: space[3],
+    paddingInlineStart: space[3],
+    // Matches categoryList (6px) + categoryTrigger/fileRow (8px) so header,
+    // category, and file +N/-M columns align to the exact same right edge.
+    paddingInlineEnd: '14px',
+  },
+  headerTitleGroup: {
+    display: 'flex',
+    alignItems: 'baseline',
+    gap: space[1.5],
+    flexShrink: 0,
   },
   heading: {
     color: 'hsl(var(--muted-foreground))',
@@ -85,29 +96,21 @@ const styles = stylex.create({
     textTransform: 'uppercase',
     letterSpacing: '0.05em',
   },
-  totals: {
-    display: 'flex',
-    alignItems: 'baseline',
-    gap: space[1],
+  count: {
+    color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)',
     fontSize: '11px',
     fontVariantNumeric: 'tabular-nums',
   },
-  subdued: { color: 'color-mix(in oklab, hsl(var(--muted-foreground)) 70%, transparent)' },
-  viewSwitch: {
-    display: 'inline-flex',
-    height: '24px',
-    alignItems: 'center',
-    marginInlineStart: 'auto',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'color-mix(in oklab, hsl(var(--border)) 60%, transparent)',
-    borderRadius: 'var(--radius-md)',
-    backgroundColor: 'color-mix(in oklab, hsl(var(--muted)) 40%, transparent)',
-    padding: '2px',
-    fontSize: '11px',
+  headerDivider: {
+    width: '1px',
+    height: '14px',
+    flexShrink: 0,
+    backgroundColor: 'color-mix(in oklab, hsl(var(--border)) 80%, transparent)',
   },
   scrollContent: { minHeight: 0, flex: '1 1 0%' },
-  fileTreePadding: { paddingBlock: space[1], paddingInline: space[1] },
+  // Matches categoryList (6px) + TreeLeaf paddingInlineEnd (8px) = 14px so Files
+  // mode aligns its +N/-M column to the exact same right edge as header & Types.
+  fileTreePadding: { paddingBlock: space[1], paddingInline: space[1.5] },
   categoryList: {
     display: 'flex',
     flexDirection: 'column',
@@ -118,11 +121,12 @@ const styles = stylex.create({
   categoryTrigger: {
     display: 'flex',
     width: '100%',
-    height: '24px',
+    height: '26px',
     alignItems: 'center',
     gap: space[1.5],
     borderRadius: 'var(--radius-md)',
-    paddingInline: space[1],
+    paddingInlineStart: space[1.5],
+    paddingInlineEnd: space[2],
     textAlign: 'left',
     backgroundColor: {
       default: null,
@@ -256,43 +260,29 @@ const styles = stylex.create({
     minWidth: '2.25rem',
     textAlign: 'right',
     fontVariantNumeric: 'tabular-nums',
+    fontWeight: 500,
+    lineHeight: '16px',
   },
   aggregateStats: {
     display: 'inline-block',
     minWidth: '4.75rem',
     color: 'hsl(var(--muted-foreground))',
     textAlign: 'right',
+    fontVariantNumeric: 'tabular-nums',
+    lineHeight: '16px',
   },
   rowTrailing: {
-    display: 'flex',
+    display: 'inline-flex',
     flexShrink: 0,
     alignItems: 'baseline',
     gap: space[1],
-    marginInlineStart: space[1],
+    marginInlineStart: 'auto',
+    paddingInlineStart: space[2],
     fontSize: '11px',
+    lineHeight: '16px',
   },
   added: { color: 'hsl(var(--github-addition))' },
   deleted: { color: 'hsl(var(--github-deletion))' },
-  segmentButton: {
-    height: '20px',
-    borderRadius: 'var(--radius-sm)',
-    paddingInline: space[2],
-    fontSize: '11px',
-    fontWeight: 500,
-    transitionProperty: 'color, background-color',
-    transitionDuration: '150ms',
-  },
-  segmentActive: {
-    backgroundColor: 'hsl(var(--background))',
-    color: 'hsl(var(--foreground))',
-    boxShadow: '0 1px 3px 0 rgb(0 0 0 / 0.1), 0 1px 2px -1px rgb(0 0 0 / 0.1)',
-  },
-  segmentInactive: {
-    color: {
-      default: 'hsl(var(--muted-foreground))',
-      ':hover': 'hsl(var(--foreground))',
-    },
-  },
   emptyState: {
     display: 'flex',
     height: '100%',
@@ -515,15 +505,17 @@ export function SessionChangesSidebar({
                 <ChevronRight {...stylex.props(styles.categoryIcon)} />
                 <span {...stylex.props(styles.categoryLabel)}>{categoryLabel[group.category]}</span>
                 <span {...stylex.props(styles.categoryCount)}>{group.entries.length}</span>
-                <AggregateStats
-                  add={group.add}
-                  del={group.del}
-                  statsUnavailableLabel={
-                    group.entries.some((entry) => entry.statsUnavailable)
-                      ? diffStatsUnavailableLabel
-                      : undefined
-                  }
-                />
+                {groups.length > 1 && group.entries.length > 1 ? (
+                  <RowTrailing
+                    add={group.add}
+                    del={group.del}
+                    statsUnavailableLabel={
+                      group.entries.some((entry) => entry.statsUnavailable)
+                        ? diffStatsUnavailableLabel
+                        : undefined
+                    }
+                  />
+                ) : null}
               </AccordionPrimitive.Trigger>
             </AccordionPrimitive.Header>
             <AccordionPrimitive.Content {...stylex.props(styles.categoryContent)}>
@@ -538,23 +530,28 @@ export function SessionChangesSidebar({
   return (
     <FocusScope id={scopeId} {...stylex.props(styles.scope)}>
       <div {...stylex.props(styles.header)}>
-        <span {...stylex.props(styles.heading)}>{t('sessions.changes.title', 'Changes')}</span>
-        {statusMessage === null && (
-          <span {...stylex.props(styles.totals)}>
-            <span {...stylex.props(styles.subdued)}>
+        <span {...stylex.props(styles.headerTitleGroup)}>
+          <span {...stylex.props(styles.heading)}>{t('sessions.changes.title', 'Changes')}</span>
+          {statusMessage === null ? (
+            <span {...stylex.props(styles.count)}>
               {hasMoreChanges ? `${totals.count}+` : totals.count}
             </span>
-            {!incompleteChanges ? (
-              <AggregateStats
-                add={totals.add}
-                del={totals.del}
-                statsUnavailableLabel={
-                  totals.statsUnavailable ? diffStatsUnavailableLabel : undefined
-                }
-              />
-            ) : null}
-          </span>
-        )}
+          ) : null}
+        </span>
+        <span aria-hidden="true" {...stylex.props(styles.headerDivider)} />
+        <ToggleGroup<ChangesViewMode>
+          size="mini"
+          shape="pill"
+          aria-label={t('sessions.fileDiff.viewModeLabel', 'View mode')}
+          value={[viewMode]}
+          onValueChange={(value) => {
+            const next = value[0];
+            if (next) setViewMode(next);
+          }}
+        >
+          <Toggle value="types">{t('sessions.changes.view.types', 'Types')}</Toggle>
+          <Toggle value="files">{t('sessions.changes.view.files', 'Files')}</Toggle>
+        </ToggleGroup>
         {onRefreshChanges ? (
           <button
             type="button"
@@ -566,14 +563,13 @@ export function SessionChangesSidebar({
             <RefreshCw {...stylex.props(styles.refreshIcon)} />
           </button>
         ) : null}
-        <div {...stylex.props(styles.viewSwitch)}>
-          <SegmentButton active={viewMode === 'types'} onClick={() => setViewMode('types')}>
-            {t('sessions.changes.view.types', 'Types')}
-          </SegmentButton>
-          <SegmentButton active={viewMode === 'files'} onClick={() => setViewMode('files')}>
-            {t('sessions.changes.view.files', 'Files')}
-          </SegmentButton>
-        </div>
+        {statusMessage === null && !incompleteChanges ? (
+          <RowTrailing
+            add={totals.add}
+            del={totals.del}
+            statsUnavailableLabel={totals.statsUnavailable ? diffStatsUnavailableLabel : undefined}
+          />
+        ) : null}
       </div>
       <ScrollArea className={stylex.props(styles.scrollContent).className}>
         {renderBody()}
@@ -601,54 +597,6 @@ export function SessionChangesSidebar({
         ) : null}
       </ScrollArea>
     </FocusScope>
-  );
-}
-
-function SegmentButton({
-  active,
-  onClick,
-  children,
-}: {
-  active: boolean;
-  onClick: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      {...stylex.props(
-        styles.segmentButton,
-        active ? styles.segmentActive : styles.segmentInactive
-      )}
-    >
-      {children}
-    </button>
-  );
-}
-
-function AggregateStats({
-  add,
-  del,
-  statsUnavailableLabel,
-}: {
-  add: number;
-  del: number;
-  statsUnavailableLabel?: string;
-}) {
-  if (statsUnavailableLabel) {
-    return (
-      <span {...stylex.props(styles.aggregateStats)} title={statsUnavailableLabel}>
-        --
-      </span>
-    );
-  }
-
-  return (
-    <>
-      <span {...stylex.props(styles.stats, styles.added)}>+{add}</span>
-      <span {...stylex.props(styles.stats, styles.deleted)}>−{del}</span>
-    </>
   );
 }
 

@@ -9634,5 +9634,8 @@
   "settings.agentRoles.errors.nameRequired": "ロール名を入力してください。",
   "settings.mcp.errors.nameRequired": "サーバー名を入力してください。",
   "settings.projectGroups.wizard.details.membersRequired": "フォルダまたはリポジトリを少なくとも 1 つ追加してください。",
-  "settings.projectGroups.wizard.details.nameRequired": "プロジェクト名を入力してください。"
+  "settings.projectGroups.wizard.details.nameRequired": "プロジェクト名を入力してください。",
+  "sessions.fileDiff.viewModeLabel": "表示モード",
+  "sessions.fileDiff.viewModeDiff": "差分",
+  "sessions.fileDiff.viewModeFile": "ファイル"
 }

@@ -9634,5 +9634,8 @@
   "settings.agentRoles.errors.nameRequired": "請為此角色輸入名稱。",
   "settings.mcp.errors.nameRequired": "請為此伺服器輸入名稱。",
   "settings.projectGroups.wizard.details.membersRequired": "請至少新增一個資料夾或存放庫。",
-  "settings.projectGroups.wizard.details.nameRequired": "請為此專案輸入名稱。"
+  "settings.projectGroups.wizard.details.nameRequired": "請為此專案輸入名稱。",
+  "sessions.fileDiff.viewModeLabel": "檢視模式",
+  "sessions.fileDiff.viewModeDiff": "差異",
+  "sessions.fileDiff.viewModeFile": "檔案"
 }

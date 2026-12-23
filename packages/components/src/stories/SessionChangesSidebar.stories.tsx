@@ -58,6 +58,17 @@ type Story = StoryObj<typeof meta>;
 
 export const Types: Story = {};
 
+const singleFileChangeEntries: SessionDiffChangeEntry[] = [
+  { filePath: 'src/auth.ts', add: 24, del: 11 },
+];
+
+export const SingleFile: Story = {
+  args: {
+    changeEntries: singleFileChangeEntries,
+    changeFilePaths: singleFileChangeEntries.map((entry) => entry.filePath),
+  },
+};
+
 const codeOnlyChangeEntries: SessionDiffChangeEntry[] = [
   { filePath: 'packages/components/src/components/sessions/session-detail.tsx', add: 12, del: 4 },
   { filePath: 'apps/cli/src/lib/message-handler.ts', add: 88, del: 16 },

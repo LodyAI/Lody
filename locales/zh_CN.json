@@ -9630,5 +9630,8 @@
   "settings.agentRoles.errors.nameRequired": "请为该角色填写名称。",
   "settings.mcp.errors.nameRequired": "请为该服务器填写名称。",
   "settings.projectGroups.wizard.details.membersRequired": "请至少添加一个文件夹或仓库。",
-  "settings.projectGroups.wizard.details.nameRequired": "请为该项目填写名称。"
+  "settings.projectGroups.wizard.details.nameRequired": "请为该项目填写名称。",
+  "sessions.fileDiff.viewModeLabel": "视图模式",
+  "sessions.fileDiff.viewModeDiff": "差异",
+  "sessions.fileDiff.viewModeFile": "文件"
 }
