@@ -780,6 +780,8 @@ fn cli_dispatch_and_runner_upgrade_verify_sha256_and_rollback_failing_candidate(
         extra_env: Vec::new(),
         drain_timeout: Duration::from_millis(100),
         health_timeout: Duration::from_millis(150),
+        stable_bin_path: None,
+        releases_dir: None,
     };
     let mut child: Option<Child> = None;
     let clock = lody_app::VirtualClock::new(1_700_000_000_000);

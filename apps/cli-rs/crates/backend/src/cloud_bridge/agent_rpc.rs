@@ -863,11 +863,31 @@ impl CloudCoordinator {
                     });
                     None
                 }
-                "machine/upgrade" => Some(self.handle_machine_upgrade(&req["params"])),
+                "machine/upgrade" => {
+                    if let Ok(permit) = safe_slots.clone().try_acquire_owned() {
+                        let owner = self.clone();
+                        let scope = link.clone();
+                        let params = req["params"].clone();
+                        let target = reply.to_owned();
+                        link.spawn(async move {
+                            let _slot = permit;
+                            if scope.auth.is_revoked() || scope.cancel.is_cancelled() {
+                                return;
+                            }
+                            let result = owner.handle_machine_upgrade(&scope, &params).await;
+                            response["result"] = result;
+                            owner.send_provider_result(&scope, &target, &response).await;
+                        });
+                        continue;
+                    }
+                    response["error"] = json!({
+                        "code": "request_failed",
+                        "message": "Machine lifecycle worker busy; retry."
+                    });
+                    None
+                }
                 "machine/status" => {
-                    let (launch_mode, _, _) = self.session.remote_lifecycle();
-                    let lifecycle =
-                        lody_ports::MachineLifecycleCapability::unsupported_for_mode(&launch_mode);
+                    let lifecycle = self.machine_lifecycle_capability(Some(&link.workspace_id));
                     let mut status = json!({
                         "type": "machine/status_response",
                         "machineId": mid,

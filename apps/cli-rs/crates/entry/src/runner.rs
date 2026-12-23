@@ -277,6 +277,101 @@ pub struct RunnerLaunchConfig {
     pub extra_env: Vec<(String, String)>,
     pub drain_timeout: Duration,
     pub health_timeout: Duration,
+    /// Stable entrypoint binary (`<data_dir>/rust/bin/lody`) atomically replaced only after an
+    /// upgrade passes its health check. Left untouched on rollback or failure.
+    pub stable_bin_path: Option<PathBuf>,
+    /// Directory containing staged release subdirectories (`<data_dir>/rust/releases/<sha>/lody`).
+    /// After an upgrade finishes, subdirectories belonging to neither `current_release` nor
+    /// `last_healthy_release` are deleted.
+    pub releases_dir: Option<PathBuf>,
+}
+
+/// Persists a verified `pending_upgrade` into `run/runner-state.json` so the live runner executes
+/// it via `execute_managed_upgrade_step` on its next poll tick.
+pub fn queue_pending_upgrade(data_dir: &Path, op: PendingUpgradeOp) -> PortResult<()> {
+    let mut state = load_runner_state(data_dir)?.ok_or_else(|| {
+        PortError::new(
+            PortErrorKind::Unavailable,
+            "runner state missing; daemon is not managed by lody daemon runner",
+        )
+    })?;
+    if state.pending_upgrade.is_some() {
+        return Err(PortError::new(
+            PortErrorKind::Conflict,
+            "another daemon upgrade is already pending",
+        ));
+    }
+    state.pending_upgrade = Some(op);
+    save_runner_state(data_dir, &state)
+}
+
+fn atomically_replace_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let parent = dst.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "stable binary path has no parent directory",
+        )
+    })?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".lody-upgrade-{}.tmp", std::process::id()));
+    let copy_res = (|| -> std::io::Result<()> {
+        let mut reader = File::open(src)?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o755);
+        }
+        let mut writer = opts.open(&tmp)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        writer.sync_all()?;
+        drop(writer);
+        fs::rename(&tmp, dst)?;
+        Ok(())
+    })();
+    if copy_res.is_err() {
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            fs::remove_file(&tmp),
+            "runner.cleanup_stable_bin_tmp",
+        );
+    }
+    copy_res
+}
+
+fn release_parent_if_inside(releases_dir: &Path, exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent()?;
+    (parent.parent() == Some(releases_dir)).then(|| parent.to_path_buf())
+}
+
+fn prune_old_releases(releases_dir: &Path, state: &RunnerStateRecord) {
+    let keep_current =
+        release_parent_if_inside(releases_dir, &state.current_release.executable_path);
+    let keep_healthy = state
+        .last_healthy_release
+        .as_ref()
+        .and_then(|r| release_parent_if_inside(releases_dir, &r.executable_path));
+    let Ok(entries) = fs::read_dir(releases_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        if keep_current.as_deref() == Some(path.as_path())
+            || keep_healthy.as_deref() == Some(path.as_path())
+        {
+            continue;
+        }
+        lody_telemetry::ResultObserveExt::log_debug_if_err(
+            fs::remove_dir_all(&path),
+            "runner.prune_old_release",
+        );
+    }
 }
 
 fn spawn_release_child(spec: &ReleaseSpec, cfg: &RunnerLaunchConfig) -> PortResult<Child> {
@@ -465,6 +560,19 @@ pub fn execute_managed_upgrade_step(
         };
         state.last_outcome = Some(outcome.clone());
         save_runner_state(&cfg.data_dir, state)?;
+        if let Some(ref stable_bin) = cfg.stable_bin_path
+            && stable_bin.as_path() != op.candidate.executable_path.as_path()
+            && let Err(err) = atomically_replace_file(&op.candidate.executable_path, stable_bin)
+        {
+            lody_telemetry::tracing::warn!(
+                operation_id = %outcome.operation_id,
+                error = %err,
+                "failed to replace stable lody binary after healthy upgrade; keeping running release"
+            );
+        }
+        if let Some(ref releases_dir) = cfg.releases_dir {
+            prune_old_releases(releases_dir, state);
+        }
         return Ok(outcome);
     }
 
@@ -495,6 +603,9 @@ pub fn execute_managed_upgrade_step(
                 };
                 state.last_outcome = Some(outcome.clone());
                 save_runner_state(&cfg.data_dir, state)?;
+                if let Some(ref releases_dir) = cfg.releases_dir {
+                    prune_old_releases(releases_dir, state);
+                }
                 Ok(outcome)
             } else {
                 request_graceful_stop_and_confirm(
@@ -871,21 +982,16 @@ pub fn run_daemon_runner_foreground(
     };
     let mut state = match load_runner_state(data_dir)? {
         Some(mut existing) => {
-            // Manual `install.sh` reruns replace `current_exe` in place without writing a
-            // `pending_upgrade`; keep `current_release` aligned with the binary now running.
+            // With no upgrade pending, always run the binary the user started (e.g. after a
+            // manual `install.sh` rerun replaced `rust/bin/lody` even when a previous remote
+            // upgrade had switched `current_release` to `rust/releases/<sha>/lody`).
             if existing.pending_upgrade.is_none()
-                && existing.current_release.executable_path == current_exe
-                && (existing.current_release.sha256_hex != initial_release.sha256_hex
+                && (existing.current_release.executable_path != initial_release.executable_path
+                    || existing.current_release.sha256_hex != initial_release.sha256_hex
                     || existing.current_release.version != initial_release.version)
             {
                 existing.current_release = initial_release.clone();
-                if existing
-                    .last_healthy_release
-                    .as_ref()
-                    .is_some_and(|r| r.executable_path == current_exe)
-                {
-                    existing.last_healthy_release = Some(initial_release.clone());
-                }
+                existing.last_healthy_release = Some(initial_release.clone());
             }
             existing
         }
@@ -903,6 +1009,13 @@ pub fn run_daemon_runner_foreground(
     let token = hex::encode(Sha256::digest(
         format!("{instance_id}:{}", data_dir.display()).as_bytes(),
     ));
+    let rust_root = data_dir.join("rust");
+    let expected_bin = rust_root.join("bin").join("lody");
+    let (stable_bin_path, releases_dir) = if current_exe == expected_bin {
+        (Some(expected_bin), Some(rust_root.join("releases")))
+    } else {
+        (None, None)
+    };
     let cfg = RunnerLaunchConfig {
         data_dir: data_dir.to_path_buf(),
         extra_args: Vec::new(),
@@ -918,6 +1031,8 @@ pub fn run_daemon_runner_foreground(
         ],
         drain_timeout: Duration::from_secs(10),
         health_timeout: Duration::from_secs(10),
+        stable_bin_path,
+        releases_dir,
     };
 
     lody_telemetry::tracing::info!(

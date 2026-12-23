@@ -77,8 +77,8 @@ pub use project_ipc::{ProjectControlHost, execute_encrypted_project_control};
 pub use runner::{
     PendingUpgradeOp, ReleaseSpec, RunnerLaunchConfig, RunnerStateRecord, SwitchPolicy,
     UpgradeOutcomeKind, UpgradeOutcomeRecord, compute_file_sha256_hex,
-    execute_managed_upgrade_step, live_runner_pid, load_runner_state, run_daemon_runner_foreground,
-    save_runner_state, verify_release_binary,
+    execute_managed_upgrade_step, live_runner_pid, load_runner_state, queue_pending_upgrade,
+    run_daemon_runner_foreground, save_runner_state, verify_release_binary,
 };
 use serde_json::{Value, json};
 pub use session_call_tool::{

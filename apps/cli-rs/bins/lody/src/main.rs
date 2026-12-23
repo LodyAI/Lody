@@ -1212,6 +1212,37 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
+                    if host_env.local_supervisor_identity().is_some()
+                        && lody_backend::current_rust_daemon_platform().is_some()
+                    {
+                        let upgrade_data_dir = effective_data_dir.clone();
+                        engine_hub.set_managed_daemon_updates(true);
+                        bridge.set_remote_upgrade_hook(
+                            Some(Arc::new(
+                                move |prep: lody_backend::PreparedManagedUpgrade| {
+                                    let switch_policy = if prep.switch_policy == "immediate" {
+                                        lody_entry::SwitchPolicy::Immediate
+                                    } else {
+                                        lody_entry::SwitchPolicy::WhenIdle
+                                    };
+                                    lody_entry::queue_pending_upgrade(
+                                        &upgrade_data_dir,
+                                        lody_entry::PendingUpgradeOp {
+                                            operation_id: prep.operation_id,
+                                            candidate: lody_entry::ReleaseSpec {
+                                                version: prep.version,
+                                                executable_path: prep.executable_path,
+                                                sha256_hex: prep.sha256_hex,
+                                            },
+                                            switch_policy,
+                                        },
+                                    )
+                                    .map_err(|e| e.message)
+                                },
+                            )),
+                            Some(daemon_version().to_string()),
+                        );
+                    }
                 }
                 #[cfg(feature = "connected")]
                 let rpc_supervisor = match e2ee_bundle.start_streams_rpc_supervisor(
@@ -1281,6 +1312,7 @@ fn main() -> ExitCode {
                     if let Some(bridge) = cloud_bridge.take() {
                         bridge.set_e2ee_provider(None);
                         bridge.set_remote_lifecycle("daemon", None);
+                        bridge.set_remote_upgrade_hook(None, None);
                         drop(bridge);
                     }
                     drop(e2ee_bundle);

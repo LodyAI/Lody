@@ -296,43 +296,239 @@ impl CloudCoordinator {
         )
     }
 
-    pub(super) fn handle_machine_upgrade(&self, params: &Value) -> Value {
+    pub(super) fn hosts_encrypted_workspace(&self, active_workspace_id: Option<&str>) -> bool {
+        if let Some(ws) = active_workspace_id
+            && self.workspace_stream_mode(ws) == crate::cloud_link::WorkspaceStreamMode::Encrypted
+        {
+            return true;
+        }
+        let known: Vec<String> = self.known_cloud_workspaces.lock().keys().cloned().collect();
+        known.iter().any(|ws| {
+            self.workspace_stream_mode(ws) == crate::cloud_link::WorkspaceStreamMode::Encrypted
+        })
+    }
+
+    pub(super) fn machine_lifecycle_capability(
+        &self,
+        active_workspace_id: Option<&str>,
+    ) -> lody_ports::MachineLifecycleCapability {
+        let (launch_mode, prepare_upgrade, _, _, _, _) = self.session.remote_upgrade_config();
+        let can_upgrade = launch_mode == "daemon"
+            && prepare_upgrade.is_some()
+            && super::daemon_upgrade::current_rust_daemon_platform().is_some()
+            && !self.hosts_encrypted_workspace(active_workspace_id);
+        let mut cap = lody_ports::MachineLifecycleCapability::unsupported_for_mode(&launch_mode);
+        if can_upgrade {
+            cap.can_remote_upgrade = true;
+            cap.reason = None;
+        }
+        cap
+    }
+
+    pub(super) async fn handle_machine_upgrade(
+        self: &Arc<Self>,
+        link: &WorkspaceCloudLink,
+        params: &Value,
+    ) -> Value {
         let mid = &self.ctx.machine_id;
         let request_id = params["requestId"].as_str().unwrap_or("");
+        let fail = |disposition: &str, err: &str, target_version: Option<&str>| {
+            let mut body = json!({
+                "type": "machine/upgrade_response",
+                "machineId": mid,
+                "requestId": request_id,
+                "success": false,
+                "accepted": false,
+                "disposition": disposition,
+                "error": err,
+            });
+            if let Some(tv) = target_version {
+                body["targetVersion"] = json!(tv);
+            }
+            body
+        };
         let machine_user_id = self.cloud_user_id.lock().clone();
-        let (launch_mode, _, _) = self.session.remote_lifecycle();
-        let (disposition, err) = if params["requesterUserId"].as_str()
-            != Some(machine_user_id.as_str())
-        {
-            (
+        if params["requesterUserId"].as_str() != Some(machine_user_id.as_str()) {
+            return fail(
                 "unauthorized",
                 "Only the machine owner can update this daemon.",
-            )
-        } else if launch_mode == "electron" {
-            (
+                None,
+            );
+        }
+        let target_version = match super::daemon_upgrade::normalize_upgrade_target_version(
+            params.get("targetVersion").and_then(Value::as_str),
+        ) {
+            Ok(tv) => tv,
+            Err(err) => return fail("invalid_target", &err, None),
+        };
+        let (launch_mode, prepare_upgrade, cli_version, base_url, pending_restart, allow_insecure) =
+            self.session.remote_upgrade_config();
+        if launch_mode == "electron" {
+            return fail(
                 "unsupported_launch_mode",
                 "Machine upgrade is not available for the Electron-managed CLI.",
-            )
-        } else if launch_mode != "daemon" {
-            (
+                Some(&target_version),
+            );
+        }
+        if launch_mode != "daemon" {
+            return fail(
                 "unsupported_launch_mode",
                 "Machine upgrade requires the CLI to be launched with `lody daemon start`.",
-            )
-        } else {
-            (
+                Some(&target_version),
+            );
+        }
+        if self.hosts_encrypted_workspace(Some(&link.workspace_id)) {
+            return fail(
                 "unsupported_install",
-                "Managed remote daemon upgrade is not yet supported for the standalone Rust runtime.",
-            )
+                "Remote upgrade is not supported on machines hosting encrypted workspaces.",
+                Some(&target_version),
+            );
+        }
+        let Some(prepare_upgrade) = prepare_upgrade else {
+            return fail(
+                "unsupported_install",
+                "Managed remote daemon upgrade is not available in this process.",
+                Some(&target_version),
+            );
         };
-        json!({
+        let Some(platform) = super::daemon_upgrade::current_rust_daemon_platform() else {
+            return fail(
+                "unsupported_install",
+                "Managed remote daemon upgrade is not supported on this platform.",
+                Some(&target_version),
+            );
+        };
+        let Some(request_token) = params["requestToken"].as_str().filter(|s| !s.is_empty()) else {
+            return fail("error", "Missing requestToken.", Some(&target_version));
+        };
+        if request_id.is_empty() {
+            return fail("error", "Missing requestId.", Some(&target_version));
+        }
+        let upgrade_opts = params.get("upgrade").filter(|v| v.is_object());
+        let expected_channel = upgrade_opts
+            .and_then(|u| u.get("channel"))
+            .and_then(Value::as_str);
+        let switch_policy = upgrade_opts
+            .and_then(|u| u.get("switchPolicy"))
+            .and_then(Value::as_str)
+            .unwrap_or("when-idle");
+        if pending_restart.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return fail(
+                "already_pending",
+                "A machine lifecycle operation is already pending.",
+                Some(&target_version),
+            );
+        }
+        let cfg = self.session.current_config();
+        let url = format!(
+            "{}/api/machine-lifecycle/verify",
+            cfg.auth_base_url.trim_end_matches('/')
+        );
+        let mut verify_body = json!({
+            "workspaceId": link.workspace_id,
+            "machineId": mid,
+            "action": "upgrade",
+            "requesterUserId": machine_user_id,
+            "requestId": request_id,
+            "requestToken": request_token,
+            "targetVersion": target_version,
+        });
+        if let Some(u) = upgrade_opts {
+            verify_body["upgrade"] = u.clone();
+        }
+        let resp = match self
+            .current_convex()
+            .http_client()
+            .post(url)
+            .bearer_auth(&cfg.credentials.token)
+            .json(&verify_body)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                return fail("error", &err.to_string(), Some(&target_version));
+            }
+        };
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+            let disp = if status == 401 || status == 403 {
+                "unauthorized"
+            } else {
+                "error"
+            };
+            return fail(
+                disp,
+                &format!("Machine lifecycle verification failed with status {status}"),
+                Some(&target_version),
+            );
+        }
+        let Ok(parsed) = resp.json::<Value>().await else {
+            pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+            return fail(
+                "error",
+                "Machine lifecycle verification returned an invalid response.",
+                Some(&target_version),
+            );
+        };
+        if parsed["valid"] != true
+            || parsed["requesterUserId"].as_str() != Some(machine_user_id.as_str())
+        {
+            pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+            return fail(
+                "error",
+                "Machine lifecycle verification returned an invalid response.",
+                Some(&target_version),
+            );
+        }
+        let releases_dir = self.ctx.data_dir.join("rust").join("releases");
+        let staged = match super::daemon_upgrade::resolve_and_stage_rust_daemon_release_inner(
+            &base_url,
+            &releases_dir,
+            platform,
+            &target_version,
+            expected_channel,
+            allow_insecure,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+                return fail("error", &err, Some(&target_version));
+            }
+        };
+        let resolved_version = staged.version.clone();
+        if let Err(err) = prepare_upgrade(super::daemon_upgrade::PreparedManagedUpgrade {
+            operation_id: request_id.to_string(),
+            version: staged.version,
+            executable_path: staged.executable_path,
+            sha256_hex: staged.sha256_hex,
+            switch_policy: switch_policy.to_string(),
+        }) {
+            pending_restart.store(false, std::sync::atomic::Ordering::SeqCst);
+            return fail(
+                "error",
+                &format!("Could not persist upgrade intent: {err}"),
+                Some(&resolved_version),
+            );
+        }
+        let mut ok_body = json!({
             "type": "machine/upgrade_response",
             "machineId": mid,
             "requestId": request_id,
-            "success": false,
-            "accepted": false,
-            "disposition": disposition,
-            "error": err,
-        })
+            "success": true,
+            "accepted": true,
+            "disposition": "accepted",
+            "targetVersion": resolved_version,
+        });
+        if let Some(cv) = cli_version {
+            ok_body["currentVersion"] = json!(cv);
+        }
+        ok_body
     }
 }
 
@@ -608,10 +804,15 @@ mod tests {
             .await;
         assert_eq!(el_restart["disposition"], "unsupported_launch_mode");
         assert!(el_hook.is_none());
-        let el_upgrade = coord.handle_machine_upgrade(&json!({
-            "requestId": "u_el",
-            "requesterUserId": "u_owner",
-        }));
+        let el_upgrade = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_el",
+                    "requesterUserId": "u_owner",
+                }),
+            )
+            .await;
         assert_eq!(el_upgrade["disposition"], "unsupported_launch_mode");
 
         // 4. Standalone daemon mode verifies machine/restart, handles 403, then accepts once.
@@ -666,12 +867,331 @@ mod tests {
         assert_eq!(dup["disposition"], "already_pending");
         assert!(dup_hook.is_none());
 
-        // 5. Standalone daemon mode honestly reports unsupported_install for machine/upgrade.
-        let daemon_upgrade = coord.handle_machine_upgrade(&json!({
-            "requestId": "u_daemon",
-            "requesterUserId": "u_owner",
-        }));
+        // 5. Standalone daemon mode without upgrade hook honestly reports unsupported_install.
+        let daemon_upgrade = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_daemon",
+                    "requesterUserId": "u_owner",
+                }),
+            )
+            .await;
         assert_eq!(daemon_upgrade["disposition"], "unsupported_install");
+
+        root_cancel.cancel();
+        server.abort();
+    }
+
+    struct FixedStreamModeProvider(String);
+    #[async_trait::async_trait]
+    impl crate::cloud_link::E2eeWorkspaceAccessProvider for FixedStreamModeProvider {
+        fn workspace_stream_mode(
+            &self,
+            workspace_id: &str,
+        ) -> crate::cloud_link::WorkspaceStreamMode {
+            if workspace_id == self.0 {
+                crate::cloud_link::WorkspaceStreamMode::Encrypted
+            } else {
+                crate::cloud_link::WorkspaceStreamMode::Plaintext
+            }
+        }
+        fn allows_remote_pulls(&self, _workspace_id: &str) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn allows_remote_writes(&self, _workspace_id: &str) -> PortResult<bool> {
+            Ok(true)
+        }
+        async fn fetch_e2ee_content_streams_token(
+            &self,
+            _workspace_id: &str,
+        ) -> PortResult<crate::convex_client::LoroStreamsAuthToken> {
+            Err(lody_ports::PortError::capability_unavailable("unused"))
+        }
+    }
+
+    #[tokio::test]
+    async fn machine_upgrade_enforces_encrypted_workspace_verify_and_staging() {
+        use axum::routing::get;
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use sha2::{Digest, Sha256};
+        use std::io::Write as _;
+
+        let Some(platform) = super::super::daemon_upgrade::current_rust_daemon_platform() else {
+            return;
+        };
+        let script = b"#!/bin/sh\nexit 0\n";
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(script).unwrap();
+        let gz = enc.finish().unwrap();
+        let archive_sha = hex::encode(Sha256::digest(&gz));
+        let content_sha = hex::encode(Sha256::digest(script));
+        let manifest = json!({
+            "format": 1,
+            "product": "lody-cloud",
+            "distribution": "lody-rs-daemon",
+            "version": "0.125.0-nightly.1",
+            "channel": "nightly",
+            "platform": platform,
+            "source": "a".repeat(40),
+            "binary": {
+                "file": "lody.gz",
+                "sha256": archive_sha,
+                "size": gz.len(),
+                "contentSha256": content_sha,
+                "contentSize": script.len()
+            }
+        });
+
+        let verify_status = Arc::new(Mutex::new(StatusCode::FORBIDDEN));
+        let verify_srv = Arc::clone(&verify_status);
+        let gz_srv = gz.clone();
+        let manifest_path =
+            format!("/api/runtimes/lody-rs-daemon/channels/{platform}/nightly.json");
+        let archive_path =
+            format!("/api/runtimes/lody-rs-daemon/0.125.0-nightly.1/{platform}/lody.gz");
+        let app = Router::new()
+            .route(
+                "/api/machine-lifecycle/verify",
+                post(move |Json(body): Json<Value>| {
+                    let st = *verify_srv.lock();
+                    async move {
+                        if st == StatusCode::OK {
+                            (
+                                st,
+                                Json(json!({
+                                    "valid": true,
+                                    "requesterUserId": body["requesterUserId"],
+                                })),
+                            )
+                        } else {
+                            (st, Json(json!({ "error": "denied" })))
+                        }
+                    }
+                }),
+            )
+            .route(
+                &manifest_path,
+                get(move || {
+                    let m = manifest.to_string();
+                    async move { m }
+                }),
+            )
+            .route(
+                &archive_path,
+                get(move || {
+                    let b = gz_srv.clone();
+                    async move { b }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = CloudSessionConfig {
+            auth_base_url: origin.clone(),
+            convex_base_url: origin.clone(),
+            api_base_url: origin.clone(),
+            ws_enabled: false,
+            credentials: CloudCredentials {
+                token: "tok".to_string(),
+                user_id: Some("u_owner".to_string()),
+                machine_id: Some("m_1".to_string()),
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let sync_port: Arc<dyn DataPlaneSyncPort> = Arc::new(NoopSync);
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let notifier: RoomChangedNotifier = Arc::new(|_, _| {});
+        let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
+        let streams = StreamsHttpClient::new(&cfg.network).unwrap();
+        let root_cancel = CancellationToken::new();
+        let roost = Arc::new(
+            RoostTransportCoordinator::new(
+                Arc::clone(&sync_port),
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                notifier.clone(),
+                Arc::new(NoopSink),
+                streams.clone(),
+                &cfg.network,
+                Arc::clone(&convex),
+                "m_1".to_string(),
+            )
+            .unwrap(),
+        );
+        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
+        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
+        let coord = Arc::new(CloudCoordinator {
+            ctx: RemoteSyncContext {
+                host_type: lody_ports::MachineHostType::User,
+                session_control: None,
+                preview_control: None,
+                provider_check: None,
+                code_collab_rpc: None,
+                code_collab_streams_auth: None,
+                data_dir: tmp.path().to_path_buf(),
+                machine_id: "m_1".to_string(),
+                default_machine_name: "Host".to_string(),
+                cli_version: "0.124.0-nightly.1".to_string(),
+                os: "linux".to_string(),
+                bootstrap: RemoteCatalogBootstrap {
+                    user_id: "u_owner".to_string(),
+                    machine_name: None,
+                    workspaces: Vec::new(),
+                },
+                sync_port,
+                local_push_sink: Arc::new(NoopSink),
+                room_changed_notifier: notifier,
+                machine_monitor_sampler: None,
+                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                ids: Arc::new(SequentialIdGenerator::new(1)),
+            },
+            session: CloudSessionRuntime::new(convex, cfg, None, None, tmp.path().to_path_buf()),
+            streams,
+            roost,
+            monitor: CloudMachineMonitor::new(
+                "m_1".to_string(),
+                None,
+                Arc::clone(&clock) as Arc<dyn ClockPort>,
+                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
+            ),
+            presence_instance_id: "inst_1".to_string(),
+            root_cancel: root_cancel.clone(),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(parking_lot::RwLock::new(Some(Arc::new(
+                FixedStreamModeProvider("ws_enc".to_string()),
+            )))),
+            cloud_user_id: Mutex::new("u_owner".to_string()),
+            workspace_links: Mutex::new(BTreeMap::new()),
+            sync_machines: Mutex::new(BTreeMap::new()),
+            rooms: Mutex::new(BTreeMap::new()),
+            synced_schedules: Mutex::new(BTreeSet::new()),
+            room_sync_generations: Mutex::new(BTreeMap::new()),
+            synced_remote_flocks: Mutex::new(BTreeSet::new()),
+            session_watchers: Mutex::new(BTreeMap::new()),
+            pending_offline_rooms: Mutex::new(BTreeMap::new()),
+            retained_observers: Mutex::new(BTreeMap::new()),
+            bootstrap_inflight: Mutex::new(BTreeSet::new()),
+            known_cloud_workspaces: Mutex::new(BTreeMap::from([(
+                "ws_enc".to_string(),
+                "owner".to_string(),
+            )])),
+            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
+            active_session_presence: Mutex::new(BTreeMap::new()),
+            presence_states: Mutex::new(BTreeMap::new()),
+            registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
+            registration_wakeup_tx,
+            _registration_wakeup_rx,
+            catalog_wakeup_tx,
+            _catalog_wakeup_rx,
+            link_ready_tx,
+            _link_ready_rx,
+        });
+        let link = WorkspaceCloudLink::new(
+            "ws_plain",
+            TokenSnapshot {
+                token: SecretString::new("tok".to_string()),
+                gateway_base_url: origin.clone(),
+                generation: 1,
+                exp_ms: 9_999_999_999_999,
+            },
+            Arc::clone(&clock) as Arc<dyn ClockPort>,
+            &root_cancel,
+        );
+        let queued = Arc::new(Mutex::new(Vec::<
+            super::super::daemon_upgrade::PreparedManagedUpgrade,
+        >::new()));
+        let queued_cb = Arc::clone(&queued);
+        coord.session.set_remote_lifecycle("daemon", None);
+        coord.session.set_remote_upgrade_hook_for_test(
+            Some(Arc::new(move |prep| {
+                queued_cb.lock().push(prep);
+                Ok(())
+            })),
+            Some("0.124.0-nightly.1".to_string()),
+            Some(origin),
+            true,
+        );
+
+        // Hosting any encrypted workspace disables remote upgrade machine-wide.
+        let enc_cap = coord.machine_lifecycle_capability(Some("ws_plain"));
+        assert!(!enc_cap.can_remote_upgrade);
+        assert_eq!(enc_cap.reason.as_deref(), Some("unsupported_install"));
+        let enc_res = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_enc",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_enc",
+                    "targetVersion": "nightly",
+                }),
+            )
+            .await;
+        assert_eq!(enc_res["disposition"], "unsupported_install");
+        assert!(queued.lock().is_empty());
+
+        // Plaintext-only machine advertises capability, enforces verify 403, then stages + accepts.
+        coord.known_cloud_workspaces.lock().clear();
+        let plain_cap = coord.machine_lifecycle_capability(Some("ws_plain"));
+        assert!(plain_cap.can_remote_upgrade);
+        assert!(plain_cap.reason.is_none());
+
+        let denied = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_403",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_bad",
+                    "targetVersion": "nightly",
+                }),
+            )
+            .await;
+        assert_eq!(denied["disposition"], "unauthorized");
+
+        *verify_status.lock() = StatusCode::OK;
+        let accepted = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_ok",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_ok",
+                    "targetVersion": "nightly",
+                    "upgrade": { "switchPolicy": "immediate", "channel": "nightly" }
+                }),
+            )
+            .await;
+        assert_eq!(accepted["success"], true);
+        assert_eq!(accepted["accepted"], true);
+        assert_eq!(accepted["disposition"], "accepted");
+        assert_eq!(accepted["currentVersion"], "0.124.0-nightly.1");
+        assert_eq!(accepted["targetVersion"], "0.125.0-nightly.1");
+        let items = queued.lock();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].operation_id, "u_ok");
+        assert_eq!(items[0].sha256_hex, content_sha);
+        assert_eq!(items[0].switch_policy, "immediate");
+        drop(items);
+
+        let dup = coord
+            .handle_machine_upgrade(
+                &link,
+                &json!({
+                    "requestId": "u_dup",
+                    "requesterUserId": "u_owner",
+                    "requestToken": "rt_dup",
+                    "targetVersion": "nightly",
+                }),
+            )
+            .await;
+        assert_eq!(dup["disposition"], "already_pending");
 
         root_cancel.cancel();
         server.abort();

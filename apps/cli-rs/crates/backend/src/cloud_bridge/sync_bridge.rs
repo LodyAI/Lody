@@ -1,4 +1,6 @@
-use super::auth_reload::{InMemoryCredentialReloader, RemoteLifecycleState, RemoteRestartHook};
+use super::auth_reload::{
+    InMemoryCredentialReloader, PrepareManagedUpgradeHook, RemoteLifecycleState, RemoteRestartHook,
+};
 use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
@@ -159,6 +161,16 @@ impl CloudSyncBridge {
         let mut guard = self.remote_lifecycle.write();
         guard.launch_mode = launch_mode.into();
         guard.on_restart = on_restart;
+    }
+
+    pub fn set_remote_upgrade_hook(
+        &self,
+        hook: Option<PrepareManagedUpgradeHook>,
+        cli_version: Option<String>,
+    ) {
+        let mut guard = self.remote_lifecycle.write();
+        guard.prepare_upgrade = hook;
+        guard.cli_version = cli_version;
     }
 
     /// Attaches an [`E2eeWorkspaceAccessProvider`] so encrypted workspaces route CRDT + Roost `:sh:`
