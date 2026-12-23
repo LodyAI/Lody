@@ -36,6 +36,7 @@ import { createRoostMessageState } from './roost-message-state';
 import {
   ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   pendingRoostHandleRelease,
+  ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
   RoostSyncDrainIncompleteError,
   roostStreamsSyncRemoteId,
 } from './roost-streams-sync';
@@ -98,9 +99,12 @@ function createFakeBackwardStreamServer(baseUrl = 'https://streams.invalid') {
     path: string;
     direction: string | null;
     before: string | null;
+    offset: string | null;
   }[] = [];
   let refuseStatus: number | null = null;
   let headGate: Promise<void> | null = null;
+  let heldFrom: number | null = null;
+  let reportHeld = () => {};
 
   const streamPath = (workspaceId: WorkspaceId, sessionId: SessionId) =>
     new URL(
@@ -130,9 +134,11 @@ function createFakeBackwardStreamServer(baseUrl = 'https://streams.invalid') {
     const body = encodeRoostStreamItems(items);
     const startOffset = entry.totalBytes;
     entry.totalBytes += body.byteLength;
-    entry.chunks.push({ startOffset, endOffset: entry.totalBytes, body });
+    const chunk = { startOffset, endOffset: entry.totalBytes, body };
+    entry.chunks.push(chunk);
     const nextOffset = formatOffset(entry.totalBytes);
     for (const handle of entry.sseHandles) handle.push(body, nextOffset);
+    return chunk;
   };
 
   const fetchImpl: typeof fetch = async (input, init) => {
@@ -144,7 +150,13 @@ function createFakeBackwardStreamServer(baseUrl = 'https://streams.invalid') {
     ).toUpperCase();
     const direction = url.searchParams.get('direction');
     const beforeParam = url.searchParams.get('before');
-    requests.push({ method, path: url.pathname, direction, before: beforeParam });
+    requests.push({
+      method,
+      path: url.pathname,
+      direction,
+      before: beforeParam,
+      offset: url.searchParams.get('offset'),
+    });
 
     if (headGate) {
       await new Promise<void>((resolve, reject) => {
@@ -282,7 +294,19 @@ function createFakeBackwardStreamServer(baseUrl = 'https://streams.invalid') {
       });
     }
 
-    const slice = entry.chunks.filter((c) => c.startOffset >= from);
+    if (heldFrom !== null && from >= heldFrom) {
+      reportHeld();
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+          once: true,
+        });
+      });
+    }
+    const slice = entry.chunks
+      .filter((c) => c.startOffset >= from)
+      .slice(0, heldFrom === null ? undefined : 1);
+    const nextOffset = heldFrom === null ? entry.totalBytes : slice.at(-1)!.endOffset;
     const total = slice.reduce((sum, c) => sum + c.body.byteLength, 0);
     const merged = new Uint8Array(total);
     let pos = 0;
@@ -294,8 +318,8 @@ function createFakeBackwardStreamServer(baseUrl = 'https://streams.invalid') {
       status: total > 0 ? 200 : 204,
       headers: {
         'Content-Type': 'application/octet-stream',
-        'Stream-Next-Offset': formatOffset(entry.totalBytes),
-        'Stream-Up-To-Date': 'true',
+        'Stream-Next-Offset': formatOffset(nextOffset),
+        ...(nextOffset >= entry.totalBytes ? { 'Stream-Up-To-Date': 'true' } : {}),
       },
     });
   };
@@ -307,6 +331,13 @@ function createFakeBackwardStreamServer(baseUrl = 'https://streams.invalid') {
     appendItems,
     setRefuseStatus(status: number | null) {
       refuseStatus = status;
+    },
+    /** Serves one chunk per read and holds reads from `offset` until `null`; resolves once one is held. */
+    holdReadsFrom(offset: number | null) {
+      heldFrom = offset;
+      return new Promise<void>((resolve) => {
+        reportHeld = resolve;
+      });
     },
     setHeadGate(gate: Promise<void> | null) {
       headGate = gate;
@@ -545,6 +576,142 @@ describe('RoostRemoteReadSync + hybrid daemon remote session (M6 Unit B)', () =>
         await backend.dispose?.();
         await sync.close();
       }
+    } finally {
+      await producer.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fills the holes Roost 0.4.0 left in a cached stream once, across a crash', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lody-m6-upgrade-'));
+    const server = createFakeBackwardStreamServer();
+    const workspaceId = 'ws-m6-upgrade' as WorkspaceId;
+    const sessionId = 'sess-m6-upgrade' as SessionId;
+    const producer = await createSeedProducer(dir, 61);
+    const cacheDbPath = join(dir, 'roost-remote-cache.sqlite3');
+    const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const remoteId = roostStreamsSyncRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId);
+    const streamUrl = createLoroStreamUrl({
+      bucketId: LORO_STREAMS_BUCKET_ID,
+      streamId: physicalStreamId,
+      baseUrl: server.baseUrl,
+    });
+    const open = async () => {
+      server.requests.length = 0;
+      const sync = new RoostRemoteReadSyncLegacy({
+        workspaceId,
+        streamsBaseUrl: server.baseUrl,
+        webSocketEnabled: false,
+        auth: () => Effect.succeed('tok-upgrade'),
+        logger: getDefaultLogger(),
+        fetch: server.fetch,
+        dbPath: cacheDbPath,
+      });
+      const factory = createDaemonRemoteRoostSessionHistoryFactory(
+        () => sync,
+        async () => ({ kind: 'roost', dispose: async () => {} }) as unknown as SessionBackend
+      );
+      const backend = await factory(makeFakeSessionDoc(sessionId), { historyBackend: 'roost' });
+      return {
+        sync,
+        backend,
+        forwardOffsets: () =>
+          server.requests
+            .filter((r) => r.method === 'GET' && r.direction === null)
+            .map((r) => r.offset),
+        backwardReads: () => server.requests.filter((r) => r.direction === 'backward').length,
+      };
+    };
+
+    try {
+      const writer = producer.openStream(workspaceId, sessionId);
+      const chunks: { items: Uint8Array[]; startOffset: number; endOffset: number }[] = [];
+      let count = 0;
+      for (const size of [5, 20, 20, 3, 1]) {
+        for (let i = 0; i < size; i += 1, count += 1) {
+          const parent = await writer.history.latestSealedTurn();
+          await writer.history.accept(
+            {
+              kind: 'message',
+              businessId: `t-${String(count).padStart(2, '0')}`,
+              segmentId: 'primary',
+              parents: parent ? [parent] : [],
+              content: fromApplicationJson(
+                makeTurn(`t-${count}`, count % 2 ? 'assistant' : 'user', `Body ${count}`, count)
+              ),
+            },
+            { seal: true }
+          );
+        }
+        const items = await writer.pullChunk();
+        chunks.push({ items, ...server.appendItems(workspaceId, sessionId, items) });
+      }
+
+      // 0.4.0 cached the newest window (chunks 1 and 2), skipped chunk 3 and applied chunk 4.
+      const lease = await acquireRoostRemoteReadClient(cacheDbPath);
+      const cached = lease.client.stream(roostRemoteLocalStreamId(workspaceId, sessionId));
+      for (const index of [1, 2, 4]) {
+        await cached.importRemoteBatch(
+          { remoteId },
+          { items: chunks[index]!.items, partial: true }
+        );
+      }
+      for (const [table, row] of [
+        [
+          ROOST_STREAMS_EXPLICIT_CURSOR_TABLE,
+          { version: 1, streamUrl, nextOffset: formatOffset(chunks[4]!.endOffset), updatedAtMs: 1 },
+        ],
+        [
+          ROOST_REMOTE_BACKWARD_STATE_TABLE,
+          {
+            version: 1,
+            streamUrl,
+            initialized: true,
+            reachedStart: false,
+            beforeOffset: formatOffset(chunks[1]!.startOffset),
+          },
+        ],
+      ] as const) {
+        await cached.compareAndWriteIndex(
+          [{ table, key: remoteId, value: null }],
+          [{ table, key: remoteId, value: new TextEncoder().encode(JSON.stringify(row)) }]
+        );
+      }
+      await lease.release();
+
+      const held = server.holdReadsFrom(chunks[2]!.startOffset);
+      const crashed = await open();
+      const interrupted = crashed.backend.history.readLatestDirectoryPage!(20).catch(() => null);
+      await held;
+      expect(crashed.forwardOffsets()[0]).toBe('-1');
+      await crashed.sync.close();
+      await interrupted;
+      await crashed.backend.dispose?.();
+      void server.holdReadsFrom(null);
+
+      const recovered = await open();
+      const latest = await recovered.backend.history.readLatestDirectoryPage!(5);
+      expect(latest.rows.map((row) => row.turnId)).toEqual([
+        't-44',
+        't-45',
+        't-46',
+        't-47',
+        't-48',
+      ]);
+      expect(recovered.forwardOffsets()[0]).toBe(formatOffset(chunks[2]!.startOffset));
+      expect(await recovered.backend.readHistoryCount()).toBe(count);
+      expect(recovered.backwardReads()).toBe(0);
+      await recovered.backend.dispose?.();
+      await recovered.sync.close();
+
+      const restarted = await open();
+      expect(await restarted.backend.readHistoryCount()).toBe(count);
+      expect(new Set(restarted.forwardOffsets())).toEqual(
+        new Set([formatOffset(chunks[4]!.endOffset)])
+      );
+      expect(restarted.backwardReads()).toBe(0);
+      await restarted.backend.dispose?.();
+      await restarted.sync.close();
     } finally {
       await producer.close();
       rmSync(dir, { recursive: true, force: true });

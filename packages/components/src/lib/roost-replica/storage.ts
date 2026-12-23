@@ -1,8 +1,12 @@
-import type { ExplicitDurableCursor } from '@loro-dev/streams-crdt/effect';
 import { Identity, IndexedDbStorage, Store, type Stream } from '@loro-dev/roost';
 import { LodyHistory, toApplicationJson } from '@loro-dev/roost/lody-history';
 import { ExplicitSync, type WorkScope } from '@loro-dev/roost/sync';
-import { ROOST_STREAM_PROGRESS_VERSION, type WorkspaceId } from '@lody/shared';
+import {
+  ROOST_STREAM_PROGRESS_VERSION,
+  isOutdatedRoostDownloadState,
+  outdatedRoostCursorSawStream,
+  type WorkspaceId,
+} from '@lody/shared';
 
 import { ROOST_HISTORY_REPLICA_DB_PREFIX, encryptedRoostReplicaDbName } from './db-names';
 
@@ -48,6 +52,7 @@ export function roostReplicaDbName(
 
 let cachedDeviceIdentity: Identity | undefined;
 
+/** Storage keeps the private seed; the identity holds only its public key. */
 export function getOrCreateRoostDeviceIdentity(overrideSeed?: Uint8Array): Identity {
   if (overrideSeed) return Identity.fromLegacySeed(overrideSeed);
   if (cachedDeviceIdentity) return cachedDeviceIdentity;
@@ -236,29 +241,6 @@ export const writeIndexJson = (
   value: unknown
 ): Promise<void> => casIndexValue(stream, table, key, encoder.encode(JSON.stringify(value)), true);
 
-export function decodeStoredCursor(
-  value: unknown,
-  expectedStreamUrl: string
-): ExplicitDurableCursor | null {
-  if (!value || typeof value !== 'object') return null;
-  const row = value as Partial<ExplicitDurableCursor & { version?: number }>;
-  if (
-    row.version !== ROOST_STREAM_PROGRESS_VERSION ||
-    row.streamUrl !== expectedStreamUrl ||
-    typeof row.nextOffset !== 'string' ||
-    !row.nextOffset.length ||
-    typeof row.updatedAtMs !== 'number' ||
-    !Number.isFinite(row.updatedAtMs)
-  ) {
-    return null;
-  }
-  return {
-    streamUrl: row.streamUrl,
-    nextOffset: row.nextOffset,
-    updatedAtMs: row.updatedAtMs,
-  };
-}
-
 function decodeBackwardState(value: unknown, expectedStreamUrl: string): BackwardReplicaState {
   const empty: BackwardReplicaState = {
     version: ROOST_STREAM_PROGRESS_VERSION,
@@ -287,6 +269,26 @@ function decodeBackwardState(value: unknown, expectedStreamUrl: string): Backwar
   };
 }
 
+/**
+ * How a new leader must read this stream. `recovering`: a stored row predates wire v2, so read
+ * the whole stream forward once more. The backward row stays outdated until that finished, so
+ * a recovery that was cut short is still known and continues from its new cursor.
+ */
+export async function readDownloadRecovery(
+  local: OpenedLocalReplica,
+  streamUrl: string
+): Promise<{ readonly recovering: boolean; readonly streamExisted: boolean }> {
+  const [cursorRow, backwardRow] = await Promise.all([
+    readIndexJson<unknown>(local.stream, EXPLICIT_CURSOR_TABLE, local.remoteId),
+    readIndexJson<unknown>(local.stream, BACKWARD_STATE_TABLE, local.remoteId),
+  ]);
+  return {
+    recovering:
+      isOutdatedRoostDownloadState(cursorRow) || isOutdatedRoostDownloadState(backwardRow),
+    streamExisted: outdatedRoostCursorSawStream(cursorRow, streamUrl),
+  };
+}
+
 export async function readBackwardState(
   local: OpenedLocalReplica,
   streamUrl: string
@@ -309,9 +311,8 @@ export async function readCurrentBackwardState(
     BACKWARD_STATE_TABLE,
     local.remoteId
   );
-  if (!raw || raw.version !== ROOST_STREAM_PROGRESS_VERSION || typeof raw.streamUrl !== 'string') {
+  if (!raw || raw.version !== ROOST_STREAM_PROGRESS_VERSION || typeof raw.streamUrl !== 'string')
     return undefined;
-  }
   return decodeBackwardState(raw, raw.streamUrl);
 }
 

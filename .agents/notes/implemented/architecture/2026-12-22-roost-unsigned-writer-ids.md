@@ -30,6 +30,11 @@ upgraded before Roost becomes the default.
 - **Stored download progress is versioned with the wire.** A TypeScript host running the
   older SDK drops v2 frames while its cursor moves on. `ROOST_STREAM_PROGRESS_VERSION`
   makes the upgraded host ignore that progress and download each stream once more.
+  The [recovery](../../../../packages/shared/src/roost-download-state.ts) reads forward
+  from the start: joining at the tail would leave skipped turns missing inside cached
+  history. It saves each page, so a crash resumes. A 404 stays an error when the old cursor
+  proves the stream existed. The Rust daemon keeps its own cursor for plaintext workspaces
+  and [renames its key](../../../../apps/cli-rs/crates/backend/src/roost_transport.rs) instead.
 
 ## Alternatives
 
@@ -62,7 +67,8 @@ upgraded before Roost becomes the default.
 - Skipped history is downloaded again by the
   [daemon sync](../../../../apps/cli/src/session/roost-streams-sync.test.ts),
   [remote reader](../../../../apps/cli/src/session/roost-remote-read-sync.test.ts) and
-  [web replica](../../../../packages/components/tests/roost-history-replica.test.ts).
+  [web replica](../../../../packages/components/tests/roost-history-replica.test.ts) and
+  [Rust daemon](../../../../apps/cli-rs/crates/backend/tests/assumptions/roost_transport/wire_v2_upgrade.rs).
 - [Rust daemon suite](../../../../apps/cli-rs/crates/engine/tests/support/roost_tests.rs):
   the machine owner equals the v1 public key computed independently.
 
