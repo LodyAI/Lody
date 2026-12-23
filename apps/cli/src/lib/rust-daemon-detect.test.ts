@@ -1,0 +1,137 @@
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { detectRunningRustDaemon, requestRustDaemonShutdown } from './rust-daemon-detect';
+
+const tempDirs: string[] = [];
+
+function makeTempDir(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lody-rust-detect-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('detectRunningRustDaemon', () => {
+  it('detects a live lody-app-server from run/app-server.json', async () => {
+    const dir = makeTempDir();
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    const sockPath = path.join(runDir, 'app.sock');
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      fs.writeFileSync(
+        path.join(runDir, 'app-server.json'),
+        JSON.stringify({ pid: process.pid, endpoint: `unix://${sockPath}` })
+      );
+      const detected = await detectRunningRustDaemon({ dataDir: dir, skipTsHostCheck: true });
+      expect(detected).toMatchObject({
+        kind: 'app-server',
+        pid: process.pid,
+        ipcPath: sockPath,
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('ignores stale app-server.json and daemon.json left behind after a crash', async () => {
+    const dir = makeTempDir();
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, 'app-server.json'),
+      JSON.stringify({ pid: 999999, endpoint: `unix://${path.join(runDir, 'dead-app.sock')}` })
+    );
+    fs.writeFileSync(
+      path.join(runDir, 'daemon.json'),
+      JSON.stringify({
+        pid: 999998,
+        controlSocketPath: path.join(runDir, 'dead-c.sock'),
+        socketPath: path.join(runDir, 'dead-p.sock'),
+        token: 'stale-tok',
+      })
+    );
+    const detected = await detectRunningRustDaemon({ dataDir: dir, skipTsHostCheck: true });
+    expect(detected).toBeNull();
+  });
+
+  it('detects a live standalone Rust daemon and stops it via /daemon-shutdown', async () => {
+    const dir = makeTempDir();
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    const ctrlSock = path.join(runDir, 'c.sock');
+    let receivedToken: string | undefined;
+    let receivedPath: string | undefined;
+
+    const server = http.createServer((req, res) => {
+      receivedPath = req.url;
+      receivedToken = req.headers['x-lody-local-token'] as string | undefined;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      // Simulate daemon exiting cleanly after accepting shutdown.
+      setTimeout(() => {
+        server.close();
+      }, 20);
+    });
+    await new Promise<void>((resolve) => server.listen(ctrlSock, resolve));
+
+    fs.writeFileSync(
+      path.join(runDir, 'daemon.json'),
+      JSON.stringify({
+        pid: process.pid,
+        controlSocketPath: ctrlSock,
+        socketPath: path.join(runDir, 'p.sock'),
+        token: 'secret-tok',
+        version: '0.121.0',
+      })
+    );
+
+    const detected = await detectRunningRustDaemon({ dataDir: dir, skipTsHostCheck: true });
+    expect(detected?.kind).toBe('standalone');
+    if (detected?.kind !== 'standalone') return;
+
+    const stopResult = await requestRustDaemonShutdown(detected, {
+      timeoutMs: 3000,
+      pollIntervalMs: 25,
+    });
+    expect(stopResult).toEqual({ status: 'stopped' });
+    expect(receivedPath).toBe('/daemon-shutdown');
+    expect(receivedToken).toBe('secret-tok');
+  });
+
+  it('refuses machine restore-id while a live Rust app-server owns the data dir', async () => {
+    const dir = makeTempDir();
+    const runDir = path.join(dir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    const sockPath = path.join(runDir, 'app.sock');
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const prevDataDir = process.env.LODY_DATA_DIR;
+    process.env.LODY_DATA_DIR = dir;
+    try {
+      fs.writeFileSync(
+        path.join(runDir, 'app-server.json'),
+        JSON.stringify({ pid: process.pid, endpoint: `unix://${sockPath}` })
+      );
+      const { restoreLocalMachineId } = await import('./machine-identity-restore');
+      await expect(restoreLocalMachineId('mach-new-id')).rejects.toThrow(
+        /desktop app's Rust engine/i
+      );
+    } finally {
+      if (prevDataDir === undefined) delete process.env.LODY_DATA_DIR;
+      else process.env.LODY_DATA_DIR = prevDataDir;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});
