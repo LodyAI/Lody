@@ -1403,6 +1403,23 @@ pub trait AutomationStorePort: Send + Sync {
     ) -> PortResult<()> {
         Ok(())
     }
+    fn read_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        _model_id: Option<&str>,
+    ) -> PortResult<Option<Value>> {
+        self.read_capacity_snapshot(scope, binding_id)
+    }
+    fn write_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        _model_id: Option<&str>,
+        snapshot: &Value,
+    ) -> PortResult<()> {
+        self.write_capacity_snapshot(scope, binding_id, snapshot)
+    }
     fn read_session_events(
         &self,
         _scope: &AutomationWorkspaceScope,

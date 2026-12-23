@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "automation_capacity.rs"]
+mod automation_capacity;
+
 use crate::{SqliteDataLayout, map_sql_err, sha256_hex};
 use lody_ports::{
     AutomationActivityCursor, AutomationActivityPage, AutomationMatchResult,
@@ -2705,21 +2708,7 @@ impl AutomationStorePort for SqliteAutomationStore {
         scope: &AutomationWorkspaceScope,
         binding_id: &str,
     ) -> PortResult<Option<Value>> {
-        let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock();
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT payload FROM capacity WHERE id = ?1",
-                params![binding_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        raw.map(|s| {
-            serde_json::from_str::<Value>(&s)
-                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))
-        })
-        .transpose()
+        automation_capacity::read_capacity_snapshot_impl(self, scope, binding_id, None)
     }
 
     fn write_capacity_snapshot(
@@ -2728,16 +2717,28 @@ impl AutomationStorePort for SqliteAutomationStore {
         binding_id: &str,
         snapshot: &Value,
     ) -> PortResult<()> {
-        let payload = serde_json::to_string(snapshot)
-            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
-        let conn_arc = self.connection_for(scope)?;
-        let conn = conn_arc.lock();
-        conn.execute(
-            "INSERT OR REPLACE INTO capacity (id, payload) VALUES (?1, ?2)",
-            params![binding_id, payload],
+        automation_capacity::write_capacity_snapshot_impl(self, scope, binding_id, None, snapshot)
+    }
+
+    fn read_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        model_id: Option<&str>,
+    ) -> PortResult<Option<Value>> {
+        automation_capacity::read_capacity_snapshot_impl(self, scope, binding_id, model_id)
+    }
+
+    fn write_capacity_snapshot_for_model(
+        &self,
+        scope: &AutomationWorkspaceScope,
+        binding_id: &str,
+        model_id: Option<&str>,
+        snapshot: &Value,
+    ) -> PortResult<()> {
+        automation_capacity::write_capacity_snapshot_impl(
+            self, scope, binding_id, model_id, snapshot,
         )
-        .map_err(map_sql_err)?;
-        Ok(())
     }
 
     fn read_session_events(
