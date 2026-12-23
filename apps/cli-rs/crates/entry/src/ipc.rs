@@ -2894,6 +2894,10 @@ fn build_control_router(shared: Arc<ServerState>) -> Router {
             post(crate::machine_rpc_ipc::handle_machine_rpc),
         )
         .route(
+            "/plugin/control",
+            post(crate::machine_rpc_ipc::handle_plugin_control),
+        )
+        .route(
             "/machine-rpc-proxy",
             post(crate::machine_rpc_ipc::handle_machine_rpc_proxy),
         )

@@ -360,6 +360,10 @@ fn dispatch(
             params,
         ),
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/session-create" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "plugin_session_create_unavailable",
+        )),
         "file/preview"
         | "file/download-chunk"
         | "code-collab/open-current-diff"

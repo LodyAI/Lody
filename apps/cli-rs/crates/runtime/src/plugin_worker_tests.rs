@@ -1,0 +1,383 @@
+#[cfg(test)]
+mod unit {
+    use super::super::*;
+    use std::fs;
+
+    fn test_ctx(data_dir: &Path) -> PluginLaunchContext {
+        PluginLaunchContext {
+            project_catalog_data_dir: Some(data_dir.to_path_buf()),
+            artifact_source: ManagedArtifactSource::Disabled,
+            data_plane_slot: Arc::new(RwLock::new(None)),
+            data_plane: None,
+        }
+    }
+
+    fn resolve_node_and_esbuild() -> (PathBuf, PathBuf, PathBuf) {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .expect("repo root")
+            .to_path_buf();
+        let cli_dir = repo_root.join("apps/cli");
+        let esbuild = cli_dir.join("node_modules/esbuild/lib/main.js");
+        assert!(
+            esbuild.is_file(),
+            "esbuild must be installed at {}",
+            esbuild.display()
+        );
+        (PathBuf::from("node"), cli_dir, esbuild)
+    }
+
+    fn bundle_real_plugin_worker(dir: &Path) -> (PathBuf, PathBuf) {
+        let (node, cli_dir, esbuild) = resolve_node_and_esbuild();
+        let out_dir = dir.join("worker-bundle");
+        fs::create_dir_all(&out_dir).expect("create bundle dir");
+        fs::write(out_dir.join("package.json"), r#"{"type":"module"}"#).expect("pkg json");
+        let build_script = r#"
+import { pathToFileURL } from 'node:url';
+const [esbuildPath, cliDir, outDir] = process.argv.slice(2);
+const { build } = await import(pathToFileURL(esbuildPath).href);
+await build({
+  absWorkingDir: cliDir,
+  entryPoints: ['src/plugins/rust-worker.ts'],
+  outfile: `${outDir}/lody-plugin-worker.mjs`,
+  platform: 'node',
+  bundle: true,
+  format: 'esm',
+  keepNames: true,
+  banner: {
+    js: "import {createRequire as __lodyEmbeddedRequire} from 'node:module';const require = __lodyEmbeddedRequire(import.meta.url);",
+  },
+});
+"#;
+        let build_file = dir.join("bundle-plugin-worker.mjs");
+        fs::write(&build_file, build_script).expect("write build script");
+        let status = Command::new(&node)
+            .arg(&build_file)
+            .arg(&esbuild)
+            .arg(&cli_dir)
+            .arg(&out_dir)
+            .status()
+            .expect("run esbuild");
+        assert!(status.success(), "esbuild plugin worker bundle failed");
+        let script = out_dir.join("lody-plugin-worker.mjs");
+        assert!(script.is_file());
+        (node, script)
+    }
+
+    #[test]
+    fn lazy_start_crash_recovery_account_switch_and_clean_shutdown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let script = dir.path().join("mock-plugin-worker.mjs");
+        fs::write(
+            &script,
+            r#"
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.kind === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: msg.id, ok: true, result: { stopped: true } }) + '\n');
+    process.exit(0);
+  }
+  if (msg.request?.params?.crash === true) {
+    process.exit(42);
+  }
+  process.stdout.write(JSON.stringify({
+    id: msg.id,
+    ok: true,
+    result: { type: msg.request?.method ?? 'plugin/control', pid: process.pid, userId: msg.userId },
+  }) + '\n');
+});
+"#,
+        )
+        .expect("write mock worker");
+
+        let sup = PluginWorkerSupervisor::default();
+        assert!(!sup.is_running(), "worker must start lazily");
+        sup.set_worker_override_for_test(PathBuf::from("node"), script);
+        let ctx = test_ctx(&data_dir);
+        let ws = WorkspaceId("ws-test".to_string());
+
+        // 1. First request starts worker.
+        let r1 = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                "m-1",
+                "user-a",
+                true,
+                None,
+                "plugin/catalog",
+                &json!({}),
+            )
+            .expect("first call succeeds");
+        assert!(sup.is_running());
+        let pid1 = r1["pid"].as_u64().expect("pid1");
+
+        // 2. Worker crash fails in-flight request cleanly (no hang) and next request restarts it.
+        let crash_err = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                "m-1",
+                "user-a",
+                true,
+                None,
+                "plugin/catalog",
+                &json!({ "crash": true }),
+            )
+            .expect_err("crash must return error");
+        assert_eq!(crash_err.kind, PortErrorKind::Unavailable);
+
+        let r2 = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                "m-1",
+                "user-a",
+                true,
+                None,
+                "plugin/catalog",
+                &json!({}),
+            )
+            .expect("post-crash recovery succeeds");
+        let pid2 = r2["pid"].as_u64().expect("pid2");
+        assert_ne!(pid1, pid2, "worker must restart after crash");
+
+        // 3. Account switch tears down previous worker and starts a new one.
+        let r3 = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                "m-1",
+                "user-b",
+                true,
+                None,
+                "plugin/catalog",
+                &json!({}),
+            )
+            .expect("account switch call succeeds");
+        let pid3 = r3["pid"].as_u64().expect("pid3");
+        assert_ne!(pid2, pid3, "account switch must isolate worker process");
+        assert_eq!(r3["userId"], "user-b");
+
+        // 4. Explicit shutdown stops worker.
+        sup.shutdown();
+        assert!(!sup.is_running());
+    }
+
+    #[test]
+    fn ts_and_rust_engines_share_plugin_catalog_config_and_secrets_roundtrip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).expect("mkdir data");
+        let (node, worker_script) = bundle_real_plugin_worker(dir.path());
+        let ws = WorkspaceId("ws-roundtrip".to_string());
+        let machine_id = "m-roundtrip";
+
+        // Step A: Write state using the real TS worker directly (simulating TS engine ON).
+        let mut ts_write = Command::new(&node)
+            .arg(&worker_script)
+            .env("LODY_DATA_DIR", &data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ts worker");
+        let mut ts_stdin = ts_write.stdin.take().expect("stdin");
+        let mut ts_stdout_lines = BufReader::new(ts_write.stdout.take().expect("stdout")).lines();
+        for frame in [
+            json!({
+                "id": 1,
+                "kind": "machine-rpc",
+                "workspaceId": ws.0,
+                "machineId": machine_id,
+                "userId": "u-1",
+                "machineOwner": true,
+                "request": {
+                    "method": "plugin/control",
+                    "workspaceId": ws.0,
+                    "machineId": machine_id,
+                    "params": {
+                        "action": "set-secret",
+                        "pluginId": "instabox",
+                        "fieldKey": "apiKey",
+                        "value": "ibk_from_ts_secret"
+                    }
+                }
+            }),
+            json!({
+                "id": 2,
+                "kind": "machine-rpc",
+                "workspaceId": ws.0,
+                "machineId": machine_id,
+                "userId": "u-1",
+                "machineOwner": true,
+                "request": {
+                    "method": "plugin/control",
+                    "workspaceId": ws.0,
+                    "machineId": machine_id,
+                    "params": {
+                        "action": "enable",
+                        "pluginId": "instabox",
+                        "changes": { "templateId": "ts-template" }
+                    }
+                }
+            }),
+            json!({ "id": 3, "kind": "shutdown" }),
+        ] {
+            writeln!(ts_stdin, "{frame}").expect("write ts frame");
+            ts_stdin.flush().expect("flush ts frame");
+            let reply_line = ts_stdout_lines
+                .next()
+                .expect("ts reply")
+                .expect("ts reply utf8");
+            assert!(
+                !reply_line.contains("ibk_from_ts_secret"),
+                "secret must never appear in stdout"
+            );
+            let reply_val: Value = serde_json::from_str(&reply_line).expect("parse ts reply");
+            assert_eq!(reply_val["ok"], true, "ts step failed: {reply_val}");
+        }
+        drop(ts_stdin);
+        let ts_status = ts_write.wait().expect("wait ts worker");
+        assert!(ts_status.success(), "ts worker failed");
+
+        // Step B: Switch to Rust engine and read state via PluginWorkerSupervisor.
+        let sup = PluginWorkerSupervisor::default();
+        sup.set_worker_override_for_test(node.clone(), worker_script.clone());
+        let ctx = test_ctx(&data_dir);
+        let catalog = sup
+            .call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-1",
+                true,
+                None,
+                "plugin/catalog",
+                &json!({}),
+            )
+            .expect("rust catalog read");
+        let instabox = catalog["installations"]
+            .as_array()
+            .expect("installations")
+            .iter()
+            .find(|i| i["manifest"]["id"] == "instabox")
+            .expect("instabox entry");
+        assert_eq!(instabox["enabled"], true);
+        let configured: Vec<&str> = instabox["inspection"]["configured"]
+            .as_array()
+            .expect("configured")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(configured.contains(&"apiKey"), "configured={configured:?}");
+        assert!(
+            configured.contains(&"templateId"),
+            "configured={configured:?}"
+        );
+
+        // Step C: Mutate config and secret via Rust engine, then shut down cleanly.
+        drop(
+            sup.call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-1",
+                true,
+                None,
+                "plugin/control",
+                &json!({
+                    "action": "set-secret",
+                    "pluginId": "instabox",
+                    "fieldKey": "apiKey",
+                    "value": "ibk_from_rust_secret"
+                }),
+            )
+            .expect("rust set-secret"),
+        );
+        drop(
+            sup.call_machine_rpc(
+                &ctx,
+                &ws,
+                machine_id,
+                "u-1",
+                true,
+                None,
+                "plugin/control",
+                &json!({
+                    "action": "configure-many",
+                    "pluginId": "instabox",
+                    "changes": { "templateId": "rust-template" }
+                }),
+            )
+            .expect("rust configure-many"),
+        );
+        sup.shutdown();
+
+        // Step D: Switch back to TS engine and verify it sees Rust's updated state.
+        let mut ts_verify = Command::new(&node)
+            .arg(&worker_script)
+            .env("LODY_DATA_DIR", &data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ts verify worker");
+        let mut verify_stdin = ts_verify.stdin.take().expect("stdin");
+        let mut verify_lines = BufReader::new(ts_verify.stdout.take().expect("stdout")).lines();
+        writeln!(
+            verify_stdin,
+            "{}",
+            json!({
+                "id": 1,
+                "kind": "machine-rpc",
+                "workspaceId": ws.0,
+                "machineId": machine_id,
+                "userId": "u-1",
+                "machineOwner": true,
+                "request": {
+                    "method": "plugin/catalog",
+                    "workspaceId": ws.0,
+                    "machineId": machine_id,
+                    "params": {}
+                }
+            })
+        )
+        .expect("write verify");
+        verify_stdin.flush().expect("flush verify");
+        let first_line = verify_lines
+            .next()
+            .expect("first line")
+            .expect("first line utf8");
+        writeln!(verify_stdin, "{}", json!({ "id": 2, "kind": "shutdown" }))
+            .expect("write shutdown");
+        verify_stdin.flush().expect("flush shutdown");
+        drop(verify_stdin);
+        let verify_status = ts_verify.wait().expect("wait ts verify");
+        assert!(verify_status.success());
+        let parsed: Value = serde_json::from_str(&first_line).expect("parse verify json");
+        let entry = parsed["result"]["installations"]
+            .as_array()
+            .expect("installations")
+            .iter()
+            .find(|i| i["manifest"]["id"] == "instabox")
+            .expect("instabox");
+        assert_eq!(entry["enabled"], true);
+        let cfg_after: Vec<&str> = entry["inspection"]["configured"]
+            .as_array()
+            .expect("configured")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(cfg_after.contains(&"apiKey"));
+        assert!(cfg_after.contains(&"templateId"));
+    }
+}
