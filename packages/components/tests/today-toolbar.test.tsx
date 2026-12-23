@@ -301,4 +301,56 @@ describe('Today toolbar window chrome', () => {
     const replacedClasses = fullscreenClasses.filter((cls) => !windowedSet.has(cls));
     expect(replacedClasses).toHaveLength(1);
   });
+
+  it('renders an explicit drag-exempt Back exit in Archive header without a duplicate Archive icon', async () => {
+    const store = createStore();
+    store.set(sidebarCollapsedAtom, false);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+
+    const onBack = vi.fn();
+
+    await act(async () =>
+      root?.render(
+        withTestI18n(
+          <Provider store={store}>
+            <WebArchiveScreen
+              archiveScope="team"
+              isMultiSelectMode={false}
+              selectedCount={0}
+              isBulkActionBusy={false}
+              onArchiveScopeChange={() => {}}
+              onBack={onBack}
+              onExitMultiSelect={() => {}}
+              onBulkRestore={() => {}}
+              onRequestBulkDelete={() => {}}
+              dialogs={null}
+            >
+              <div />
+            </WebArchiveScreen>
+          </Provider>,
+          createTestI18n({ keyLabels: true })
+        )
+      )
+    );
+
+    const header = container.querySelector('header')!;
+    const backButton = header.querySelector<HTMLButtonElement>(
+      'button[aria-label="archive.leave"]'
+    );
+    expect(backButton).not.toBeNull();
+    expect(clickable(backButton!, header)).toBe(true);
+    // Arrow icon is self-explanatory: no tooltip trigger attributes or native title popup.
+    expect(backButton!.getAttribute('title')).toBeNull();
+    expect(backButton!.hasAttribute('aria-describedby')).toBe(false);
+    // Title stands cleanly on its own without a second Archive glyph beside it.
+    expect(header.querySelector('h1')?.textContent).toBe('archive.title');
+    expect(header.querySelectorAll('svg')).toHaveLength(2);
+
+    await act(async () => {
+      backButton!.click();
+    });
+    expect(onBack).toHaveBeenCalledTimes(1);
+  });
 });

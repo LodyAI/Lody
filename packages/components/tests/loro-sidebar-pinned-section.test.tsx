@@ -1789,6 +1789,25 @@ describe('LoroSidebar pinned section', () => {
       });
       expect(rowOf('custom-row').querySelector('button[aria-label="Settle"]')).toBeNull();
     });
+
+    it('mounts the active Archive icon and hover-reveal back arrow inside one stack and exits Archive on click', () => {
+      const onHomeClicked = vi.fn();
+      renderSidebar({ activeNav: 'archive', onHomeClicked });
+
+      const archiveButton = container?.querySelector<HTMLButtonElement>(
+        'button[aria-current="page"][aria-label="Leave Archive"]'
+      );
+      expect(archiveButton).not.toBeNull();
+      // Both stacked glyphs are mounted for smooth CSS opacity/transform crossfade on hover/focus.
+      const glyphs = Array.from(archiveButton?.querySelectorAll('svg') ?? []);
+      expect(glyphs).toHaveLength(2);
+      expect(glyphs.every((svg) => svg.getAttribute('aria-hidden') === 'true')).toBe(true);
+
+      flushSync(() => {
+        archiveButton?.click();
+      });
+      expect(onHomeClicked).toHaveBeenCalledTimes(1);
+    });
   });
 });
 

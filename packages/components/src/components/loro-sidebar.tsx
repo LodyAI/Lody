@@ -63,6 +63,7 @@ import { ScrollArea } from '@lody/ui/scroll-area';
 import {
   AppWindow,
   Archive,
+  ArrowLeft,
   CircleHelp,
   BookOpen,
   Bug,
@@ -74,7 +75,6 @@ import {
   Link2,
   ListFilter,
   MessageSquareMore,
-  ArrowLeft,
   Plus,
   Search,
   Settings,
@@ -478,24 +478,60 @@ const shellStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /** The archive glyph, and the arrow that replaces it while hovered. */
   glyphFull: { width: '100%', height: '100%' },
+  /** Stacked container for the active Archive icon -> ArrowLeft hover crossfade. */
+  archiveSwapStack: {
+    position: 'relative',
+    display: 'block',
+    width: '100%',
+    height: '100%',
+  },
+  archiveSwapGlyph: {
+    position: 'absolute',
+    inset: 0,
+    width: '100%',
+    height: '100%',
+    pointerEvents: 'none',
+    transitionProperty: 'opacity, transform',
+    transitionDuration: {
+      default: duration.fast,
+      '@media (prefers-reduced-motion: reduce)': '0ms',
+    },
+    transitionTimingFunction: 'cubic-bezier(0.22, 1, 0.36, 1)',
+  },
   archiveRest: {
-    display: {
-      default: 'block',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'none',
+    opacity: {
+      default: 1,
+      '@media (hover: hover) and (pointer: fine)': {
+        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 0,
       },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'none',
+      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 0,
+    },
+    transform: {
+      default: 'translateX(0) scale(1)',
+      '@media (hover: hover) and (pointer: fine)': {
+        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'translateX(-2px) scale(0.88)',
+      },
+      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]:
+        'translateX(-2px) scale(0.88)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
     },
   },
   archiveBack: {
-    display: {
-      default: 'none',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'block',
+    opacity: {
+      default: 0,
+      '@media (hover: hover) and (pointer: fine)': {
+        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 1,
       },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'block',
+      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 1,
+    },
+    transform: {
+      default: 'translateX(3px) scale(0.88)',
+      '@media (hover: hover) and (pointer: fine)': {
+        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'translateX(0) scale(1)',
+      },
+      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'translateX(0) scale(1)',
+      '@media (prefers-reduced-motion: reduce)': 'none',
     },
   },
   /** The desktop workspace row. */
@@ -2475,8 +2511,9 @@ export const LoroSidebar = memo(function LoroSidebar({
               </Menu.Content>
             </Menu.Root>
 
-            {/* While Archive is open, its button returns to the previous page
-                (Home when there is no history). */}
+            {/* While Archive is active, keep the Archive icon selected at rest and
+                softly crossfade to a leftward arrow on pointer hover / keyboard focus
+                to hint that clicking again exits Archive. */}
             {activeNav === 'archive' ? (
               <IconButton
                 label={t('archive.leave', 'Leave Archive')}
@@ -2492,14 +2529,18 @@ export const LoroSidebar = memo(function LoroSidebar({
                   onHomeClicked?.();
                 }}
               >
-                <Archive
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveRest).className}
-                />
-                <ArrowLeft
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveBack).className}
-                />
+                <span {...stylex.props(shellStyles.archiveSwapStack)}>
+                  <Archive
+                    aria-hidden="true"
+                    strokeWidth={1.5}
+                    {...stylex.props(shellStyles.archiveSwapGlyph, shellStyles.archiveRest)}
+                  />
+                  <ArrowLeft
+                    aria-hidden="true"
+                    strokeWidth={1.5}
+                    {...stylex.props(shellStyles.archiveSwapGlyph, shellStyles.archiveBack)}
+                  />
+                </span>
               </IconButton>
             ) : (
               <IconButton label={t('archive.title', 'Archive')} onClick={onArchiveClicked}>

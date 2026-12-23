@@ -62,6 +62,8 @@ import { SwipeActionRow } from '@/components/shared/swipe-action-row';
 import { UserAvatar } from '@/components/user-avatar';
 import { MobileArchiveScreen } from '@/components/mobile/mobile-archive-screen';
 import { WebArchiveScreen } from './web-archive-screen';
+import { commands } from '@/lib/commands';
+import { useNavigationAvailability } from '../sidebar-history-controls';
 import {
   getMachineFlockLocalProjects,
   getSessionLaunchConfigLegacyFields,
@@ -496,7 +498,7 @@ const styles = stylex.create({
     boxSizing: 'border-box',
     flexShrink: 0,
     width: '100%',
-    paddingTop: space[4],
+    paddingTop: { default: space[3], [WIDE]: space[1.5] },
     paddingInline: { default: space[4], [WIDE]: space[6] },
   },
   toolbar: {
@@ -1734,6 +1736,22 @@ export function ArchiveView() {
   const isMobile = useIsMobile();
   const user = useAtomValue(userAtom);
   const workspaceSlug = useAtomValue(currentWorkspaceSlugAtom);
+  const { canGoBack } = useNavigationAvailability();
+  const handleBack = useCallback(() => {
+    if (canGoBack && commands.execute('nav.back')) return;
+    if (canGoBack && typeof window !== 'undefined') {
+      window.history.back();
+      return;
+    }
+    if (workspaceSlug) {
+      void router.navigate({
+        to: '/$workspaceName/chat',
+        params: { workspaceName: workspaceSlug },
+      });
+    } else {
+      void router.navigate({ to: '/' });
+    }
+  }, [canGoBack, router, workspaceSlug]);
   const {
     archivedSessions,
     workspaceHistoryReadable,
@@ -2514,6 +2532,7 @@ export function ArchiveView() {
       bulkRestoreDisabled={hasUnrestorableSessionInSelection}
       bulkRestoreDisabledReason={restoreUnavailableLabel}
       onArchiveScopeChange={setArchiveScope}
+      onBack={handleBack}
       onExitMultiSelect={exitMultiSelect}
       onBulkRestore={() => {
         void handleBulkRestore();
