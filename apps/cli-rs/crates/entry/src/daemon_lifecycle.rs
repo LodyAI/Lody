@@ -436,7 +436,7 @@ pub(crate) fn clear_record_of_dead_daemon(
     }
 }
 
-fn process_is_alive(pid: u32) -> bool {
+pub(crate) fn process_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let Some(pid) = i32::try_from(pid)

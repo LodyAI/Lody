@@ -13,14 +13,14 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
 - `enableAtMentions` is the ONE list of what `@` reaches, gating both trigger
   registration and mounting `<Mention>`; every source with its own `enabled`
   rule (sessions: having any) belongs there too. Placeholder hints advertise `$`
-  only under the conditions that enable Skill mentions.
+  only when Skill mentions are enabled.
 - Main desktop menus follow the caret and prefer above while a heading and row
   fit; inline/dialog menus prefer below and flip to fit. All cap/scroll within
   available room and `var(--mention-input-width)`. The mobile dock stays above the frame.
-- `insertText` must keep its type's prompt form (`@path`, `#123`, `$token`,
-  `/cmd`): reaching a type through `@` must not change what the agent receives.
-  Directory candidates carry BOTH `navigateText` (`@dir/`, descend) and
-  `insertText` (`@dir`, commit).
+- `insertText` keeps its prompt form (`@path`, `#123`, `$token`, `/cmd`).
+  Directory rows carry `navigateText` (`@dir/`, suppressed inside that folder)
+  and `insertText` (`@dir`); slash-delimited `@` paths stay in Files and step
+  back via `resolveFilePathNavigateBack`.
 - `getCandidates` stays lazy; bare `@` ranks nothing. File menus index/search
   in a Worker, cancel stale work, and publish current-source results only; no
   UI-thread fallback. Aggregate results are capped; Roles list all readable entries.
@@ -28,24 +28,25 @@ Pipeline background: [ui-mentions.md](../../../../../.agents/docs/ui-mentions.md
   by `useMentionCategories`. Only workspace-linked GitHub repositories enable
   Issue/PR mentions; unlinked local remotes and `repo_not_linked` /
   `installation_not_found` / `repo_not_authorized` token responses hide both
-  categories. Non-row list blocks (`groupLabel`, `message`, `notice`,
-  `emptyState`) keep `flexShrink: 0` so wrapped copy scrolls instead of
-  overlapping neighbouring rows.
+  categories. Inline list blocks (`groupLabel`, `message`, `notice`) keep
+  `flexShrink: 0` so wrapped copy scrolls instead of overlapping neighbouring
+  rows.
 - Files, Sessions, Roles, Issues, and PRs use vendored VS Code `scoreFuzzy`
   with source ordering. Skills rank alone; typed slash queries merge Commands
   and Prompt Shortcuts after source gates.
 - Typed `@` results rank across categories: selectable rows first, Agent Roles
   next, then descending fuzzy score. Category links follow matching rows.
-- Side panels render neutral `MentionCandidateDetail` fields verbatim: use
-  i18n'd text, never raw enums. `detail.agentRole` instead renders
-  `sessions/agent-role-detail-pane.tsx` on desktop. The list sets pane height.
+- Side panels render neutral `MentionCandidateDetail` fields with i18n'd text
+  (never raw enums), or `sessions/agent-role-detail-pane.tsx` for
+  `detail.agentRole`. Desktop second-level and detail views lock to 280px
+  height within available room; `hasDetail` categories reserve 536px width when
+  loading or empty.
 - Lazy work is `MentionCategory.activation`; category navigation starts its
   destination synchronously through `MentionItem.onMentionNavigate`, while
   `selectMentionViewActivations` covers typed/pasted prefixes, direct triggers,
-  and aggregate views. Both share the menu's once-per-menu-open latch, the menu
-  owns no source-specific rule, and categories on one source share its
-  `sourceKey`.
-- Activation ensures data is loaded without revalidating fresh entries: Issues
+  and aggregate views. Both share the menu's once-per-menu-open latch; the menu
+  stays source-agnostic and shared sources reuse one `sourceKey`.
+- Activation loads missing data without revalidating fresh entries: Issues
   and PRs gate on `ISSUE_PR_FRESH_FOR_MS`, `fetchedAtMs` persists in the cached
   entry, and only explicit gestures pass `refresh({ force: true })`. An unasked
   source reports `loading`, never `ready` with zero rows. See

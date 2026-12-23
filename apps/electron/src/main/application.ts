@@ -46,7 +46,7 @@ import {
   setAppQuitting,
   setWindowsTrayAvailable
 } from './window-state'
-import { CliService } from './services/cli-service'
+import { CliService, resolveUserProcessEnv } from './services/cli-service'
 import { createElectronStorageGuard } from './services/storage-guard-electron'
 import { observeCliStorageWriteFailures } from './services/storage-guard-cli'
 import type { DesktopExecutionHost } from './services/desktop-execution-host'
@@ -328,6 +328,7 @@ export function startApplication(
             controlApiOrigin: trustedAuthUrl
           }),
       getLocalAgentAutoStartEnabled: () => cliService.getCliAutoStartEnabled(),
+      resolveUserProcessEnv,
       spawnEnvOverrides: isLocalPlatform()
         ? { LODY_PLATFORM: mainPlatformKind }
         : {
@@ -344,6 +345,8 @@ export function startApplication(
             LODY_LORO_STREAMS_WS_ENABLED: import.meta.env.VITE_LORO_STREAMS_WS_ENABLED ?? '0'
           },
       getCutoverSwitch: () => appServerCutover,
+      probeDaemonState: () => cliService.probeLocalDaemonState(),
+      resetDaemonE2eeIdentity: (message) => cliService.resetLocalE2eeIdentity(message),
       onAgentSubsystemStateChanged: () => {
         cliService.syncExternalCliState()
         if (

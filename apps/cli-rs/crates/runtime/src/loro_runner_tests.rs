@@ -128,6 +128,8 @@ impl DataPlaneSyncPort for MetaCaptureDataPlane {
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: fields
                 .get("historyBackend")
@@ -598,6 +600,8 @@ async fn prepare_workdir_archive_race_preserves_worktree_and_ignored_files() {
         branch_name: Some(format!("session/{sid}")),
         parent_session_id: None,
         repo_full_name: None,
+        gitlab_base_url: None,
+        gitlab_repo_path: None,
         acp_session_id: None,
         history_backend: None,
         message_queue_updated_at: None,
@@ -2016,6 +2020,8 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
                     branch_name: Some("lody/s_tomb_late".to_string()),
                     parent_session_id: None,
                     repo_full_name: None,
+                    gitlab_base_url: None,
+                    gitlab_repo_path: None,
                     acp_session_id: None,
                     history_backend: None,
                     message_queue_updated_at: None,

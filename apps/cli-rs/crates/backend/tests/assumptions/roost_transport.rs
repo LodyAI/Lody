@@ -2050,6 +2050,8 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
             branch_name: None,
             parent_session_id: None,
             repo_full_name: None,
+            gitlab_base_url: None,
+            gitlab_repo_path: None,
             acp_session_id: None,
             history_backend: Some("roost".to_string()),
             message_queue_updated_at: mq_ts,

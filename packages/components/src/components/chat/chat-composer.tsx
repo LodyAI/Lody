@@ -104,6 +104,8 @@ import { colors, shadow, media } from '@lody/ui/tokens/colors.stylex';
 import { card } from '@lody/ui/card/card.tokens.stylex';
 import { field } from '@lody/ui/field/field.tokens.stylex';
 import { FileSheet } from '@/components/ai-gui/session-file-sheet';
+import type { ChatLandingFileDraftItem } from '@/hooks/use-chat-landing-file-draft';
+import { ForkedConversationCard } from './forked-conversation-card';
 import { getSessionFileKind } from '@/lib/session-file-presentation';
 import { themeFontWeight, themeRadius, themeSpace } from '../../style/theme-scale.stylex';
 import {
@@ -724,6 +726,8 @@ export interface ChatComposerFileItem {
   status: 'draft' | 'preparing' | 'uploading' | 'verifying' | 'uploaded' | 'failed';
   progress: number;
   error?: string;
+  /** The conversation the next Session forks as text; drawn as a fork, not a file. */
+  forkedConversation?: ChatLandingFileDraftItem['forkedConversation'];
 }
 
 export interface ChatComposerProps {
@@ -1927,6 +1931,15 @@ export function ChatComposer({
                     </div>
                   ))}
                   {fileItems.map((file) => {
+                    if (file.forkedConversation) {
+                      return (
+                        <ForkedConversationCard
+                          key={file.id}
+                          item={{ ...file, forkedConversation: file.forkedConversation }}
+                          onRemove={onFileRemove && handleFileRemoveWithInlineCleanup}
+                        />
+                      );
+                    }
                     const fileType = getFileTypeLabel(file.name);
                     const isTransferring =
                       file.status === 'preparing' ||

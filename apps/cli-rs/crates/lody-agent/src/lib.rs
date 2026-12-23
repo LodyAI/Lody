@@ -3,6 +3,7 @@
 mod authentication;
 mod capabilities_probe;
 pub mod extensions;
+mod history_replay;
 pub mod launch;
 mod managed_runtime;
 pub mod node_runtime;
@@ -12,7 +13,11 @@ pub mod quirks;
 pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
+pub mod sorbet_control;
+mod subagent_events;
+mod v2_subagents;
 
+pub use managed_runtime::pi_extensions_supported;
 pub use protocol::{ProtocolVersionCache, RpcId};
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
 pub use quirks::{OpenPreference, ProviderId};
@@ -34,9 +39,9 @@ use lody_ports::{
     AcpAuthenticateOutcome, AcpAuthenticateRequest, AcpAuthenticationProgress,
     AcpBinaryInstallOutcome, AcpBinaryProgress, AcpBinaryStatus, AcpCapabilityRefreshOutcome,
     AcpEventSink, AcpForkRequest, AcpInboundEvent, AcpLauncherPort, AcpSessionArchiveOutcome,
-    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, ArtifactRegistryPort, ClockPort,
-    IdGeneratorPort, InstalledArtifact, ManagedArtifactSource, McpServerMount, PortError,
-    PortErrorKind, PortResult,
+    AcpSessionPort, AcpSpawnSpec, AgentConfigRecord, AgentHistoryListQuery, AgentHistoryReplay,
+    AgentHistorySession, ArtifactRegistryPort, ClockPort, IdGeneratorPort, InstalledArtifact,
+    ManagedArtifactSource, McpServerMount, PortError, PortErrorKind, PortResult,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -296,6 +301,7 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
 
     fn acp_binary_status(&self, agent_type: &str) -> PortResult<AcpBinaryStatus> {
         Ok(managed_runtime::query_acp_binary_status(
+            &self.in_flight,
             &self.install_root,
             agent_type,
         ))
@@ -314,6 +320,37 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             agent_type,
             on_progress,
         ))
+    }
+
+    fn acp_binary_install_cancellable(
+        &self,
+        agent_type: &str,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &(dyn Fn(AcpBinaryProgress) + Send + Sync),
+    ) -> PortResult<AcpBinaryInstallOutcome> {
+        Ok(managed_runtime::install_acp_binary_deduped_cancellable(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            agent_type,
+            cancel,
+            on_progress,
+        ))
+    }
+
+    fn list_available_managed_runtime_updates(&self) -> Vec<(String, String)> {
+        managed_runtime::list_available_updates(&self.install_root)
+    }
+
+    fn prune_superseded_managed_runtime_versions(&self, agent_type: &str) -> PortResult<()> {
+        managed_runtime::prune_superseded_versions(&self.install_root, agent_type);
+        Ok(())
+    }
+
+    fn prepare_managed_runtime_cache(&self) -> PortResult<()> {
+        managed_runtime::prepare_cache(&self.install_root);
+        Ok(())
     }
 
     fn probe_acp_capabilities(
@@ -388,6 +425,24 @@ impl ArtifactRegistryPort for ManagedArtifactInstaller {
             resume_session_id: None,
             session_config: None,
         })
+    }
+
+    fn pi_extensions_supported(&self) -> bool {
+        managed_runtime::pi_extensions_supported()
+    }
+
+    fn discover_pi_extensions(
+        &self,
+        provider_env: Option<&BTreeMap<String, String>>,
+    ) -> PortResult<lody_ports::PiExtensionDiscovery> {
+        managed_runtime::discover_managed_pi_extensions(
+            &self.in_flight,
+            &self.source,
+            &self.install_root,
+            self.proxy_url.as_deref(),
+            &self.launch_paths,
+            provider_env,
+        )
     }
 }
 
@@ -551,6 +606,22 @@ impl AcpLauncherPort for StdioAcpLauncher {
         );
         rpc.shutdown();
         outcome.map_err(PortError::from)
+    }
+
+    fn list_history_sessions(
+        &self,
+        spec: &AcpSpawnSpec,
+        query: &AgentHistoryListQuery,
+    ) -> PortResult<Vec<AgentHistorySession>> {
+        history_replay::list_sessions(spec, query).map_err(PortError::from)
+    }
+
+    fn read_history_session(
+        &self,
+        spec: &AcpSpawnSpec,
+        session_id: &str,
+    ) -> PortResult<AgentHistoryReplay> {
+        history_replay::read_session(spec, session_id).map_err(PortError::from)
     }
 }
 

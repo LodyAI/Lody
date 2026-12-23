@@ -107,6 +107,9 @@ enum ActorEvent {
         message: String,
         failure: Option<lody_ports::AcpFailure>,
     },
+    SubagentEvent {
+        event: Value,
+    },
     PrepareCompleted {
         generation: Generation,
         adapter_id: String,
@@ -333,11 +336,60 @@ pub(crate) fn extract_auto_resolve_at_ms(options: &[Value]) -> Option<u64> {
 
 struct ActorAcpSink {
     event_tx: mpsc::Sender<ActorEvent>,
+    overflow: Arc<Mutex<(std::collections::VecDeque<ActorEvent>, bool)>>,
     active_generation: Arc<AtomicU64>,
     clock: Arc<dyn ClockPort>,
     prompt_in_flight: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     spawner: TaskSpawner,
+}
+
+impl ActorAcpSink {
+    fn send_ordered(&self, ev: ActorEvent) {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let mut guard = self.overflow.lock();
+            if guard.1 || !guard.0.is_empty() {
+                guard.0.push_back(ev);
+                return;
+            }
+            match self.event_tx.try_send(ev) {
+                Ok(()) => {}
+                Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
+                    guard.0.push_back(msg);
+                    guard.1 = true;
+                    let tx = self.event_tx.clone();
+                    let overflow = Arc::clone(&self.overflow);
+                    self.spawner.spawn(async move {
+                        loop {
+                            let next = {
+                                let mut g = overflow.lock();
+                                match g.0.pop_front() {
+                                    Some(item) => item,
+                                    None => {
+                                        g.1 = false;
+                                        break;
+                                    }
+                                }
+                            };
+                            if tx.send(next).await.is_err() {
+                                let mut g = overflow.lock();
+                                g.0.clear();
+                                g.1 = false;
+                                break;
+                            }
+                        }
+                    });
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                    lody_telemetry::tracing::debug!("actor.acp_event_send_closed");
+                }
+            }
+        } else {
+            self.event_tx
+                .blocking_send(ev)
+                .log_debug_if_err("actor.acp_event_send");
+        }
+    }
 }
 
 impl AcpEventSink for ActorAcpSink {
@@ -433,37 +485,21 @@ impl AcpEventSink for ActorAcpSink {
             AcpInboundEvent::GoalUpdated { .. } | AcpInboundEvent::SessionTitleUpdated { .. } => {
                 None
             }
+            AcpInboundEvent::SubagentEvent { event } => {
+                self.send_ordered(ActorEvent::SubagentEvent { event });
+                return;
+            }
             AcpInboundEvent::PromptFinished { .. } => {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
                 Some(KernelEvent::AgentPromptFinished { generation })
             }
             AcpInboundEvent::PromptFailed { message, failure } => {
                 self.prompt_in_flight.store(false, Ordering::SeqCst);
-                let ev = ActorEvent::AcpPromptFailed {
+                self.send_ordered(ActorEvent::AcpPromptFailed {
                     generation,
                     message,
                     failure,
-                };
-                if tokio::runtime::Handle::try_current().is_ok() {
-                    match self.event_tx.try_send(ev) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
-                            let tx = self.event_tx.clone();
-                            self.spawner.spawn(async move {
-                                tx.send(msg)
-                                    .await
-                                    .log_debug_if_err("actor.acp_prompt_failed_send_async");
-                            });
-                        }
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                            lody_telemetry::tracing::debug!("actor.acp_prompt_failed_send_closed");
-                        }
-                    }
-                } else {
-                    self.event_tx
-                        .blocking_send(ev)
-                        .log_debug_if_err("actor.acp_prompt_failed_send");
-                }
+                });
                 return;
             }
             AcpInboundEvent::ProcessExited {
@@ -487,26 +523,7 @@ impl AcpEventSink for ActorAcpSink {
             }
         };
         if let Some(ev) = mapped {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                match self.event_tx.try_send(ActorEvent::Kernel(ev)) {
-                    Ok(()) => {}
-                    Err(tokio::sync::mpsc::error::TrySendError::Full(msg)) => {
-                        let tx = self.event_tx.clone();
-                        self.spawner.spawn(async move {
-                            tx.send(msg)
-                                .await
-                                .log_debug_if_err("actor.acp_event_send_async");
-                        });
-                    }
-                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                        lody_telemetry::tracing::debug!("actor.acp_event_send_closed");
-                    }
-                }
-            } else {
-                self.event_tx
-                    .blocking_send(ActorEvent::Kernel(ev))
-                    .log_debug_if_err("actor.acp_event_send");
-            }
+            self.send_ordered(ActorEvent::Kernel(ev));
         }
     }
 }
@@ -570,6 +587,7 @@ struct SessionActor {
     tonbo_hold: Arc<TonboHoldManager>,
     active_work_hold_id: Option<String>,
     diff_stats: Option<Arc<crate::turn_diff_stats::DiffStatsCoordinator>>,
+    subagent_batcher: crate::subagent_batcher::SubagentEventBatcher,
 }
 
 pub fn spawn_session_actor(
@@ -661,6 +679,7 @@ pub(crate) fn spawn_session_actor_with_mcp_trust(
         tonbo_hold,
         active_work_hold_id: None,
         diff_stats,
+        subagent_batcher: crate::subagent_batcher::SubagentEventBatcher::default(),
     };
 
     drop(spawner.spawn_cooperative(move |cancel| actor.run(cancel)));
@@ -699,6 +718,12 @@ impl SessionActor {
     }
 
     async fn flush_active_turn(&mut self) -> bool {
+        if let Some(ev) = self.subagent_batcher.flush() {
+            let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+            self.history_sink
+                .apply_subagent_event(None, ev, now_ms)
+                .await;
+        }
         self.flush_active_turn_and_settle(None, "").await
     }
 
@@ -948,7 +973,7 @@ impl SessionActor {
                         self.handle_deadline(dl_ms, is_cancel_drain).await;
                     }
                 }
-                _ = flush_interval.tick(), if dirty => {
+                _ = flush_interval.tick(), if dirty || self.subagent_batcher.has_pending() => {
                     self.flush_active_turn().await;
                 }
                 _ = presence_interval.tick(), if late_timer => {
@@ -1050,6 +1075,17 @@ impl SessionActor {
                     self.process_event_loop(ev).await;
                 }
                 self.maybe_claim_from_durable_inbox().await;
+            }
+            ActorEvent::SubagentEvent { event } => {
+                let ready = self.subagent_batcher.push(event);
+                if !ready.is_empty() {
+                    let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                    for ev in ready {
+                        self.history_sink
+                            .apply_subagent_event(None, ev, now_ms)
+                            .await;
+                    }
+                }
             }
             ActorEvent::PrepareCompleted {
                 generation,
@@ -2081,6 +2117,7 @@ impl SessionActor {
                 let exited = Arc::new(AtomicBool::new(false));
                 let sink = Arc::new(ActorAcpSink {
                     event_tx: self.event_tx.clone(),
+                    overflow: Arc::new(Mutex::new((std::collections::VecDeque::new(), false))),
                     active_generation: Arc::clone(&active_generation),
                     clock: Arc::clone(&self.deps.clock),
                     prompt_in_flight,
@@ -2090,21 +2127,44 @@ impl SessionActor {
                 let sem = Arc::clone(&self.acp_start_semaphore);
                 let deps = Arc::clone(&self.deps);
                 let tx = self.event_tx.clone();
+                let data_dir_opt = self.opts.data_dir.clone();
                 let task = self.spawner.spawn_tracked(async move {
                     let permit = sem.acquire_owned().await;
                     let result = tokio::task::spawn_blocking(move || {
                         let _held_permit = permit;
-                        let launch = if custom {
-                            spec_for_launch
+                        let data_dir_for_launch = data_dir_opt.clone();
+                        let (launch, profile) = if custom {
+                            (spec_for_launch, None)
                         } else {
                             resolve_local_agent(
                                 &deps,
                                 data_plane.as_deref(),
+                                data_dir_for_launch.as_deref(),
                                 &workspace,
                                 spec_for_launch,
                             )?
                         };
-                        let port = deps.acp.launch_session(&launch, sink)?;
+                        let port = if let Some(ref p) = profile {
+                            let mut lease =
+                                crate::managed_profile::process_lease::register_profile_process(
+                                    &p.profile_dir,
+                                    true,
+                                    false,
+                                    "agent account",
+                                )?;
+                            match deps.acp.launch_session(&launch, sink) {
+                                Ok(port) => Box::new(
+                                    crate::managed_profile::LeasedAcpSessionPort::new(port, lease),
+                                )
+                                    as Box<dyn AcpSessionPort>,
+                                Err(err) => {
+                                    lease.abandon_before_spawn();
+                                    return Err(err);
+                                }
+                            }
+                        } else {
+                            deps.acp.launch_session(&launch, sink)?
+                        };
                         Ok((port, launch))
                     })
                     .await
@@ -2548,20 +2608,27 @@ impl Drop for SessionActor {
 fn resolve_local_agent(
     deps: &DaemonDependencies,
     data_plane: Option<&dyn DataPlaneSyncPort>,
+    data_dir: Option<&std::path::Path>,
     workspace: &WorkspaceId,
     spec: AcpSpawnSpec,
-) -> PortResult<AcpSpawnSpec> {
+) -> PortResult<(
+    AcpSpawnSpec,
+    Option<crate::managed_profile::ResolvedAgentProfile>,
+)> {
     let (agent, id) = if let Some(binding) = spec.adapter_id.strip_prefix("builtin:") {
         binding.split_once(':').unwrap_or((binding, ""))
     } else if deps.artifacts.is_builtin(&spec.adapter_id) {
         (spec.adapter_id.as_str(), "")
     } else {
-        return Ok(spec);
+        return Ok((spec, None));
     };
-    let cfg = if id.is_empty() {
-        crate::parse_agent_config_record(
-            &spec.adapter_id,
-            &serde_json::json!({"cliType":"builtin", "agentType":agent}),
+    let (mut cfg, raw_opt) = if id.is_empty() {
+        (
+            crate::parse_agent_config_record(
+                &spec.adapter_id,
+                &serde_json::json!({"cliType":"builtin", "agentType":agent}),
+            ),
+            None,
         )
     } else {
         let raw = data_plane
@@ -2578,7 +2645,7 @@ fn resolve_local_agent(
                     "Saved agent configuration not found on this machine",
                 )
             })?;
-        crate::parse_agent_config_record(id, &raw)
+        (crate::parse_agent_config_record(id, &raw), Some(raw))
     };
     if cfg.cli_type != "builtin"
         || (!agent.is_empty() && cfg.agent_type != agent)
@@ -2589,11 +2656,48 @@ fn resolve_local_agent(
             "Built-in agent does not match the saved configuration",
         ));
     }
+    let resolved_profile = if let Some(ref raw) = raw_opt {
+        let binding = crate::managed_profile::parse_provider_account_binding(raw)?;
+        if let Some(dir) = crate::managed_profile::resolve_profile_data_dir(data_dir) {
+            match crate::managed_profile::resolve_profile_for_provider(
+                &dir,
+                &workspace.0,
+                &deps.machine_id.0,
+                &cfg,
+                &binding,
+                false,
+            )? {
+                Some(crate::managed_profile::ResolvedManagedProfile::AgentOauth(p)) => {
+                    if p.agent_type == "claude"
+                        && let Some(host_home) = lody_env::home_dir()
+                    {
+                        crate::managed_profile::sync_claude_shared_assets(&p, &host_home);
+                    }
+                    cfg.env
+                        .insert(p.home_env_key().to_string(), p.home_string());
+                    Some(p)
+                }
+                None => None,
+            }
+        } else if binding.account_profile.is_some() || binding.codex_auth.is_some() {
+            return Err(PortError::new(
+                PortErrorKind::Unavailable,
+                "Managed account profile data directory unavailable",
+            ));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let mut launch = deps
         .artifacts
         .resolve_acp_launch_spec(&cfg, &spec.cwd, spec.mcp_mounts)?;
     let env = (deps.agent_env_builder)(&launch.command);
     launch.env = crate::acp_helpers::merge_agent_spawn_env(&cfg, env, launch.env);
+    if let Some(ref profile) = resolved_profile {
+        launch.env = crate::managed_profile::prepare_profile_env(profile, &launch.env);
+    }
     launch.session_config = spec.session_config;
-    Ok(launch)
+    Ok((launch, resolved_profile))
 }

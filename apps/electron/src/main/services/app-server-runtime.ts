@@ -1,7 +1,12 @@
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { app, safeStorage, type IpcMainEvent } from 'electron'
-import type { CliRuntimeState, ElectronCliState } from '@lody/shared'
+import type { CliOutputEvent, CliRuntimeState, ElectronCliState } from '@lody/shared'
+import type { LocalE2eeResetRequest } from '@lody/shared/e2ee-local-pairing'
 import { nodeProcessLive, startProcessLegacy } from '@lody/shared/node/process'
+import {
+  extractIncompatibleE2eeWorkspaces,
+  type IncompatibleE2eeWorkspace
+} from '../../shared/rust-e2ee-incompatibility'
 import type { AppServerWindowScope, InitializeResult } from '../../shared/app-server-wire'
 import {
   initAppServerCutoverSwitch,
@@ -120,7 +125,10 @@ export interface AppServerRuntimeOptions {
   readonly spawnAppServer?: (options: {
     binaryPath: string
     dataDir?: string
+    onOutput?: (event: CliOutputEvent) => void
   }) => Promise<SpawnedAppServerHandle>
+  readonly probeDaemonState?: () => Promise<CliRuntimeState | null>
+  readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
   readonly isPidAlive?: (pid: number) => boolean
   readonly waitForServerExit?: (pid: number | undefined, timeoutMs: number) => Promise<boolean>
   readonly waitForServerReady?: (timeoutMs: number) => Promise<AppServerDesktopDiscoveryResult>
@@ -130,6 +138,8 @@ export interface AppServerRuntimeOptions {
   readonly authSiteOrigin?: string
   readonly controlApiOrigin?: string
   readonly fetchFn?: typeof fetch
+  /** The user's login-shell and proxy environment, for agents and tools app-server starts. */
+  readonly resolveUserProcessEnv?: () => Promise<NodeJS.ProcessEnv>
   readonly spawnEnvOverrides?: NodeJS.ProcessEnv
   readonly getLocalAgentAutoStartEnabled?: () => boolean
   readonly authService?: AuthIdentitySource
@@ -220,7 +230,12 @@ export class AppServerRuntime {
   private readonly spawnAppServer: (options: {
     binaryPath: string
     dataDir?: string
+    onOutput?: (event: CliOutputEvent) => void
   }) => Promise<SpawnedAppServerHandle>
+  private readonly probeDaemonState?: () => Promise<CliRuntimeState | null>
+  private readonly resetDaemonE2eeIdentity?: (message: LocalE2eeResetRequest) => Promise<unknown>
+  private readonly outputBuffer: CliOutputEvent[] = []
+  private agentSubsystemE2eeState: Record<string, unknown> | undefined
   private readonly isPidAlive: (pid: number) => boolean
   private readonly waitForServerExitFn?: (
     pid: number | undefined,
@@ -305,11 +320,14 @@ export class AppServerRuntime {
     this.resolveAppServerBinary =
       options.resolveAppServerBinary ?? (() => resolveBundledAppServerBinary())
     this.queryBinaryVersion = options.queryBinaryVersion ?? defaultQueryBinaryVersion
+    this.probeDaemonState = options.probeDaemonState
+    this.resetDaemonE2eeIdentity = options.resetDaemonE2eeIdentity
     this.spawnAppServer =
       options.spawnAppServer ??
-      (async ({ binaryPath, dataDir }) => {
+      (async ({ binaryPath, dataDir, onOutput }) => {
         const hostSecret = randomBytes(32).toString('hex')
-        const spawnEnv: NodeJS.ProcessEnv = { ...process.env }
+        const runId = randomUUID()
+        const spawnEnv = (await options.resolveUserProcessEnv?.()) ?? { ...process.env }
         // Strip inherited platform/endpoint overrides so untrusted shell vars cannot
         // redirect lody-app-server away from Electron's logged-in target.
         for (const key of [
@@ -333,20 +351,28 @@ export class AppServerRuntime {
         if (!spawnEnv.LODY_PLATFORM) {
           spawnEnv.LODY_PLATFORM = this.checkLocalPlatform() ? 'local' : 'cloud'
         }
+        const args = [
+          'serve',
+          '--host-secret-stdin',
+          '--defer-agent-subsystem',
+          ...(dataDir ? ['--data-dir', dataDir] : [])
+        ]
+        onOutput?.({ runId, stream: 'meta', chunk: `$ ${binaryPath} ${args.join(' ')}\n` })
         const handle = startProcessLegacy({
           command: binaryPath,
-          args: [
-            'serve',
-            '--host-secret-stdin',
-            '--defer-agent-subsystem',
-            ...(dataDir ? ['--data-dir', dataDir] : [])
-          ],
+          args,
           options: {
             env: spawnEnv,
-            stdio: ['pipe', 'ignore', 'ignore'],
+            stdio: ['pipe', 'pipe', 'pipe'],
             windowsHide: true
           },
           processGroup: true
+        })
+        handle.child.stdout?.on('data', (chunk) => {
+          onOutput?.({ runId, stream: 'stdout', chunk: String(chunk) })
+        })
+        handle.child.stderr?.on('data', (chunk) => {
+          onOutput?.({ runId, stream: 'stderr', chunk: String(chunk) })
         })
         const spawnedHandle: SpawnedAppServerHandle = {
           hostSecret,
@@ -358,6 +384,11 @@ export class AppServerRuntime {
           }
         }
         handle.child.once('exit', (code, signal) => {
+          onOutput?.({
+            runId,
+            stream: 'meta',
+            chunk: `[app-server exited code=${code ?? 'null'} signal=${signal ?? 'null'}]\n`
+          })
           if (this.spawnedServer !== spawnedHandle || !this.active) return
           this.markAgentSubsystemOffline(`app_server_exited:${signal ?? code ?? 'unknown'}`)
         })
@@ -730,7 +761,11 @@ export class AppServerRuntime {
       }
       let spawned: SpawnedAppServerHandle
       try {
-        spawned = await this.spawnAppServer({ binaryPath, dataDir: discovery.dataDir })
+        spawned = await this.spawnAppServer({
+          binaryPath,
+          dataDir: discovery.dataDir,
+          onOutput: (event) => this.recordOutput(event)
+        })
       } catch (err) {
         this.logWarn('[app-server-runtime] failed to spawn lody-app-server', err)
         return false
@@ -813,7 +848,11 @@ export class AppServerRuntime {
 
                 let spawned: SpawnedAppServerHandle
                 try {
-                  spawned = await this.spawnAppServer({ binaryPath, dataDir: discovery.dataDir })
+                  spawned = await this.spawnAppServer({
+                    binaryPath,
+                    dataDir: discovery.dataDir,
+                    onOutput: (event) => this.recordOutput(event)
+                  })
                 } catch (err) {
                   this.logWarn('[app-server-runtime] failed to spawn new lody-app-server', err)
                   return false
@@ -1031,6 +1070,7 @@ export class AppServerRuntime {
         pid,
         updatedAtMs: this.agentSubsystemUpdatedAtMs,
         issues: [],
+        ...(this.agentSubsystemE2eeState ? { e2ee: this.agentSubsystemE2eeState } : {}),
         ...(this.serverInstanceId
           ? {
               supervisor: {
@@ -1084,6 +1124,15 @@ export class AppServerRuntime {
         const nextConnectedWorkspaces = Array.isArray(status.connectedWorkspaces)
           ? status.connectedWorkspaces
           : this.agentSubsystemConnectedWorkspaces
+        const probedState = this.probeDaemonState
+          ? await this.probeDaemonState().catch(() => null)
+          : null
+        const nextE2ee = probedState
+          ? typeof (probedState as Record<string, unknown>).e2ee === 'object' &&
+            (probedState as Record<string, unknown>).e2ee !== null
+            ? ((probedState as Record<string, unknown>).e2ee as Record<string, unknown>)
+            : undefined
+          : this.agentSubsystemE2eeState
         const changed =
           this.agentSubsystemPhase !== 'running' ||
           this.agentSubsystemCloudSyncActive !== nextCloudActive ||
@@ -1091,11 +1140,13 @@ export class AppServerRuntime {
           this.agentSubsystemMachineId !== nextMachineId ||
           JSON.stringify(this.agentSubsystemConnectedWorkspaces) !==
             JSON.stringify(nextConnectedWorkspaces) ||
+          JSON.stringify(this.agentSubsystemE2eeState) !== JSON.stringify(nextE2ee) ||
           this.agentSubsystemMessage !== undefined
         this.daemonPid = nextPid
         this.agentSubsystemMachineId = nextMachineId
         this.agentSubsystemCloudSyncActive = nextCloudActive
         this.agentSubsystemConnectedWorkspaces = nextConnectedWorkspaces
+        this.agentSubsystemE2eeState = nextE2ee
         this.agentSubsystemPhase = 'running'
         this.agentSubsystemMessage = undefined
         if (changed) {
@@ -1107,6 +1158,7 @@ export class AppServerRuntime {
         this.agentSubsystemMachineId = null
         this.agentSubsystemCloudSyncActive = false
         this.agentSubsystemConnectedWorkspaces = undefined
+        this.agentSubsystemE2eeState = undefined
         this.agentSubsystemPhase = 'stopped'
         this.agentSubsystemMessage = undefined
         this.agentSubsystemUpdatedAtMs = Date.now()
@@ -1114,6 +1166,65 @@ export class AppServerRuntime {
       }
     } catch {
       // Keep the existing reported state if the on-demand query fails.
+    }
+  }
+
+  private recordOutput(event: CliOutputEvent): void {
+    this.outputBuffer.push(event)
+    if (this.outputBuffer.length > 2000) {
+      this.outputBuffer.splice(0, this.outputBuffer.length - 2000)
+    }
+  }
+
+  getOutputBacklog(): CliOutputEvent[] {
+    return this.outputBuffer.slice()
+  }
+
+  getIncompatibleE2eeWorkspaces(options: {
+    readonly localAgentEnabled: boolean
+    readonly preventSleepEnabled: boolean
+  }): IncompatibleE2eeWorkspace[] {
+    return extractIncompatibleE2eeWorkspaces(this.getAgentSubsystemCliState(options))
+  }
+
+  async resetIncompatibleLocalE2ee(input: {
+    readonly accountId: string
+    readonly workspaceId: string
+    readonly resetId: string
+    readonly localAgentEnabled: boolean
+    readonly preventSleepEnabled: boolean
+    readonly fallbackReset?: (message: LocalE2eeResetRequest) => Promise<unknown>
+    readonly fallbackMachineId?: () => Promise<string | null>
+  }): Promise<{
+    ok: true
+    workspaceId: string
+    resetId: string
+    incompatibleWorkspaces: IncompatibleE2eeWorkspace[]
+  }> {
+    await this.refreshAgentSubsystemStatus()
+    const machineId = this.agentSubsystemMachineId ?? (await input.fallbackMachineId?.()) ?? null
+    if (!machineId) {
+      throw new Error('e2ee_local_agent_unavailable')
+    }
+    const resetFn = this.resetDaemonE2eeIdentity ?? input.fallbackReset
+    if (!resetFn) {
+      throw new Error('e2ee_local_agent_unavailable')
+    }
+    await resetFn({
+      accountId: input.accountId,
+      machineId,
+      workspaceId: input.workspaceId,
+      resetId: input.resetId
+    })
+    await this.refreshAgentSubsystemStatus()
+    return {
+      ok: true as const,
+      workspaceId: input.workspaceId,
+      resetId: input.resetId,
+      incompatibleWorkspaces: this.getIncompatibleE2eeWorkspaces({
+        localAgentEnabled: input.localAgentEnabled,
+        preventSleepEnabled: input.preventSleepEnabled
+      })
     }
   }
 

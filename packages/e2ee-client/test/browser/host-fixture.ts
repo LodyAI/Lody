@@ -2850,14 +2850,16 @@ export async function runtimeInvoke(action: string) {
         value = await runtime.approveMemberJoin!(
           offer.workspaceId,
           memberRelay.item!.requestId,
-          'explicit'
+          'explicit',
+          memberRelay.item!.keyPackageHex
         );
         break;
       case 'memberAutomatic':
         value = await runtime.approveMemberJoin!(
           offer.workspaceId,
           memberRelay.item!.requestId,
-          'automatic'
+          'automatic',
+          memberRelay.item!.keyPackageHex
         );
         break;
       case 'memberEmailInvite':
