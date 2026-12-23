@@ -2,7 +2,9 @@
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 const URI_COMPONENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -64,6 +66,77 @@ pub trait ClockPort: Send + Sync {
     fn now_epoch_ms(&self) -> EpochMs;
     fn now_monotonic_ms(&self) -> MonotonicMs;
     fn now_iso_utc(&self) -> String;
+
+    /// Uncalibrated local wall-clock epoch milliseconds, used by server-clock calibration
+    /// so midpoint samples measure true local drift rather than feeding back prior offsets.
+    fn now_raw_epoch_ms(&self) -> u64 {
+        self.now_epoch_ms().as_u64()
+    }
+}
+
+/// Wall-clock discontinuity threshold matching TS `packages/shared/src/time-sync.ts`.
+pub const SERVER_CLOCK_DISCONTINUITY_MS: i64 = 1_000;
+
+/// Process-wide or isolated server-clock offset calibration (`server_time - local_time`).
+///
+/// Uses round-trip midpoint estimation and rejects samples where the host wall clock
+/// jumped by more than [`SERVER_CLOCK_DISCONTINUITY_MS`] during the request, preserving
+/// the previous calibration.
+#[derive(Debug, Default)]
+pub struct ServerClockCalibration {
+    offset_ms: AtomicI64,
+    synced: AtomicBool,
+}
+
+impl ServerClockCalibration {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the process-wide calibration shared by default [`SystemClock`] instances.
+    pub fn global() -> Arc<Self> {
+        static GLOBAL: OnceLock<Arc<ServerClockCalibration>> = OnceLock::new();
+        Arc::clone(GLOBAL.get_or_init(|| Arc::new(ServerClockCalibration::new())))
+    }
+
+    /// Applies one round-trip server-time sample. Returns the updated offset in milliseconds,
+    /// or `Err` if a local wall-clock jump invalidated the midpoint (leaving prior state intact).
+    pub fn apply_sample(
+        &self,
+        local_before_ms: u64,
+        local_after_ms: u64,
+        elapsed_mono_ms: u64,
+        server_time_ms: u64,
+    ) -> Result<i64, String> {
+        let wall_delta = (local_after_ms as i128) - (local_before_ms as i128);
+        let drift = (wall_delta - (elapsed_mono_ms as i128)).abs();
+        if drift > i128::from(SERVER_CLOCK_DISCONTINUITY_MS) {
+            return Err("System clock changed during time synchronization".to_string());
+        }
+        let local_mid = (i128::from(local_before_ms) + i128::from(local_after_ms)) / 2;
+        let offset = (i128::from(server_time_ms) - local_mid)
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+        self.offset_ms.store(offset, Ordering::SeqCst);
+        self.synced.store(true, Ordering::SeqCst);
+        Ok(offset)
+    }
+
+    pub fn offset_ms(&self) -> i64 {
+        self.offset_ms.load(Ordering::SeqCst)
+    }
+
+    pub fn is_synced(&self) -> bool {
+        self.synced.load(Ordering::SeqCst)
+    }
+
+    pub fn adjust_epoch_ms(&self, raw_epoch_ms: u64) -> u64 {
+        let offset = self.offset_ms.load(Ordering::SeqCst);
+        if offset >= 0 {
+            raw_epoch_ms.saturating_add(offset as u64)
+        } else {
+            raw_epoch_ms.saturating_sub(offset.unsigned_abs())
+        }
+    }
 }
 
 pub trait IdGeneratorPort: Send + Sync {

@@ -147,8 +147,8 @@ pub use data_plane::{
     validate_schedule_rule, validate_schedule_title,
 };
 pub use effects::{
-    ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SequentialIdGenerator, VirtualClock,
-    encode_uri_component,
+    ClockPort, EpochMs, IdGeneratorPort, MonotonicMs, SERVER_CLOCK_DISCONTINUITY_MS,
+    SequentialIdGenerator, ServerClockCalibration, VirtualClock, encode_uri_component,
 };
 pub use error::{ErrorCode, ErrorDisposition, PortError, PortErrorKind, PortResult};
 pub use error_map::ErrorClass;
