@@ -891,6 +891,55 @@ export const DesktopScrollToLatestWaiting: Story = {
   },
 };
 
+const shortConversationItems: ChatStreamItem[] = [
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 0,
+    message: {
+      id: 'short-user-1',
+      role: 'user',
+      timestamp: '2026-09-19T00:00:00Z',
+      items: [{ type: 'text', text: 'Summarize the latest lint check result.' }],
+    },
+  },
+  {
+    type: 'message',
+    sessionId,
+    turnIndex: 1,
+    message: {
+      id: 'short-assistant-1',
+      role: 'assistant',
+      timestamp: '2026-09-19T00:00:02Z',
+      endedAt: Date.parse('2026-09-19T00:00:05Z'),
+      read: true,
+      finished: true,
+      items: [
+        {
+          type: 'text',
+          text: 'All checks passed cleanly with zero warnings across `@lody/components`.',
+        },
+      ],
+    },
+  },
+];
+
+export const ShortConversationNoScrollFab: Story = {
+  args: { sessionId, items: shortConversationItems, renderMessageRow },
+  render: () => (
+    <div {...stylex.props(storyLayout.frame2)}>
+      <SessionChatStreamView
+        items={shortConversationItems}
+        sessionId={sessionId}
+        xstyle={alignmentSceneStyles.fill}
+        renderMessageRow={renderMessageRow}
+        lastAssistantMessageId="short-assistant-1"
+        lastCompletedAssistantMessageId="short-assistant-1"
+      />
+    </div>
+  ),
+};
+
 export const DesktopFinishedTurn: Story = {
   args: { sessionId, items: finishedItems, renderMessageRow },
   globals: { theme: 'dark' },
