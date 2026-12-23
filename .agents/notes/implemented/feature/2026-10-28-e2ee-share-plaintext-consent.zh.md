@@ -23,4 +23,4 @@ Translation: current
 
 [发布 hook 测试](../../../../packages/components/tests/use-session-share-management.test.tsx)挂载生产管理器，覆盖中英文文案、确认前及取消后零读取、零变更、零上传，并在确认后解码真实 HTTP 对象上传字节。服务端选择范围变化的回归使用真实读取和上传代码；确认或异步发布期间记录、来源变化会在下一个发布边界前停止，并要求重新确认。撤销后重新分享的回归接受本次精确的新建结果，并拒绝其他记录 ID、版本及来源映射。[源适配器测试](../../../../packages/components/tests/session-share-publisher.test.ts)以两种工作区模式运行真实压缩打包路径。[MCP 卡片测试](../../../../packages/components/tests/session-share-request-cards.test.tsx)覆盖批准及取消的生产装配。[本地导出测试](../../../../packages/components/tests/plaintext-copy.test.tsx)覆盖在加密工作区一步完成图片和 Markdown 复制，以及账号、工作区或所选内容变化后拒绝输出。这些合成测试证明客户端顺序与内容行为，不代表线上后端或已安装设备验收。
 
-实现: [PR #2022](https://github.com/LodyAI/Lody/pull/2022).
+实现: [PR #2022](https://github.com/LodyAI/Lody/pull/2022)。本地导出不再确认: [PR #5061](https://github.com/LodyAI/Lody/pull/5061)。
