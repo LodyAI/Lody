@@ -25,6 +25,8 @@ pub(super) enum UpdateKind {
         id: String,
         markdown: Option<String>,
     },
+    /// An image, file or subagent run that history cannot keep.
+    Unkept,
     /// Adds nothing itself, but may carry metadata and ends a run of user text.
     Other,
 }
@@ -158,14 +160,18 @@ pub(super) fn chunk(speaker: &Speaker, block: &Value) -> UpdateKind {
             thought: true,
             text: text.to_owned(),
         },
-        (Speaker::Agent | Speaker::Thought, None) => UpdateKind::Other,
+        (Speaker::Agent | Speaker::Thought, None) => UpdateKind::Unkept,
     }
 }
 
 pub(super) fn read_v1(params: &Value) -> Option<ReplayUpdate> {
     let update = &params["update"];
     let list = |key: &str, read: fn(&Value) -> Option<Value>| -> Option<Vec<Value>> {
-        Some(update[key].as_array()?.iter().filter_map(read).collect())
+        match update.get(key)? {
+            Value::Array(items) => Some(items.iter().filter_map(read).collect()),
+            // In a new call anything else counts as an empty list.
+            _ => (update["sessionUpdate"] == "tool_call").then(Vec::new),
+        }
     };
     let kind = match update["sessionUpdate"].as_str()? {
         "user_message_chunk" => chunk(&Speaker::User, &content_block(&update["content"])?),

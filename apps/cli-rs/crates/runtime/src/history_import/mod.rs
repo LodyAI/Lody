@@ -47,6 +47,8 @@ pub struct ImportedReplay {
     /// One per turn; a later import compares them to find what changed.
     pub turn_hashes: Vec<String>,
     pub replay_digest: String,
+    /// Some update left nothing in `turns`, such as an image in a prompt.
+    pub incomplete: bool,
     /// Model, mode and options the conversation used, when the agent reopened it.
     pub runtime_config: Option<Value>,
 }
@@ -71,7 +73,7 @@ pub fn materialize_replay(
         }
     };
     let id_prefix = format!("{}:{acp_session_id}", provider.key());
-    let mut turns = convert::convert(
+    let (mut turns, incomplete) = convert::convert(
         updates,
         &convert::Conversion {
             cli_type: &provider.cli_type,
@@ -90,6 +92,7 @@ pub fn materialize_replay(
         turns,
         replay_digest: hash::hash_text(&turn_hashes.join("\n")),
         turn_hashes,
+        incomplete,
         runtime_config: replay
             .config_options
             .as_deref()
@@ -109,9 +112,10 @@ fn runtime_config(acp_session_id: &str, options: &[Value]) -> Value {
             Some("boolean") => value.is_boolean(),
             _ => false,
         };
-        let Some(id) = id.as_str().filter(|id| {
-            selected && *id != "agent" && !is_sensitive_acp_config_option_id(id)
-        }) else {
+        let Some(id) = id
+            .as_str()
+            .filter(|id| selected && *id != "agent" && !is_sensitive_acp_config_option_id(id))
+        else {
             continue;
         };
         values.insert(id.to_owned(), value.clone());

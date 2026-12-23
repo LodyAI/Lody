@@ -68,7 +68,7 @@ impl HistoryConnection {
                         == Some("replay_complete")
                     {
                         // The reader may already have stopped waiting; that is fine.
-                        drop(complete_tx.send(()));
+                        complete_tx.send(()).ok();
                     }
                     received.lock().push(params);
                 })),
@@ -216,11 +216,10 @@ pub(crate) fn read_session(
         open["replayFrom"] = json!({ "type": "start" });
         let response = connection.call("session/resume", open)?;
         // A timeout means the agent sent everything before answering.
-        drop(
-            connection
-                .replay_complete
-                .recv_timeout(REPLAY_COMPLETE_GRACE),
-        );
+        connection
+            .replay_complete
+            .recv_timeout(REPLAY_COMPLETE_GRACE)
+            .ok();
         // The process is stopped next, so a refused close loses nothing.
         drop(connection.call("session/close", json!({ "sessionId": session_id })));
         Some(response)

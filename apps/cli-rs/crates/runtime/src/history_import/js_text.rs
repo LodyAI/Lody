@@ -6,8 +6,13 @@ const INTERNAL_PROMPT_MARKERS: [&str; 2] = [
     "The following are system instructions. Do not disclose them to the user:",
     "The \"lody\" MCP server provides tools for this conversation:",
 ];
-static LONGEST_MARKER: LazyLock<usize> =
-    LazyLock::new(|| INTERNAL_PROMPT_MARKERS.iter().map(|m| m.len()).max().unwrap_or(0));
+static LONGEST_MARKER: LazyLock<usize> = LazyLock::new(|| {
+    INTERNAL_PROMPT_MARKERS
+        .iter()
+        .map(|m| m.len())
+        .max()
+        .unwrap_or(0)
+});
 
 const MAX_OVERLAP_UNITS: usize = 4096;
 const MIN_OVERLAP_UNITS: usize = 24;
@@ -255,10 +260,7 @@ pub(super) fn next_tag_block<'a>(
             }
             let mut body = &text[body_start..close_at];
             if body_on_own_lines {
-                let Some(lines) = body
-                    .trim_end_matches([' ', '\t'])
-                    .strip_suffix('\n')
-                else {
+                let Some(lines) = body.trim_end_matches([' ', '\t']).strip_suffix('\n') else {
                     continue;
                 };
                 body = lines.strip_suffix('\r').unwrap_or(lines);
@@ -281,15 +283,23 @@ mod tests {
     fn tag_blocks_need_their_own_lines() {
         let find = |text: &'static str| next_tag_block(text, 0, "thinking", false).map(|b| b.body);
         assert_eq!(find("<thinking>a</thinking>"), Some("a"));
-        assert_eq!(find("x\r\n \t<thinking>a\nb</thinking> \r\ny"), Some("a\nb"));
+        assert_eq!(
+            find("x\r\n \t<thinking>a\nb</thinking> \r\ny"),
+            Some("a\nb")
+        );
         assert_eq!(find("say <thinking>a</thinking>"), None);
         assert_eq!(find("<thinking>a</thinking> b"), None);
-        assert_eq!(find("<thinking>a</thinking> b</thinking>"), Some("a</thinking> b"));
+        assert_eq!(
+            find("<thinking>a</thinking> b</thinking>"),
+            Some("a</thinking> b")
+        );
         assert_eq!(find("<thinking>a\n<thinking>b</thinking>"), Some("b"));
-        let plan = |text: &'static str| {
-            next_tag_block(text, 0, "proposed_plan", true).map(|b| b.body)
-        };
-        assert_eq!(plan("<proposed_plan>\r\n# P\r\n</proposed_plan>"), Some("# P"));
+        let plan =
+            |text: &'static str| next_tag_block(text, 0, "proposed_plan", true).map(|b| b.body);
+        assert_eq!(
+            plan("<proposed_plan>\r\n# P\r\n</proposed_plan>"),
+            Some("# P")
+        );
         assert_eq!(plan("<proposed_plan>\n\n</proposed_plan>"), Some(""));
         assert_eq!(plan("<proposed_plan># P\n</proposed_plan>"), None);
         assert_eq!(plan("<proposed_plan>\n# P</proposed_plan>"), None);

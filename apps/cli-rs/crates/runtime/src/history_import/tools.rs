@@ -214,7 +214,11 @@ fn output_block(output: &str) -> Value {
 
 /// Execute tools often resend their whole output as fenced text; the last one is the output.
 fn adopt_fenced_output(blocks: &mut Vec<Value>) {
-    let fenced = |block: &Value| text_of(block).and_then(single_fenced_body).map(str::to_owned);
+    let fenced = |block: &Value| {
+        text_of(block)
+            .and_then(single_fenced_body)
+            .map(str::to_owned)
+    };
     let Some(latest) = blocks
         .iter()
         .rev()
@@ -319,7 +323,11 @@ fn command_of(kind: Option<&str>, raw_input: &Value, content: &[Value]) -> Optio
         let searches = kind == Some("search") || (kind.is_none() && !input.contains_key("command"));
         if let Some(pattern) = pattern.filter(|_| searches) {
             let path = raw_input["path"].as_str().filter(|path| !path.is_empty());
-            return Some(command_block(pattern, Some(path.into_iter().collect()), None));
+            return Some(command_block(
+                pattern,
+                Some(path.into_iter().collect()),
+                None,
+            ));
         }
     }
     // Some agents stream the command as a JSON text block instead.
@@ -423,10 +431,7 @@ fn claude_output(meta: &Value) -> Option<Vec<Value>> {
                 .find(|part| is(part, "text") && part["text"].is_string())?["text"]
                 .as_str()
                 .filter(|text| !text.is_empty())?;
-            Some(
-                legacy_claude_output(text)
-                    .unwrap_or_else(|| output_of(text, None, Some(false))),
-            )
+            Some(legacy_claude_output(text).unwrap_or_else(|| output_of(text, None, Some(false))))
         }
         _ => None,
     }
@@ -486,8 +491,7 @@ fn locations_of(update: &ToolUpdate) -> Option<Vec<Value>> {
                 found.push(path);
             }
         }
-        (!found.is_empty())
-            .then(|| found.iter().map(|path| json!({ "path": path })).collect())
+        (!found.is_empty()).then(|| found.iter().map(|path| json!({ "path": path })).collect())
     };
     unique(&mut diffs.into_iter()).or_else(|| unique(&mut inputs.into_iter()))
 }
@@ -567,14 +571,20 @@ fn tool_item(update: &ToolUpdate, previous: Option<&Value>) -> Map<String, Value
     };
     set("type", Some(json!("tool_call")));
     set("toolCallId", Some(json!(update.id)));
-    set("title", update.title.as_deref().map(|t| json!(cut_command(t))));
+    set(
+        "title",
+        update.title.as_deref().map(|t| json!(cut_command(t))),
+    );
     set("toolName", name.map(|name| json!(name)));
     set("kind", kind.map(|kind| json!(kind)));
     let status = update.status.as_deref().or_else(|| previous_text("status"));
     set("status", Some(json!(status.unwrap_or("pending"))));
     set("content", (!content.is_empty()).then(|| json!(content)));
     set("locations", locations_of(update).map(Value::Array));
-    set("activityKind", activity_kind(&update.meta).map(|kind| json!(kind)));
+    set(
+        "activityKind",
+        activity_kind(&update.meta).map(|kind| json!(kind)),
+    );
     let input = &update.raw_input;
     if name.is_some_and(|name| SCHEDULING_TOOLS.contains(&name)) {
         set("rawInput", input.is_object().then(|| bound_json(input)));

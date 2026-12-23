@@ -97,7 +97,11 @@ fn stored_block(block: &Value) -> Option<Value> {
         fields.retain(|key, value| key == "size" || !value.is_null());
     }
     if let Some(resource) = block.get_mut("resource").and_then(Value::as_object_mut) {
-        let kind = if resource.contains_key("text") { "text" } else { "blob" };
+        let kind = if resource.contains_key("text") {
+            "text"
+        } else {
+            "blob"
+        };
         resource.insert("kind".to_owned(), json!(kind));
         if let Some(meta) = resource.remove("_meta").filter(Value::is_object) {
             resource.insert("meta".to_owned(), meta);
@@ -107,7 +111,13 @@ fn stored_block(block: &Value) -> Option<Value> {
 }
 
 fn stored_blocks(content: &Value) -> Option<Vec<Value>> {
-    Some(content.as_array()?.iter().filter_map(stored_block).collect())
+    Some(
+        content
+            .as_array()?
+            .iter()
+            .filter_map(stored_block)
+            .collect(),
+    )
 }
 
 fn has_embedded_blob(block: &Value) -> bool {
@@ -116,9 +126,15 @@ fn has_embedded_blob(block: &Value) -> bool {
 
 fn tool_block(block: &Value) -> Option<Value> {
     match block["type"].as_str()? {
-        "content" => Some(json!({ "type": "content", "content": stored_block(&block["content"])? })),
-        "diff" => block["changes"].as_array().map(|_| json!({ "type": "diff" })),
-        "terminal" => Some(json!({ "type": "terminal", "terminalId": string(&block["terminalId"])? })),
+        "content" => {
+            Some(json!({ "type": "content", "content": stored_block(&block["content"])? }))
+        }
+        "diff" => block["changes"]
+            .as_array()
+            .map(|_| json!({ "type": "diff" })),
+        "terminal" => {
+            Some(json!({ "type": "terminal", "terminalId": string(&block["terminalId"])? }))
+        }
         _ => None,
     }
 }
@@ -228,13 +244,17 @@ impl V2Reader {
         {
             self.children.insert(child);
         }
-        if from_child {
-            return Vec::new();
-        }
         let with_no_meta = |kind| ReplayUpdate {
             kind,
             meta: Value::Null,
         };
+        if from_child {
+            let output = kind.starts_with("agent_") || kind.starts_with("tool_call");
+            return output
+                .then(|| with_no_meta(UpdateKind::Unkept))
+                .into_iter()
+                .collect();
+        }
         match kind {
             "user_message" | "agent_message" | "agent_thought" => self.whole_message(kind, update),
             "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk" => {
@@ -282,10 +302,10 @@ impl V2Reader {
                 kind: UpdateKind::Other,
                 meta: update["_meta"].clone(),
             }],
-            "available_commands_update"
-            | "config_option_update"
-            | "usage_update"
-            | "subagent_update" => vec![with_no_meta(UpdateKind::Other)],
+            "available_commands_update" | "config_option_update" | "usage_update" => {
+                vec![with_no_meta(UpdateKind::Other)]
+            }
+            "subagent_update" => vec![with_no_meta(UpdateKind::Unkept)],
             _ => Vec::new(),
         }
     }
@@ -361,7 +381,9 @@ impl V2Reader {
         let word = |known: &'static [&str], unstored: &'static [&str], fallback: &'static str| {
             move |value: &Value| {
                 let known = one_of(value, known).or_else(|| one_of(value, unstored));
-                value.as_str().map(|_| known.unwrap_or_else(|| fallback.into()))
+                value
+                    .as_str()
+                    .map(|_| known.unwrap_or_else(|| fallback.into()))
             }
         };
         patch(&mut tool.title, update.get("title"), string);
@@ -460,7 +482,14 @@ impl V2Reader {
         let tool = ToolUpdate {
             id: format!("compaction:{id}"),
             title: first.then(|| "Context compaction".to_owned()),
-            status: Some(if status == "cancelled" { "failed" } else { status }.to_owned()),
+            status: Some(
+                if status == "cancelled" {
+                    "failed"
+                } else {
+                    status
+                }
+                .to_owned(),
+            ),
             content: (!summary.is_empty()).then_some(summary),
             meta: meta.clone(),
             ..ToolUpdate::default()
@@ -481,7 +510,9 @@ impl Message {
         };
         blocks
             .iter()
-            .filter(|block| block["type"] != "skill" && !has_embedded_blob(block))
+            .filter(|block| block["type"] != "skill")
+            // TypeScript cannot store an embedded file and stops reading the message there.
+            .take_while(|block| !has_embedded_blob(block))
             .map(|block| ReplayUpdate {
                 kind: chunk(&speaker, block),
                 meta: Value::Object(self.meta.clone()),
@@ -494,7 +525,9 @@ impl Tool {
     fn emit(self, id: String, first: bool) -> Option<ReplayUpdate> {
         let content = projected_content(&self);
         let unstored = |value: &Option<String>, unstored: &[&str]| {
-            value.as_deref().is_some_and(|value| unstored.contains(&value))
+            value
+                .as_deref()
+                .is_some_and(|value| unstored.contains(&value))
         };
         if unstored(&self.kind, &UNSTORED_KINDS)
             || unstored(&self.status, &UNSTORED_STATUSES)

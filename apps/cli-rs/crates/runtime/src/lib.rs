@@ -18,6 +18,7 @@ mod delivery_runner_tests;
 pub mod e2ee_gateway;
 mod finalize_runner;
 pub mod github_poller;
+pub mod history_import;
 mod invocation_context;
 mod kernel_action_exec;
 pub mod lock;

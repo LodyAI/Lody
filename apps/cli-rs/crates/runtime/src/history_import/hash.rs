@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
 /// Version of [`turn_hash`]. Data without a stored version was hashed by the older form.
-pub(crate) const HASH_VERSION: u64 = 2;
+pub const HASH_VERSION: u64 = 2;
 
 /// Fields that differ between imports of one transcript, or that sealing a turn removes.
 const VOLATILE_KEYS: [&str; 17] = [
@@ -27,11 +27,11 @@ const VOLATILE_KEYS: [&str; 17] = [
     "endedAtEpochSeconds",
 ];
 
-pub(crate) fn hash_text(text: &str) -> String {
+pub(super) fn hash_text(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
-pub(crate) fn turn_hash(turn: &Value) -> String {
+pub(super) fn turn_hash(turn: &Value) -> String {
     let items: Vec<Value> = turn["items"]
         .as_array()
         .into_iter()

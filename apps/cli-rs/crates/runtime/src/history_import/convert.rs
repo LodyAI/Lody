@@ -32,8 +32,8 @@ struct Converter<'a> {
     tasks: HashMap<String, usize>,
 }
 
-/// Returns history turns without their final ids.
-pub(super) fn convert(updates: Vec<ReplayUpdate>, options: &Conversion<'_>) -> Vec<Value> {
+/// Returns history turns without their final ids, and whether some update left no trace in them.
+pub(super) fn convert(updates: Vec<ReplayUpdate>, options: &Conversion<'_>) -> (Vec<Value>, bool) {
     let mut converter = Converter {
         options,
         turns: Vec::new(),
@@ -41,24 +41,30 @@ pub(super) fn convert(updates: Vec<ReplayUpdate>, options: &Conversion<'_>) -> V
         tasks: HashMap::new(),
     };
     let mut continues_user_message = false;
+    let mut dropped = false;
     for update in updates {
         continues_user_message = match update.kind {
             UpdateKind::UserText(text) => {
                 converter.user_text(text, continues_user_message);
                 true
             }
-            UpdateKind::UserOther => false,
+            UpdateKind::UserOther => {
+                dropped = true;
+                false
+            }
             kind => {
-                converter.agent_update(kind, &update.meta);
+                let informational = matches!(kind, UpdateKind::Other);
+                let changed = converter.agent_update(kind, &update.meta);
+                dropped |= !changed && !informational;
                 false
             }
         };
     }
-    converter
-        .turns
-        .into_iter()
-        .map(|turn| turn.into_value(options))
-        .collect()
+    let turns = converter.turns.into_iter();
+    (
+        turns.map(|turn| turn.into_value(options)).collect(),
+        dropped,
+    )
 }
 
 impl Turn {
@@ -131,9 +137,7 @@ fn same_plan(a: &[Value], b: &[Value]) -> bool {
 
 impl Converter<'_> {
     fn user_text(&mut self, text: String, continues: bool) {
-        if continues
-            && let Some(turn) = self.turns.last_mut().filter(|turn| turn.is_user)
-        {
+        if continues && let Some(turn) = self.turns.last_mut().filter(|turn| turn.is_user) {
             append_text(&mut turn.items[0], &text);
             return;
         }
@@ -158,7 +162,8 @@ impl Converter<'_> {
         self.turns.len() - 1
     }
 
-    fn agent_update(&mut self, kind: UpdateKind, meta: &Value) {
+    /// Returns whether history changed.
+    fn agent_update(&mut self, kind: UpdateKind, meta: &Value) -> bool {
         let known_tool = match &kind {
             UpdateKind::Tool(tool) => self.tools.contains_key(&tool.id),
             _ => false,
@@ -168,23 +173,27 @@ impl Converter<'_> {
             && !has_other_devin_marker(meta)
             && !known_tool
         {
-            return;
+            return false;
         }
+        let turns_before = self.turns.len();
+        let mut changed = false;
         if let Some(id) = meta["lody"]["turnId"].as_str().filter(|id| !id.is_empty()) {
             let turn = self.agent_turn();
-            self.turns[turn].acp_turn_id = Some(id.to_owned());
+            let stored = &mut self.turns[turn].acp_turn_id;
+            changed = stored.as_deref() != Some(id);
+            *stored = Some(id.to_owned());
         }
-        match kind {
+        changed |= match kind {
             UpdateKind::AgentText { thought, text } => {
                 let kind = if thought { "thought" } else { "text" };
                 let phase = if thought { None } else { message_phase(meta) };
-                self.agent_text(kind, text, phase);
+                self.agent_text(kind, text, phase)
             }
             UpdateKind::Tool(tool) => {
                 let tasks = tasks_of(meta, tool.title.as_deref(), &tool.raw_input);
                 if !tasks.is_empty() {
                     tasks.into_iter().for_each(|task| self.task(task));
-                    return;
+                    return true;
                 }
                 let turn = match self.tools.get(&tool.id) {
                     Some(turn) => *turn,
@@ -198,13 +207,16 @@ impl Converter<'_> {
                     items.push(item);
                     self.tools.insert(tool.id, turn);
                 }
+                true
             }
             UpdateKind::Plan(entries) => {
                 let turn = self.agent_turn();
                 let plan = &mut self.turns[turn].plan;
-                if !plan.as_ref().is_some_and(|plan| same_plan(plan, &entries)) {
+                let same = plan.as_ref().is_some_and(|plan| same_plan(plan, &entries));
+                if !same {
                     *plan = Some(entries);
                 }
+                !same
             }
             UpdateKind::PlanDocument { id, markdown } => self.plan_document(json!({
                 "type": "proposed_plan",
@@ -213,14 +225,18 @@ impl Converter<'_> {
                 "isLatest": markdown.is_some(),
                 "markdown": markdown.map(|text| bound_tool_text(&text)).unwrap_or_default(),
             })),
-            UpdateKind::UserText(_) | UpdateKind::UserOther | UpdateKind::Other => {}
-        }
+            UpdateKind::UserText(_)
+            | UpdateKind::UserOther
+            | UpdateKind::Unkept
+            | UpdateKind::Other => false,
+        };
+        changed || self.turns.len() > turns_before
     }
 
-    fn agent_text(&mut self, kind: &str, mut text: String, phase: Option<&str>) {
+    fn agent_text(&mut self, kind: &str, mut text: String, phase: Option<&str>) -> bool {
         strip_internal_prompt(&mut text, 0);
         if text.is_empty() {
-            return;
+            return false;
         }
         let turn = self.agent_turn();
         let incoming = text_item(kind, &text, phase);
@@ -228,18 +244,19 @@ impl Converter<'_> {
         if let Some(last) = items.last_mut().filter(|last| same_run(last, &incoming)) {
             if let Some(Value::String(current)) = last.get_mut("text") {
                 let clean = current.len();
-                current.push_str(&stream_suffix(current, &text).to_owned());
+                current.push_str(stream_suffix(current, &text));
                 strip_internal_prompt(current, clean);
                 if current.is_empty() {
                     items.pop();
                 }
             }
         } else if kind == "thought" && super::js_text::js_trim(&text).is_empty() {
-            return;
+            return false;
         } else {
             items.push(incoming);
         }
         self.split_tags(turn);
+        true
     }
 
     /// Splits `<thinking>` and `<proposed_plan>` blocks once their closing tag arrived.
@@ -253,6 +270,9 @@ impl Converter<'_> {
                         && (text.contains("<thinking>") || text.contains("<proposed_plan>"))
                 })
         };
+        if !items.iter().any(has_tags) {
+            return;
+        }
         let mut split_any = false;
         let mut out = Vec::with_capacity(items.len());
         for item in items.iter() {
@@ -272,22 +292,27 @@ impl Converter<'_> {
         }
     }
 
-    fn plan_document(&mut self, plan: Value) {
+    fn plan_document(&mut self, plan: Value) -> bool {
         let turn = self.agent_turn();
         let items = &mut self.turns[turn].items;
         let stored = items
             .iter_mut()
             .find(|item| is(item, "proposed_plan") && item["turnId"] == plan["turnId"]);
         if let Some(stored) = stored {
+            let changed = *stored != plan;
             *stored = plan;
-        } else {
-            items.push(plan);
-            *items = join_adjacent_text(std::mem::take(items));
+            return changed;
         }
+        items.push(plan);
+        *items = join_adjacent_text(std::mem::take(items));
+        true
     }
 
     fn task(&mut self, task: Task) {
-        let id = task.fields["taskId"].as_str().unwrap_or_default().to_owned();
+        let id = task.fields["taskId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
         let turn = match self.tasks.get(&id) {
             Some(turn) => *turn,
             None => self.agent_turn(),
@@ -337,11 +362,7 @@ fn pieces<'a>(text: &'a str, tag: &str, body_on_own_lines: bool) -> Vec<(bool, &
 fn split_tagged_text(item: &Value, turn_id: &str) -> Vec<Value> {
     let phase = item["messagePhase"].as_str();
     let mut parts = Vec::new();
-    for (is_thought, text) in pieces(
-        item["text"].as_str().unwrap_or_default(),
-        "thinking",
-        false,
-    ) {
+    for (is_thought, text) in pieces(item["text"].as_str().unwrap_or_default(), "thinking", false) {
         if !is_thought {
             parts.extend(split_plan(text, phase, turn_id));
         } else if !text.is_empty() {

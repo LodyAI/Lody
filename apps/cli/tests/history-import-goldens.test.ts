@@ -45,12 +45,13 @@ describe('history import goldens shared with the Rust engine', () => {
       acpSessionId,
       logger,
     });
-    const { history, turnHashes, replayDigest, hashVersion } = materializeReplay({
-      provider: fixture.provider,
-      acpSessionId,
-      replayNotifications: notifications,
-      userId: 'user-1',
-    });
+    const { history, turnHashes, replayDigest, droppedNotifications, hashVersion } =
+      materializeReplay({
+        provider: fixture.provider,
+        acpSessionId,
+        replayNotifications: notifications,
+        userId: 'user-1',
+      });
     for (const item of history.flatMap((turn) => turn.items as { schedulingTimeZone?: string }[])) {
       // This machine's zone; the Rust engine leaves it out.
       delete item.schedulingTimeZone;
@@ -61,6 +62,7 @@ describe('history import goldens shared with the Rust engine', () => {
         history,
         turnHashes,
         replayDigest,
+        incomplete: droppedNotifications > 0,
         hashVersion,
       })
     );

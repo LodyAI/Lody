@@ -36,8 +36,18 @@ const LODY_TASK: &[Field] = &[
     ("parentTaskId", "parentTaskId", Kind::Text, false),
     ("parentToolCallId", "toolUseId", Kind::Text, false),
     ("modelId", "modelId", Kind::Text, false),
-    ("startedAtEpochSeconds", "startedAtEpochSeconds", Kind::Epoch, false),
-    ("endedAtEpochSeconds", "endedAtEpochSeconds", Kind::Epoch, false),
+    (
+        "startedAtEpochSeconds",
+        "startedAtEpochSeconds",
+        Kind::Epoch,
+        false,
+    ),
+    (
+        "endedAtEpochSeconds",
+        "endedAtEpochSeconds",
+        Kind::Epoch,
+        false,
+    ),
     ("summary", "summary", Kind::Text, false),
     ("error", "error", Kind::Text, false),
     ("lastToolName", "lastToolName", Kind::Text, false),
@@ -52,12 +62,27 @@ const STORED_TASK: &[Field] = &[
     ("actor", "actor", Kind::Text, false),
     ("parentTaskId", "parentTaskId", Kind::Text, false),
     ("modelId", "modelId", Kind::Text, false),
-    ("startedAtEpochSeconds", "startedAtEpochSeconds", Kind::Epoch, false),
-    ("endedAtEpochSeconds", "endedAtEpochSeconds", Kind::Epoch, false),
+    (
+        "startedAtEpochSeconds",
+        "startedAtEpochSeconds",
+        Kind::Epoch,
+        false,
+    ),
+    (
+        "endedAtEpochSeconds",
+        "endedAtEpochSeconds",
+        Kind::Epoch,
+        false,
+    ),
     (
         "event",
         "event",
-        Kind::OneOf(&["task_started", "task_progress", "task_updated", "task_notification"]),
+        Kind::OneOf(&[
+            "task_started",
+            "task_progress",
+            "task_updated",
+            "task_notification",
+        ]),
         false,
     ),
     ("toolUseId", "toolUseId", Kind::Text, false),
@@ -150,7 +175,10 @@ fn devin_task(meta: &Value) -> Option<Map<String, Value>> {
         if failed && let Some(summary) = task.get("summary").cloned() {
             task.insert("error".to_owned(), summary);
         }
-        task.insert("status".to_owned(), json!(if failed { "failed" } else { "completed" }));
+        task.insert(
+            "status".to_owned(),
+            json!(if failed { "failed" } else { "completed" }),
+        );
         task.insert("event".to_owned(), json!("task_notification"));
         task.insert("taskKind".to_owned(), json!("subagent"));
         return Some(task);
@@ -217,7 +245,9 @@ fn codex_tasks(title: Option<&str>, input: &Value) -> Option<Vec<Task>> {
         let state = states.get(id);
         let status = match state {
             None => call_status,
-            Some(state) if !matches!(state.get("message"), Some(Value::Null | Value::String(_))) => {
+            Some(state)
+                if !matches!(state.get("message"), Some(Value::Null | Value::String(_))) =>
+            {
                 return None;
             }
             Some(state) => match state["status"].as_str()? {
@@ -263,9 +293,7 @@ pub(super) fn tasks_of(meta: &Value, title: Option<&str>, raw_input: &Value) -> 
         .or_else(|| stored_task(raw_input));
     if let Some(mut fields) = single {
         if let Some(owner) = devin_owner(meta) {
-            fields
-                .entry("parentTaskId")
-                .or_insert_with(|| json!(owner));
+            fields.entry("parentTaskId").or_insert_with(|| json!(owner));
         }
         return vec![Task {
             fields,
@@ -278,10 +306,7 @@ pub(super) fn tasks_of(meta: &Value, title: Option<&str>, raw_input: &Value) -> 
 /// Later events win per field, except that a finished task never goes back to running.
 pub(super) fn merge_task(stored: &mut Map<String, Value>, incoming: Task) {
     let finished = |status: Option<&Value>| {
-        matches!(
-            status.and_then(Value::as_str),
-            Some("completed" | "failed")
-        )
+        matches!(status.and_then(Value::as_str), Some("completed" | "failed"))
     };
     let keep_end = finished(stored.get("status")) && !finished(incoming.fields.get("status"));
     let end = (stored.get("status").cloned(), stored.get("event").cloned());
