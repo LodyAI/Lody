@@ -485,6 +485,16 @@ impl ApplicationService for DaemonRuntime {
         machine_agent_config::control_machine_agent_config(self, caller, workspace_id, params)
     }
 
+    fn control_sorbet(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        crate::sorbet_rpc::control_sorbet(self, caller, workspace_id, method, params)
+    }
+
     fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
         self.deps
             .backend

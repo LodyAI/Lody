@@ -1483,7 +1483,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         .to_string();
 
     for (method, params) in [
-        ("sorbet/credentials-list", json!({})),
+        (
+            "sorbet/credentials-logout",
+            json!({ "configId": "cfg-1", "providerId": "p" }),
+        ),
         ("sorbet/providers-list", json!({ "configId": "cfg-1" })),
     ] {
         let (owner_forbid_code, _) = send_unix_http(
@@ -1518,7 +1521,10 @@ fn live_daemon_machine_rpc_status_steer_and_local_project_control_parity_and_gua
         assert_eq!(code, 200, "{method}: {body}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["ok"], false);
-        assert_eq!(v["error"], "Sorbet credentials unsupported");
+        assert_eq!(
+            v["error"], "Sorbet credentials configuration unavailable",
+            "{method}"
+        );
     }
 
     let (ac_missing_ex_code, ac_missing_ex_body) = send_unix_http(

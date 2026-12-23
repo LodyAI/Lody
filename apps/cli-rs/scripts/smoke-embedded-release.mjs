@@ -75,6 +75,7 @@ const EXPECTED_EMBEDDED_FILES = [
   'grok-acp.js',
   'deepseek-acp.js',
   'minimax-acp.js',
+  'sorbet-control.js',
   'deepseek-agent-presets/standard.yml',
   'deepseek-agent-presets/ptc.yml',
   'deepseek-agent-presets/minimal.yml',

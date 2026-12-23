@@ -27,6 +27,8 @@ Sorbet 状态目录继续归 Sorbet 所有。Lody 向 ACP 和 control 传入同�
 
 运行中的 Node Agent 把 Provider 目录保存在内存中。通过独立 Control 进程保存网关后，若不经过共享服务或重载，旧共享 service 看不到新端点。Lody 通过不创建会话的 ACP 连接，请共享 service 创建、修改或删除自定义 Provider；应答不明时不重放写入。这样同一个 service 也能看到更正或移除的端点。连接以 EOF 关闭并启用单进程清理（`singleProcessOnly`），确保在 Windows 上关闭短生命周期 `stdio-cli.js` 连接器时绝不会误杀已分离的 `acp-service.js` 守护进程或活跃会话。跨进程引用检查和写入租约仍由 Sorbet 负责。
 
+Rust daemon 沿用同样的归属。`NodeSorbetControl`（`apps/cli-rs/crates/lody-agent/src/sorbet_control.rs`）通过一次性的 Node helper [`sorbet-control-entry.ts`](../../../../apps/cli/src/sorbet-control-entry.ts) 执行相同的 control 调用，并用自己的 ACP 连接把自定义 Provider 写入交给共享 service。没有用 Rust 重写存储：格式、租约和迁移都归 Sorbet，多一个写入方可能让用户切换引擎后丢失 Provider 或密钥。代价是每次请求启动一个短暂的 Node 进程。helper 失败时只返回错误类名，两个 daemon 返回相同的固定错误文案。存储镜像在后台运行，helper 变慢不会拖慢启动；启动后才接入的工作区，会在下一次五分钟读取或变更时得到镜像。
+
 ## 验证
 
-[`apps/cli/src/lib/sorbet-credentials.test.ts`](../../../../apps/cli/src/lib/sorbet-credentials.test.ts) 验证可信的本地 Sorbet 身份校验、直接 control 调用、Provider 操作，以及成功或失败后的 handle 关闭。ACP 认证覆盖仍位于 [`apps/cli/src/agent/acp-authentication.test.ts`](../../../../apps/cli/src/agent/acp-authentication.test.ts)。[`acp-runner.test.ts`](../../../../apps/cli/src/agent/acp-runner.test.ts) 通过协商后的连接验证网关写入，也覆盖回执丢失和扩展不可用。另用随包运行时与回环网关做了隔离验证：无凭据时启动的服务无需重启，新会话就能选中刚配置的模型。未验证真实 OAuth 或模型推理。
+[`apps/cli/src/lib/sorbet-credentials.test.ts`](../../../../apps/cli/src/lib/sorbet-credentials.test.ts) 验证可信的本地 Sorbet 身份校验、直接 control 调用、Provider 操作，以及成功或失败后的 handle 关闭。ACP 认证覆盖仍位于 [`apps/cli/src/agent/acp-authentication.test.ts`](../../../../apps/cli/src/agent/acp-authentication.test.ts)。[`acp-runner.test.ts`](../../../../apps/cli/src/agent/acp-runner.test.ts) 通过协商后的连接验证网关写入，也覆盖回执丢失和扩展不可用。另用随包运行时与回环网关做了隔离验证：无凭据时启动的服务无需重启，新会话就能选中刚配置的模型。未验证真实 OAuth 或模型推理。[`10-sorbet-settings.test.mts`](../../../../apps/cli-rs/parity-e2e/10-sorbet-settings.test.mts) 可对任一 daemon 运行同一条设置流程：创建 Provider、用密钥登录、列出模型、由本地模型端点回答一轮，然后切换引擎并比较存储数据。

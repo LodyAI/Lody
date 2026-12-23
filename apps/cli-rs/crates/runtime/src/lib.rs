@@ -57,6 +57,7 @@ mod session_fork;
 mod session_goal;
 mod session_history_sink;
 pub mod sorbet_bridge;
+mod sorbet_rpc;
 mod startup_supervisors;
 pub mod system_effects;
 pub mod task_scope;
@@ -440,9 +441,6 @@ impl DaemonRuntime {
         let sink: Arc<dyn lody_agent::StoreMirrorSink> = Arc::clone(&self.store_mirror_sink) as _;
         let sub = sorbet.subscribe_store_mirror(Arc::clone(&sink)).await?;
         *self.store_mirror_sub.lock() = Some(sub);
-        if let Some(mirror) = sorbet.read_store_mirror().await? {
-            sink.on_store_mirror_changed(mirror);
-        }
         Ok(())
     }
 

@@ -346,6 +346,7 @@ pub const E2EE_REMOTE_CONTROL_PROTOCOL_VERSION: u32 = 1;
 fn encrypted_machine_protocol_capabilities() -> Value {
     let mut caps = default_machine_protocol_capabilities();
     caps["e2eeSessionEditAndResend"] = json!(1);
+    crate::sorbet_capabilities::withdraw_streams_control(&mut caps);
     caps
 }
 
@@ -358,6 +359,7 @@ fn e2ee_capabilities(
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if remote_control {
         caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        crate::sorbet_capabilities::advertise_encrypted_control(&mut caps);
     }
     if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
         caps["codeCollabV3E2eeSave"] = json!(1);
@@ -406,6 +408,10 @@ fn default_machine_protocol_capabilities() -> Value {
         "machineAgentConfig": 1,
         "sessionAgentSwitch": 1,
         "sessionTitleRegeneration": 1,
+        "sorbetCredentials": 2,
+        "sorbetProviders": 3,
+        "sorbetHostSettings": 5,
+        "sorbetRemoteRpc": 1,
     })
 }
 

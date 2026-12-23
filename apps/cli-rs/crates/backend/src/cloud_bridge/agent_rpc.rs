@@ -22,6 +22,7 @@ const METHOD: &str = "machine/agent-config";
 struct Receiver {
     offset: Option<String>,
     open: Exchanges,
+    sorbet: Arc<super::sorbet_rpc::SorbetExchanges>,
     seen: BTreeMap<String, u64>,
     wake: Arc<tokio::sync::Notify>,
     preview_slots: Arc<tokio::sync::Semaphore>,
@@ -36,6 +37,7 @@ impl Default for Receiver {
         Self {
             offset: None,
             open: BTreeMap::new(),
+            sorbet: Arc::default(),
             seen: BTreeMap::new(),
             wake: Arc::new(tokio::sync::Notify::new()),
             preview_slots: Arc::new(tokio::sync::Semaphore::new(6)),
@@ -88,6 +90,7 @@ fn response_target<'a>(req: &'a Value, ws: &str, mid: &str, now: u64) -> Option<
     let supported = matches!(
         method,
         METHOD
+            | super::sorbet_rpc::METHOD
             | "machine/preview-control"
             | "session/preview-create"
             | "session/preview-status"
@@ -460,6 +463,7 @@ impl CloudCoordinator {
         let Receiver {
             offset,
             open,
+            sorbet,
             seen,
             wake,
             preview_slots,
@@ -819,6 +823,17 @@ impl CloudCoordinator {
                         }
                     }
                     Some(status)
+                }
+                super::sorbet_rpc::METHOD => {
+                    self.start_sorbet_control(
+                        link,
+                        sorbet,
+                        safe_slots,
+                        &req["params"],
+                        response,
+                        reply,
+                    );
+                    continue;
                 }
                 m if is_safe_machine_rpc_method(m) => {
                     self.start_safe_machine_rpc(

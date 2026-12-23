@@ -12,6 +12,7 @@ pub mod quirks;
 pub mod runtime_port;
 pub mod session;
 pub mod sorbet;
+pub mod sorbet_control;
 
 pub use protocol::{ProtocolVersionCache, RpcId};
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
