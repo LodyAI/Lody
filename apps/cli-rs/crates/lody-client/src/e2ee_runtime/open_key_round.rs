@@ -376,7 +376,7 @@ impl OpenKeyRoundContext {
             {
                 continue;
             }
-            deliver_member_epoch_key(
+            if let Err(err) = deliver_member_epoch_key(
                 &self.cloud,
                 &self.workspace_id.0,
                 &custody,
@@ -389,7 +389,21 @@ impl OpenKeyRoundContext {
                     encryption_public_key: device.key_bundle.encryption_public_key(),
                 },
             )
-            .await?;
+            .await
+            {
+                if !self.is_still_open()
+                    || err.disposition.is_auth_revoked()
+                    || err.kind == lody_ports::PortErrorKind::Unauthorized
+                {
+                    return Err(err);
+                }
+                lody_telemetry::tracing::debug!(
+                    workspace_id = %self.workspace_id.0,
+                    recipient = %hex::encode(recipient_id),
+                    error = %err,
+                    "open key round delivery failed for recipient; continuing"
+                );
+            }
         }
         Ok(())
     }
@@ -605,6 +619,8 @@ mod tests {
         batch_calls: Mutex<Vec<Vec<Value>>>,
         statuses: Mutex<BTreeMap<String, String>>,
         puts: Mutex<Vec<(String, String)>>,
+        fail_put_err: Mutex<BTreeMap<String, PortError>>,
+        attempted_put_ids: Mutex<Vec<String>>,
     }
     #[async_trait]
     impl E2eeCloudRpcPort for FakeCloud {
@@ -630,6 +646,15 @@ mod tests {
                     ))
                 }
                 E2eeConvexEndpoint::E2eeMailboxPut { id, frame_hex, .. } => {
+                    let recipient = hex::decode(&frame_hex)
+                        .ok()
+                        .and_then(|bytes| envelope_routing(&bytes).ok())
+                        .map(|r| hex::encode(r.recipient_device_id))
+                        .unwrap_or_default();
+                    self.attempted_put_ids.lock().push(recipient.clone());
+                    if let Some(err) = self.fail_put_err.lock().get(&recipient).cloned() {
+                        return Err(err);
+                    }
                     self.puts.lock().push((id, frame_hex.clone()));
                     Ok(json!({ "frameHex": frame_hex }))
                 }
@@ -1086,6 +1111,130 @@ mod tests {
             "logout must cancel pending round"
         );
         assert!(cloud.puts.lock().is_empty(), "logout must send nothing");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[tokio::test]
+    async fn open_key_round_continues_after_recipient_failure_and_stops_on_auth_revoked() {
+        let (dir, engine, cloud, sim_cloud, clock, ws, genesis) =
+            make_fixture("continue-on-err", "2w8hg7s65mt3pgj9a1bnwsbcedx48w3").await;
+        engine.open_key_rounds.set_timing_for_tests(0, 10 * 60_000);
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w3", "readerOwner": "seed" }),
+            )
+            .await
+            .unwrap();
+        let (_s1, did_a) = admit_peer_device(
+            &engine,
+            &sim_cloud,
+            &ws,
+            genesis,
+            0x60,
+            DeviceKind::Personal,
+        )
+        .await;
+        let (_s2, did_b) = admit_peer_device(
+            &engine,
+            &sim_cloud,
+            &ws,
+            genesis,
+            0x70,
+            DeviceKind::Personal,
+        )
+        .await;
+        let (first_did, second_did) = if did_a < did_b {
+            (did_a, did_b)
+        } else {
+            (did_b, did_a)
+        };
+        let first_hex = hex::encode(first_did);
+        let second_hex = hex::encode(second_did);
+
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
+        engine.open_key_rounds.slots.write().clear();
+        cloud.puts.lock().clear();
+        cloud.attempted_put_ids.lock().clear();
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_close",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w3", "readerOwner": "seed" }),
+            )
+            .await
+            .unwrap();
+
+        cloud
+            .statuses
+            .lock()
+            .insert(first_hex.clone(), "NeedsEnvelope".to_string());
+        cloud
+            .statuses
+            .lock()
+            .insert(second_hex.clone(), "NeedsEnvelope".to_string());
+        cloud.fail_put_err.lock().insert(
+            first_hex.clone(),
+            PortError::new(PortErrorKind::Unavailable, "simulated recipient failure"),
+        );
+
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w3", "readerOwner": "win-1" }),
+            )
+            .await
+            .unwrap();
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
+
+        assert_eq!(
+            cloud.attempted_put_ids.lock().as_slice(),
+            &[first_hex.clone(), second_hex.clone()],
+            "round must continue to second recipient after first fails"
+        );
+        let puts = cloud.puts.lock().clone();
+        assert_eq!(puts.len(), 1, "second recipient must receive its envelope");
+        let frame = hex::decode(&puts[0].1).unwrap();
+        assert_eq!(
+            envelope_routing(&frame).unwrap().recipient_device_id,
+            second_did
+        );
+
+        // Auth-revoked error on the first recipient must stop the round immediately.
+        clock.advance_ms(11 * 60_000);
+        engine.open_key_rounds.slots.write().clear();
+        cloud.puts.lock().clear();
+        cloud.attempted_put_ids.lock().clear();
+        cloud.fail_put_err.lock().insert(
+            first_hex.clone(),
+            PortError::new(PortErrorKind::Unauthorized, "auth revoked"),
+        );
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_close",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w3", "readerOwner": "win-1" }),
+            )
+            .await
+            .unwrap();
+        engine
+            .execute_e2ee_command(
+                &ws,
+                "desktop_open",
+                json!({ "expectedAccountId": "2w8hg7s65mt3pgj9a1bnwsbcedx48w3", "readerOwner": "win-2" }),
+            )
+            .await
+            .unwrap();
+        engine.open_key_rounds.wait_idle_for_tests(&ws).await;
+
+        assert_eq!(
+            cloud.attempted_put_ids.lock().as_slice(),
+            &[first_hex],
+            "auth revocation must stop the round before later recipients"
+        );
+        assert!(cloud.puts.lock().is_empty());
         drop(std::fs::remove_dir_all(&dir));
     }
 }
