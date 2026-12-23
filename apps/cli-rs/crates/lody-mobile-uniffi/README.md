@@ -87,3 +87,18 @@ Functions:
   (the https address for cloud workspaces, else `lody://`), `html`, `markdown`,
   `label`, `lody_url`, `web_url?`. Pass the node's displayed text (mentions as titles)
   as `label_text`; pass `web_origin` and `workspace_slug` only for cloud workspaces.
+
+## Android host requirements
+
+Build the Android library with Rust 1.98 or later. Earlier Android standard
+libraries can compile the engine but report an unsupported operation when
+acquiring its exclusive directory lock.
+
+After loading the library, the Android host passes the application context
+to both static methods on `app.lody.android.runtime.rust.AndroidTls` before
+creating any client. `initialize(Context)` supplies the class loader for
+HTTP and `initializeStreams(Context)` does the same for the Streams verifier.
+These two dependencies currently use separate JNI and verifier versions.
+The host needs the matching rustls verifier Android support library and
+must preserve the JNI names when shrinking. Treat an initialization failure
+as an unavailable Rust runtime.

@@ -63,3 +63,11 @@ let_underscore_must_use = "deny"
 result_large_err = "warn"
 todo = "deny"
 unimplemented = "deny"
+
+# reqwest and loro-streams currently use different verifier globals.
+[target.'cfg(target_os = "android")'.dependencies]
+rustversion = "=1.0.23"
+jni = "=0.22.4"
+jni-streams = { package = "jni", version = "=0.21.1" }
+rustls-platform-verifier = "=0.7.1"
+streams-verifier = { package = "rustls-platform-verifier", version = "=0.6.2" }
