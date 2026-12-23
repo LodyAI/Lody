@@ -534,6 +534,56 @@ pub(crate) fn check_capacity_recovery_guard(
     capacity_retry_at_for_binding(deps, &scope.workspace_id, binding_id, model_id, now_ms)
 }
 
+/// Why an unsent `recover-capacity` receipt must not continue the session any more: the user turned
+/// recovery off, or has sent a newer message since the failed turn.
+pub(crate) fn capacity_recovery_superseded(
+    deps: &DaemonDependencies,
+    scope: &AutomationWorkspaceScope,
+    receipt: &AutomationReceiptRecord,
+) -> PortResult<Option<&'static str>> {
+    if receipt
+        .rule
+        .pointer("/handler/policy")
+        .and_then(Value::as_str)
+        != Some("recover-capacity")
+    {
+        return Ok(None);
+    }
+    let rule_id = receipt.rule.get("id").and_then(Value::as_str);
+    if !deps
+        .automation_store
+        .list_enabled_policy_rules(scope, "recover-capacity")?
+        .iter()
+        .any(|rule| rule.get("id").and_then(Value::as_str) == rule_id)
+    {
+        return Ok(Some("authorization_revoked"));
+    }
+    let (Some(session_id), Some(work_id)) = (
+        receipt.session_id.as_ref(),
+        receipt
+            .event
+            .pointer("/data/workId")
+            .and_then(Value::as_str),
+    ) else {
+        return Ok(None);
+    };
+    let Some(work) = deps.automation_store.read_capacity_work(scope, work_id)? else {
+        return Ok(None);
+    };
+    let Some(latest) = deps
+        .engine
+        .read_session_meta(&scope.workspace_id, session_id)?
+        .and_then(|meta| meta.latest_user_msg_id)
+    else {
+        return Ok(None);
+    };
+    let is_failed_turn = work.get("turnId").and_then(Value::as_str) == Some(latest.0.as_str());
+    if is_failed_turn || receipt.turn_id.as_ref() == Some(&latest) {
+        return Ok(None);
+    }
+    Ok(Some("pending_work_superseded"))
+}
+
 /// Returns the future reset deadline (`Some(ms)`) when the binding's fresh capacity
 /// snapshot reports an exhausted window (`usedPercent >= 100`) with a future `resetsAt`.
 pub(crate) fn capacity_retry_at_for_binding(

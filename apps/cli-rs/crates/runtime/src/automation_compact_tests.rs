@@ -392,6 +392,9 @@ async fn compact_idle_receipt_executes_when_idle_and_blocks_on_expired_or_change
         "rcpt-changed".to_string(),
         mk_receipt("rcpt-changed", "turn-old", 301_000),
     );
+    let mut revoked = mk_receipt("rcpt-revoked", "turn-idle", 301_000);
+    revoked.rule["id"] = json!("rule-turned-off");
+    receipts.insert("rcpt-revoked".to_string(), revoked);
     receipts.insert(
         "rcpt-ok".to_string(),
         mk_receipt("rcpt-ok", "turn-idle", 301_000),
@@ -424,6 +427,13 @@ async fn compact_idle_receipt_executes_when_idle_and_blocks_on_expired_or_change
     assert_eq!(
         changed.reason.as_deref(),
         Some("guard:maintenance_input_changed")
+    );
+
+    let revoked = store.get_receipt(&scope, "rcpt-revoked").unwrap().unwrap();
+    assert_eq!(
+        revoked.state,
+        AutomationReceiptState::Cancelled,
+        "an unfinished receipt would keep the session from being archived after merge"
     );
 
     let ok = store.get_receipt(&scope, "rcpt-ok").unwrap().unwrap();
