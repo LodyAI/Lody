@@ -1832,7 +1832,8 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
         .ensure_remote_session_synced(&h.ws.0, remote_sid)
         .expect("sync remote doc");
 
-    // 1. Remote deliveryMode="steer" succeeds with delivery="steered".
+    // 1. Remote deliveryMode="steer" without an answering steer RPC falls back to
+    // ordinary queued delivery and reports "queued" honestly (never falsely "steered").
     let mut steer_req = default_chat_req(&h, remote_sid, "Steer focus to tests");
     steer_req.operation_id = Some("op-remote-steer-1".to_string());
     steer_req.delivery_mode = Some("steer".to_string());
@@ -1842,7 +1843,7 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
             .await
             .expect("remote steer"),
     );
-    assert_eq!(steer_snap["delivery"], "steered");
+    assert_eq!(steer_snap["delivery"], "queued");
     let steered_turn_id = steer_snap["items"][0]["target"]["userTurnId"]
         .as_str()
         .unwrap()
@@ -1857,7 +1858,6 @@ async fn remote_steer_and_operation_cancel_dispatch_remotely_and_keep_e2ee_gate(
         .find(|e| e["id"].as_str() == Some(steered_turn_id.as_str()))
         .expect("steered entry reached remote hub");
     assert_eq!(steered_entry["status"], "pending");
-    assert_eq!(steered_entry["inputConfig"]["deliveryMode"], "steer");
 
     // 2. Cancel the remote operation -> remote Meta receives lastCanceledTurn!
     let cancel_snap = unwrap_json(

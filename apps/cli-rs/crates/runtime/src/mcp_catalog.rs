@@ -558,9 +558,20 @@ impl DaemonRuntime {
 
         let include_resources = q.include_resources == Some(true);
         let verbose = q.verbose == Some(true);
+        let remote_handle = if include_resources {
+            self.remote_sync_handle.read().clone()
+        } else {
+            None
+        };
         let mut items = Vec::with_capacity(page.items.len());
+        let mut remote_resource_jobs: Vec<(usize, String, bool)> = Vec::new();
         for m in page.items {
             let status = self.machine_presence_status(workspace_id, &m.id);
+            let has_disk_cap = m
+                .protocol_capabilities
+                .get("machineDiskStatus")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| v >= 1);
             let mut obj = Map::new();
             obj.insert("id".to_string(), json!(m.id));
             obj.insert("name".to_string(), json!(m.name));
@@ -584,11 +595,97 @@ impl DaemonRuntime {
                 let res = if m.id == self.deps.machine_id.0 && status != "offline" {
                     self.local_machine_resources()
                 } else {
+                    if status != "offline" && remote_handle.is_some() {
+                        remote_resource_jobs.push((items.len(), m.id.clone(), has_disk_cap));
+                    }
                     Value::String("unavailable".to_string())
                 };
                 obj.insert("resources".to_string(), res);
             }
             items.push(Value::Object(obj));
+        }
+
+        if let Some(rh) = remote_handle
+            && !remote_resource_jobs.is_empty()
+        {
+            let ws_id = workspace_id.0.clone();
+            let requester_id = requester_user_id.0.clone();
+            let mut fetched = Vec::with_capacity(remote_resource_jobs.len());
+            for chunk in remote_resource_jobs.chunks(4) {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = chunk
+                        .iter()
+                        .map(|(idx, mid, include_disk)| {
+                            let idx = *idx;
+                            let include_disk = *include_disk;
+                            let rh = Arc::clone(&rh);
+                            let ws_id = ws_id.clone();
+                            let requester_id = requester_id.clone();
+                            let mid = mid.clone();
+                            scope.spawn(move || {
+                                let params = if include_disk {
+                                    json!({ "includeDisk": true })
+                                } else {
+                                    json!({})
+                                };
+                                let rpc_input = lody_ports::RemoteMachineRpcProxyInput {
+                                    workspace_id: ws_id,
+                                    target_machine_id: mid,
+                                    method: "machine/status".to_string(),
+                                    params,
+                                    timeout_ms: 5_000,
+                                    verified_session_control: false,
+                                    requester_user_id: requester_id,
+                                };
+                                let res =
+                                    rh.proxy_remote_machine_rpc(rpc_input).ok().and_then(|v| {
+                                        let inner = v.get("result").unwrap_or(&v);
+                                        if inner.get("success").and_then(Value::as_bool)
+                                            != Some(true)
+                                        {
+                                            return None;
+                                        }
+                                        let mut out = Map::new();
+                                        if let Some(r) =
+                                            inner.get("resources").and_then(Value::as_object)
+                                        {
+                                            out.insert(
+                                                "memory".to_string(),
+                                                json!({
+                                                    "totalGB": r.get("totalMemoryGB"),
+                                                    "freeGB": r.get("freeMemoryGB"),
+                                                }),
+                                            );
+                                            if let Some(cpu) = r.get("cpuUsagePercent") {
+                                                out.insert(
+                                                    "cpuUsagePercent".to_string(),
+                                                    cpu.clone(),
+                                                );
+                                            }
+                                        }
+                                        if let Some(disk) = inner.get("disk") {
+                                            out.insert("disk".to_string(), disk.clone());
+                                        }
+                                        (!out.is_empty()).then_some(Value::Object(out))
+                                    });
+                                (idx, res)
+                            })
+                        })
+                        .collect();
+                    for handle in handles {
+                        if let Ok(pair) = handle.join() {
+                            fetched.push(pair);
+                        }
+                    }
+                });
+            }
+            for (idx, maybe_res) in fetched {
+                if let Some(res) = maybe_res
+                    && let Some(obj) = items.get_mut(idx).and_then(Value::as_object_mut)
+                {
+                    obj.insert("resources".to_string(), res);
+                }
+            }
         }
 
         let mut payload = Map::new();
