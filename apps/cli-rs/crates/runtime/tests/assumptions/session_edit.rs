@@ -463,6 +463,27 @@ fn configure_encrypted_workspace(fx: &Fixture, with_signing_key: bool) -> Encryp
     fx.hub
         .configure_workspace_e2ee(&fx.ws, genesis, [0x77u8; 32], &[])
         .expect("configure e2ee");
+    let save_res = fx
+        .hub
+        .control_machine_agents(
+            &fx.ws,
+            json!({
+                "action": "save",
+                "operationId": "22222222-2222-4222-8222-222222222222",
+                "id": "cfg-claude",
+                "expectedRevision": null,
+                "config": {
+                    "id": "cfg-claude",
+                    "machineId": MID,
+                    "name": "Claude",
+                    "cliType": "builtin",
+                    "agentType": "claude",
+                    "env": {},
+                },
+            }),
+        )
+        .expect("save cfg-claude in owner private store");
+    assert_eq!(save_res["ok"], true, "save cfg-claude: {save_res}");
     let mcp_doc = json!({
         "id": "docs-mcp",
         "name": "docs-mcp",

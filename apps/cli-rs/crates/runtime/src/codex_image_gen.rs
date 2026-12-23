@@ -1023,6 +1023,7 @@ mod tests {
             is_roost: false,
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            pending_tool_details: Default::default(),
         };
         let slot = Arc::new(Mutex::new(SessionSlot::new("sess-p", false, 30_000)));
         let ctx = ImageGenUploadContext {

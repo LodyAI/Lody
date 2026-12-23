@@ -172,15 +172,20 @@ impl LoroSessionRunner {
                 .mark_cleaned(&workspace_id.0, &child_sid);
         }
 
-        if write_archive_state {
-            self.stop_session_runtime(workspace_id, session_id).await;
+        let needs_reschedule = if write_archive_state {
+            self.stop_session_runtime(workspace_id, session_id).await
         } else {
             self.release_foreign_session_runtime(workspace_id, session_id)
                 .await;
-        }
+            false
+        };
         self.lifecycle_tracker
             .lock()
             .mark_cleaned(&workspace_id.0, session_id);
+        if needs_reschedule {
+            self.reschedule_if_owned_in_meta(workspace_id, session_id)
+                .await;
+        }
     }
 
     pub(crate) fn needs_session_cleanup(&self, workspace_id: &str, session_id: &str) -> bool {

@@ -2227,6 +2227,7 @@ async fn codex_api_key_auth_rejects_401_and_preserves_old_key_then_saves_on_succ
                 session_fork: false,
                 acknowledged_steer: false,
                 session_title: false,
+                rate_limits_query: false,
                 goal_actions: Vec::new(),
                 source_version: "test".to_string(),
                 auth_required: false,

@@ -1866,9 +1866,14 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
         };
         for method in ["machine/automation-control", "session/automation-control"] {
             let err = dispatch(
@@ -1877,9 +1882,12 @@ mod tests {
                     code_collab: None,
                     local_project_control: None,
                     agent_config_exchanges: Arc::clone(&ctx.agent_config_exchanges),
+                    acp_interactions: Arc::clone(&ctx.acp_interactions),
                     trust: None,
                     machine_id: ctx.machine_id.clone(),
                     data_dir: None,
+                    envelope_request_id: None,
+                    requester_transport_key_hex: None,
                 },
                 &principal,
                 CodeCollabAccess::Owner,

@@ -1617,7 +1617,7 @@ impl DataPlaneSyncPort for LoroEngineHub {
     ) -> PortResult<Vec<Value>> {
         if machine_id == self.machine_id().0
             && self.data_dir().is_some()
-            && self.is_ordinary_workspace(workspace_id)
+            && self.can_use_agent_store(workspace_id)
         {
             return self.owner_list_provider_setup_configs(workspace_id);
         }

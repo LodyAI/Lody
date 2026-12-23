@@ -140,6 +140,10 @@ impl LoroSessionRunner {
         *self.history_sync_timeout.write() = timeout;
     }
 
+    pub(crate) fn set_offered_message_wait(&self, wait: Duration) {
+        *self.offered_message_wait.write() = wait;
+    }
+
     pub(super) fn wake_history_sync_slot(&self, workspace_id: &WorkspaceId, session_id: &str) {
         if let Some(slot) = self
             .slots

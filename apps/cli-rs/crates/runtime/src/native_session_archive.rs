@@ -231,8 +231,7 @@ fn run_native_session_archive_blocking(
         &cfg,
         Some(&raw_cfg),
     )? {
-        cfg.env
-            .insert(profile.home_env_key().to_string(), profile.home_string());
+        profile.apply_config_env(&mut cfg.env, None, None);
     }
 
     let cwd = meta

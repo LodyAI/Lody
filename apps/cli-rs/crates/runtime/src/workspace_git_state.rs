@@ -416,6 +416,7 @@ mod tests {
             is_roost: false,
             writer: None,
             unconfirmed_write_error: Arc::new(Mutex::new(None)),
+            pending_tool_details: Default::default(),
         }
     }
 
