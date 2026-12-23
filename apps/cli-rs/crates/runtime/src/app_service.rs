@@ -3,7 +3,7 @@ pub mod git_hosts;
 #[path = "mcp_feedback_runtime.rs"]
 mod mcp_feedback_runtime;
 #[path = "mcp_simulator_runtime.rs"]
-mod mcp_simulator_runtime;
+pub(crate) mod mcp_simulator_runtime;
 #[path = "mcp_today_runtime.rs"]
 mod mcp_today_runtime;
 #[path = "session_edit.rs"]
@@ -787,6 +787,22 @@ impl ApplicationService for DaemonRuntime {
             session_id,
             platform,
             command,
+        )
+    }
+
+    fn ios_simulator_control(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        params: Value,
+        path: lody_app::DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        mcp_simulator_runtime::handle_ios_simulator_control(
+            self,
+            caller,
+            workspace_id,
+            params,
+            path,
         )
     }
 

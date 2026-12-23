@@ -686,6 +686,38 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 .await,
             )
         }
+        "ios-simulator/control" | "ios-simulator/agent-control" => Some(
+            async {
+                reject_wildcard_workspace(&workspace_id)?;
+                let sid = parse_nonempty_str(params, "sessionId")?;
+                assert_owner_session_matches(owner_session_id, &sid)?;
+                let from_agent = method == "ios-simulator/agent-control";
+                if !from_agent {
+                    let req_user = parse_nonempty_str(params, "requestedByUserId")?;
+                    if req_user != st.current_local_user_id() {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "ios-simulator owner mismatch",
+                        ));
+                    }
+                }
+                let service = st.service.clone();
+                let caller = caller.clone();
+                let args = params.clone();
+                tokio::task::spawn_blocking(move || {
+                    service.ios_simulator_control(
+                        &caller,
+                        &workspace_id,
+                        args,
+                        lody_app::DevicePreviewCallerPath::Local { from_agent },
+                    )
+                })
+                .await
+                .map_err(|_| PortError::new(PortErrorKind::Internal, "ios-simulator join failed"))?
+                .map(MachineRpcOpOutcome::Ok)
+            }
+            .await,
+        ),
         "session/preview-status" => Some(
             handle_rpc_preview_status(st, caller, workspace_id, owner_session_id, params).await,
         ),
