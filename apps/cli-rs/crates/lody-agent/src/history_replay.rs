@@ -66,9 +66,11 @@ impl HistoryConnection {
                         .pointer("/update/sessionUpdate")
                         .and_then(Value::as_str)
                         == Some("replay_complete")
+                        && complete_tx.send(()).is_err()
                     {
-                        // The reader may already have stopped waiting; that is fine.
-                        complete_tx.send(()).ok();
+                        lody_telemetry::tracing::debug!(
+                            "history replay completed after the reader stopped"
+                        );
                     }
                     received.lock().push(params);
                 })),
@@ -216,12 +218,20 @@ pub(crate) fn read_session(
         open["replayFrom"] = json!({ "type": "start" });
         let response = connection.call("session/resume", open)?;
         // A timeout means the agent sent everything before answering.
-        connection
+        if connection
             .replay_complete
             .recv_timeout(REPLAY_COMPLETE_GRACE)
-            .ok();
+            .is_err()
+        {
+            lody_telemetry::tracing::debug!("agent sent no history replay completion marker");
+        }
         // The process is stopped next, so a refused close loses nothing.
-        drop(connection.call("session/close", json!({ "sessionId": session_id })));
+        if connection
+            .call("session/close", json!({ "sessionId": session_id }))
+            .is_err()
+        {
+            lody_telemetry::tracing::debug!("agent refused to close the replayed session");
+        }
         Some(response)
     } else if matches!(
         spec.adapter_id.as_str(),

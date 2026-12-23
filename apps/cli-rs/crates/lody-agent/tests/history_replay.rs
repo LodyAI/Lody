@@ -15,6 +15,7 @@ fn load(name: &str) -> Value {
 }
 
 /// Runs the synthetic agent on `fixture` as `adapter_id`.
+#[allow(clippy::disallowed_methods)] // the fake agent needs PATH to find node
 fn spec(dir: &Path, adapter_id: &str, fixture: &Value) -> AcpSpawnSpec {
     let file = dir.join("fixture.json");
     std::fs::write(&file, fixture.to_string()).unwrap();

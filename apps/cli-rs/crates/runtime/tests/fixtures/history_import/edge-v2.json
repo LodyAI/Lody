@@ -189,6 +189,31 @@
   {
    "sessionId": "edge-2",
    "update": {
+    "sessionUpdate": "agent_message",
+    "messageId": "mb",
+    "content": [
+     {
+      "type": "text",
+      "text": "before the file"
+     },
+     {
+      "type": "resource",
+      "resource": {
+       "uri": "file:///w/a.bin",
+       "blob": "QQ==",
+       "mimeType": "application/octet-stream"
+      }
+     },
+     {
+      "type": "text",
+      "text": "after the file"
+     }
+    ]
+   }
+  },
+  {
+   "sessionId": "edge-2",
+   "update": {
     "sessionUpdate": "session_message",
     "messageId": "sm",
     "content": [
@@ -900,7 +925,7 @@
     }
    },
    {
-    "id": "custom:edge:edge-2:turn:1:e57c4c34d96f5b19",
+    "id": "custom:edge:edge-2:turn:1:029cb1cdc8c34380",
     "role": "assistant",
     "items": [
      {
@@ -915,6 +940,10 @@
      {
       "type": "thought",
       "text": "deep"
+     },
+     {
+      "type": "text",
+      "text": "before the file"
      },
      {
       "type": "tool_call",
@@ -1095,9 +1124,9 @@
   ],
   "turnHashes": [
    "83b082aff8a4f6c89dbd4fcc4f2032d1cf545d203c731649297e04eecde72b87",
-   "e57c4c34d96f5b19645b07bd7cc39397f27e2351ae5c388d05666cebead09473"
+   "029cb1cdc8c343800133c3579b8671d6ae60bfeee9a35517210becf861435813"
   ],
-  "replayDigest": "4c884b6be87673321696c22d9d74abcebccc4fdce6d9c0f62d6f4131cdba71dc",
+  "replayDigest": "e7c963357e86046dbacb2a3abdf87f7a0a7a0f52481345d6fae3c56768e27397",
   "incomplete": true,
   "hashVersion": 2
  }
