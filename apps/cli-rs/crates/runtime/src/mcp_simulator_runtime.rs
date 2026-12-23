@@ -1,7 +1,10 @@
+#[path = "device_preview/mod.rs"]
+pub mod device_preview;
 #[path = "ios_simulator/mod.rs"]
 pub mod ios_simulator;
 
 use crate::DaemonRuntime;
+use device_preview::tunnel::WebPreviewTunnelOpener;
 use ios_simulator::IosSimulatorManager;
 use lody_app::{PortError, PortErrorKind, PortResult, SessionId, VerifiedPrincipal, WorkspaceId};
 use parking_lot::RwLock;
@@ -30,10 +33,15 @@ fn ios_manager_for(runtime: &DaemonRuntime) -> Arc<IosSimulatorManager> {
         | lody_ports::ManagedArtifactSource::Mirror { base_url } => base_url.clone(),
         _ => "https://api.lody.ai".to_string(),
     };
+    let tunnel_opener = Arc::new(WebPreviewTunnelOpener::new(
+        Arc::clone(&runtime.preview_worker),
+        crate::web_preview::LaunchContext::from_runtime(runtime),
+    ));
     let mgr = Arc::new(IosSimulatorManager::new_real(
         data_dir,
         runtime_base_url,
         Arc::clone(&runtime.deps.clock),
+        tunnel_opener,
     ));
     let mut map = ios_managers().write();
     let entry = Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::clone(&mgr)));

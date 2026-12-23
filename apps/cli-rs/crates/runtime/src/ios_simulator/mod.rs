@@ -1,12 +1,16 @@
+pub mod backend;
 pub mod baguette;
 pub mod controls;
-pub mod gateway;
 #[cfg(test)]
 #[path = "ios_simulator_tests.rs"]
 mod tests;
 
+use crate::app_service::mcp_simulator_runtime::device_preview::gateway::DevicePreviewGateway;
+use crate::app_service::mcp_simulator_runtime::device_preview::tunnel::{
+    DeviceTunnelHandle, DeviceTunnelOpener,
+};
+use backend::BaguetteGatewayBackend;
 use baguette::{BaguetteProcess, IdleExteriorAsset, ensure_baguette_binary, read_idle_exterior};
-use gateway::{IosSimulatorGateway, QuickTunnelProcess};
 use lody_ports::{ClockPort, PortError, PortErrorKind, PortResult};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -282,10 +286,13 @@ struct OpInner {
     viewer_attached: bool,
     gateway_port: Option<u16>,
     gateway_remote_path: Option<String>,
+    remote_tunnel: Option<Arc<dyn DeviceTunnelHandle>>,
+    remote_tunnel_gen: u64,
 }
 
 struct OpHandle {
     operation_id: String,
+    session_id: String,
     udid: String,
     norm_udid: String,
     owner_key: String,
@@ -341,6 +348,7 @@ pub struct IosSimulatorManager {
     runtime_base_url: String,
     host_ops: Arc<dyn IosSimulatorHostOps>,
     clock: Arc<dyn ClockPort>,
+    tunnel_opener: Arc<dyn DeviceTunnelOpener>,
     leases: Arc<Mutex<LeaseTable>>,
     /// Keyed by `(workspace_id, session_id)` -> map of `norm_udid` -> `Arc<OpHandle>`.
     ops: Mutex<SessionOpsMap>,
@@ -353,12 +361,14 @@ impl IosSimulatorManager {
         runtime_base_url: String,
         host_ops: Arc<dyn IosSimulatorHostOps>,
         clock: Arc<dyn ClockPort>,
+        tunnel_opener: Arc<dyn DeviceTunnelOpener>,
     ) -> Self {
         Self {
             data_dir,
             runtime_base_url,
             host_ops,
             clock,
+            tunnel_opener,
             leases: Arc::new(Mutex::new(LeaseTable::default())),
             ops: Mutex::new(BTreeMap::new()),
             exteriors: Mutex::new(BTreeMap::new()),
@@ -369,12 +379,14 @@ impl IosSimulatorManager {
         data_dir: PathBuf,
         runtime_base_url: String,
         clock: Arc<dyn ClockPort>,
+        tunnel_opener: Arc<dyn DeviceTunnelOpener>,
     ) -> Self {
         Self::new(
             data_dir,
             runtime_base_url,
             Arc::new(RealIosSimulatorHostOps),
             clock,
+            tunnel_opener,
         )
     }
 
@@ -572,7 +584,7 @@ impl IosSimulatorManager {
                     && !from_agent
                     && !handle.cancel.is_cancelled()
                 {
-                    self.attach_viewer(handle, remote);
+                    self.attach_viewer(handle, remote, false);
                 }
                 let mut resp = Map::new();
                 resp.insert("type".into(), json!("ios-simulator/control_response"));
@@ -670,7 +682,7 @@ impl IosSimulatorManager {
                 if let Some(cur) = existing {
                     if !cur.cancel.is_cancelled() {
                         if !from_agent {
-                            self.attach_viewer(&cur, remote);
+                            self.attach_viewer(&cur, remote, true);
                         }
                         let plane = if from_agent {
                             cur.inner.lock().transport == "remote"
@@ -710,6 +722,7 @@ impl IosSimulatorManager {
                 }
                 let handle = Arc::new(OpHandle {
                     operation_id,
+                    session_id: session_id.to_string(),
                     udid: udid.to_string(),
                     norm_udid: norm.clone(),
                     owner_key,
@@ -740,6 +753,8 @@ impl IosSimulatorManager {
                         viewer_attached: !from_agent,
                         gateway_port: None,
                         gateway_remote_path: None,
+                        remote_tunnel: None,
+                        remote_tunnel_gen: 0,
                     }),
                 });
                 self.ops
@@ -764,54 +779,77 @@ impl IosSimulatorManager {
         }
     }
 
-    fn attach_viewer(&self, handle: &Arc<OpHandle>, remote: bool) {
-        let mut g = handle.inner.lock();
-        if !g.viewer_attached {
-            g.viewer_attached = true;
-            g.transport = if remote { "remote" } else { "local" }.to_string();
-        }
-        if remote {
-            if g.remote_ep.is_none() {
-                g.remote_ep = Some(EndpointState {
-                    phase: "connecting".to_string(),
-                    viewer_url: None,
+    fn attach_viewer(&self, handle: &Arc<OpHandle>, remote: bool, retry_failed: bool) {
+        let mut launch_remote: Option<(u16, String, u64)> = None;
+        {
+            let mut g = handle.inner.lock();
+            if !g.viewer_attached {
+                g.viewer_attached = true;
+                g.transport = if remote { "remote" } else { "local" }.to_string();
+            }
+            if remote {
+                let need_new = match g.remote_ep.as_ref() {
+                    None => true,
+                    Some(ep) => retry_failed && ep.phase == "failed",
+                };
+                if need_new {
+                    g.remote_tunnel_gen = g.remote_tunnel_gen.wrapping_add(1);
+                    let tunnel_gen = g.remote_tunnel_gen;
+                    g.remote_ep = Some(EndpointState {
+                        phase: "connecting".to_string(),
+                        viewer_url: None,
+                        message: None,
+                    });
+                    if let (Some(port), Some(path)) =
+                        (g.gateway_port, g.gateway_remote_path.clone())
+                    {
+                        launch_remote = Some((port, path, tunnel_gen));
+                    }
+                }
+            } else if g.local_ep.is_none() {
+                let local_url = g.gateway_port.map(|port| {
+                    let path = g
+                        .gateway_remote_path
+                        .as_deref()
+                        .and_then(|rp| rp.strip_suffix("remote/"))
+                        .unwrap_or("/");
+                    format!("http://127.0.0.1:{port}{path}")
+                });
+                g.local_ep = Some(EndpointState {
+                    phase: if local_url.is_some() {
+                        "ready".to_string()
+                    } else {
+                        "connecting".to_string()
+                    },
+                    viewer_url: local_url,
                     message: None,
                 });
             }
-        } else if g.local_ep.is_none() {
-            let local_url = g.gateway_port.map(|port| {
-                let path = g
-                    .gateway_remote_path
-                    .as_deref()
-                    .and_then(|rp| rp.strip_suffix("remote/"))
-                    .unwrap_or("/");
-                format!("http://127.0.0.1:{port}{path}")
-            });
-            g.local_ep = Some(EndpointState {
-                phase: if local_url.is_some() {
-                    "ready".to_string()
-                } else {
-                    "connecting".to_string()
-                },
-                viewer_url: local_url,
-                message: None,
-            });
         }
-        drop(g);
         handle.viewer_attached_token.cancel();
+        if let Some((port, path, tunnel_gen)) = launch_remote {
+            spawn_remote_tunnel(
+                Arc::clone(handle),
+                Arc::clone(&self.tunnel_opener),
+                self.runtime_base_url.clone(),
+                port,
+                path,
+                tunnel_gen,
+            );
+        }
     }
 
     fn spawn_operation(&self, handle: Arc<OpHandle>) {
         let host_ops = Arc::clone(&self.host_ops);
         let clock = Arc::clone(&self.clock);
+        let tunnel_opener = Arc::clone(&self.tunnel_opener);
         let leases = Arc::clone(&self.leases);
         let data_dir = self.data_dir.clone();
         let runtime_base_url = self.runtime_base_url.clone();
 
         tokio::spawn(async move {
             let mut baguette_proc: Option<BaguetteProcess> = None;
-            let mut gateway: Option<IosSimulatorGateway> = None;
-            let mut tunnel: Option<QuickTunnelProcess> = None;
+            let mut gateway: Option<DevicePreviewGateway> = None;
 
             let run_res: PortResult<()> = async {
                 let (devs, bin) = tokio::try_join!(
@@ -889,20 +927,30 @@ impl IosSimulatorManager {
                 let h_renew = Arc::clone(&handle);
                 let c_renew = Arc::clone(&clock);
                 let renew_fn = Arc::new(move || {
-                    h_renew.inner.lock().deadline_ms = c_renew
-                        .now_monotonic_ms()
-                        .as_u64()
-                        .saturating_add(IDLE_TIMEOUT_MS);
+                    let tunnel_opt = {
+                        let mut g = h_renew.inner.lock();
+                        g.deadline_ms = c_renew
+                            .now_monotonic_ms()
+                            .as_u64()
+                            .saturating_add(IDLE_TIMEOUT_MS);
+                        g.remote_tunnel.clone()
+                    };
+                    if let Some(t) = tunnel_opt {
+                        t.renew();
+                    }
                 });
 
                 let dev_type_lower = dev.device_type.to_ascii_lowercase();
                 let software_kb =
                     dev_type_lower.contains("iphone") || dev_type_lower.contains("ipad");
-                let gw = IosSimulatorGateway::start(
-                    handle.operation_id.clone(),
+                let backend = Arc::new(BaguetteGatewayBackend::new(
                     dev.udid.clone(),
                     b_port,
                     software_kb,
+                ));
+                let gw = DevicePreviewGateway::start(
+                    handle.operation_id.clone(),
+                    backend,
                     active_fn,
                     renew_fn,
                     Arc::clone(&clock),
@@ -913,7 +961,7 @@ impl IosSimulatorManager {
                 let gw_remote_path = gw.remote_path.clone();
                 gateway = Some(gw);
 
-                let want_remote = {
+                let remote_launch = {
                     let mut g = handle.inner.lock();
                     g.gateway_port = Some(gw_port);
                     g.gateway_remote_path = Some(gw_remote_path.clone());
@@ -926,37 +974,23 @@ impl IosSimulatorManager {
                         .now_monotonic_ms()
                         .as_u64()
                         .saturating_add(IDLE_TIMEOUT_MS);
-                    g.remote_ep.is_some()
+                    if g.remote_ep.is_some() {
+                        g.remote_tunnel_gen = g.remote_tunnel_gen.wrapping_add(1);
+                        Some(g.remote_tunnel_gen)
+                    } else {
+                        None
+                    }
                 };
 
-                if want_remote {
-                    match QuickTunnelProcess::start(
-                        &data_dir,
-                        &format!("http://127.0.0.1:{gw_port}"),
-                    )
-                    .await
-                    {
-                        Ok(qt) => {
-                            let rem_url = format!("{}{gw_remote_path}", qt.origin);
-                            if let Some(ref gw) = gateway {
-                                gw.set_remote_origin(Some(qt.origin.clone()));
-                            }
-                            if let Some(ep) = handle.inner.lock().remote_ep.as_mut() {
-                                ep.phase = "ready".to_string();
-                                ep.viewer_url = Some(rem_url);
-                            }
-                            tunnel = Some(qt);
-                        }
-                        Err(_) => {
-                            if let Some(ep) = handle.inner.lock().remote_ep.as_mut() {
-                                ep.phase = "failed".to_string();
-                                ep.message = Some(
-                                    "Simulator preview connection failed. Check network access, then retry."
-                                        .to_string(),
-                                );
-                            }
-                        }
-                    }
+                if let Some(tunnel_gen) = remote_launch {
+                    spawn_remote_tunnel(
+                        Arc::clone(&handle),
+                        Arc::clone(&tunnel_opener),
+                        runtime_base_url.clone(),
+                        gw_port,
+                        gw_remote_path,
+                        tunnel_gen,
+                    );
                 }
 
                 // Wait for cancellation, idle expiry, or Baguette exit.
@@ -992,10 +1026,11 @@ impl IosSimulatorManager {
                 });
             }
 
-            // Joined teardown: gateway + tunnel first, then Baguette process, then optional shutdown, then lease release.
+            // Joined teardown: remote tunnel -> gateway -> Baguette -> optional shutdown -> lease release.
             handle.cancel.cancel();
-            if let Some(mut qt) = tunnel.take() {
-                qt.stop_sync();
+            let active_tunnel = handle.inner.lock().remote_tunnel.take();
+            if let Some(qt) = active_tunnel {
+                qt.close().await;
             }
             if let Some(gw) = gateway.take() {
                 gw.close().await;
@@ -1055,4 +1090,78 @@ impl IosSimulatorManager {
         }
         self.exteriors.lock().clear();
     }
+}
+
+fn spawn_remote_tunnel(
+    handle: Arc<OpHandle>,
+    tunnel_opener: Arc<dyn DeviceTunnelOpener>,
+    runtime_base_url: String,
+    port: u16,
+    path: String,
+    tunnel_gen: u64,
+) {
+    tokio::spawn(async move {
+        let h_closed = Arc::clone(&handle);
+        let on_closed: Box<dyn FnOnce() + Send> = Box::new(move || {
+            let mut g = h_closed.inner.lock();
+            if g.remote_tunnel_gen == tunnel_gen {
+                g.remote_tunnel = None;
+                if !h_closed.cancel.is_cancelled()
+                    && let Some(ep) = g.remote_ep.as_mut()
+                {
+                    ep.phase = "failed".to_string();
+                    ep.viewer_url = None;
+                    ep.message = Some(
+                        "Simulator preview connection failed. Check network access, then retry."
+                            .to_string(),
+                    );
+                }
+            }
+        });
+        let res = tokio::select! {
+            _ = handle.cancel.cancelled() => return,
+            r = tunnel_opener.open_tunnel(&handle.session_id, port, &path, &runtime_base_url, on_closed) => r,
+        };
+        match res {
+            Ok(qt) => {
+                let stale = {
+                    let mut g = handle.inner.lock();
+                    if handle.cancel.is_cancelled() || g.remote_tunnel_gen != tunnel_gen {
+                        true
+                    } else {
+                        let url = qt.viewer_url().to_string();
+                        g.remote_tunnel = Some(Arc::clone(&qt));
+                        if let Some(ep) = g.remote_ep.as_mut() {
+                            ep.phase = "ready".to_string();
+                            ep.viewer_url = Some(url);
+                            ep.message = None;
+                        }
+                        false
+                    }
+                };
+                if stale {
+                    qt.close().await;
+                }
+            }
+            Err(err) => {
+                lody_telemetry::tracing::warn!(
+                    operation_id = %handle.operation_id,
+                    error = %err,
+                    "iOS simulator remote tunnel open failed"
+                );
+                let mut g = handle.inner.lock();
+                if g.remote_tunnel_gen == tunnel_gen
+                    && !handle.cancel.is_cancelled()
+                    && let Some(ep) = g.remote_ep.as_mut()
+                {
+                    ep.phase = "failed".to_string();
+                    ep.viewer_url = None;
+                    ep.message = Some(
+                        "Simulator preview connection failed. Check network access, then retry."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    });
 }

@@ -1,3 +1,4 @@
+use crate::app_service::mcp_simulator_runtime::device_preview::flow::H264Packet;
 use base64::Engine as _;
 use flate2::read::GzDecoder;
 use lody_ports::{PortError, PortErrorKind, PortResult};
@@ -64,13 +65,6 @@ pub struct ExteriorAsset {
 pub struct IdleExteriorAsset {
     pub geometry: ExteriorGeometry,
     pub png_base64: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum H264Packet {
-    Configuration(Vec<u8>),
-    Frame { key: bool, data: Vec<u8> },
-    Discontinuity,
 }
 
 #[derive(Debug, Clone)]
@@ -668,10 +662,15 @@ impl BaguetteProcess {
         }
     }
 
+    #[cfg(test)]
+    pub fn fake_on_port(port: u16) -> Self {
+        Self { port, child: None }
+    }
+
     pub fn has_exited(&mut self) -> bool {
         match self.child.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(Some(_))),
-            None => true,
+            None => !cfg!(test),
         }
     }
 

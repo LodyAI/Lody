@@ -1,12 +1,17 @@
+use super::backend::BaguetteGatewayBackend;
 use super::baguette::{
     BaguetteH264Parser, BaguetteProcess, ExteriorButton, ExteriorGeometry, ExteriorScreen,
-    H264Packet, IdleExteriorAsset, is_bezel_png, parse_idle_exterior,
+    IdleExteriorAsset, is_bezel_png, parse_idle_exterior,
 };
 use super::controls::{IosDeviceControl, parse_device_control};
-use super::gateway::{
-    DeviceH264Flow, IosSimulatorGateway, SIMULATOR_FRAME_MAGIC, SimulatorFrameFlow,
-};
 use super::{IosDeviceInfo, IosSimulatorHostOps, IosSimulatorManager, parse_simctl_devices_json};
+use crate::app_service::mcp_simulator_runtime::device_preview::flow::{
+    DeviceH264Flow, H264Packet, SIMULATOR_AVC_MAGIC, SIMULATOR_FRAME_MAGIC, SimulatorFrameFlow,
+};
+use crate::app_service::mcp_simulator_runtime::device_preview::gateway::DevicePreviewGateway;
+use crate::app_service::mcp_simulator_runtime::device_preview::tunnel::{
+    DeviceTunnelHandle, DeviceTunnelOpener,
+};
 use futures_util::{SinkExt, StreamExt};
 use lody_ports::{PortError, PortErrorKind, PortResult, VirtualClock};
 use parking_lot::Mutex;
@@ -27,6 +32,64 @@ fn minimal_png(width: u32, height: u32) -> Vec<u8> {
     out.extend_from_slice(&height.to_be_bytes());
     out.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
     out
+}
+
+struct FakeTunnelHandle {
+    url: String,
+    closed: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl DeviceTunnelHandle for FakeTunnelHandle {
+    fn viewer_url(&self) -> &str {
+        &self.url
+    }
+
+    fn renew(&self) {}
+
+    async fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+struct FakeTunnelOpener {
+    next_id: AtomicUsize,
+    on_closed_cbs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+}
+
+impl FakeTunnelOpener {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            next_id: AtomicUsize::new(1),
+            on_closed_cbs: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn simulate_tunnel_crash(&self) {
+        let cbs = std::mem::take(&mut *self.on_closed_cbs.lock());
+        for cb in cbs {
+            cb();
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl DeviceTunnelOpener for FakeTunnelOpener {
+    async fn open_tunnel(
+        &self,
+        _session_id: &str,
+        _port: u16,
+        path: &str,
+        _runtime_base_url: &str,
+        on_closed: Box<dyn FnOnce() + Send>,
+    ) -> PortResult<Arc<dyn DeviceTunnelHandle>> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        self.on_closed_cbs.lock().push(on_closed);
+        Ok(Arc::new(FakeTunnelHandle {
+            url: format!("https://fake-tunnel-{id}.trycloudflare.com{path}"),
+            closed: AtomicBool::new(false),
+        }))
+    }
 }
 
 struct FakeHostOps {
@@ -103,16 +166,13 @@ impl IosSimulatorHostOps for FakeHostOps {
     }
 
     async fn start_baguette(&self, _binary: &Path) -> PortResult<BaguetteProcess> {
-        let Some(_port) = *self.baguette_port.lock() else {
+        let Some(port) = *self.baguette_port.lock() else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "fake baguette not configured",
             ));
         };
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "use gateway test directly",
-        ))
+        Ok(BaguetteProcess::fake_on_port(port))
     }
 }
 
@@ -264,6 +324,7 @@ async fn manager_enforces_lease_exclusion_and_agent_shutdown_denial() {
         "https://api.lody.ai".to_string(),
         fake.clone(),
         Arc::new(VirtualClock::new(1_000)),
+        FakeTunnelOpener::new(),
     );
 
     // Agent start acquires lease and waits for viewer without starting Baguette.
@@ -369,6 +430,141 @@ async fn manager_enforces_lease_exclusion_and_agent_shutdown_denial() {
 }
 
 #[tokio::test]
+async fn remote_tunnel_crash_reports_failed_and_recovers_on_restart() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_port = listener.local_addr().unwrap().port();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 2048];
+                drop(sock.read(&mut buf).await);
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(sock.write_all(resp.as_bytes()).await);
+            });
+        }
+    });
+
+    let fake = Arc::new(FakeHostOps::new("Booted"));
+    *fake.baguette_port.lock() = Some(b_port);
+    let tunnels = FakeTunnelOpener::new();
+    let mgr = IosSimulatorManager::new(
+        std::env::temp_dir(),
+        "http://127.0.0.1:0".to_string(),
+        fake,
+        Arc::new(crate::SystemClock::new()),
+        tunnels.clone(),
+    );
+
+    let start = mgr
+        .control(
+            "ws-rem",
+            "sess-rem",
+            &json!({ "action": "start", "udid": TEST_UDID }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(start["success"], true);
+    let op_id = start["preview"]["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut first_url = None;
+    let mut last_st = Value::Null;
+    for _ in 0..100 {
+        let st = mgr
+            .control(
+                "ws-rem",
+                "sess-rem",
+                &json!({ "action": "status", "operationId": op_id }),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        if st["preview"]["phase"] == "ready" {
+            first_url = st["preview"]["viewerUrl"].as_str().map(ToOwned::to_owned);
+            break;
+        }
+        last_st = st;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let first_url = first_url.unwrap_or_else(|| panic!("first remote tunnel ready: {last_st}"));
+    assert!(first_url.starts_with("https://fake-tunnel-1.trycloudflare.com/"));
+
+    // Simulate cloudflared exit -> remote status reports failed.
+    tunnels.simulate_tunnel_crash();
+    let failed = mgr
+        .control(
+            "ws-rem",
+            "sess-rem",
+            &json!({ "action": "status", "operationId": op_id }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed["preview"]["phase"], "failed");
+    assert!(failed["preview"]["viewerUrl"].is_null());
+
+    // A new remote start recovers cleanly with a fresh tunnel URL.
+    let restart = mgr
+        .control(
+            "ws-rem",
+            "sess-rem",
+            &json!({ "action": "start", "udid": TEST_UDID }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(restart["success"], true);
+
+    let mut second_url = None;
+    for _ in 0..100 {
+        let st = mgr
+            .control(
+                "ws-rem",
+                "sess-rem",
+                &json!({ "action": "status", "operationId": op_id }),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        if st["preview"]["phase"] == "ready" {
+            second_url = st["preview"]["viewerUrl"].as_str().map(ToOwned::to_owned);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let second_url = second_url.expect("second remote tunnel ready");
+    assert!(second_url.starts_with("https://fake-tunnel-2.trycloudflare.com/"));
+
+    let stop = mgr
+        .control(
+            "ws-rem",
+            "sess-rem",
+            &json!({ "action": "stop", "operationId": op_id }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop["success"], true);
+}
+
+#[tokio::test]
 async fn gateway_streams_mjpeg_forwards_controls_and_releases_touch_on_disconnect() {
     // Fake Baguette server accepting POST /orientation, POST /input, and WS /stream.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -423,11 +619,10 @@ async fn gateway_streams_mjpeg_forwards_controls_and_releases_touch_on_disconnec
 
     let renewed = Arc::new(AtomicUsize::new(0));
     let renewed_cb = Arc::clone(&renewed);
-    let gw = IosSimulatorGateway::start(
+    let backend = Arc::new(BaguetteGatewayBackend::new(TEST_UDID.into(), b_port, false));
+    let gw = DevicePreviewGateway::start(
         "op-gw-1".into(),
-        TEST_UDID.into(),
-        b_port,
-        false,
+        backend,
         Arc::new(|| true),
         Arc::new(move || {
             renewed_cb.fetch_add(1, Ordering::SeqCst);
@@ -522,7 +717,6 @@ async fn gateway_streams_mjpeg_forwards_controls_and_releases_touch_on_disconnec
 #[tokio::test]
 #[ignore = "live macOS iOS Simulator + Baguette 0.2.15 verification"]
 async fn live_ios_simulator_end_to_end_boot_stream_control_and_shutdown() {
-    use super::gateway::SIMULATOR_AVC_MAGIC;
     use std::process::{Command, Stdio};
 
     // Find an available iOS runtime and iPhone device type without touching existing simulators.
@@ -600,6 +794,7 @@ async fn live_ios_simulator_end_to_end_boot_stream_control_and_shutdown() {
         data_dir,
         "https://api.lody.ai".to_string(),
         Arc::new(crate::SystemClock::new()),
+        FakeTunnelOpener::new(),
     );
 
     // 1. list

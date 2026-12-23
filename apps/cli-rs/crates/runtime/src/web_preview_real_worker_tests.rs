@@ -715,6 +715,47 @@ if (mode === 'local-http-no-token') {{
     }} catch (e) {{ reject(e); }}
   }});
   process.stdout.write(JSON.stringify({{ http: httpRes, ws: wsRes }}));
+}} else if (mode === 'tunnel-http-get') {{
+  const [connectPort, certPath] = extra.split(',');
+  const ca = fs.readFileSync(certPath);
+  const tlsSock = await new Promise((resolve, reject) => {{
+    const req = http.request({{
+      host: '127.0.0.1',
+      port: Number(connectPort),
+      method: 'CONNECT',
+      path: 'isolated-local-sim.trycloudflare.com:443',
+    }});
+    req.on('connect', (res, sock) => {{
+      if (res.statusCode !== 200) return reject(new Error(`CONNECT ${{res.statusCode}}`));
+      const s = tls.connect({{
+        socket: sock,
+        servername: 'isolated-local-sim.trycloudflare.com',
+        ca,
+      }}, () => resolve(s));
+      s.on('error', reject);
+    }});
+    req.on('error', reject);
+    req.end();
+  }});
+  const agent = new https.Agent({{ keepAlive: false }});
+  agent.createConnection = () => tlsSock;
+  const httpRes = await new Promise((resolve, reject) => {{
+    const req = https.request({{
+      host: u.hostname,
+      port: 443,
+      path: u.pathname + u.search,
+      headers: {{ origin: u.origin }},
+      agent,
+      ca,
+    }}, (r) => {{
+      let b = '';
+      r.on('data', (c) => b += c);
+      r.on('end', () => resolve({{ status: r.statusCode, body: b }}));
+    }});
+    req.on('error', reject);
+    req.end();
+  }});
+  process.stdout.write(JSON.stringify(httpRes));
 }}
 "#
     );
@@ -2589,4 +2630,526 @@ async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plain
     assert_eq!(hold_server.snapshot().last().unwrap().method, "DELETE");
     assert_eq!(timers.pending_count(), 0);
     hold_server.close().await;
+}
+
+fn build_device_preview_runtime(
+    dir: &Path,
+    data_dir: &Path,
+    runtime_base_url: String,
+    worker_node: PathBuf,
+    worker_script: PathBuf,
+    extra_env: BTreeMap<String, String>,
+) -> DaemonRuntime {
+    let machine = MachineId("m-device-preview".to_string());
+    let ws = WorkspaceId("ws-device-preview".to_string());
+    let hub = LoroEngineHub::in_memory(machine.clone());
+    let pty = Arc::new(crate::pty::PortablePtyManager::new());
+    let runtime = DaemonRuntime::with_settling_timeout(
+        DaemonDependencies {
+            machine_id: machine.clone(),
+            identity: Arc::new(StaticMachineIdentity(machine)),
+            default_cwd: dir.to_path_buf(),
+            shell_command: ("/bin/sh".into(), vec![]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            storage_lease: None,
+            engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
+            history: Arc::new(RoostHistoryStore::new(Arc::clone(&hub))),
+            inbox: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::Mirror {
+                    base_url: runtime_base_url.clone(),
+                },
+            }),
+            projects: Arc::new(FlockProjectStore::new(Arc::clone(&hub), ws)),
+            schedule_repo: Arc::new(EngineScheduleRepo::new(Arc::clone(&hub))),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(LocalTurnDiffStore::new(dir)),
+            artifacts: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::Mirror {
+                    base_url: runtime_base_url,
+                },
+            }),
+            acp: Arc::new(DisabledAgentAndInbox {
+                source: ManagedArtifactSource::Disabled,
+            }),
+            pty: Arc::clone(&pty) as Arc<dyn PtyPort>,
+            worktree: Arc::new(GitWorktreeManager::new(dir)),
+            backend: None,
+            clock: Arc::new(crate::SystemClock::new()),
+            ids: Arc::new(SequentialIdGenerator::default()),
+        },
+        Duration::from_secs(2),
+    )
+    .with_data_plane(Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>)
+    .with_data_dir(data_dir.to_path_buf());
+    runtime.set_web_preview_worker_override_for_test(worker_node, worker_script);
+    runtime.set_web_preview_extra_env_for_test(extra_env);
+    runtime
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_preview_remote_tunnel_via_real_web_preview_worker_recovers_from_cloudflared_kill() {
+    use crate::app_service::mcp_simulator_runtime::device_preview::gateway::DevicePreviewGateway;
+    use crate::app_service::mcp_simulator_runtime::device_preview::tunnel::{
+        DeviceTunnelOpener, WebPreviewTunnelOpener,
+    };
+    use crate::app_service::mcp_simulator_runtime::ios_simulator::backend::BaguetteGatewayBackend;
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("isolated-data");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let node = resolve_node_binary();
+    let (worker_node, worker_script) = bundle_real_workers(dir.path());
+    let (cert_path, key_path) = generate_self_signed_tunnel_cert(dir.path());
+    let cf_state_path = dir.path().join("mock-cf-state.json");
+    let (_connect_guard, connect_port) =
+        spawn_local_connect_proxy(&node, dir.path(), &cf_state_path);
+    let probe_script = write_probe_client_script(dir.path());
+
+    // Local 503 runtime channel so uncached cloudflared fails fast without hitting the internet.
+    let runtime_503 = TcpListener::bind("127.0.0.1:0").expect("bind 503 server");
+    let rt_port = runtime_503.local_addr().unwrap().port();
+    let requested_cf = Arc::new(AtomicBool::new(false));
+    let requested_cf_srv = Arc::clone(&requested_cf);
+    std::thread::spawn(move || {
+        while let Ok((mut s, _)) = runtime_503.accept() {
+            let mut buf = [0u8; 1024];
+            if let Ok(n) = s.read(&mut buf) {
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.contains("/api/runtimes/cloudflared/") {
+                    requested_cf_srv.store(true, AtomicOrdering::SeqCst);
+                }
+            }
+            drop(s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"));
+        }
+    });
+
+    // Fake Baguette server for the real DevicePreviewGateway.
+    let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_port = b_listener.local_addr().unwrap().port();
+    let b_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = b_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 2048];
+                drop(sock.read(&mut buf).await);
+                let body = r#"{"ok":true}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(sock.write_all(resp.as_bytes()).await);
+            });
+        }
+    });
+
+    let backend = Arc::new(BaguetteGatewayBackend::new(
+        "11111111-2222-3333-4444-555555555555".into(),
+        b_port,
+        false,
+    ));
+    let gw = DevicePreviewGateway::start(
+        "op-remote-1".into(),
+        backend,
+        Arc::new(|| true),
+        Arc::new(|| {}),
+        Arc::new(crate::SystemClock::new()),
+    )
+    .await
+    .expect("start gateway");
+
+    let proxy_url = format!("http://127.0.0.1:{connect_port}");
+    let extra_env = BTreeMap::from([
+        ("HTTPS_PROXY".to_string(), proxy_url.clone()),
+        ("https_proxy".to_string(), proxy_url),
+        ("ALL_PROXY".to_string(), String::new()),
+        ("all_proxy".to_string(), String::new()),
+        (
+            "NO_PROXY".to_string(),
+            "127.0.0.1,localhost,::1".to_string(),
+        ),
+        (
+            "no_proxy".to_string(),
+            "127.0.0.1,localhost,::1".to_string(),
+        ),
+        (
+            "NODE_EXTRA_CA_CERTS".to_string(),
+            cert_path.to_string_lossy().into_owned(),
+        ),
+    ]);
+    let rt_url = format!("http://127.0.0.1:{rt_port}");
+    let runtime = build_device_preview_runtime(
+        dir.path(),
+        &data_dir,
+        rt_url.clone(),
+        worker_node,
+        worker_script,
+        extra_env,
+    );
+    let opener = WebPreviewTunnelOpener::new(
+        Arc::clone(&runtime.preview_worker),
+        crate::web_preview::LaunchContext::from_runtime(&runtime),
+    );
+
+    // 1. With no cached cloudflared, remote open requests /api/runtimes/cloudflared/ and fails cleanly on 503.
+    let err = opener
+        .open_tunnel(
+            "sess-rem",
+            gw.port,
+            &gw.remote_path,
+            &rt_url,
+            Box::new(|| {}),
+        )
+        .await;
+    assert!(err.is_err(), "uncached cloudflared with 503 must fail");
+    assert!(
+        requested_cf.load(AtomicOrdering::SeqCst),
+        "worker must attempt cloudflared download from runtime channel"
+    );
+
+    // 2. Seed mock cloudflared under <data_dir>/preview-runtime/runtimes/cloudflared/ -> reachable remote viewer!
+    seed_mock_cloudflared_binary(&data_dir, &cert_path, &key_path, &cf_state_path);
+    let closed_flag = Arc::new(AtomicBool::new(false));
+    let closed_cb = Arc::clone(&closed_flag);
+    let tunnel = opener
+        .open_tunnel(
+            "sess-rem",
+            gw.port,
+            &gw.remote_path,
+            &rt_url,
+            Box::new(move || closed_cb.store(true, AtomicOrdering::SeqCst)),
+        )
+        .await
+        .expect("remote tunnel open");
+    assert!(
+        tunnel
+            .viewer_url()
+            .starts_with("https://isolated-local-sim.trycloudflare.com/simulator/"),
+        "unexpected viewer_url: {}",
+        tunnel.viewer_url()
+    );
+
+    // Probe HTTP through the mock Quick Tunnel -> reaches DevicePreviewGateway viewer HTML!
+    let probe_res = run_probe(
+        &node,
+        &probe_script,
+        "tunnel-http-get",
+        tunnel.viewer_url(),
+        &format!("{connect_port},{}", cert_path.display()),
+    );
+    assert_eq!(probe_res["status"], 200, "probe failed: {probe_res}");
+    assert!(
+        probe_res["body"]
+            .as_str()
+            .unwrap_or("")
+            .contains("op-remote-1"),
+        "remote viewer HTML must contain operationId"
+    );
+
+    // 3. SIGKILL cloudflared -> worker notices exit and fires on_closed callback!
+    let cf_state: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cf_state_path).unwrap()).unwrap();
+    let cf_pid = cf_state["pid"].as_u64().unwrap() as i32;
+    std::fs::remove_file(&cf_state_path).unwrap();
+    #[cfg(unix)]
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(cf_pid).expect("valid cf pid"),
+        rustix::process::Signal::KILL,
+    )
+    .expect("kill mock cloudflared");
+    #[cfg(not(unix))]
+    assert!(
+        Command::new(&node)
+            .args(["-e", &format!("process.kill({cf_pid}, 'SIGKILL')")])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for _ in 0..100 {
+        if closed_flag.load(AtomicOrdering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        closed_flag.load(AtomicOrdering::SeqCst),
+        "killing cloudflared must notify device preview of tunnel failure"
+    );
+
+    // 4. A new remote open recovers cleanly with a fresh reachable tunnel!
+    let tunnel2 = opener
+        .open_tunnel(
+            "sess-rem",
+            gw.port,
+            &gw.remote_path,
+            &rt_url,
+            Box::new(|| {}),
+        )
+        .await
+        .expect("second remote tunnel open after kill");
+    assert!(tunnel2.viewer_url().contains("/remote/"));
+    let probe_res2 = run_probe(
+        &node,
+        &probe_script,
+        "tunnel-http-get",
+        tunnel2.viewer_url(),
+        &format!("{connect_port},{}", cert_path.display()),
+    );
+    assert_eq!(probe_res2["status"], 200, "probe2 failed: {probe_res2}");
+    tunnel2.close().await;
+
+    gw.close().await;
+    b_task.abort();
+    runtime.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "live macOS iOS Simulator + real Quick Tunnel (cloudflared) verification"]
+async fn live_ios_simulator_remote_quick_tunnel_end_to_end() {
+    use crate::app_service::mcp_simulator_runtime::device_preview::flow::SIMULATOR_AVC_MAGIC;
+    use crate::app_service::mcp_simulator_runtime::device_preview::tunnel::WebPreviewTunnelOpener;
+    use crate::app_service::mcp_simulator_runtime::ios_simulator::IosSimulatorManager;
+    use futures_util::StreamExt;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("isolated-data");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let (worker_node, worker_script) = bundle_real_workers(dir.path());
+
+    // Create a temporary iOS simulator without touching existing simulators.
+    let rt_out = Command::new("/usr/bin/xcrun")
+        .args(["simctl", "list", "runtimes", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("simctl list runtimes");
+    assert!(rt_out.status.success());
+    let rt_json: Value = serde_json::from_slice(&rt_out.stdout).unwrap();
+    let runtime_entry = rt_json["runtimes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["isAvailable"].as_bool() == Some(true)
+                && r["identifier"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(".iOS-"))
+        })
+        .expect("installed iOS runtime");
+    let runtime_id = runtime_entry["identifier"].as_str().unwrap().to_string();
+    let dev_type_id = runtime_entry["supportedDeviceTypes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| {
+            d["identifier"]
+                .as_str()
+                .is_some_and(|s| s.contains("iPhone-"))
+        })
+        .and_then(|d| d["identifier"].as_str())
+        .expect("supported iPhone devicetype")
+        .to_string();
+
+    let create_out = Command::new("/usr/bin/xcrun")
+        .args([
+            "simctl",
+            "create",
+            "LodyRustIosRemoteVerify-Temp",
+            &dev_type_id,
+            &runtime_id,
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .expect("simctl create");
+    assert!(create_out.status.success());
+    let temp_udid = String::from_utf8_lossy(&create_out.stdout)
+        .trim()
+        .to_string();
+
+    struct DeleteGuard(String);
+    impl Drop for DeleteGuard {
+        fn drop(&mut self) {
+            drop(
+                Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "shutdown", &self.0])
+                    .status(),
+            );
+            drop(
+                Command::new("/usr/bin/xcrun")
+                    .args(["simctl", "delete", &self.0])
+                    .status(),
+            );
+        }
+    }
+    let _guard = DeleteGuard(temp_udid.clone());
+
+    let runtime = build_device_preview_runtime(
+        dir.path(),
+        &data_dir,
+        "https://api.lody.ai".to_string(),
+        worker_node,
+        worker_script,
+        BTreeMap::new(),
+    );
+
+    let home_lody = lody_env::home_dir().expect("home dir").join(".lody");
+    struct LoggingOpener(WebPreviewTunnelOpener);
+    #[async_trait::async_trait]
+    impl crate::app_service::mcp_simulator_runtime::device_preview::tunnel::DeviceTunnelOpener
+        for LoggingOpener
+    {
+        async fn open_tunnel(
+            &self,
+            session_id: &str,
+            port: u16,
+            path: &str,
+            runtime_base_url: &str,
+            on_closed: Box<dyn FnOnce() + Send>,
+        ) -> PortResult<
+            Arc<dyn crate::app_service::mcp_simulator_runtime::device_preview::tunnel::DeviceTunnelHandle>,
+        >{
+            let res = self
+                .0
+                .open_tunnel(session_id, port, path, runtime_base_url, on_closed)
+                .await;
+            if let Err(ref e) = res {
+                eprintln!("[live-remote-tunnel] open_tunnel failed: {e:?}");
+            }
+            res
+        }
+    }
+    let opener = Arc::new(LoggingOpener(WebPreviewTunnelOpener::new(
+        Arc::clone(&runtime.preview_worker),
+        crate::web_preview::LaunchContext::from_runtime(&runtime),
+    )));
+    let mgr = IosSimulatorManager::new_real(
+        home_lody,
+        "https://api.lody.ai".to_string(),
+        Arc::new(crate::SystemClock::new()),
+        opener,
+    );
+
+    let start = mgr
+        .control(
+            "ws-live-rem",
+            "sess-live-rem",
+            &json!({ "action": "start", "udid": temp_udid }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(start["success"], true);
+    let op_id = start["preview"]["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut viewer_url = None;
+    for _ in 0..360 {
+        let st = mgr
+            .control(
+                "ws-live-rem",
+                "sess-live-rem",
+                &json!({ "action": "status", "operationId": op_id }),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        let phase = st["preview"]["phase"].as_str().unwrap_or("");
+        if phase == "ready" {
+            viewer_url = st["preview"]["viewerUrl"].as_str().map(ToOwned::to_owned);
+            break;
+        }
+        assert_ne!(phase, "failed", "remote preview failed: {st}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let viewer_url = viewer_url.expect("remote Quick Tunnel viewerUrl became ready");
+    assert!(
+        viewer_url.starts_with("https://") && viewer_url.contains(".trycloudflare.com/"),
+        "expected real trycloudflare.com URL, got {viewer_url}"
+    );
+
+    // Fetch viewer HTML over the real public Quick Tunnel!
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let html_res = client.get(&viewer_url).send().await.unwrap();
+    assert_eq!(html_res.status(), 200);
+    let html = html_res.text().await.unwrap();
+    assert!(html.contains(&op_id));
+
+    // Stream a real live H.264 keyframe over wss:// through the real Quick Tunnel!
+    let mut parsed = url::Url::parse(&viewer_url).unwrap();
+    let origin = parsed.origin().ascii_serialization();
+    let tok = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "__lody_preview_token")
+        .map(|(_, v)| v.into_owned());
+    parsed.set_scheme("wss").unwrap();
+    parsed.set_path(&format!("{}stream", parsed.path()));
+    {
+        let mut q = parsed.query_pairs_mut();
+        q.clear();
+        q.append_pair("codec", "h264");
+        q.append_pair("w", "390");
+        q.append_pair("h", "844");
+        q.append_pair("dpr", "2");
+        if let Some(t) = tok {
+            q.append_pair("__lody_preview_token", &t);
+        }
+    }
+    let mut ws_req =
+        tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(
+            parsed.as_str(),
+        )
+        .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("Origin", origin.parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req)
+        .await
+        .expect("connect wss over Quick Tunnel");
+    let msg = tokio::time::timeout(Duration::from_secs(20), ws.next())
+        .await
+        .expect("live remote H.264 frame timeout")
+        .unwrap()
+        .unwrap();
+    let WsMessage::Binary(bin) = msg else {
+        panic!("expected binary H.264 frame over Quick Tunnel");
+    };
+    assert_eq!(
+        u32::from_be_bytes([bin[0], bin[1], bin[2], bin[3]]),
+        SIMULATOR_AVC_MAGIC
+    );
+    drop(ws.close(None).await);
+
+    let stop = mgr
+        .control(
+            "ws-live-rem",
+            "sess-live-rem",
+            &json!({ "action": "stop", "operationId": op_id, "shutdownDevice": true }),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stop["success"], true);
+    assert_eq!(stop["preview"]["phase"], "closed");
+
+    runtime.shutdown().await;
 }
