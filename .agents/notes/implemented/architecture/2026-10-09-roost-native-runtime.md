@@ -20,7 +20,7 @@ history coverage and device-level responsiveness are not measured.
 
 ## Decision and boundaries
 
-`@loro-dev/roost-node` is an exact CLI runtime dependency (0.4.0), with
+`@loro-dev/roost-node` is an exact CLI runtime dependency (0.5.0), with
 `@loro-dev/roost` at the same version from the shared catalog for identity, application
 JSON, and `NodeLodyHistory`. Only these exact versions and the six matching platform
 dependencies are exempt from the release-age policy. Native 0.2.0 introduced SQLite

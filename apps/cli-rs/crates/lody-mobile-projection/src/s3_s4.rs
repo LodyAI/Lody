@@ -451,10 +451,6 @@ pub struct RespondPermissionParams {
     pub cancelled: Option<bool>,
     #[serde(default)]
     pub outcome: Option<Value>,
-    #[serde(default)]
-    pub writer_seed_b64: Option<String>,
-    #[serde(default)]
-    pub owner_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

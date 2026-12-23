@@ -13,12 +13,14 @@ import {
 } from '@loro-dev/roost/lody-history';
 import {
   E2EE_INTENT_KIND,
+  LORO_STREAMS_BUCKET_ID,
   LoroStreamsTokenAuthError,
   RoostCloudHistoryRequestError,
   RoostCloudHistoryTransportError,
   decodeRoostStreamItems,
   encodeE2eeIntentRecord,
   encodeRoostStreamItems,
+  getLoroSessionHistoryStreamId,
   type SessionId,
   type WorkspaceId,
 } from '@lody/shared';
@@ -29,6 +31,15 @@ import {
   resetRoostDeviceIdentityCacheForTests,
   type RoostHistoryReplicaOptions,
 } from '../src/lib/roost-history-replica';
+import {
+  BACKWARD_STATE_TABLE,
+  EXPLICIT_CURSOR_TABLE,
+  acquireDatabase,
+  computeRemoteId,
+  readIndexJson,
+  writeIndexJson,
+  type DatabaseLease,
+} from '../src/lib/roost-replica/storage';
 import {
   backwardHistoryPage,
   createFakeLockManager,
@@ -406,6 +417,59 @@ describe('createRoostHistoryReplica (M4)', () => {
       }
     }
   );
+
+  it('reads history an older build skipped, ignoring the progress that build saved', async () => {
+    const workspaceId = 'ws-progress' as WorkspaceId;
+    const sessionId = 'sess-progress' as SessionId;
+    const server = createMockRoostStreamsServer();
+    await seedUserTurnChunks(server, workspaceId, sessionId, 12, [3], 'skipped-', 'msg-');
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+
+    const physicalStreamId = getLoroSessionHistoryStreamId(workspaceId, sessionId);
+    const remoteId = await computeRemoteId(LORO_STREAMS_BUCKET_ID, physicalStreamId);
+    const withIndex = async <T>(
+      dbSuffix: string,
+      run: (stream: ReturnType<DatabaseLease['store']['stream']>) => Promise<T>
+    ) => {
+      const lease = await acquireDatabase(`lody-roost-replica-v2:${dbSuffix}`);
+      try {
+        return await run(lease.store.stream(physicalStreamId));
+      } finally {
+        await lease.release();
+      }
+    };
+    const readAll = async (dbSuffix: string) => {
+      const replica = makeReplica({
+        workspaceId,
+        sessionId,
+        dbSuffix,
+        seedByte: 23,
+        disableWebLocks: true,
+        fetch: server.fetch,
+      });
+      try {
+        await replica.prepareLatestWindow();
+        return (await replica.readPublishedSnapshot()).map((turn) => turn.id);
+      } finally {
+        replica.dispose();
+      }
+    };
+
+    const expected = ['skipped-00', 'skipped-01', 'skipped-02'];
+    expect(await readAll('complete')).toEqual(expected);
+    const tables = [EXPLICIT_CURSOR_TABLE, BACKWARD_STATE_TABLE];
+    const progress = await withIndex('complete', (stream) =>
+      Promise.all(tables.map((table) => readIndexJson<object>(stream, table, remoteId)))
+    );
+    expect(progress).not.toContain(undefined);
+
+    // The older build dropped every frame it could not read but recorded the stream as read.
+    await withIndex('skipped', async (stream) => {
+      for (const [index, table] of tables.entries())
+        await writeIndexJson(stream, table, remoteId, { ...progress[index], version: 1 });
+    });
+    expect(await readAll('skipped')).toEqual(expected);
+  });
 
   it(
     'automatically backfills missing same-turn sequence prefixes across backward page boundaries',
@@ -2418,8 +2482,7 @@ describe('createRoostHistoryReplica (M4)', () => {
       expect(recoveryServer.postedRawBodies).toHaveLength(0);
       obsRo = roTab.history.observe(() => {
         observerReads.push(
-          roTab.history
-            .readLatestDirectoryPage!(40)
+          roTab.history.readLatestDirectoryPage!(40)
             .then(() => undefined)
             .catch((error) => {
               observerErrors.push(error);
@@ -2428,8 +2491,7 @@ describe('createRoostHistoryReplica (M4)', () => {
       });
       obsRw = rwTab.history.observe(() => {
         observerReads.push(
-          rwTab.history
-            .readLatestDirectoryPage!(40)
+          rwTab.history.readLatestDirectoryPage!(40)
             .then(() => undefined)
             .catch((error) => {
               observerErrors.push(error);
@@ -2467,8 +2529,8 @@ describe('createRoostHistoryReplica (M4)', () => {
         initialClockMs: 1_700_000_005_000n,
       });
       try {
-        const ownerA = Identity.fromSeed(new Uint8Array(32).fill(130)).owner();
-        const ownerB = Identity.fromSeed(new Uint8Array(32).fill(131)).owner();
+        const ownerA = Identity.fromLegacySeed(new Uint8Array(32).fill(130)).owner();
+        const ownerB = Identity.fromLegacySeed(new Uint8Array(32).fill(131)).owner();
         let unsealedPrimaryTurnId!: Uint8Array;
         const baseUser = makeUserTurn('unsealed-u1', 'initial-unsealed', 1);
         await authorA.runWithIdb(async () => {
@@ -2749,7 +2811,7 @@ describe('createRoostHistoryReplica (M4)', () => {
           );
           machineItems = await machineProducer.pullChunk();
         });
-        const peerAttackerOwner = Identity.fromSeed(new Uint8Array(32).fill(134)).owner();
+        const peerAttackerOwner = Identity.fromLegacySeed(new Uint8Array(32).fill(134)).owner();
         await peerAttacker.runWithIdb(async () => {
           await peerAttacker.history.accept(
             {
@@ -3496,9 +3558,13 @@ describe('createRoostHistoryReplica (M4)', () => {
             reject(new DOMException('Aborted', 'AbortError'));
             return;
           }
-          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
-            once: true,
-          });
+          signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            {
+              once: true,
+            }
+          );
         });
       }
       return server.fetch(input, init);

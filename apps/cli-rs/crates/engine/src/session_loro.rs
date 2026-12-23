@@ -614,7 +614,7 @@ pub(crate) use roost::{
 #[cfg(test)]
 pub(in crate::session_loro) use roost::{
     canonical_roost_room, legacy_roost_room, roost_append_raw_entry_with_seal,
-    roost_test_append_cancel_state_with_seed, roost_test_create_turn_with_seed,
+    roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
     roost_test_repair_with_conditional_write_override, roost_test_room_exists,
     roost_test_seed_legacy_raw_turn, roost_test_turn_next_seq, roost_test_turn_sealed,
