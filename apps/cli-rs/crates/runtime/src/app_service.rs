@@ -648,6 +648,56 @@ impl ApplicationService for DaemonRuntime {
         )
     }
 
+    fn plugin_machine_rpc_encrypted(
+        &self,
+        caller: &VerifiedPrincipal,
+        workspace_id: &WorkspaceId,
+        machine_owner: bool,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if matches!(caller, VerifiedPrincipal::AgentSession { .. }) {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "agent session principal cannot invoke plugin RPCs",
+            ));
+        }
+        let resolver = self
+            .encrypted_plugin_root_resolver
+            .read()
+            .clone()
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let encrypted_root = resolver
+            .encrypted_plugin_root(workspace_id)?
+            .ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+        let user_id = caller
+            .effective_user_id()
+            .map(|u| u.0.clone())
+            .unwrap_or_else(|| "local-host".to_string());
+        self.plugin_worker.call_encrypted_machine_rpc(
+            &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            &self.deps.machine_id.0,
+            &user_id,
+            machine_owner,
+            &encrypted_root,
+            scope_grant,
+            method,
+            params,
+        )
+    }
+
     fn plugin_control_http(
         &self,
         caller: &VerifiedPrincipal,
@@ -664,6 +714,38 @@ impl ApplicationService for DaemonRuntime {
             .effective_user_id()
             .map(|u| u.0.clone())
             .unwrap_or_else(|| "local-host".to_string());
+        if let Some(enc_ws_id) = body
+            .get("encryptedWorkspaceId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target_ws = WorkspaceId(enc_ws_id.to_string());
+            let resolver = self
+                .encrypted_plugin_root_resolver
+                .read()
+                .clone()
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Unavailable,
+                        "Encrypted workspace not running",
+                    )
+                })?;
+            let encrypted_root = resolver.encrypted_plugin_root(&target_ws)?.ok_or_else(|| {
+                PortError::new(
+                    PortErrorKind::Unavailable,
+                    "Encrypted workspace not running",
+                )
+            })?;
+            return self.plugin_worker.call_encrypted_plugin_control(
+                &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
+                &target_ws,
+                &self.deps.machine_id.0,
+                &user_id,
+                &encrypted_root,
+                body,
+            );
+        }
         self.plugin_worker.call_plugin_control(
             &crate::plugin_worker::PluginLaunchContext::from_runtime(self),
             workspace_id,
@@ -894,7 +976,7 @@ impl ApplicationService for DaemonRuntime {
     }
 }
 
-fn git_host_service_for_dir(
+pub(crate) fn git_host_service_for_dir(
     data_dir: std::path::PathBuf,
     clock: Arc<dyn ClockPort>,
 ) -> Arc<git_hosts::GitHostService> {

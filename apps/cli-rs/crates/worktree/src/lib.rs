@@ -5,6 +5,7 @@ pub mod code_collab;
 pub mod diff_stats;
 pub mod git_meta;
 mod github;
+pub use github::is_valid_gitlab_repo_id;
 pub mod project_fs;
 pub mod scan;
 pub mod turn_diff;
@@ -455,6 +456,16 @@ impl WorktreePort for GitWorktreeManager {
         restore: Option<&str>,
     ) -> PortResult<WorktreeLease> {
         self.prepare_private_github_worktree(checkout, session, base, restore)
+    }
+
+    fn checkout_gitlab(
+        &self,
+        checkout: lody_ports::execution::GitLabCheckout,
+        session: &SessionId,
+        base: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.prepare_gitlab_worktree(checkout, session, base, restore)
     }
 
     fn acquire_or_restore_worktree(

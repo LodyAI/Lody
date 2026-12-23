@@ -47,6 +47,7 @@ mod mcp_session_read_helpers;
 mod mcp_tools_extra;
 pub(crate) mod memory_providers;
 mod plugin_worker;
+pub use plugin_worker::EncryptedPluginRootResolver;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -223,6 +224,7 @@ pub struct DaemonRuntime {
     archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
     preview_worker: Arc<web_preview::Supervisor>,
     plugin_worker: Arc<plugin_worker::PluginWorkerSupervisor>,
+    encrypted_plugin_root_resolver: Arc<RwLock<Option<Arc<dyn EncryptedPluginRootResolver>>>>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
@@ -348,6 +350,7 @@ impl DaemonRuntime {
             archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             preview_worker: Arc::default(),
             plugin_worker: Arc::default(),
+            encrypted_plugin_root_resolver: Arc::new(RwLock::new(None)),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             auto_title_in_flight: Arc::new(parking_lot::Mutex::new(
                 std::collections::BTreeSet::new(),

@@ -1429,12 +1429,9 @@ impl LoroSessionRunner {
                 return;
             }
         };
-        let (mut cfg, managed_profile, cwd, fingerprint) = (
-            prepared.cfg,
-            prepared.managed_profile,
-            prepared.cwd,
-            prepared.fingerprint,
-        );
+        let (mut cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
+        let (managed_profile, gitlab_config_entries) =
+            (prepared.managed_profile, prepared.gitlab_config_entries);
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
@@ -1672,6 +1669,7 @@ impl LoroSessionRunner {
             &fingerprint,
             &external_mcp_mounts,
             &mcp_selection_digest,
+            &gitlab_config_entries,
             workspace_encrypted,
             slot,
             &sink,
@@ -1708,6 +1706,7 @@ impl LoroSessionRunner {
         fingerprint: &str,
         external_mcp_mounts: &[McpServerMount],
         mcp_selection_digest: &str,
+        gitlab_config_entries: &[(String, String)],
         workspace_encrypted: bool,
         slot: &Arc<Mutex<SessionSlot>>,
         sink: &LoroHistorySink,
@@ -1759,6 +1758,7 @@ impl LoroSessionRunner {
                                 fingerprint: fingerprint.to_string(),
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
+                                gitlab_config_entries: gitlab_config_entries.to_vec(),
                                 session_config:
                                     crate::session_history_sink::session_startup_config_from_turn(
                                         turn,
