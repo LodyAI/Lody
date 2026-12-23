@@ -1,6 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: draft
+Status: draft · implemented parts approved ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23))
 Translation: current
 
 [中文](native-engine-cloud-e2ee.zh.md)
@@ -293,7 +293,9 @@ If the host is down at that moment, there are no keys to clear, because the
 keyring never persists. On the next connect, Lody finishes steps 2 and 3 before
 any other request for that namespace. While the marker exists, opening the
 namespace finishes the wipe first and fails if the drop fails. A failed wipe is
-retried on the next connection; it blocks nothing else.
+retried on the next connection, and on a backoff while the connection stays up
+when the engine reports `NAMESPACE_DROP_BUSY`; it blocks nothing else. A retry
+does nothing once the marker is cleared.
 
 **Unchanged rules.**
 

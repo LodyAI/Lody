@@ -179,7 +179,7 @@ fn validate_optional_non_empty(value: Option<&str>, key: &str) -> PortResult<()>
     value.map_or(Ok(()), |v| require_non_empty(v, key))
 }
 
-async fn run_blocking_rpc<T, F>(rpc: Arc<dyn CodeCollabRpcPort>, op: F) -> axum::response::Response
+async fn run_blocking_rpc_value<T, F>(rpc: Arc<dyn CodeCollabRpcPort>, op: F) -> PortResult<Value>
 where
     T: Serialize + Send + 'static,
     F: FnOnce(Arc<dyn CodeCollabRpcPort>) -> PortResult<Result<T, lody_app::CodeCollabRpcError>>
@@ -187,11 +187,29 @@ where
         + 'static,
 {
     match tokio::task::spawn_blocking(move || op(rpc)).await {
-        Ok(Ok(Ok(val))) => rpc_ok(val),
-        Ok(Ok(Err(rpc_err))) => rpc_ok(rpc_err),
-        Ok(Err(port_err)) => rpc_err_200(port_err.message),
-        Err(join_err) => rpc_err_200(join_err.to_string()),
+        Ok(Ok(Ok(val))) => serde_json::to_value(val).map_err(|e| {
+            PortError::from_source(PortErrorKind::Internal, "code collab serialize failed", e)
+        }),
+        Ok(Ok(Err(rpc_err))) => serde_json::to_value(rpc_err).map_err(|e| {
+            PortError::from_source(PortErrorKind::Internal, "code collab serialize failed", e)
+        }),
+        Ok(Err(port_err)) => Err(port_err),
+        Err(join_err) => Err(PortError::new(
+            PortErrorKind::Internal,
+            join_err.to_string(),
+        )),
     }
+}
+
+pub(crate) async fn execute_code_collab_value(
+    rpc: Arc<dyn CodeCollabRpcPort>,
+    caller: VerifiedPrincipal,
+    workspace_id: WorkspaceId,
+    owner_session_id: Option<String>,
+    method: &str,
+    params: &Value,
+) -> PortResult<Value> {
+    dispatch_code_collab(rpc, caller, workspace_id, owner_session_id, method, params)?.await
 }
 
 pub(crate) async fn handle_code_collab_machine_rpc(
@@ -213,7 +231,10 @@ pub(crate) async fn handle_code_collab_machine_rpc(
         return rpc_err_200("code_collab_unavailable");
     };
     match dispatch_code_collab(rpc, caller, workspace_id, owner_session_id, method, params) {
-        Ok(fut) => fut.await,
+        Ok(fut) => match fut.await {
+            Ok(val) => rpc_ok(val),
+            Err(port_err) => rpc_err_200(port_err.message),
+        },
         Err(err) => error_map::http_json_error(&err),
     }
 }
@@ -230,8 +251,7 @@ fn ctx<'a>(
     }
 }
 
-type RpcFuture =
-    std::pin::Pin<Box<dyn std::future::Future<Output = axum::response::Response> + Send>>;
+type RpcFuture = std::pin::Pin<Box<dyn std::future::Future<Output = PortResult<Value>> + Send>>;
 
 fn dispatch_code_collab(
     rpc: Arc<dyn CodeCollabRpcPort>,
@@ -246,7 +266,7 @@ fn dispatch_code_collab(
             let p: FileIndexParams = parse_params(params)?;
             validate_root_id(p.root_id.as_deref())?;
             let sid = session_id(&p.session_id)?;
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.get_file_index(
                     &caller,
                     &workspace_id,
@@ -270,7 +290,7 @@ fn dispatch_code_collab(
                     )));
                 }
             }
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.list_dir(
                     &caller,
                     &workspace_id,
@@ -289,7 +309,7 @@ fn dispatch_code_collab(
             validate_root_id(p.root_id.as_deref())?;
             validate_max_chars(&p.query, "query", MAX_SEARCH_QUERY_LEN)?;
             validate_limit(p.limit, MAX_SEARCH_LIMIT)?;
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.search_files(
                     &caller,
                     &workspace_id,
@@ -308,7 +328,7 @@ fn dispatch_code_collab(
             if p.path.is_empty() {
                 return Err(invalid_input("params.path must not be empty"));
             }
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.open_text(
                     &caller,
                     &workspace_id,
@@ -325,7 +345,7 @@ fn dispatch_code_collab(
             validate_root_id(p.root_id.as_deref())?;
             require_non_empty(&p.path, "path")?;
             validate_file_digest(&p.digest, "digest")?;
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.refresh_text(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
             }))
         }
@@ -336,7 +356,7 @@ fn dispatch_code_collab(
             require_non_empty(&p.path, "path")?;
             require_non_empty(p.requested_by_user_id.trim(), "requestedByUserId")?;
             validate_file_digest(&p.base_digest, "baseDigest")?;
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.save_text(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
             }))
         }
@@ -345,7 +365,7 @@ fn dispatch_code_collab(
             session_id(&p.session_id)?;
             validate_root_id(p.root_id.as_deref())?;
             require_non_empty(&p.path, "path")?;
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.init_directory(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
             }))
         }
@@ -362,7 +382,7 @@ fn dispatch_code_collab(
                 require_non_empty(path, "paths[]")?;
                 validate_max_chars(path, "paths[]", MAX_CHECK_PATH_LEN)?;
             }
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.check_paths(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
             }))
         }
@@ -380,7 +400,7 @@ fn dispatch_code_collab(
             if p.limit == Some(0) {
                 return Err(invalid_input("params.limit must be positive"));
             }
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.open_diff_manifest(
                     ctx(&caller, &workspace_id, owner_session_id.as_deref()),
                     &p,
@@ -395,7 +415,7 @@ fn dispatch_code_collab(
             if p.length == 0 {
                 return Err(invalid_input("params.length must be positive"));
             }
-            Box::pin(run_blocking_rpc(rpc, move |port| {
+            Box::pin(run_blocking_rpc_value(rpc, move |port| {
                 port.read_blob(ctx(&caller, &workspace_id, owner_session_id.as_deref()), &p)
             }))
         }

@@ -341,6 +341,7 @@ export function AgentRoleEditorDialog({
         </Dialog.Header>
         {editor && editorValue ? (
           <AgentRoleForm
+            key={editor.mode === 'edit' ? editor.role.id : editor.roleId}
             value={editorValue}
             targetAgentLabels={targetAgentLabels}
             addMachineItem={addMachineItem}

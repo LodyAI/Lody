@@ -23,6 +23,7 @@ import {
   readVaultMethods,
   replaceAccountVaultOneStep,
   syncVaultMethodsSummary,
+  type OwnRecoveryRevocation,
   type RecoveryVaultReplacement,
   type VaultReplacementCreate,
   type VaultReplacementUnlock,
@@ -737,10 +738,7 @@ export function makeClientRecovery(options: ClientRecoveryOptions) {
       ) => Effect.Effect<
         readonly {
           readonly name: string;
-          readonly revokeOwnRecoveryDevice: () => Effect.Effect<
-            { readonly outcome: string },
-            unknown
-          >;
+          readonly revokeOwnRecoveryDevice: () => Effect.Effect<OwnRecoveryRevocation, unknown>;
         }[],
         unknown,
         Scope.Scope

@@ -6,8 +6,22 @@ addon, or below macOS 15, the port reports unavailable, so ordinary builds are u
 
 It was built with Xcode 27.2 for Electron 44.9.3 on arm64. The app now pins Electron 44.12.1,
 and release packaging builds arm64 and x64 against that pin.
-**No signed build or real ceremony has exercised it.** Synthetic native checks cover input
-validation, unexpected credential types, and PRF erasure at deallocation.
+Synthetic native checks cover input validation, error mapping, unexpected credential types,
+and PRF erasure at deallocation. A signed desktop build still needs end-to-end verification.
+
+## First backup
+
+On macOS 26 and later, the first passkey registration for a new vault requests
+`preferImmediatelyAvailableCredentials`. If AuthenticationServices reports that the Mac
+is not configured for passkey creation (1010), the person can choose a recovery password,
+a recovery file, or a phone. Cancellation (1001) closes the prompt quietly. macOS 15
+keeps the standard picker because it lacks the dedicated configuration error.
+
+Choosing a phone opens the standard system picker. macOS handles nearby devices and
+Bluetooth. The person may need to select another device before scanning the QR code
+with the phone's camera. Adding or replacing a passkey and all assertions also use the
+standard picker. Registration alone cannot complete a backup. Verify the second prompt
+returns a usable PRF result in the signed app for each provider and the phone path.
 
 ## Build
 
@@ -23,7 +37,7 @@ After building, from the repository root, run the service suite against the real
 
 ```sh
 LODY_PASSKEY_TEST_ADDON="$PWD/apps/electron/native/passkey/build/Release/passkey_bridge.node" \
-  node --import tsx --test apps/electron/src/main/services/e2ee-passkey-macos.test.mjs
+  pnpm --filter @lody/electron exec node --import tsx --test src/main/services/e2ee-passkey-macos.test.mjs
 ```
 
 Without that variable, the native input test is skipped. It never opens a system prompt.

@@ -4,6 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { inspectLocalCliHost } from '@lody/shared/node/local-cli-host-lease';
+import {
+  detectRunningRustDaemon,
+  formatRustDaemonOwnershipMessage,
+} from '@/lib/rust-daemon-detect';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
 import { runCommandTextLegacy, startProcessLegacy } from '@lody/shared/node/process';
 import { toShared } from '@/platform/process-options';
@@ -87,7 +91,15 @@ function defaultPorts(): UninstallPorts {
     confirm: async (question) =>
       ['y', 'yes'].includes((await ask(`${question} [y/N] `)).trim().toLowerCase()),
     ask,
-    inspectHost: () => inspectLocalCliHost(),
+    inspectHost: async () => {
+      const rustDaemon = await detectRunningRustDaemon({ dataDir });
+      if (rustDaemon) {
+        throw new UninstallStoppedError(
+          `Cannot uninstall: ${formatRustDaemonOwnershipMessage(rustDaemon)} Nothing was removed.`
+        );
+      }
+      return await inspectLocalCliHost();
+    },
     ownsDaemon: (host) => {
       const record = readPidFileRecord();
       return (

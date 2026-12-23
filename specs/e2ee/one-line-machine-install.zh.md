@@ -1,6 +1,6 @@
 # 加密工作区机器的一行安装与配对
 
-Status: draft
+Status: draft · 已实现的部分已批准（[批准记录](../../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.zh.md#2026-12-23-的已实现状态)）
 Translation: current
 
 [English](one-line-machine-install.md)
@@ -289,8 +289,7 @@ daemon 的租约规定每个系统用户只有一个 Host，这一点不变。�
   机器 ID、城市和国家、机器的密钥保护方式、摘要和剩余时间。
   [批准界面显示什么](#批准界面显示什么)中的其余内容是计划中的工作。
 - 第 5 步未实现。配对会替换已记录的工作区，而不是追加；列出多个工作区时 daemon 拒绝启动。
-- 决定 13 只完成一部分。终端会查询账号和工作区名称，与配对摘要一起显示；没有名称时显示
-  工作区 ID。
+- 决定 13 已实现。名称在认领前显示，并随配对摘要再显示一次。
 
 ## 证据
 

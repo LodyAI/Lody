@@ -323,7 +323,7 @@ impl SorbetControlPort for RecordingSorbetControl {
                     },
                 })
             }
-            SorbetControlCommand::HostSettingsUpdate { patch } => {
+            SorbetControlCommand::HostSettingsUpdate { patch, .. } => {
                 Ok(SorbetControlResult::HostSettingsUpdate {
                     settings: SorbetHostSettings {
                         sandbox_mode: patch.sandbox_mode,
@@ -332,7 +332,24 @@ impl SorbetControlPort for RecordingSorbetControl {
                         approval_reviewer: patch.approval_reviewer.flatten(),
                         default_child_model: patch.default_child_model.flatten(),
                         harness_feedback: patch.harness_feedback,
+                        ..Default::default()
                     },
+                })
+            }
+            SorbetControlCommand::PluginsScan { workspace, .. } => {
+                Ok(SorbetControlResult::PluginsScan {
+                    scan: json!({ "workspace": workspace, "entries": [] }),
+                })
+            }
+            SorbetControlCommand::PluginsConfigGet => {
+                Ok(SorbetControlResult::PluginsConfigGet { config: json!({}) })
+            }
+            SorbetControlCommand::PluginsConfigUpdate { patch } => {
+                Ok(SorbetControlResult::PluginsConfigUpdate { config: patch })
+            }
+            SorbetControlCommand::PluginsEntryConfigure { entry } => {
+                Ok(SorbetControlResult::PluginsEntryConfigure {
+                    config: json!({ "entries": { "echo": entry } }),
                 })
             }
         }
@@ -862,6 +879,16 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
                 }
             }),
         ),
+        ("sorbet/plugins-scan", json!({ "workspace": "/work" })),
+        ("sorbet/plugins-config-get", json!({})),
+        (
+            "sorbet/plugins-config-update",
+            json!({ "patch": { "discovery": { "piUser": true } } }),
+        ),
+        (
+            "sorbet/plugins-entry-configure",
+            json!({ "entryId": "directory:lint", "enabled": null, "config": { "apiKey": "x" } }),
+        ),
     ];
 
     for (idx, (m, p)) in other_methods.into_iter().enumerate() {
@@ -893,7 +920,7 @@ async fn loop_7_daemon_e2ee_gateway_sorbet_rpc_secret_v2_and_zero_secret_mirror(
             .unwrap_or_else(|e| panic!("{m} failed: {e}"));
         assert_eq!(out["type"], m);
     }
-    assert_eq!(h.sorbet.recorded_commands().len(), 10);
+    assert_eq!(h.sorbet.recorded_commands().len(), 14);
 
     // 3. Verify DaemonStoreMirrorSink wrote sorbetStore to Machine Flock with ZERO plaintext secrets (in memory & on disk!).
     let (mut flock, bundle_json) = read_sorbet_mirror_flock(&h.hub, &h.workspace_id, &h.machine_id);

@@ -537,6 +537,37 @@ describe('BillingSettingsView', () => {
     expect(container?.querySelector('#billing-redemption-code')).not.toBeNull();
   });
 
+  it('keeps code redemption enabled while a pending paid-workspace checkout has not been paid yet', async () => {
+    const redeemed: string[] = [];
+    await renderView({
+      overview: {
+        ...freeOverview,
+        billingAccountId: 'billing_pending',
+        checkoutPending: true,
+        checkoutInterval: 'month',
+      },
+      onRedeemCode: (code) => redeemed.push(code),
+    });
+
+    const input = container?.querySelector('#billing-redemption-code') as HTMLInputElement | null;
+    expect(input).not.toBeNull();
+    const applyButton = () =>
+      Array.from(container!.querySelectorAll('button')).find(
+        (item) => item.textContent === 'Apply'
+      );
+    expect(applyButton()?.disabled).toBe(true);
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, 'EFF39HMN');
+      input!.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(applyButton()?.disabled).toBe(false);
+    await act(async () => {
+      applyButton()!.click();
+    });
+    expect(redeemed).toEqual(['EFF39HMN']);
+  });
+
   it('does not expose paid stacking before the backend advertises support', async () => {
     await renderView({
       overview: {

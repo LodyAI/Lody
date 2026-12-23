@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { withHistoryPort } from './history-port-fixture';
 import { promises as fs } from 'fs';
@@ -849,6 +849,78 @@ describe('MessageHandler image upload flow', () => {
         'image-11111111-1111-4111-8111-111111111111.imagemeta',
         'image-22222222-2222-4222-8222-222222222222',
         'image-22222222-2222-4222-8222-222222222222.imagemeta',
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives the agent a forked conversation as text and other files as references', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lody-forked-conversation-'));
+    vi.stubEnv('LODY_DATA_DIR', tempDir);
+    const { handler, host } = createHarness();
+    handlers.push(handler);
+    const mimeType = 'text/vnd.lody.forked-conversation+markdown';
+    const history = '# Source\n\nEarlier decision';
+    const expected = {
+      type: 'text',
+      text: [
+        '<forked-conversation>',
+        'The user forked this conversation from an earlier one. The earlier conversation up to the fork point:',
+        '',
+        history,
+        '</forked-conversation>',
+      ].join('\n'),
+    };
+    const source = path.join(tempDir, 'Source.md');
+    const local = {
+      type: 'local_attachment',
+      kind: 'file',
+      machineId: 'machine-1',
+      path: source,
+      fileName: 'Source.md',
+      mimeType,
+      sizeBytes: history.length,
+    };
+    const uploaded = {
+      type: 'file',
+      fileId: '33333333-3333-4333-8333-333333333333',
+      fileName: 'Source.md',
+      mimeType,
+      sizeBytes: Buffer.byteLength(history),
+      sha256: createHash('sha256').update(history).digest('hex'),
+      textPreview: true,
+      transport: 'r2',
+      uploadedAt: 1,
+    };
+    const build = (block: object) =>
+      host.buildAcpPromptBlocks!({
+        workspaceId: 'ws-1',
+        sessionId: 'session-1',
+        requesterUserId: 'user-1',
+        inputBlocks: [block, { type: 'text', text: 'Continue' }],
+      });
+    vi.spyOn(host, 'resolveSessionWorkspaceRoot').mockReturnValue(tempDir);
+    vi.spyOn(host, 'downloadSessionFileToDisk').mockImplementation(async (args) => {
+      await fs.writeFile((args as { destPath: string }).destPath, history);
+      return { ok: true };
+    });
+    try {
+      await fs.writeFile(source, history);
+      expect(await build(local)).toEqual([expected, { type: 'text', text: 'Continue' }]);
+      expect(await build(uploaded)).toEqual([expected, { type: 'text', text: 'Continue' }]);
+
+      expect(await build({ ...local, mimeType: 'text/markdown' })).toEqual([
+        expect.objectContaining({ type: 'resource_link', uri: pathToFileURL(source).href }),
+        { type: 'text', text: 'Continue' },
+      ]);
+
+      // Too large for any prompt: the agent still gets the whole file by reference.
+      await fs.writeFile(source, 'x'.repeat(600_001));
+      expect(await build(local)).toEqual([
+        expect.objectContaining({ type: 'resource_link', uri: pathToFileURL(source).href }),
+        { type: 'text', text: 'Continue' },
       ]);
     } finally {
       vi.unstubAllEnvs();

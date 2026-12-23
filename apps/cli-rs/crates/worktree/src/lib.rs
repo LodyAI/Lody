@@ -5,13 +5,17 @@ pub mod code_collab;
 pub mod diff_stats;
 pub mod git_meta;
 mod github;
+pub use github::is_valid_gitlab_repo_id;
+mod magpie_skills;
 pub mod project_fs;
 pub mod scan;
 pub mod turn_diff;
 
 pub use git_meta::{
-    inspect_git_summary, list_branches, parse_github_repo_full_name, probe_local_project_member,
-    rank_project_file_paths, score_local_project_file_path, search_project_files,
+    extract_unmatched_remote_host, inspect_git_summary, inspect_git_summary_with_hosts,
+    list_branches, parse_github_repo_full_name, probe_local_project_member,
+    rank_project_file_paths, resolve_remote_repo_from_url, score_local_project_file_path,
+    search_project_files,
 };
 use lody_ports::{
     BranchListPage, BranchListQuery, BrowseDirectoryPage, BrowseDirectoryQuery, BrowseRootsInfo,
@@ -455,6 +459,16 @@ impl WorktreePort for GitWorktreeManager {
         self.prepare_private_github_worktree(checkout, session, base, restore)
     }
 
+    fn checkout_gitlab(
+        &self,
+        checkout: lody_ports::execution::GitLabCheckout,
+        session: &SessionId,
+        base: Option<&str>,
+        restore: Option<&str>,
+    ) -> PortResult<WorktreeLease> {
+        self.prepare_gitlab_worktree(checkout, session, base, restore)
+    }
+
     fn acquire_or_restore_worktree(
         &self,
         project_id: &LocalProjectId,
@@ -521,6 +535,13 @@ impl WorktreePort for GitWorktreeManager {
 
     fn inspect_git_summary(&self, root: &Path) -> LocalProjectGitSummary {
         inspect_git_summary(root)
+    }
+    fn inspect_git_summary_with_hosts(
+        &self,
+        root: &Path,
+        git_hosts: &[lody_ports::GitHostInstanceDescriptor],
+    ) -> LocalProjectGitSummary {
+        inspect_git_summary_with_hosts(root, git_hosts)
     }
 
     fn probe_local_project_member(&self, root: &Path) -> ProjectLocalMemberProbe {
@@ -608,8 +629,10 @@ impl WorktreePort for GitWorktreeManager {
         &self,
         home_dir: &Path,
         known_fingerprint: Option<&str>,
+        data_dir: Option<&Path>,
+        magpie_gateway_url: Option<&str>,
     ) -> PortResult<ProjectSkillsListing> {
-        list_global_skills(home_dir, known_fingerprint)
+        list_global_skills(home_dir, known_fingerprint, data_dir, magpie_gateway_url)
     }
 
     fn resolve_session_worktree_path(

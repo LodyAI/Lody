@@ -116,6 +116,26 @@ pub trait ProjectStorePort: Send + Sync {
         self.register_project(name, root_path)
     }
 
+    /// Registers or refreshes a project row including synced git metadata fields.
+    fn register_project_with_git_summary(
+        &self,
+        name: &str,
+        root_path: &std::path::Path,
+        now_ms: u64,
+        _git_summary: Option<&LocalProjectGitSummary>,
+    ) -> PortResult<LocalProjectRecord> {
+        self.register_project_at(name, root_path, now_ms)
+    }
+
+    /// Updates only synced git metadata on an existing project row; returns `Ok(true)` if changed.
+    fn sync_project_git_summary(
+        &self,
+        _project_id: &LocalProjectId,
+        _git_summary: &LocalProjectGitSummary,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
+
     fn register_project(
         &self,
         name: &str,
@@ -171,6 +191,13 @@ pub trait InboxStorePort: Send + Sync {
         session_id: &SessionId,
         paused: bool,
     ) -> PortResult<()>;
+    fn is_inbox_paused(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+    ) -> PortResult<bool> {
+        Ok(false)
+    }
     fn is_input_ended(
         &self,
         _workspace_id: &WorkspaceId,

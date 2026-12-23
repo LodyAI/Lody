@@ -31,7 +31,7 @@ export const Loading: Story = {
 export const Idle: Story = {
   args: {
     state: 'idle',
-    invitationOrganizationName: 'Loro',
+    invitationOrganizationName: 'Lody',
     inviterEmail: 'zoe@loro.dev',
   },
 };
@@ -39,7 +39,7 @@ export const Idle: Story = {
 export const IdleWithoutInviter: Story = {
   args: {
     state: 'idle',
-    invitationOrganizationName: 'Loro',
+    invitationOrganizationName: 'Lody',
   },
 };
 
@@ -72,7 +72,7 @@ export const VerificationRequired: Story = {
 export const Success: Story = {
   args: {
     state: 'success',
-    organizationName: 'Loro',
+    organizationName: 'Lody',
   },
 };
 

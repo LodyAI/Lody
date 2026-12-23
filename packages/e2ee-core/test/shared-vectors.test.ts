@@ -4,7 +4,11 @@ import { describe, expect, it } from 'vitest';
 import manifest from './shared-vectors.json';
 
 const here = new URL('.', import.meta.url);
-const lodyOnly = new Set(['pairing-vector.json', 'execution-intent-v2-vector.json']);
+const lodyOnly = new Set([
+  'pairing-vector.json',
+  'execution-intent-v2-vector.json',
+  'pq-boundary-vector.json',
+]);
 
 describe('cross-implementation vectors stay byte-identical with loro-repo', () => {
   it('matches the pinned sha256 of every shared vector file', () => {

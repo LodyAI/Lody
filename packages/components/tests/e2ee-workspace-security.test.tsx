@@ -1332,6 +1332,106 @@ describe('recovery vault settings actions', () => {
     }
   });
 
+  it('lets the person retry after dismissing the Mac prompt without opening another picker', async () => {
+    const view = await mount(
+      {
+        hasVault: false,
+        replacing: false,
+        covered: [workspace('a', { kind: 'notSet' })],
+        uncovered: [],
+      },
+      {
+        'e2ee.recoveryPasskeyDefaultLabel': () => 'Work Mac',
+        'e2ee.createRecoveryVault': () => {
+          throw new Error('e2ee_recovery_cancelled');
+        },
+      },
+      undefined,
+      { workspaceId: 'a' }
+    );
+    try {
+      await view.clickId('e2ee-recovery-backup-here');
+      await act(async () => dialogButton('e2ee.recovery.createWithPasskey')!.click());
+      expect(document.body.textContent).not.toContain('e2ee.recovery.passkeyPhoneHelp');
+      expect(view.text).not.toContain('e2ee.recovery.failed');
+      await view.clickId('e2ee-recovery-backup-here');
+      expect(dialogButton('e2ee.recovery.createWithPasskey')).toBeTruthy();
+    } finally {
+      view.done();
+    }
+  });
+
+  it.each(['phone', 'password', 'file'] as const)(
+    'keeps the original workspace when local passkey creation is unavailable and the person selects %s',
+    async (choice) => {
+      let backedUp = false;
+      const view = await mount(
+        () => ({
+          hasVault: backedUp,
+          replacing: false,
+          covered: [
+            workspace('a', backedUp ? { kind: 'verified', update: 1 } : { kind: 'notSet' }),
+          ],
+          uncovered: [],
+        }),
+        {
+          'e2ee.recoveryPasskeyDefaultLabel': () => 'Work Mac',
+          'e2ee.createRecoveryVault': (input) => {
+            const request = input as { method: string; allowOtherDevice?: boolean } | undefined;
+            if (request?.method === 'passkey' && !request.allowOtherDevice)
+              throw new Error('e2ee_recovery_passkey-not-configured');
+            const created = { outcome: 'created', vaultId: 'vault' };
+            if (choice !== 'phone') {
+              expect(request?.method ?? 'file').toBe(choice);
+              return created;
+            }
+            expect(input).toEqual({
+              method: 'passkey',
+              label: 'Work Mac',
+              backupWorkspaceId: 'a',
+              allowOtherDevice: true,
+            });
+            backedUp = true;
+            return {
+              ...created,
+              backup: {
+                outcome: 'settled',
+                results: [{ workspaceId: 'a', outcome: 'Committed', recoverable: true }],
+              },
+            };
+          },
+          'e2ee.setupWorkspaceRecovery': (id, method) => {
+            expect([id, method]).toEqual(['a', choice]);
+            backedUp = true;
+            return { outcome: 'Committed', recoverable: true };
+          },
+        },
+        undefined,
+        { workspaceId: 'a' }
+      );
+      try {
+        await view.clickId('e2ee-recovery-backup-here');
+        await act(async () => dialogButton('e2ee.recovery.createWithPasskey')!.click());
+        expect(document.body.textContent).toContain('e2ee.recovery.passkeyPhoneHelp');
+        expect(view.text).not.toContain('e2ee.recovery.failed');
+        expect(backedUp).toBe(false);
+        if (choice === 'password') {
+          await act(async () => dialogButton('e2ee.recovery.createWithPassword')!.click());
+          await typeInput('e2ee-recovery-new-password', 'correct-horse-battery-staple');
+          await typeInput('e2ee-recovery-confirm-password', 'correct-horse-battery-staple');
+          await act(async () => dialogButton('e2ee.recovery.createWithPassword')!.click());
+        } else {
+          const action = choice === 'phone' ? 'e2ee.recovery.passkeyPhone' : 'e2ee.recovery.create';
+          await act(async () => dialogButton(action)!.click());
+        }
+        expect(view.text).toContain('e2ee.recovery.setupDone');
+        expect(view.statuses).toEqual({ here: 'done' });
+      } finally {
+        view.done();
+      }
+    }
+  );
+
   it('keeps This workspace to back up when the host created the passkey vault but could not back it up', async () => {
     let planState: RecoveryPlan = {
       hasVault: false,

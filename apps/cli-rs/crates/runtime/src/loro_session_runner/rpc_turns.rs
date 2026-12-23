@@ -709,6 +709,8 @@ impl LoroSessionRunner {
         {
             matched_ids.push(offer.turn_id);
         }
+        // Release a drain waiting for a withdrawn turn's message.
+        self.wake_history_sync_slot(workspace_id, session_id);
 
         if meta_opt.is_some() {
             let pending = dp_read_pending_turns(
@@ -774,6 +776,67 @@ impl LoroSessionRunner {
         true
     }
 
+    async fn offered_turn_state(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<RpcTurnState> {
+        let dp = self.data_plane.clone();
+        let ws = workspace_id.clone();
+        let sid = session_id.to_owned();
+        let turn_id = turn_id.to_owned();
+        tokio::task::spawn_blocking(move || dp.rpc_turn_state(&ws, &sid, &turn_id))
+            .await
+            .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))?
+    }
+
+    /// A turn writes its reply as it starts. In Loro history, a reply written before the
+    /// client's message arrives is concurrent with it and can sort first on every device.
+    /// So an offered turn waits for its message, until the offer is withdrawn or the
+    /// bound passes (the message may never arrive).
+    async fn wait_for_offered_message(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: &str,
+    ) -> PortResult<()> {
+        let slot = self.slot_for(workspace_id, session_id);
+        let (is_roost, mut synced) = {
+            let guard = slot.lock();
+            (guard.is_roost, guard.history_sync_tx.subscribe())
+        };
+        // Roost orders entries by sequence, and its client uploads before the offer.
+        // A goal continuation is the daemon's own turn and has no message.
+        if is_roost || self.goal_prompt_controls.lock().contains_key(turn_id) {
+            return Ok(());
+        }
+        let key = (workspace_id.0.clone(), session_id.to_owned());
+        let bound = tokio::time::sleep(*self.offered_message_wait.read());
+        tokio::pin!(bound);
+        loop {
+            synced.borrow_and_update();
+            let offered = self
+                .rpc_pending_turns
+                .lock()
+                .get(&key)
+                .is_some_and(|list| list.iter().any(|offer| offer.turn.turn_id == turn_id));
+            if !offered
+                || self
+                    .offered_turn_state(workspace_id, session_id, turn_id)
+                    .await?
+                    != RpcTurnState::AwaitingHistory
+            {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = synced.changed() => {}
+                _ = self.shutdown_token.cancelled() => return Ok(()),
+                _ = &mut bound => return Ok(()),
+            }
+        }
+    }
+
     /// A receipt or a terminal row can sync while this offer waits behind an
     /// active prompt. Recheck at consumption without holding the mailbox lock.
     pub(super) async fn take_next_rpc_pending_turn(
@@ -792,14 +855,11 @@ impl LoroSessionRunner {
             else {
                 return Ok(None);
             };
-            let dp = self.data_plane.clone();
-            let ws = workspace_id.clone();
-            let sid = session_id.to_owned();
-            let check_id = id.clone();
-            let state =
-                tokio::task::spawn_blocking(move || dp.rpc_turn_state(&ws, &sid, &check_id))
-                    .await
-                    .map_err(|err| PortError::new(PortErrorKind::Internal, err.to_string()))??;
+            self.wait_for_offered_message(workspace_id, session_id, &id)
+                .await?;
+            let state = self
+                .offered_turn_state(workspace_id, session_id, &id)
+                .await?;
             let pop = {
                 let mut map = self.rpc_pending_turns.lock();
                 match map.get_mut(&key) {
@@ -870,11 +930,41 @@ impl LoroSessionRunner {
         }
     }
 
+    pub(crate) fn unpause_session_inbox(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        let key = (workspace_id.0.clone(), session_id.to_owned());
+        let mut was_paused = false;
+        if let Some(slot) = self.slots.lock().get(&key).cloned() {
+            let mut guard = slot.lock();
+            if guard.state.inbox.paused {
+                guard.state.inbox.paused = false;
+                was_paused = true;
+            }
+        }
+        if crate::loro_cancel::clear_pause_inbox_and_mq(&self.deps, workspace_id, session_id)
+            || was_paused
+        {
+            crate::loro_session_lifecycle::notify_supervisor_wake(
+                &self.supervisor_wake,
+                workspace_id,
+            );
+        }
+    }
+
     pub(crate) fn offer_rpc_turn(
         &self,
         workspace_id: &WorkspaceId,
         session_id: &str,
         turn: LoroPendingUserTurn,
+    ) -> PortResult<String> {
+        self.offer_rpc_turn_with_origin(workspace_id, session_id, turn, None)
+    }
+
+    pub(crate) fn offer_rpc_turn_with_origin(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn: LoroPendingUserTurn,
+        input_origin: Option<&str>,
     ) -> PortResult<String> {
         self.note_known_workspace(workspace_id);
         if self.shutdown_token.is_cancelled() {
@@ -938,6 +1028,9 @@ impl LoroSessionRunner {
                     }
                 }
             };
+        if input_origin == Some("human") && matches!(disposition, "accepted" | "duplicate") {
+            self.unpause_session_inbox(workspace_id, session_id);
+        }
         self.schedule_session_drain(workspace_id.clone(), session_id.to_owned());
         if disposition == "accepted" {
             self.current_tonbo_hold().mark_activity("rpc-user-turn");

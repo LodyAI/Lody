@@ -303,6 +303,8 @@ const acpSessionConfigSchema = schema
       agentRoleSnapshot: schema.Any({ required: false }),
       chainDepth: schema.Number({ required: false }),
       _lodyAutomation: schema.Any({ required: false }),
+      /** Source of a conversation forked as text; display only. */
+      forkContext: schema.Any({ required: false }),
     },
     { required: false }
   )
@@ -518,6 +520,7 @@ export const sessionDocSchema = schema({
           scheduleName: schema.String({ required: false }),
           projectName: schema.String({ required: false }),
           pullRequestNumber: schema.Number({ required: false }),
+          replyPreview: schema.String({ required: false }),
         },
         { required: false }
       ),

@@ -195,6 +195,34 @@ export function formatPairingCard(input: PairingCardInput): string {
   return lines.join('\n');
 }
 
+/**
+ * Names whose workspace this command joins, printed before anything is claimed. The names
+ * are unsigned, so they are labelled; without them the command's own IDs are shown.
+ */
+export function formatPairingTarget(input: {
+  workspaceId: string;
+  accountId: string;
+  workspaceName?: string | null;
+  accountEmail?: string | null;
+  color?: boolean;
+}): string {
+  const c = makeChalk(input.color ?? false);
+  const workspaceName = input.workspaceName?.trim();
+  const accountEmail = input.accountEmail?.trim();
+  const confirmed = Boolean(workspaceName && accountEmail);
+  const row = (label: string, name: string | undefined, id: string) =>
+    formatKeyValueRow(c, label, c.bold(sanitizeTerminalText(name || id)));
+  return [
+    '',
+    `  ${c.bold('Pairing this machine with')}`,
+    row('Account', accountEmail, input.accountId),
+    row('Workspace', workspaceName, input.workspaceId),
+    confirmed
+      ? `  ${c.dim('Reported by the Lody server. Press Ctrl+C if this is not yours.')}`
+      : `  ${c.yellow('!')} Lody could not confirm these names. Press Ctrl+C if you did not create this command.`,
+  ].join('\n');
+}
+
 export function formatPairingStatusLine(
   status: string,
   options: { expiresAt?: number; nowMs?: number } = {}
