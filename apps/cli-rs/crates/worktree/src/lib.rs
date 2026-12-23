@@ -8,6 +8,7 @@ mod github;
 pub use github::is_valid_gitlab_repo_id;
 mod magpie_skills;
 pub mod project_fs;
+mod project_group;
 pub mod scan;
 pub mod turn_diff;
 
@@ -22,7 +23,8 @@ use lody_ports::{
     CheckoutBranchOutcome, ClockPort, CodeCollabFileIndexSnapshot, CodeCollabFilesPort,
     CodeCollabListDirOk, CodeCollabOpenTextOk, CodeCollabRpcResult, CodeCollabSearchFilesOk,
     DiffStorePort, DirectoryListPage, FileSearchResult, LocalProjectGitSummary, LocalProjectId,
-    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectLocalMemberProbe,
+    PortError, PortErrorKind, PortResult, ProjectFileReadResult, ProjectGroupCheckout,
+    ProjectGroupLocalRoot, ProjectGroupMemberState, ProjectGroupWorktree, ProjectLocalMemberProbe,
     ProjectSkillsListing, ScannedFileIndex, SessionId, WorkspaceDiffGitResult,
     WorkspaceDiffSummary, WorkspaceDiffSummaryScope, WorkspaceId, WorktreeLease, WorktreePort,
 };
@@ -497,6 +499,45 @@ impl WorktreePort for GitWorktreeManager {
             base_branch,
             restore_branch_name,
         )
+    }
+
+    fn project_group_dir(
+        &self,
+        group_root: &str,
+        session: &SessionId,
+        create: bool,
+    ) -> PortResult<Option<PathBuf>> {
+        project_group::group_dir(&self.repos_root, group_root, session, create)
+    }
+
+    fn resolve_project_group_local_root(&self, root: &Path) -> PortResult<ProjectGroupLocalRoot> {
+        project_group::resolve_local_root(root)
+    }
+
+    fn inspect_project_group_member(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+    ) -> PortResult<ProjectGroupMemberState> {
+        project_group::inspect_member(group_dir, dir)
+    }
+
+    fn checkout_project_group_member(
+        &self,
+        group_dir: &Path,
+        session: &SessionId,
+        checkout: ProjectGroupCheckout,
+    ) -> PortResult<ProjectGroupWorktree> {
+        self.checkout_group_member(group_dir, session, checkout)
+    }
+
+    fn link_project_group_member(
+        &self,
+        group_dir: &Path,
+        dir: &str,
+        target: &Path,
+    ) -> PortResult<()> {
+        project_group::link_member(group_dir, dir, target)
     }
 
     fn release_worktree(&self, lease: &WorktreeLease) -> PortResult<()> {

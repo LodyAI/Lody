@@ -1,0 +1,775 @@
+//! Sessions of a project group: several repositories in one working directory.
+//!
+//! `SessionMeta.projectRun` is written once by the client that created the session and
+//! afterwards only by the machine that runs it. The directory layout, branch names and stored
+//! fields are those of the TypeScript daemon, so a session opens under either engine.
+
+use crate::DaemonDependencies;
+use crate::loro_workdir::{authorize_github_checkout, github_checkout_environment};
+use lody_ports::{
+    DataPlaneRoom, DataPlaneSyncPort, ErrorCode, LocalProjectId, LoroMetaSessionInfo, PortError,
+    PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
+    ProjectGroupSource, ProjectGroupWorktree, SessionId, WorkspaceId,
+};
+use lody_telemetry::ResultObserveExt as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Number, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Weak};
+use tokio::task::JoinSet;
+
+const PARALLEL_MEMBERS: usize = 4;
+const DEFAULT_BASE: &str = "HEAD";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectRun {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    pub root: String,
+    pub members: BTreeMap<String, ProjectRunMember>,
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectRunMember {
+    o: Number,
+    pub src: MemberSource,
+    placement: MemberPlacement,
+    pub path: String,
+    pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<MemberAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    repo_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_checkout: Option<RepositoryCheckout>,
+    /// Observations and fields this version does not know, kept as they are.
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum MemberSource {
+    Github {
+        repo_full_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo_id: Option<Number>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefer_local: Option<bool>,
+    },
+    Local {
+        machine_id: String,
+        local_project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_branch: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum MemberPlacement {
+    Root { dir: String },
+    Submodule { parent: String, path: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum MemberAccess {
+    Worktree,
+    Additional,
+    Link,
+}
+
+/// Which copy of the repository holds this session's branch; decided once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum RepositoryCheckout {
+    Github,
+    Local {
+        machine_id: String,
+        local_project_id: String,
+    },
+}
+
+fn unavailable(message: impl Into<String>) -> PortError {
+    PortError::with_code(ErrorCode::WorkdirUnavailable, message)
+}
+
+fn is_safe_segment(raw: &str) -> bool {
+    let stem = raw.split('.').next().unwrap_or(raw).to_ascii_lowercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && matches!(n.as_bytes()[0], b'1'..=b'9'))
+    };
+    !raw.is_empty()
+        && !raw.ends_with(['.', ' '])
+        && !raw
+            .chars()
+            .any(|c| u32::from(c) < 32 || "\\<>:\"|?*/".contains(c))
+        && !raw.eq_ignore_ascii_case(".git")
+        && !raw.to_ascii_lowercase().starts_with(".git.")
+        && !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        && !numbered("com")
+        && !numbered("lpt")
+}
+
+fn is_member_id(raw: &str) -> bool {
+    raw.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+impl ProjectRunMember {
+    /// Members that are plain directories have no branch, base or diff.
+    pub(crate) fn is_git(&self) -> bool {
+        !matches!(
+            self.access,
+            Some(MemberAccess::Additional | MemberAccess::Link)
+        )
+    }
+}
+
+impl ProjectRun {
+    /// `Ok(None)` when the session is not a project group. A group this version cannot run is
+    /// an error, so it never falls back to its first repository alone.
+    pub(crate) fn from_fields(fields: &Map<String, Value>) -> PortResult<Option<Self>> {
+        let Some(raw) = fields.get("projectRun").filter(|raw| !raw.is_null()) else {
+            return Ok(None);
+        };
+        let run: Self = serde_json::from_value(raw.clone())
+            .map_err(|_| unavailable("Project group metadata is invalid"))?;
+        run.validate()?;
+        Ok(Some(run))
+    }
+
+    fn validate(&self) -> PortResult<()> {
+        let mut dirs = BTreeSet::new();
+        let mut sources = BTreeSet::new();
+        let mut orders = BTreeSet::new();
+        let valid = self.members.len() >= 2
+            && !self.id.is_empty()
+            && self.root.starts_with("project-")
+            && self.root.ends_with(&format!("-{}", self.id))
+            && is_safe_segment(&self.root)
+            && self.members.iter().all(|(id, member)| {
+                let placed = match &member.placement {
+                    MemberPlacement::Root { dir } => is_safe_segment(dir) && member.path == *dir,
+                    MemberPlacement::Submodule { parent, .. } => self.members.contains_key(parent),
+                };
+                is_member_id(id)
+                    && placed
+                    && !member.base.is_empty()
+                    && dirs.insert(member.path.to_lowercase())
+                    && orders.insert(member.o.to_string())
+                    && sources.insert(match &member.src {
+                        MemberSource::Github { repo_full_name, .. } => {
+                            repo_full_name.to_lowercase()
+                        }
+                        MemberSource::Local {
+                            machine_id,
+                            local_project_id,
+                            ..
+                        } => format!("{machine_id}\n{local_project_id}"),
+                    })
+            });
+        if !valid {
+            return Err(unavailable("Project group metadata is invalid"));
+        }
+        if self
+            .members
+            .values()
+            .any(|member| matches!(member.placement, MemberPlacement::Submodule { .. }))
+        {
+            return Err(unavailable(
+                "Project groups with submodule members are not supported yet",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ordered(&self) -> Vec<(&String, &ProjectRunMember)> {
+        let mut members: Vec<_> = self.members.iter().collect();
+        members.sort_by(|(_, a), (_, b)| {
+            a.o.as_f64()
+                .partial_cmp(&b.o.as_f64())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        members
+    }
+
+    /// The single-repository fields older readers use, published with the same snapshot.
+    fn meta_patch(&self) -> PortResult<BTreeMap<String, Value>> {
+        let run = serde_json::to_value(self)
+            .map_err(|_| unavailable("Project group metadata is invalid"))?;
+        let mut patch = BTreeMap::from([("projectRun".to_owned(), run)]);
+        let Some((_, first)) = self.ordered().into_iter().next() else {
+            return Ok(patch);
+        };
+        let mut project = Map::new();
+        match &first.src {
+            MemberSource::Github { repo_full_name, .. } => {
+                project.insert("kind".into(), "github".into());
+                project.insert("repoFullName".into(), repo_full_name.clone().into());
+                project.insert("branch".into(), first.base.clone().into());
+                patch.insert("repoFullName".into(), repo_full_name.clone().into());
+            }
+            MemberSource::Local {
+                local_project_id, ..
+            } => {
+                project.insert("kind".into(), "local".into());
+                project.insert("localProjectId".into(), local_project_id.clone().into());
+                if first.is_git() {
+                    project.insert("branch".into(), first.base.clone().into());
+                }
+                project.insert("useWorktree".into(), first.is_git().into());
+                if let Some(name) = &first.repo_full_name {
+                    project.insert("githubRepoFullName".into(), name.clone().into());
+                    patch.insert("repoFullName".into(), name.clone().into());
+                }
+            }
+        }
+        patch.insert("project".into(), Value::Object(project));
+        patch.insert("isWorktree".into(), first.is_git().into());
+        if let Some(branch) = &first.branch {
+            patch.insert("branchName".into(), branch.clone().into());
+        }
+        Ok(patch)
+    }
+
+    /// What an agent has to know about the directory it starts in.
+    pub(crate) fn prompt_context(&self) -> String {
+        let quote = |raw: &str| Value::from(raw).to_string();
+        let members: Vec<String> = self
+            .ordered()
+            .into_iter()
+            .map(|(id, member)| {
+                let source = match &member.src {
+                    MemberSource::Github { repo_full_name, .. } => {
+                        let local = matches!(
+                            member.repository_checkout,
+                            Some(RepositoryCheckout::Local { .. })
+                        );
+                        let note = if local {
+                            ", local copy, native Git/GitHub credentials"
+                        } else {
+                            ""
+                        };
+                        format!("{repo_full_name}{note}")
+                    }
+                    _ if member.is_git() => "local repository".to_owned(),
+                    _ => "non-Git directory, not isolated".to_owned(),
+                };
+                let access = match member.access {
+                    Some(MemberAccess::Link) => "link".to_owned(),
+                    Some(MemberAccess::Additional) => format!(
+                        "additional; additional directory member:{id} supplied to the Provider"
+                    ),
+                    _ => format!("worktree; base {}", quote(&member.base)),
+                };
+                format!(
+                    "- {}: {} ({source}), access {access}",
+                    quote(id),
+                    quote(&member.path)
+                )
+            })
+            .collect();
+        let instructions = self
+            .instructions
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("\n\nProject group instructions:\n{text}"))
+            .unwrap_or_default();
+        format!(
+            "\n\nProject group: {}\nMembers are listed below. Run Git only in worktree members. \
+             Non-Git directory members are not isolated and modify their registered original \
+             directory directly:\n{}{instructions}",
+            quote(&self.name),
+            members.join("\n")
+        )
+    }
+}
+
+pub(crate) async fn read_project_run(
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> PortResult<Option<ProjectRun>> {
+    let dp = Arc::clone(data_plane);
+    let ws = workspace_id.clone();
+    let sid = session_id.to_owned();
+    let fields = blocking(move || dp.read_session_meta_fields_map(&ws, &sid)).await?;
+    fields.map_or(Ok(None), |fields| ProjectRun::from_fields(&fields))
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> PortResult<T> + Send + 'static,
+) -> PortResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| unavailable("Project group task failed"))?
+        .map_err(|err| unavailable(err.message()))
+}
+
+/// Resolves the session's group directory, creating what is missing of it.
+/// `None` when the session does not belong to a project group.
+pub(crate) async fn resolve_project_group_workdir(
+    deps: &Arc<DaemonDependencies>,
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
+    workspace_id: &WorkspaceId,
+    meta: &LoroMetaSessionInfo,
+    create: bool,
+) -> PortResult<Option<PathBuf>> {
+    let Some(run) = read_project_run(data_plane, workspace_id, &meta.session_id).await? else {
+        return Ok(None);
+    };
+    if !create {
+        let port = Arc::clone(&deps.worktree);
+        let sid = SessionId(meta.session_id.clone());
+        return blocking(move || port.project_group_dir(&run.root, &sid, false))
+            .await?
+            .ok_or_else(|| unavailable("Project group directory does not exist"))
+            .map(Some);
+    }
+    let group = Group {
+        deps: Arc::clone(deps),
+        data_plane: Arc::clone(data_plane),
+        workspace_id: workspace_id.clone(),
+        meta: meta.clone(),
+        session_id: SessionId(meta.session_id.clone()),
+    };
+    // Stopping the turn must not abandon half of the work or let a second turn start it again,
+    // so it finishes on its own and the next turn waits for it.
+    tokio::spawn(async move {
+        let lock = session_lock(&group.session_id.0);
+        let _guard = lock.lock().await;
+        group.materialize().await
+    })
+    .await
+    .map_err(|_| unavailable("Project group task failed"))?
+    .map(Some)
+}
+
+fn session_lock(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: LazyLock<parking_lot::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
+        LazyLock::new(Default::default);
+    let mut locks = LOCKS.lock();
+    if let Some(lock) = locks.get(session_id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    locks.insert(session_id.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+enum MemberTarget {
+    Directory(PathBuf),
+    Repository(ProjectGroupSource),
+}
+
+struct Group {
+    deps: Arc<DaemonDependencies>,
+    data_plane: Arc<dyn DataPlaneSyncPort>,
+    workspace_id: WorkspaceId,
+    meta: LoroMetaSessionInfo,
+    session_id: SessionId,
+}
+
+impl Group {
+    async fn materialize(&self) -> PortResult<PathBuf> {
+        // Read again: the previous holder of the lock may have finished the work.
+        let mut run = read_project_run(&self.data_plane, &self.workspace_id, &self.session_id.0)
+            .await?
+            .ok_or_else(|| unavailable("Project group metadata is missing"))?;
+        let port = Arc::clone(&self.deps.worktree);
+        let (root, sid) = (run.root.clone(), self.session_id.clone());
+        let dir = blocking(move || port.project_group_dir(&root, &sid, true))
+            .await?
+            .ok_or_else(|| unavailable("Project group directory is unavailable"))?;
+        // An existing group opens without its remotes and without the original projects.
+        if self.refresh_existing(&dir, &mut run).await? {
+            return Ok(dir);
+        }
+
+        let targets = self.resolve_members(&mut run).await?;
+        // Record the chosen copies before the first branch exists, so a retry never picks
+        // another copy and leaves that branch behind.
+        self.publish(&run).await?;
+        let mut waiting: Vec<_> = targets.into_iter().rev().collect();
+        let mut running = JoinSet::new();
+        let mut failures = Vec::new();
+        loop {
+            while running.len() < PARALLEL_MEMBERS
+                && let Some((id, target)) = waiting.pop()
+            {
+                let member = run.members[&id].clone();
+                let (port, dir, sid) = (
+                    Arc::clone(&self.deps.worktree),
+                    dir.clone(),
+                    self.session_id.clone(),
+                );
+                let now_ms = i64::try_from(self.deps.clock.now_epoch_ms().0).unwrap_or(i64::MAX);
+                running.spawn_blocking(move || {
+                    let created = match target {
+                        MemberTarget::Directory(target) => port
+                            .link_project_group_member(&dir, &member.path, &target)
+                            .map(|()| None),
+                        MemberTarget::Repository(source) => port
+                            .checkout_project_group_member(
+                                &dir,
+                                &sid,
+                                ProjectGroupCheckout {
+                                    source,
+                                    dir: member.path.clone(),
+                                    base: Some(member.base).filter(|base| base != DEFAULT_BASE),
+                                    restore: member.branch,
+                                    now_ms,
+                                },
+                            )
+                            .map(Some),
+                    };
+                    (id, member.path, created)
+                });
+            }
+            // Members already started run to completion even after another one failed.
+            let Some(finished) = running.join_next().await else {
+                break;
+            };
+            let (id, path, created) =
+                finished.map_err(|_| unavailable("Project group task failed"))?;
+            match created {
+                Ok(worktree) => {
+                    if let Some(member) = run.members.get_mut(&id) {
+                        record_member(member, worktree);
+                    }
+                    if let Err(err) = self.publish(&run).await {
+                        failures.push(err.message().to_owned());
+                    }
+                }
+                Err(err) => failures.push(format!("{path}: {}", err.message())),
+            }
+        }
+        if failures.is_empty() {
+            Ok(dir)
+        } else {
+            Err(unavailable(format!(
+                "Project member preparation failed ({})",
+                failures.join("; ")
+            )))
+        }
+    }
+
+    /// Whether every member is already there.
+    async fn refresh_existing(&self, dir: &Path, run: &mut ProjectRun) -> PortResult<bool> {
+        let created = run.members.values().all(|member| match member.access {
+            Some(MemberAccess::Worktree) => member.branch.is_some() && member.base != DEFAULT_BASE,
+            // The TypeScript daemon hands "additional" directories to the agent directly.
+            // This one reaches them through the link.
+            Some(MemberAccess::Link) => true,
+            _ => false,
+        });
+        if !created {
+            return Ok(false);
+        }
+        let mut changed = false;
+        for member in run.members.values_mut() {
+            let (port, dir, path) = (
+                Arc::clone(&self.deps.worktree),
+                dir.to_path_buf(),
+                member.path.clone(),
+            );
+            if let (
+                false,
+                MemberSource::Local {
+                    local_project_id, ..
+                },
+            ) = (member.is_git(), &member.src)
+            {
+                let link = async {
+                    let target = self.local_root(local_project_id).await?;
+                    blocking(move || port.link_project_group_member(&dir, &path, &target)).await
+                };
+                link.await.log_warn_if_err("project_group.repair_link");
+                continue;
+            }
+            let state = blocking(move || port.inspect_project_group_member(&dir, &path)).await?;
+            let ProjectGroupMemberState::Ready { branch } = state else {
+                return Ok(false);
+            };
+            if branch.is_some() && branch != member.branch {
+                member.branch = branch;
+                changed = true;
+            }
+        }
+        if changed {
+            self.publish(run).await?;
+        }
+        Ok(true)
+    }
+
+    async fn publish(&self, run: &ProjectRun) -> PortResult<()> {
+        let mut run = run.clone();
+        let (dp, ws, sid) = (
+            Arc::clone(&self.data_plane),
+            self.workspace_id.clone(),
+            self.session_id.0.clone(),
+        );
+        blocking(move || {
+            // Diff totals are published on their own and may be newer than this snapshot.
+            if let Some(fields) = dp.read_session_meta_fields_map(&ws, &sid)?
+                && let Some(current) = ProjectRun::from_fields(&fields)?
+            {
+                for (id, member) in &mut run.members {
+                    if let Some(diff) = current.members.get(id).and_then(|m| m.extra.get("diff"))
+                        && member.is_git()
+                    {
+                        member.extra.insert("diff".into(), diff.clone());
+                    }
+                }
+            }
+            dp.update_loro_session_meta_fields(&ws, &sid, &run.meta_patch()?)
+        })
+        .await
+    }
+
+    async fn local_root(&self, project_id: &str) -> PortResult<PathBuf> {
+        let deps = Arc::clone(&self.deps);
+        let dp = Arc::clone(&self.data_plane);
+        let ws = self.workspace_id.clone();
+        let id = project_id.to_owned();
+        blocking(move || {
+            if let Ok(Some(root)) = dp.read_local_project_root(&ws, &deps.machine_id.0, &id) {
+                return Ok(root);
+            }
+            crate::project_ops::get_session_project(&deps, &ws, &LocalProjectId(id))?
+                .map(|project| project.root_path)
+                .ok_or_else(|| unavailable("Project group member is unavailable"))
+        })
+        .await
+    }
+
+    async fn inspect_root(&self, project_id: &str) -> PortResult<ProjectGroupLocalRoot> {
+        let root = self.local_root(project_id).await?;
+        let port = Arc::clone(&self.deps.worktree);
+        blocking(move || port.resolve_project_group_local_root(&root)).await
+    }
+
+    /// Resolves every member before anything is created and fills in the recorded choices.
+    async fn resolve_members(
+        &self,
+        run: &mut ProjectRun,
+    ) -> PortResult<Vec<(String, MemberTarget)>> {
+        let mut targets = Vec::new();
+        let mut roots = BTreeSet::new();
+        let mut names = BTreeSet::new();
+        for (id, member) in &mut run.members {
+            let (repository, local_project_id) = match &member.src {
+                MemberSource::Local {
+                    machine_id,
+                    local_project_id,
+                    ..
+                } => {
+                    self.require_this_machine(machine_id)?;
+                    (None, Some(local_project_id.clone()))
+                }
+                MemberSource::Github {
+                    repo_full_name,
+                    prefer_local,
+                    ..
+                } => {
+                    let local = match &member.repository_checkout {
+                        Some(RepositoryCheckout::Local {
+                            machine_id,
+                            local_project_id,
+                        }) => {
+                            self.require_this_machine(machine_id)?;
+                            Some(local_project_id.clone())
+                        }
+                        None if *prefer_local == Some(true) => {
+                            self.find_local_copy(repo_full_name).await?
+                        }
+                        _ => None,
+                    };
+                    (Some(repo_full_name.clone()), local)
+                }
+            };
+            let not_here = |repository: &str| {
+                unavailable(format!(
+                    "Repository {repository} is not on this machine; untick this member or add a \
+                     local copy."
+                ))
+            };
+            let prefer_local = matches!(
+                member.src,
+                MemberSource::Github {
+                    prefer_local: Some(true),
+                    ..
+                }
+            );
+            let target = match (local_project_id, repository) {
+                (Some(project_id), repository) => {
+                    let found = self.inspect_root(&project_id).await.map_err(|err| {
+                        unavailable(format!("{}: {}", member.path, err.message()))
+                    })?;
+                    if let Some(expected) = &repository
+                        && !found
+                            .github_repo_full_name
+                            .as_ref()
+                            .is_some_and(|name| name.eq_ignore_ascii_case(expected))
+                    {
+                        return Err(not_here(expected));
+                    }
+                    if !roots.insert(found.root.clone()) {
+                        return Err(unavailable(
+                            "Project group contains the same Git root more than once",
+                        ));
+                    }
+                    if repository.is_some() {
+                        member.repository_checkout = Some(RepositoryCheckout::Local {
+                            machine_id: self.deps.machine_id.0.clone(),
+                            local_project_id: project_id,
+                        });
+                    }
+                    if found.is_git {
+                        if let Some(name) = repository.or(found.github_repo_full_name) {
+                            member.repo_full_name = Some(name);
+                        }
+                        let repo_id = crate::loro_workdir::ts_local_repo_keys(&found.root)
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| unavailable("Project group member is unavailable"))?;
+                        MemberTarget::Repository(ProjectGroupSource::Local {
+                            repo_id,
+                            root: found.root,
+                        })
+                    } else {
+                        MemberTarget::Directory(found.root)
+                    }
+                }
+                (None, Some(repository)) => {
+                    if prefer_local && self.deps.backend.is_none() {
+                        return Err(not_here(&repository));
+                    }
+                    if prefer_local {
+                        member.repository_checkout = Some(RepositoryCheckout::Github);
+                    }
+                    member.repo_full_name = Some(repository.clone());
+                    let credential = authorize_github_checkout(
+                        &self.deps,
+                        &self.workspace_id,
+                        &self.meta,
+                        &repository,
+                    )
+                    .await
+                    .map_err(|err| unavailable(err.message()))?;
+                    if credential
+                        .as_ref()
+                        .is_some_and(|c| !c.repository.eq_ignore_ascii_case(&repository))
+                    {
+                        return Err(unavailable("GitHub credential repository mismatch"));
+                    }
+                    MemberTarget::Repository(ProjectGroupSource::Github {
+                        environment: credential.as_ref().map(github_checkout_environment),
+                        repository,
+                    })
+                }
+                (None, None) => return Err(unavailable("Project group member is unavailable")),
+            };
+            if let (MemberTarget::Repository(_), Some(name)) = (&target, &member.repo_full_name)
+                && !names.insert(name.to_lowercase())
+            {
+                return Err(unavailable("Project group contains duplicate repositories"));
+            }
+            targets.push((id.clone(), target));
+        }
+        Ok(targets)
+    }
+
+    fn require_this_machine(&self, machine_id: &str) -> PortResult<()> {
+        if machine_id == self.deps.machine_id.0 {
+            Ok(())
+        } else {
+            Err(unavailable(
+                "Project group member belongs to another machine",
+            ))
+        }
+    }
+
+    /// The most recently opened local project that really is a copy of `repository`.
+    async fn find_local_copy(&self, repository: &str) -> PortResult<Option<String>> {
+        let (dp, ws) = (Arc::clone(&self.data_plane), self.workspace_id.clone());
+        let room = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:mf:{}", ws.0, self.deps.machine_id.0),
+        };
+        let rows = blocking(move || dp.flock_scan_prefix(&ws, &room, &["localProject"])).await?;
+        let mut candidates: Vec<(f64, String)> = rows
+            .iter()
+            .filter(|(_, row)| {
+                row.get("githubRepoFullName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(repository))
+            })
+            .filter_map(|(key, row)| {
+                let id = row
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .or_else(|| key.get(1).map(String::as_str))?;
+                let opened = row
+                    .get("lastOpenedAtMs")
+                    .and_then(Value::as_f64)
+                    .or_else(|| row.get("createdAtMs").and_then(Value::as_f64));
+                Some((opened.unwrap_or(0.0), id.to_owned()))
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, id) in candidates {
+            if let Ok(found) = self.inspect_root(&id).await
+                && found
+                    .github_repo_full_name
+                    .is_some_and(|name| name.eq_ignore_ascii_case(repository))
+            {
+                return Ok(Some(id));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn record_member(member: &mut ProjectRunMember, worktree: Option<ProjectGroupWorktree>) {
+    let Some(worktree) = worktree else {
+        member.access = Some(MemberAccess::Link);
+        member.branch = None;
+        member.repo_full_name = None;
+        for observation in ["dirty", "unpushed", "diff"] {
+            member.extra.remove(observation);
+        }
+        return;
+    };
+    member.access = Some(MemberAccess::Worktree);
+    if worktree.branch.is_some() {
+        member.branch = worktree.branch;
+    }
+    if let Some(base) = worktree.base {
+        member.base = base;
+    }
+}

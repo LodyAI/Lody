@@ -240,6 +240,16 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
     ) -> PortResult<Option<SessionMetaSnapshot>>;
+    /// Every local project of `machine_id` that a project group session can reach, including
+    /// through its parent. Empty for any other session.
+    fn read_project_group_local_projects(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &SessionId,
+        _machine_id: &MachineId,
+    ) -> PortResult<Vec<LocalProjectId>> {
+        Ok(Vec::new())
+    }
     /// Read-only PR linkage for a Session, including owner linkage for child Tabs.
     /// Writable `SessionMetaSnapshot` keeps only the Session's own links.
     fn read_effective_linked_pull_requests(

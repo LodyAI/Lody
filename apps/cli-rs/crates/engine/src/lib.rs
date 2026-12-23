@@ -10,6 +10,7 @@ pub mod history;
 pub mod hub;
 pub mod lody_routes;
 pub mod memory_budget;
+mod project_group_scope;
 pub mod projects;
 pub mod repo_client;
 pub mod roost_transport;

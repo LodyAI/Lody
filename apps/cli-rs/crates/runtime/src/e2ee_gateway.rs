@@ -1065,20 +1065,30 @@ impl E2eeRemoteRpcGateway {
             inner: self.clock.as_ref(),
             server_ms: trust.authenticated_wall_clock_ms(),
         };
-        let decision = self.machine_sharing.lock().authorize_from_cache(
-            &effective_clock,
-            &ms_scope,
-            &device.membership_id,
-            local_project_id.as_ref(),
-            None,
+        // A project group is open to those who may use every project in it.
+        let group = self.engine.read_project_group_local_projects(
+            workspace_id,
+            session_id,
+            &self.machine_id,
         )?;
-        Ok(match decision {
-            MachineExecutionDecision::Allowed { .. } => Some(true),
-            MachineExecutionDecision::Denied {
-                reason: MachineExecutionDenialReason::PolicyUnavailable,
-            } => None,
-            MachineExecutionDecision::Denied { .. } => Some(false),
-        })
+        let mut verdict = Some(true);
+        for project in std::iter::once(local_project_id.as_ref()).chain(group.iter().map(Some)) {
+            let decision = self.machine_sharing.lock().authorize_from_cache(
+                &effective_clock,
+                &ms_scope,
+                &device.membership_id,
+                project,
+                None,
+            )?;
+            match decision {
+                MachineExecutionDecision::Allowed { .. } => {}
+                MachineExecutionDecision::Denied {
+                    reason: MachineExecutionDenialReason::PolicyUnavailable,
+                } => verdict = None,
+                MachineExecutionDecision::Denied { .. } => return Ok(Some(false)),
+            }
+        }
+        Ok(verdict)
     }
 
     /// Evaluates full ledger and `MachineSharingV4` authority for encrypted preview access.
@@ -1180,6 +1190,32 @@ impl E2eeRemoteRpcGateway {
             inner: self.clock.as_ref(),
             server_ms: trust.authenticated_wall_clock_ms(),
         };
+
+        // A project group is open to those who may use every project in it.
+        if let E2eeFeatureTarget::Session { session_id }
+        | E2eeFeatureTarget::SessionRead { session_id } = target
+            && device.membership_id != trust_state.owner_membership_id
+        {
+            let group = self.engine.read_project_group_local_projects(
+                workspace_id,
+                &SessionId(session_id.clone()),
+                &self.machine_id,
+            )?;
+            for project in group {
+                self.evaluate_machine_sharing_for_project(
+                    trust,
+                    trust_state,
+                    device,
+                    policy,
+                    target,
+                    workspace_id,
+                    Some(project),
+                    &ms_scope,
+                    &effective_clock,
+                )
+                .await?;
+            }
+        }
 
         self.evaluate_machine_sharing_for_project(
             trust,

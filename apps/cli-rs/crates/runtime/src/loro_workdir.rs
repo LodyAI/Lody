@@ -171,6 +171,18 @@ pub(crate) async fn authorize_github_checkout(
     })?
 }
 
+pub(crate) fn github_checkout_environment(
+    credential: &lody_ports::backend::GithubReadCredential,
+) -> BTreeMap<String, String> {
+    use base64::Engine as _;
+    let value = base64::engine::general_purpose::STANDARD
+        .encode(format!("x-access-token:{}", credential.token));
+    lody_env::github_checkout_env(
+        &credential.repository.to_ascii_lowercase(),
+        format!("Authorization: Basic {value}"),
+    )
+}
+
 /// Admission is checked on the execution machine before the first fetch.
 /// Both read-only lookups and resuming a checkout must work without GitHub.
 pub(crate) async fn prepare_github_worktree(
@@ -219,12 +231,8 @@ pub(crate) async fn prepare_github_worktree_with_fork(
     let repo_owned = repo.to_ascii_lowercase();
     tokio::task::spawn_blocking(move || {
         if let Some(c) = credential {
-            use base64::Engine as _;
-            let value = base64::engine::general_purpose::STANDARD
-                .encode(format!("x-access-token:{}", c.token));
             let repository = c.repository.to_ascii_lowercase();
-            let environment =
-                lody_env::github_checkout_env(&repository, format!("Authorization: Basic {value}"));
+            let environment = github_checkout_environment(&c);
             let checkout = lody_ports::execution::GithubCheckout {
                 repository,
                 environment,
@@ -380,6 +388,26 @@ async fn resolve_loro_session_workdir_inner(
         resolved.persist_branch_name = None;
         resolved.persist_base_branch = None;
         return Ok(resolved);
+    }
+
+    if let Some(cwd) = crate::project_group::resolve_project_group_workdir(
+        deps,
+        data_plane,
+        workspace_id,
+        meta,
+        create_worktree_if_missing,
+    )
+    .await?
+    {
+        // The group records its own branches and bases per member.
+        return Ok(ResolvedLoroWorkdir {
+            cwd,
+            worktree_lease: None,
+            persist_is_worktree: false,
+            persist_branch_name: None,
+            persist_base_branch: None,
+            gitlab_config_entries: Vec::new(),
+        });
     }
 
     let wants_worktree = meta.use_worktree || meta.is_worktree;

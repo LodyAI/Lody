@@ -609,6 +609,20 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     {
         Ok(mut prompt_blocks) => {
             prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
+            if meta.acp_session_id.is_none()
+                && meta.parent_session_id.is_none()
+                && goal_control.is_none()
+                && let Ok(Some(run)) = crate::project_group::read_project_run(
+                    &sink.data_plane,
+                    workspace_id,
+                    session_id,
+                )
+                .await
+            {
+                prompt_blocks.push(lody_ports::AcpPromptBlock::Text {
+                    text: run.prompt_context(),
+                });
+            }
             if let Err(err) = apply_turn_config_options(&port, turn).await {
                 Err(err)
             } else {
