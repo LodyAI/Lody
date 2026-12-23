@@ -140,7 +140,7 @@ fn missing() -> Value {
 }
 
 fn view(c: &Value, revision: u64) -> Value {
-    let mut v = c.clone();
+    let mut v = lody_ports::strip_managed_profile_legacy_guards(c);
     v["revision"] = json!(revision);
     if let Some(env) = v["env"].as_object_mut() {
         for val in env.values_mut() {
@@ -451,17 +451,19 @@ impl AgentStore {
                     {
                         return invalid();
                     }
+                    let persisted = lody_ports::encode_managed_profile_legacy_guards(&c);
                     let created = pending
                         .as_ref()
                         .and_then(|x| x["createdAt"].as_u64())
                         .unwrap_or(now);
-                    self.put("providerSetup",id,json!({"v":1,"id":id,"machineId":mid,"status":"queued","config":c,"attempt":attempt,"createdAt":created,"updatedAt":now}));
+                    self.put("providerSetup",id,json!({"v":1,"id":id,"machineId":mid,"status":"queued","config":persisted,"attempt":attempt,"createdAt":created,"updatedAt":now}));
                     return json!({"ok":true,"id":id});
                 }
-                if self.get("agentConfig", id) == Some(&c) {
+                let persisted = lody_ports::encode_managed_profile_legacy_guards(&c);
+                if self.get("agentConfig", id) == Some(&persisted) {
                     return json!({"ok":true,"id":id,"revision":current});
                 }
-                return self.publish(id, c, false);
+                return self.publish(id, persisted, false);
             }
             _ => return conflict(),
         }
@@ -606,7 +608,9 @@ impl LoroEngineHub {
                 None
             }
         });
-        Ok(Some(config.cloned()))
+        Ok(Some(
+            config.map(lody_ports::strip_managed_profile_legacy_guards),
+        ))
     }
 
     pub(crate) fn owner_list_agent_configs(
@@ -618,9 +622,25 @@ impl LoroEngineHub {
                 .rows
                 .iter()
                 .filter(|r| r["key"][0] == "agentConfig")
-                .map(|r| r["value"].clone())
+                .map(|r| lody_ports::strip_managed_profile_legacy_guards(&r["value"]))
                 .collect()
         })
+    }
+
+    pub(crate) fn owner_list_provider_setup_configs(
+        &self,
+        ws: &WorkspaceId,
+    ) -> PortResult<Vec<Value>> {
+        Ok(self
+            .with_migrated_owner_store(ws, |store| {
+                store
+                    .rows
+                    .iter()
+                    .filter(|r| r["key"][0] == "providerSetup")
+                    .map(|r| lody_ports::strip_managed_profile_legacy_guards(&r["value"]["config"]))
+                    .collect()
+            })?
+            .unwrap_or_default())
     }
 
     pub(crate) fn owner_list_unmigrated_agent_configs(

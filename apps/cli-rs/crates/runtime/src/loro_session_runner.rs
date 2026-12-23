@@ -1429,12 +1429,9 @@ impl LoroSessionRunner {
                 return;
             }
         };
-        let (mut cfg, cwd, fingerprint, gitlab_config_entries) = (
-            prepared.cfg,
-            prepared.cwd,
-            prepared.fingerprint,
-            prepared.gitlab_config_entries,
-        );
+        let (mut cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
+        let (managed_profile, gitlab_config_entries) =
+            (prepared.managed_profile, prepared.gitlab_config_entries);
         if slot.lock().ownership_lost
             || slot.lock().state.is_archived()
             || self.shutdown_token.is_cancelled()
@@ -1665,6 +1662,7 @@ impl LoroSessionRunner {
             &turn_id,
             &assistant_id,
             &cfg,
+            managed_profile.as_ref(),
             switching_agent,
             handover.as_ref(),
             &cwd,
@@ -1701,6 +1699,7 @@ impl LoroSessionRunner {
         turn_id: &str,
         assistant_id: &str,
         cfg: &AgentConfigRecord,
+        managed_profile: Option<&crate::managed_profile::ResolvedAgentProfile>,
         switching_agent: bool,
         handover: Option<&AgentSwitchHandoverPlan>,
         cwd: &Path,
@@ -1751,6 +1750,7 @@ impl LoroSessionRunner {
                                 workspace_id: workspace_id.clone(),
                                 session_id: session_id.to_string(),
                                 cfg: cfg.clone(),
+                                managed_profile: managed_profile.cloned(),
                                 meta: meta.clone(),
                                 turn_id: turn_id.to_string(),
                                 switching_agent,

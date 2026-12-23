@@ -1789,3 +1789,106 @@ pub const CHILD_CREDENTIAL_ENV_BLOCKLIST: [&str; 14] = [
     "GH_TOKEN",
     "GITHUB_TOKEN",
 ];
+
+/// Legacy launch guard sentinels matching `packages/shared/src/agent-account-profile.ts`
+/// and `packages/shared/src/codex-auth-profile.ts`.
+pub const AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD: &str = "\0lody-account-profile-v1";
+pub const CODEX_PROFILE_LEGACY_LAUNCH_GUARD: &str = "\0lody-codex-profile-v1";
+
+enum LegacyGuardKind {
+    RuntimeOverride(&'static str, &'static str),
+    Env(&'static str, &'static str),
+}
+
+fn managed_profile_legacy_guard(raw: &Value) -> Option<LegacyGuardKind> {
+    if raw.get("codexAuth").is_some_and(|v| !v.is_null()) {
+        return Some(LegacyGuardKind::RuntimeOverride(
+            "codexPath",
+            CODEX_PROFILE_LEGACY_LAUNCH_GUARD,
+        ));
+    }
+    if raw.get("accountProfile").is_some_and(|v| !v.is_null()) {
+        return match raw.get("agentType").and_then(Value::as_str) {
+            Some("claude") => Some(LegacyGuardKind::RuntimeOverride(
+                "claudeCodeExecutable",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            Some("grok") => Some(LegacyGuardKind::RuntimeOverride(
+                "grokPath",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            Some("minimax") => Some(LegacyGuardKind::Env(
+                "MINIMAX_CODE_PATH",
+                AGENT_ACCOUNT_PROFILE_LEGACY_LAUNCH_GUARD,
+            )),
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Strips TS `encodeAgentAccountProfileConfig` legacy launch guards when reading a raw
+/// provider config row, matching `stripManagedProfileLegacyGuards`.
+pub fn strip_managed_profile_legacy_guards(raw: &Value) -> Value {
+    let Some(guard) = managed_profile_legacy_guard(raw) else {
+        return raw.clone();
+    };
+    let mut out = raw.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    match guard {
+        LegacyGuardKind::RuntimeOverride(key, sentinel) => {
+            if let Some(ro) = obj
+                .get_mut("runtimeOverrides")
+                .and_then(Value::as_object_mut)
+                && ro.get(key).and_then(Value::as_str) == Some(sentinel)
+            {
+                ro.remove(key);
+                if ro.is_empty() {
+                    obj.remove("runtimeOverrides");
+                }
+            }
+        }
+        LegacyGuardKind::Env(key, sentinel) => {
+            if let Some(env) = obj.get_mut("env").and_then(Value::as_object_mut)
+                && env.get(key).and_then(Value::as_str) == Some(sentinel)
+            {
+                env.remove(key);
+            }
+        }
+    }
+    out
+}
+
+/// Encodes legacy launch guards onto a persisted provider config row so older clients
+/// refuse to launch an isolated account on the default account, matching
+/// `encodeAgentAccountProfileConfig`.
+pub fn encode_managed_profile_legacy_guards(raw: &Value) -> Value {
+    let Some(guard) = managed_profile_legacy_guard(raw) else {
+        return raw.clone();
+    };
+    let mut out = raw.clone();
+    let Some(obj) = out.as_object_mut() else {
+        return out;
+    };
+    match guard {
+        LegacyGuardKind::RuntimeOverride(key, sentinel) => {
+            let ro = obj
+                .entry("runtimeOverrides")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = ro.as_object_mut() {
+                map.insert(key.to_string(), Value::String(sentinel.to_string()));
+            }
+        }
+        LegacyGuardKind::Env(key, sentinel) => {
+            let env = obj
+                .entry("env")
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(map) = env.as_object_mut() {
+                map.insert(key.to_string(), Value::String(sentinel.to_string()));
+            }
+        }
+    }
+    out
+}
