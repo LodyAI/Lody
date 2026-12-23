@@ -323,8 +323,29 @@ impl LoroSessionRunner {
         guard.state.last_observed_clock_ms = now_ms;
         guard.last_activity_ms = Some(now_ms);
         let phase_before = guard.state.phase.name();
+        let activity_before = guard.state.native_activity;
         let turn_id_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
+        if matches!(
+            event,
+            KernelEvent::CancelRequested { .. }
+                | KernelEvent::ArchiveRequested
+                | KernelEvent::SubmitInput { .. }
+        ) {
+            guard.pending_native_completion = None;
+        }
         let (_, actions) = step(&mut guard.state, event);
+        if guard.state.is_archived() {
+            guard.pending_native_completion = None;
+        }
+        if guard.state.native_activity != activity_before {
+            let warm_exited = guard
+                .warm
+                .as_ref()
+                .is_none_or(|w| w.exited.load(Ordering::SeqCst));
+            guard
+                .native_watch_tx
+                .send_replace((guard.state.native_activity, warm_exited));
+        }
         let phase_after = guard.state.phase.name();
         let duration_ms = self
             .deps
@@ -2789,6 +2810,34 @@ impl LoroSessionRunner {
         if let Some(opts) = config_opts {
             self.drain_grok_always_approve_if_config(slot, sink, None, &opts)
                 .await;
+        }
+        if let KernelAction::CompleteNativeBackgroundWork {
+            turn_id,
+            interrupted,
+        } = action
+        {
+            let pending = {
+                let mut guard = slot.lock();
+                if guard
+                    .pending_native_completion
+                    .as_ref()
+                    .is_some_and(|p| p.turn_id == *turn_id)
+                {
+                    guard.pending_native_completion.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = pending {
+                self.notifications.spawn_turn_outcome(
+                    sink.workspace_id.clone(),
+                    sink.session_id.clone(),
+                    pending.turn_id,
+                    pending.assistant_id,
+                    pending.outcome,
+                    *interrupted,
+                );
+            }
         }
     }
 }

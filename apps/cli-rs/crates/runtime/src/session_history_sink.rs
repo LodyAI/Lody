@@ -2152,10 +2152,9 @@ pub(crate) async fn execute_native_completion_sink(
                 "Background agent work ended before returning to idle; result is unknown.",
             )
             .await;
-    } else {
-        let now_ms = clock.now_epoch_ms().as_u64();
-        sink.publish_last_message_at(now_ms).await;
     }
+    let now_ms = clock.now_epoch_ms().as_u64();
+    sink.publish_last_message_at(now_ms).await;
 }
 
 pub(crate) async fn publish_running_presence_for_slot(

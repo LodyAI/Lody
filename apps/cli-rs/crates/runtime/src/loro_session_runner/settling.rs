@@ -190,22 +190,40 @@ impl LoroSessionRunner {
             })),
             await_native_work: None,
             notify_completion: {
-                let notifications = Arc::clone(&self.notifications);
-                let ws_notify = workspace_id.clone();
-                let sid_notify = session_id.to_string();
-                let tid_notify = turn_id.to_string();
-                let aid_notify = assistant_id.to_string();
-                Some(Box::new(move |interrupted| {
-                    notifications.spawn_turn_outcome(
-                        ws_notify.clone(),
-                        sid_notify.clone(),
-                        tid_notify.clone(),
-                        aid_notify.clone(),
-                        outcome,
-                        interrupted,
-                    );
-                    Box::pin(async {})
-                }))
+                let defer_for_native_work = outcome == TurnOutcome::Completed
+                    && finalization_ctx.has_native_background_work;
+                {
+                    let mut guard = slot.lock();
+                    guard.pending_native_completion = if defer_for_native_work {
+                        Some(crate::kernel_action_exec::PendingNativeCompletion {
+                            turn_id: turn_id.to_string(),
+                            assistant_id: assistant_id.to_string(),
+                            outcome,
+                        })
+                    } else {
+                        None
+                    };
+                }
+                if defer_for_native_work {
+                    None
+                } else {
+                    let notifications = Arc::clone(&self.notifications);
+                    let ws_notify = workspace_id.clone();
+                    let sid_notify = session_id.to_string();
+                    let tid_notify = turn_id.to_string();
+                    let aid_notify = assistant_id.to_string();
+                    Some(Box::new(move |interrupted| {
+                        notifications.spawn_turn_outcome(
+                            ws_notify.clone(),
+                            sid_notify.clone(),
+                            tid_notify.clone(),
+                            aid_notify.clone(),
+                            outcome,
+                            interrupted,
+                        );
+                        Box::pin(async {})
+                    }))
+                }
             },
         };
 
@@ -309,19 +327,53 @@ impl LoroSessionRunner {
         if self.shutdown_token.is_cancelled() {
             return;
         }
-        let Some((events_rx, generation, is_roost)) = ({
-            let guard = slot.lock();
+        let (pump_args, orphaned_completion) = {
+            let mut guard = slot.lock();
             if guard.idle_pump.is_some() || guard.state.is_archived() {
                 return;
             }
-            guard.warm.as_ref().and_then(|w| {
+            let pump = guard.warm.as_ref().and_then(|w| {
                 if w.exited.load(Ordering::SeqCst) {
                     return None;
                 }
                 let active_gen = Generation(guard.state.next_generation.0.saturating_sub(1).max(1));
                 Some((Arc::clone(&w.events_rx), active_gen, guard.is_roost))
-            })
-        }) else {
+            });
+            let orphaned = if pump.is_none() {
+                guard
+                    .pending_native_completion
+                    .take()
+                    .map(|pending| (pending, guard.is_roost))
+            } else {
+                None
+            };
+            (pump, orphaned)
+        };
+        if let Some((pending, is_roost)) = orphaned_completion {
+            let runner = self.clone();
+            let ws = workspace_id.clone();
+            let sid = session_id.clone();
+            tokio::spawn(async move {
+                let sink = runner.history_sink_for(&ws, &sid, is_roost);
+                crate::session_history_sink::execute_native_completion_sink(
+                    &sink,
+                    &runner.deps.clock,
+                    &pending.turn_id,
+                    true,
+                )
+                .await;
+                runner.notifications.spawn_turn_outcome(
+                    ws,
+                    sid,
+                    pending.turn_id,
+                    pending.assistant_id,
+                    pending.outcome,
+                    true,
+                );
+            });
+            return;
+        }
+        let Some((events_rx, generation, is_roost)) = pump_args else {
             return;
         };
 
