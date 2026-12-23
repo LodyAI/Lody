@@ -140,7 +140,7 @@ fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedL
     }
 }
 
-async fn authorize_github_checkout(
+pub(crate) async fn authorize_github_checkout(
     deps: &DaemonDependencies,
     workspace_id: &WorkspaceId,
     meta: &LoroMetaSessionInfo,
@@ -181,6 +181,18 @@ pub(crate) async fn prepare_github_worktree(
     restore: Option<&str>,
     credential: Option<lody_ports::backend::GithubReadCredential>,
 ) -> PortResult<WorktreeLease> {
+    prepare_github_worktree_with_fork(port, session, repo, branch, restore, credential, None).await
+}
+
+pub(crate) async fn prepare_github_worktree_with_fork(
+    port: Arc<dyn lody_ports::WorktreePort>,
+    session: SessionId,
+    repo: &str,
+    branch: Option<&str>,
+    restore: Option<&str>,
+    credential: Option<lody_ports::backend::GithubReadCredential>,
+    local_fork_source: Option<&str>,
+) -> PortResult<WorktreeLease> {
     let id = LocalProjectId(github_cache_key(repo)?);
     if let Some(c) = &credential
         && !c.repository.eq_ignore_ascii_case(repo)
@@ -203,6 +215,8 @@ pub(crate) async fn prepare_github_worktree(
         .join("bare.git");
     let base = branch.filter(|b| *b != "HEAD").map(str::to_owned);
     let saved = restore.map(str::to_owned);
+    let fork_source = local_fork_source.map(str::to_owned);
+    let repo_owned = repo.to_ascii_lowercase();
     tokio::task::spawn_blocking(move || {
         if let Some(c) = credential {
             use base64::Engine as _;
@@ -214,6 +228,20 @@ pub(crate) async fn prepare_github_worktree(
             let checkout = lody_ports::execution::GithubCheckout {
                 repository,
                 environment,
+                local_fork_source: fork_source,
+            };
+            return port.checkout_private_github(
+                checkout,
+                &session,
+                base.as_deref(),
+                saved.as_deref(),
+            );
+        }
+        if fork_source.is_some() {
+            let checkout = lody_ports::execution::GithubCheckout {
+                repository: repo_owned,
+                environment: lody_env::github_isolated_env(),
+                local_fork_source: fork_source,
             };
             return port.checkout_private_github(
                 checkout,
@@ -549,7 +577,8 @@ async fn resolve_loro_session_workdir_inner(
             let checkout = lody_ports::execution::GitLabCheckout {
                 repo_id: transport.repo_id,
                 clone_url: transport.clone_url,
-                config_entries: transport.config_entries.clone(),
+                environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                local_fork_source: None,
             };
             let wt_port = Arc::clone(&deps.worktree);
             let base = meta

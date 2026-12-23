@@ -641,12 +641,13 @@ impl RuntimeSessionFork {
             ));
         };
         let is_gitlab = source.project_kind.as_deref() == Some("gitlab");
-        if !is_gitlab && source.project_kind.as_deref() != Some("local") {
+        let is_github = source.project_kind.as_deref() == Some("github");
+        if !is_gitlab && !is_github && source.project_kind.as_deref() != Some("local") {
             return Err(not_capable(
-                "This session is not attached to a local or GitLab Git worktree-capable project.",
+                "This session is not attached to a local, GitHub, or GitLab Git worktree-capable project.",
             ));
         }
-        let local_project_id = if is_gitlab {
+        let local_project_id = if is_gitlab || is_github {
             None
         } else {
             Some(source.local_project_id.clone().ok_or_else(|| {
@@ -719,7 +720,8 @@ impl RuntimeSessionFork {
             let checkout = lody_ports::execution::GitLabCheckout {
                 repo_id: transport.repo_id,
                 clone_url: transport.clone_url,
-                config_entries: transport.config_entries,
+                environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                local_fork_source: base.clone(),
             };
             let wt = Arc::clone(&deps.worktree);
             let sid = SessionId(target.to_string());
@@ -730,6 +732,25 @@ impl RuntimeSessionFork {
             .await
             .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.to_string()))?
             .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message().to_string()))?
+        } else if is_github {
+            let repo = source.repo_full_name.as_deref().ok_or_else(|| {
+                not_capable("GitHub fork source is missing repository full name.")
+            })?;
+            let credential =
+                crate::loro_workdir::authorize_github_checkout(deps, workspace_id, source, repo)
+                    .await
+                    .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?;
+            crate::loro_workdir::prepare_github_worktree_with_fork(
+                Arc::clone(&deps.worktree),
+                SessionId(target.to_string()),
+                repo,
+                base.as_deref(),
+                None,
+                credential,
+                base.as_deref(),
+            )
+            .await
+            .map_err(|e| ForkFailure::new(E::WorktreeCreateFailed, e.message()))?
         } else {
             let project_id = local_project_id.ok_or_else(|| {
                 not_capable("This session is not attached to a local Git worktree-capable project.")

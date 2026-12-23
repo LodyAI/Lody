@@ -1040,13 +1040,17 @@ pub struct ProjectSkillsListing {
 pub struct GithubCheckout {
     pub repository: String,
     pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
 }
 
-/// Secret-free origin URL plus per-call `GIT_CONFIG_*` entries scoped to one GitLab instance.
+/// Secret-free origin URL plus an isolated git environment scoped to one GitLab instance.
 pub struct GitLabCheckout {
     pub repo_id: String,
     pub clone_url: String,
-    pub config_entries: Vec<(String, String)>,
+    pub environment: std::collections::BTreeMap<String, String>,
+    /// Explicit local branch or commit ref to branch from without fetching origin (fork only).
+    pub local_fork_source: Option<String>,
 }
 
 pub trait WorktreePort: Send + Sync {

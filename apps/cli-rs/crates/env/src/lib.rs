@@ -1073,8 +1073,7 @@ pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
-/// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
-pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
+fn isolated_git_base_env(extra_keys: &[&str]) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for key in [
         "PATH",
@@ -1089,7 +1088,10 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
         "no_proxy",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
-    ] {
+    ]
+    .into_iter()
+    .chain(extra_keys.iter().copied())
+    {
         if let Ok(value) = std::env::var(key) {
             env.insert(key.to_string(), value);
         }
@@ -1099,6 +1101,12 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
         "GIT_CONFIG_GLOBAL".into(),
         if cfg!(windows) { "NUL" } else { "/dev/null" }.into(),
     );
+    env
+}
+
+/// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
+pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
+    let mut env = isolated_git_base_env(&[]);
     env.insert("GIT_ALLOW_PROTOCOL".into(), "https".into());
     env.insert("GIT_CONFIG_COUNT".into(), "1".into());
     env.insert(
@@ -1106,6 +1114,25 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
         format!("http.https://github.com/{repository}.git.extraHeader"),
     );
     env.insert("GIT_CONFIG_VALUE_0".into(), header);
+    env
+}
+
+/// Isolate a GitHub checkout/fork without adding an auth header (e.g., public or local-only fork).
+pub fn github_isolated_env() -> BTreeMap<String, String> {
+    let mut env = isolated_git_base_env(&[]);
+    env.insert("GIT_ALLOW_PROTOCOL".into(), "https".into());
+    env
+}
+
+/// Isolate a GitLab checkout with host-scoped `GIT_CONFIG_*` entries (auth + TLS overrides).
+pub fn gitlab_checkout_env(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    let mut env = isolated_git_base_env(&["HTTP_PROXY", "http_proxy"]);
+    env.insert("GIT_ALLOW_PROTOCOL".into(), "http:https".into());
+    env.insert("GIT_CONFIG_COUNT".into(), entries.len().to_string());
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        env.insert(format!("GIT_CONFIG_KEY_{idx}"), key.clone());
+        env.insert(format!("GIT_CONFIG_VALUE_{idx}"), value.clone());
+    }
     env
 }
 

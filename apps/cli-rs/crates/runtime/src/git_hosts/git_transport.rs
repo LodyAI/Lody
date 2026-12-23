@@ -627,7 +627,8 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: bad_transport.repo_id,
                         clone_url: bad_transport.clone_url,
-                        config_entries: bad_transport.config_entries,
+                        environment: lody_env::gitlab_checkout_env(&bad_transport.config_entries),
+                        local_fork_source: None,
                     },
                     &SessionId("bad-sid".into()),
                     None,
@@ -650,7 +651,8 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        config_entries: transport.config_entries.clone(),
+                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        local_fork_source: None,
                     },
                     &parent_sid,
                     None,
@@ -658,6 +660,42 @@ server.serve_forever()
                 )
                 .expect("create GitLab worktree over HTTPS with custom CA");
             assert_eq!(parent_lease.base_branch.as_deref(), Some("main"));
+
+            // Push a new commit upstream to `main`; a second session explicitly requesting `main`
+            // must fetch and start from the new commit, never from the frozen `refs/heads/main`.
+            let seed_work = git_root.join("seed-work");
+            fs::write(seed_work.join("README.md"), "updated upstream\n").unwrap();
+            for args in [
+                vec!["add", "README.md"],
+                vec!["commit", "-m", "upstream advance"],
+                vec!["push", "origin", "main"],
+            ] {
+                assert!(
+                    Command::new("git")
+                        .current_dir(&seed_work)
+                        .args(args)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            let second_lease = manager
+                .checkout_gitlab(
+                    GitLabCheckout {
+                        repo_id: transport.repo_id.clone(),
+                        clone_url: transport.clone_url.clone(),
+                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        local_fork_source: None,
+                    },
+                    &SessionId("fresh-gl-2".into()),
+                    Some("main"),
+                    None,
+                )
+                .expect("create second GitLab worktree on main");
+            assert_eq!(
+                fs::read_to_string(second_lease.worktree_path.join("README.md")).unwrap(),
+                "updated upstream\n"
+            );
 
             // Agent subprocess fetch/push with GIT_CONFIG_* overlay appended onto existing count.
             let path_env = lody_env::env_var_trimmed("PATH").unwrap_or_default();
@@ -730,7 +768,8 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        config_entries: transport.config_entries.clone(),
+                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        local_fork_source: Some(parent_lease.branch_name.clone()),
                     },
                     &SessionId("child-gl-1".into()),
                     Some(&parent_lease.branch_name),
@@ -750,7 +789,8 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        config_entries: transport.config_entries.clone(),
+                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        local_fork_source: None,
                     },
                     &parent_sid,
                     None,
@@ -765,7 +805,8 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        config_entries: transport.config_entries.clone(),
+                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        local_fork_source: None,
                     },
                     &parent_sid,
                     None,
@@ -800,7 +841,10 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: insecure_transport.repo_id,
                         clone_url: insecure_transport.clone_url,
-                        config_entries: insecure_transport.config_entries,
+                        environment: lody_env::gitlab_checkout_env(
+                            &insecure_transport.config_entries,
+                        ),
+                        local_fork_source: None,
                     },
                     &SessionId("insecure-sid".into()),
                     None,
@@ -809,7 +853,7 @@ server.serve_forever()
                 .expect("clone over HTTPS with sslVerify=false");
             assert_eq!(
                 fs::read_to_string(insecure_lease.worktree_path.join("README.md")).unwrap(),
-                "hello gitlab\n"
+                "updated upstream\n"
             );
             assert_no_secret_under_dir(&insecure_repos, &[token, &basic_secret]);
         }
