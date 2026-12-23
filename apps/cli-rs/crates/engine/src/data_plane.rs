@@ -351,6 +351,7 @@ fn encrypted_machine_protocol_capabilities() -> Value {
     }
     caps["e2eeSessionEditAndResend"] = json!(1);
     caps["e2eeSessionFork"] = json!(1);
+    crate::sorbet_capabilities::withdraw_streams_control(&mut caps);
     caps
 }
 
@@ -363,6 +364,7 @@ fn e2ee_capabilities(
     caps["codeCollabV3E2eeDiffList"] = json!(1);
     if remote_control {
         caps["e2eeRemoteControl"] = json!(E2EE_REMOTE_CONTROL_PROTOCOL_VERSION);
+        crate::sorbet_capabilities::advertise_encrypted_control(&mut caps);
     }
     if snapshot.capabilities.code_collab_v3_e2ee_save == Some(1) {
         caps["codeCollabV3E2eeSave"] = json!(1);
@@ -438,6 +440,8 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["codeCollabOnDemandQueries"] = json!(1);
     caps["magpieCodexSkills"] = json!(1);
     caps["subagentEvents"] = json!(1);
+    caps["acpAuthenticationInteractions"] = json!(2);
+    crate::sorbet_capabilities::advertise(&mut caps);
     if serde_json::from_str::<Value>(include_str!(
         "../../../../cli/src/agent/pi-runtime-manifest.json"
     ))
@@ -2688,6 +2692,8 @@ mod tests {
     fn machine_protocol_capabilities_advertise_served_session_rpcs() {
         let caps = default_machine_protocol_capabilities();
         assert_eq!(caps["sessionAgentSwitch"], 1);
+        // Settings disables every key and form sign-in without this.
+        assert_eq!(caps["acpAuthenticationInteractions"], 2);
         assert_eq!(caps["sessionTitleRegeneration"], 1);
         assert_eq!(caps["codeCollabOnDemandQueries"], 1);
         assert_eq!(caps.get("e2eeSessionEditAndResend"), None);
@@ -2698,7 +2704,6 @@ mod tests {
         // Never advertise capabilities that the Rust daemon does not serve.
         assert_eq!(caps["machineIdentityRestore"], 1);
         assert_eq!(caps.get("managedDaemonUpdates"), None);
-        assert_eq!(caps.get("acpAuthenticationInteractions"), None);
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
         assert_eq!(caps["piExtensions"], 1);

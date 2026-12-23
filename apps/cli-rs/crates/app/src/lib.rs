@@ -1752,6 +1752,17 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("machineAgentConfig"))
     }
 
+    /// Runs one `sorbet/*` machine RPC against this machine's Sorbet store.
+    fn control_sorbet(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("sorbetControl"))
+    }
+
     /// Executes machine-scoped Git host control operations (`machine/git-host-control`).
     fn control_machine_git_host(
         &self,

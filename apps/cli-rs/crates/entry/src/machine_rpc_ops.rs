@@ -777,9 +777,22 @@ pub(crate) async fn dispatch_machine_rpc_op(
                     "Sorbet credentials scope mismatch",
                 )))
             } else {
-                Some(Ok(MachineRpcOpOutcome::Err200(
-                    "Sorbet credentials unsupported".to_string(),
-                )))
+                let service = Arc::clone(&st.service);
+                let caller = caller.clone();
+                let method = other.to_owned();
+                let params = params.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        reject_wildcard_workspace(&workspace_id)?;
+                        service.control_sorbet(&caller, &workspace_id, &method, &params)
+                    })
+                    .await
+                    .map_err(|_| PortError::new(PortErrorKind::Internal, "Sorbet join failed"))
+                    .map(|outcome| match outcome {
+                        Ok(value) => MachineRpcOpOutcome::Ok(value),
+                        Err(err) => MachineRpcOpOutcome::Err200(err.message),
+                    }),
+                )
             }
         }
         _ => None,
@@ -895,6 +908,7 @@ pub(crate) fn is_plaintext_streams_machine_rpc(method: &str) -> bool {
                 | "code-collab/open-all-changes-diff"
                 | "code-collab/open-turn-diff"
         )
+        || is_sorbet_rpc_method(method)
 }
 
 fn verify_optional_requested_by_user_id(params: &Value, local_user_id: &str) -> PortResult<()> {
@@ -1072,6 +1086,10 @@ pub(crate) fn dispatch_plaintext_streams_rpc(
             rpc_host
                 .service
                 .code_collab_extended_rpc(&caller, ws, owner_session_id, method, inner)
+        }
+        // Arrives only through the sealed `machine/sorbet-control` exchange.
+        other if is_sorbet_rpc_method(other) => {
+            rpc_host.service.control_sorbet(&caller, ws, method, params)
         }
         _ => Err(PortError::new(
             PortErrorKind::CapabilityUnavailable,

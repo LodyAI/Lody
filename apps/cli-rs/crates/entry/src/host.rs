@@ -319,6 +319,18 @@ macro_rules! open_standard_daemon_host {
                 ::std::sync::Arc<dyn lody_runtime::E2eeWorkspaceTrustPort>,
             > = $e2ee_trust;
 
+            let sorbet_control = sorbet_control.unwrap_or_else(|| {
+                ::std::sync::Arc::new(lody_agent::sorbet_control::NodeSorbetControl::new(
+                    lody_agent::sorbet_control::SorbetControlHost {
+                        data_dir: ctx.effective_data_dir.clone(),
+                        install_root: ctx.runtimes_root.clone(),
+                        artifact_source: ctx.artifact_source.clone(),
+                        proxy_url: ctx.https_proxy.clone(),
+                        env: (ctx.agent_env_builder)(::std::path::Path::new("")),
+                    },
+                ))
+            });
+
             let storage_lease =
                 if let ::std::option::Option::Some(lease) = ctx.preacquired_storage_lease {
                     ::std::option::Option::Some(lease)
@@ -447,10 +459,7 @@ macro_rules! open_standard_daemon_host {
             .with_data_dir(ctx.effective_data_dir)
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
-            .with_sorbet_control(
-                sorbet_control
-                    .unwrap_or_else(|| ::std::sync::Arc::new(lody_agent::UnavailableSorbetControl)),
-            )
+            .with_sorbet_control(sorbet_control)
             .with_e2ee_remote_control($e2ee_remote_control_enabled);
 
             if let ::std::option::Option::Some(trust) = e2ee_trust {

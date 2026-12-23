@@ -24,6 +24,7 @@ struct Receiver {
     offset: Option<String>,
     open: Exchanges,
     git_host_open: GitHostExchanges,
+    sorbet: Arc<super::sorbet_rpc::SorbetExchanges>,
     seen: BTreeMap<String, u64>,
     wake: Arc<tokio::sync::Notify>,
     preview_slots: Arc<tokio::sync::Semaphore>,
@@ -40,6 +41,7 @@ impl Default for Receiver {
             offset: None,
             open: BTreeMap::new(),
             git_host_open: BTreeMap::new(),
+            sorbet: Arc::default(),
             seen: BTreeMap::new(),
             wake: Arc::new(tokio::sync::Notify::new()),
             preview_slots: Arc::new(tokio::sync::Semaphore::new(6)),
@@ -103,6 +105,7 @@ fn is_supported_method(method: &str) -> bool {
         method,
         METHOD
             | GIT_HOST_CONTROL_METHOD
+            | super::sorbet_rpc::METHOD
             | "machine/preview-control"
             | "session/preview-create"
             | "session/preview-status"
@@ -506,6 +509,7 @@ impl CloudCoordinator {
             offset,
             open,
             git_host_open,
+            sorbet,
             seen,
             wake,
             preview_slots,
@@ -1049,6 +1053,17 @@ impl CloudCoordinator {
                     None
                 }
                 "machine/status" => Some(self.handle_machine_status(link, &req["params"]).await),
+                super::sorbet_rpc::METHOD => {
+                    self.start_sorbet_control(
+                        link,
+                        sorbet,
+                        safe_slots,
+                        &req["params"],
+                        response,
+                        reply,
+                    );
+                    continue;
+                }
                 m if is_safe_machine_rpc_method(m) => {
                     self.start_safe_machine_rpc(
                         link,
