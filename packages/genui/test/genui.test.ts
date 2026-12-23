@@ -266,4 +266,125 @@ describe('createSurface', () => {
     const emptyScope = surfaceScope(surface, { lody: {} });
     expect(() => callValue(evalValue(onClick, emptyScope), undefined, [])).toThrow();
   });
+
+  it('evaluates standard top-level JS state, derived values, data tables, Array.from, and helper functions live', () => {
+    const derivedSource = `const PLANS = [
+  { value: 'plus', price: 20 },
+  { value: 'pro', price: 200 },
+]
+const [plan, setPlan] = useState(PLANS[1].value)
+const [seats, setSeats] = useState(3)
+const active = PLANS.find((p) => p.value === plan) ?? PLANS[0]
+const total = active.price * seats
+const series = Array.from({ length: 3 }, (_, i) => ({ step: i + 1, cost: active.price * (i + 1) }))
+function fmt(v) { return '$' + v }
+const doubleTotal = total * 2
+
+<Card><Text>{fmt(total)}</Text></Card>`;
+    const program = compileSurface(derivedSource);
+    expect(program.diagnostics).toEqual([]);
+    const surface = createSurface('derived', program);
+    const scope1 = surfaceScope(surface);
+    expect(scope1.plan).toBe('pro');
+    expect(scope1.total).toBe(600);
+    expect(scope1.doubleTotal).toBe(1200);
+    expect(scope1.series).toEqual([
+      { step: 1, cost: 200 },
+      { step: 2, cost: 400 },
+      { step: 3, cost: 600 },
+    ]);
+    expect(callValue(scope1.fmt, undefined, [scope1.total])).toBe('$600');
+
+    (scope1.setPlan as (v: string) => void)('plus');
+    const scope2 = surfaceScope(surface);
+    expect(scope2.total).toBe(60);
+    expect(scope2.doubleTotal).toBe(120);
+  });
+
+  it('holds incomplete streaming top-level JS declarations in pending without diagnostics', () => {
+    const streaming = `const [seats, setSeats] = useState(4)
+const total = seats * 10
+const label = 'still typing`;
+    const partial = compileSurfacePartial(streaming);
+    expect(partial.diagnostics).toEqual([]);
+    expect(partial.declarations).toHaveLength(1);
+    expect(partial.derived).toHaveLength(1);
+    expect(partial.pending).toBe("const label = 'still typing");
+  });
+
+  it('rejects invented directive names like {@const} or {@body}', () => {
+    const withConst = compileSurface('{@const x = 1}\n<Text>{x}</Text>');
+    expect(withConst.diagnostics[0]?.phase).toBe('directives');
+    const withBody = compileSurface('{@body const x = 1}\n<Text>{x}</Text>');
+    expect(withBody.diagnostics[0]?.phase).toBe('directives');
+  });
+
+  it('isolates errors inside one derived binding without breaking siblings', () => {
+    const brokenDerived = `const [n, setN] = useState(2)
+const bad = nope.prop
+const good = n * 10
+<Text>{good}</Text>`;
+    const surface = createSurface('iso', compileSurface(brokenDerived));
+    const diags: import('../src/index.js').GenuiDiagnostic[] = [];
+    const scope = surfaceScope(surface, undefined, diags);
+    expect(scope.bad).toBeUndefined();
+    expect(scope.good).toBe(20);
+    expect(diags).toHaveLength(1);
+    expect(diags[0].phase).toBe('eval');
+  });
+
+  it('auto-declares missing controlled state pairs seeded from control props', () => {
+    const implicit = `<Card>
+  <SegmentedControl value={tier} onChange={setTier} options={[{ value: 'free', label: 'Free' }, { value: 'pro', label: 'Pro' }]} />
+  <Slider value={seats} onChange={setSeats} min={5} max={50} />
+  <Checkbox checked={annual} onChange={setAnnual}>Annual</Checkbox>
+  <Input value={query} onChange={setQuery} />
+</Card>`;
+    const program = compileSurface(implicit);
+    expect(program.diagnostics).toEqual([]);
+    const surface = createSurface('implicit', program);
+    const scope = surfaceScope(surface);
+    expect(scope.tier).toBe('free');
+    expect(scope.seats).toBe(5);
+    expect(scope.annual).toBe(false);
+    expect(scope.query).toBe('');
+    (scope.setSeats as (v: number) => void)(12);
+    expect(surface.state.get('seats')).toBe(12);
+  });
+
+  it('tracks dirty state snapshots separately from untouched defaults', () => {
+    const surface = createSurface('dirty', compileSurface(source));
+    expect(surface.state.isDirty).toBe(false);
+    expect(surface.state.dirtySnapshot()).toEqual({});
+    const setValue = surfaceScope(surface).setValue as (v: number) => void;
+    setValue(80);
+    expect(surface.state.isDirty).toBe(true);
+    expect(surface.state.dirtySnapshot()).toEqual({ value: 80 });
+    expect(surface.state.snapshot()).toEqual({ value: 80, enabled: true });
+  });
+
+  it('supports allowlisted pure built-in constructors (RegExp, Date, Map, Set, Intl) and blocks unsafe constructors', () => {
+    expect(run("new RegExp('^foo\\\\d+$', 'i').test('FOO42')")).toBe(true);
+    expect(run("new Set(['a', 'b', 'a']).size")).toBe(2);
+    expect(run("new Map([['k', 7]]).get('k')")).toBe(7);
+    expect(run('new Date(Date.UTC(2026, 0, 15)).getUTCFullYear()')).toBe(2026);
+    expect(run("new Intl.NumberFormat('en-US').format(12345)")).toBe('12,345');
+    expect(() => run("new Function('return 1')")).toThrow();
+    expect(() => run(`new RegExp('${'a'.repeat(600)}')`)).toThrow(/512/);
+  });
+
+  it('parses top-level useInterval declarations for both full and partial compiles', () => {
+    const src = `const [tick, setTick] = useState(0)
+const [running, setRunning] = useState(true)
+useInterval(() => setTick((t) => t + 1), running ? 250 : null)
+<Text>{tick}</Text>`;
+    const program = compileSurface(src);
+    expect(program.diagnostics).toEqual([]);
+    expect(program.intervals).toHaveLength(1);
+    const partial = compileSurfacePartial(
+      'const [n, setN] = useState(0)\nuseInterval(() => setN(n + 1'
+    );
+    expect(partial.diagnostics).toEqual([]);
+    expect(partial.pending).toContain('useInterval');
+  });
 });

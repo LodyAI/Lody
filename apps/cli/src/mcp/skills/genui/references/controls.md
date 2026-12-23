@@ -1,171 +1,194 @@
 # Interactive Controls
 
-Every control wraps an accessible `@lody/ui` primitive and binds to `{@state}` slots through typed callback props.
+Every control wraps an accessible `@lody/ui` primitive and shares one uniform controlled contract: `value` (or `checked` on `Checkbox`/`Switch`), `onChange`, and `options` (`string[]` or `Array<{ value: string | number; label: string; disabled?: boolean }>`).
 
-## `Button`
+## `SegmentedControl`
 
-Action trigger for state resets, mode switches, or dispatching a configured follow-up prompt via `lody.sendPrompt(...)`.
+Compact single-choice control for switching modes, tiers, or time windows.
 
-- `variant`: `'secondary'` (default) | `'primary'` | `'ghost'` | `'destructive'` | `'link'`
-- `size`: `'medium'` (default) | `'mini'` | `'small'` | `'large'`
-- `disabled`: boolean
-- `onClick`: `() => void`
-
-```genui
-{@state const [sent, setSent] = useState(false)}
-<Row gap={8}>
-  <Button
-    variant="primary"
-    size="small"
-    disabled={sent}
-    onClick={() => {
-      setSent(true);
-      lody.sendPrompt('Run the database migration dry-run');
-    }}
-  >
-    {sent ? 'Queued' : 'Run Dry-Run'}
-  </Button>
-</Row>
-```
-
-## `Input`
-
-Single-line controlled text field.
-
-- `value`: string
-- `onValueChange`: `(next: string) => void`
-- `placeholder`: string
+- `options`: `Array<string | number | { value: string | number; label: string; disabled?: boolean }>`
+- `value`: string | number
+- `onChange`: `(next: string | number) => void`
+- `size`: `'mini'` | `'small'` (default) | `'medium'` | `'large'`
+- `block`: boolean (stretch across full width)
 - `disabled`: boolean
 
 ```genui
-{@state const [query, setQuery] = useState('')}
-<Column gap={6}>
-  <Input value={query} placeholder="Filter routes (e.g. /api/v1)…" onValueChange={(v) => setQuery(v)} />
-  {query !== '' && <Text muted>Matching prefix: {query}</Text>}
-</Column>
-```
-
-## `Checkbox` & `Switch`
-
-Controlled boolean toggles sharing the same prop contract:
-
-- `checked`: boolean
-- `onCheckedChange`: `(checked: boolean) => void`
-- `disabled`: boolean
-
-Use `<Switch>` for instant mode/feature toggles and `<Checkbox>` for multi-item selection or confirmation checklists.
-
-```genui
-{@state const [strict, setStrict] = useState(true)}
-<Row gap={8}>
-  <Switch checked={strict} onCheckedChange={(v) => setStrict(v)} />
-  <Text>Enforce strict schema check</Text>
-</Row>
-```
-
-```genui
-{@state const [confirmed, setConfirmed] = useState(false)}
-<Column gap={8}>
-  <Row gap={8}>
-    <Checkbox checked={confirmed} onCheckedChange={(v) => setConfirmed(v)} />
-    <Text>I verified the backup snapshot before migrating.</Text>
-  </Row>
-  <Button
-    variant="primary"
-    size="small"
-    disabled={!confirmed}
-    onClick={() => lody.sendPrompt('Apply the database migration')}
-  >
-    Apply Migration
-  </Button>
-</Column>
-```
-
-## `Select`
-
-Single-choice dropdown menu.
-
-- `items`: `Array<string | { value: string; label: string }>`
-- `value`: string
-- `onValueChange`: `(next: string | null) => void`
-- `placeholder`: string
-- `disabled`: boolean
-
-```genui
-{@state const [region, setRegion] = useState('iad')}
-<Row gap={8}>
-  <Text muted>Primary region</Text>
-  <Select
-    items={[
-      { value: 'iad', label: 'US East (iad)' },
-      { value: 'fra', label: 'EU Central (fra)' },
-      { value: 'nrt', label: 'Asia Pacific (nrt)' },
-    ]}
-    value={region}
-    placeholder="Choose region"
-    onValueChange={(v) => v && setRegion(v)}
-  />
-</Row>
+const [windowDays, setWindowDays] = useState('7d')
+<SegmentedControl
+  block
+  value={windowDays}
+  onChange={setWindowDays}
+  options={[
+    { value: '7d', label: '7 days' },
+    { value: '30d', label: '30 days' },
+    { value: '90d', label: '90 days' },
+  ]}
+/>
 ```
 
 ## `Slider`
 
-Numeric range input with an automatic tabular-numeral readout at its trailing edge.
+Accessible `@lody/ui` range slider with tabular-numeral readout. Pass `label` to stack the label and formatted value above the track.
 
 - `value`: number
-- `min`: number (default `0`)
-- `max`: number (default `100`)
-- `step`: number (default `1`)
-- `disabled`: boolean
 - `onChange`: `(next: number) => void`
+- `min`: number (default `0`), `max`: number (default `100`), `step`: number (default `1`)
+- `label`: optional header label
+- `unit` / `valueSuffix` / `valuePrefix`: formatting around the readout (e.g. `unit="%"`, `valuePrefix="$"`)
+- `showValue`: boolean (default `true`)
+- `disabled`: boolean
 
 ```genui
-{@state const [concurrency, setConcurrency] = useState(8)}
-<Row gap={8}>
-  <Text muted>Workers</Text>
-  <Slider value={concurrency} min={1} max={32} step={1} onChange={(n) => setConcurrency(n)} />
-</Row>
+const [concurrency, setConcurrency] = useState(8)
+<Slider label="Workers" value={concurrency} min={1} max={32} step={1} unit=" workers" onChange={setConcurrency} />
 ```
+
+## `NumberField`
+
+Numeric stepper input (`value` + `−` / `+` buttons, arrow keys, range clamping) backed by `@lody/ui` `NumberField`. Ideal for discrete quantities like servings, counts, and port numbers.
+
+- `value`: number
+- `onChange`: `(next: number) => void`
+- `min`, `max`, `step` (default `1`)
+- `label`: optional header label
+- `size`: `'small'` (default) | `'medium'` | `'large'`
+- `disabled`: boolean
+
+```genui
+const [bagels, setBagels] = useState(7)
+<Card title="Bagel Recipe Scaler">
+  <Column gap={8}>
+    <NumberField label="Bagels" value={bagels} min={1} max={48} step={1} onChange={setBagels} />
+    <Row justify="between"><Text muted>Bread flour</Text><Text tabular weight="medium">{Math.round(bagels * 75)} g</Text></Row>
+    <Row justify="between"><Text muted>Water</Text><Text tabular weight="medium">{Math.round(bagels * 45)} g</Text></Row>
+    <Row justify="between"><Text muted>Salt</Text><Text tabular weight="medium">{Math.round(bagels * 2)} g</Text></Row>
+  </Column>
+</Card>
+```
+
+## `RadioGroup` & `Radio`
+
+Single-choice radio list supporting both `options` and rich `<Radio>` children.
+
+- `RadioGroup`: `options`, `value`, `onChange`, `direction` (`'col'` default | `'row'`), `label`, `disabled`
+- `Radio`: `value`, `label`, `disabled`, `children`
+
+```genui
+const [tier, setTier] = useState('balanced')
+<RadioGroup label="Model tier" value={tier} onChange={setTier}>
+  <Radio value="fast"><Row justify="between"><Text>Fast</Text><Text muted>$0.006 / turn</Text></Row></Radio>
+  <Radio value="balanced"><Row justify="between"><Text>Balanced</Text><Text muted>$0.020 / turn</Text></Row></Radio>
+  <Radio value="premium"><Row justify="between"><Text>Premium</Text><Text muted>$0.055 / turn</Text></Row></Radio>
+</RadioGroup>
+```
+
+## `Select`
+
+Dropdown menu for picking one option from a list.
+
+- `options`: `Array<string | number | { value: string | number; label: string; disabled?: boolean }>`
+- `value`: string | number
+- `onChange`: `(next: string | number | null) => void`
+- `label`: optional label above the trigger
+- `placeholder`: string
+- `disabled`: boolean
+
+```genui
+const [region, setRegion] = useState('iad')
+<Select
+  label="Primary region"
+  options={[
+    { value: 'iad', label: 'US East (iad)' },
+    { value: 'fra', label: 'EU Central (fra)' },
+    { value: 'nrt', label: 'Asia Pacific (nrt)' },
+  ]}
+  value={region}
+  placeholder="Choose region"
+  onChange={(v) => v && setRegion(v)}
+/>
+```
+
+## `Checkbox` & `Switch`
+
+Controlled boolean toggles. Pass label text as children or `label` so clicking the label toggles the control.
+
+- `checked`: boolean
+- `onChange`: `(checked: boolean) => void`
+- `label`: optional string (alternative to children)
+- `disabled`: boolean
+
+```genui
+const [strict, setStrict] = useState(true)
+const [confirmed, setConfirmed] = useState(false)
+<Column gap={8}>
+  <Switch checked={strict} onChange={setStrict}>Enforce strict schema check</Switch>
+  <Checkbox checked={confirmed} onChange={setConfirmed}>I verified the backup snapshot</Checkbox>
+</Column>
+```
+
+## `Input` & `Textarea`
+
+- `Input`: `value`, `onChange`, `onSubmit` (fires on Enter with the current value), `label`, `type` (`'text'` | `'number'` | `'search'` | `'email'` | `'date'` | `'time'`), `placeholder`, `disabled`. With `type="number"`, `onChange` and `onSubmit` receive a parsed number (or `''` when cleared).
+- `Textarea`: `value`, `onChange`, `label`, `placeholder`, `rows` (`2`–`12`, default `3`), `disabled`.
+
+```genui
+const [draft, setDraft] = useState('')
+const [items, setItems] = useState(['Verify migrations', 'Run smoke test'])
+const addItem = (text) => {
+  const clean = String(text).trim()
+  if (!clean) return
+  setItems([...items, clean])
+  setDraft('')
+}
+<Column gap={8}>
+  <Input label="Add checklist item" value={draft} placeholder="Press Enter to add…" onChange={setDraft} onSubmit={addItem} />
+  <List marker="bullet">
+    {items.map((item, i) => <List:Item key={i}>{item}</List:Item>)}
+  </List>
+</Column>
+```
+
+## `Button`
+
+Action trigger for state resets, mode switches, or `lody.*` host capabilities.
+
+- `variant`: `'secondary'` (default) | `'primary'` | `'ghost'` | `'destructive'` | `'link'`
+- `size`: `'medium'` (default) | `'mini'` | `'small'` | `'large'`
+- `block`: boolean (stretch to full width)
+- `disabled`: boolean
+- `onClick`: `() => void`
 
 ## Worked Exemplar: Rollout Dispatcher Card
 
-Combine parameter controls with live derived risk indicators and a single primary `lody.sendPrompt` action:
-
 ```genui
-{@state const [canaryPct, setCanaryPct] = useState(10)}
-{@state const [env, setEnv] = useState('staging')}
-{@state const [autoRollback, setAutoRollback] = useState(true)}
+const [canaryPct, setCanaryPct] = useState(10)
+const [env, setEnv] = useState('staging')
+const [autoRollback, setAutoRollback] = useState(true)
+const sessions = Math.round((env === 'prod' ? 24000 : 600) * (canaryPct / 100))
+const risky = env === 'prod' && canaryPct > 25
+
 <Card>
   <Column gap={10}>
-    <Row>
+    <Row justify="between" align="center">
       <Heading level={4}>Canary Rollout Plan</Heading>
-      <Spacer />
-      <Badge tone={env === 'prod' && canaryPct > 25 ? 'warning' : 'neutral'}>
-        {env} · {canaryPct}%
-      </Badge>
+      <Badge tone={risky ? 'warning' : 'neutral'}>{env} · {canaryPct}%</Badge>
     </Row>
-    <Row gap={12}>
-      <Select
-        items={[
+    <Row gap={12} align="center" justify="between">
+      <SegmentedControl
+        value={env}
+        onChange={setEnv}
+        options={[
           { value: 'staging', label: 'Staging' },
           { value: 'prod', label: 'Production' },
         ]}
-        value={env}
-        onValueChange={(v) => v && setEnv(v)}
       />
-      <Checkbox checked={autoRollback} onCheckedChange={(v) => setAutoRollback(v)} />
-      <Text muted>Auto-rollback on 5xx spike</Text>
+      <Checkbox checked={autoRollback} onChange={setAutoRollback}>Auto-rollback on 5xx spike</Checkbox>
     </Row>
-    <Row>
-      <Text muted>Traffic share</Text>
-      <Slider value={canaryPct} min={5} max={100} step={5} onChange={(n) => setCanaryPct(n)} />
-    </Row>
+    <Slider label="Traffic share" value={canaryPct} min={5} max={100} step={5} unit="%" onChange={setCanaryPct} />
     <Divider />
-    <Row>
-      <Text muted>
-        Estimated blast radius: ~{Math.round((env === 'prod' ? 24000 : 600) * (canaryPct / 100))} active sessions
-      </Text>
-      <Spacer />
+    <Row justify="between" align="center">
+      <Text muted>Estimated blast radius: ~{sessions.toLocaleString()} active sessions</Text>
       <Button
         variant="primary"
         size="small"
