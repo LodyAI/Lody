@@ -46,7 +46,7 @@ import {
   setAppQuitting,
   setWindowsTrayAvailable
 } from './window-state'
-import { CliService } from './services/cli-service'
+import { CliService, resolveUserProcessEnv } from './services/cli-service'
 import { createElectronStorageGuard } from './services/storage-guard-electron'
 import { observeCliStorageWriteFailures } from './services/storage-guard-cli'
 import type { DesktopExecutionHost } from './services/desktop-execution-host'
@@ -328,6 +328,7 @@ export function startApplication(
             controlApiOrigin: trustedAuthUrl
           }),
       getLocalAgentAutoStartEnabled: () => cliService.getCliAutoStartEnabled(),
+      resolveUserProcessEnv,
       spawnEnvOverrides: isLocalPlatform()
         ? { LODY_PLATFORM: mainPlatformKind }
         : {
