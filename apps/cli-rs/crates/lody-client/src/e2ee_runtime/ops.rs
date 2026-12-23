@@ -1744,7 +1744,7 @@ pub(super) struct EpochKeyDelivery<'a> {
     pub(super) encryption_public_key: &'a [u8],
 }
 
-/// Puts the envelope in the member's mailbox. The id is derived, so a retry is idempotent.
+/// Seals the key afresh and puts it in the member's mailbox, so a failed call can be retried.
 pub(super) async fn deliver_member_epoch_key(
     cloud: &Arc<dyn E2eeCloudRpcPort>,
     workspace_id: &str,
@@ -1779,6 +1779,9 @@ pub(super) async fn deliver_member_epoch_key(
     id_hasher.update(delivery.request_id);
     id_hasher.update(delivery.device_id);
     id_hasher.update(delivery.epoch.to_be_bytes());
+    // Each sealing differs, and the mailbox refuses a different one under a used id,
+    // so delivering again after a lost reply needs an id of its own.
+    id_hasher.update(&frame);
     let mailbox_id = hex::encode(&id_hasher.finalize()[..16]);
 
     let receipt = cloud

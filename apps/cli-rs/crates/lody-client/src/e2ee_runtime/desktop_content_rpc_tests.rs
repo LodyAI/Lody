@@ -19,6 +19,7 @@ use loro_e2ee::loro_e2ee_core::content::{
 };
 use loro_e2ee::loro_e2ee_core::pq_sig::{derive_device_p384_key, device_verify};
 use loro_e2ee::loro_e2ee_core::protocol::epoch::custody::NodeDeviceSecrets;
+use loro_e2ee::loro_e2ee_core::protocol::epoch::envelope::{envelope_routing, open_epoch_envelope};
 use loro_e2ee::loro_e2ee_core::protocol::ledger::evidence::{
     DeviceEvidenceFields, sign_device_evidence_with_rnd,
 };
@@ -1780,13 +1781,16 @@ async fn e2ee_pr2_local_agent_admit_retries_after_head_advance_and_post_admit_dr
     }
 
     // Strict SimControlCloud wrapper that rejects stale parent_hash on append (matching Convex),
-    // plus fault switches for (a) failing first AdmitDevice before commit and (b) dropping the
-    // network right after a replacement AdmitDevice commits (failing PublishEpoch once).
+    // plus fault switches for (a) failing first AdmitDevice before commit, (b) dropping the
+    // network right after a replacement AdmitDevice commits (failing PublishEpoch once) and
+    // (c) losing the reply after the mailbox stored a key envelope.
     struct StrictCloudAdapter {
         sim: Arc<loro_e2ee::SimControlCloud>,
         gid: SyncMutex<Option<[u8; 32]>>,
         fail_next_admit: std::sync::atomic::AtomicBool,
         drop_after_next_admit_commit: std::sync::atomic::AtomicBool,
+        mailbox: SyncMutex<Vec<(String, String)>>,
+        lose_next_mailbox_reply: std::sync::atomic::AtomicBool,
     }
 
     #[async_trait]
@@ -1847,6 +1851,20 @@ async fn e2ee_pr2_local_agent_admit_retries_after_head_advance_and_post_admit_dr
                     Ok(json!({ "status": "committed", "recordHash": hex::encode(hash) }))
                 }
                 E2eeConvexEndpoint::E2eeMailboxPut { id, frame_hex, .. } => {
+                    {
+                        let mut mailbox = self.mailbox.lock();
+                        // The reference mailbox refuses a different envelope under a used id.
+                        if mailbox.iter().any(|(i, f)| *i == id && *f != frame_hex) {
+                            return Err(PortError::new(PortErrorKind::Conflict, "replay"));
+                        }
+                        mailbox.push((id.clone(), frame_hex.clone()));
+                    }
+                    if self
+                        .lose_next_mailbox_reply
+                        .swap(false, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(PortError::retryable("network_drop_after_store", None));
+                    }
                     Ok(json!({ "id": id, "frameHex": frame_hex }))
                 }
                 other => Err(PortError::capability_unavailable(&format!(
@@ -1871,6 +1889,8 @@ async fn e2ee_pr2_local_agent_admit_retries_after_head_advance_and_post_admit_dr
         gid: SyncMutex::new(None),
         fail_next_admit: std::sync::atomic::AtomicBool::new(true),
         drop_after_next_admit_commit: std::sync::atomic::AtomicBool::new(false),
+        mailbox: SyncMutex::new(Vec::new()),
+        lose_next_mailbox_reply: std::sync::atomic::AtomicBool::new(false),
     });
     let engine = Arc::new(
         LoroE2eeRuntimeEngine::new(
@@ -2086,6 +2106,73 @@ async fn e2ee_pr2_local_agent_admit_retries_after_head_advance_and_post_admit_dr
     };
     assert_eq!(admit2["admitted"], true);
     assert_eq!(admit2["ready"], true);
+
+    // Part C: the mailbox stores the key envelope but the reply is lost. The repair dialog's
+    // "Try again" admits the same session again, and the machine must end up with the key.
+    let machine = NodeDeviceSecrets {
+        transport_seed: [0xE1; 32],
+        encryption_seed: [0xE2; 32],
+        signature_seed: [0xE3; 32],
+    };
+    *mock_agent.secrets.lock() = machine.clone();
+    let ClientReply::Json { data: prep3, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_prepare_local_agent", json!({}))
+        .await
+        .expect("prepare M3")
+    else {
+        panic!("json");
+    };
+    let retry = json!({ "pairingSessionId": prep3["pairingSessionId"] });
+    cloud_adapter
+        .lose_next_mailbox_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let lost = engine
+        .execute_e2ee_command(&ws, "desktop_admit_local_agent", retry.clone())
+        .await
+        .expect_err("the key send was not confirmed");
+    assert!(lost.message().contains("network_drop_after_store"));
+    let ClientReply::Json { data: admit3, .. } = engine
+        .execute_e2ee_command(&ws, "desktop_admit_local_agent", retry)
+        .await
+        .expect("retrying the same session must deliver the key")
+    else {
+        panic!("json");
+    };
+    assert_eq!(admit3, json!({ "admitted": true, "ready": true }));
+
+    let view = engine
+        .resolve_desktop_runtime_for_command(&ws, Some(gid))
+        .await
+        .unwrap()
+        .sync_ledger()
+        .await
+        .unwrap();
+    let approver = engine
+        .unseal_workspace_custody(&ws)
+        .await
+        .unwrap()
+        .device_id;
+    let approver_key: [u8; 97] = view.devices[&approver]
+        .key_bundle
+        .signing_public_key()
+        .try_into()
+        .unwrap();
+    let machine_id = hex::decode(prep3["deviceId"].as_str().unwrap()).unwrap();
+    assert!(cloud_adapter.mailbox.lock().iter().any(|(_, frame)| {
+        let frame = hex::decode(frame).unwrap();
+        let routing = envelope_routing(&frame).unwrap();
+        routing.recipient_device_id.as_slice() == machine_id
+            && routing.epoch == view.epoch
+            && open_epoch_envelope(
+                &routing,
+                &ProtocolProfile::LODY_V1,
+                &approver_key,
+                &machine.encryption_seed,
+                &view.epoch_commitment,
+                &frame,
+            )
+            .is_ok()
+    }));
 
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
