@@ -3957,8 +3957,7 @@ async fn offline_remote_completion_signaled_in_meta_reconciles_and_wakes_parent_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_then_human_message_unpauses_and_delivers_pending_receipt_once() {
     // Delivery waits for the human turn to end, so this agent has to end it.
-    let (runtime, hub, inbox, clock) =
-        setup_reconcile_runtime_with(Arc::new(FinishingAcpLauncher));
+    let (runtime, hub, inbox, clock) = setup_reconcile_runtime_with(Arc::new(FinishingAcpLauncher));
     let ws = WorkspaceId("ws-inbox-human-resume".into());
     seed_session_meta(&hub, &ws, "sess-caller", "loro");
     seed_session_meta(&hub, &ws, "sess-never-paused", "loro");
