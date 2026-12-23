@@ -40,5 +40,8 @@ tokio-util.workspace = true
 url.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "android")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [lints]
 workspace = true

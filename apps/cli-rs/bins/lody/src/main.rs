@@ -1267,7 +1267,7 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })),
                     );
-                    let auto_svc: Arc<dyn ApplicationService> = runtime.clone();
+                    let auto_svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
                     bridge.set_remote_automation_hook(Some(
                         lody_entry::build_remote_automation_control_hook(Arc::downgrade(&auto_svc)),
                     ));
@@ -1367,8 +1367,16 @@ fn main() -> ExitCode {
                     );
                 }
                 let svc = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
+                #[cfg(feature = "connected")]
+                if let Some(bridge) = cloud_bridge.as_ref() {
+                    let hold = Arc::clone(runtime.tonbo_hold());
+                    bridge.set_on_working_presence_heartbeat(Some(Arc::new(move || {
+                        hold.mark_activity("session-working-heartbeat");
+                    })));
+                }
                 runtime.tonbo_hold().mark_activity("daemon-start");
                 runtime.start_managed_runtime_updates();
+                runtime.start_sqlite_repo_maintenance(effective_data_dir.clone());
                 #[cfg(feature = "connected")]
                 let external_shutdown = Some(daemon_shutdown.clone());
                 #[cfg(not(feature = "connected"))]

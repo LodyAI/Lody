@@ -1,6 +1,6 @@
 # Cloud sync and encrypted workspaces on the native engine
 
-Status: draft
+Status: draft · implemented parts approved ([approval](../.agents/notes/implemented/architecture/2026-10-28-e2ee-spec-approval.md#implemented-state-as-of-2026-12-23))
 Translation: current
 
 [中文](native-engine-cloud-e2ee.zh.md)

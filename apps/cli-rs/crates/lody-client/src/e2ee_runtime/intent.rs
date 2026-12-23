@@ -578,6 +578,19 @@ fn remove_scoped_seed_files_in_dir(
     }
 }
 
+// Android's app sandbox denies hard links even within the app's private directory.
+// Preserve atomic, first-writer-wins publication without replacing a concurrent seed.
+#[cfg(target_os = "android")]
+fn publish_seed(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(not(target_os = "android"))]
+fn publish_seed(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(tmp, path)
+}
+
 fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
     let io_err = |err: std::io::Error| {
         PortError::new(
@@ -632,8 +645,7 @@ fn load_or_create_seed(path: &Path) -> PortResult<[u8; 32]> {
             file.sync_all().map_err(io_err)?;
         }
 
-        // Atomic placement: a concurrent first use keeps whichever seed linked first.
-        match std::fs::hard_link(&tmp, path) {
+        match publish_seed(&tmp, path) {
             Ok(()) => {
                 #[cfg(unix)]
                 if let Some(parent) = path.parent()
@@ -756,6 +768,17 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
             .collect();
         assert!(leftover_tmp.is_empty(), "no temp files may remain");
+
+        // A second publisher that already staged its seed must never replace the winner.
+        let staged = dir.join("loser.tmp");
+        let mut other = first;
+        other[0] ^= 1;
+        std::fs::write(&staged, other).unwrap();
+        assert_eq!(
+            publish_seed(&staged, &path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(load_or_create_seed(&path).unwrap(), first);
 
         // Corrupt seed file (wrong length) must fail closed.
         let corrupt = dir.join("corrupt_seed.bin");

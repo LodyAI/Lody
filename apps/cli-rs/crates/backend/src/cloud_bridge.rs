@@ -47,6 +47,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 pub use sync_bridge::CloudSyncBridge;
+use sync_bridge::{
+    WorkingPresenceHeartbeatCallback, is_working_session_presence_status, room_backoff_label,
+};
 use tokio_util::sync::CancellationToken;
 
 const PRESENCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -89,15 +92,6 @@ struct PushRetryGuard {
 impl Drop for PushRetryGuard {
     fn drop(&mut self) {
         self.entry.retry_scheduled.store(false, Ordering::SeqCst);
-    }
-}
-
-fn room_backoff_label(room: &DataPlaneRoom) -> String {
-    match room {
-        DataPlaneRoom::Meta => "meta".to_string(),
-        DataPlaneRoom::Doc { doc_id } => format!("doc:{doc_id}"),
-        DataPlaneRoom::FlockDoc { flock_doc_id } => format!("flock:{flock_doc_id}"),
-        DataPlaneRoom::RoostStream { session_id } => format!("roost:{session_id}"),
     }
 }
 
@@ -175,6 +169,7 @@ struct CloudCoordinator {
     known_cloud_workspaces: Mutex<BTreeMap<String, String>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     active_session_presence: Mutex<BTreeMap<(String, String), Value>>,
+    on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
     presence_states: Mutex<BTreeMap<String, remote_dispatch::WorkspacePresenceState>>,
     registration: registration::CloudRegistrationTracker,
     registration_wakeup_tx: tokio::sync::watch::Sender<u64>,
@@ -2207,6 +2202,12 @@ impl CloudCoordinator {
             });
         }
         let active_sessions = self.active_session_presence_for_heartbeat(workspace_id, mode);
+        if active_sessions
+            .iter()
+            .any(|(_, st)| is_working_session_presence_status(st))
+        {
+            self.notify_working_presence_heartbeat();
+        }
         for (sid, status) in active_sessions {
             if let Ok(Some(b64)) = self.ctx.sync_port.encode_session_presence(
                 &self.ctx.machine_id,

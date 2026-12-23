@@ -362,6 +362,17 @@ async fn wait_for_session_event(
     rx: &mut tokio::sync::broadcast::Receiver<lody_client::ClientEvent>,
     target_sid: &str,
 ) -> Value {
+    wait_for_matching_session(rx, target_sid, |snap| {
+        snap["status"].as_str() == Some("live") && snap["historyLoading"] != json!(true)
+    })
+    .await
+}
+
+async fn wait_for_matching_session(
+    rx: &mut tokio::sync::broadcast::Receiver<lody_client::ClientEvent>,
+    target_sid: &str,
+    matches: impl Fn(&Value) -> bool,
+) -> Value {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             let ev = rx.recv().await.expect("broadcast event");
@@ -373,9 +384,7 @@ async fn wait_for_session_event(
                 {
                     let snap: Value =
                         serde_json::from_str(session_str).expect("session snapshot json");
-                    if snap["status"].as_str() == Some("live")
-                        && snap["historyLoading"] != json!(true)
-                    {
+                    if matches(&snap) {
                         return snap;
                     }
                 }
@@ -384,6 +393,243 @@ async fn wait_for_session_event(
     })
     .await
     .expect("timed out waiting for session event")
+}
+
+/// Deliver the first page of headers only after a second connection has committed an
+/// approval. The page is now stale and the subscription's initial snapshot is the
+/// only notification the reader will get. All reads and writes go to the real engine.
+#[tokio::test]
+async fn opening_session_delivers_permission_committed_after_first_roost_headers() {
+    check_opening_permission(false).await;
+}
+
+/// A local observer can finish while the opening refresh is still assembling
+/// presence. Publishing that older page must not roll back the permission.
+#[tokio::test]
+async fn opening_session_keeps_permission_observed_before_refresh_commits() {
+    check_opening_permission(true).await;
+}
+
+async fn check_opening_permission(observer_first: bool) {
+    use loro_repo_client::loro_repo_types::{
+        ClientEnvelope, ClientRequest, KeyringSecretEnvelope, RoostBatchWriteOp, RoostPathSegment,
+        ServerMessage,
+    };
+    use loro_repo_client::{ClientError, FramedStreamTransport, RepoClient, RepoTransport};
+
+    struct Interleave {
+        inner: FramedStreamTransport<tokio::io::DuplexStream>,
+        subscribe: Arc<tokio::sync::Notify>,
+        resume: Option<Arc<tokio::sync::Notify>>,
+        session_doc: String,
+        page_read: Arc<tokio::sync::Notify>,
+        headers: Mutex<Option<u64>>,
+        writer: Mutex<Option<loro_repo_client::RoostHandle>>,
+    }
+
+    #[async_trait]
+    impl RepoTransport for Interleave {
+        async fn send_request(&self, env: &ClientEnvelope) -> Result<(), ClientError> {
+            if matches!(&env.request, ClientRequest::EphemeralRead { room, .. } if room.id == self.session_doc)
+                && let Some(resume) = &self.resume
+            {
+                self.page_read.notify_one();
+                resume.notified().await;
+            }
+            if matches!(env.request, ClientRequest::RoostSubscribe { .. }) {
+                self.subscribe.notified().await;
+            }
+            if matches!(
+                env.request,
+                ClientRequest::RoostRead {
+                    query: RoostQuery::Headers { .. },
+                    ..
+                }
+            ) {
+                *self.headers.lock().unwrap() = Some(env.req_id);
+            }
+            self.inner.send_request(env).await
+        }
+
+        async fn recv(&self) -> Result<Option<ServerMessage>, ClientError> {
+            let frame = self.inner.recv().await?;
+            let writer = match &frame {
+                Some(ServerMessage::Ok { req_id, .. })
+                    if Some(*req_id) == *self.headers.lock().unwrap() =>
+                {
+                    self.writer.lock().unwrap().take()
+                }
+                _ => None,
+            };
+            if let Some(writer) = writer {
+                seal_roost_turn(&writer, [0x11; 32], "message", "a-1", "primary", json!({
+                    "id": "a-1", "role": "assistant", "userTurnId": "u-1",
+                    "status": "processing", "finished": false, "timestamp":"2026-12-18T00:00:02Z", "items": [{
+                        "type": "permission_request", "requestId": "during-open",
+                        "toolCallId": "tc-1", "title": "Run command",
+                        "options": [{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+                    }]
+                })).await;
+            }
+            Ok(frame)
+        }
+
+        async fn send_keyring_secret(
+            &self,
+            env: &KeyringSecretEnvelope,
+            secret: &[u8],
+        ) -> Result<(), ClientError> {
+            self.inner.send_keyring_secret(env, secret).await
+        }
+
+        async fn close(&self) -> Result<(), ClientError> {
+            self.inner.close().await
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    let engine = RepoEngine::open_dir(&dir).unwrap();
+    let ws = WorkspaceId("ws-open".into());
+    let sid = SessionId("sess-open".into());
+    let peer = engine.connect_in_process(ClientOptions::default());
+    let ns = peer.namespace(&ws.0, encrypted_ns_config(&ws));
+    ns.meta()
+        .batch(
+            vec![
+                set_doc_meta_field(
+                    session_doc_id(&sid),
+                    "historyBackend",
+                    wire_val(&json!("roost")),
+                ),
+                set_doc_meta_field(session_doc_id(&sid), "machineId", wire_val(&json!("m-1"))),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let writer = ns.roost(session_roost_id(&ws, &sid));
+    seal_roost_turn(&writer, [0x11; 32], "message", "u-1", "primary", json!({
+        "id":"u-1","role":"user","status":"handled","timestamp":"2026-12-18T00:00:01Z","items":[{"type":"text","text":"hello"}]
+    })).await;
+
+    let key = STANDARD.encode(br#"["message","a-1","primary"]"#);
+    let opts = || RoostWriteBatchOpts {
+        writer_seed_b64: STANDARD.encode([0x11; 32]),
+        ..RoostWriteBatchOpts::default()
+    };
+    if observer_first {
+        let content = json!({
+            "lodyHistory": {"version":"1","kind":"message","businessId":"a-1","segmentId":"primary"},
+            "content": {
+                "id":"a-1", "role":"assistant", "userTurnId":"u-1",
+                "status":"processing", "finished":false, "timestamp":"2026-12-18T00:00:02Z",
+                "items":[]
+            }
+        });
+        let start = RoostBatchWrite::CreateOnce {
+            key_b64: key.clone(),
+            parents: Vec::new(),
+            content_json: content.to_string(),
+        };
+        writer.write_batch(vec![start], opts()).await.unwrap();
+    }
+    let (reader, server) = tokio::io::duplex(256 * 1024);
+    let server = tokio::spawn(async move { engine.serve_stream(server).await });
+    let subscribe = Arc::new(tokio::sync::Notify::new());
+    let page_read = Arc::new(tokio::sync::Notify::new());
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let client = RepoClient::new(
+        Box::new(Interleave {
+            subscribe: subscribe.clone(),
+            inner: FramedStreamTransport::new(reader),
+            headers: Mutex::new(None),
+            page_read: page_read.clone(),
+            session_doc: session_doc_id(&sid),
+            resume: observer_first.then(|| resume.clone()),
+            writer: Mutex::new((!observer_first).then(|| writer.clone())),
+        }),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(StaticE2eeEngine::new([0x33; 32]));
+    e2ee.set_encrypted(&ws);
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        client.clone(),
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestHostBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .unwrap();
+    let mobile = client.namespace(&ws.0, encrypted_ns_config(&ws));
+    let _doc = session_doc(&mobile, &sid);
+    let mut rx = runtime.subscribe_events().await.unwrap();
+    let opening = Box::pin(runtime.runtime_call(
+        Some(&ws),
+        "openSession",
+        json!({"workspaceId":ws.0, "sessionId":sid.0}),
+    ));
+    let next = if observer_first {
+        let observe = async {
+            // The refresh has read the old page. Make the observer publish the edit
+            // before allowing the refresh to commit.
+            page_read.notified().await;
+            let items = json!([{
+                "type":"permission_request", "requestId":"during-open",
+                "toolCallId":"tc-1", "title":"Run command",
+                "options":[{"optionId":"allow","name":"Allow","kind":"allow_once"}]
+            }]);
+            let edit = RoostBatchWrite::EditOnce {
+                key_b64: key,
+                expected_next_seq: 1,
+                ops: vec![RoostBatchWriteOp::Set {
+                    path: vec![
+                        RoostPathSegment::Key("content".into()),
+                        RoostPathSegment::Key("items".into()),
+                    ],
+                    value_json: items.to_string(),
+                }],
+            };
+            writer.write_batch(vec![edit], opts()).await.unwrap();
+            subscribe.notify_one();
+            wait_for_matching_session(&mut rx, &sid.0, |snap| {
+                snap["entries"][1]["items"][0]["permission"]["requestId"] == "during-open"
+            })
+            .await;
+            resume.notify_one();
+        };
+        let (opened, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(opening, Box::pin(observe))
+        })
+        .await
+        .expect("observer did not publish the permission");
+        opened.unwrap();
+        wait_for_session_event(&mut rx, &sid.0).await
+    } else {
+        opening.await.unwrap();
+        let first = wait_for_session_event(&mut rx, &sid.0).await;
+        subscribe.notify_one();
+        assert_eq!(first["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(first["entries"][0]["id"], "u-1");
+        wait_for_session_event(&mut rx, &sid.0).await
+    };
+    let item = &next["entries"][1]["items"][0];
+    assert_eq!(item["permission"]["requestId"], "during-open");
+    assert_eq!(item["permission"]["pending"], true);
+    drop(runtime.stop().await);
+    peer.close().await.unwrap();
+    server.abort();
 }
 
 #[test]

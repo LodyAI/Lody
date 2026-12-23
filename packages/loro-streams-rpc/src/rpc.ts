@@ -1,3 +1,9 @@
+import {
+  classifyJsonStreamReadFailure,
+  LORO_JSON_STREAM_START_OFFSET,
+  resetJsonStreamReadState,
+  type LoroJsonStreamState,
+} from './stream-recovery';
 import { createStreamsAttribution, type StreamsHost } from '@lody/shared/streams-attribution';
 import {
   CODE_COLLAB_V3_MAX_MESSAGE_BYTES,
@@ -1306,10 +1312,7 @@ export class LoroStreamsGatewayError extends Error {
   }
 }
 
-export type LoroJsonStreamState = {
-  nextOffset?: string;
-  cursor?: string;
-};
+export type { LoroJsonStreamState };
 
 export type LoroJsonStreamBatch = {
   messages: unknown[];
@@ -3082,7 +3085,9 @@ const RESPONSE_PROBE_INTERVAL_MS = 10_000;
 
 export class LoroStreamsRpcResponseDispatcher {
   readonly responseStreamId: string;
-  private readonly responseState: LoroJsonStreamState = { nextOffset: '-1' };
+  private readonly responseState: LoroJsonStreamState = {
+    nextOffset: LORO_JSON_STREAM_START_OFFSET,
+  };
   private readonly pending = new Map<string, LoroStreamsRpcPendingRequest>();
   private readonly stopController = new AbortController();
   private readonly liveModePolicy: LoroStreamsLiveModePolicy | undefined;
@@ -3568,19 +3573,17 @@ export class LoroStreamsRpcResponseDispatcher {
         if (readController.signal.aborted) continue;
 
         let failure: unknown = error;
-        if (
-          error instanceof LoroStreamsGatewayError &&
-          (error.status === 404 || error.status === 410)
-        ) {
+        const recovery =
+          error instanceof LoroStreamsGatewayError ? classifyJsonStreamReadFailure(error) : 'none';
+        if (recovery !== 'none') {
           try {
-            if (error.status === 404) {
+            if (recovery === 'recreate_and_reset') {
               await this.options.streamClient.ensureJsonStream(
                 this.responseStreamId,
                 this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
               );
             }
-            this.responseState.nextOffset = '-1';
-            this.responseState.cursor = undefined;
+            resetJsonStreamReadState(this.responseState);
             committedPosition = 0;
             notifications = new WeakMap();
             if (!resetAttempted) {
