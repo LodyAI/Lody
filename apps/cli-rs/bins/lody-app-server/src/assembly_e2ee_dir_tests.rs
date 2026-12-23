@@ -649,7 +649,7 @@ async fn embedded_app_server_wires_cloud_notifications_through_backend_adapter()
                     rec_srv.lock().push(val);
                 }
             }
-            let resp_body = r#"{"status":"success","value":null}"#;
+            let resp_body = r#"{"status":"success","value":{"sent":true,"ended":false}}"#;
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 resp_body.len(),
@@ -700,11 +700,34 @@ async fn embedded_app_server_wires_cloud_notifications_through_backend_adapter()
         })
         .expect("notify_session_completed through embedded adapter");
 
+    let la_res = notif
+        .sync_live_activity_summary(&lody_ports::LiveActivitySummaryRequest {
+            workspace_id: WorkspaceId("ws-embedded".to_string()),
+            user_id: UserId("user-embedded".to_string()),
+            activity_id: "lody-conversations:v5:ws-embedded:user-embedded".to_string(),
+            total_count: 1,
+            status_counts: lody_ports::LiveActivityStatusCounts {
+                permission: 0,
+                question: 0,
+                running: 1,
+                unread: 0,
+            },
+            items: Vec::new(),
+            updated_at: 1_700_000_000_000,
+        })
+        .expect("sync_live_activity_summary through embedded adapter");
+    assert!(la_res.sent);
+
     let log = recorded.lock();
-    assert_eq!(log.len(), 1);
+    assert_eq!(log.len(), 2);
     assert_eq!(log[0]["path"], "notifications:notifySessionCompleted");
     assert_eq!(log[0]["args"]["cliToken"], "embedded_cli_tok");
     assert_eq!(log[0]["args"]["outcome"], "succeeded");
     assert!(log[0]["args"].get("presentation").is_none());
+    assert_eq!(log[1]["path"], "notifications:syncLiveActivitySummary");
+    assert_eq!(
+        log[1]["args"]["activityId"],
+        "lody-conversations:v5:ws-embedded:user-embedded"
+    );
     server.abort();
 }

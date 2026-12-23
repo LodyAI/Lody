@@ -26,6 +26,7 @@ pub mod gitlab_mr_poller;
 pub mod history_import;
 mod invocation_context;
 mod kernel_action_exec;
+mod live_activity;
 pub mod lock;
 mod loro_cancel;
 mod loro_local_project_delete;

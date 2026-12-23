@@ -332,6 +332,7 @@ pub(crate) struct NotificationDispatcher {
     push_sink: Arc<RwLock<Option<Arc<dyn DataPlanePushSink>>>>,
     remote_sync: Arc<RwLock<Option<Arc<dyn RemoteSyncHandle>>>>,
     data_dir: Arc<RwLock<Option<PathBuf>>>,
+    live_activity: Arc<crate::live_activity::LiveActivitySyncCoordinator>,
     /// `(workspace_id, session_id)` pairs whose human-origin success notification
     /// was held back while delegated Operations or pending receipts finish.
     held_human_sessions: Arc<Mutex<BTreeSet<(String, String)>>>,
@@ -358,6 +359,12 @@ impl NotificationDispatcher {
         remote_sync: Arc<RwLock<Option<Arc<dyn RemoteSyncHandle>>>>,
         data_dir: Option<PathBuf>,
     ) -> Self {
+        let live_activity = Arc::new(crate::live_activity::LiveActivitySyncCoordinator::new(
+            Arc::clone(&engine),
+            Arc::clone(&clock),
+            backend.clone(),
+            Arc::clone(&data_plane),
+        ));
         Self {
             engine,
             projects,
@@ -369,6 +376,7 @@ impl NotificationDispatcher {
             push_sink,
             remote_sync,
             data_dir: Arc::new(RwLock::new(data_dir)),
+            live_activity,
             held_human_sessions: Arc::new(Mutex::new(BTreeSet::new())),
             pending_permissions: Arc::new(Mutex::new(BTreeMap::new())),
             permission_recipients: Arc::new(Mutex::new(BTreeMap::new())),
@@ -377,6 +385,29 @@ impl NotificationDispatcher {
 
     pub(crate) fn set_data_dir(&self, data_dir: Option<PathBuf>) {
         *self.data_dir.write() = data_dir;
+    }
+
+    pub(crate) fn note_turn_started(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        user_id: &str,
+    ) {
+        self.live_activity
+            .mark_session_running(workspace_id, session_id);
+        let recipient = if !user_id.trim().is_empty() {
+            Some(user_id.trim().to_string())
+        } else {
+            self.data_plane
+                .read_session_meta_fields_map(workspace_id, session_id)
+                .ok()
+                .flatten()
+                .and_then(|m| Self::resolve_recipient_user_id(Some(&m), None, None))
+        };
+        if let Some(uid) = recipient {
+            self.live_activity
+                .spawn_sync(workspace_id.clone(), uid, false);
+        }
     }
 
     fn resolve_workspace_slug(&self, workspace_id: &WorkspaceId) -> String {
@@ -529,6 +560,8 @@ impl NotificationDispatcher {
         outcome: TurnOutcome,
         interrupted: bool,
     ) {
+        self.live_activity
+            .mark_session_idle(workspace_id, session_id);
         let meta_map = self
             .data_plane
             .read_session_meta_fields_map(workspace_id, session_id)
@@ -548,6 +581,9 @@ impl NotificationDispatcher {
         let inherited_human_origin =
             turn_id.starts_with("inbox-") && self.held_human_sessions.lock().contains(&session_key);
 
+        let recipient_for_live_activity =
+            Self::resolve_recipient_user_id(meta_map.as_ref(), user_entry.as_ref(), None);
+
         let Some(notification_outcome) = evaluate_turn_notification_outcome(
             turn_id,
             user_entry.as_ref(),
@@ -556,6 +592,9 @@ impl NotificationDispatcher {
             deleted_or_archived,
             inherited_human_origin,
         ) else {
+            if let Some(uid) = recipient_for_live_activity {
+                drop(self.live_activity.sync(workspace_id, &uid, false).await);
+            }
             return;
         };
 
@@ -564,14 +603,15 @@ impl NotificationDispatcher {
         if notification_outcome == NotificationOutcome::Succeeded {
             if self.has_pending_delegated_work(workspace_id, session_id) {
                 self.held_human_sessions.lock().insert(session_key);
+                if let Some(uid) = recipient_for_live_activity {
+                    drop(self.live_activity.sync(workspace_id, &uid, false).await);
+                }
                 return;
             }
             self.held_human_sessions.lock().remove(&session_key);
         }
 
-        let Some(recipient_user_id) =
-            Self::resolve_recipient_user_id(meta_map.as_ref(), user_entry.as_ref(), None)
-        else {
+        let Some(recipient_user_id) = recipient_for_live_activity else {
             return;
         };
 
@@ -677,6 +717,13 @@ impl NotificationDispatcher {
                 session_id,
                 "notifications.turn_outcome_skipped_desktop_open"
             );
+            // Mobile push is skipped while desktop is open, but the silent Live
+            // Activity summary still updates so running counts stay accurate.
+            drop(
+                self.live_activity
+                    .sync(workspace_id, &recipient_user_id, false)
+                    .await,
+            );
             return;
         }
 
@@ -684,7 +731,7 @@ impl NotificationDispatcher {
             workspace_id: workspace_id.clone(),
             workspace_slug: self.resolve_workspace_slug(workspace_id),
             session_id: SessionId(session_id.to_string()),
-            user_id: UserId(recipient_user_id),
+            user_id: UserId(recipient_user_id.clone()),
             occurrence_id: turn_id.to_string(),
             outcome: notification_outcome,
             presentation,
@@ -705,6 +752,11 @@ impl NotificationDispatcher {
                 "notifications.notify_session_completed_failed"
             );
         }
+        drop(
+            self.live_activity
+                .sync(workspace_id, &recipient_user_id, false)
+                .await,
+        );
     }
 
     /// Spawns background tasks to record a permission/question in the server inbox
@@ -820,6 +872,8 @@ impl NotificationDispatcher {
         self.permission_recipients
             .lock()
             .insert(request_id.to_string(), recipient_user_id.clone());
+        self.live_activity
+            .mark_permission_pending(workspace_id, session_id);
 
         let request_kind =
             detect_permission_request_kind(title, assistant_entry.as_ref(), tool_call_id);
@@ -894,6 +948,11 @@ impl NotificationDispatcher {
                 request_id,
                 "notifications.permission_push_skipped_desktop_open"
             );
+            drop(
+                self.live_activity
+                    .sync(workspace_id, &recipient_user_id, true)
+                    .await,
+            );
             return;
         }
         let push_res = tokio::task::spawn_blocking(move || {
@@ -912,6 +971,11 @@ impl NotificationDispatcher {
                 "notifications.notify_permission_requested_failed"
             );
         }
+        drop(
+            self.live_activity
+                .sync(workspace_id, &recipient_user_id, true)
+                .await,
+        );
     }
 
     /// Spawns a background task to mark a permission/question notification resolved
@@ -967,6 +1031,8 @@ impl NotificationDispatcher {
         request_id: &str,
         tool_call_id: &str,
     ) {
+        self.live_activity
+            .mark_permission_resolved(workspace_id, session_id);
         let recorded_recipient = self.permission_recipients.lock().remove(request_id);
         let Some(backend) = self.backend.as_ref().map(Arc::clone) else {
             return;
@@ -1011,7 +1077,7 @@ impl NotificationDispatcher {
         let request = PermissionResolutionRequest {
             workspace_id: workspace_id.clone(),
             session_id: SessionId(session_id.to_string()),
-            user_id: UserId(recipient_user_id),
+            user_id: UserId(recipient_user_id.clone()),
             request_id: request_id.to_string(),
             tool_call_id: tool_call_id.to_string(),
         };
@@ -1031,6 +1097,17 @@ impl NotificationDispatcher {
                 "notifications.resolve_permission_requested_failed"
             );
         }
+        drop(
+            self.live_activity
+                .sync(workspace_id, &recipient_user_id, true)
+                .await,
+        );
+    }
+}
+
+impl Drop for NotificationDispatcher {
+    fn drop(&mut self) {
+        self.live_activity.dispose();
     }
 }
 
@@ -1062,6 +1139,7 @@ mod tests {
         perm_recorded: Mutex<Vec<PermissionNotificationRequest>>,
         perm_notified: Mutex<Vec<PermissionNotificationRequest>>,
         perm_resolved: Mutex<Vec<PermissionResolutionRequest>>,
+        live_activity: Mutex<Vec<lody_ports::LiveActivitySummaryRequest>>,
         order: Mutex<Vec<String>>,
         record_gate: Mutex<Option<std::sync::Arc<std::sync::Barrier>>>,
     }
@@ -1102,6 +1180,14 @@ mod tests {
             self.order.lock().push("perm_resolve".to_string());
             self.perm_resolved.lock().push(request.clone());
             Ok(())
+        }
+        fn sync_live_activity_summary(
+            &self,
+            request: &lody_ports::LiveActivitySummaryRequest,
+        ) -> PortResult<lody_ports::LiveActivitySyncResult> {
+            self.order.lock().push("live_activity".to_string());
+            self.live_activity.lock().push(request.clone());
+            Ok(lody_ports::LiveActivitySyncResult::sent(false))
         }
     }
 
@@ -1571,11 +1657,16 @@ mod tests {
         )
         .unwrap();
 
-        // Desktop is open -> completion push skipped, permission inbox recorded, permission push skipped.
+        // Desktop is open -> completion push skipped, permission inbox recorded, permission push skipped,
+        // while silent Live Activity summary still syncs.
         dispatcher
             .deliver_turn_outcome(&ws, sid, "turn-1", "asst-1", TurnOutcome::Completed, false)
             .await;
         assert!(recorded.completed.lock().is_empty());
+        assert!(
+            !recorded.live_activity.lock().is_empty(),
+            "Live Activity summary must still sync when desktop is open"
+        );
 
         let (tx, _rx) = watch::channel(false);
         dispatcher

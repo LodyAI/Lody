@@ -221,6 +221,15 @@ pub trait NotificationPort: Send + Sync {
             "notifications.resolve_permission_requested",
         ))
     }
+
+    async fn sync_live_activity_summary(
+        &self,
+        _req: &lody_ports::LiveActivitySummaryRequest,
+    ) -> PortResult<lody_ports::LiveActivitySyncResult> {
+        Err(PortError::capability_unavailable(
+            "notifications.sync_live_activity_summary",
+        ))
+    }
 }
 
 /// Workspace billing and entitlement status port.
