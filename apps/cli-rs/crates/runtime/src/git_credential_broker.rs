@@ -587,26 +587,6 @@ impl GitCredentialBroker {
     }
 }
 
-/// Resolves the authorized GitHub credential requester for a session.
-///
-/// The session's owner (`meta.owner_user_id`) takes precedence over synced `turn.user_id`,
-/// which may only supply the initial owner before session metadata has been published.
-/// Returns `None` unless the resolved session owner matches the daemon's verified account.
-pub(crate) fn resolve_github_credential_owner<'a>(
-    meta_owner_user_id: Option<&'a str>,
-    turn_user_id: Option<&'a str>,
-    daemon_owner_user_id: Option<&str>,
-) -> Option<&'a str> {
-    let session_owner = meta_owner_user_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| turn_user_id.map(str::trim).filter(|s| !s.is_empty()))?;
-    let daemon_owner = daemon_owner_user_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    (session_owner == daemon_owner).then_some(session_owner)
-}
-
 /// Manages one lazily started loopback credential broker per workspace.
 /// Starts are serialized per workspace so concurrent sessions never create
 /// competing brokers or delete the winning broker's state file.
@@ -1779,32 +1759,5 @@ mod tests {
         assert!(!lease_b.is_active());
         assert!(!broker_b.state_file_path.exists());
         registry.shutdown_all();
-    }
-
-    #[test]
-    fn owner_identity_prefers_meta_owner_over_synced_turn_user_id() {
-        // Synced turn.user_id must never override an existing session owner.
-        assert_eq!(
-            resolve_github_credential_owner(Some("non_owner"), Some("owner"), Some("owner")),
-            None
-        );
-        assert_eq!(
-            resolve_github_credential_owner(Some("owner"), Some("non_owner"), Some("owner")),
-            Some("owner")
-        );
-        // Before session metadata is published, turn.user_id may supply initial owner.
-        assert_eq!(
-            resolve_github_credential_owner(None, Some("owner"), Some("owner")),
-            Some("owner")
-        );
-        // Unknown requester or logged-out daemon never grants owner credentials.
-        assert_eq!(
-            resolve_github_credential_owner(None, None, Some("owner")),
-            None
-        );
-        assert_eq!(
-            resolve_github_credential_owner(Some("owner"), Some("owner"), None),
-            None
-        );
     }
 }
