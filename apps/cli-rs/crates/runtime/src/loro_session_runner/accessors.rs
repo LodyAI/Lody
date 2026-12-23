@@ -149,6 +149,8 @@ impl LoroSessionRunner {
                         cancelled,
                     } => {
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+                        let resolve_req_id = request_id.clone();
+                        let resolve_tcid = perm_meta.tool_call_id.clone();
                         if forward_loro_permission_reply(
                             &sink,
                             &perm_meta,
@@ -164,6 +166,12 @@ impl LoroSessionRunner {
                         )
                         .await
                         {
+                            self.notifications.spawn_permission_resolved(
+                                ws.clone(),
+                                session_id.to_string(),
+                                resolve_req_id,
+                                resolve_tcid,
+                            );
                             forwarded = true;
                         }
                     }
@@ -547,6 +555,10 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_push_sink(&self, sink: Arc<dyn DataPlanePushSink>) {
         *self.push_sink.write() = Some(sink);
+    }
+
+    pub(crate) fn set_remote_sync(&self, handle: Arc<dyn lody_ports::RemoteSyncHandle>) {
+        *self.remote_sync.write() = Some(handle);
     }
 
     pub(crate) fn clear_push_sink(&self) {

@@ -2685,7 +2685,10 @@ impl DaemonRuntime {
     }
 
     pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {
-        *self.remote_sync_handle.write() = Some(handle);
+        *self.remote_sync_handle.write() = Some(Arc::clone(&handle));
+        if let Some(runner) = &self.loro_runner {
+            runner.set_remote_sync(handle);
+        }
         crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
         self.request_all_workspaces_remote_reconnect();

@@ -16,6 +16,7 @@ pub mod execution;
 pub mod identity;
 pub mod machine_monitor;
 pub mod monitor_lease;
+pub mod notifications;
 pub mod operations;
 pub mod project_history;
 pub mod session_fork;
@@ -197,6 +198,10 @@ pub use machine_monitor::{
     platform_machine_monitor_sample_ms,
 };
 pub use monitor_lease::{MonitorLeaseEffect, MonitorLeaseMachine, MonitorLeasePhase};
+pub use notifications::{
+    CloudNotificationPort, NotificationOutcome, NotificationPresentation,
+    PermissionNotificationRequest, PermissionResolutionRequest, TurnOutcomeNotificationRequest,
+};
 pub use operations::{
     AcceptOperationOutcome, AcceptOperationRequest, CHAIN_DEPTH_MAX, CHAIN_DEPTH_WARN_THRESHOLD,
     OPERATION_DEFAULT_DEADLINE_MS, OPERATION_MAX_DEADLINE_MS, OPERATION_MIN_DEADLINE_MS,

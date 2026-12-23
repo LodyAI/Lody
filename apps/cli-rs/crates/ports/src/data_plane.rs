@@ -2499,6 +2499,13 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
         RemoteMachinePresence::Unknown
     }
 
+    /// True only on positive evidence of a fresh `desktop-foreground` presence entry for
+    /// `user_id` across any synced workspace hosted by this daemon (matching TS
+    /// `hasFreshDesktopForegroundPresence`).
+    fn is_recipient_desktop_open(&self, _user_id: &str) -> bool {
+        false
+    }
+
     /// Refreshes the workspace Meta stream from remote when possible.
     fn refresh_workspace_meta(&self, _workspace_id: &str) -> PortResult<()> {
         Ok(())

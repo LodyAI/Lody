@@ -2249,7 +2249,16 @@ impl BackendPort for AppServerControlBackendPortAdapter {
             .entitlement()
             .map(|_| self as &dyn EntitlementPort)
     }
+
+    fn notifications(&self) -> Option<&dyn lody_ports::CloudNotificationPort> {
+        self.control
+            .notifications()
+            .map(|_| self as &dyn lody_ports::CloudNotificationPort)
+    }
 }
+
+#[path = "assembly_notifications.rs"]
+mod assembly_notifications;
 
 #[cfg(test)]
 struct DisconnectedRepoTransport;
