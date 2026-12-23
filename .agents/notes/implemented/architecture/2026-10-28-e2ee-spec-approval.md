@@ -291,4 +291,4 @@ The approved scope is what `main` implemented at `1fa79d4bd2679963dc2ec848bd9abd
 | `specs/native-engine-cloud-e2ee.md` | `4a672000` | `f49417ba` |
 | `specs/session-sharing.md` | `b253fb58` | `bf524455` |
 
-Not covered: unimplemented steps, open questions, and anything a Spec marks as a known gap. A known gap stays a defect against the Spec and does not become approved behavior. The approval does not establish an internal security review, an external audit or real-device acceptance.
+Not covered: unimplemented steps, open questions, and anything a Spec marks as a known gap. A known gap stays a defect against the Spec and does not become approved behavior. Also not covered is the sentence “This guarantee covers Members and Guests, not Admins” in [control-plane availability](../../../../specs/e2ee/control-plane-availability.md): it was added on 2026-12-22 to describe the code, and whether to limit Admin records is still open. The approval does not establish an internal security review, an external audit or real-device acceptance.

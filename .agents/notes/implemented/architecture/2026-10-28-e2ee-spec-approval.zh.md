@@ -291,4 +291,4 @@ Owner 批准了[原子移除](../../../../specs/e2ee/atomic-removal.zh.md)、[�
 | `specs/native-engine-cloud-e2ee.md` | `4a672000` | `f49417ba` |
 | `specs/session-sharing.md` | `b253fb58` | `bf524455` |
 
-不包括：未实现的步骤、未决问题，以及 Spec 中标为已知缺口的内容。已知缺口仍是不符合 Spec 的缺陷，不会因此成为已批准的行为。本次批准不代表做过内部安全评审、外部审计或真机验收。
+不包括：未实现的步骤、未决问题，以及 Spec 中标为已知缺口的内容。已知缺口仍是不符合 Spec 的缺陷，不会因此成为已批准的行为。[控制面可用性](../../../../specs/e2ee/control-plane-availability.zh.md)中“这项保证涵盖 Member 和 Guest，不涵盖 Admin”这句话也不包括在内：它是 2026-12-22 为描述代码加上的，是否限制 Admin 的记录仍未决定。本次批准不代表做过内部安全评审、外部审计或真机验收。
