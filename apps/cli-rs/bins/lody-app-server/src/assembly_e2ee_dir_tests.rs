@@ -338,3 +338,137 @@ async fn embedded_daemon_control_backend_uses_desktop_host_cli_token_and_follows
         .expect("final disable");
     server.abort();
 }
+
+#[cfg(feature = "connected")]
+#[tokio::test]
+async fn bearer_token_app_server_disable_agent_preserves_control_backend_token() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    let recorded_tokens: Arc<std::sync::Mutex<Vec<String>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_for_srv = Arc::clone(&recorded_tokens);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+
+    let server = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let recorded = Arc::clone(&recorded_for_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, raw_body)) = req.split_once("\r\n\r\n")
+                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_body)
+                    && let Some(tok) = parsed
+                        .get("args")
+                        .and_then(|a| a.get("token"))
+                        .and_then(serde_json::Value::as_str)
+                {
+                    recorded.lock().unwrap().push(tok.to_string());
+                }
+                let body = r#"{"status":"success","value":{"valid":true,"userId":"user-startup"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                drop(stream.write_all(resp.as_bytes()).await);
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let data_dir = tmp.path().join("app-data");
+    std::fs::create_dir_all(&data_dir).expect("mkdir");
+
+    let host_env = HostEnv::from_lookup(|key| match key {
+        lody_env::keys::LODY_DATA_DIR => Some(data_dir.to_string_lossy().into_owned()),
+        lody_env::keys::HOME => Some(tmp.path().to_string_lossy().into_owned()),
+        lody_env::keys::USER => Some("tester".to_string()),
+        lody_env::keys::LODY_PLATFORM => Some("cloud".to_string()),
+        lody_env::keys::LODY_AUTH_URL => Some(base_url.clone()),
+        lody_env::keys::LODY_AUTH_SITE_URL => Some(base_url.clone()),
+        lody_env::keys::LODY_SERVER_URL => Some(base_url.clone()),
+        lody_env::keys::LODY_MCP_HTTP_DISABLED => Some("1".to_string()),
+        _ => None,
+    })
+    .expect("host env");
+    let profile = build_desktop_host_profile_from_env(&host_env).expect("profile");
+
+    let clock: Arc<dyn ClockPort> = Arc::new(lody_runtime::SystemClock::new());
+    let ids: Arc<dyn IdGeneratorPort> = Arc::new(SequentialIdGenerator::new(1));
+    let mut cfg =
+        AppServerAssemblyConfig::new(data_dir, "test-secret".to_string(), None, clock, ids);
+    cfg.desktop_host_managed = false;
+    cfg.server_profile = Some(profile.clone());
+    cfg.bearer_token = Some("startup-bearer-tok".to_string());
+    cfg.daemon_config.use_storage_lease = false;
+    cfg.daemon_config.enable_local_ipc = false;
+    cfg.daemon_config.in_memory_hub = Some(lody_engine::LoroEngineHub::in_memory(MachineId(
+        "m-test-bearer".to_string(),
+    )));
+
+    let state = build_assembled_server_state(cfg).await.expect("assemble");
+    state
+        .ports
+        .client_port
+        .start(lody_client::ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: state.data_dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: false,
+        })
+        .await
+        .expect("start client");
+    let before = state
+        .ports
+        .client_port
+        .execute(lody_client::ClientCommand::Auth {
+            action: "current_user".to_string(),
+            payload: serde_json::json!({}),
+        })
+        .await
+        .expect("UI control backend call must succeed before agent disable");
+    let lody_client::ClientReply::Json {
+        data: before_data, ..
+    } = before
+    else {
+        panic!("expected JSON reply before disable, got {before:?}");
+    };
+    assert_eq!(before_data["userId"], serde_json::json!("user-startup"));
+
+    state
+        .agent_subsystem
+        .enable(AgentSubsystemEnableParams::default(), 1)
+        .await
+        .expect("enable agent");
+    state
+        .agent_subsystem
+        .disable(AgentSubsystemDisableParams::default(), 2)
+        .await
+        .expect("disable agent");
+
+    // Non-DesktopHost app-server's UI control backend must keep its startup bearer token
+    // even after disabling the agent subsystem.
+    recorded_tokens.lock().unwrap().clear();
+    let reply = state
+        .ports
+        .client_port
+        .execute(lody_client::ClientCommand::Auth {
+            action: "current_user".to_string(),
+            payload: serde_json::json!({}),
+        })
+        .await
+        .expect("UI control backend call must succeed after agent disable");
+    let lody_client::ClientReply::Json { data, .. } = reply else {
+        panic!("expected JSON reply, got {reply:?}");
+    };
+    assert_eq!(data["userId"], serde_json::json!("user-startup"));
+    assert_eq!(
+        recorded_tokens.lock().unwrap().last().map(String::as_str),
+        Some("startup-bearer-tok")
+    );
+    server.abort();
+}

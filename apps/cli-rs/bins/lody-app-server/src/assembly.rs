@@ -2796,7 +2796,7 @@ pub async fn build_assembled_server_state(
         None
     };
     #[cfg(feature = "connected")]
-    if daemon_config.convex_control.is_none() {
+    if config.desktop_host_managed && daemon_config.convex_control.is_none() {
         daemon_config.convex_control = connected_convex_control.clone();
     }
     if daemon_config.backend.is_none() && has_backend_profile {
