@@ -10,7 +10,7 @@ use lody_ports::{
 };
 use parking_lot::RwLock;
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -204,15 +204,59 @@ impl PluginWorkerSupervisor {
     }
 }
 
+/// Verifies that the session belongs to the daemon's own verified account (matching TS
+/// `session-turn-events.ts:51,108`: `m.userId === this.userId`), returning the daemon's own
+/// account ID to pass to the plugin worker. Returns `None` on mismatch or unknown account.
+pub(crate) fn resolve_session_event_owner<'a>(
+    workspace_id: &WorkspaceId,
+    meta_owner_user_id: Option<&str>,
+    daemon_account_id: Option<&'a str>,
+) -> Option<&'a str> {
+    let known = daemon_account_id.filter(|s| !s.is_empty());
+    if workspace_id.0 == "local" {
+        let daemon_user = known.unwrap_or("local-host");
+        return meta_owner_user_id
+            .filter(|s| !s.is_empty())
+            .is_none_or(|owner| owner == "local-host" || owner == daemon_user)
+            .then_some(daemon_user);
+    }
+    let daemon_user = known?;
+    (meta_owner_user_id == Some(daemon_user)).then_some(daemon_user)
+}
+
+/// Resolves workspace security mode fail-closed for session event delivery.
+/// Only `Ok(Plaintext)` may use the plaintext plugin root; `Unknown`, `Err(_)`, or a
+/// missing gateway returns `None`.
+pub(crate) fn resolve_session_event_security(
+    e2ee_gateway: Option<&Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>>,
+    encrypted_root_resolver: &Arc<RwLock<Option<Arc<dyn EncryptedPluginRootResolver>>>>,
+    workspace_id: &WorkspaceId,
+) -> Option<(bool, Option<PathBuf>)> {
+    let gw = e2ee_gateway?;
+    match gw.workspace_security_mode(workspace_id) {
+        Ok(WorkspaceSecurityMode::Plaintext) => Some((false, None)),
+        Ok(WorkspaceSecurityMode::Encrypted { .. }) => {
+            let resolver = encrypted_root_resolver.read().clone()?;
+            let root = resolver
+                .encrypted_plugin_root(workspace_id)
+                .ok()
+                .flatten()?;
+            Some((true, Some(root)))
+        }
+        Ok(WorkspaceSecurityMode::Unknown) | Err(_) => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_interaction_resolved_event(
     worker: &Arc<PluginWorkerSupervisor>,
     ctx: &PluginLaunchContext,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
-    e2ee_gateway: &Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>,
+    e2ee_gateway: Option<&Arc<crate::e2ee_gateway::E2eeRemoteRpcGateway>>,
     encrypted_root_resolver: &Arc<RwLock<Option<Arc<dyn EncryptedPluginRootResolver>>>>,
     workspace_id: &WorkspaceId,
     machine_id: &str,
+    daemon_account_id: Option<&str>,
     session_id: &str,
     turn_id: Option<&str>,
     request_id: &str,
@@ -220,27 +264,26 @@ pub(crate) fn dispatch_interaction_resolved_event(
     selected_option_id: Option<&str>,
     cancelled: bool,
 ) {
+    let Some((is_encrypted, encrypted_root)) =
+        resolve_session_event_security(e2ee_gateway, encrypted_root_resolver, workspace_id)
+    else {
+        return;
+    };
     let Ok(Some(meta)) = data_plane.read_session_meta_entry(workspace_id, session_id) else {
         return;
     };
     if meta.machine_id != machine_id || meta.is_archived || meta.is_deleted {
         return;
     }
-    let is_encrypted = matches!(
-        e2ee_gateway.workspace_security_mode(workspace_id),
-        Ok(WorkspaceSecurityMode::Encrypted { .. })
-    );
-    let encrypted_root = if is_encrypted {
-        if meta.parent_session_id.is_some() {
-            return;
-        }
-        let resolver = encrypted_root_resolver.read().clone();
-        match resolver.and_then(|r| r.encrypted_plugin_root(workspace_id).ok().flatten()) {
-            Some(root) => Some(root),
-            None => return,
-        }
-    } else {
-        None
+    if is_encrypted && meta.parent_session_id.is_some() {
+        return;
+    }
+    let Some(daemon_user) = resolve_session_event_owner(
+        workspace_id,
+        meta.owner_user_id.as_deref(),
+        daemon_account_id,
+    ) else {
+        return;
     };
 
     let kind = if is_elicitation_permission_options(options) {
@@ -259,12 +302,11 @@ pub(crate) fn dispatch_interaction_resolved_event(
         selected_option_id,
         cancelled,
     );
-    let user_id = meta.owner_user_id.as_deref().unwrap_or("local-host");
     if let Err(err) = worker.publish_session_event(
         ctx,
         workspace_id,
         machine_id,
-        user_id,
+        daemon_user,
         encrypted_root.as_deref(),
         event_frame,
     ) {

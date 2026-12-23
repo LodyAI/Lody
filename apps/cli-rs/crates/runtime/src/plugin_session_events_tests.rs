@@ -602,4 +602,333 @@ rl.on('line', (line) => {{
         );
         drop(release_tx);
     }
+
+    struct ModeEngine(WorkspaceSecurityMode);
+    impl EnginePort for ModeEngine {
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn read_workspace_security_mode(
+            &self,
+            _: &WorkspaceId,
+        ) -> PortResult<WorkspaceSecurityMode> {
+            Ok(self.0.clone())
+        }
+        fn read_session_meta(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<SessionMetaSnapshot>> {
+            Ok(None)
+        }
+        fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+            Ok(())
+        }
+        fn promote_next_queued_draft(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+        ) -> PortResult<Option<QueuedDraftItem>> {
+            Ok(None)
+        }
+        fn set_message_queue_paused(
+            &self,
+            _: &WorkspaceId,
+            _: &SessionId,
+            _: bool,
+        ) -> PortResult<()> {
+            Ok(())
+        }
+        fn install_workspace_epoch_keys(
+            &self,
+            _: &WorkspaceId,
+            _: &[EpochKeyMaterial],
+        ) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct SessionFixtureDataPlane {
+        owner_user_id: String,
+    }
+    impl DataPlaneSyncPort for SessionFixtureDataPlane {
+        fn export_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &lody_ports::DataPlaneRoom,
+            _: Option<&str>,
+        ) -> PortResult<lody_ports::DataPlaneSyncResult> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+        fn import_room_delta(
+            &self,
+            _: &WorkspaceId,
+            _: &lody_ports::DataPlaneRoom,
+            _: lody_ports::DataPlaneDelta,
+        ) -> PortResult<Option<String>> {
+            Ok(None)
+        }
+        fn read_session_meta_entry(
+            &self,
+            _: &WorkspaceId,
+            session_id: &str,
+        ) -> PortResult<Option<LoroMetaSessionInfo>> {
+            Ok(Some(LoroMetaSessionInfo {
+                session_id: session_id.to_owned(),
+                machine_id: "m-1".to_owned(),
+                owner_user_id: Some(self.owner_user_id.clone()),
+                agent_config_id: None,
+                cli_type: "builtin".to_owned(),
+                agent_type: "claude".to_owned(),
+                project_kind: None,
+                local_project_id: None,
+                local_project_path: None,
+                use_worktree: false,
+                is_worktree: false,
+                project_branch: None,
+                base_branch: None,
+                branch_name: None,
+                parent_session_id: None,
+                repo_full_name: None,
+                gitlab_base_url: None,
+                gitlab_repo_path: None,
+                acp_session_id: None,
+                history_backend: None,
+                message_queue_updated_at: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                processing_user_msg_id: None,
+                last_canceled_turn: None,
+                is_archived: false,
+                is_deleted: false,
+            }))
+        }
+        fn read_session_meta_fields_map(
+            &self,
+            _: &WorkspaceId,
+            session_id: &str,
+        ) -> PortResult<Option<serde_json::Map<String, Value>>> {
+            Ok(json!({
+                "id": session_id,
+                "machineId": "m-1",
+                "userId": self.owner_user_id,
+                "isArchived": false,
+                "isDeleted": false,
+            })
+            .as_object()
+            .cloned())
+        }
+        fn read_loro_session_history_entries(
+            &self,
+            _: &WorkspaceId,
+            _: &str,
+        ) -> PortResult<Vec<Value>> {
+            Ok(vec![json!({
+                "id": "asst-1",
+                "role": "assistant",
+                "finished": true,
+                "endedAt": 2_500u64,
+                "startedAt": 1_000u64,
+                "userTurnId": "turn-1",
+            })])
+        }
+    }
+
+    fn build_runtime_for_mode(dir: &Path, mode: WorkspaceSecurityMode) -> DaemonRuntime {
+        DaemonRuntime::new(DaemonDependencies {
+            machine_id: MachineId("m-1".to_string()),
+            identity: Arc::new(StaticMachineIdentity(MachineId("m-1".to_string()))),
+            default_cwd: dir.to_path_buf(),
+            shell_command: ("sh".to_string(), vec![]),
+            agent_env_builder: Arc::new(|_| BTreeMap::new()),
+            terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+            storage_lease_mode: StorageLeaseMode::OnlineHost,
+            engine: Arc::new(ModeEngine(mode)),
+            history: Arc::new(test_support::NoopHistory),
+            inbox: Arc::new(test_support::NoopInbox),
+            projects: Arc::new(test_support::NoopProjects),
+            schedule_repo: Arc::new(UnavailableScheduleRepo),
+            schedule_ledger: Arc::new(UnavailableScheduleLedger),
+            automation_store: Arc::new(UnavailableAutomationStore),
+            automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+            pr_poller_store: Arc::new(UnavailablePrPollerStore),
+            github_poller: Arc::new(UnavailableGithubPollerClient),
+            diff_store: Arc::new(test_support::NoopDiff),
+            artifacts: Arc::new(test_support::NoopArtifacts(ManagedArtifactSource::Disabled))
+                as Arc<dyn ArtifactRegistryPort>,
+            acp: Arc::new(test_support::NoopAcp),
+            pty: Arc::new(UnavailablePtyPort),
+            worktree: Arc::new(test_support::NoopWorktree),
+            backend: None,
+            clock: Arc::new(SystemClock::new()),
+            ids: Arc::new(SystemIdGenerator::new()),
+            storage_lease: None,
+        })
+    }
+
+    fn write_logging_mock_worker(dir: &Path, log_file: &Path) -> PathBuf {
+        let script = dir.join("mock-session-event-worker.mjs");
+        fs::write(
+            &script,
+            format!(
+                r#"
+import {{ appendFileSync }} from 'node:fs';
+import {{ createInterface }} from 'node:readline';
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on('line', (line) => {{
+  const msg = JSON.parse(line);
+  if (msg.kind === 'session-event') {{
+    appendFileSync({log_path}, JSON.stringify(msg) + '\n');
+    process.stdout.write(JSON.stringify({{ id: msg.id, ok: true, result: {{ delivered: true }} }}) + '\n');
+  }} else if (msg.kind === 'shutdown') {{
+    process.stdout.write(JSON.stringify({{ id: msg.id, ok: true, result: {{ stopped: true }} }}) + '\n');
+    process.exit(0);
+  }}
+}});
+"#,
+                log_path = serde_json::to_string(&log_file.to_string_lossy().to_string()).unwrap()
+            ),
+        )
+        .expect("write mock worker");
+        script
+    }
+
+    #[test]
+    fn teammate_session_and_unknown_security_mode_emit_no_events() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().join("data");
+        let ws = WorkspaceId("ws-shared".to_string());
+        let plugin_dir = data_dir.join("plugins").join(&ws.0);
+        fs::create_dir_all(&plugin_dir).expect("mkdir plugin dir");
+        fs::write(plugin_dir.join("catalog.json"), "[]").expect("write catalog");
+
+        let log_file = dir.path().join("emitted.ndjson");
+        let script = write_logging_mock_worker(dir.path(), &log_file);
+        let worker = Arc::new(PluginWorkerSupervisor::default());
+        worker.set_worker_override_for_test(PathBuf::from("node"), script);
+        let ctx = test_ctx(&data_dir);
+        let enc_roots = Arc::new(RwLock::new(None));
+
+        // 1. Plaintext workspace, but session belongs to teammate-1 while daemon runs as owner-1:
+        // neither session.interaction.resolved nor session.turn.completed may emit.
+        let plaintext_rt = build_runtime_for_mode(dir.path(), WorkspaceSecurityMode::Plaintext);
+        let teammate_dp: Arc<dyn DataPlaneSyncPort> = Arc::new(SessionFixtureDataPlane {
+            owner_user_id: "teammate-1".to_owned(),
+        });
+        let settlement = crate::loro_session_runner::LoroTurnSettlement::failed(
+            &ws,
+            "sess-tm",
+            vec!["turn-1".to_owned()],
+            "asst-1",
+            "done",
+        );
+        dispatch_interaction_resolved_event(
+            &worker,
+            &ctx,
+            &teammate_dp,
+            Some(&plaintext_rt.e2ee_gateway),
+            &enc_roots,
+            &ws,
+            "m-1",
+            Some("owner-1"),
+            "sess-tm",
+            Some("turn-1"),
+            "req-1",
+            &[],
+            Some("allow_once"),
+            false,
+        );
+        crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
+            &worker,
+            &ctx,
+            &teammate_dp,
+            Some(&plaintext_rt.e2ee_gateway),
+            &enc_roots,
+            "m-1",
+            Some("owner-1"),
+            &settlement,
+        );
+        assert!(
+            !log_file.exists(),
+            "teammate session must emit neither interaction nor turn-completed events"
+        );
+        assert!(!worker.is_alive());
+
+        // 2. Owner's own session, but security mode is Unknown: neither event may emit.
+        let unknown_rt = build_runtime_for_mode(dir.path(), WorkspaceSecurityMode::Unknown);
+        let owner_dp: Arc<dyn DataPlaneSyncPort> = Arc::new(SessionFixtureDataPlane {
+            owner_user_id: "owner-1".to_owned(),
+        });
+        dispatch_interaction_resolved_event(
+            &worker,
+            &ctx,
+            &owner_dp,
+            Some(&unknown_rt.e2ee_gateway),
+            &enc_roots,
+            &ws,
+            "m-1",
+            Some("owner-1"),
+            "sess-own",
+            Some("turn-1"),
+            "req-2",
+            &[],
+            Some("allow_once"),
+            false,
+        );
+        crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
+            &worker,
+            &ctx,
+            &owner_dp,
+            Some(&unknown_rt.e2ee_gateway),
+            &enc_roots,
+            "m-1",
+            Some("owner-1"),
+            &settlement,
+        );
+        assert!(
+            !log_file.exists(),
+            "Unknown security mode must emit neither interaction nor turn-completed events"
+        );
+        assert!(!worker.is_alive());
+
+        // 3. Control check: owner's own session on Plaintext workspace DOES emit both events.
+        dispatch_interaction_resolved_event(
+            &worker,
+            &ctx,
+            &owner_dp,
+            Some(&plaintext_rt.e2ee_gateway),
+            &enc_roots,
+            &ws,
+            "m-1",
+            Some("owner-1"),
+            "sess-own",
+            Some("turn-1"),
+            "req-3",
+            &[],
+            Some("allow_once"),
+            false,
+        );
+        crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
+            &worker,
+            &ctx,
+            &owner_dp,
+            Some(&plaintext_rt.e2ee_gateway),
+            &enc_roots,
+            "m-1",
+            Some("owner-1"),
+            &settlement,
+        );
+        let logged: Vec<Value> = fs::read_to_string(&log_file)
+            .expect("owner plaintext events must be emitted")
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("parse logged event"))
+            .collect();
+        assert_eq!(logged.len(), 2);
+        assert_eq!(
+            logged[0]["frame"]["eventType"],
+            "session.interaction.resolved"
+        );
+        assert_eq!(logged[1]["frame"]["eventType"], "session.turn.completed");
+        worker.shutdown();
+    }
 }

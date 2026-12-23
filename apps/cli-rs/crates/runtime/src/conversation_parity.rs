@@ -446,6 +446,7 @@ pub(crate) fn emit_turn_completed_plugin_event(
 /// Emits `session.turn.completed` from a `LoroTurnSettlement` when the plugin worker is
 /// alive or a plugin `catalog.json` is installed for the workspace, and the finished
 /// assistant entry exists in history with a numeric `endedAt`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_emit_turn_completed_from_settlement(
     worker: &PluginWorkerSupervisor,
     ctx: &crate::plugin_worker::PluginLaunchContext,
@@ -455,26 +456,17 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
         parking_lot::RwLock<Option<Arc<dyn crate::plugin_worker::EncryptedPluginRootResolver>>>,
     >,
     local_machine_id: &str,
+    daemon_account_id: Option<&str>,
     settlement: &crate::loro_session_runner::LoroTurnSettlement,
 ) {
-    let is_encrypted = e2ee_gateway.is_some_and(|gw| {
-        matches!(
-            gw.workspace_security_mode(&settlement.workspace_id),
-            Ok(lody_ports::WorkspaceSecurityMode::Encrypted { .. })
+    let Some((is_encrypted, encrypted_root)) =
+        crate::plugin_session_events::resolve_session_event_security(
+            e2ee_gateway,
+            encrypted_root_resolver,
+            &settlement.workspace_id,
         )
-    });
-    let encrypted_root = if is_encrypted {
-        let resolver = encrypted_root_resolver.read().clone();
-        match resolver.and_then(|r| {
-            r.encrypted_plugin_root(&settlement.workspace_id)
-                .ok()
-                .flatten()
-        }) {
-            Some(root) => Some(root),
-            None => return,
-        }
-    } else {
-        None
+    else {
+        return;
     };
     if !worker.can_deliver_session_event(ctx, &settlement.workspace_id, encrypted_root.as_deref()) {
         return;
@@ -482,6 +474,14 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
     let Ok(Some(fields)) =
         dp.read_session_meta_fields_map(&settlement.workspace_id, &settlement.session_id)
     else {
+        return;
+    };
+    let meta_owner = fields.get("userId").and_then(Value::as_str);
+    let Some(daemon_user) = crate::plugin_session_events::resolve_session_event_owner(
+        &settlement.workspace_id,
+        meta_owner,
+        daemon_account_id,
+    ) else {
         return;
     };
     let parent_session_id = fields
@@ -535,12 +535,6 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
     } else {
         "error"
     };
-    let owner_user_id = fields
-        .get("userId")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("local-host")
-        .to_owned();
     let meta = LoroMetaSessionInfo {
         session_id: fields
             .get("id")
@@ -552,7 +546,7 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-        owner_user_id: Some(owner_user_id.clone()),
+        owner_user_id: Some(daemon_user.to_owned()),
         agent_config_id: None,
         cli_type: String::new(),
         agent_type: String::new(),
@@ -597,7 +591,7 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
         ctx,
         &settlement.workspace_id,
         local_machine_id,
-        &owner_user_id,
+        daemon_user,
         encrypted_root.as_deref(),
         &meta,
         &settlement.session_id,
@@ -839,6 +833,7 @@ mod tests {
             None,
             &enc_roots,
             "m_1",
+            Some("u_1"),
             &settlement,
         );
         assert_eq!(dp_raw.meta_reads.load(Ordering::SeqCst), 0);

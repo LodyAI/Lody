@@ -89,6 +89,7 @@ impl DaemonRuntime {
         let plugin_e2ee = Arc::clone(&self.e2ee_gateway);
         let plugin_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
         let plugin_machine_id = self.deps.machine_id.0.clone();
+        let plugin_deps_for_interaction = Arc::clone(&self.deps);
         runner.set_interaction_resolved_callback(Arc::new(
             move |ws, sid, turn_id, req_id, options, selected_opt, cancelled| {
                 let Some(worker) = plugin_worker.upgrade() else {
@@ -99,6 +100,11 @@ impl DaemonRuntime {
                 let e2ee = Arc::clone(&plugin_e2ee);
                 let enc_roots = Arc::clone(&plugin_enc_roots);
                 let machine_id = plugin_machine_id.clone();
+                let daemon_account_id = plugin_deps_for_interaction
+                    .backend
+                    .as_ref()
+                    .and_then(|b| b.control_plane().cached_authenticated_user_id())
+                    .map(|u| u.0);
                 let ws_owned = ws.clone();
                 let sid_owned = sid.to_string();
                 let turn_owned = turn_id.map(ToOwned::to_owned);
@@ -111,10 +117,11 @@ impl DaemonRuntime {
                             &worker,
                             &ctx,
                             &dp,
-                            &e2ee,
+                            Some(&e2ee),
                             &enc_roots,
                             &ws_owned,
                             &machine_id,
+                            daemon_account_id.as_deref(),
                             &sid_owned,
                             turn_owned.as_deref(),
                             &req_owned,
@@ -234,6 +241,7 @@ impl DaemonRuntime {
         let plugin_e2ee_for_settlement = Arc::clone(&self.e2ee_gateway);
         let plugin_enc_roots_for_settlement = Arc::clone(&self.encrypted_plugin_root_resolver);
         let plugin_machine_id_for_settlement = self.deps.machine_id.0.clone();
+        let plugin_deps_for_settlement = Arc::clone(&self.deps);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
             if let Some(worker) = plugin_worker_weak.upgrade()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
@@ -243,6 +251,11 @@ impl DaemonRuntime {
                 let e2ee = Arc::clone(&plugin_e2ee_for_settlement);
                 let enc_roots = Arc::clone(&plugin_enc_roots_for_settlement);
                 let machine_id = plugin_machine_id_for_settlement.clone();
+                let daemon_account_id = plugin_deps_for_settlement
+                    .backend
+                    .as_ref()
+                    .and_then(|b| b.control_plane().cached_authenticated_user_id())
+                    .map(|u| u.0);
                 let settlement_owned = settlement.clone();
                 drop(handle.spawn_blocking(move || {
                     worker.release_session_mcp_mounts(
@@ -259,6 +272,7 @@ impl DaemonRuntime {
                         Some(&e2ee),
                         &enc_roots,
                         &machine_id,
+                        daemon_account_id.as_deref(),
                         &settlement_owned,
                     );
                 }));
