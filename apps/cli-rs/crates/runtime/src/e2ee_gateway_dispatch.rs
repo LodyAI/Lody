@@ -359,7 +359,93 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
-        "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/catalog"
+        | "plugin/control"
+        | "plugin/query"
+        | "plugin/mutate"
+        | "plugin/attachment-search"
+        | "plugin/attachment-resolve" => {
+            let is_owner = matches!(
+                access,
+                CodeCollabAccess::Owner | CodeCollabAccess::Save { .. }
+            );
+            if method == "plugin/control" {
+                let has_owner_session = params.get("ownerSessionId").is_some_and(|v| !v.is_null());
+                if !is_owner || has_owner_session {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Verified machine owner required",
+                    ));
+                }
+                if params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant") {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "Signed owner grant required",
+                    ));
+                }
+            } else if params.get("scope").and_then(Value::as_str) == Some("machine") && !is_owner {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "Verified machine owner required",
+                ));
+            }
+            let scope_grant = match params.get("scope").and_then(Value::as_str) {
+                Some("project") => {
+                    let pid = params
+                        .get("target")
+                        .and_then(|t| t.get("projectId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::Forbidden, "Unknown plugin target")
+                        })?;
+                    if params
+                        .get("target")
+                        .and_then(|t| t.get("sessionId"))
+                        .is_some_and(|v| !v.is_null())
+                    {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Unknown plugin target",
+                        ));
+                    }
+                    Some(json!({ "projectId": pid }))
+                }
+                Some("session") => {
+                    let sid = params
+                        .get("target")
+                        .and_then(|t| t.get("sessionId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            PortError::new(PortErrorKind::Forbidden, "Unknown plugin target")
+                        })?;
+                    let mut obj = Map::new();
+                    obj.insert("sessionId".to_string(), Value::String(sid.to_string()));
+                    if let Some(pid) = params
+                        .get("target")
+                        .and_then(|t| t.get("projectId"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        obj.insert("projectId".to_string(), Value::String(pid.to_string()));
+                    }
+                    Some(Value::Object(obj))
+                }
+                _ => None,
+            };
+            context.service.plugin_machine_rpc_encrypted(
+                principal,
+                workspace_id,
+                is_owner,
+                scope_grant,
+                method,
+                params,
+            )
+        }
         "plugin/session-create" => Err(PortError::new(
             PortErrorKind::CapabilityUnavailable,
             "plugin_session_create_unavailable",
@@ -1548,5 +1634,48 @@ mod tests {
         )
         .expect("owner must succeed");
         assert_eq!(owner_ok, json!({ "success": true, "configId": "pi-1" }));
+    }
+
+    #[test]
+    fn encrypted_plugin_control_requires_owner_and_refuses_workflow_grant() {
+        let ctx = || DispatchContext {
+            service: Arc::new(PiOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+        };
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_enc".to_string());
+
+        // Non-owner member must be refused with Forbidden for plugin/control.
+        let member_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Member,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "enable", "pluginId": "instabox" }),
+        )
+        .expect_err("non-owner member must be forbidden");
+        assert_eq!(member_err.kind, PortErrorKind::Forbidden);
+
+        // Even owner must be refused for manage-workflow-grant (not shipped).
+        let grant_err = dispatch(
+            ctx(),
+            &principal,
+            CodeCollabAccess::Owner,
+            &ws,
+            "plugin/control",
+            &json!({ "action": "manage-workflow-grant", "grant": {} }),
+        )
+        .expect_err("manage-workflow-grant must stay forbidden");
+        assert_eq!(grant_err.kind, PortErrorKind::Forbidden);
     }
 }

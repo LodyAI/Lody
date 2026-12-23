@@ -560,6 +560,8 @@ struct PreparedSessionRecord {
     latest_pending_session: Option<[u8; 16]>,
 }
 
+pub use recovery::E2eePluginCustodyHook;
+
 /// Lifecycle controller coordinating local/remote machine pairing, identity reset,
 /// verified ledger + keyring synchronization, and fail-closed revocation erasure.
 pub struct E2eeMachineLifecycleController {
@@ -575,6 +577,7 @@ pub struct E2eeMachineLifecycleController {
     prepared: Mutex<BTreeMap<String, PreparedSessionRecord>>,
     reset_cache: Mutex<BTreeMap<String, LocalE2eeResetResponse>>,
     ws_locks: Mutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
+    pub(super) plugin_custody_hook: RwLock<Option<Arc<dyn E2eePluginCustodyHook>>>,
     state_tx: watch::Sender<u64>,
     _state_rx: watch::Receiver<u64>,
 }
@@ -622,6 +625,7 @@ impl E2eeMachineLifecycleController {
             prepared: Mutex::new(BTreeMap::new()),
             reset_cache: Mutex::new(BTreeMap::new()),
             ws_locks: Mutex::new(BTreeMap::new()),
+            plugin_custody_hook: RwLock::new(None),
             state_tx,
             _state_rx: state_rx,
         };
@@ -1486,6 +1490,7 @@ impl E2eeMachineLifecycleController {
         delete_retained_binding(&self.cfg.data_dir, &req.account_id, &req.workspace_id)
             .log_debug_if_err("e2ee_machine_controller.reset_delete_binding");
         let id_dir = identity_directory(&self.cfg.data_dir, &req.account_id, &req.workspace_id)?;
+        self.erase_identity_plugins_in_dir(&req.workspace_id, &id_dir);
         let archive = if id_dir.exists() {
             let archive_dir = id_dir
                 .parent()
@@ -2196,6 +2201,7 @@ impl E2eeMachineLifecycleController {
         delete_retained_binding(&self.cfg.data_dir, account_id, workspace_id)
             .log_debug_if_err("e2ee_machine_controller.wipe_delete_binding");
         let id_dir = identity_directory(&self.cfg.data_dir, account_id, workspace_id)?;
+        self.erase_identity_plugins_in_dir(workspace_id, &id_dir);
         for file_name in [RUNTIME_STATE_FILE, ACTIVATION_FILE, REMOTE_BOOTSTRAP_FILE] {
             let path = id_dir.join(file_name);
             if path.exists() {
@@ -2234,6 +2240,7 @@ impl E2eeMachineLifecycleController {
             next
         };
         self.scrub_workspace_rpc_seeds(&workspace_id);
+        self.notify_plugin_workspace_stopped(&workspace_id);
         self.bump_state_watch();
         Ok(next)
     }
@@ -2330,6 +2337,7 @@ impl E2eeMachineLifecycleController {
             .join(account_hash)
             .join(workspace_id);
         if dir.is_dir() {
+            self.erase_identity_plugins_in_dir(workspace_id, &dir);
             for name in [
                 "binding.json",
                 RUNTIME_STATE_FILE,

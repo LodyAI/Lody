@@ -35,6 +35,30 @@ enum WorkerOutcome {
 
 type PendingMap = Arc<Mutex<BTreeMap<u64, mpsc::Sender<WorkerOutcome>>>>;
 
+/// Resolves the active encrypted identity plugin root (`<identity.repositoryDirectory>/plugins`)
+/// for an unlocked encrypted workspace. Returns `Ok(None)` when the workspace is locked,
+/// unpaired, revoked, reset, or removed.
+pub trait EncryptedPluginRootResolver: Send + Sync {
+    fn encrypted_plugin_root(&self, workspace_id: &WorkspaceId) -> PortResult<Option<PathBuf>>;
+}
+
+fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
+    if !root.is_absolute() {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Encrypted plugin root required",
+        ));
+    }
+    let plaintext_base = data_dir.join("plugins");
+    if root == plaintext_base || root.starts_with(&plaintext_base) {
+        return Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "Encrypted plugin root must not use plaintext plugin directory",
+        ));
+    }
+    Ok(root.to_path_buf())
+}
+
 #[derive(Clone)]
 pub(crate) struct PluginLaunchContext {
     pub(crate) project_catalog_data_dir: Option<PathBuf>,
@@ -556,6 +580,166 @@ impl PluginWorkerSupervisor {
             "body": body,
         });
         self.send_and_wait(ctx, user_id, frame, PLUGIN_CONTROL_TIMEOUT)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn call_encrypted_machine_rpc(
+        &self,
+        ctx: &PluginLaunchContext,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        user_id: &str,
+        machine_owner: bool,
+        encrypted_root: &Path,
+        scope_grant: Option<Value>,
+        method: &str,
+        params: &Value,
+    ) -> PortResult<Value> {
+        if method == "plugin/session-create" {
+            return Err(PortError::new(
+                PortErrorKind::CapabilityUnavailable,
+                "plugin_session_create_unavailable",
+            ));
+        }
+        if method == "plugin/control"
+            && params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant")
+        {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "Signed owner grant required",
+            ));
+        }
+        let host = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())?;
+        let valid_root = validate_encrypted_plugin_root(&host.data_dir, encrypted_root)?;
+        let request = json!({
+            "method": method,
+            "workspaceId": workspace_id.0,
+            "machineId": machine_id,
+            "params": params,
+        });
+        let mut frame = json!({
+            "kind": "machine-rpc",
+            "workspaceId": workspace_id.0,
+            "machineId": machine_id,
+            "userId": user_id,
+            "machineOwner": machine_owner,
+            "encrypted": true,
+            "encryptedRoot": valid_root.to_string_lossy(),
+            "request": request,
+        });
+        if let Some(grant) = scope_grant
+            && let Some(obj) = frame.as_object_mut()
+        {
+            obj.insert("scopeGrant".to_string(), grant);
+        }
+        self.send_and_wait(ctx, user_id, frame, MACHINE_RPC_TIMEOUT)
+    }
+
+    pub(crate) fn call_encrypted_plugin_control(
+        &self,
+        ctx: &PluginLaunchContext,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+        user_id: &str,
+        encrypted_root: &Path,
+        body: &Value,
+    ) -> PortResult<Value> {
+        let host = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())?;
+        let valid_root = validate_encrypted_plugin_root(&host.data_dir, encrypted_root)?;
+        let frame = json!({
+            "kind": "plugin-control",
+            "workspaceId": workspace_id.0,
+            "machineId": machine_id,
+            "encrypted": true,
+            "encryptedRoot": valid_root.to_string_lossy(),
+            "body": body,
+        });
+        self.send_and_wait(ctx, user_id, frame, PLUGIN_CONTROL_TIMEOUT)
+    }
+
+    pub(crate) fn stop_workspace(
+        &self,
+        ctx: &PluginLaunchContext,
+        workspace_id: &WorkspaceId,
+        user_id: &str,
+    ) {
+        let running = self
+            .active
+            .lock()
+            .as_ref()
+            .is_some_and(ActiveWorker::is_alive);
+        if !running {
+            return;
+        }
+        let frame = json!({
+            "kind": "stop-workspace",
+            "workspaceId": workspace_id.0,
+        });
+        drop(self.send_and_wait(ctx, user_id, frame, Duration::from_secs(15)));
+    }
+
+    pub(crate) fn erase_identity_plugins(
+        &self,
+        ctx: &PluginLaunchContext,
+        workspace_id: &WorkspaceId,
+        user_id: &str,
+        encrypted_root: &Path,
+    ) -> PortResult<()> {
+        let host = resolve_worker_host_env(ctx.project_catalog_data_dir.as_deref())?;
+        let valid_root = validate_encrypted_plugin_root(&host.data_dir, encrypted_root)?;
+        let running = self
+            .active
+            .lock()
+            .as_ref()
+            .is_some_and(ActiveWorker::is_alive);
+        let has_vault_markers =
+            valid_root.join("settings-v2").exists() || valid_root.join("settings").exists();
+        if running || has_vault_markers {
+            let frame = json!({
+                "kind": "erase-identity-plugins",
+                "workspaceId": workspace_id.0,
+                "root": valid_root.to_string_lossy(),
+            });
+            drop(self.send_and_wait(ctx, user_id, frame, Duration::from_secs(30))?);
+        } else if valid_root.exists() {
+            std::fs::remove_dir_all(&valid_root).map_err(|err| {
+                PortError::new(
+                    PortErrorKind::Internal,
+                    format!("Failed to erase encrypted plugin directory: {err}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl DaemonRuntime {
+    pub fn set_encrypted_plugin_root_resolver(
+        &self,
+        resolver: Arc<dyn EncryptedPluginRootResolver>,
+    ) {
+        *self.encrypted_plugin_root_resolver.write() = Some(resolver);
+    }
+
+    pub fn stop_encrypted_workspace_plugins(&self, workspace_id: &WorkspaceId) {
+        self.plugin_worker.stop_workspace(
+            &PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            "local-host",
+        );
+    }
+
+    pub fn erase_encrypted_workspace_plugins(
+        &self,
+        workspace_id: &WorkspaceId,
+        encrypted_root: &Path,
+    ) -> PortResult<()> {
+        self.plugin_worker.erase_identity_plugins(
+            &PluginLaunchContext::from_runtime(self),
+            workspace_id,
+            "local-host",
+            encrypted_root,
+        )
     }
 }
 
