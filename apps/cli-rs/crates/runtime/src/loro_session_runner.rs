@@ -240,7 +240,11 @@ impl LoroSessionRunner {
         )
     }
 
-    fn slot_for(&self, workspace_id: &WorkspaceId, session_id: &str) -> Arc<Mutex<SessionSlot>> {
+    pub(crate) fn slot_for(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) -> Arc<Mutex<SessionSlot>> {
         self.note_known_workspace(workspace_id);
         let encrypted = self.is_workspace_encrypted(workspace_id);
         let perm_ms = self.current_permission_timeout_ms();
@@ -319,8 +323,29 @@ impl LoroSessionRunner {
         guard.state.permission_timeout_ms = self.current_permission_timeout_ms();
         guard.state.last_observed_clock_ms = now_ms;
         let phase_before = guard.state.phase.name();
+        let activity_before = guard.state.native_activity;
         let turn_id_before = active_turn_id(&guard.state).map(ToOwned::to_owned);
+        if matches!(
+            event,
+            KernelEvent::CancelRequested { .. }
+                | KernelEvent::ArchiveRequested
+                | KernelEvent::SubmitInput { .. }
+        ) {
+            guard.pending_native_completion = None;
+        }
         let (_, actions) = step(&mut guard.state, event);
+        if guard.state.is_archived() {
+            guard.pending_native_completion = None;
+        }
+        if guard.state.native_activity != activity_before {
+            let warm_exited = guard
+                .warm
+                .as_ref()
+                .is_none_or(|w| w.exited.load(Ordering::SeqCst));
+            guard
+                .native_watch_tx
+                .send_replace((guard.state.native_activity, warm_exited));
+        }
         let phase_after = guard.state.phase.name();
         let duration_ms = self
             .deps
@@ -2570,6 +2595,34 @@ impl LoroSessionRunner {
         action: &KernelAction,
     ) {
         execute_background_or_config_loro_action(&self.deps, slot, sink, action).await;
+        if let KernelAction::CompleteNativeBackgroundWork {
+            turn_id,
+            interrupted,
+        } = action
+        {
+            let pending = {
+                let mut guard = slot.lock();
+                if guard
+                    .pending_native_completion
+                    .as_ref()
+                    .is_some_and(|p| p.turn_id == *turn_id)
+                {
+                    guard.pending_native_completion.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(pending) = pending {
+                self.notifications.spawn_turn_outcome(
+                    sink.workspace_id.clone(),
+                    sink.session_id.clone(),
+                    pending.turn_id,
+                    pending.assistant_id,
+                    pending.outcome,
+                    *interrupted,
+                );
+            }
+        }
     }
 }
 

@@ -2527,3 +2527,395 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
         "Err from scan_machine_session_lifecycle must never trigger worktree cleanup"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_work_delays_success_notification_until_settled_interrupted_or_superseded() {
+    use lody_kernel::{KernelAction, TurnOutcome, TurnTerminalReason};
+    use lody_ports::{
+        AuthMethodDescriptor, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
+        CloudNotificationPort, ControlPlanePort, MachineAccessCheck, MachineAccessDecision,
+        NotificationOutcome, PermissionNotificationRequest, PermissionResolutionRequest, ProfileId,
+        StreamsSyncToken, TurnOutcomeNotificationRequest, UserId, WellKnownDiscoveryDocument,
+    };
+
+    #[derive(Default)]
+    struct CaptureNotifs {
+        completed: Mutex<Vec<TurnOutcomeNotificationRequest>>,
+    }
+
+    impl CloudNotificationPort for CaptureNotifs {
+        fn notify_session_completed(&self, req: &TurnOutcomeNotificationRequest) -> PortResult<()> {
+            self.completed.lock().push(req.clone());
+            Ok(())
+        }
+        fn notify_permission_requested(&self, _: &PermissionNotificationRequest) -> PortResult<()> {
+            Ok(())
+        }
+        fn record_permission_requested(&self, _: &PermissionNotificationRequest) -> PortResult<()> {
+            Ok(())
+        }
+        fn resolve_permission_requested(&self, _: &PermissionResolutionRequest) -> PortResult<()> {
+            Ok(())
+        }
+    }
+
+    struct NotifBackend {
+        profile: BackendProfile,
+        notifs: Arc<CaptureNotifs>,
+    }
+
+    impl ControlPlanePort for NotifBackend {
+        fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+            Ok(())
+        }
+        fn verify_machine_access(
+            &self,
+            _: &MachineAccessCheck,
+        ) -> PortResult<MachineAccessDecision> {
+            Ok(MachineAccessDecision::Allowed)
+        }
+        fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+            Err(PortError::capability_unavailable("streams"))
+        }
+        fn verify_session_history_read(
+            &self,
+            _: &WorkspaceId,
+            _: &MachineId,
+            _: &SessionId,
+            _: &str,
+        ) -> PortResult<bool> {
+            Ok(true)
+        }
+        fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+            Ok(Some(UserId("u-1".to_string())))
+        }
+    }
+
+    impl BackendPort for NotifBackend {
+        fn profile(&self) -> &BackendProfile {
+            &self.profile
+        }
+        fn control_plane(&self) -> &dyn ControlPlanePort {
+            self
+        }
+        fn notifications(&self) -> Option<&dyn CloudNotificationPort> {
+            Some(self.notifs.as_ref())
+        }
+    }
+
+    let hub = lody_engine::LoroEngineHub::in_memory(MachineId("m_native".to_string()));
+    let notifs = Arc::new(CaptureNotifs::default());
+    let backend: Arc<dyn BackendPort> = Arc::new(NotifBackend {
+        profile: BackendProfile {
+            profile_id: ProfileId("native-test".into()),
+            server_origin: "http://127.0.0.1:1".into(),
+            discovery: WellKnownDiscoveryDocument {
+                schema_version: 1,
+                instance_id: "native-test".into(),
+                control_api_url: "http://127.0.0.1:1".into(),
+                auth_issuer_url: "http://127.0.0.1:1".into(),
+                site_origin: None,
+                auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                streams_sync_url: None,
+                blob_service_url: None,
+                artifact_mirror_url: None,
+                preview_tunnel_url: None,
+                iroh_relays: None,
+                capabilities: CapabilitySet::default(),
+            },
+            network: BackendNetworkPolicy::default(),
+        },
+        notifs: Arc::clone(&notifs),
+    });
+
+    let mid = MachineId("m_native".to_string());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let attachments = Arc::new(crate::attachments::LocalSessionAttachmentStore::new(
+        mid.0.clone(),
+        temp.path().join("att"),
+        Arc::new(SystemClock::new()),
+        Arc::new(SystemIdGenerator::new()),
+    ));
+    let deps = Arc::new(DaemonDependencies {
+        machine_id: mid.clone(),
+        identity: Arc::new(StaticMachineIdentity(mid)),
+        default_cwd: temp.path().to_path_buf(),
+        shell_command: ("/bin/sh".to_string(), Vec::new()),
+        agent_env_builder: Arc::new(|_| BTreeMap::new()),
+        terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+        storage_lease_mode: StorageLeaseMode::OnlineHost,
+        storage_lease: None,
+        engine: Arc::new(lody_engine::RepoEngineClient::new(Arc::clone(&hub))),
+        history: Arc::new(NoopHistory),
+        inbox: Arc::new(NoopInbox),
+        projects: Arc::new(NoopProjects),
+        schedule_repo: Arc::new(UnavailableScheduleRepo),
+        schedule_ledger: Arc::new(UnavailableScheduleLedger),
+        automation_store: Arc::new(UnavailableAutomationStore),
+        automation_sandbox: Arc::new(UnavailableAutomationSandbox),
+        pr_poller_store: Arc::new(UnavailablePrPollerStore),
+        github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+        diff_store: Arc::new(NoopDiff),
+        artifacts: Arc::new(NoopArtifacts(ManagedArtifactSource::Disabled)),
+        acp: Arc::new(NoopAcp),
+        pty: Arc::new(lody_ports::UnavailablePtyPort),
+        worktree: Arc::new(NoopWorktree),
+        backend: Some(backend),
+        clock: Arc::new(SystemClock::new()),
+        ids: Arc::new(SystemIdGenerator::new()),
+    });
+    let runner = LoroSessionRunner::new(
+        deps,
+        Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>,
+        attachments,
+        Arc::new(RwLock::new(None)),
+        None,
+        Duration::from_millis(50),
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+    );
+    let ws = WorkspaceId("ws_native_work".to_string());
+
+    let drive_turn_to_settling = |sid: &str, turn_id: &str| {
+        let hub = Arc::clone(&hub);
+        let ws = ws.clone();
+        let runner = runner.clone();
+        let sid = sid.to_string();
+        let turn_id = turn_id.to_string();
+        async move {
+            hub.create_loro_session_meta(
+                &ws,
+                &sid,
+                &BTreeMap::from([
+                    ("id".into(), json!(sid)),
+                    ("userId".into(), json!("u-1")),
+                    ("title".into(), json!("Native work task")),
+                ]),
+            )
+            .unwrap();
+            hub.mutate_loro_session_doc(
+                &ws,
+                &sid,
+                false,
+                &lody_ports::LoroSessionDocMutation::AppendUserTurn {
+                    turn_id: turn_id.clone(),
+                    user_id: "u-1".into(),
+                    author: None,
+                    status: "processing".into(),
+                    timestamp: "2026-12-23T00:00:00Z".into(),
+                    text: "run subagent".into(),
+                    items: None,
+                    input_config: json!({}),
+                },
+            )
+            .unwrap();
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::SubmitInput {
+                            invocation: FrozenTurnInvocation {
+                                turn_id: turn_id.clone(),
+                                requester_user_id: "u-1".to_string(),
+                                prompt_text: "run subagent".to_string(),
+                                source: TurnSourceKind::Human,
+                                adapter_id: "claude".to_string(),
+                                mcp_selection_digest: "mcp".to_string(),
+                                signed_intent_verified: true,
+                                from_inbox: false,
+                            },
+                        },
+                    )
+                    .await,
+            );
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::AgentPrepared {
+                            generation: Generation(1),
+                            agent: WarmAgentHandle {
+                                agent_instance_id: format!("w-{sid}"),
+                                adapter_id: "claude".to_string(),
+                                mcp_selection_digest: "mcp".to_string(),
+                                owner_user_id: "u-1".to_string(),
+                                advertises_session_activity: true,
+                            },
+                        },
+                    )
+                    .await,
+            );
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::AgentOutputChunk {
+                            generation: Generation(1),
+                            text: "started".to_string(),
+                            observed_at_ms: 1_000,
+                        },
+                    )
+                    .await,
+            );
+            drop(
+                runner
+                    .handle_kernel_event(
+                        &ws,
+                        &sid,
+                        KernelEvent::AgentNativeActivityUpdated {
+                            generation: Generation(1),
+                            activity: NativeSessionActivity::Running,
+                        },
+                    )
+                    .await,
+            );
+            let actions = runner
+                .handle_kernel_event(
+                    &ws,
+                    &sid,
+                    KernelEvent::AgentPromptFinished {
+                        generation: Generation(1),
+                    },
+                )
+                .await;
+            let ctx = actions
+                .into_iter()
+                .find_map(|a| match a {
+                    KernelAction::BeginSettling {
+                        finalization_ctx, ..
+                    } => Some(finalization_ctx),
+                    _ => None,
+                })
+                .expect("BeginSettling action");
+            assert!(ctx.has_native_background_work);
+            let slot = runner.slot_for(&ws, &sid);
+            let sink = runner.history_sink_for(&ws, &sid, false);
+            runner
+                .run_settling(
+                    &ws,
+                    &sid,
+                    &turn_id,
+                    &format!("assistant-{turn_id}"),
+                    Generation(1),
+                    TurnTerminalReason::Completed,
+                    TurnOutcome::Completed,
+                    ctx,
+                    None,
+                    None,
+                    &slot,
+                    &sink,
+                    true,
+                )
+                .await;
+        }
+    };
+
+    // 1. Settled: notification held back while Running, fires Succeeded once Idle arrives.
+    drive_turn_to_settling("s-settle", "t-settle").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        notifs.completed.lock().is_empty(),
+        "Succeeded notification must be held back while native agent work is still running"
+    );
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-settle",
+                KernelEvent::AgentNativeActivityUpdated {
+                    generation: Generation(1),
+                    activity: NativeSessionActivity::Idle,
+                },
+            )
+            .await,
+    );
+    for _ in 0..50 {
+        if !notifs.completed.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(notifs.completed.lock().len(), 1);
+    assert_eq!(notifs.completed.lock()[0].session_id.0, "s-settle");
+    assert_eq!(
+        notifs.completed.lock()[0].outcome,
+        NotificationOutcome::Succeeded
+    );
+    notifs.completed.lock().clear();
+
+    // 2. Interrupted: process exits while Running -> fires Unknown and publishes lastMessageAt.
+    drive_turn_to_settling("s-interrupt", "t-interrupt").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(notifs.completed.lock().is_empty());
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-interrupt",
+                KernelEvent::NativeWorkProcessExited {
+                    generation: Generation(1),
+                    exit_code: Some(1),
+                },
+            )
+            .await,
+    );
+    for _ in 0..50 {
+        if !notifs.completed.lock().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(notifs.completed.lock().len(), 1);
+    assert_eq!(notifs.completed.lock()[0].session_id.0, "s-interrupt");
+    assert_eq!(
+        notifs.completed.lock()[0].outcome,
+        NotificationOutcome::Unknown
+    );
+    let meta_int = hub
+        .read_session_meta_fields_map(&ws, "s-interrupt")
+        .unwrap()
+        .expect("meta");
+    assert!(
+        meta_int.contains_key("lastMessageAt"),
+        "interrupted native work must still publish lastMessageAt"
+    );
+    notifs.completed.lock().clear();
+
+    // 3. Superseded: Stop arrives before native work settles -> no stale notification.
+    drive_turn_to_settling("s-supersede", "t-supersede").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(notifs.completed.lock().is_empty());
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-supersede",
+                KernelEvent::CancelRequested {
+                    target_turn_id: None,
+                    pause_inbox: false,
+                    marker: None,
+                },
+            )
+            .await,
+    );
+    drop(
+        runner
+            .handle_kernel_event(
+                &ws,
+                "s-supersede",
+                KernelEvent::NativeWorkProcessExited {
+                    generation: Generation(1),
+                    exit_code: Some(1),
+                },
+            )
+            .await,
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        notifs.completed.lock().is_empty(),
+        "superseded native work wait must not emit a stale notification"
+    );
+}

@@ -101,6 +101,13 @@ impl Drop for InFlightTurnGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingNativeCompletion {
+    pub turn_id: String,
+    pub assistant_id: String,
+    pub outcome: lody_kernel::TurnOutcome,
+}
+
 pub(crate) struct SessionSlot {
     pub state: SessionState,
     pub warm: Option<WarmLoroAgent>,
@@ -120,6 +127,7 @@ pub(crate) struct SessionSlot {
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
+    pub pending_native_completion: Option<PendingNativeCompletion>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
     pub active_assistant_id: Option<String>,
@@ -165,6 +173,7 @@ impl SessionSlot {
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
+            pending_native_completion: None,
             native_watch_tx,
             turn_generation_active: None,
             active_assistant_id: None,
