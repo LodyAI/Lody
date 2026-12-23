@@ -1,14 +1,112 @@
 //! Machine-authored `ExecutionIntentV2` signing and synced-turn verification for
-//! encrypted workspaces, matching TS `signMachineInput` (`workspace-legacy.ts`) and
-//! `makeVerifiedExecutionIntent` (`execution-intent-verification.ts`).
+//! encrypted workspaces, matching TS `signMachineInput` (`workspace-legacy.ts`),
+//! `makeVerifiedExecutionIntent` (`execution-intent-verification.ts`), and
+//! `resolveDerivationOrigin` (`agent-execution.ts`).
 
-use crate::e2ee_gateway::E2eeWorkspaceTrustPort;
-use lody_core::{ExecutionIntentSubject, ExecutionIntentV2, IntentKind};
-use lody_ports::{
-    EnginePort, MachineId, PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode,
+use crate::DaemonRuntime;
+use crate::e2ee_gateway::e2ee_trust::ContinuationSourceTurn;
+use crate::e2ee_gateway::{E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort};
+use lody_core::{
+    ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MachineExecutionAllowReason,
 };
-use serde_json::Value;
+use lody_ports::{
+    DataPlaneSyncPort, EnginePort, LocalProjectId, MachineId, PortError, PortErrorKind, PortResult,
+    WorkspaceId, WorkspaceSecurityMode,
+};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+/// Validated `derivedFrom` pointer matching TS `derivedFromSchema` (`{ sessionId, userTurnId }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivationOriginRef {
+    pub session_id: String,
+    pub user_turn_id: String,
+}
+
+impl DerivationOriginRef {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "sessionId": self.session_id,
+            "userTurnId": self.user_turn_id,
+        })
+    }
+}
+
+/// Validated `scheduleRun` metadata matching TS `ScheduleAuthorizationRequestSchema.extend({ turnId })`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRunRef {
+    pub schedule_id: String,
+    pub definition_fingerprint: String,
+    pub manual_run_key: Option<String>,
+    pub turn_id: String,
+}
+
+/// Result of cryptographically verifying a stored user turn's `e2eeIntent` and metadata shapes.
+#[derive(Debug, Clone)]
+pub struct VerifiedStoredTurnIntent {
+    pub kind: IntentKind,
+    pub device: E2eeLedgerDeviceRecord,
+    pub is_self_device: bool,
+    pub derived_from: Option<DerivationOriginRef>,
+    pub schedule_run: Option<ScheduleRunRef>,
+}
+
+fn is_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_derived_from(value: &Value) -> Option<DerivationOriginRef> {
+    let obj = value.as_object()?;
+    if obj.len() != 2 {
+        return None;
+    }
+    let session_id = obj
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)?;
+    let user_turn_id = obj
+        .get("userTurnId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256)?;
+    Some(DerivationOriginRef {
+        session_id: session_id.to_owned(),
+        user_turn_id: user_turn_id.to_owned(),
+    })
+}
+
+fn parse_schedule_run(value: &Value, expected_turn_id: &str) -> Option<ScheduleRunRef> {
+    let obj = value.as_object()?;
+    let schedule_id = obj
+        .get("scheduleId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)?;
+    let definition_fingerprint = obj
+        .get("definitionFingerprint")
+        .and_then(Value::as_str)
+        .filter(|s| is_hex_64(s))?;
+    let manual_run_key = match obj.get("manualRunKey") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if is_hex_64(s) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    let turn_id = obj
+        .get("turnId")
+        .and_then(Value::as_str)
+        .filter(|s| *s == expected_turn_id)?;
+    Some(ScheduleRunRef {
+        schedule_id: schedule_id.to_owned(),
+        definition_fingerprint: definition_fingerprint.to_owned(),
+        manual_run_key,
+        turn_id: turn_id.to_owned(),
+    })
+}
 
 /// Computes the canonical SHA-256 execution-intent digest matching TS `turnExecutionDigest`.
 pub(crate) fn turn_execution_digest(
@@ -18,6 +116,219 @@ pub(crate) fn turn_execution_digest(
 ) -> PortResult<[u8; 32]> {
     let canonical = lody_core::turn_execution_content(input_config, derived_from, schedule_run)?;
     Ok(Sha256::digest(canonical.as_bytes()).into())
+}
+
+/// Single shared verifier for stored user-turn `ExecutionIntentV2` records, used by both
+/// `lody-runtime` synced-turn / delegation verification and `lody`'s `ControllerProvenanceAdapter`.
+///
+/// Enforces:
+/// - valid `ExecutionIntentV2` (`MemberMessage` or `MachineDerived`, or `MemberMessage`-only when
+///   `require_member_message` is true);
+/// - `MachineDerived` strictly signed by this machine's own device;
+/// - `derivedFrom` strictly `{ sessionId, userTurnId }` and only allowed on this machine's own
+///   `MachineDerived` turns (never on `MemberMessage` or combined with `scheduleRun`);
+/// - `scheduleRun` matching TS `ScheduleAuthorizationRequestSchema` with `turnId == user_turn_id`;
+/// - active non-recovery signer device and verified ledger position/head;
+/// - cryptographic signature over `turn_execution_content(inputConfig, derivedFrom, scheduleRun)`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_stored_turn_intent(
+    trust: &dyn E2eeWorkspaceTrustPort,
+    workspace_id: &WorkspaceId,
+    genesis: [u8; 32],
+    local_machine_id: &MachineId,
+    session_id: &str,
+    user_turn_id: &str,
+    turn_entry: &Value,
+    require_member_message: bool,
+) -> PortResult<Option<VerifiedStoredTurnIntent>> {
+    let Some(encoded) = turn_entry
+        .get("e2eeIntent")
+        .or_else(|| turn_entry.get("e2ee_intent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Ok(record) = ExecutionIntentV2::decode_base64url(encoded) else {
+        return Ok(None);
+    };
+    if !matches!(
+        record.kind,
+        IntentKind::MemberMessage | IntentKind::MachineDerived
+    ) {
+        return Ok(None);
+    }
+    if require_member_message && record.kind != IntentKind::MemberMessage {
+        return Ok(None);
+    }
+
+    let is_self_device =
+        trust.local_machine_device_id(workspace_id)? == Some(record.signer_device_id);
+    if record.kind == IntentKind::MachineDerived && !is_self_device {
+        return Ok(None);
+    }
+
+    let raw_derived_from = turn_entry.get("derivedFrom").filter(|v| !v.is_null());
+    let derived_from = match raw_derived_from {
+        None => None,
+        Some(raw) => {
+            if !is_self_device || record.kind != IntentKind::MachineDerived {
+                return Ok(None);
+            }
+            let Some(parsed) = parse_derived_from(raw) else {
+                return Ok(None);
+            };
+            Some(parsed)
+        }
+    };
+
+    let raw_schedule_run = turn_entry.get("scheduleRun").filter(|v| !v.is_null());
+    let schedule_run = match raw_schedule_run {
+        None => None,
+        Some(raw) => {
+            if derived_from.is_some() {
+                return Ok(None);
+            }
+            let Some(parsed) = parse_schedule_run(raw, user_turn_id) else {
+                return Ok(None);
+            };
+            Some(parsed)
+        }
+    };
+
+    let Some(device) = trust.resolve_device(workspace_id, &record.signer_device_id)? else {
+        return Ok(None);
+    };
+    if device.revoked || device.is_recovery {
+        return Ok(None);
+    }
+    if !trust.verify_ledger_position(workspace_id, record.ledger_position, &record.ledger_head)? {
+        return Ok(None);
+    }
+    let Some(input_config) = turn_entry.get("inputConfig").filter(|v| v.is_object()) else {
+        return Ok(None);
+    };
+    let Ok(content_digest) =
+        turn_execution_digest(input_config, raw_derived_from, raw_schedule_run)
+    else {
+        return Ok(None);
+    };
+    let subject = ExecutionIntentSubject {
+        kind: record.kind,
+        genesis,
+        workspace_id: workspace_id.0.clone(),
+        target_machine_id: local_machine_id.0.clone(),
+        scope: session_id.to_owned(),
+        message_id: user_turn_id.to_owned(),
+        content_digest,
+        ledger_position: record.ledger_position,
+        ledger_head: record.ledger_head,
+    };
+    if record.verify(&device.signing_public_key, &subject).is_err() {
+        return Ok(None);
+    }
+    Ok(Some(VerifiedStoredTurnIntent {
+        kind: record.kind,
+        device,
+        is_self_device,
+        derived_from,
+        schedule_run,
+    }))
+}
+
+fn collect_project_ids_from_lookup<'a>(
+    get_meta: impl Fn(&str) -> Option<&'a Value>,
+    input_config: Option<&Value>,
+) -> Vec<LocalProjectId> {
+    let mut ids = BTreeSet::new();
+    let mut push_str = |val: Option<&Value>| {
+        if let Some(id) = val
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            ids.insert(id.to_owned());
+        }
+    };
+    push_str(get_meta("localProjectId"));
+    if let Some(proj) = get_meta("project").and_then(Value::as_object) {
+        push_str(proj.get("localProjectId"));
+    }
+    if let Some(wt) = get_meta("worktree").and_then(Value::as_object) {
+        push_str(wt.get("localProjectId"));
+    }
+    if let Some(cfg) = input_config.and_then(Value::as_object) {
+        push_str(cfg.get("localProjectId"));
+    }
+    ids.into_iter().map(LocalProjectId).collect()
+}
+
+/// Extracts every distinct local project id touched by a session's metadata map or turn config.
+pub(crate) fn extract_touched_local_project_ids(
+    meta_fields: Option<&serde_json::Map<String, Value>>,
+    input_config: Option<&Value>,
+) -> Vec<LocalProjectId> {
+    collect_project_ids_from_lookup(|k| meta_fields.and_then(|m| m.get(k)), input_config)
+}
+
+/// Extracts every distinct local project id touched by a `BTreeMap` of session metadata fields.
+pub(crate) fn extract_touched_local_project_ids_btree(
+    meta_fields: Option<&BTreeMap<String, Value>>,
+    input_config: Option<&Value>,
+) -> Vec<LocalProjectId> {
+    collect_project_ids_from_lookup(|k| meta_fields.and_then(|m| m.get(k)), input_config)
+}
+
+fn read_user_turn_entry_sync(
+    data_plane: &dyn DataPlaneSyncPort,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+    user_turn_id: &str,
+) -> Option<Value> {
+    let find_in = |entries: Vec<Value>| {
+        entries.into_iter().rev().find(|entry| {
+            entry.get("role").and_then(Value::as_str) == Some("user")
+                && entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id == user_turn_id)
+        })
+    };
+    data_plane
+        .read_loro_session_history_entries(workspace_id, session_id)
+        .ok()
+        .and_then(find_in)
+        .or_else(|| {
+            data_plane
+                .roost_read_raw_entries(workspace_id, session_id)
+                .ok()
+                .and_then(find_in)
+        })
+}
+
+async fn authorize_device_for_targets(
+    gateway: &E2eeRemoteRpcGateway,
+    workspace_id: &WorkspaceId,
+    trust_state: &crate::e2ee_gateway::E2eeWorkspaceTrustState,
+    device: &E2eeLedgerDeviceRecord,
+    local_project_ids: &[LocalProjectId],
+) -> PortResult<MachineExecutionAllowReason> {
+    if local_project_ids.is_empty() {
+        return gateway
+            .authorize_schedule_signer(workspace_id, trust_state, device, None)
+            .await;
+    }
+    let mut reason = MachineExecutionAllowReason::Owner;
+    for project_id in local_project_ids {
+        let project_reason = gateway
+            .authorize_schedule_signer(workspace_id, trust_state, device, Some(project_id))
+            .await?;
+        if !matches!(project_reason, MachineExecutionAllowReason::Owner) {
+            reason = project_reason;
+        }
+    }
+    Ok(reason)
 }
 
 /// Signs a machine-authored user turn in an encrypted workspace using the TS
@@ -74,84 +385,323 @@ pub(crate) fn maybe_sign_machine_turn_input(
     }
 }
 
-/// Verifies a synced encrypted user turn's stored `e2eeIntent` against its
-/// `inputConfig` (+ optional `derivedFrom` and `scheduleRun`) and live verified ledger.
-///
-/// Accepts both `MemberInput` (from any active non-recovery device in the verified ledger)
-/// and `MachineDerived` (strictly from this machine's own active device).
-pub(crate) fn verify_synced_turn_intent(
-    trust: &dyn E2eeWorkspaceTrustPort,
+/// Verifies a synced encrypted user turn's stored `e2eeIntent`, validates `derivedFrom` /
+/// `scheduleRun` rules, resolves any `derivedFrom` root to its verified human signer, and
+/// checks that the effective signer is currently authorized to use this machine and every
+/// touched local project via `E2eeRemoteRpcGateway::authorize_schedule_signer`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn verify_synced_turn_intent(
+    gateway: &E2eeRemoteRpcGateway,
+    data_plane: &Arc<dyn DataPlaneSyncPort>,
     workspace_id: &WorkspaceId,
     local_machine_id: &MachineId,
     session_id: &str,
     user_turn_id: &str,
     turn_entry: &Value,
+    meta_fields: Option<&serde_json::Map<String, Value>>,
 ) -> bool {
-    let Some(encoded) = turn_entry
-        .get("e2eeIntent")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    let Ok(record) = ExecutionIntentV2::decode_base64url(encoded) else {
-        return false;
-    };
-    if !matches!(
-        record.kind,
-        IntentKind::MemberMessage | IntentKind::MachineDerived
-    ) {
-        return false;
-    }
+    let trust = gateway.trust_port();
     let Ok(Some(trust_state)) = trust.workspace_trust(workspace_id) else {
         return false;
     };
-    if record.kind == IntentKind::MachineDerived
-        && trust.local_machine_device_id(workspace_id).ok().flatten()
-            != Some(record.signer_device_id)
-    {
+    let Ok(Some(verified)) = verify_stored_turn_intent(
+        trust.as_ref(),
+        workspace_id,
+        trust_state.genesis,
+        local_machine_id,
+        session_id,
+        user_turn_id,
+        turn_entry,
+        false,
+    ) else {
         return false;
+    };
+
+    let authority_device = if let Some(origin) = &verified.derived_from {
+        let dp = Arc::clone(data_plane);
+        let ws = workspace_id.clone();
+        let root_sid = origin.session_id.clone();
+        let root_tid = origin.user_turn_id.clone();
+        let Some(root_entry) = tokio::task::spawn_blocking(move || {
+            read_user_turn_entry_sync(dp.as_ref(), &ws, &root_sid, &root_tid)
+        })
+        .await
+        .ok()
+        .flatten() else {
+            return false;
+        };
+        let Ok(Some(root)) = verify_stored_turn_intent(
+            trust.as_ref(),
+            workspace_id,
+            trust_state.genesis,
+            local_machine_id,
+            &origin.session_id,
+            &origin.user_turn_id,
+            &root_entry,
+            true,
+        ) else {
+            return false;
+        };
+        if root.derived_from.is_some() || root.schedule_run.is_some() || root.is_self_device {
+            return false;
+        }
+        root.device
+    } else {
+        verified.device
+    };
+
+    let touched_projects =
+        extract_touched_local_project_ids(meta_fields, turn_entry.get("inputConfig"));
+    authorize_device_for_targets(
+        gateway,
+        workspace_id,
+        &trust_state,
+        &authority_device,
+        &touched_projects,
+    )
+    .await
+    .is_ok()
+}
+
+impl DaemonRuntime {
+    /// Resolves `derivedFrom` provenance for an agent-initiated local turn in an encrypted
+    /// workspace before machine signing, matching TS `resolveDerivationOrigin` (`agent-execution.ts`)
+    /// and `classifyDelegatedEncryptedInput` (`commands/session.ts`).
+    ///
+    /// - Plaintext workspaces: returns `Ok(None)`.
+    /// - Encrypted workspaces: resolves the driving turn to its verified human root (using
+    ///   `ContinuationProvenancePort::resolve_human_root` when wired, or verifying the stored
+    ///   turn chain directly over `data_plane`), rechecks the root's current machine/project
+    ///   authorization via `authorize_schedule_signer`, and returns:
+    ///   - `Ok(Some({ sessionId, userTurnId }))` for human-rooted turns (both owner and shared
+    ///     member roots);
+    ///   - `Ok(None)` only when the driving turn is a verified owner-authorized machine root
+    ///     (`MachineDerived` by `selfDevice`, no `derivedFrom`, owner principal — e.g. owner
+    ///     schedule, edit-and-resend, or local CLI);
+    ///   - `Err(Forbidden("e2ee_derivation_root_unverified"))` when the driving turn is missing,
+    ///     unsigned, invalid, or lacks verified authorization.
+    pub(crate) async fn resolve_encrypted_delegation_derived_from(
+        &self,
+        data_plane: &Arc<dyn DataPlaneSyncPort>,
+        workspace_id: &WorkspaceId,
+        invoking_session_id: &str,
+        driving_turn_id: Option<&str>,
+        target_local_projects: &[LocalProjectId],
+    ) -> PortResult<Option<Value>> {
+        match self
+            .deps
+            .engine
+            .read_workspace_security_mode(workspace_id)?
+        {
+            WorkspaceSecurityMode::Plaintext => return Ok(None),
+            WorkspaceSecurityMode::Unknown => {
+                return Err(PortError::machine_signing_unavailable(
+                    "e2ee_signature_unavailable",
+                ));
+            }
+            WorkspaceSecurityMode::Encrypted { .. } => {}
+        }
+
+        let Some(driving_tid) = driving_turn_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(PortError::new(
+                PortErrorKind::Forbidden,
+                "e2ee_derivation_root_unverified",
+            ));
+        };
+
+        let trust = self.e2ee_gateway.trust_port();
+        let Some(trust_state) = trust.workspace_trust(workspace_id)? else {
+            return Err(PortError::machine_signing_unavailable(
+                "e2ee_signature_unavailable",
+            ));
+        };
+
+        // 1. Prefer the wired ContinuationProvenancePort::resolve_human_root when present.
+        if let Some(quota) = self.e2ee_gateway.member_derivation_quota() {
+            let source = ContinuationSourceTurn {
+                session_id: invoking_session_id.to_owned(),
+                turn_id: driving_tid.to_owned(),
+            };
+            if let Some(root) = quota.resolve_human_root(workspace_id, &source)? {
+                if root.workspace_id != *workspace_id
+                    || root.genesis != trust_state.genesis
+                    || root.target_machine_id != self.deps.machine_id
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_derivation_root_unverified",
+                    ));
+                }
+                let dp = Arc::clone(data_plane);
+                let ws = workspace_id.clone();
+                let r_sid = root.session_id.clone();
+                let r_tid = root.turn_id.clone();
+                let root_entry = tokio::task::spawn_blocking(move || {
+                    read_user_turn_entry_sync(dp.as_ref(), &ws, &r_sid, &r_tid)
+                })
+                .await
+                .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Forbidden, "e2ee_derivation_root_unverified")
+                })?;
+                let root_verified = verify_stored_turn_intent(
+                    trust.as_ref(),
+                    workspace_id,
+                    trust_state.genesis,
+                    &self.deps.machine_id,
+                    &root.session_id,
+                    &root.turn_id,
+                    &root_entry,
+                    true,
+                )?
+                .ok_or_else(|| {
+                    PortError::new(PortErrorKind::Forbidden, "e2ee_derivation_root_unverified")
+                })?;
+                if root_verified.derived_from.is_some()
+                    || root_verified.schedule_run.is_some()
+                    || root_verified.is_self_device
+                {
+                    return Err(PortError::new(
+                        PortErrorKind::Forbidden,
+                        "e2ee_derivation_root_unverified",
+                    ));
+                }
+                authorize_device_for_targets(
+                    &self.e2ee_gateway,
+                    workspace_id,
+                    &trust_state,
+                    &root_verified.device,
+                    target_local_projects,
+                )
+                .await?;
+                return Ok(Some(
+                    DerivationOriginRef {
+                        session_id: root.session_id,
+                        user_turn_id: root.turn_id,
+                    }
+                    .to_json(),
+                ));
+            }
+        }
+
+        // 2. Inspect the driving turn directly over data_plane (handles both human-rooted chains
+        //    when quota provenance isn't wired and owner machine-authored roots such as schedules).
+        let dp = Arc::clone(data_plane);
+        let ws = workspace_id.clone();
+        let sid = invoking_session_id.to_owned();
+        let tid = driving_tid.to_owned();
+        let driving_entry = tokio::task::spawn_blocking(move || {
+            read_user_turn_entry_sync(dp.as_ref(), &ws, &sid, &tid)
+        })
+        .await
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::Forbidden, "e2ee_derivation_root_unverified")
+        })?;
+
+        let driving = verify_stored_turn_intent(
+            trust.as_ref(),
+            workspace_id,
+            trust_state.genesis,
+            &self.deps.machine_id,
+            invoking_session_id,
+            driving_tid,
+            &driving_entry,
+            false,
+        )?
+        .ok_or_else(|| {
+            PortError::new(PortErrorKind::Forbidden, "e2ee_derivation_root_unverified")
+        })?;
+
+        if let Some(origin) = driving.derived_from {
+            let dp = Arc::clone(data_plane);
+            let ws = workspace_id.clone();
+            let r_sid = origin.session_id.clone();
+            let r_tid = origin.user_turn_id.clone();
+            let root_entry = tokio::task::spawn_blocking(move || {
+                read_user_turn_entry_sync(dp.as_ref(), &ws, &r_sid, &r_tid)
+            })
+            .await
+            .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+            .ok_or_else(|| {
+                PortError::new(PortErrorKind::Forbidden, "e2ee_derivation_root_unverified")
+            })?;
+            let root = verify_stored_turn_intent(
+                trust.as_ref(),
+                workspace_id,
+                trust_state.genesis,
+                &self.deps.machine_id,
+                &origin.session_id,
+                &origin.user_turn_id,
+                &root_entry,
+                true,
+            )?
+            .ok_or_else(|| {
+                PortError::new(PortErrorKind::Forbidden, "e2ee_derivation_root_unverified")
+            })?;
+            if root.derived_from.is_some() || root.schedule_run.is_some() || root.is_self_device {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_derivation_root_unverified",
+                ));
+            }
+            authorize_device_for_targets(
+                &self.e2ee_gateway,
+                workspace_id,
+                &trust_state,
+                &root.device,
+                target_local_projects,
+            )
+            .await?;
+            return Ok(Some(origin.to_json()));
+        }
+
+        if driving.kind == IntentKind::MemberMessage && !driving.is_self_device {
+            authorize_device_for_targets(
+                &self.e2ee_gateway,
+                workspace_id,
+                &trust_state,
+                &driving.device,
+                target_local_projects,
+            )
+            .await?;
+            return Ok(Some(
+                DerivationOriginRef {
+                    session_id: invoking_session_id.to_owned(),
+                    user_turn_id: driving_tid.to_owned(),
+                }
+                .to_json(),
+            ));
+        }
+
+        if driving.kind == IntentKind::MachineDerived && driving.is_self_device {
+            let reason = authorize_device_for_targets(
+                &self.e2ee_gateway,
+                workspace_id,
+                &trust_state,
+                &driving.device,
+                target_local_projects,
+            )
+            .await?;
+            if matches!(reason, MachineExecutionAllowReason::Owner) {
+                return Ok(None);
+            }
+        }
+
+        Err(PortError::new(
+            PortErrorKind::Forbidden,
+            "e2ee_derivation_root_unverified",
+        ))
     }
-    let Ok(Some(device)) = trust.resolve_device(workspace_id, &record.signer_device_id) else {
-        return false;
-    };
-    if device.revoked || device.is_recovery {
-        return false;
-    }
-    if !trust
-        .verify_ledger_position(workspace_id, record.ledger_position, &record.ledger_head)
-        .unwrap_or(false)
-    {
-        return false;
-    }
-    let Some(input_config) = turn_entry.get("inputConfig").filter(|v| v.is_object()) else {
-        return false;
-    };
-    let derived_from = turn_entry.get("derivedFrom").filter(|v| !v.is_null());
-    let schedule_run = turn_entry.get("scheduleRun").filter(|v| !v.is_null());
-    let Ok(content_digest) = turn_execution_digest(input_config, derived_from, schedule_run) else {
-        return false;
-    };
-    let subject = ExecutionIntentSubject {
-        kind: record.kind,
-        genesis: trust_state.genesis,
-        workspace_id: workspace_id.0.clone(),
-        target_machine_id: local_machine_id.0.clone(),
-        scope: session_id.to_owned(),
-        message_id: user_turn_id.to_owned(),
-        content_digest,
-        ledger_position: record.ledger_position,
-        ledger_head: record.ledger_head,
-    };
-    record.verify(&device.signing_public_key, &subject).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SystemClock;
     use crate::e2ee_gateway::{
-        E2eeLedgerDeviceRecord, E2eeWorkspaceTrustState, InMemoryE2eeWorkspaceTrust,
+        E2eeLedgerDeviceRecord, E2eeRemoteRpcGateway, E2eeWorkspaceTrustState,
+        InMemoryE2eeWorkspaceTrust,
     };
     use crate::ts_schedule_targets::materialize_prepared_session_with_backend;
     use lody_engine::{LoroEngineHub, RepoEngineClient};
@@ -163,21 +713,38 @@ mod tests {
 
     struct TestTrustBundle {
         trust: Arc<InMemoryE2eeWorkspaceTrust>,
+        gateway: Arc<E2eeRemoteRpcGateway>,
         genesis: [u8; 32],
         member_device_id: [u8; 32],
+        unshared_member_device_id: [u8; 32],
         ledger_head: [u8; 32],
         member_scalar: [u8; 48],
+        unshared_member_scalar: [u8; 48],
     }
 
-    fn setup_trust(ws: &WorkspaceId) -> TestTrustBundle {
+    fn setup_trust(
+        ws: &WorkspaceId,
+        mid: &MachineId,
+        engine: Arc<dyn EnginePort>,
+        dp: Arc<dyn DataPlaneSyncPort>,
+    ) -> TestTrustBundle {
+        use crate::sorbet_bridge::DaemonStoreMirrorSink;
+        use crate::workspace::FleetWorkspaceTable;
+        use lody_agent::UnavailableSorbetControl;
+        use lody_ports::ClockPort;
+        use parking_lot::RwLock;
+
         let genesis = [0x42u8; 32];
         let local_device_id = [0x11u8; 32];
         let member_device_id = [0x12u8; 32];
+        let unshared_member_device_id = [0x13u8; 32];
         let ledger_head = [0x33u8; 32];
         let owner_mem = hex::encode([0x22u8; 16]);
+        let other_mem = hex::encode([0x23u8; 16]);
         let profile = ProtocolProfile::lody_v1();
         let machine_key = derive_device_p384_key(&[0x55u8; 32], &profile);
         let member_key = derive_device_p384_key(&[0x66u8; 32], &profile);
+        let unshared_key = derive_device_p384_key(&[0x67u8; 32], &profile);
 
         let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
         trust.set_workspace_trust(E2eeWorkspaceTrustState {
@@ -219,37 +786,75 @@ mod tests {
                 signing_public_key: member_key.public_key().to_vec(),
             },
         );
+        trust.upsert_device(
+            ws.clone(),
+            E2eeLedgerDeviceRecord {
+                device_id: unshared_member_device_id,
+                membership_id: other_mem,
+                user_id: UserId("user-unshared".to_string()),
+                is_owner: false,
+                is_recovery: false,
+                revoked: false,
+                signing_public_key: unshared_key.public_key().to_vec(),
+            },
+        );
+        let clock: Arc<dyn ClockPort> = Arc::new(SystemClock::new());
+        let dp_lock = Arc::new(RwLock::new(Some(dp)));
+        let mirror_sink = Arc::new(DaemonStoreMirrorSink::new(
+            mid.clone(),
+            Arc::clone(&clock),
+            Arc::new(RwLock::new(FleetWorkspaceTable::default())),
+            Arc::clone(&dp_lock),
+            Arc::new(RwLock::new(None)),
+        ));
+        let gateway = Arc::new(E2eeRemoteRpcGateway::new(
+            mid.clone(),
+            clock,
+            engine,
+            dp_lock,
+            Arc::clone(&trust) as Arc<dyn E2eeWorkspaceTrustPort>,
+            Arc::new(UnavailableSorbetControl),
+            mirror_sink,
+        ));
         TestTrustBundle {
             trust,
+            gateway,
             genesis,
             member_device_id,
+            unshared_member_device_id,
             ledger_head,
             member_scalar: *member_key.private_scalar(),
+            unshared_member_scalar: *unshared_key.private_scalar(),
         }
     }
 
-    #[test]
-    fn scheduled_materialize_signs_machine_turn_and_preserves_existing_member_intent() {
+    #[tokio::test]
+    async fn scheduled_materialize_and_strict_verification_enforce_sharing_derived_from_and_schedule_rules()
+     {
         let dir = tempfile::tempdir().expect("tempdir");
         let mid = MachineId("m-sched".to_string());
         let ws = WorkspaceId("ws-sched-e2ee".to_string());
         let hub = LoroEngineHub::open_dir(dir.path().join("engine"), mid.clone()).expect("hub");
+        let engine_arc: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
+        let dp: Arc<dyn DataPlaneSyncPort> = hub.clone();
         let TestTrustBundle {
             trust,
+            gateway,
             genesis,
             member_device_id,
+            unshared_member_device_id,
             ledger_head,
             member_scalar,
-        } = setup_trust(&ws);
+            unshared_member_scalar,
+        } = setup_trust(&ws, &mid, Arc::clone(&engine_arc), Arc::clone(&dp));
         hub.configure_workspace_e2ee(&ws, genesis, [0x88u8; 32], &[])
             .expect("configure e2ee");
-        let engine = RepoEngineClient::new(Arc::clone(&hub));
-        let dp: Arc<dyn DataPlaneSyncPort> = hub.clone();
+        let engine = engine_arc.as_ref();
 
-        // 1. Scheduled run without e2eeIntent gets machine-signed using exact turn_execution_content digest.
+        // 1. Valid scheduled run with 64-hex definitionFingerprint and matching turnId passes.
         let schedule_run = json!({
             "scheduleId": "sched-1",
-            "runKey": "2026-12-23T00:00:00Z",
+            "definitionFingerprint": "a".repeat(64),
             "turnId": "sched-turn-1",
         });
         let input_config = json!({
@@ -280,7 +885,7 @@ mod tests {
             &dp,
             &ws,
             &prepared,
-            Some((&engine, trust.as_ref(), &mid)),
+            Some((engine, trust.as_ref(), &mid)),
             |dp, ws, sid, meta| {
                 let map = meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 dp.create_loro_session_meta(ws, sid, &map)
@@ -294,38 +899,96 @@ mod tests {
             .into_iter()
             .find(|e| e["id"] == "sched-turn-1")
             .expect("stored sched-turn-1");
-        assert!(verify_synced_turn_intent(
-            trust.as_ref(),
-            &ws,
-            &mid,
-            "sess-sched-1",
-            "sched-turn-1",
-            &stored,
-        ));
+        assert!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-sched-1",
+                "sched-turn-1",
+                &stored,
+                None,
+            )
+            .await
+        );
 
         // Tampering with mcpServerIds invalidates verification.
         let mut tampered = stored.clone();
         tampered["inputConfig"]["mcpServerIds"] = json!(["evil-mcp"]);
-        assert!(!verify_synced_turn_intent(
-            trust.as_ref(),
-            &ws,
-            &mid,
-            "sess-sched-1",
-            "sched-turn-1",
-            &tampered,
-        ));
+        assert!(
+            !verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-sched-1",
+                "sched-turn-1",
+                &tampered,
+                None,
+            )
+            .await
+        );
 
         // Unsigned turn fails verification.
         let mut unsigned = stored.clone();
         unsigned.as_object_mut().unwrap().remove("e2eeIntent");
-        assert!(!verify_synced_turn_intent(
+        assert!(
+            !verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-sched-1",
+                "sched-turn-1",
+                &unsigned,
+                None,
+            )
+            .await
+        );
+
+        // scheduleRun with mismatched turnId or invalid definitionFingerprint is rejected even if signed.
+        let bad_sched_run = json!({
+            "scheduleId": "sched-1",
+            "definitionFingerprint": "a".repeat(64),
+            "turnId": "other-turn-id",
+        });
+        let bad_sched_intent = maybe_sign_machine_turn_input(
+            engine,
             trust.as_ref(),
             &ws,
             &mid,
+            &mid.0,
             "sess-sched-1",
-            "sched-turn-1",
-            &unsigned,
-        ));
+            "sched-bad-turn",
+            &stored["inputConfig"],
+            None,
+            Some(&bad_sched_run),
+            None,
+        )
+        .expect("sign bad scheduleRun")
+        .unwrap();
+        let bad_sched_entry = json!({
+            "id": "sched-bad-turn",
+            "role": "user",
+            "inputConfig": stored["inputConfig"],
+            "scheduleRun": bad_sched_run,
+            "e2eeIntent": bad_sched_intent,
+        });
+        assert!(
+            !verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-sched-1",
+                "sched-bad-turn",
+                &bad_sched_entry,
+                None,
+            )
+            .await,
+            "scheduleRun with turnId != user_turn_id must be rejected"
+        );
 
         // 2. Existing member signature is preserved verbatim (never overwritten as MachineDerived).
         let member_input = json!({
@@ -381,7 +1044,7 @@ mod tests {
             &dp,
             &ws,
             &prepared_member,
-            Some((&engine, trust.as_ref(), &mid)),
+            Some((engine, trust.as_ref(), &mid)),
             |dp, ws, sid, meta| {
                 let map = meta.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 dp.create_loro_session_meta(ws, sid, &map)
@@ -400,16 +1063,130 @@ mod tests {
             Some(member_intent.as_str()),
             "existing member e2eeIntent must be preserved verbatim"
         );
-        assert!(verify_synced_turn_intent(
-            trust.as_ref(),
-            &ws,
-            &mid,
-            "sess-member-1",
-            "member-turn-1",
-            &stored_member,
-        ));
+        assert!(
+            verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-member-1",
+                "member-turn-1",
+                &stored_member,
+                None,
+            )
+            .await
+        );
 
-        // 3. MachineDerived signature from a foreign device is rejected, and signing for another
+        // 3. A MemberMessage carrying derivedFrom MUST be rejected even when validly signed.
+        let forged_derived = json!({ "sessionId": "sess-member-1", "userTurnId": "member-turn-1" });
+        let member_with_derived_digest =
+            turn_execution_digest(&stored_member["inputConfig"], Some(&forged_derived), None)
+                .expect("digest");
+        let member_with_derived_subject = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-member-1".to_string(),
+            message_id: "member-derived-1".to_string(),
+            content_digest: member_with_derived_digest,
+            ledger_position: 1,
+            ledger_head,
+        };
+        let member_with_derived_sig = member_with_derived_subject
+            .sign_with_p384_scalar(&member_scalar)
+            .expect("sign member with derivedFrom");
+        let member_with_derived_entry = json!({
+            "id": "member-derived-1",
+            "role": "user",
+            "inputConfig": stored_member["inputConfig"],
+            "derivedFrom": forged_derived,
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MemberMessage,
+                member_device_id,
+                1,
+                ledger_head,
+                member_with_derived_sig,
+            )
+            .encode_base64url()
+            .unwrap(),
+        });
+        assert!(
+            !verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-member-1",
+                "member-derived-1",
+                &member_with_derived_entry,
+                None,
+            )
+            .await,
+            "MemberMessage carrying derivedFrom must be rejected"
+        );
+
+        // 4. Validly signed MemberMessage from a non-owner member this machine is NOT shared with
+        //    is rejected by verify_synced_turn_intent (signature alone does not grant authority).
+        let unshared_subject = ExecutionIntentSubject {
+            kind: IntentKind::MemberMessage,
+            genesis,
+            workspace_id: ws.0.clone(),
+            target_machine_id: mid.0.clone(),
+            scope: "sess-unshared".to_string(),
+            message_id: "unshared-turn-1".to_string(),
+            content_digest: member_digest,
+            ledger_position: 1,
+            ledger_head,
+        };
+        let unshared_sig = unshared_subject
+            .sign_with_p384_scalar(&unshared_member_scalar)
+            .expect("sign unshared member");
+        let unshared_entry = json!({
+            "id": "unshared-turn-1",
+            "role": "user",
+            "inputConfig": stored_member["inputConfig"],
+            "e2eeIntent": ExecutionIntentV2::new(
+                IntentKind::MemberMessage,
+                unshared_member_device_id,
+                1,
+                ledger_head,
+                unshared_sig,
+            )
+            .encode_base64url()
+            .unwrap(),
+        });
+        assert!(
+            verify_stored_turn_intent(
+                trust.as_ref(),
+                &ws,
+                genesis,
+                &mid,
+                "sess-unshared",
+                "unshared-turn-1",
+                &unshared_entry,
+                true,
+            )
+            .expect("verify crypto")
+            .is_some(),
+            "crypto signature itself is valid"
+        );
+        assert!(
+            !verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-unshared",
+                "unshared-turn-1",
+                &unshared_entry,
+                None,
+            )
+            .await,
+            "member without machine sharing must be refused by verify_synced_turn_intent"
+        );
+
+        // 5. MachineDerived signature from a foreign device is rejected, and signing for another
         // target machine is refused.
         let foreign_subject = ExecutionIntentSubject {
             kind: IntentKind::MachineDerived,
@@ -440,17 +1217,22 @@ mod tests {
             "inputConfig": stored_member["inputConfig"],
             "e2eeIntent": foreign_intent,
         });
-        assert!(!verify_synced_turn_intent(
-            trust.as_ref(),
-            &ws,
-            &mid,
-            "sess-member-1",
-            "foreign-turn-1",
-            &foreign_entry,
-        ));
+        assert!(
+            !verify_synced_turn_intent(
+                gateway.as_ref(),
+                &dp,
+                &ws,
+                &mid,
+                "sess-member-1",
+                "foreign-turn-1",
+                &foreign_entry,
+                None,
+            )
+            .await
+        );
 
         let mismatch_err = maybe_sign_machine_turn_input(
-            &engine,
+            engine,
             trust.as_ref(),
             &ws,
             &mid,

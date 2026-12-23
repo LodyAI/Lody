@@ -727,7 +727,31 @@ impl DaemonRuntime {
                 }
                 Ok(p) => {
                     let item_author = author.clone();
+                    let target_machine_id = p
+                        .meta_fields
+                        .get("machineId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let target_local_projects =
+                        crate::machine_input_intent::extract_touched_local_project_ids_btree(
+                            Some(&p.meta_fields),
+                            None,
+                        );
+                    let local_derived_from = if target_machine_id == self.deps.machine_id.0 {
+                        self.resolve_encrypted_delegation_derived_from(
+                            &data_plane,
+                            &req.workspace_id,
+                            &req.invoking_session_id.0,
+                            trusted_source_turn_id.as_deref(),
+                            &target_local_projects,
+                        )
+                        .await
+                    } else {
+                        Ok(None)
+                    };
                     let mat_res: PortResult<()> = (|| {
+                        let derived_from = local_derived_from?;
                         data_plane.create_loro_session_meta(
                             &req.workspace_id,
                             &p.target_sid,
@@ -747,11 +771,6 @@ impl DaemonRuntime {
                         });
                         if !already_has_turn {
                             let input_config = Value::Object(p.cfg_obj.clone());
-                            let target_machine_id = p
-                                .meta_fields
-                                .get("machineId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
                             let e2ee_intent = if target_machine_id == self.deps.machine_id.0 {
                                 let trust = self.e2ee_gateway.trust_port();
                                 crate::machine_input_intent::maybe_sign_machine_turn_input(
@@ -759,11 +778,11 @@ impl DaemonRuntime {
                                     trust.as_ref(),
                                     &req.workspace_id,
                                     &self.deps.machine_id,
-                                    target_machine_id,
+                                    &target_machine_id,
                                     &p.target_sid,
                                     &p.user_turn_id,
                                     &input_config,
-                                    None,
+                                    derived_from.as_ref(),
                                     None,
                                     None,
                                 )?
@@ -784,6 +803,7 @@ impl DaemonRuntime {
                                     input_config,
                                     timestamp: now_iso.clone(),
                                     e2ee_intent,
+                                    derived_from,
                                 },
                             )?;
                         }
@@ -1696,7 +1716,29 @@ impl DaemonRuntime {
                     let has_ready_mq = data_plane
                         .has_ready_loro_mq_entry(&req.workspace_id, &p.target_sid)
                         .unwrap_or(false);
+                    let target_meta_fields = data_plane
+                        .read_session_meta_fields_map(&req.workspace_id, &p.target_sid)
+                        .ok()
+                        .flatten();
+                    let target_local_projects =
+                        crate::machine_input_intent::extract_touched_local_project_ids(
+                            target_meta_fields.as_ref(),
+                            Some(&p.input_config),
+                        );
+                    let local_derived_from = if !p.is_remote {
+                        self.resolve_encrypted_delegation_derived_from(
+                            &data_plane,
+                            &req.workspace_id,
+                            &req.invoking_session_id.0,
+                            trusted_source_turn_id.as_deref(),
+                            &target_local_projects,
+                        )
+                        .await
+                    } else {
+                        Ok(None)
+                    };
                     let write_res: PortResult<()> = (|| -> PortResult<()> {
+                        let derived_from = local_derived_from?;
                         let e2ee_intent = if !p.is_remote {
                             let trust = self.e2ee_gateway.trust_port();
                             crate::machine_input_intent::maybe_sign_machine_turn_input(
@@ -1708,7 +1750,7 @@ impl DaemonRuntime {
                                 &p.target_sid,
                                 &p.user_turn_id,
                                 &p.input_config,
-                                None,
+                                derived_from.as_ref(),
                                 None,
                                 None,
                             )?
@@ -1731,6 +1773,7 @@ impl DaemonRuntime {
                                         input_config: p.input_config.clone(),
                                         timestamp: now_iso.clone(),
                                         e2ee_intent,
+                                        derived_from,
                                     },
                                 )?;
                                 data_plane.mutate_loro_session_doc(
@@ -1769,6 +1812,7 @@ impl DaemonRuntime {
                                         input_config: p.input_config.clone(),
                                         timestamp: now_iso.clone(),
                                         e2ee_intent,
+                                        derived_from,
                                     },
                                 )?;
                                 let mut meta_patch = BTreeMap::new();
@@ -1799,10 +1843,13 @@ impl DaemonRuntime {
                                 "timestamp": now_iso,
                                 "createdAt": now_ms,
                             });
-                            if let Some(intent) = e2ee_intent
-                                && let Some(obj) = mq_item.as_object_mut()
-                            {
-                                obj.insert("e2eeIntent".to_string(), Value::String(intent));
+                            if let Some(obj) = mq_item.as_object_mut() {
+                                if let Some(intent) = e2ee_intent {
+                                    obj.insert("e2eeIntent".to_string(), Value::String(intent));
+                                }
+                                if let Some(derived) = derived_from {
+                                    obj.insert("derivedFrom".to_string(), derived);
+                                }
                             }
                             data_plane.mutate_loro_session_doc(
                                 &req.workspace_id,
@@ -1836,6 +1883,7 @@ impl DaemonRuntime {
                                     input_config: p.input_config.clone(),
                                     timestamp: now_iso.clone(),
                                     e2ee_intent,
+                                    derived_from,
                                 },
                             )?;
                             let mut meta_patch = BTreeMap::new();

@@ -1500,21 +1500,27 @@ impl LoroSessionRunner {
             .as_ref()
             .and_then(|entry| entry.get("inputConfig").cloned());
         let turn_verified = if workspace_encrypted {
-            raw_turn_entry.as_ref().is_some_and(|entry| {
+            match (
+                raw_turn_entry.as_ref(),
                 self.e2ee_gateway
                     .as_ref()
-                    .and_then(std::sync::Weak::upgrade)
-                    .is_some_and(|gateway| {
-                        crate::machine_input_intent::verify_synced_turn_intent(
-                            gateway.trust_port().as_ref(),
-                            workspace_id,
-                            &self.deps.machine_id,
-                            session_id,
-                            &turn_id,
-                            entry,
-                        )
-                    })
-            })
+                    .and_then(std::sync::Weak::upgrade),
+            ) {
+                (Some(entry), Some(gateway)) => {
+                    crate::machine_input_intent::verify_synced_turn_intent(
+                        gateway.as_ref(),
+                        &self.data_plane,
+                        workspace_id,
+                        &self.deps.machine_id,
+                        session_id,
+                        &turn_id,
+                        entry,
+                        meta_fields.as_ref(),
+                    )
+                    .await
+                }
+                _ => false,
+            }
         } else {
             false
         };

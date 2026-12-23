@@ -94,6 +94,9 @@ pub use e2ee_gateway::{
     RealtimeJournal, RealtimeJournalStorePort, UnavailableE2eeWorkspaceTrust,
 };
 pub use github_poller::HttpGithubPollerClient;
+pub use machine_input_intent::{
+    DerivationOriginRef, ScheduleRunRef, VerifiedStoredTurnIntent, verify_stored_turn_intent,
+};
 pub use pty::PortablePtyManager;
 pub use sorbet_bridge::{
     DaemonStoreMirrorSink, SORBET_MIRROR_STAMP_RENEWAL_MS, assert_json_has_no_secret_fields,

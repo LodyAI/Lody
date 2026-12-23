@@ -979,6 +979,16 @@ impl MemberDerivationQuota {
         }
     }
 
+    /// Resolves a driving source turn to its verified human execution root through
+    /// [`ContinuationProvenancePort`], returning `Ok(None)` when the turn is not human-rooted.
+    pub(crate) fn resolve_human_root(
+        &self,
+        workspace_id: &WorkspaceId,
+        source: &ContinuationSourceTurn,
+    ) -> PortResult<Option<HumanExecutionRoot>> {
+        self.provenance.resolve_human_root(workspace_id, source)
+    }
+
     /// Resolves and verifies a caller-supplied `rootTurnId` through [`ContinuationProvenancePort`].
     ///
     /// Returns `Forbidden` if the turn cannot be resolved to a verified human execution root

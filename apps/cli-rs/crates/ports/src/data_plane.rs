@@ -1234,6 +1234,8 @@ pub enum LoroSessionDocMutation {
         timestamp: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         e2ee_intent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        derived_from: Option<Value>,
     },
     EnqueueMqMessage {
         item: Value,

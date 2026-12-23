@@ -1990,7 +1990,30 @@ impl DaemonRuntime {
             .ok()
             .flatten()
             .filter(|m| m.contains_key("createdAt") || m.contains_key("latestUserMsgId"));
+        let target_machine_id = meta_fields
+            .get("machineId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target_local_projects =
+            crate::machine_input_intent::extract_touched_local_project_ids_btree(
+                Some(&meta_fields),
+                None,
+            );
+        let local_derived_from = if target_machine_id == self.deps.machine_id.0 {
+            self.resolve_encrypted_delegation_derived_from(
+                &data_plane,
+                &req.workspace_id,
+                &req.invoking_session_id.0,
+                trusted_source_turn_id.as_deref(),
+                &target_local_projects,
+            )
+            .await
+        } else {
+            Ok(None)
+        };
         let materialize_res = (|| -> PortResult<()> {
+            let derived_from = local_derived_from?;
             if existing_target_meta.is_none() {
                 data_plane.create_loro_session_meta(
                     &req.workspace_id,
@@ -2010,10 +2033,6 @@ impl DaemonRuntime {
             });
             if !already_has_turn {
                 let input_config = Value::Object(cfg_obj);
-                let target_machine_id = meta_fields
-                    .get("machineId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
                 let e2ee_intent = if target_machine_id == self.deps.machine_id.0 {
                     let trust = self.e2ee_gateway.trust_port();
                     crate::machine_input_intent::maybe_sign_machine_turn_input(
@@ -2021,11 +2040,11 @@ impl DaemonRuntime {
                         trust.as_ref(),
                         &req.workspace_id,
                         &self.deps.machine_id,
-                        target_machine_id,
+                        &target_machine_id,
                         &target_sid,
                         &user_turn_id,
                         &input_config,
-                        None,
+                        derived_from.as_ref(),
                         None,
                         None,
                     )?
@@ -2046,6 +2065,7 @@ impl DaemonRuntime {
                         input_config,
                         timestamp: now_iso,
                         e2ee_intent,
+                        derived_from,
                     },
                 )?;
             }

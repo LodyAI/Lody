@@ -182,6 +182,7 @@ impl DaemonRuntime {
                     input_config,
                     timestamp,
                     e2ee_intent,
+                    derived_from: None,
                 },
             )
         })

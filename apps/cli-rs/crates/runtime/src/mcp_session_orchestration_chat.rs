@@ -753,12 +753,29 @@ impl DaemonRuntime {
             .has_ready_loro_mq_entry(&req.workspace_id, &target_sid)
             .unwrap_or(false);
 
-        let sign_local_turn_intent = || -> PortResult<Option<String>> {
+        let target_local_projects = crate::machine_input_intent::extract_touched_local_project_ids(
+            target_raw_fields,
+            Some(&input_config),
+        );
+        let local_derived_from = if is_remote {
+            Ok(None)
+        } else {
+            self.resolve_encrypted_delegation_derived_from(
+                &data_plane,
+                &req.workspace_id,
+                &req.invoking_session_id.0,
+                trusted_source_turn_id.as_deref(),
+                &target_local_projects,
+            )
+            .await
+        };
+        let sign_local_turn_intent = || -> PortResult<(Option<String>, Option<Value>)> {
             if is_remote {
-                return Ok(None);
+                return Ok((None, None));
             }
+            let derived_from = local_derived_from.as_ref().map_err(Clone::clone)?.clone();
             let trust = self.e2ee_gateway.trust_port();
-            crate::machine_input_intent::maybe_sign_machine_turn_input(
+            let intent = crate::machine_input_intent::maybe_sign_machine_turn_input(
                 self.deps.engine.as_ref(),
                 trust.as_ref(),
                 &req.workspace_id,
@@ -767,14 +784,15 @@ impl DaemonRuntime {
                 &target_sid,
                 &user_turn_id,
                 &input_config,
+                derived_from.as_ref(),
                 None,
                 None,
-                None,
-            )
+            )?;
+            Ok((intent, derived_from))
         };
         let delivery_label: String;
         let persist_turn_ordinarily = |use_mq: bool| -> PortResult<()> {
-            let e2ee_intent = sign_local_turn_intent()?;
+            let (e2ee_intent, derived_from) = sign_local_turn_intent()?;
             if use_mq {
                 let mut mq_item = json!({
                     "task": effective_prompt,
@@ -788,10 +806,13 @@ impl DaemonRuntime {
                     "timestamp": now_iso,
                     "createdAt": now_ms,
                 });
-                if let Some(intent) = e2ee_intent
-                    && let Some(obj) = mq_item.as_object_mut()
-                {
-                    obj.insert("e2eeIntent".to_string(), Value::String(intent));
+                if let Some(obj) = mq_item.as_object_mut() {
+                    if let Some(intent) = e2ee_intent {
+                        obj.insert("e2eeIntent".to_string(), Value::String(intent));
+                    }
+                    if let Some(derived) = derived_from {
+                        obj.insert("derivedFrom".to_string(), derived);
+                    }
                 }
                 data_plane.mutate_loro_session_doc(
                     &req.workspace_id,
@@ -823,6 +844,7 @@ impl DaemonRuntime {
                         input_config: input_config.clone(),
                         timestamp: now_iso.clone(),
                         e2ee_intent,
+                        derived_from,
                     },
                 )?;
                 let mut meta_patch = BTreeMap::new();
@@ -1015,8 +1037,8 @@ impl DaemonRuntime {
             } else {
                 None
             };
-            let steer_intent = match sign_local_turn_intent() {
-                Ok(intent) => intent,
+            let (steer_intent, steer_derived_from) = match sign_local_turn_intent() {
+                Ok(pair) => pair,
                 Err(err) => {
                     let op_err = OperationItemError {
                         code: "CHAT_WRITE_FAILED".to_string(),
@@ -1055,6 +1077,7 @@ impl DaemonRuntime {
                     input_config: input_config.clone(),
                     timestamp: now_iso.clone(),
                     e2ee_intent: steer_intent,
+                    derived_from: steer_derived_from,
                 },
             ) {
                 let op_err = OperationItemError {

@@ -933,6 +933,7 @@ fn mutate_roost_session_entries_locked(
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),
+                None,
             );
             roost_replace_tail_locked(hub, workspace_id, session_id, from_turn_id, &entry)?;
             Ok(None)
@@ -1278,6 +1279,7 @@ fn mutate_roost_session_entries_locked(
                 input_config,
                 timestamp,
                 None,
+                None,
                 doc_guard,
             )?;
             Ok(Some(existing_status))
@@ -1292,6 +1294,7 @@ fn mutate_roost_session_entries_locked(
             input_config,
             timestamp,
             e2ee_intent,
+            derived_from,
         } => {
             let existing_status = write::append_user_turn_to_roost_locked(
                 hub,
@@ -1306,6 +1309,7 @@ fn mutate_roost_session_entries_locked(
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),
+                derived_from.as_ref(),
                 doc_guard,
             )?;
             Ok(Some(existing_status))
@@ -1895,6 +1899,7 @@ pub(crate) fn mutate_loro_session_doc(
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),
+                None,
             )?;
         }
         LoroSessionDocMutation::FinishAssistantTurn {
@@ -1942,6 +1947,7 @@ pub(crate) fn mutate_loro_session_doc(
                 input_config,
                 timestamp,
                 None,
+                None,
             )?;
             if !inserted {
                 if let Some(slot) = reusable {
@@ -1961,6 +1967,7 @@ pub(crate) fn mutate_loro_session_doc(
             input_config,
             timestamp,
             e2ee_intent,
+            derived_from,
         } => {
             let (inserted, existing_status) = write::append_user_turn_to_loro_history(
                 &history,
@@ -1973,6 +1980,7 @@ pub(crate) fn mutate_loro_session_doc(
                 input_config,
                 timestamp,
                 e2ee_intent.as_deref(),
+                derived_from.as_ref(),
             )?;
             if !inserted {
                 if let Some(slot) = reusable {
