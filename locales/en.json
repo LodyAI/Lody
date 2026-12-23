@@ -4077,6 +4077,7 @@
   "sessions.tabs.viewersGroup": "Viewers",
   "sessions.terminal.hide": "Hide terminal panel",
   "sessions.terminal.close": "Close terminal",
+  "sessions.terminal.title": "Terminal",
   "sessions.terminal.new": "New terminal",
   "sessions.terminal.limit": "Limit {{max}} terminals per session",
   "sessions.terminal.hidePanel": "Hide panel",

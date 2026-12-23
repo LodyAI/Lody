@@ -4194,6 +4194,7 @@
   "sessions.tabs.viewersGroup": "檢視器",
   "sessions.terminal.hide": "隱藏終端機面板",
   "sessions.terminal.close": "關閉終端機",
+  "sessions.terminal.title": "終端機",
   "sessions.terminal.new": "新增終端機",
   "sessions.terminal.limit": "每個工作階段最多 {{max}} 個終端機",
   "sessions.terminal.hidePanel": "隱藏面板",

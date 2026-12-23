@@ -3912,6 +3912,7 @@
   "sessions.tabs.viewersGroup": "Visionneuses",
   "sessions.terminal.hide": "Masquer le panneau du terminal",
   "sessions.terminal.close": "Fermer le terminal",
+  "sessions.terminal.title": "Terminal",
   "sessions.terminal.new": "Nouveau terminal",
   "sessions.terminal.limit": "{{max}} terminaux maximum par session",
   "sessions.terminal.hidePanel": "Masquer le panneau",

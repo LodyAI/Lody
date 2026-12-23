@@ -3912,6 +3912,7 @@
   "sessions.tabs.viewersGroup": "뷰어",
   "sessions.terminal.hide": "터미널 패널 숨기기",
   "sessions.terminal.close": "터미널 닫기",
+  "sessions.terminal.title": "터미널",
   "sessions.terminal.new": "새 터미널",
   "sessions.terminal.limit": "세션당 최대 {{max}}개의 터미널",
   "sessions.terminal.hidePanel": "패널 숨기기",

@@ -4077,6 +4077,7 @@
   "sessions.tabs.viewersGroup": "查看器",
   "sessions.terminal.hide": "隐藏终端面板",
   "sessions.terminal.close": "关闭终端",
+  "sessions.terminal.title": "终端",
   "sessions.terminal.new": "新建终端",
   "sessions.terminal.limit": "每个对话最多 {{max}} 个终端",
   "sessions.terminal.hidePanel": "隐藏面板",
