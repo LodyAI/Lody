@@ -1227,6 +1227,39 @@ impl NotificationPort for ConvexControlBackend {
             "notifications.register_push_device",
         ))
     }
+
+    async fn notify_session_completed(
+        &self,
+        req: &lody_ports::TurnOutcomeNotificationRequest,
+    ) -> PortResult<()> {
+        let token = self.require_token()?;
+        crate::notifications::notify_session_completed(&self.current_convex(), &token, req).await
+    }
+
+    async fn notify_permission_requested(
+        &self,
+        req: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        let token = self.require_token()?;
+        crate::notifications::notify_permission_requested(&self.current_convex(), &token, req).await
+    }
+
+    async fn record_permission_requested(
+        &self,
+        req: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        let token = self.require_token()?;
+        crate::notifications::record_permission_requested(&self.current_convex(), &token, req).await
+    }
+
+    async fn resolve_permission_requested(
+        &self,
+        req: &lody_ports::PermissionResolutionRequest,
+    ) -> PortResult<()> {
+        let token = self.require_token()?;
+        crate::notifications::resolve_permission_requested(&self.current_convex(), &token, req)
+            .await
+    }
 }
 
 impl ConvexControlBackend {
@@ -1634,6 +1667,54 @@ impl BackendPort for ControlBackendPortAdapter {
 
     fn cloud_attachment_upload(&self) -> Option<&dyn lody_ports::CloudAttachmentUploadPort> {
         self.cloud_attachments.as_deref()
+    }
+
+    fn notifications(&self) -> Option<&dyn lody_ports::CloudNotificationPort> {
+        self.control
+            .notifications()
+            .map(|_| self as &dyn lody_ports::CloudNotificationPort)
+    }
+}
+
+impl lody_ports::CloudNotificationPort for ControlBackendPortAdapter {
+    fn notify_session_completed(
+        &self,
+        request: &lody_ports::TurnOutcomeNotificationRequest,
+    ) -> PortResult<()> {
+        let Some(port) = self.control.notifications() else {
+            return Err(PortError::capability_unavailable("notifications"));
+        };
+        Self::run_sync(port.notify_session_completed(request))
+    }
+
+    fn notify_permission_requested(
+        &self,
+        request: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        let Some(port) = self.control.notifications() else {
+            return Err(PortError::capability_unavailable("notifications"));
+        };
+        Self::run_sync(port.notify_permission_requested(request))
+    }
+
+    fn record_permission_requested(
+        &self,
+        request: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        let Some(port) = self.control.notifications() else {
+            return Err(PortError::capability_unavailable("notifications"));
+        };
+        Self::run_sync(port.record_permission_requested(request))
+    }
+
+    fn resolve_permission_requested(
+        &self,
+        request: &lody_ports::PermissionResolutionRequest,
+    ) -> PortResult<()> {
+        let Some(port) = self.control.notifications() else {
+            return Err(PortError::capability_unavailable("notifications"));
+        };
+        Self::run_sync(port.resolve_permission_requested(request))
     }
 }
 

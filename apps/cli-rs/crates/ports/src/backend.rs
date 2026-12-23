@@ -468,4 +468,7 @@ pub trait BackendPort: Send + Sync {
     ) -> Option<&dyn crate::attachments::CloudAttachmentUploadPort> {
         None
     }
+    fn notifications(&self) -> Option<&dyn crate::notifications::CloudNotificationPort> {
+        None
+    }
 }

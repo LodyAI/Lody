@@ -103,13 +103,30 @@ impl LoroSessionRunner {
                 let tid = turn_id.to_string();
                 let aid = assistant_id.to_string();
                 let clock = Arc::clone(&self.deps.clock);
+                let notifications = Arc::clone(&self.notifications);
+                let ws_cancel = workspace_id.clone();
+                let sid_cancel = session_id.to_string();
                 Some(Box::new(move || {
                     let tid = tid.clone();
                     let aid = aid.clone();
                     let clock = Arc::clone(&clock);
                     let pending_perms = pending_perms.clone();
                     let port_for_cancel = port_for_cancel.clone();
+                    let notifications = Arc::clone(&notifications);
+                    let ws_cancel = ws_cancel.clone();
+                    let sid_cancel = sid_cancel.clone();
                     Box::pin(async move {
+                        let cancelled_ids: Vec<(String, String)> = pending_perms
+                            .iter()
+                            .map(|(req_id, meta)| {
+                                (
+                                    req_id.clone(),
+                                    meta.as_ref()
+                                        .map(|m| m.tool_call_id.clone())
+                                        .unwrap_or_default(),
+                                )
+                            })
+                            .collect();
                         cancel_pending_permissions_for_settling(
                             sink_ref,
                             &clock,
@@ -119,6 +136,14 @@ impl LoroSessionRunner {
                             port_for_cancel,
                         )
                         .await;
+                        for (req_id, tcid) in cancelled_ids {
+                            notifications.spawn_permission_resolved(
+                                ws_cancel.clone(),
+                                sid_cancel.clone(),
+                                req_id,
+                                tcid,
+                            );
+                        }
                     })
                 }))
             },
@@ -164,7 +189,24 @@ impl LoroSessionRunner {
                 );
             })),
             await_native_work: None,
-            notify_completion: None,
+            notify_completion: {
+                let notifications = Arc::clone(&self.notifications);
+                let ws_notify = workspace_id.clone();
+                let sid_notify = session_id.to_string();
+                let tid_notify = turn_id.to_string();
+                let aid_notify = assistant_id.to_string();
+                Some(Box::new(move |interrupted| {
+                    notifications.spawn_turn_outcome(
+                        ws_notify.clone(),
+                        sid_notify.clone(),
+                        tid_notify.clone(),
+                        aid_notify.clone(),
+                        outcome,
+                        interrupted,
+                    );
+                    Box::pin(async {})
+                }))
+            },
         };
 
         let settled_error_text = error_text.clone();
@@ -369,6 +411,8 @@ impl LoroSessionRunner {
                     tool_call_id: tcid,
                     ..
                 } => {
+                    let notify_req_id = req_id.clone();
+                    let notify_tcid = tcid.clone();
                     sink.publish_permission_prompt(
                         turn_id,
                         assistant_id,
@@ -381,6 +425,15 @@ impl LoroSessionRunner {
                         },
                     )
                     .await;
+                    self.notifications.spawn_permission_requested(
+                        workspace_id.clone(),
+                        session_id.to_string(),
+                        turn_id.to_string(),
+                        assistant_id.to_string(),
+                        notify_req_id,
+                        notify_tcid,
+                        Some(title.clone()),
+                    );
                     self.check_permission_replies(workspace_id, session_id)
                         .await;
                 }

@@ -127,6 +127,8 @@ pub(crate) struct LoroSessionRunner {
     next_background_task_id: Arc<AtomicU64>,
     pub(crate) diff_stats: Arc<crate::turn_diff_stats::DiffStatsCoordinator>,
     pub(crate) gc_state: Arc<crate::session_gc::SessionGcState>,
+    pub(crate) remote_sync: Arc<RwLock<Option<Arc<dyn lody_ports::RemoteSyncHandle>>>>,
+    pub(crate) notifications: Arc<crate::notifications::NotificationDispatcher>,
     pub(crate) shutdown_token: CancellationToken,
 }
 
@@ -153,6 +155,19 @@ impl LoroSessionRunner {
             Arc::clone(&push_sink),
             None,
             shutdown_token.clone(),
+        ));
+        let remote_sync = Arc::new(RwLock::new(None));
+        let notifications = Arc::new(crate::notifications::NotificationDispatcher::new(
+            Arc::clone(&deps.engine),
+            Arc::clone(&deps.projects),
+            Arc::clone(&deps.inbox),
+            deps.machine_id.clone(),
+            Arc::clone(&deps.clock),
+            deps.backend.clone(),
+            Arc::clone(&data_plane),
+            Arc::clone(&push_sink),
+            Arc::clone(&remote_sync),
+            None,
         ));
         Self {
             deps,
@@ -192,6 +207,8 @@ impl LoroSessionRunner {
             next_background_task_id: Arc::new(AtomicU64::new(1)),
             diff_stats,
             gc_state: Arc::new(crate::session_gc::SessionGcState::new()),
+            remote_sync,
+            notifications,
             shutdown_token,
         }
     }

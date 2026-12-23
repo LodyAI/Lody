@@ -180,11 +180,47 @@ pub trait SessionSharingPort: Send + Sync {
     ) -> PortResult<()>;
 }
 
-/// Push-notification device registration port.
+/// Push-notification device registration and cloud alert delivery port.
 #[async_trait]
 pub trait NotificationPort: Send + Sync {
     /// Registers a mobile or desktop push token with the control plane.
     async fn register_push_device(&self, req: &PushDeviceRegistration) -> PortResult<()>;
+
+    async fn notify_session_completed(
+        &self,
+        _req: &lody_ports::TurnOutcomeNotificationRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.notify_session_completed",
+        ))
+    }
+
+    async fn notify_permission_requested(
+        &self,
+        _req: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.notify_permission_requested",
+        ))
+    }
+
+    async fn record_permission_requested(
+        &self,
+        _req: &lody_ports::PermissionNotificationRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.record_permission_requested",
+        ))
+    }
+
+    async fn resolve_permission_requested(
+        &self,
+        _req: &lody_ports::PermissionResolutionRequest,
+    ) -> PortResult<()> {
+        Err(PortError::capability_unavailable(
+            "notifications.resolve_permission_requested",
+        ))
+    }
 }
 
 /// Workspace billing and entitlement status port.

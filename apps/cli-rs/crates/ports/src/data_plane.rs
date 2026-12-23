@@ -2054,6 +2054,26 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    /// Writes and commits the `notification` map on the session control document
+    /// (desktop terminal notification payload, before `SessionMeta.notificationId` is updated).
+    fn publish_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+        _notification: &Value,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+
+    /// Reads the `notification` map from the session control document, if present.
+    fn read_terminal_notification(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _session_id: &str,
+    ) -> PortResult<Option<Value>> {
+        Ok(None)
+    }
+
     fn roost_read_raw_entries(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2542,6 +2562,13 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
     /// Three-state ephemeral presence status for `machine_id` within `workspace_id`.
     fn machine_presence(&self, _workspace_id: &str, _machine_id: &str) -> RemoteMachinePresence {
         RemoteMachinePresence::Unknown
+    }
+
+    /// True only on positive evidence of a fresh `desktop-foreground` presence entry for
+    /// `user_id` across any synced workspace hosted by this daemon (matching TS
+    /// `hasFreshDesktopForegroundPresence`).
+    fn is_recipient_desktop_open(&self, _user_id: &str) -> bool {
+        false
     }
 
     /// Refreshes the workspace Meta stream from remote when possible.

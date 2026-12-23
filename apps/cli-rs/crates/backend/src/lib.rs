@@ -18,6 +18,7 @@ pub mod e2ee_streams_rpc;
 mod github_catalog;
 pub mod identity_restore;
 pub mod loro_streams;
+mod notifications;
 pub mod roost_transport;
 pub mod sync_fsm;
 
