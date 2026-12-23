@@ -727,7 +727,31 @@ impl DaemonRuntime {
                 }
                 Ok(p) => {
                     let item_author = author.clone();
+                    let target_machine_id = p
+                        .meta_fields
+                        .get("machineId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let target_local_projects =
+                        crate::machine_input_intent::extract_touched_local_project_ids_btree(
+                            Some(&p.meta_fields),
+                            None,
+                        );
+                    let local_derived_from = if target_machine_id == self.deps.machine_id.0 {
+                        self.resolve_encrypted_delegation_derived_from(
+                            &data_plane,
+                            &req.workspace_id,
+                            &req.invoking_session_id.0,
+                            trusted_source_turn_id.as_deref(),
+                            &target_local_projects,
+                        )
+                        .await
+                    } else {
+                        Ok(None)
+                    };
                     let mat_res: PortResult<()> = (|| {
+                        let derived_from = local_derived_from?;
                         data_plane.create_loro_session_meta(
                             &req.workspace_id,
                             &p.target_sid,
@@ -746,19 +770,40 @@ impl DaemonRuntime {
                                     == Some(p.user_turn_id.as_str())
                         });
                         if !already_has_turn {
+                            let input_config = Value::Object(p.cfg_obj.clone());
+                            let e2ee_intent = if target_machine_id == self.deps.machine_id.0 {
+                                let trust = self.e2ee_gateway.trust_port();
+                                crate::machine_input_intent::maybe_sign_machine_turn_input(
+                                    self.deps.engine.as_ref(),
+                                    trust.as_ref(),
+                                    &req.workspace_id,
+                                    &self.deps.machine_id,
+                                    &target_machine_id,
+                                    &p.target_sid,
+                                    &p.user_turn_id,
+                                    &input_config,
+                                    derived_from.as_ref(),
+                                    None,
+                                    None,
+                                )?
+                            } else {
+                                None
+                            };
                             data_plane.mutate_loro_session_doc(
                                 &req.workspace_id,
                                 &p.target_sid,
                                 p.is_roost,
-                                &LoroSessionDocMutation::AppendUserTurn {
+                                &LoroSessionDocMutation::AppendSignedUserTurn {
                                     turn_id: p.user_turn_id.clone(),
                                     user_id: requester_uid.0.clone(),
                                     author: Some(item_author),
                                     status: "pending".to_string(),
                                     text: p.prompt.clone(),
                                     items: None,
-                                    input_config: Value::Object(p.cfg_obj.clone()),
+                                    input_config,
                                     timestamp: now_iso.clone(),
+                                    e2ee_intent,
+                                    derived_from,
                                 },
                             )?;
                         }
@@ -1671,38 +1716,150 @@ impl DaemonRuntime {
                     let has_ready_mq = data_plane
                         .has_ready_loro_mq_entry(&req.workspace_id, &p.target_sid)
                         .unwrap_or(false);
-                    let write_res: PortResult<()> = if p.delivery_mode == "steer"
-                        && target_busy
-                        && !has_ready_mq
-                    {
-                        if local_runner_opt.is_some() {
+                    let target_meta_fields = data_plane
+                        .read_session_meta_fields_map(&req.workspace_id, &p.target_sid)
+                        .ok()
+                        .flatten();
+                    let target_local_projects =
+                        crate::machine_input_intent::extract_touched_local_project_ids(
+                            target_meta_fields.as_ref(),
+                            Some(&p.input_config),
+                        );
+                    let local_derived_from = if !p.is_remote {
+                        self.resolve_encrypted_delegation_derived_from(
+                            &data_plane,
+                            &req.workspace_id,
+                            &req.invoking_session_id.0,
+                            trusted_source_turn_id.as_deref(),
+                            &target_local_projects,
+                        )
+                        .await
+                    } else {
+                        Ok(None)
+                    };
+                    let write_res: PortResult<()> = (|| -> PortResult<()> {
+                        let derived_from = local_derived_from?;
+                        let e2ee_intent = if !p.is_remote {
+                            let trust = self.e2ee_gateway.trust_port();
+                            crate::machine_input_intent::maybe_sign_machine_turn_input(
+                                self.deps.engine.as_ref(),
+                                trust.as_ref(),
+                                &req.workspace_id,
+                                &self.deps.machine_id,
+                                &self.deps.machine_id.0,
+                                &p.target_sid,
+                                &p.user_turn_id,
+                                &p.input_config,
+                                derived_from.as_ref(),
+                                None,
+                                None,
+                            )?
+                        } else {
+                            None
+                        };
+                        if p.delivery_mode == "steer" && target_busy && !has_ready_mq {
+                            if local_runner_opt.is_some() {
+                                data_plane.mutate_loro_session_doc(
+                                    &req.workspace_id,
+                                    &p.target_sid,
+                                    p.is_roost,
+                                    &LoroSessionDocMutation::AppendSignedUserTurn {
+                                        turn_id: p.user_turn_id.clone(),
+                                        user_id: requester_uid.0.clone(),
+                                        author: Some(author.clone()),
+                                        status: "pending_apply".to_string(),
+                                        text: p.prompt.clone(),
+                                        items: None,
+                                        input_config: p.input_config.clone(),
+                                        timestamp: now_iso.clone(),
+                                        e2ee_intent,
+                                        derived_from,
+                                    },
+                                )?;
+                                data_plane.mutate_loro_session_doc(
+                                    &req.workspace_id,
+                                    &p.target_sid,
+                                    p.is_roost,
+                                    &LoroSessionDocMutation::SetUserTurnStatus {
+                                        turn_id: p.user_turn_id.clone(),
+                                        status: "pending".to_string(),
+                                        mark_read: false,
+                                    },
+                                )?;
+                                let mut meta_patch = BTreeMap::new();
+                                meta_patch
+                                    .insert("latestUserMsgId".to_string(), json!(p.user_turn_id));
+                                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                                data_plane.update_loro_session_meta_fields(
+                                    &req.workspace_id,
+                                    &p.target_sid,
+                                    &meta_patch,
+                                )?;
+                                Ok(())
+                            } else {
+                                data_plane.mutate_loro_session_doc(
+                                    &req.workspace_id,
+                                    &p.target_sid,
+                                    p.is_roost,
+                                    &LoroSessionDocMutation::AppendSignedUserTurn {
+                                        turn_id: p.user_turn_id.clone(),
+                                        user_id: requester_uid.0.clone(),
+                                        author: Some(author.clone()),
+                                        status: "pending".to_string(),
+                                        text: p.prompt.clone(),
+                                        items: None,
+                                        input_config: p.input_config.clone(),
+                                        timestamp: now_iso.clone(),
+                                        e2ee_intent,
+                                        derived_from,
+                                    },
+                                )?;
+                                let mut meta_patch = BTreeMap::new();
+                                meta_patch
+                                    .insert("latestUserMsgId".to_string(), json!(p.user_turn_id));
+                                meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
+                                meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
+                                data_plane.update_loro_session_meta_fields(
+                                    &req.workspace_id,
+                                    &p.target_sid,
+                                    &meta_patch,
+                                )?;
+                                Ok(())
+                            }
+                        } else if has_ready_mq
+                            || (p.is_remote && p.delivery_mode == "interrupt" && target_busy)
+                        {
+                            let mut mq_item = json!({
+                                "task": p.prompt,
+                                "userTurnId": p.user_turn_id,
+                                // Each item needs its own queue promotion identity, even
+                                // when two items target the same Session.
+                                "operationId": p.user_turn_id,
+                                "userId": requester_uid.0,
+                                "author": author,
+                                "acpSessionConfig": p.input_config,
+                                "paused": false,
+                                "timestamp": now_iso,
+                                "createdAt": now_ms,
+                            });
+                            if let Some(obj) = mq_item.as_object_mut() {
+                                if let Some(intent) = e2ee_intent {
+                                    obj.insert("e2eeIntent".to_string(), Value::String(intent));
+                                }
+                                if let Some(derived) = derived_from {
+                                    obj.insert("derivedFrom".to_string(), derived);
+                                }
+                            }
                             data_plane.mutate_loro_session_doc(
                                 &req.workspace_id,
                                 &p.target_sid,
                                 p.is_roost,
-                                &LoroSessionDocMutation::AppendUserTurn {
-                                    turn_id: p.user_turn_id.clone(),
-                                    user_id: requester_uid.0.clone(),
-                                    author: Some(author.clone()),
-                                    status: "pending_apply".to_string(),
-                                    text: p.prompt.clone(),
-                                    items: None,
-                                    input_config: p.input_config.clone(),
-                                    timestamp: now_iso.clone(),
-                                },
-                            )?;
-                            data_plane.mutate_loro_session_doc(
-                                &req.workspace_id,
-                                &p.target_sid,
-                                p.is_roost,
-                                &LoroSessionDocMutation::SetUserTurnStatus {
-                                    turn_id: p.user_turn_id.clone(),
-                                    status: "pending".to_string(),
-                                    mark_read: false,
-                                },
+                                &LoroSessionDocMutation::EnqueueMqMessage { item: mq_item },
                             )?;
                             let mut meta_patch = BTreeMap::new();
-                            meta_patch.insert("latestUserMsgId".to_string(), json!(p.user_turn_id));
+                            meta_patch
+                                .insert("messageQueueUpdatedAt".to_string(), Value::from(now_ms));
                             meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
                             meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
                             data_plane.update_loro_session_meta_fields(
@@ -1716,7 +1873,7 @@ impl DaemonRuntime {
                                 &req.workspace_id,
                                 &p.target_sid,
                                 p.is_roost,
-                                &LoroSessionDocMutation::AppendUserTurn {
+                                &LoroSessionDocMutation::AppendSignedUserTurn {
                                     turn_id: p.user_turn_id.clone(),
                                     user_id: requester_uid.0.clone(),
                                     author: Some(author.clone()),
@@ -1725,6 +1882,8 @@ impl DaemonRuntime {
                                     items: None,
                                     input_config: p.input_config.clone(),
                                     timestamp: now_iso.clone(),
+                                    e2ee_intent,
+                                    derived_from,
                                 },
                             )?;
                             let mut meta_patch = BTreeMap::new();
@@ -1738,66 +1897,7 @@ impl DaemonRuntime {
                             )?;
                             Ok(())
                         }
-                    } else if has_ready_mq
-                        || (p.is_remote && p.delivery_mode == "interrupt" && target_busy)
-                    {
-                        data_plane.mutate_loro_session_doc(
-                            &req.workspace_id,
-                            &p.target_sid,
-                            p.is_roost,
-                            &LoroSessionDocMutation::EnqueueMqMessage {
-                                item: json!({
-                                    "task": p.prompt,
-                                    "userTurnId": p.user_turn_id,
-                                    // Each item needs its own queue promotion identity, even
-                                    // when two items target the same Session.
-                                    "operationId": p.user_turn_id,
-                                    "userId": requester_uid.0,
-                                    "author": author,
-                                    "acpSessionConfig": p.input_config,
-                                    "paused": false,
-                                    "timestamp": now_iso,
-                                    "createdAt": now_ms,
-                                }),
-                            },
-                        )?;
-                        let mut meta_patch = BTreeMap::new();
-                        meta_patch.insert("messageQueueUpdatedAt".to_string(), Value::from(now_ms));
-                        meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
-                        meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
-                        data_plane.update_loro_session_meta_fields(
-                            &req.workspace_id,
-                            &p.target_sid,
-                            &meta_patch,
-                        )?;
-                        Ok(())
-                    } else {
-                        data_plane.mutate_loro_session_doc(
-                            &req.workspace_id,
-                            &p.target_sid,
-                            p.is_roost,
-                            &LoroSessionDocMutation::AppendUserTurn {
-                                turn_id: p.user_turn_id.clone(),
-                                user_id: requester_uid.0.clone(),
-                                author: Some(author.clone()),
-                                status: "pending".to_string(),
-                                text: p.prompt.clone(),
-                                items: None,
-                                input_config: p.input_config.clone(),
-                                timestamp: now_iso.clone(),
-                            },
-                        )?;
-                        let mut meta_patch = BTreeMap::new();
-                        meta_patch.insert("latestUserMsgId".to_string(), json!(p.user_turn_id));
-                        meta_patch.insert("lastMessageAt".to_string(), json!(now_ms));
-                        meta_patch.insert("lastActivityAt".to_string(), json!(now_ms));
-                        data_plane.update_loro_session_meta_fields(
-                            &req.workspace_id,
-                            &p.target_sid,
-                            &meta_patch,
-                        )?;
-                        Ok(())
-                    };
+                    })();
 
                     if let Err(err) = write_res {
                         let op_err = OperationItemError {

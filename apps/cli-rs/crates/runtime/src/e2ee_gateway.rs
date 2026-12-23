@@ -162,6 +162,21 @@ pub trait E2eeWorkspaceTrustPort: Send + Sync {
     fn authenticated_wall_clock_ms(&self) -> Option<u64> {
         None
     }
+
+    /// Signs a machine-authored `ExecutionIntentV2` (`IntentKind::MachineDerived`) at the live
+    /// verified ledger tip using this machine's P-384 signing key. Fails closed by default.
+    fn sign_machine_input(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _target_machine_id: &MachineId,
+        _session_id: &str,
+        _user_turn_id: &str,
+        _content_digest: [u8; 32],
+    ) -> PortResult<String> {
+        Err(PortError::machine_signing_unavailable(
+            "e2ee_signature_unavailable",
+        ))
+    }
 }
 
 struct EffectiveGatewayClock<'a> {
@@ -240,6 +255,7 @@ impl E2eeWorkspaceTrustPort for UnavailableE2eeWorkspaceTrust {
 
 type RpcSecretSeedMap = BTreeMap<(WorkspaceId, String), Zeroizing<[u8; 32]>>;
 type EpochKeyMap = BTreeMap<(WorkspaceId, u32), Zeroizing<[u8; 32]>>;
+type LocalSigningKeyMap = BTreeMap<WorkspaceId, (Zeroizing<[u8; 48]>, u64, [u8; 32])>;
 
 /// In-memory [`E2eeWorkspaceTrustPort`] backed by verified E2EE ledger entries,
 /// X-Wing `rpc-secret` v2 seeds, workspace epoch keys, and `MachineSharingV4` policy records.
@@ -248,6 +264,7 @@ pub struct InMemoryE2eeWorkspaceTrust {
     workspaces: RwLock<BTreeMap<WorkspaceId, E2eeWorkspaceTrustState>>,
     devices: RwLock<BTreeMap<(WorkspaceId, [u8; 32]), E2eeLedgerDeviceRecord>>,
     local_device_ids: RwLock<BTreeMap<WorkspaceId, [u8; 32]>>,
+    local_signing_keys: RwLock<LocalSigningKeyMap>,
     ledger_heads: RwLock<BTreeMap<(WorkspaceId, u64), [u8; 32]>>,
     rpc_secret_seeds: RwLock<RpcSecretSeedMap>,
     epoch_keys: RwLock<EpochKeyMap>,
@@ -280,6 +297,21 @@ impl InMemoryE2eeWorkspaceTrust {
         self.local_device_ids
             .write()
             .insert(workspace_id, device_id);
+    }
+
+    /// Registers the local machine's P-384 private scalar and current ledger tip for
+    /// `ExecutionIntentV2` machine-input signing in tests.
+    pub fn set_local_machine_signing_key(
+        &self,
+        workspace_id: WorkspaceId,
+        p384_scalar: [u8; 48],
+        ledger_position: u64,
+        ledger_head: [u8; 32],
+    ) {
+        self.local_signing_keys.write().insert(
+            workspace_id,
+            (Zeroizing::new(p384_scalar), ledger_position, ledger_head),
+        );
     }
 
     /// Records a verified ledger position and record hash for `workspace_id`.
@@ -374,6 +406,62 @@ impl E2eeWorkspaceTrustPort for InMemoryE2eeWorkspaceTrust {
 
     fn local_machine_device_id(&self, workspace_id: &WorkspaceId) -> PortResult<Option<[u8; 32]>> {
         Ok(self.local_device_ids.read().get(workspace_id).copied())
+    }
+
+    fn sign_machine_input(
+        &self,
+        workspace_id: &WorkspaceId,
+        target_machine_id: &MachineId,
+        session_id: &str,
+        user_turn_id: &str,
+        content_digest: [u8; 32],
+    ) -> PortResult<String> {
+        let state = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| PortError::machine_signing_unavailable("e2ee_signature_unavailable"))?;
+        let device_id = self
+            .local_device_ids
+            .read()
+            .get(workspace_id)
+            .copied()
+            .ok_or_else(|| PortError::machine_signing_unavailable("e2ee_signature_unavailable"))?;
+        let device = self
+            .devices
+            .read()
+            .get(&(workspace_id.clone(), device_id))
+            .cloned()
+            .filter(|d| !d.revoked && !d.is_recovery)
+            .ok_or_else(|| PortError::machine_signing_unavailable("e2ee_signature_unavailable"))?;
+        let (scalar, ledger_position, ledger_head) = self
+            .local_signing_keys
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| PortError::machine_signing_unavailable("e2ee_signature_unavailable"))?;
+        let subject = ExecutionIntentSubject {
+            kind: IntentKind::MachineDerived,
+            genesis: state.genesis,
+            workspace_id: workspace_id.0.clone(),
+            target_machine_id: target_machine_id.0.clone(),
+            scope: session_id.to_owned(),
+            message_id: user_turn_id.to_owned(),
+            content_digest,
+            ledger_position,
+            ledger_head,
+        };
+        let signature = subject.sign_with_p384_scalar(&scalar)?;
+        let record = ExecutionIntentV2::new(
+            IntentKind::MachineDerived,
+            device_id,
+            ledger_position,
+            ledger_head,
+            signature,
+        );
+        record.verify(&device.signing_public_key, &subject)?;
+        record.encode_base64url()
     }
 
     fn rpc_secret_seed_for_key(

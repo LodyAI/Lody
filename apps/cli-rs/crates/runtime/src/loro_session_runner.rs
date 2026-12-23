@@ -103,6 +103,7 @@ pub(crate) struct LoroSessionRunner {
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
+    pub(crate) e2ee_gateway: Option<std::sync::Weak<crate::E2eeRemoteRpcGateway>>,
     pub(crate) local_e2ee_control: Arc<RwLock<Option<Arc<dyn crate::LocalE2eeControlPort>>>>,
     tonbo_hold: Arc<RwLock<Arc<crate::tonbo_hold::TonboHoldManager>>>,
     pub(crate) data_dir: Option<PathBuf>,
@@ -190,6 +191,7 @@ impl LoroSessionRunner {
             mcp_endpoint,
             mcp_stdio_mount_builder,
             mcp_workspace_trust: None,
+            e2ee_gateway: None,
             data_dir: None,
             settling_timeout,
             permission_timeout: Arc::new(RwLock::new(permission_timeout)),
@@ -1517,22 +1519,50 @@ impl LoroSessionRunner {
             }
         };
 
-        // A synced turn row contains neither a verified requester nor a proof for its MCP IDs.
+        let (raw_turn_entry, meta_fields) = self
+            .read_turn_entry_and_meta(workspace_id, session_id, &turn_id)
+            .await;
+        let raw_turn_input_cfg = raw_turn_entry
+            .as_ref()
+            .and_then(|entry| entry.get("inputConfig").cloned());
+        let turn_verified = if workspace_encrypted {
+            match (
+                raw_turn_entry.as_ref(),
+                self.e2ee_gateway
+                    .as_ref()
+                    .and_then(std::sync::Weak::upgrade),
+            ) {
+                (Some(entry), Some(gateway)) => {
+                    crate::machine_input_intent::verify_synced_turn_intent(
+                        gateway.as_ref(),
+                        &self.data_plane,
+                        workspace_id,
+                        &self.deps.machine_id,
+                        session_id,
+                        &turn_id,
+                        entry,
+                        meta_fields.as_ref(),
+                    )
+                    .await
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
         let external_mcp_mounts = resolve_external_mcp_for_turn(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
             &SessionId(session_id.to_owned()),
             turn.mcp_server_ids.clone(),
-            McpTurnContext::for_synced_turn(
+            McpTurnContext::for_synced_turn_verified(
                 Arc::clone(&self.deps.engine),
                 workspace_encrypted,
                 self.mcp_workspace_trust.clone(),
+                turn_verified,
             ),
         )
         .await;
-        let (raw_turn_input_cfg, meta_fields) = self
-            .read_turn_provenance_and_meta(workspace_id, session_id, &turn_id)
-            .await;
         let mut mcp_selection_digest = external_mcp_digest(&external_mcp_mounts);
         if let Err(err) = crate::memory_providers::apply_turn_memory_binding(
             raw_turn_input_cfg.as_ref(),

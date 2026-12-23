@@ -36,6 +36,7 @@ mod loro_session_lifecycle;
 mod loro_session_runner;
 mod loro_workdir;
 mod machine_agent_config;
+mod machine_input_intent;
 pub mod machine_monitor;
 pub mod managed_profile;
 mod managed_runtime_updates;
@@ -112,6 +113,9 @@ pub use e2ee_gateway::{
 };
 pub use github_poller::HttpGithubPollerClient;
 pub use machine_agent_config::detect_available_default_builtin_cli_types;
+pub use machine_input_intent::{
+    DerivationOriginRef, ScheduleRunRef, VerifiedStoredTurnIntent, verify_stored_turn_intent,
+};
 pub use pty::PortablePtyManager;
 pub use sorbet_bridge::{
     DaemonStoreMirrorSink, SORBET_MIRROR_STAMP_RENEWAL_MS, assert_json_has_no_secret_fields,
@@ -676,6 +680,12 @@ impl DaemonRuntime {
                         turn_id: turn_id.clone(),
                         prompt_text: prompt_text.clone(),
                         adapter_id: adapter_id.clone(),
+                        input_config: Some(json!({
+                            "prompt": prompt_text,
+                            "agentConfigId": adapter_id,
+                        })),
+                        derived_from: None,
+                        schedule_run: None,
                     })
                     .map_err(|_| {
                         PortError::machine_signing_unavailable("E2EE_MACHINE_SIGNING_UNAVAILABLE")

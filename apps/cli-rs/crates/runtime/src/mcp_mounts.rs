@@ -725,17 +725,27 @@ pub(crate) struct McpTurnContext {
 }
 
 impl McpTurnContext {
+    #[allow(dead_code)]
     pub(crate) fn for_synced_turn(
         engine: Arc<dyn EnginePort>,
         was_encrypted: bool,
         trust: Option<McpWorkspaceTrust>,
+    ) -> Self {
+        Self::for_synced_turn_verified(engine, was_encrypted, trust, false)
+    }
+
+    pub(crate) fn for_synced_turn_verified(
+        engine: Arc<dyn EnginePort>,
+        was_encrypted: bool,
+        trust: Option<McpWorkspaceTrust>,
+        turn_verified: bool,
     ) -> Self {
         Self {
             admission: Some(McpTurnAdmission {
                 engine,
                 was_encrypted,
                 trust,
-                turn_verified: false,
+                turn_verified,
             }),
             machine_account: None,
         }

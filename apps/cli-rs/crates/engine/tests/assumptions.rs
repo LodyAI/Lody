@@ -307,6 +307,9 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
             turn_id: tid.clone(),
             prompt_text: "resume".to_string(),
             adapter_id: "codex".to_string(),
+            input_config: None,
+            derived_from: None,
+            schedule_run: None,
         })
         .unwrap_err();
     assert_eq!(unconfigured_err.kind, PortErrorKind::CapabilityUnavailable);
@@ -346,6 +349,9 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
         turn_id: tid.clone(),
         prompt_text: "continue after CI".to_string(),
         adapter_id: "codex".to_string(),
+        input_config: None,
+        derived_from: None,
+        schedule_run: None,
     };
     let signed = engine.sign_machine_turn_intent(&req).unwrap();
     assert_eq!(signed.signer_device_id, "dev_p384_1");
