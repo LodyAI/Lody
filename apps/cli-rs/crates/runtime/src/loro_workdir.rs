@@ -1005,7 +1005,13 @@ pub(crate) async fn prepare_loro_turn_start(
             || meta.is_worktree
             || meta.repo_full_name.is_some()
             || meta.gitlab_base_url.is_some();
-        guard.sync_warm_for_turn(&cwd, turn.user_id.as_deref());
+        guard.sync_warm_for_turn(
+            &cwd,
+            turn.user_id.as_deref(),
+            meta.owner_user_id.as_deref().or(turn.user_id.as_deref()),
+            &meta.session_id,
+            &deps.machine_id.0,
+        );
     }
     Ok(PreparedLoroTurnStart {
         cfg,
@@ -1070,7 +1076,7 @@ pub(crate) fn collect_terminal_candidate_workspaces(
     ordered
 }
 
-pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
+pub(crate) async fn resolve_loro_terminal_target_from_data_plane(
     deps: &Arc<DaemonDependencies>,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     data_dir: Option<&Path>,
@@ -1078,7 +1084,7 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
     session_id: &SessionId,
     is_loro_archived: impl Fn(&WorkspaceId) -> bool,
     is_runtime_archived: impl Fn(&WorkspaceId) -> bool,
-) -> Option<PortResult<PathBuf>> {
+) -> Option<PortResult<(WorkspaceId, LoroMetaSessionInfo, PathBuf)>> {
     let dp = Arc::clone(data_plane);
     let candidate_vec = candidates.to_vec();
     let sid = session_id.0.clone();
@@ -1115,7 +1121,7 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
         )));
     }
     let res = resolve_loro_session_workdir(deps, data_plane, data_dir, &ws, &meta, false).await;
-    Some(res.map(|resolved| resolved.cwd))
+    Some(res.map(|resolved| (ws, meta, resolved.cwd)))
 }
 
 pub(crate) async fn resolve_engine_terminal_cwd(

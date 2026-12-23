@@ -69,6 +69,16 @@ pub(crate) struct WarmLoroAgent {
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
     pub is_builtin_grok: bool,
+    pub github_credential_lease: Option<Arc<crate::git_credential_broker::GitCredentialLease>>,
+    pub credential_owner_user_id: Option<String>,
+}
+
+impl Drop for WarmLoroAgent {
+    fn drop(&mut self) {
+        if let Some(lease) = &self.github_credential_lease {
+            lease.revoke();
+        }
+    }
 }
 
 pub(crate) struct IdlePumpHandle {
@@ -316,7 +326,7 @@ impl SessionSlot {
         if let Some(w) = warm {
             w.active_generation.store(0, Ordering::SeqCst);
             terminate_port_blocking(
-                w.port,
+                Arc::clone(&w.port),
                 "loro_runner.drop_warm_terminate_join",
                 "loro_runner.drop_warm_terminate",
             )
@@ -343,22 +353,39 @@ impl SessionSlot {
         if let Some(w) = warm {
             w.active_generation.store(0, Ordering::SeqCst);
             spawn_background_port_terminate(
-                w.port,
+                Arc::clone(&w.port),
                 "loro_runner.detach_agent_terminate_join",
                 "loro_runner.detach_agent_terminate",
             );
         }
     }
 
-    pub(crate) fn sync_warm_for_turn(&mut self, cwd: &Path, fallback_user_id: Option<&str>) {
+    pub(crate) fn sync_warm_for_turn(
+        &mut self,
+        cwd: &Path,
+        fallback_user_id: Option<&str>,
+        expected_owner_user_id: Option<&str>,
+        expected_session_id: &str,
+        expected_machine_id: &str,
+    ) {
+        let credentials_stale = self.warm.as_ref().is_some_and(|warm| {
+            crate::git_credential_broker::validate_warm_credentials(
+                warm.credential_owner_user_id.as_deref(),
+                warm.github_credential_lease.as_deref(),
+                expected_session_id,
+                expected_machine_id,
+                expected_owner_user_id,
+            )
+            .is_err()
+        });
         if let Some(warm) = &self.warm
-            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd)
+            && (warm.exited.load(Ordering::SeqCst) || warm.cwd != cwd || credentials_stale)
         {
             // Retire dead warm handle inside kernel phase if still cached.
             if let Some(w) = self.warm.take() {
                 w.active_generation.store(0, Ordering::SeqCst);
                 spawn_background_port_terminate(
-                    w.port,
+                    Arc::clone(&w.port),
                     "loro_runner.dead_warm_terminate_join",
                     "loro_runner.dead_warm_terminate",
                 );
@@ -1489,6 +1516,8 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
     sink_for_spawn: Arc<dyn AcpEventSink>,
     strict_resume: bool,
     gitlab_config_entries: Vec<(String, String)>,
+    git_identity_patch: crate::git_identity::GitIdentityEnvPatch,
+    github_cred_launch: Option<crate::gh_shim::GithubSessionEnvLaunch>,
 ) -> Result<Arc<dyn AcpSessionPort>, PortError> {
     let launched = tokio::task::spawn_blocking(move || {
         crate::managed_profile::launch_acp_session_with_profile(
@@ -1498,6 +1527,16 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
             mcp_mounts,
             managed_profile.as_ref(),
             |spec| {
+                git_identity_patch.apply_to_map(&mut spec.env);
+                if let Some(gh) = &github_cred_launch {
+                    gh.apply(&mut spec.env).map_err(|e| {
+                        PortError::from_source(
+                            PortErrorKind::Internal,
+                            format!("non-owner shell isolation failed: {e}"),
+                            e,
+                        )
+                    })?;
+                }
                 if !gitlab_config_entries.is_empty() {
                     let overlay =
                         lody_env::append_git_config_env_overlay(&spec.env, &gitlab_config_entries);
@@ -1507,6 +1546,7 @@ pub(crate) async fn launch_loro_acp_session_port_with_policy(
                 }
                 spec.resume_session_id = resume_owned;
                 spec.session_config = session_config;
+                Ok(())
             },
             |spec| {
                 if strict_resume {
@@ -1686,6 +1726,9 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub external_mcp_mounts: &'a [McpServerMount],
     pub mcp_selection_digest: &'a str,
     pub gitlab_config_entries: &'a [(String, String)],
+    pub git_identity_patch: &'a crate::git_identity::GitIdentityEnvPatch,
+    pub github_cred_launch: Option<&'a crate::gh_shim::GithubSessionEnvLaunch>,
+    pub credential_owner_user_id: Option<&'a str>,
     pub resume_session_id: Option<&'a str>,
     pub session_config: Option<lody_ports::AcpSessionStartupConfig>,
     pub generation: Generation,
@@ -1720,6 +1763,16 @@ pub(crate) async fn install_warm_acp_port(
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
                 is_builtin_grok: req.cfg.cli_type == "builtin" && req.cfg.agent_type == "grok",
+                github_credential_lease: req
+                    .github_cred_launch
+                    .and_then(|g| g.lease.as_ref().map(Arc::clone)),
+                credential_owner_user_id: req
+                    .credential_owner_user_id
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        req.github_cred_launch
+                            .and_then(|g| g.bound_owner_user_id.clone())
+                    }),
             });
             guard
                 .native_watch_tx

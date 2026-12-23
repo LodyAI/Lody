@@ -420,7 +420,7 @@ impl lody_backend::InMemoryCredentialReloader for DesktopHostCredentialReloader 
         let ep = self.endpoints.clone();
         let mid = self.machine_id.clone();
         let mname = self.machine_name.clone();
-        let creds = tokio::task::spawn_blocking(move || {
+        let creds = match tokio::task::spawn_blocking(move || {
             lody_backend::validate_in_memory_cli_api_key_blocking(
                 &ep,
                 &api_key,
@@ -430,7 +430,15 @@ impl lody_backend::InMemoryCredentialReloader for DesktopHostCredentialReloader 
             )
         })
         .await
-        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))??;
+        .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?
+        {
+            Ok(creds) => creds,
+            Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                sync_control_backend_credentials(self.convex_control.as_ref(), None);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         if let Some(ref ctrl) = self.e2ee_controller {
             ctrl.set_auth_token(Some(creds.token.clone()));
             ctrl.set_cli_token(Some(creds.token.clone()));
@@ -668,6 +676,9 @@ pub(crate) async fn resolve_embedded_remote_sync(
                 force_refresh = true;
             }
             Ok(Err(err)) => {
+                if err.kind == PortErrorKind::Unauthorized {
+                    sync_control_backend_credentials(config.convex_control.as_ref(), None);
+                }
                 lody_telemetry::tracing::warn!(
                     error = %err.message,
                     "embedded daemon DesktopHost CLI credential validation failed; continuing local-only"
@@ -2740,3 +2751,7 @@ mod tests;
 #[cfg(test)]
 #[path = "assembly_e2ee_dir_tests.rs"]
 mod e2ee_dir_tests;
+
+#[cfg(test)]
+#[path = "assembly_offline_owner_tests.rs"]
+mod offline_owner_tests;

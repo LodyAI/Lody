@@ -204,6 +204,34 @@ pub struct CloudScheduleAlarmDeleteRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceUserProfile {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_login: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_account_id: Option<String>,
+}
+
+/// Result of a per-command managed GitHub credential candidate lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GithubCredentialCandidate {
+    Available {
+        token: String,
+        token_source: String,
+        expires_at_ms: Option<u64>,
+    },
+    Unavailable {
+        reason: String,
+    },
+    RepoNotLinked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudScheduleAlarmDeleteResult {
     pub deleted: bool,
 }
@@ -248,6 +276,27 @@ pub trait ControlPlanePort: Send + Sync {
         machine_id: &MachineId,
     ) -> PortResult<()>;
     fn mint_streams_sync_token(&self, workspace_id: &WorkspaceId) -> PortResult<StreamsSyncToken>;
+    /// Requests a per-command managed GitHub credential candidate (`personal` or `app`).
+    #[allow(clippy::too_many_arguments)]
+    fn issue_github_credential_candidate(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _repo_full_name: &str,
+        _requester_user_id: &UserId,
+        _machine_id: &MachineId,
+        _credential_source: &str,
+        _invalidated_personal_token: Option<&str>,
+    ) -> PortResult<GithubCredentialCandidate> {
+        Err(PortError::capability_unavailable("scm_integration"))
+    }
+    /// Resolves a workspace member's profile (name, email, GitHub login/account ID) for commit identity.
+    fn resolve_workspace_user_profile(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _user_id: &UserId,
+    ) -> PortResult<Option<WorkspaceUserProfile>> {
+        Ok(None)
+    }
     fn verify_session_history_read(
         &self,
         workspace_id: &WorkspaceId,
@@ -269,6 +318,10 @@ pub trait ControlPlanePort: Send + Sync {
     }
     /// Returns the currently authenticated login account user ID from the control-plane
     /// backend, or `Ok(None)` when logged out / unauthenticated.
+    /// Locally known authenticated user ID without making any network request.
+    fn cached_authenticated_user_id(&self) -> Option<UserId> {
+        None
+    }
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
         Ok(None)
     }

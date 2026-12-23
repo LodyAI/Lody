@@ -1021,7 +1021,7 @@ impl LoroSessionRunner {
             drain_slots.push(slot);
             if let Some(w) = warm {
                 w.active_generation.store(0, Ordering::SeqCst);
-                let port = w.port;
+                let port = Arc::clone(&w.port);
                 terminate_tasks.push(tokio::task::spawn_blocking(move || {
                     port.terminate()
                         .log_debug_if_err("loro_runner.shutdown_terminate");

@@ -73,6 +73,7 @@ const STREAM_FLUSH_INTERVAL: Duration = Duration::from_millis(45);
 const DEFAULT_OFFERED_MESSAGE_WAIT: Duration = Duration::from_secs(60);
 mod accessors;
 mod cancel;
+mod github_cred;
 mod pending_evidence;
 mod room_sync;
 mod roost_steer;
@@ -140,6 +141,8 @@ pub(crate) struct LoroSessionRunner {
     pub(crate) notifications: Arc<crate::notifications::NotificationDispatcher>,
     pub(crate) usage: Arc<crate::session_usage::SessionUsageCoordinator>,
     pub(crate) native_archive: Arc<crate::native_session_archive::NativeArchiveSyncState>,
+    pub(crate) git_identity_cache: Arc<crate::git_identity::GitIdentityCache>,
+    pub(crate) git_cred_brokers: Arc<crate::git_credential_broker::WorkspaceBrokerRegistry>,
     pub(crate) shutdown_token: CancellationToken,
 }
 
@@ -231,6 +234,10 @@ impl LoroSessionRunner {
             usage: Arc::new(crate::session_usage::SessionUsageCoordinator::new()),
             native_archive: Arc::new(
                 crate::native_session_archive::NativeArchiveSyncState::default(),
+            ),
+            git_identity_cache: Arc::new(crate::git_identity::GitIdentityCache::default()),
+            git_cred_brokers: Arc::new(
+                crate::git_credential_broker::WorkspaceBrokerRegistry::default(),
             ),
             shutdown_token,
         }
@@ -1564,6 +1571,20 @@ impl LoroSessionRunner {
         sink: &LoroHistorySink,
         mut actions: VecDeque<KernelAction>,
     ) {
+        let git_identity_patch = crate::git_identity::resolve_session_git_identity_patch(
+            &self.git_identity_cache,
+            &self.deps.clock,
+            &self.data_plane,
+            self.deps.backend.as_ref(),
+            self.data_dir.as_deref(),
+            workspace_id,
+            turn.user_id.as_deref().or(meta.owner_user_id.as_deref()),
+            workspace_encrypted,
+            Some(cwd),
+        )
+        .await;
+        self.git_identity_cache
+            .record_session_patch(session_id, git_identity_patch.clone());
         let mut active_resume_handover: Option<ResumeHandoverPlan> = None;
         'turn_exec: loop {
             let mut active_gen: Option<Generation> = None;
@@ -1605,6 +1626,14 @@ impl LoroSessionRunner {
                         }
                         let history_sync_timeout = *self.history_sync_timeout.read();
                         let push_sink = self.push_sink.read().clone();
+                        let github_cred_launch = self
+                            .prepare_github_cred_launch(
+                                workspace_id,
+                                session_id,
+                                meta,
+                                turn.user_id.as_deref().or(meta.owner_user_id.as_deref()),
+                            )
+                            .await;
                         let Some(spawn_res) =
                             run_cancellable_prepare_agent_spawn(PrepareAgentSpawnArgs {
                                 deps: Arc::clone(&self.deps),
@@ -1626,6 +1655,8 @@ impl LoroSessionRunner {
                                 external_mcp_mounts: external_mcp_mounts.to_vec(),
                                 mcp_selection_digest: mcp_selection_digest.to_owned(),
                                 gitlab_config_entries: gitlab_config_entries.to_vec(),
+                                git_identity_patch: git_identity_patch.clone(),
+                                github_cred_launch,
                                 session_config:
                                     crate::session_history_sink::session_startup_config_from_turn(
                                         turn,
@@ -1756,6 +1787,37 @@ impl LoroSessionRunner {
                         {
                             self.drop_warm_agent(slot).await;
                             return;
+                        }
+                        let fresh_meta = self
+                            .lookup_owned_session_meta(workspace_id, session_id)
+                            .await;
+                        let current_owner = fresh_meta
+                            .as_ref()
+                            .and_then(|m| m.owner_user_id.as_deref())
+                            .or(meta.owner_user_id.as_deref())
+                            .or(turn.user_id.as_deref());
+                        let cred_err = slot.lock().warm.as_ref().and_then(|w| {
+                            crate::git_credential_broker::validate_warm_credentials(
+                                w.credential_owner_user_id.as_deref(),
+                                w.github_credential_lease.as_deref(),
+                                session_id,
+                                &self.deps.machine_id.0,
+                                current_owner,
+                            )
+                            .err()
+                        });
+                        if let Some(err) = cred_err {
+                            self.drop_warm_agent(slot).await;
+                            actions.extend(self.step_slot(
+                                slot,
+                                session_id,
+                                KernelEvent::AgentCrashed {
+                                    generation,
+                                    code: err.code().to_string(),
+                                },
+                                err.code(),
+                            ));
+                            continue;
                         }
                         let port_opt = slot.lock().warm.as_ref().map(|w| Arc::clone(&w.port));
                         let Some(port) = port_opt else {

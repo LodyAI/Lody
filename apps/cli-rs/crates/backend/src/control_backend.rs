@@ -387,6 +387,24 @@ impl ConvexControlBackend {
     /// when `creds` is `None` (sign-out, account switch, or daemon disable).
     pub fn set_cli_credentials(&self, creds: Option<CloudCredentials>) -> PortResult<()> {
         let mut next_cfg = self.current_convex().config().clone();
+        let prev_user = next_cfg
+            .credentials
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let next_user = creds
+            .as_ref()
+            .and_then(|c| c.user_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(provider) = &self.auth_provider
+            && (next_user.is_none() || prev_user != next_user)
+        {
+            provider.clear_cache();
+        }
         next_cfg.credentials = creds.unwrap_or(CloudCredentials {
             token: String::new(),
             user_id: None,
@@ -751,12 +769,32 @@ impl AuthAndAccessPort for ConvexControlBackend {
     }
 
     fn cached_user_id(&self) -> Option<UserId> {
+        let stored_user_id = self
+            .current_convex()
+            .config()
+            .credentials
+            .user_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         if let Some(provider) = &self.auth_provider {
-            return provider
+            if let Some(sub) = provider
                 .cached_convex_bearer()
                 .as_deref()
                 .and_then(parse_jwt_sub)
-                .map(UserId);
+            {
+                if let Some(stored) = &stored_user_id
+                    && stored != &sub
+                {
+                    return Some(UserId(stored.clone()));
+                }
+                return Some(UserId(sub));
+            }
+            return stored_user_id.map(UserId);
+        }
+        if let Some(uid) = stored_user_id {
+            return Some(UserId(uid));
         }
         self.optional_token()
             .as_deref()
@@ -1272,6 +1310,143 @@ impl NotificationPort for ConvexControlBackend {
 }
 
 impl ConvexControlBackend {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn issue_github_credential_candidate(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+        credential_source: &str,
+        invalidated_personal_token: Option<&str>,
+    ) -> PortResult<lody_ports::GithubCredentialCandidate> {
+        if !self.profile.supports(PlatformCapability::ScmIntegration) {
+            return Err(PortError::capability_unavailable("scm_integration"));
+        }
+        if credential_source != "personal" && credential_source != "app" {
+            return Err(PortError::new(
+                PortErrorKind::InvalidInput,
+                "invalid credential source",
+            ));
+        }
+        let token = self.require_token()?;
+        let mut args = json!({
+            "cliToken": token,
+            "workspaceId": workspace_id.0,
+            "requesterUserId": requester.0,
+            "machineId": machine_id.0,
+            "repoFullName": repo_full_name,
+            "operation": "write",
+            "credentialSource": credential_source,
+        });
+        if let Some(invalidated) = invalidated_personal_token
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert(
+                "invalidatedPersonalToken".to_string(),
+                Value::String(invalidated.to_string()),
+            );
+        }
+        let val = self
+            .current_convex()
+            .call_convex(
+                "action",
+                "github:getOperationAccessTokenByRepoNameForCli",
+                args,
+            )
+            .await?;
+        let success = val.get("success").and_then(Value::as_bool).unwrap_or(false);
+        if success {
+            let repo_token = val
+                .get("token")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty() && !t.contains(['\r', '\n']))
+                .ok_or_else(|| {
+                    PortError::new(
+                        PortErrorKind::Internal,
+                        "scm credential response missing token",
+                    )
+                })?;
+            let token_source = val
+                .get("tokenSource")
+                .and_then(Value::as_str)
+                .unwrap_or("app");
+            if token_source != credential_source {
+                return Err(PortError::new(
+                    PortErrorKind::Internal,
+                    "unexpected credential source",
+                ));
+            }
+            let expires_at_ms = val.get("expiresAt").and_then(|v| {
+                v.as_u64().or_else(|| {
+                    v.as_str()
+                        .and_then(crate::cloud_auth::parse_rfc3339_epoch_ms)
+                })
+            });
+            return Ok(lody_ports::GithubCredentialCandidate::Available {
+                token: repo_token.to_string(),
+                token_source: token_source.to_string(),
+                expires_at_ms,
+            });
+        }
+        let error_code = val.get("errorCode").and_then(Value::as_str).unwrap_or("");
+        let message = val
+            .get("errorMessage")
+            .and_then(Value::as_str)
+            .unwrap_or("scm token issuance rejected")
+            .to_string();
+        if error_code == "repo_not_linked" {
+            return Ok(lody_ports::GithubCredentialCandidate::RepoNotLinked);
+        }
+        if credential_source == "personal" && error_code == "personal_unavailable" {
+            return Ok(lody_ports::GithubCredentialCandidate::Unavailable { reason: message });
+        }
+        let err = match error_code {
+            "unauthorized" => PortError::auth_revoked(message),
+            "not_a_member" | "repo_not_authorized" => {
+                PortError::new(PortErrorKind::Forbidden, message)
+            }
+            "installation_not_found" => PortError::new(PortErrorKind::NotFound, message),
+            _ => PortError::new(PortErrorKind::Unavailable, message),
+        };
+        Err(err)
+    }
+
+    pub async fn resolve_workspace_user_profile(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> PortResult<Option<lody_ports::WorkspaceUserProfile>> {
+        if !self.profile.supports(PlatformCapability::CloudSync) {
+            return Ok(None);
+        }
+        let Some(token) = self.optional_token() else {
+            return Ok(None);
+        };
+        let val = self
+            .current_convex()
+            .call_convex(
+                "query",
+                "auth:getWorkspaceUserProfileForCliToken",
+                json!({
+                    "cliToken": token,
+                    "workspaceId": workspace_id.0,
+                    "userId": user_id.0,
+                }),
+            )
+            .await?;
+        if val.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(val).map(Some).map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Internal,
+                format!("getWorkspaceUserProfileForCliToken decode: {e}"),
+                e,
+            )
+        })
+    }
+
     async fn query_entitlement_reply(
         &self,
         workspace_id: &WorkspaceId,
@@ -1520,6 +1695,39 @@ impl ControlPlanePort for ControlBackendPortAdapter {
         )
     }
 
+    fn issue_github_credential_candidate(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester_user_id: &UserId,
+        machine_id: &MachineId,
+        credential_source: &str,
+        invalidated_personal_token: Option<&str>,
+    ) -> PortResult<lody_ports::GithubCredentialCandidate> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Err(PortError::capability_unavailable("scm_integration"));
+        };
+        Self::run_sync(convex_backend.issue_github_credential_candidate(
+            workspace_id,
+            repo_full_name,
+            requester_user_id,
+            machine_id,
+            credential_source,
+            invalidated_personal_token,
+        ))
+    }
+
+    fn resolve_workspace_user_profile(
+        &self,
+        workspace_id: &WorkspaceId,
+        user_id: &UserId,
+    ) -> PortResult<Option<lody_ports::WorkspaceUserProfile>> {
+        let Some(convex_backend) = &self.convex_backend else {
+            return Ok(None);
+        };
+        Self::run_sync(convex_backend.resolve_workspace_user_profile(workspace_id, user_id))
+    }
+
     fn verify_session_history_read(
         &self,
         workspace_id: &WorkspaceId,
@@ -1545,6 +1753,10 @@ impl ControlPlanePort for ControlBackendPortAdapter {
 
     fn has_authenticated_session(&self) -> Option<bool> {
         self.control.auth_and_access().has_local_auth_credential()
+    }
+
+    fn cached_authenticated_user_id(&self) -> Option<UserId> {
+        self.control.auth_and_access().cached_user_id()
     }
 
     fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
@@ -2008,6 +2220,20 @@ mod tests {
                         "token": "ghs_write_secret",
                         "tokenSource": "app"
                     })
+                }
+            }
+            "auth:getWorkspaceUserProfileForCliToken" => {
+                let uid = args.get("userId").and_then(Value::as_str).unwrap_or("");
+                if uid == "user_alice" {
+                    json!({
+                        "id": "user_alice",
+                        "name": "Alice",
+                        "email": "alice@example.com",
+                        "githubLogin": "alice-gh",
+                        "githubAccountId": "12345"
+                    })
+                } else {
+                    Value::Null
                 }
             }
             "deviceAuth:getWorkspaceBillingEntitlementForCliToken" => {
@@ -2855,5 +3081,80 @@ mod tests {
         assert!(sent[1]["args"].get("localProjectId").is_none());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolves_workspace_user_profile_and_returns_none_for_unknown_user() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let st = Arc::new(MockConvexState {
+            origin: origin.clone(),
+            expected_token: "cli_tok_profile".to_string(),
+        });
+        let app = Router::new()
+            .route("/.well-known/lody-configuration", get(mock_well_known))
+            .route("/api/query", post(mock_convex_rpc))
+            .with_state(st);
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let profile = discover_server_profile(&origin, BackendNetworkPolicy::default())
+            .await
+            .expect("discover profile");
+        let backend = Arc::new(
+            ConvexControlBackend::from_profile(profile, Some("cli_tok_profile".to_string()), clock)
+                .expect("construct backend"),
+        );
+        let found = backend
+            .resolve_workspace_user_profile(
+                &WorkspaceId("ws_1".to_string()),
+                &UserId("user_alice".to_string()),
+            )
+            .await
+            .unwrap()
+            .expect("alice profile");
+        assert_eq!(found.id, "user_alice");
+        assert_eq!(found.name.as_deref(), Some("Alice"));
+        assert_eq!(found.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(found.github_login.as_deref(), Some("alice-gh"));
+        assert_eq!(found.github_account_id.as_deref(), Some("12345"));
+
+        let missing = backend
+            .resolve_workspace_user_profile(
+                &WorkspaceId("ws_1".to_string()),
+                &UserId("user_missing".to_string()),
+            )
+            .await
+            .unwrap();
+        assert!(missing.is_none());
+
+        server.abort();
+    }
+
+    #[test]
+    fn cached_user_id_returns_stored_account_id_for_opaque_cli_token_without_network() {
+        let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+        let session = CloudSessionConfig {
+            auth_base_url: "http://127.0.0.1:1".to_string(),
+            convex_base_url: "http://127.0.0.1:1".to_string(),
+            api_base_url: "http://127.0.0.1:1".to_string(),
+            ws_enabled: false,
+            credentials: crate::cloud_config::CloudCredentials {
+                token: "opaque-non-jwt-cli-token".to_string(),
+                user_id: Some("user_stored_owner".to_string()),
+                machine_id: None,
+                machine_name: None,
+            },
+            network: BackendNetworkPolicy::default(),
+        };
+        let profile = build_cloud_env_server_profile(&session).unwrap();
+        let backend = Arc::new(ConvexControlBackend::new(profile, session, clock).unwrap());
+        let adapter = ControlBackendPortAdapter::new(backend);
+        assert_eq!(
+            adapter.control_plane().cached_authenticated_user_id(),
+            Some(UserId("user_stored_owner".to_string()))
+        );
     }
 }
