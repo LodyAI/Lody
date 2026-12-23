@@ -108,7 +108,7 @@ macro_rules! test_roost_port_base {
         }
         fn roost_read_sync_index(
             &self,
-            _: &WorkspaceId,
+            _: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             table: &str,
             key: &[u8],
@@ -117,7 +117,7 @@ macro_rules! test_roost_port_base {
         }
         fn roost_cas_sync_index(
             &self,
-            _: &WorkspaceId,
+            _: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             table: &str,
             key: &[u8],
@@ -246,11 +246,14 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
 
         fn roost_read_sync_index(
             &self,
-            workspace_id: &WorkspaceId,
+            workspace_id: lody_ports::RoostSyncScope<'_>,
             session_id: &str,
             index_name: &str,
             key: &[u8],
         ) -> PortResult<Option<Vec<u8>>> {
+            let lody_ports::RoostSyncScope::Plaintext(workspace_id) = workspace_id else {
+                return Err(PortError::capability_unavailable("plaintext fixture"));
+            };
             if workspace_id.0 != "ws_interop" {
                 return Err(PortError::capability_unavailable("encrypted workspace"));
             }
@@ -268,13 +271,16 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
 
         fn roost_cas_sync_index(
             &self,
-            workspace_id: &WorkspaceId,
+            workspace_id: lody_ports::RoostSyncScope<'_>,
             session_id: &str,
             index_name: &str,
             key: &[u8],
             expected: Option<&[u8]>,
             new_value: &[u8],
         ) -> PortResult<bool> {
+            let lody_ports::RoostSyncScope::Plaintext(workspace_id) = workspace_id else {
+                return Err(PortError::capability_unavailable("plaintext fixture"));
+            };
             if workspace_id.0 != "ws_interop" {
                 return Err(PortError::capability_unavailable("encrypted workspace"));
             }
@@ -310,11 +316,14 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
 
         fn roost_export_local_frames(
             &self,
-            workspace_id: &WorkspaceId,
+            workspace_id: lody_ports::RoostSyncScope<'_>,
             session_id: &str,
             after_cursor: u64,
             _max_bytes: usize,
         ) -> PortResult<RoostExportFramesBatch> {
+            let lody_ports::RoostSyncScope::Plaintext(workspace_id) = workspace_id else {
+                return Err(PortError::capability_unavailable("plaintext fixture"));
+            };
             if workspace_id.0 != "ws_interop" {
                 return Err(PortError::capability_unavailable("encrypted workspace"));
             }
@@ -343,10 +352,13 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
 
         fn roost_import_remote_frames(
             &self,
-            workspace_id: &WorkspaceId,
+            workspace_id: lody_ports::RoostSyncScope<'_>,
             _session_id: &str,
             frames: &[Vec<u8>],
         ) -> PortResult<RoostImportFramesOutcome> {
+            let lody_ports::RoostSyncScope::Plaintext(workspace_id) = workspace_id else {
+                return Err(PortError::capability_unavailable("plaintext fixture"));
+            };
             if workspace_id.0 != "ws_interop" {
                 return Err(PortError::capability_unavailable("encrypted workspace"));
             }
@@ -801,7 +813,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
             .collect();
         let inbound_off = sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_interop".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_interop".to_string())),
                 "sess-roost-1",
                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
                 &inbound_key,
@@ -889,7 +901,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     assert_eq!(
         sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_interop".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_interop".to_string())),
                 "sess-roost-1",
                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
                 &inbound_key,
@@ -932,7 +944,7 @@ async fn cloud_bridge_syncs_plaintext_roost_history_stream_with_catchup_dedup_41
     assert_eq!(
         sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_interop".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_interop".to_string())),
                 "sess-roost-1",
                 ROOST_OUTBOUND_CURSOR_INDEX_TABLE,
                 &outbound_key,
@@ -1039,7 +1051,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         test_roost_port_base!("ws_bound");
         fn roost_export_local_frames(
             &self,
-            _ws: &WorkspaceId,
+            _ws: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             after_cursor: u64,
             _max_bytes: usize,
@@ -1062,7 +1074,7 @@ async fn roost_transport_bounds_resident_sse_concurrent_joins_expires_idle_and_r
         }
         fn roost_import_remote_frames(
             &self,
-            _ws: &WorkspaceId,
+            _ws: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             frames: &[Vec<u8>],
         ) -> PortResult<RoostImportFramesOutcome> {
@@ -1421,7 +1433,7 @@ async fn roost_transport_enforces_hard_cap_64_defers_without_busy_retry_and_prom
         test_roost_port_base!("ws_hardcap");
         fn roost_import_remote_frames(
             &self,
-            _ws: &WorkspaceId,
+            _ws: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             frames: &[Vec<u8>],
         ) -> PortResult<RoostImportFramesOutcome> {
@@ -1801,7 +1813,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
         }
         fn roost_read_sync_index(
             &self,
-            _: &WorkspaceId,
+            _: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             table: &str,
             key: &[u8],
@@ -1810,7 +1822,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
         }
         fn roost_cas_sync_index(
             &self,
-            _: &WorkspaceId,
+            _: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             table: &str,
             key: &[u8],
@@ -1821,7 +1833,7 @@ async fn roost_cloud_bridge_ignores_stale_message_queue_watermark_and_bounds_70_
         }
         fn roost_import_remote_frames(
             &self,
-            _: &WorkspaceId,
+            _: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             frames: &[Vec<u8>],
         ) -> PortResult<RoostImportFramesOutcome> {
@@ -2311,7 +2323,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
         test_roost_port_base!("ws_hole");
         fn roost_import_remote_frames(
             &self,
-            _: &WorkspaceId,
+            _: lody_ports::RoostSyncScope<'_>,
             sid: &str,
             frames: &[Vec<u8>],
         ) -> PortResult<RoostImportFramesOutcome> {
@@ -2575,7 +2587,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     assert_eq!(
         sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_hole".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_hole".to_string())),
                 "s-hole-catchup",
                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
                 &key_catchup,
@@ -2622,7 +2634,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     assert_eq!(
         sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_hole".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_hole".to_string())),
                 "s-hole-stuck",
                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
                 &key_stuck,
@@ -2699,7 +2711,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     assert_eq!(
         sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_hole".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_hole".to_string())),
                 "s-hole-stuck",
                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
                 &key_stuck,
@@ -2746,7 +2758,7 @@ async fn roost_transport_repairs_catchup_and_sse_holes_with_bounded_retries_and_
     assert_eq!(
         sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_hole".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_hole".to_string())),
                 "s-hole-sse",
                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
                 &key_sse,
@@ -2785,7 +2797,7 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
         test_roost_port_base!("ws_live");
         fn roost_import_remote_frames(
             &self,
-            _: &WorkspaceId,
+            _: lody_ports::RoostSyncScope<'_>,
             _sid: &str,
             frames: &[Vec<u8>],
         ) -> PortResult<RoostImportFramesOutcome> {
@@ -3075,7 +3087,7 @@ async fn roost_transport_keeps_sse_alive_and_delivers_new_messages_after_hole_re
     assert_eq!(
         sync_port
             .roost_read_sync_index(
-                &WorkspaceId("ws_live".to_string()),
+                lody_ports::RoostSyncScope::Plaintext(&WorkspaceId("ws_live".to_string())),
                 "s-sse-live",
                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
                 &key_live,

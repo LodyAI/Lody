@@ -871,6 +871,14 @@ pub enum DataPlaneRoom {
     },
 }
 
+/// Selects the engine boundary for local frames. Encrypted frames are opened
+/// before import and must be sealed after export by the connected transport.
+#[derive(Debug, Clone, Copy)]
+pub enum RoostSyncScope<'a> {
+    Plaintext(&'a WorkspaceId),
+    Encrypted(&'a WorkspaceId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoostExportFramesBatch {
     pub frames: Vec<Vec<u8>>,
@@ -2012,7 +2020,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_read_sync_index(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _index_name: &str,
         _key: &[u8],
@@ -2022,7 +2030,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_cas_sync_index(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _index_name: &str,
         _key: &[u8],
@@ -2034,7 +2042,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_export_local_frames(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         after_cursor: u64,
         _max_bytes: usize,
@@ -2048,7 +2056,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_import_remote_frames(
         &self,
-        _workspace_id: &WorkspaceId,
+        _scope: RoostSyncScope<'_>,
         _session_id: &str,
         _frames: &[Vec<u8>],
     ) -> PortResult<RoostImportFramesOutcome> {

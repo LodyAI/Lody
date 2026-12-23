@@ -341,6 +341,7 @@ const LODY_PRESENCE_TTL_MS: i64 = 90_000;
 fn encrypted_machine_protocol_capabilities() -> Value {
     let mut caps = default_machine_protocol_capabilities();
     caps["e2eeSessionEditAndResend"] = json!(1);
+    caps["e2eeRoostStreams"] = json!(1);
     caps
 }
 
@@ -2477,23 +2478,17 @@ impl DataPlaneSyncPort for LoroEngineHub {
 
     fn roost_read_sync_index(
         &self,
-        workspace_id: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         session_id: &str,
         index_name: &str,
         key: &[u8],
     ) -> PortResult<Option<Vec<u8>>> {
-        crate::roost_transport::roost_read_sync_index(
-            self,
-            workspace_id,
-            session_id,
-            index_name,
-            key,
-        )
+        crate::roost_transport::roost_read_sync_index(self, scope, session_id, index_name, key)
     }
 
     fn roost_cas_sync_index(
         &self,
-        workspace_id: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         session_id: &str,
         index_name: &str,
         key: &[u8],
@@ -2501,26 +2496,20 @@ impl DataPlaneSyncPort for LoroEngineHub {
         new_value: &[u8],
     ) -> PortResult<bool> {
         crate::roost_transport::roost_cas_sync_index(
-            self,
-            workspace_id,
-            session_id,
-            index_name,
-            key,
-            expected,
-            new_value,
+            self, scope, session_id, index_name, key, expected, new_value,
         )
     }
 
     fn roost_export_local_frames(
         &self,
-        workspace_id: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         session_id: &str,
         after_cursor: u64,
         max_bytes: usize,
     ) -> PortResult<RoostExportFramesBatch> {
         crate::roost_transport::roost_export_local_frames(
             self,
-            workspace_id,
+            scope,
             session_id,
             after_cursor,
             max_bytes,
@@ -2529,11 +2518,11 @@ impl DataPlaneSyncPort for LoroEngineHub {
 
     fn roost_import_remote_frames(
         &self,
-        workspace_id: &WorkspaceId,
+        scope: lody_ports::RoostSyncScope<'_>,
         session_id: &str,
         frames: &[Vec<u8>],
     ) -> PortResult<RoostImportFramesOutcome> {
-        crate::roost_transport::roost_import_remote_frames(self, workspace_id, session_id, frames)
+        crate::roost_transport::roost_import_remote_frames(self, scope, session_id, frames)
     }
 
     fn inspect_ts_schedule_authorization(
