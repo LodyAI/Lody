@@ -1,5 +1,7 @@
 //! Modular ACP stdio session lifecycle, single-lock `ConnPhase` FSM, and `AcpSessionPort`.
 
+pub mod client_fs;
+pub mod elicitation;
 pub mod goal;
 pub mod handshake;
 pub mod process;
@@ -175,6 +177,14 @@ pub(crate) enum ConnEvent {
         tool_call_id: String,
         title: String,
         options: Vec<Value>,
+        meta: Option<Value>,
+    },
+    ElicitationRequested {
+        request_id: String,
+        raw_id: Value,
+        params: Value,
+        property_order: Vec<String>,
+        now_ms: u64,
     },
     ReplyPermission {
         request_id: String,
@@ -227,7 +237,10 @@ pub(crate) struct ConnState {
     pub pending_rpc: PendingRpcTable,
     pub steer_waiters: PendingSteerTable,
     pub pending_permissions: HashMap<String, Value>,
-    pub pending_elicitations: HashMap<String, Value>,
+    pub pending_elicitations: HashMap<String, (Value, elicitation::AskUserQuestionElicitation)>,
+    pub turn_saw_assistant_output: bool,
+    pub antigravity_verification_error: Option<&'static str>,
+    pub close_session_on_shutdown: bool,
     pub quirks: ProviderQuirks,
     pub router_obs: RouterObservationState,
     pub advertises_session_activity: bool,
@@ -238,6 +251,8 @@ pub(crate) struct ConnState {
     pub v2_child_session_ids: BTreeSet<String>,
     /// Latest `_meta.lody.turnId` seen on an active-session `session/update`.
     pub last_adapter_turn_id: Option<String>,
+    pub session_workdir: Option<std::path::PathBuf>,
+    pub prompt_skill_block: bool,
 }
 
 impl ConnState {
@@ -249,6 +264,9 @@ impl ConnState {
             steer_waiters: PendingSteerTable::default(),
             pending_permissions: HashMap::new(),
             pending_elicitations: HashMap::new(),
+            turn_saw_assistant_output: false,
+            antigravity_verification_error: None,
+            close_session_on_shutdown: false,
             quirks: ProviderQuirks::from_adapter_id(adapter_id),
             router_obs: RouterObservationState::default(),
             advertises_session_activity: false,
@@ -258,6 +276,8 @@ impl ConnState {
             mcp_http_bridges: HashMap::new(),
             v2_child_session_ids: BTreeSet::new(),
             last_adapter_turn_id: None,
+            session_workdir: None,
+            prompt_skill_block: false,
         }
     }
 
@@ -301,7 +321,7 @@ impl ConnState {
         for (_, raw_id) in self.pending_permissions.drain() {
             effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
         }
-        for (_, raw_id) in self.pending_elicitations.drain() {
+        for (_, (raw_id, _)) in self.pending_elicitations.drain() {
             effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
         }
     }
@@ -489,6 +509,8 @@ impl ConnState {
                             v2_prompt_accepted: false,
                         };
                         self.last_op_phase = AcpPhase::Prompt;
+                        self.turn_saw_assistant_output = false;
+                        self.antigravity_verification_error = None;
                         effects.push(ConnEffect::WriteJson(payload));
                         Ok(effects)
                     }
@@ -554,6 +576,7 @@ impl ConnState {
                 tool_call_id,
                 title,
                 options,
+                meta,
             } => {
                 match &self.phase {
                     ConnPhase::Cancelling { .. } | ConnPhase::Closing { .. } => {
@@ -567,6 +590,56 @@ impl ConnState {
                             tool_call_id,
                             title,
                             options,
+                            meta,
+                        }));
+                    }
+                }
+                Ok(effects)
+            }
+            ConnEvent::ElicitationRequested {
+                request_id,
+                raw_id,
+                params,
+                property_order,
+                now_ms,
+            } => {
+                match &self.phase {
+                    ConnPhase::Cancelling { .. } | ConnPhase::Closing { .. } => {
+                        effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
+                    }
+                    ConnPhase::Closed { .. } => {}
+                    _ => {
+                        let provider = self.quirks.provider_id();
+                        let Some(parsed) = elicitation::parse_ask_user_question_elicitation(
+                            &params,
+                            provider,
+                            &property_order,
+                        ) else {
+                            effects.push(ConnEffect::WriteJson(json!({
+                                "jsonrpc": "2.0",
+                                "id": raw_id,
+                                "result": { "action": "decline" },
+                            })));
+                            return Ok(effects);
+                        };
+                        let version = self.protocol_version().unwrap_or(AcpProtocolVersion::V1);
+                        let (tool_call_id, title, options, meta) =
+                            elicitation::build_bridged_permission_fields(
+                                &request_id,
+                                &params,
+                                &parsed,
+                                version,
+                                provider,
+                                now_ms,
+                            );
+                        self.pending_elicitations
+                            .insert(request_id.clone(), (raw_id, parsed));
+                        effects.push(ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                            request_id,
+                            tool_call_id,
+                            title,
+                            options,
+                            meta: Some(meta),
                         }));
                     }
                 }
@@ -582,6 +655,16 @@ impl ConnState {
                         "id": raw_id,
                         "result": { "outcome": outcome_json },
                     })));
+                } else if let Some((raw_id, elic)) = self.pending_elicitations.remove(&request_id) {
+                    let result = elicitation::build_ask_user_question_elicitation_response(
+                        &elic,
+                        &outcome_json,
+                    );
+                    effects.push(ConnEffect::WriteJson(json!({
+                        "jsonrpc": "2.0",
+                        "id": raw_id,
+                        "result": result,
+                    })));
                 }
                 Ok(effects)
             }
@@ -589,7 +672,7 @@ impl ConnState {
                 if let Some(raw_id) = self.pending_permissions.remove(&request_id) {
                     effects.push(ConnEffect::ReplyPermissionCancelled { raw_id });
                 }
-                if let Some(raw_id) = self.pending_elicitations.remove(&request_id) {
+                if let Some((raw_id, _)) = self.pending_elicitations.remove(&request_id) {
                     effects.push(ConnEffect::ReplyElicitationCancelled { raw_id });
                 }
                 Ok(effects)
@@ -671,6 +754,8 @@ impl ConnState {
                             session_id,
                         };
                         self.last_op_phase = AcpPhase::Running;
+                        self.turn_saw_assistant_output = false;
+                        self.antigravity_verification_error = None;
                         for ev in router::flush_quirks_turn_end(&mut self.quirks) {
                             effects.push(ConnEffect::EmitEvent(ev));
                         }
@@ -691,6 +776,9 @@ impl ConnState {
                                     && !matches!(failure, AcpFailure::AuthRequired { .. })
                                 {
                                     failure = AcpFailure::TurnCancelled;
+                                }
+                                if matches!(failure, AcpFailure::AuthRequired { .. }) {
+                                    self.close_session_on_shutdown = true;
                                 }
                                 let message = match &failure {
                                     AcpFailure::AgentRpc { message, .. } => message.clone(),
@@ -1027,6 +1115,75 @@ impl StdioAcpSession {
         allow_resume_fallback: bool,
         fork: Option<&AcpForkRequest>,
     ) -> Result<Self, AcpFailure> {
+        const CODEX_REFRESH_RETRY_DELAY: Duration = Duration::from_millis(750);
+        Self::spawn_with_policy_retry_delay(
+            spec,
+            sink,
+            handshake_timeout,
+            version_cache,
+            terminal_enabled_override,
+            allow_resume_fallback,
+            fork,
+            CODEX_REFRESH_RETRY_DELAY,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_policy_retry_delay(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+        terminal_enabled_override: Option<bool>,
+        allow_resume_fallback: bool,
+        fork: Option<&AcpForkRequest>,
+        retry_delay: Duration,
+    ) -> Result<Self, AcpFailure> {
+        let is_codex = spec.adapter_id == "codex"
+            || spec.adapter_id.starts_with("builtin:codex")
+            || spec.adapter_id.starts_with("registry:codex");
+        match Self::spawn_with_policy_once(
+            spec,
+            Arc::clone(&sink),
+            handshake_timeout,
+            version_cache,
+            terminal_enabled_override,
+            allow_resume_fallback,
+            fork,
+        ) {
+            Ok(session) => Ok(session),
+            Err(err) if is_codex && err.is_codex_refresh_contention() => {
+                lody_telemetry::tracing::warn!(
+                    adapter_id = %spec.adapter_id,
+                    retry_delay_ms = retry_delay.as_millis() as u64,
+                    "Retrying Codex session startup once after refresh contention"
+                );
+                if !retry_delay.is_zero() {
+                    std::thread::sleep(retry_delay);
+                }
+                Self::spawn_with_policy_once(
+                    spec,
+                    sink,
+                    handshake_timeout,
+                    version_cache,
+                    terminal_enabled_override,
+                    allow_resume_fallback,
+                    fork,
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn spawn_with_policy_once(
+        spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+        handshake_timeout: Duration,
+        version_cache: Option<&ProtocolVersionCache>,
+        terminal_enabled_override: Option<bool>,
+        allow_resume_fallback: bool,
+        fork: Option<&AcpForkRequest>,
+    ) -> Result<Self, AcpFailure> {
         let quirks = ProviderQuirks::from_adapter_id(&spec.adapter_id);
         let terminal_enabled =
             terminal_enabled_override.unwrap_or_else(|| quirks.default_terminal_enabled());
@@ -1037,7 +1194,9 @@ impl StdioAcpSession {
             &spec.env,
             &spec.adapter_id,
         )?;
-        let state = Arc::new(Mutex::new(ConnState::new(&spec.adapter_id)));
+        let mut conn_state = ConnState::new(&spec.adapter_id);
+        conn_state.session_workdir = Some(spec.cwd.clone());
+        let state = Arc::new(Mutex::new(conn_state));
         let terminal_manager = terminal_enabled
             .then(|| Arc::new(AcpTerminalManager::new(spec.cwd.clone(), spec.env.clone())));
         let rpc = RpcChannel::new_with_terminal(supervisor, state, sink, terminal_manager);
@@ -1063,6 +1222,7 @@ impl StdioAcpSession {
                     },
                     cache_tuple,
                 )?;
+                rpc.state.lock().prompt_skill_block = negotiated.prompt_skill_block;
                 let (sid, session_resp) = match fork {
                     Some(fork) => {
                         fork_session_over_channel(&rpc, spec, &negotiated, fork, handshake_timeout)?
@@ -1660,6 +1820,17 @@ impl AcpSessionPort for StdioAcpSession {
                 })
                 .collect()
         };
+        let prompt_items = {
+            let st = self.rpc.state.lock();
+            if st.protocol_version() == Some(AcpProtocolVersion::V2) && st.prompt_skill_block {
+                router::expand_leading_slash_skill_blocks(
+                    &prompt_items,
+                    &st.router_obs.available_commands,
+                )
+            } else {
+                prompt_items
+            }
+        };
         let mut params = serde_json::Map::new();
         params.insert("sessionId".to_string(), json!(self.acp_session_id));
         params.insert("prompt".to_string(), json!(prompt_items));
@@ -1731,10 +1902,15 @@ impl AcpSessionPort for StdioAcpSession {
         let reply = PermissionReply::try_from(decision).map_err(PortError::from)?;
         let outcome = match reply {
             PermissionReply::Cancelled => json!({ "outcome": "cancelled" }),
-            PermissionReply::Selected(option_id) => json!({
-                "outcome": "selected",
-                "optionId": option_id,
-            }),
+            PermissionReply::Selected(option_id) => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("outcome".to_string(), json!("selected"));
+                obj.insert("optionId".to_string(), json!(option_id));
+                if let Some(meta) = &decision.meta {
+                    obj.insert("_meta".to_string(), meta.clone());
+                }
+                Value::Object(obj)
+            }
         };
         self.rpc
             .apply_and_run(ConnEvent::ReplyPermission {
@@ -1808,6 +1984,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ask_user_question_elicitation_bridges_answer_cancel_and_decline() {
+        let mut st = ConnState::new("claude");
+        st.phase = ConnPhase::InTurn {
+            version: AcpProtocolVersion::V2,
+            session_id: "s-1".into(),
+            prompt_rpc_id: 1,
+            v2_prompt_accepted: true,
+        };
+        let params = json!({
+            "mode": "form",
+            "sessionId": "s-1",
+            "toolCallId": "tc-q",
+            "message": "Pick a branch",
+            "_meta": { "ai.lody/elicitation": { "version": 1 } },
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": {
+                        "type": "string",
+                        "title": "Branch",
+                        "description": "Target branch?",
+                        "oneOf": [
+                            { "const": "main", "title": "main" },
+                            { "const": "dev", "title": "dev" }
+                        ]
+                    }
+                }
+            }
+        });
+        let emitted = st
+            .apply(ConnEvent::ElicitationRequested {
+                request_id: "e1".into(),
+                raw_id: json!(90),
+                params: params.clone(),
+                property_order: Vec::new(),
+                now_ms: 1_000,
+            })
+            .unwrap();
+        assert!(matches!(
+            emitted.as_slice(),
+            [ConnEffect::EmitEvent(AcpInboundEvent::PermissionRequest {
+                request_id,
+                tool_call_id,
+                title,
+                options,
+                meta: Some(meta),
+            })] if request_id == "e1"
+                && tool_call_id == "tc-q"
+                && title == "Target branch?"
+                && options[0]["optionId"] == "answer"
+                && meta["ai.lody/elicitation"]["questions"][0]["id"] == "branch"
+        ));
+        let replied = st
+            .apply(ConnEvent::ReplyPermission {
+                request_id: "e1".into(),
+                outcome_json: json!({
+                    "outcome": "selected",
+                    "optionId": "answer",
+                    "_meta": {
+                        "lody": {
+                            "elicitation": {
+                                "version": 1,
+                                "answers": { "branch": "main" }
+                            }
+                        }
+                    }
+                }),
+            })
+            .unwrap();
+        assert!(matches!(
+            replied.as_slice(),
+            [ConnEffect::WriteJson(msg)]
+                if msg["id"] == 90
+                    && msg["result"]["action"] == "accept"
+                    && msg["result"]["content"]["branch"] == "main"
+        ));
+
+        // Url-mode elicitation is declined immediately.
+        let declined = st
+            .apply(ConnEvent::ElicitationRequested {
+                request_id: "e2".into(),
+                raw_id: json!(91),
+                params: json!({ "mode": "url", "url": "https://example.com" }),
+                property_order: Vec::new(),
+                now_ms: 1_000,
+            })
+            .unwrap();
+        assert!(matches!(
+            declined.as_slice(),
+            [ConnEffect::WriteJson(msg)] if msg["id"] == 91 && msg["result"]["action"] == "decline"
+        ));
+
+        // Pending elicitation is cancelled when the turn is cancelled.
+        drop(
+            st.apply(ConnEvent::ElicitationRequested {
+                request_id: "e3".into(),
+                raw_id: json!(92),
+                params,
+                property_order: Vec::new(),
+                now_ms: 1_000,
+            })
+            .unwrap(),
+        );
+        let cancelled = st.apply(ConnEvent::CancelTurn).unwrap();
+        assert!(cancelled.iter().any(|e| matches!(
+            e,
+            ConnEffect::ReplyElicitationCancelled { raw_id } if raw_id == &json!(92)
+        )));
+    }
+
+    #[test]
     fn one_permission_prompt_can_be_rejected_immediately_and_replied_to_only_once() {
         let mut st = ConnState::new("custom:test");
         let options = vec![
@@ -1821,6 +2108,7 @@ mod tests {
                 tool_call_id: "tc".into(),
                 title: "Approve".into(),
                 options: options.clone(),
+                meta: None,
             })
             .unwrap();
         assert!(
@@ -1899,6 +2187,7 @@ mod tests {
                 tool_call_id: "tc-0".to_string(),
                 title: "Approve".to_string(),
                 options: vec![],
+                meta: None,
             })
             .unwrap();
         assert!(matches!(without_options.as_slice(), [
@@ -1924,6 +2213,7 @@ mod tests {
                 tool_call_id: "tc-1".to_string(),
                 title: "Approve".to_string(),
                 options: options.clone(),
+                meta: None,
             })
             .unwrap();
         assert!(matches!(
@@ -1955,6 +2245,7 @@ mod tests {
                 tool_call_id: "tc-2".to_string(),
                 title: "Late".to_string(),
                 options: vec![],
+                meta: None,
             })
             .unwrap();
         assert!(st.pending_permissions.is_empty());
@@ -2546,5 +2837,69 @@ rl.on("line", (line) => {
                 .message()
                 .contains("does not offer a reasoning effort option")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_refresh_contention_retries_once_in_fresh_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let counter = dir.path().join("attempts.txt");
+        let script_path = dir.path().join("fake-codex-refresh.js");
+        let script = format!(
+            r#"const fs = require('fs');
+const readline = require('readline');
+const counterPath = {};
+const count = fs.existsSync(counterPath) ? parseInt(fs.readFileSync(counterPath, 'utf8'), 10) + 1 : 1;
+fs.writeFileSync(counterPath, String(count));
+const rl = readline.createInterface({{ input: process.stdin }});
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
+rl.on('line', (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {{
+    send({{ jsonrpc: '2.0', id: msg.id, result: {{ protocolVersion: 1, agentCapabilities: {{}} }} }});
+  }} else if (msg.method === 'session/new') {{
+    if (count === 1) {{
+      send({{ jsonrpc: '2.0', id: msg.id, error: {{ code: -32000, message: 'token refresh contention', data: {{ kind: 'codex_refresh_contention' }} }} }});
+    }} else {{
+      send({{ jsonrpc: '2.0', id: msg.id, result: {{ sessionId: 'codex-recovered' }} }});
+    }}
+  }}
+}});
+"#,
+            serde_json::to_string(&counter.to_string_lossy().to_string()).expect("json")
+        );
+        std::fs::write(&script_path, script).expect("write script");
+
+        struct NoopSink;
+        impl AcpEventSink for NoopSink {
+            fn on_acp_event(&self, _: AcpInboundEvent) {}
+        }
+        let session = StdioAcpSession::spawn_with_policy_retry_delay(
+            &AcpSpawnSpec {
+                adapter_id: "builtin:codex:cfg-1".to_string(),
+                command: std::path::PathBuf::from("node"),
+                args: vec![script_path.to_string_lossy().to_string()],
+                cwd: dir.path().to_path_buf(),
+                env: std::collections::BTreeMap::new(),
+                mcp_mounts: Vec::new(),
+                resume_session_id: None,
+                session_config: None,
+            },
+            Arc::new(NoopSink),
+            Duration::from_secs(10),
+            None,
+            None,
+            true,
+            None,
+            Duration::ZERO,
+        )
+        .expect("second attempt after codex_refresh_contention must succeed");
+        assert_eq!(session.acp_session_id(), "codex-recovered");
+        assert_eq!(
+            std::fs::read_to_string(&counter).expect("read counter"),
+            "2"
+        );
+        drop(session.terminate());
     }
 }

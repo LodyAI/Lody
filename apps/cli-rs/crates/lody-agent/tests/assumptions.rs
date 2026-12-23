@@ -1110,6 +1110,7 @@ rl.on("line", (line) => {
             selected_option_id: None,
             cancelled: false,
             notes: None,
+            meta: None,
         })
         .expect_err("Bug B regression: missing selected_option_id must return InvalidInput");
     assert_eq!(bad_perm.kind, PortErrorKind::InvalidInput);

@@ -6,6 +6,9 @@ mod attachments_ipc;
 mod cloud_diagnostics_ipc;
 mod code_collab_ipc;
 mod controls_ipc;
+pub mod daemon_autostart;
+#[cfg(test)]
+mod daemon_autostart_tests;
 mod daemon_lifecycle;
 pub mod data_plane;
 mod e2ee_pairing_ipc;
@@ -157,6 +160,8 @@ enum CliCommand {
         #[command(subcommand)]
         action: Option<DaemonSubcommand>,
     },
+    #[command(name = "daemon-runner", hide = true)]
+    DaemonRunner,
     Machine {
         #[command(subcommand)]
         action: MachineSubcommand,
@@ -203,6 +208,39 @@ enum DaemonSubcommand {
         #[arg(long)]
         json: bool,
     },
+    Autostart {
+        #[command(subcommand)]
+        action: DaemonAutostartSubcommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DaemonAutostartSubcommand {
+    Install {
+        #[arg(long = "service-path")]
+        service_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Uninstall {
+        #[arg(long = "service-path")]
+        service_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    Status {
+        #[arg(long = "service-path")]
+        service_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonAutostartAction {
+    Install,
+    Uninstall,
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -350,6 +388,11 @@ pub enum DispatchPlan {
     },
     RunDaemonRunner,
     StopDaemon,
+    DaemonAutostart {
+        action: DaemonAutostartAction,
+        service_path: Option<PathBuf>,
+        json: bool,
+    },
     Login {
         server: Option<String>,
         auth: Option<AuthCredentialSource>,
@@ -502,6 +545,7 @@ fn parse_cli_args_with_offer_env(
             json,
         }),
         Some(CliCommand::Logout { json }) => Ok(DispatchPlan::Logout { json }),
+        Some(CliCommand::DaemonRunner) => Ok(DispatchPlan::RunDaemonRunner),
         Some(CliCommand::Daemon { action }) => match action {
             Some(DaemonSubcommand::Start {
                 skip_auth_check,
@@ -531,6 +575,29 @@ fn parse_cli_args_with_offer_env(
             } else {
                 OneShotAction::Status
             })),
+            Some(DaemonSubcommand::Autostart { action }) => match action {
+                DaemonAutostartSubcommand::Install { service_path, json } => {
+                    Ok(DispatchPlan::DaemonAutostart {
+                        action: DaemonAutostartAction::Install,
+                        service_path,
+                        json,
+                    })
+                }
+                DaemonAutostartSubcommand::Uninstall { service_path, json } => {
+                    Ok(DispatchPlan::DaemonAutostart {
+                        action: DaemonAutostartAction::Uninstall,
+                        service_path,
+                        json,
+                    })
+                }
+                DaemonAutostartSubcommand::Status { service_path, json } => {
+                    Ok(DispatchPlan::DaemonAutostart {
+                        action: DaemonAutostartAction::Status,
+                        service_path,
+                        json,
+                    })
+                }
+            },
             None => Ok(DispatchPlan::OneShot(OneShotAction::Status)),
         },
         Some(CliCommand::Pair(args)) => Ok(DispatchPlan::OneShot(OneShotAction::Pair(args))),

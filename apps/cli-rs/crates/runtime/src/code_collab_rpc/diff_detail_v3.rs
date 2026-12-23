@@ -1079,11 +1079,11 @@ impl DetailBuildContext<'_> {
                     };
                     let mut special = None;
                     let res = self.reconstruct_coalesced(key, || {
-                        match self.files.read_v3_git_blob_verified(
-                            &self.resolved.root,
-                            &candidate.old_oid,
-                            CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-                        ) {
+                        match self
+                            .resolved
+                            .diff_root()
+                            .read_v3_blob(self.files, &candidate.old_oid)
+                        {
                             Ok(CodeCollabV3VerifiedFileRead::Bytes { bytes, .. }) => Ok(bytes),
                             Ok(CodeCollabV3VerifiedFileRead::Missing) => {
                                 special = Some(SideEval::Missing);
@@ -2877,11 +2877,7 @@ fn load_verified_handle_range(
         DiffHandleSource::PatchBytes(arc) => Arc::clone(arc),
         DiffHandleSource::GitBlob { oid } => {
             match ctx.reconstruct_coalesced(key, || {
-                match ctx.files.read_v3_git_blob_verified(
-                    &ctx.resolved.root,
-                    oid,
-                    CODE_COLLAB_DIFF_MAX_RAW_BYTES,
-                ) {
+                match ctx.resolved.diff_root().read_v3_blob(ctx.files, oid) {
                     Ok(CodeCollabV3VerifiedFileRead::Bytes { bytes, .. }) => Ok(bytes),
                     Ok(CodeCollabV3VerifiedFileRead::Stale) => Err(CodeCollabV3ErrorCode::Stale),
                     _ => Err(CodeCollabV3ErrorCode::Unavailable),

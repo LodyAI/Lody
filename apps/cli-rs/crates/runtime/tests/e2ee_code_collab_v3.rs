@@ -285,14 +285,37 @@ fn build_sharing_reply(
     previous_digest: Option<String>,
     sessions: Vec<MachineSharingSessionGrant>,
 ) -> (MachineSharingReadHeadReply, String) {
+    build_project_sharing_reply(
+        owner,
+        scope,
+        epoch,
+        epoch_key,
+        revision,
+        previous_digest,
+        &[],
+        sessions,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "mirrors the signed policy body")]
+fn build_project_sharing_reply(
+    owner: &TestDeviceKeys,
+    scope: &MachineSharingScope,
+    epoch: u32,
+    epoch_key: &[u8; 32],
+    revision: u64,
+    previous_digest: Option<String>,
+    projects: &[&str],
+    sessions: Vec<MachineSharingSessionGrant>,
+) -> (MachineSharingReadHeadReply, String) {
     let profile = ProtocolProfile::lody_v1();
     let req_id = hex::encode([revision as u8; 16]);
     let body = MachineSharingPolicyBody {
         scope: scope.clone(),
         revision,
         previous_digest: previous_digest.clone(),
-        shared_with_team: false,
-        projects: vec![],
+        shared_with_team: !projects.is_empty(),
+        projects: projects.iter().map(|id| (*id).to_string()).collect(),
         signer: hex::encode(owner.device_id),
         issued_at: 1_700_000_000_000 + revision,
         request_id: req_id.clone(),
@@ -1510,4 +1533,79 @@ fn publish_e2ee_v3_context_requires_encrypted_workspace_and_survives_registratio
         .publish_e2ee_code_collab_v3_context(&plain_ws, &h.machine_id, &snap, true)
         .expect_err("plain workspace must refuse E2EE v3 context publication");
     assert_eq!(err.kind, PortErrorKind::Forbidden);
+}
+
+/// A group holds several projects; sharing one of them must not open the others.
+#[tokio::test]
+async fn project_group_session_needs_every_project_shared() {
+    let h = TestHarness::new();
+    let snap = h.runtime.e2ee_code_collab_v3_context_snapshot();
+    let session = "sess-group";
+    let member = |order: u32, dir: &str, project: &str| {
+        json!({
+            "o": order,
+            "src": { "kind": "local", "machineId": h.machine_id, "localProjectId": project },
+            "placement": { "kind": "root", "dir": dir },
+            "path": dir,
+            "base": "main",
+        })
+    };
+    let mut meta = meta_fields(&h.machine_id, "local-project-shared", true);
+    meta.insert(
+        "projectRun".to_string(),
+        json!({
+            "id": "7d3f1c2a-0000-4000-8000-000000000001",
+            "name": "Shop",
+            "root": "project-shop-7d3f1c2a-0000-4000-8000-000000000001",
+            "members": {
+                "web": member(0, "web", "local-project-shared"),
+                "api": member(1, "api", "local-project-private"),
+            },
+        }),
+    );
+    h.hub
+        .create_loro_session_meta(&h.ws, session, &meta)
+        .unwrap();
+    let request = json!({
+        "sessionId": session,
+        "rootId": "main",
+        "hostInstance": snap.host_instance,
+        "capabilityGeneration": 1,
+        "source": { "kind": "current" },
+    });
+
+    let mut previous = h.initial_sharing_digest.clone();
+    for (revision, projects, allowed) in [
+        (2, &["local-project-shared"][..], false),
+        (
+            3,
+            &["local-project-private", "local-project-shared"][..],
+            true,
+        ),
+    ] {
+        let (reply, digest) = build_project_sharing_reply(
+            &h.owner,
+            &h.scope,
+            0,
+            &h.epoch_key,
+            revision,
+            Some(previous),
+            projects,
+            vec![],
+        );
+        previous = digest;
+        h.trust.set_machine_sharing_head(&h.scope, reply).unwrap();
+        h.clock
+            .advance_ms(lody_core::MACHINE_SHARING_FRESHNESS_TTL_MS + 1);
+        let answer = h
+            .call_feature(&h.member, "code-collab/v3-diff", request.clone())
+            .await;
+        if allowed {
+            answer.expect("every project of the group is shared");
+        } else {
+            let denied = answer.expect_err("a private project keeps the group closed");
+            assert_eq!(denied.kind, PortErrorKind::Forbidden);
+            assert!(denied.message().contains("ProjectNotShared"), "{denied:?}");
+        }
+    }
 }

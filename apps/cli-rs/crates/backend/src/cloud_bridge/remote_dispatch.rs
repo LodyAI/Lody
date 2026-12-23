@@ -98,6 +98,41 @@ fn read_machine_presence_from_states(
     RemoteMachinePresence::Offline
 }
 
+fn has_fresh_desktop_foreground_presence(
+    map: &std::collections::BTreeMap<String, WorkspacePresenceState>,
+    user_id: &str,
+    now_ms: i128,
+) -> bool {
+    for state in map.values() {
+        if !state.synced {
+            continue;
+        }
+        for val in state.store.get_all_states().values() {
+            let LoroValue::Map(fields) = val else {
+                continue;
+            };
+            let is_desktop = matches!(
+                fields.get("kind"),
+                Some(LoroValue::String(k)) if k.as_str() == "desktop-foreground"
+            );
+            let matches_user = matches!(
+                fields.get("userId"),
+                Some(LoroValue::String(uid)) if uid.as_str() == user_id
+            );
+            if !is_desktop || !matches_user {
+                continue;
+            }
+            let Some(updated_at) = fields.get("updatedAt").and_then(loro_value_as_i128) else {
+                continue;
+            };
+            if now_ms - updated_at < LODY_PRESENCE_TTL_MS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl CloudCoordinator {
     pub(super) fn handle_presence_sse_event(&self, workspace_id: &str, ev: &SseEvent) {
         let mut map = self.presence_states.lock();
@@ -129,6 +164,12 @@ impl CloudCoordinator {
             machine_id,
             now_ms,
         )
+    }
+
+    pub(super) fn is_recipient_desktop_open(&self, user_id: &str) -> bool {
+        let now_ms = i128::from(self.ctx.clock.now_epoch_ms().as_u64());
+        let map = self.presence_states.lock();
+        has_fresh_desktop_foreground_presence(&map, user_id, now_ms)
     }
 
     pub(super) async fn wait_for_workspace_link(
@@ -485,6 +526,10 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
     fn machine_presence(&self, workspace_id: &str, machine_id: &str) -> RemoteMachinePresence {
         self.coordinator
             .read_machine_presence(workspace_id, machine_id)
+    }
+
+    fn is_recipient_desktop_open(&self, user_id: &str) -> bool {
+        self.coordinator.is_recipient_desktop_open(user_id)
     }
 
     fn proxy_remote_machine_rpc(

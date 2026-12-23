@@ -1884,12 +1884,12 @@ mod tests {
         src_hub
             .ensure_room(&ws, &src_room, BTreeMap::new())
             .expect("ensure src stream");
-        let seed = src_hub.roost_writer_seed_b64().to_string();
+        let owner_b64 = src_hub.roost_owner_b64().to_string();
         let RpcResult::RoostTurn { turn_id_hex, .. } = src_hub
             .execute(ClientRequest::RoostCreateTurn {
                 namespace: ws.0.clone(),
                 room: src_room.clone(),
-                writer_seed_b64: seed.clone(),
+                owner_b64: owner_b64.clone(),
                 create_key_b64: None,
                 content: crate::hub::value_to_wire(&json!({
                     "rawEntry": {
@@ -1912,7 +1912,7 @@ mod tests {
                     .execute(ClientRequest::RoostEditTurn {
                         namespace: ws.0.clone(),
                         room: src_room.clone(),
-                        writer_seed_b64: seed.clone(),
+                        owner_b64: owner_b64.clone(),
                         turn_id_hex: turn_id_hex.clone(),
                         expected_next_seq: seq,
                         ops: vec![loro_repo_engine::RoostWriteOp::Set {
@@ -1970,7 +1970,7 @@ mod tests {
             hub.execute(ClientRequest::RoostCreateTurn {
                 namespace: ws.0.clone(),
                 room: corrupt_room,
-                writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                owner_b64: hub.roost_owner_b64().to_string(),
                 create_key_b64: None,
                 content: crate::hub::value_to_wire(&json!({ "rawEntry": "not-an-object" }))
                     .expect("wire"),
@@ -1985,7 +1985,7 @@ mod tests {
             hub.execute(ClientRequest::RoostCreateTurn {
                 namespace: ws.0.clone(),
                 room: env_room,
-                writer_seed_b64: hub.roost_writer_seed_b64().to_string(),
+                owner_b64: hub.roost_owner_b64().to_string(),
                 create_key_b64: None,
                 content: crate::hub::value_to_wire(&json!({
                     "lodyHistory": { "version": "1", "kind": "message", "businessId": "u1" },

@@ -6,7 +6,7 @@ use crate::loro_prompt_blocks::{
 };
 use crate::session_history_sink::{
     LoroHistorySink, PendingPermMeta, SessionHistorySink, ToolCallDetailInput,
-    apply_turn_config_options, execute_native_completion_sink, map_native_activity,
+    execute_native_completion_sink, map_native_activity,
 };
 use lody_app::McpHttpEndpointConfig;
 use lody_kernel::{
@@ -43,7 +43,8 @@ pub(crate) enum TaggedAcpEvent {
 impl TaggedAcpEvent {
     fn new(generation: Generation, event: AcpInboundEvent) -> Self {
         match event {
-            AcpInboundEvent::MessageChunk { text } => Self::Message(generation, text),
+            AcpInboundEvent::MessageChunk { text }
+            | AcpInboundEvent::PhasedMessageChunk { text, .. } => Self::Message(generation, text),
             AcpInboundEvent::ThoughtChunk { text } => Self::Thought(generation, text),
             other => Self::Other(generation, Box::new(other)),
         }
@@ -67,6 +68,7 @@ pub(crate) struct WarmLoroAgent {
     pub active_generation: Arc<AtomicU64>,
     pub events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<TaggedAcpEvent>>>,
     pub exited: Arc<AtomicBool>,
+    pub is_builtin_grok: bool,
 }
 
 pub(crate) struct IdlePumpHandle {
@@ -101,6 +103,13 @@ impl Drop for InFlightTurnGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingNativeCompletion {
+    pub turn_id: String,
+    pub assistant_id: String,
+    pub outcome: lody_kernel::TurnOutcome,
+}
+
 pub(crate) struct SessionSlot {
     pub state: SessionState,
     pub warm: Option<WarmLoroAgent>,
@@ -120,8 +129,11 @@ pub(crate) struct SessionSlot {
     pub drain_active_tx: watch::Sender<bool>,
     pub cancel_waiters: Vec<oneshot::Sender<()>>,
     pub pending_perm_meta: BTreeMap<String, PendingPermMeta>,
+    pub was_grok_always_approve: bool,
+    pub pending_native_completion: Option<PendingNativeCompletion>,
     pub native_watch_tx: watch::Sender<(NativeSessionActivity, bool)>,
     pub turn_generation_active: Option<Generation>,
+    pub last_acp_failure: Option<lody_ports::AcpFailure>,
     pub active_assistant_id: Option<String>,
     pub in_flight_turn_id: Option<String>,
     pub pre_submit_canceled_turn_id: Option<String>,
@@ -135,6 +147,8 @@ pub(crate) struct SessionSlot {
     pub turn_input_configs: BTreeMap<String, Value>,
     pub tonbo_hold: Option<Arc<crate::tonbo_hold::TonboHoldManager>>,
     pub active_work_hold_id: Option<String>,
+    pub last_activity_ms: Option<u64>,
+    pub image_gen_active_calls: std::collections::BTreeSet<String>,
 }
 
 impl SessionSlot {
@@ -167,8 +181,11 @@ impl SessionSlot {
             drain_active_tx,
             cancel_waiters: Vec::new(),
             pending_perm_meta: BTreeMap::new(),
+            was_grok_always_approve: false,
+            pending_native_completion: None,
             native_watch_tx,
             turn_generation_active: None,
+            last_acp_failure: None,
             active_assistant_id: None,
             in_flight_turn_id: None,
             pre_submit_canceled_turn_id: None,
@@ -181,6 +198,8 @@ impl SessionSlot {
             turn_input_configs: BTreeMap::new(),
             tonbo_hold: None,
             active_work_hold_id: None,
+            last_activity_ms: None,
+            image_gen_active_calls: std::collections::BTreeSet::new(),
         }
     }
 
@@ -517,6 +536,7 @@ pub(crate) async fn forward_loro_permission_reply(
     selected_option_id: Option<String>,
     cancelled: bool,
     notes: Option<String>,
+    meta: Option<Value>,
     now_ms: u64,
 ) -> bool {
     // A history reply is already durable. Replacing it would erase client metadata.
@@ -542,6 +562,7 @@ pub(crate) async fn forward_loro_permission_reply(
         selected_option_id: selected_option_id.clone(),
         cancelled,
         notes,
+        meta,
     };
     let ok = matches!(
         tokio::task::spawn_blocking(move || p_owned.reply_permission(&dec)).await,
@@ -556,6 +577,79 @@ pub(crate) async fn forward_loro_permission_reply(
         });
     }
     ok
+}
+
+fn is_grok_always_approve_enabled(config_options: &[Value]) -> bool {
+    config_options.iter().any(|opt| {
+        opt.get("id").and_then(Value::as_str) == Some("permission_mode")
+            && opt.get("type").and_then(Value::as_str) == Some("select")
+            && opt.get("currentValue").and_then(Value::as_str) == Some("always-approve")
+    })
+}
+
+pub(crate) struct AutoApprovedPermission {
+    pub request_id: String,
+    pub perm_meta: PendingPermMeta,
+    pub selected_option_id: Option<String>,
+    pub cancelled: bool,
+}
+
+/// Collects and removes queued permissions that must auto-resolve when Grok transitions
+/// `permission_mode` into `always-approve`. The caller in `loro_session_runner.rs` drives
+/// `kernel::session::step()` (preserving I-5) and forwards replies via `forward_loro_permission_reply`.
+pub(crate) fn collect_grok_always_approve_permissions(
+    slot: &Arc<Mutex<SessionSlot>>,
+    config_options: &Value,
+) -> (Vec<AutoApprovedPermission>, Option<Arc<dyn AcpSessionPort>>) {
+    let Some(opts) = config_options.as_array() else {
+        return (Vec::new(), None);
+    };
+    let mut guard = slot.lock();
+    let is_grok = guard.warm.as_ref().is_some_and(|w| w.is_builtin_grok);
+    if !is_grok {
+        guard.was_grok_always_approve = false;
+        return (Vec::new(), None);
+    }
+    let now_always = is_grok_always_approve_enabled(opts);
+    let entered = now_always && !guard.was_grok_always_approve;
+    // Unrelated config updates must not drain requests queued while already in always-approve.
+    guard.was_grok_always_approve = now_always;
+    if !entered {
+        return (Vec::new(), None);
+    }
+    let keys: Vec<String> = guard.pending_perm_meta.keys().cloned().collect();
+    let mut items = Vec::new();
+    for request_id in keys {
+        let Some(perm_meta) = guard.pending_perm_meta.get(&request_id).cloned() else {
+            continue;
+        };
+        let req = serde_json::json!({ "options": perm_meta.options });
+        let Some(outcome) = lody_agent::quirks::grok::auto_permission_outcome(opts, &req, true)
+        else {
+            continue;
+        };
+        let (selected_option_id, cancelled) =
+            if outcome.get("outcome").and_then(Value::as_str) == Some("selected") {
+                (
+                    outcome
+                        .get("optionId")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    false,
+                )
+            } else {
+                (None, true)
+            };
+        guard.pending_perm_meta.remove(&request_id);
+        items.push(AutoApprovedPermission {
+            request_id,
+            perm_meta,
+            selected_option_id,
+            cancelled,
+        });
+    }
+    let port = guard.warm.as_ref().map(|w| Arc::clone(&w.port));
+    (items, port)
 }
 
 pub(crate) enum DispatchPromptOutcome {
@@ -623,22 +717,42 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
     {
         Ok(mut prompt_blocks) => {
             prepend_agent_switch_replay_block(&mut prompt_blocks, replay_prompt_text);
-            if let Err(err) = apply_turn_config_options(&port, turn).await {
-                Err(err)
-            } else {
-                let port_send = Arc::clone(&port);
-                let goal_control_owned = goal_control.cloned();
-                tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
-                    Some(control) => crate::session_goal::send_goal_prompt_to_port(
-                        &port_send,
-                        control,
-                        &prompt_blocks,
-                    ),
-                    None => port_send.send_prompt_blocks(&prompt_blocks),
-                })
+            if meta.acp_session_id.is_none()
+                && meta.parent_session_id.is_none()
+                && goal_control.is_none()
+                && let Ok(Some(run)) = crate::project_group::read_project_run(
+                    &sink.data_plane,
+                    workspace_id,
+                    session_id,
+                )
                 .await
-                .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
+            {
+                prompt_blocks.push(lody_ports::AcpPromptBlock::Text {
+                    text: run.prompt_context(),
+                });
             }
+            let rejected =
+                crate::turn_robustness::apply_turn_config_options_with_warnings(&port, turn).await;
+            if !rejected.is_empty() {
+                crate::turn_robustness::record_config_warning_notice(
+                    sink,
+                    &turn.turn_id,
+                    &rejected,
+                )
+                .await;
+            }
+            let port_send = Arc::clone(&port);
+            let goal_control_owned = goal_control.cloned();
+            tokio::task::spawn_blocking(move || match goal_control_owned.as_ref() {
+                Some(control) => crate::session_goal::send_goal_prompt_to_port(
+                    &port_send,
+                    control,
+                    &prompt_blocks,
+                ),
+                None => port_send.send_prompt_blocks(&prompt_blocks),
+            })
+            .await
+            .unwrap_or_else(|e| Err(PortError::new(PortErrorKind::Internal, format!("{e}"))))
         }
         Err(err) => Err(err),
     };
@@ -647,7 +761,8 @@ pub(crate) async fn dispatch_loro_prompt_to_port(
         return DispatchPromptOutcome::Started;
     };
     let (can_retry, already_cancelling) = {
-        let guard = slot.lock();
+        let mut guard = slot.lock();
+        guard.last_acp_failure = err.acp_failure().cloned();
         let retry = matches!(
             &guard.state.phase,
             SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
@@ -698,6 +813,7 @@ pub(crate) enum RunningAcpEventStep {
         tool_call_id: String,
         title: String,
         options: Vec<Value>,
+        meta: Option<Value>,
     },
     Events {
         flush_text: bool,
@@ -720,7 +836,8 @@ pub(crate) fn translate_running_acp_event(
     let mut flush_thought = false;
     let mut events = Vec::new();
     match ev {
-        AcpInboundEvent::MessageChunk { text } => {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => {
             flush_thought = true;
             events.push(KernelEvent::AgentOutputChunk {
                 generation,
@@ -793,12 +910,14 @@ pub(crate) fn translate_running_acp_event(
             tool_call_id,
             title,
             options,
+            meta,
         } => {
             return RunningAcpEventStep::Permission {
                 request_id,
                 tool_call_id,
                 title,
                 options,
+                meta,
             };
         }
         AcpInboundEvent::SessionActivity { activity } => {
@@ -821,7 +940,13 @@ pub(crate) fn translate_running_acp_event(
         }
         AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
-        | AcpInboundEvent::SubagentEvent { .. } => {}
+        | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. } => {}
         AcpInboundEvent::PromptFinished { stop_reason } => {
             flush_text = true;
             flush_thought = true;
@@ -839,7 +964,8 @@ pub(crate) fn translate_running_acp_event(
             flush_text = true;
             flush_thought = true;
             let (can_retry, already_cancelling) = {
-                let guard = slot.lock();
+                let mut guard = slot.lock();
+                guard.last_acp_failure = failure.clone();
                 let retry = matches!(
                     &guard.state.phase,
                     SessionPhase::Running(r) if r.can_retry_stale_acp_before_events(workspace_encrypted)
@@ -926,6 +1052,10 @@ pub(crate) fn is_turn_scoped_acp_event(event: &AcpInboundEvent) -> bool {
     matches!(
         event,
         AcpInboundEvent::MessageChunk { .. }
+            | AcpInboundEvent::PhasedMessageChunk { .. }
+            | AcpInboundEvent::InlineImageChunk { .. }
+            | AcpInboundEvent::ImageGenerationBegin { .. }
+            | AcpInboundEvent::ImageGenerationEnd { .. }
             | AcpInboundEvent::ThoughtChunk { .. }
             | AcpInboundEvent::ToolStatus { .. }
             | AcpInboundEvent::ToolCallDetail { .. }
@@ -1290,7 +1420,8 @@ pub(crate) fn map_idle_acp_event_to_kernel(
                 exit_code,
             })
         }
-        AcpInboundEvent::MessageChunk { text } => Some(KernelEvent::AgentOutputChunk {
+        AcpInboundEvent::MessageChunk { text }
+        | AcpInboundEvent::PhasedMessageChunk { text, .. } => Some(KernelEvent::AgentOutputChunk {
             generation,
             text,
             observed_at_ms: now_ms,
@@ -1334,7 +1465,13 @@ pub(crate) fn map_idle_acp_event_to_kernel(
         | AcpInboundEvent::PermissionRequest { .. }
         | AcpInboundEvent::GoalUpdated { .. }
         | AcpInboundEvent::SessionTitleUpdated { .. }
+        | AcpInboundEvent::RateLimitsUpdated { .. }
         | AcpInboundEvent::SubagentEvent { .. }
+        | AcpInboundEvent::ContextWindowUsageUpdated { .. }
+        | AcpInboundEvent::SessionUsageUpdated { .. }
+        | AcpInboundEvent::ImageGenerationBegin { .. }
+        | AcpInboundEvent::ImageGenerationEnd { .. }
+        | AcpInboundEvent::InlineImageChunk { .. }
         | AcpInboundEvent::PromptFinished { .. }
         | AcpInboundEvent::PromptFailed { .. } => None,
     }
@@ -1344,7 +1481,7 @@ pub(crate) fn map_idle_acp_event_to_kernel(
 pub(crate) async fn launch_loro_acp_session_port_with_policy(
     deps: Arc<DaemonDependencies>,
     cfg_owned: AgentConfigRecord,
-    managed_profile: Option<crate::managed_profile::ResolvedAgentProfile>,
+    managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
     cwd_owned: PathBuf,
     mcp_mounts: Vec<McpServerMount>,
     resume_owned: Option<String>,
@@ -1421,6 +1558,7 @@ pub(crate) async fn cancel_pending_permissions_for_settling(
                         selected_option_id: None,
                         cancelled: true,
                         notes: None,
+                        meta: None,
                     })
                 })
                 .await,
@@ -1542,7 +1680,7 @@ pub(crate) struct WarmAgentSpawnRequest<'a> {
     pub workspace_id: &'a WorkspaceId,
     pub session_id: &'a str,
     pub cfg: &'a AgentConfigRecord,
-    pub managed_profile: Option<&'a crate::managed_profile::ResolvedAgentProfile>,
+    pub managed_profile: Option<&'a crate::managed_profile::ResolvedManagedProfile>,
     pub cwd: &'a Path,
     pub fingerprint: &'a str,
     pub external_mcp_mounts: &'a [McpServerMount],
@@ -1571,6 +1709,7 @@ pub(crate) async fn install_warm_acp_port(
                 SessionPhase::Preparing { generation: g, .. } if *g == req.generation
             );
         if still_preparing {
+            guard.was_grok_always_approve = false;
             guard.warm = Some(WarmLoroAgent {
                 instance_id: instance_id.clone(),
                 fingerprint: req.fingerprint.to_string(),
@@ -1580,6 +1719,7 @@ pub(crate) async fn install_warm_acp_port(
                 active_generation: Arc::clone(&active_generation),
                 events_rx: Arc::new(tokio::sync::Mutex::new(ev_rx)),
                 exited,
+                is_builtin_grok: req.cfg.cli_type == "builtin" && req.cfg.agent_type == "grok",
             });
             guard
                 .native_watch_tx

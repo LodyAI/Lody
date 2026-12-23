@@ -1001,7 +1001,6 @@ export function ChatShareImageDialog({
       <Drawer open={open} onOpenChange={requestOpenChange}>
         {/* The sheet's height is a layout constraint over the primitive's own cap. */}
         <DrawerContent style={{ height: '92dvh', maxHeight: '92dvh' }}>
-          {plaintextCopy.confirmation}
           <div {...stylex.props(styles.drawerBody)}>
             <header {...stylex.props(styles.drawerHeader)}>
               <DrawerTitle className={stylex.props(styles.drawerTitle).className}>
@@ -1056,7 +1055,6 @@ export function ChatShareImageDialog({
       {/* The preview is the card at a readable scale, so the panel is wider than a
           dialog's column of prose. */}
       <Dialog.Content width="720px">
-        {plaintextCopy.confirmation}
         <Dialog.Header>
           <Dialog.Title>{dialogTitle}</Dialog.Title>
           <Dialog.Description>

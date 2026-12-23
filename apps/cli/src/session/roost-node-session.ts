@@ -98,7 +98,7 @@ import {
   type VisibleMessageEntry,
   type VisiblePrimaryPage,
 } from '@loro-dev/roost/lody-history';
-import { Identity, StoreError, type ParentRef } from '@loro-dev/roost';
+import { StoreError, type ParentRef } from '@loro-dev/roost';
 import {
   RoostNativeClient,
   type Write,
@@ -160,7 +160,7 @@ import {
   roostMessageStatePatches,
 } from './roost-message-state';
 import { reportRoostHistoryFailure } from './roost-history-diagnostics';
-import { loadRoostOwnerSeedLegacy } from './roost-writer-identity';
+import { loadRoostOwnerLegacy } from './roost-writer-identity';
 import {
   projectLatestGoal,
   projectChangedGoal,
@@ -172,7 +172,8 @@ import {
 
 type RoostNativeOptions = {
   readonly dbPath?: string;
-  readonly seed?: Uint8Array;
+  /** Initial stored identity for a new database; existing databases must already hold the same one. */
+  readonly legacySeed?: Uint8Array;
   readonly allowedOwners?: 'any' | 'owner-only';
   readonly maxQueuedRequests?: number;
   readonly maxQueuedBytes?: number;
@@ -216,8 +217,7 @@ const ownerPools = new Map<string, OwnerPool>();
 
 const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerLease> => {
   const dbPath = resolve(options.dbPath ?? defaultDatabase());
-  const seed = await loadRoostOwnerSeedLegacy(dbPath, options.seed);
-  const owner = Identity.fromSeed(seed).owner();
+  const { ownerId: owner } = await loadRoostOwnerLegacy(dbPath, options.legacySeed);
   const key = dbPath;
   const makeLease = (
     client: RoostNativeClient,
@@ -245,7 +245,7 @@ const acquireOwnerUnlocked = async (options: RoostNativeOptions): Promise<OwnerL
   await mkdir(dirname(dbPath), { recursive: true });
   const client = new RoostNativeClient({
     dbPath,
-    seed,
+    owner,
     allowedOwners: options.allowedOwners === 'owner-only' ? [owner] : 'any',
     maxQueuedRequests: options.maxQueuedRequests ?? 32,
     maxQueuedBytes: options.maxQueuedBytes ?? 40 * 1024 * 1024,

@@ -707,6 +707,9 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
                 adapter_id: "broken".to_string(),
                 custom_acp: None,
                 prompt: "crash".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -735,6 +738,9 @@ async fn control_cancel_preempts_backlog_coalesces_writes_and_isolates_sibling_f
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "stream".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -863,6 +869,9 @@ async fn detaching_and_erasing_one_workspace_preserves_sibling_workspace_and_rej
                     adapter_id: "ok".to_string(),
                     custom_acp: None,
                     prompt: "hello".to_string(),
+                    title: None,
+                    mode_id: None,
+                    model_id: None,
                 },
             )
             .await
@@ -1226,6 +1235,9 @@ async fn schedule_service_boundary_rejects_non_owners_and_unwired_engine_while_p
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "work on release".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1462,6 +1474,9 @@ async fn concurrent_second_detach_completes_without_hanging() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "hello".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1606,6 +1621,9 @@ async fn panicked_session_actor_is_evicted_and_respawned_on_next_dispatch() {
                     adapter_id: "panic".to_string(),
                     custom_acp: None,
                     prompt: "trigger panic".to_string(),
+                    title: None,
+                    mode_id: None,
+                    model_id: None,
                 },
             )
             .await,
@@ -1645,6 +1663,9 @@ async fn panicked_session_actor_is_evicted_and_respawned_on_next_dispatch() {
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "recover cleanly".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -1779,6 +1800,9 @@ async fn stuck_workspace_supervisor_shutdown_respects_budget_and_closes_sibling(
                 adapter_id: "ok".to_string(),
                 custom_acp: None,
                 prompt: "sibling work".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

@@ -921,6 +921,7 @@ async fn cloud_bridge_presence_stays_online_past_initial_token_ttl_and_revokes_o
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -1783,6 +1784,7 @@ async fn cloud_bridge_retries_bootstrap_preserves_sse_offset_on_import_error_and
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -2231,6 +2233,7 @@ async fn cloud_bridge_syncs_schedule_registry_and_docs_and_resets_generation_on_
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -2674,6 +2677,7 @@ async fn cloud_bridge_requires_explicit_up_to_date_true_before_marking_synced() 
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -3263,6 +3267,7 @@ async fn cloud_bridge_bootstraps_zstd_snapshots_syncs_idle_sessions_recovers_410
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -3733,6 +3738,7 @@ async fn cloud_bridge_limits_permanent_sse_to_pending_local_and_releases_transie
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,
@@ -4171,6 +4177,7 @@ async fn cloud_sync_bridge_isolates_workspace_401_and_shares_account_revocation(
         .start(RemoteSyncContext {
             host_type: lody_ports::MachineHostType::User,
             session_control: None,
+            on_workspace_access_revoked: None,
             preview_control: None,
             provider_check: None,
             code_collab_rpc: None,

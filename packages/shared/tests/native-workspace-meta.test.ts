@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { META_ROOM, RepoRpcError, type RepoClient } from '@loro-dev/loro-repo-client';
 import {
+  PROTOCOL_VERSION,
   connectEngine,
   engineIsOlder,
   engineSatisfies,
@@ -413,6 +414,50 @@ describe('native Workspace Meta', () => {
     await earlierMeta.commit({ kind: 'upsert-doc', docId: 'session-2', patch: { title: 'after' } });
     await seen;
     expect((await current.repo.getDocMeta('session-2'))?.meta).toEqual({ title: 'after' });
+  });
+
+  it('starts its own host to replace one that speaks an earlier protocol, but never a later one', async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), 'lody-native-protocol-'));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    cleanups.push(() => killHost(dataDir, 'SIGTERM'));
+    startProcessLegacy({
+      command: process.execPath,
+      args: [hostScript, dataDir],
+      options: { stdio: 'ignore' },
+    }).child.once('error', () => {});
+    const earlier = await connectEngine(dataDir, { waitForEndpointMs: 10_000 });
+    const earlierPid = await hostPid(dataDir);
+    const { repo } = await nativeRepo(earlier);
+    await repo.upsertDocMeta('session-1', { title: 'before' });
+    await earlier.close();
+    const publishProtocol = async (protocol: number) => {
+      const file = join(dataDir, 'engine.json');
+      const endpoint = JSON.parse(await readFile(file, 'utf8')) as Record<string, unknown>;
+      await writeFile(file, JSON.stringify({ ...endpoint, protocol_version: protocol }));
+    };
+
+    // The SDK hands the directory over between real releases; here the earlier host just leaves.
+    let launches = 0;
+    const replacing = async () => {
+      launches += 1;
+      await killHost(dataDir, 'SIGTERM');
+      return launcher();
+    };
+
+    await publishProtocol(PROTOCOL_VERSION + 1);
+    await expect(connectNativeRepo({ launcher: replacing, dataDir })).rejects.toThrow(
+      'ENGINE_PROTOCOL_MISMATCH'
+    );
+    expect(launches).toBe(0);
+    expect(alive(earlierPid)).toBe(true);
+
+    await publishProtocol(PROTOCOL_VERSION - 1);
+    const connection = await connectNativeRepo({ launcher: replacing, dataDir });
+    cleanups.push(() => connection.close());
+    expect(launches).toBe(1);
+    expect(await hostPid(dataDir)).not.toBe(earlierPid);
+    const current = await nativeRepo(connection.client);
+    expect((await current.repo.getDocMeta('session-1'))?.meta).toEqual({ title: 'before' });
   });
 
   it('moves to its own release when an earlier release with the same capabilities still runs', async () => {

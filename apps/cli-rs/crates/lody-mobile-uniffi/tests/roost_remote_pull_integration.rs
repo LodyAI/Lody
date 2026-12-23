@@ -232,14 +232,14 @@ impl ClientHostBridge for TestHostBridge {
 
 struct PlaintextE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    writer_seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl PlaintextE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
+            owner,
         }
     }
 
@@ -285,8 +285,8 @@ impl ClientE2eeEngine for PlaintextE2eeEngine {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -350,7 +350,7 @@ async fn start_runtime(
 
 async fn seal_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -381,7 +381,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -895,10 +895,10 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         )
         .await;
         let roost_goal = ns.roost(session_roost_id(&ws, &sid_goal));
-        let seed = [0x71u8; 32];
+        let owner = [0x71u8; 32];
         let (g_tid, g_owner) = seal_roost_turn(
             &roost_goal,
-            seed,
+            owner,
             "message",
             "a-goal-1",
             "primary",
@@ -917,7 +917,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=5u32 {
             let _ = seal_roost_turn(
                 &roost_goal,
-                seed,
+                owner,
                 "message",
                 &format!("u-ex-{idx}"),
                 "primary",
@@ -932,7 +932,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
             .await;
             let _ = seal_roost_turn(
                 &roost_goal,
-                seed,
+                owner,
                 "message",
                 &format!("a-ex-{idx}"),
                 "primary",
@@ -950,7 +950,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         }
         let _ = seal_roost_turn(
             &roost_goal,
-            seed,
+            owner,
             "message",
             "u-final",
             "primary",
@@ -984,7 +984,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         // Now complete turn-1's goal via a `state:` patch -> editSession MUST unlock and return Ready!
         let _ = seal_roost_turn(
             &roost_goal,
-            seed,
+            owner,
             "message",
             "a-goal-1",
             &format!("state:{g_tid}:{g_owner}:1"),
@@ -1034,7 +1034,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         let roost_bad = ns.roost(session_roost_id(&ws, &sid_sep_bad));
         let _ = seal_roost_turn(
             &roost_bad,
-            seed,
+            owner,
             "message",
             "a-unfinished",
             "primary",
@@ -1051,7 +1051,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=135u32 {
             let _ = seal_roost_turn(
                 &roost_bad,
-                seed,
+                owner,
                 "message",
                 &format!("sys-sep-{idx:03}"),
                 "primary",
@@ -1067,7 +1067,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         }
         let _ = seal_roost_turn(
             &roost_bad,
-            seed,
+            owner,
             "message",
             "u-after-135",
             "primary",
@@ -1110,7 +1110,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         let roost_ok = ns.roost(session_roost_id(&ws, &sid_sep_ok));
         let _ = seal_roost_turn(
             &roost_ok,
-            seed,
+            owner,
             "message",
             "a-finished",
             "primary",
@@ -1128,7 +1128,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=135u32 {
             let _ = seal_roost_turn(
                 &roost_ok,
-                seed,
+                owner,
                 "message",
                 &format!("sys-mid-{idx:03}"),
                 "primary",
@@ -1144,7 +1144,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         }
         let _ = seal_roost_turn(
             &roost_ok,
-            seed,
+            owner,
             "message",
             "u-editable-deep",
             "primary",
@@ -1160,7 +1160,7 @@ fn real_repo_engine_full_stream_edit_goal_and_over_128_separator_turns() {
         for idx in 1..=135u32 {
             let _ = seal_roost_turn(
                 &roost_ok,
-                seed,
+                owner,
                 "message",
                 &format!("sys-tail-{idx:03}"),
                 "primary",
@@ -1479,10 +1479,10 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
         // Seed cached local Roost turns (a proposal notice + an editable user turn) BEFORE 403
         // so any fail-open local cache fallback would return `Ok(...)` / `Ready` / `Settled`.
         let roost = ns.roost(session_roost_id(&ws, &sid_roost));
-        let seed = [0x53u8; 32];
+        let owner = [0x53u8; 32];
         let _ = seal_roost_turn(
             &roost,
-            seed,
+            owner,
             "message",
             "a-prop-403",
             "primary",
@@ -1508,7 +1508,7 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
         .await;
         let _ = seal_roost_turn(
             &roost,
-            seed,
+            owner,
             "message",
             "u-edit-403",
             "primary",

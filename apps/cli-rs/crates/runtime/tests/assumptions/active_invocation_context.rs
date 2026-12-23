@@ -101,6 +101,9 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
                 custom_acp: None,
                 mcp_server_ids: Vec::new(),
                 prompt: "hold".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await
@@ -242,6 +245,9 @@ async fn active_invocation_context_enforces_encrypted_principal_and_cancel_bound
                 custom_acp: None,
                 mcp_server_ids: vec!["docs".to_string()],
                 prompt: "hold".to_string(),
+                title: None,
+                mode_id: None,
+                model_id: None,
             },
         )
         .await

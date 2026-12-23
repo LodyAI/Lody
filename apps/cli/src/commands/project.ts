@@ -17,6 +17,10 @@ import {
   promptWorkspaceSelection,
   sendLocalProjectControl,
 } from '@/lib/local-project-control-client';
+import {
+  resolveRustLocalControlTarget,
+  shouldRouteLocalWorkspaceToRustIpc,
+} from '@/lib/rust-local-session-ipc';
 import { renderTerminalTable } from '@/lib/terminal-table';
 import { getLogger, rootLogger } from '@/utils/logger';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -56,6 +60,14 @@ function setDebugIfEnabled(options: CommonOptions): void {
   if (options.debug) {
     rootLogger.setDebug(true);
   }
+}
+
+async function resolveProjectMachineIdOrExit(workspace?: string): Promise<MachineId> {
+  const rustTarget = await resolveRustLocalControlTarget(workspace);
+  if (rustTarget?.machineId) {
+    return rustTarget.machineId as MachineId;
+  }
+  return resolveMachineIdOrExit();
 }
 
 function resolveMachineIdOrExit(): MachineId {
@@ -200,7 +212,7 @@ const projectAddCommand = new Command('add')
       process.exit(1);
     }
 
-    const machineId = resolveMachineIdOrExit();
+    const machineId = await resolveProjectMachineIdOrExit(options.workspace);
     const rootPath = path.resolve(projectPath ?? '.');
 
     let response = await sendLocalProjectControl(
@@ -369,6 +381,7 @@ const projectListCommand = addDiscoveryOptions(new Command('list'))
   .option('--json', 'Output machine-readable JSON')
   .option('-d, --debug', 'enable debug output')
   .action(async (options: ListProjectOptions & { catalog?: boolean }) => {
+    const isLocalWorkspace = shouldRouteLocalWorkspaceToRustIpc(options.workspace);
     if (
       options.catalog ||
       options.kind ||
@@ -376,17 +389,18 @@ const projectListCommand = addDiscoveryOptions(new Command('list'))
       options.limit ||
       options.cursor ||
       options.allPages ||
-      shouldUseRemoteProjectCatalog(options)
+      (!isLocalWorkspace && shouldUseRemoteProjectCatalog(options))
     ) {
       await runDiscoveryList('project', options);
       return;
     }
     setDebugIfEnabled(options);
 
-    const machineId = resolveMachineIdOrExit();
+    const machineId = await resolveProjectMachineIdOrExit(options.workspace);
     const response = await sendLocalProjectControl({
       type: 'local-project/list',
       machineId,
+      ...(options.workspace ? { workspace: options.workspace } : {}),
     });
     renderProjectListResponse(response, options);
   });

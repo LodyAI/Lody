@@ -17,7 +17,7 @@ CLI 现在接入已发布的 Node-API 包，在 Worker 内运行 SQLite 实现�
 
 ## 决策与边界
 
-CLI 将运行依赖 `@loro-dev/roost-node` 精确固定（0.4.0），身份、应用 JSON 和
+CLI 将运行依赖 `@loro-dev/roost-node` 精确固定（0.5.0），身份、应用 JSON 和
 `NodeLodyHistory` 使用共享 catalog 中同版本的 `@loro-dev/roost`。
 发布冷却期仅豁免这两个精确版本和六个匹配的平台包版本。
 Native 0.2.0 引入 SQLite container v4，拒绝更早容器，不迁移或自动重置。

@@ -1,0 +1,629 @@
+//! Project group session directories: `<repos>/<group root>/worktrees/<session>/<member dir>`.
+//!
+//! Every operation can be repeated after an interruption at any point. Nothing here deletes a
+//! branch, a non-empty directory or a file the user may have written.
+
+use super::github::next_branch_name;
+use super::{
+    GitWorktreeManager, branch_exists, current_worktree_branch_name, inspect_git_summary,
+    normalize_worktree_base_branch, resolve_common_git_repo_root, validate_restore_branch_name,
+};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, ProjectGroupCheckout, ProjectGroupLocalRoot,
+    ProjectGroupMemberState, ProjectGroupSource, ProjectGroupWorktree, SessionId,
+};
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn conflict(message: impl Into<String>) -> PortError {
+    PortError::new(PortErrorKind::Conflict, message)
+}
+
+fn invalid(message: impl Into<String>) -> PortError {
+    PortError::new(PortErrorKind::InvalidInput, message)
+}
+
+fn io(context: &'static str) -> impl FnOnce(std::io::Error) -> PortError {
+    move |err| PortError::new(PortErrorKind::Unavailable, format!("{context}: {err}"))
+}
+
+fn git(dir: &Path, args: &[&str]) -> PortResult<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(io("git could not be started"))?;
+    if !out.status.success() {
+        return Err(PortError::new(
+            PortErrorKind::Internal,
+            format!(
+                "git {} failed: {}",
+                args[..args.len().min(2)].join(" "),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn is_segment(raw: &str) -> bool {
+    !raw.is_empty() && raw != "." && raw != ".." && !raw.contains(['/', '\\', '\0'])
+}
+
+fn is_session_id(raw: &str) -> bool {
+    raw.len() <= 128
+        && raw.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub(super) fn group_dir(
+    repos_root: &Path,
+    group_root: &str,
+    session: &SessionId,
+    create: bool,
+) -> PortResult<Option<PathBuf>> {
+    if !is_segment(group_root) || !group_root.starts_with("project-") {
+        return Err(invalid("Invalid project group directory"));
+    }
+    if !is_session_id(&session.0) {
+        return Err(invalid("Invalid session ID"));
+    }
+    let dir = repos_root
+        .join(group_root)
+        .join("worktrees")
+        .join(&session.0);
+    if create {
+        fs::create_dir_all(&dir).map_err(io("Project group directory could not be created"))?;
+    }
+    let real = match fs::canonicalize(&dir) {
+        Ok(real) => real,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(io("Project group directory is unavailable")(err)),
+    };
+    let expected = fs::canonicalize(repos_root)
+        .map_err(io("Project group directory is unavailable"))?
+        .join(group_root)
+        .join("worktrees")
+        .join(&session.0);
+    if real != expected {
+        return Err(conflict("Project group directory escaped its storage root"));
+    }
+    Ok(Some(real))
+}
+
+/// Member directories of a group session's directory that are repositories; empty for any
+/// other directory.
+pub(super) fn member_repositories(workdir: &Path) -> Vec<String> {
+    let mut parents = workdir
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.file_name().and_then(|name| name.to_str()));
+    let is_group = parents.next().flatten() == Some("worktrees")
+        && parents
+            .next()
+            .flatten()
+            .is_some_and(|root| root.starts_with("project-"));
+    if !is_group {
+        return Vec::new();
+    }
+    let mut dirs: Vec<String> = fs::read_dir(workdir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.path().join(".git").is_file()
+        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+pub(super) fn resolve_local_root(root: &Path) -> PortResult<ProjectGroupLocalRoot> {
+    let canonical =
+        fs::canonicalize(root).map_err(io("Project group member directory is unavailable"))?;
+    if !canonical.is_dir() {
+        return Err(PortError::new(
+            PortErrorKind::Unavailable,
+            "Project group member is not a directory",
+        ));
+    }
+    let Ok(top) = git(&canonical, &["rev-parse", "--show-toplevel"]) else {
+        return Ok(ProjectGroupLocalRoot {
+            root: canonical,
+            is_git: false,
+            github_repo_full_name: None,
+        });
+    };
+    let root = fs::canonicalize(top).map_err(io("Project group member is unavailable"))?;
+    let github_repo_full_name = inspect_git_summary(&root).github_repo_full_name;
+    Ok(ProjectGroupLocalRoot {
+        root,
+        is_git: true,
+        github_repo_full_name,
+    })
+}
+
+/// The member's directory if something is there. An empty directory counts as missing.
+fn existing_entry(path: &Path) -> PortResult<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(io("Project group member directory is unavailable")(err)),
+    };
+    if !meta.is_dir() {
+        return Err(conflict(
+            "Project group member directory conflicts with a real entry",
+        ));
+    }
+    let empty = fs::read_dir(path)
+        .map_err(io("Project group member directory is unavailable"))?
+        .next()
+        .is_none();
+    if !empty && !path.join(".git").is_file() {
+        return Err(conflict(format!(
+            "Project group member directory contains other files: {}",
+            path.display()
+        )));
+    }
+    Ok(!empty)
+}
+
+pub(super) fn inspect_member(group_dir: &Path, dir: &str) -> PortResult<ProjectGroupMemberState> {
+    if !is_segment(dir) {
+        return Err(invalid("Invalid project group member directory"));
+    }
+    let path = group_dir.join(dir);
+    if !existing_entry(&path)? {
+        return Ok(ProjectGroupMemberState::Missing);
+    }
+    finish_interrupted_checkout(&path, true)?;
+    Ok(ProjectGroupMemberState::Ready {
+        branch: current_worktree_branch_name(&path),
+    })
+}
+
+/// `git worktree add` keeps the worktree locked as "initializing" until every file is written
+/// and writes the index last. Finish such a checkout when the app quit in the middle of it.
+fn finish_interrupted_checkout(path: &Path, may_hold_work: bool) -> PortResult<()> {
+    let admin = PathBuf::from(git(path, &["rev-parse", "--absolute-git-dir"])?);
+    let initializing = fs::read_to_string(admin.join("locked"))
+        .is_ok_and(|reason| reason.trim() == "initializing");
+    if !initializing {
+        return Ok(());
+    }
+    if !admin.join("index").exists() {
+        match fs::remove_file(admin.join("index.lock")) {
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                return Err(io("Interrupted checkout could not be resumed")(err));
+            }
+            _ => {}
+        }
+        if may_hold_work {
+            // Adds only the files that are still missing.
+            git(path, &["read-tree", "HEAD"])?;
+            restore_missing_files(path)?;
+        } else {
+            git(path, &["reset", "--hard", "--quiet", "HEAD"])?;
+        }
+    }
+    let worktree = path.to_string_lossy();
+    git(path, &["worktree", "unlock", worktree.as_ref()])?;
+    Ok(())
+}
+
+fn restore_missing_files(path: &Path) -> PortResult<()> {
+    let context = "Interrupted checkout could not be resumed";
+    let missing = Command::new("git")
+        .args(["ls-files", "--deleted", "-z"])
+        .current_dir(path)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(io(context))?;
+    let mut child = Command::new("git")
+        .args(["checkout-index", "-z", "--stdin"])
+        .current_dir(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(io(context))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(&missing.stdout).map_err(io(context))?;
+    }
+    let restored = child.wait().map_err(io(context))?;
+    if missing.status.success() && restored.success() {
+        Ok(())
+    } else {
+        Err(PortError::new(PortErrorKind::Internal, context))
+    }
+}
+
+pub(super) fn link_member(group_dir: &Path, dir: &str, target: &Path) -> PortResult<()> {
+    if !is_segment(dir) {
+        return Err(invalid("Invalid project group member directory"));
+    }
+    let target =
+        fs::canonicalize(target).map_err(io("Project group member directory is unavailable"))?;
+    let link = group_dir.join(dir);
+    match fs::symlink_metadata(&link) {
+        Ok(meta) if !meta.is_symlink() => {
+            return Err(conflict(
+                "Project group member directory conflicts with a real entry",
+            ));
+        }
+        Ok(_) if fs::canonicalize(&link).is_ok_and(|current| current == target) => return Ok(()),
+        Ok(_) => fs::remove_file(&link).map_err(io("Project group link could not be replaced"))?,
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(io("Project group link is unavailable")(err)),
+    }
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_dir(&target, &link);
+    linked.map_err(io("Project group link could not be created"))
+}
+
+/// Resolves a chosen base to the ref to record and the commit to start from.
+fn resolve_local_base(root: &Path, base: Option<&str>) -> PortResult<(String, String)> {
+    let commit = |name: &str| {
+        git(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{name}^{{commit}}"),
+            ],
+        )
+    };
+    let Some((name, _)) = normalize_worktree_base_branch(base)? else {
+        let oid = commit("HEAD").map_err(|_| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "Local repository has no commit to use as a worktree base",
+            )
+        })?;
+        let branch = current_worktree_branch_name(root);
+        return Ok((branch.unwrap_or_else(|| oid.clone()), oid));
+    };
+    let candidates = if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") {
+        vec![name.clone()]
+    } else {
+        vec![
+            format!("refs/heads/{name}"),
+            format!("refs/remotes/{name}"),
+            format!("refs/remotes/origin/{name}"),
+        ]
+    };
+    candidates
+        .into_iter()
+        .find_map(|candidate| commit(&candidate).ok().map(|oid| (candidate, oid)))
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::NotFound,
+                format!("Local project branch not found: {name}"),
+            )
+        })
+}
+
+/// The TypeScript daemon reads this file to find the repository behind a shared worktree.
+fn write_local_source(repo_dir: &Path, root: &Path, now_ms: i64) -> PortResult<()> {
+    let target = repo_dir.join("meta.json");
+    if target.exists() {
+        return Ok(());
+    }
+    let context = "Project group storage could not be written";
+    let body = serde_json::json!({
+        "kind": "local",
+        "originalRootPath": root.to_string_lossy(),
+        "createdAtMs": now_ms,
+    });
+    let scratch = repo_dir.join(".meta.json.tmp");
+    fs::write(&scratch, format!("{body:#}\n")).map_err(io(context))?;
+    fs::rename(&scratch, &target).map_err(io(context))
+}
+
+impl GitWorktreeManager {
+    pub(super) fn checkout_group_member(
+        &self,
+        group_dir: &Path,
+        session: &SessionId,
+        checkout: ProjectGroupCheckout,
+    ) -> PortResult<ProjectGroupWorktree> {
+        if !is_segment(&checkout.dir) || !is_session_id(&session.0) {
+            return Err(invalid("Invalid project group member directory"));
+        }
+        let restore = validate_restore_branch_name(checkout.restore.as_deref())?;
+        let base = checkout.base.as_deref().filter(|base| *base != "HEAD");
+        let path = group_dir.join(&checkout.dir);
+        if existing_entry(&path)? {
+            let expected = match &checkout.source {
+                ProjectGroupSource::Github { repository, .. } => {
+                    fs::canonicalize(self.repos_root.join(format!(
+                        "github---{}/bare.git",
+                        repository.to_ascii_lowercase().replace('/', "---")
+                    )))
+                    .ok()
+                }
+                ProjectGroupSource::Local { root, .. } => resolve_common_git_repo_root(root),
+            };
+            let actual = resolve_common_git_repo_root(&path);
+            if actual.is_none() || actual != expected {
+                return Err(conflict(format!(
+                    "Project group member belongs to another repository: {}",
+                    checkout.dir
+                )));
+            }
+            // Without a recorded branch no agent has run here yet.
+            finish_interrupted_checkout(&path, restore.is_some())?;
+            let recovered = match base {
+                Some(_) => None,
+                None => Some(git(&path, &["rev-parse", "HEAD"])?),
+            };
+            return Ok(ProjectGroupWorktree {
+                branch: current_worktree_branch_name(&path),
+                base: recovered,
+            });
+        }
+        match checkout.source {
+            ProjectGroupSource::Github {
+                repository,
+                environment,
+            } => {
+                let lease = self.prepare_github_group_member(
+                    &repository,
+                    environment.as_ref(),
+                    session,
+                    base,
+                    restore.as_deref(),
+                    &path,
+                )?;
+                let base = match (base, lease.base_branch) {
+                    (Some(_), _) => None,
+                    (None, Some(default)) => Some(default),
+                    (None, None) => Some(git(&path, &["rev-parse", "HEAD"])?),
+                };
+                Ok(ProjectGroupWorktree {
+                    branch: Some(lease.branch_name),
+                    base,
+                })
+            }
+            ProjectGroupSource::Local { repo_id, root } => {
+                if !super::is_safe_project_id_segment(&repo_id) {
+                    return Err(invalid("Invalid project group repository"));
+                }
+                let repo_dir = self.repos_root.join(&repo_id);
+                fs::create_dir_all(repo_dir.join("cache"))
+                    .map_err(io("Project group storage could not be created"))?;
+                let lock = File::options()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(repo_dir.join("worktree.lock"))
+                    .map_err(io("Project group storage could not be locked"))?;
+                // Two sessions of one repository must not pick the same branch name.
+                lock.lock()
+                    .map_err(io("Project group storage could not be locked"))?;
+                write_local_source(&repo_dir, &root, checkout.now_ms)?;
+                add_local_worktree(&root, session, &path, base, restore)
+            }
+        }
+    }
+}
+
+fn add_local_worktree(
+    root: &Path,
+    session: &SessionId,
+    path: &Path,
+    base: Option<&str>,
+    restore: Option<String>,
+) -> PortResult<ProjectGroupWorktree> {
+    let target = path
+        .to_str()
+        .ok_or_else(|| invalid("Invalid project group member directory"))?;
+    let add = |args: &[&str]| {
+        git(root, args).or_else(|_| {
+            // Only a registration whose directory is gone can be pruned.
+            git(root, &["worktree", "prune"])?;
+            git(root, args)
+        })
+    };
+    if let Some(saved) = restore {
+        if !branch_exists(root, &saved)? {
+            return Err(PortError::new(
+                PortErrorKind::NotFound,
+                format!("Session restore branch not found: {saved}"),
+            ));
+        }
+        add(&["worktree", "add", "--", target, &saved])?;
+        let base = match base {
+            Some(_) => None,
+            None => Some(git(path, &["rev-parse", "HEAD"])?),
+        };
+        return Ok(ProjectGroupWorktree {
+            branch: Some(saved),
+            base,
+        });
+    }
+    let (base, oid) = resolve_local_base(root, base)?;
+    let branches = git(
+        root,
+        &["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"],
+    )?;
+    // Session ids are ASCII here, so the slice cannot split a character.
+    let short = &session.0[..session.0.len().min(12)];
+    let branch = next_branch_name(&branches, "lody", short)
+        .ok_or_else(|| conflict("No available session branch"))?;
+    add(&["worktree", "add", "-b", &branch, "--", target, &oid])?;
+    Ok(ProjectGroupWorktree {
+        branch: Some(branch),
+        base: Some(base),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(dir: &Path, args: &[&str]) -> String {
+        git(dir, args).expect("git")
+    }
+
+    fn repository(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        run(dir, &["init", "-b", "main"]);
+        run(dir, &["config", "user.email", "test@example.invalid"]);
+        run(dir, &["config", "user.name", "Fixture"]);
+        fs::write(dir.join("a.txt"), "one\n").unwrap();
+        fs::write(dir.join("b.txt"), "two\n").unwrap();
+        run(dir, &["add", "."]);
+        run(dir, &["commit", "-m", "init"]);
+    }
+
+    fn checkout(root: &Path, restore: Option<&str>) -> ProjectGroupCheckout {
+        ProjectGroupCheckout {
+            source: ProjectGroupSource::Local {
+                repo_id: "local---000000000000".into(),
+                root: root.to_path_buf(),
+            },
+            dir: "web".into(),
+            base: None,
+            restore: restore.map(str::to_owned),
+            now_ms: 1,
+        }
+    }
+
+    /// The states an app quit leaves behind must all lead back to the same checkout, and
+    /// files that may be a user's must survive.
+    #[test]
+    fn interrupted_member_checkouts_are_finished_without_losing_work() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = root.join("source");
+        repository(&source);
+        let repos = root.join("repos");
+        let manager = GitWorktreeManager::new(&repos);
+        let session = SessionId("12345678-90ab-cdef".into());
+        let group = group_dir(&repos, "project-demo-1", &session, true)
+            .unwrap()
+            .unwrap();
+        let web = group.join("web");
+        fs::create_dir(&web).unwrap();
+        let first = manager
+            .checkout_group_member(&group, &session, checkout(&source, None))
+            .unwrap();
+        assert_eq!(first.branch.as_deref(), Some("lody/12345678-90a"));
+        assert_eq!(first.base.as_deref(), Some("main"));
+
+        let interrupt = |b: Option<&str>| {
+            let admin = PathBuf::from(run(&web, &["rev-parse", "--absolute-git-dir"]));
+            fs::write(admin.join("locked"), "initializing\n").unwrap();
+            fs::rename(admin.join("index"), admin.join("index.lock")).unwrap();
+            fs::remove_file(web.join("a.txt")).unwrap();
+            if let Some(text) = b {
+                fs::write(web.join("b.txt"), text).unwrap();
+            }
+        };
+        // Before the branch was recorded: a half-written file is replaced.
+        interrupt(Some("tw"));
+        let again = manager
+            .checkout_group_member(&group, &session, checkout(&source, None))
+            .unwrap();
+        assert_eq!(again.branch, first.branch);
+        assert_eq!(run(&web, &["status", "--porcelain"]), "");
+
+        // After it was recorded, the file on disk may be the user's.
+        interrupt(Some("mine\n"));
+        assert_eq!(
+            inspect_member(&group, "web").unwrap(),
+            ProjectGroupMemberState::Ready {
+                branch: first.branch.clone()
+            }
+        );
+        assert_eq!(fs::read_to_string(web.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(web.join("b.txt")).unwrap(), "mine\n");
+
+        // A deleted directory comes back from its branch, commits included.
+        run(&web, &["commit", "-am", "work"]);
+        fs::remove_dir_all(&web).unwrap();
+        let restored = manager
+            .checkout_group_member(&group, &session, checkout(&source, first.branch.as_deref()))
+            .unwrap();
+        assert_eq!(restored.branch, first.branch);
+        assert_eq!(fs::read_to_string(web.join("b.txt")).unwrap(), "mine\n");
+
+        // Unrelated files and a missing branch are refused, never replaced.
+        run(
+            &source,
+            &["worktree", "remove", "--force", web.to_str().unwrap()],
+        );
+        fs::create_dir(&web).unwrap();
+        fs::write(web.join("note"), "keep").unwrap();
+        assert!(
+            manager
+                .checkout_group_member(&group, &session, checkout(&source, None))
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(web.join("note")).unwrap(), "keep");
+        fs::remove_dir_all(&web).unwrap();
+        assert!(
+            manager
+                .checkout_group_member(&group, &session, checkout(&source, Some("lody/gone")))
+                .is_err()
+        );
+    }
+
+    /// A turn's changes name the repository they belong to.
+    #[test]
+    fn turn_changes_of_a_group_cover_each_repository() {
+        use crate::LocalTurnDiffStore;
+        use lody_ports::{DiffCaptureScope, DiffStorePort as _, TurnId, WorkspaceId};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repos = root.join("repos");
+        let manager = GitWorktreeManager::new(&repos);
+        let session = SessionId("12345678-90ab-cdef".into());
+        let group = group_dir(&repos, "project-demo-1", &session, true)
+            .unwrap()
+            .unwrap();
+        for (index, dir) in ["api", "web"].into_iter().enumerate() {
+            let source = root.join(dir);
+            repository(&source);
+            let mut member = checkout(&source, None);
+            member.source = ProjectGroupSource::Local {
+                repo_id: format!("local---00000000000{index}"),
+                root: source,
+            };
+            member.dir = dir.into();
+            manager
+                .checkout_group_member(&group, &session, member)
+                .unwrap();
+            fs::write(group.join(dir).join("a.txt"), format!("{dir}\n")).unwrap();
+        }
+        let summary = LocalTurnDiffStore::new(root.join("data"))
+            .capture_turn_snapshot(
+                &WorkspaceId("ws".into()),
+                &session,
+                &TurnId("t1".into()),
+                &group,
+                &DiffCaptureScope::UncommittedOnly,
+                1_000,
+            )
+            .unwrap();
+        let rows: Vec<_> = summary
+            .files
+            .iter()
+            .map(|file| (file.relative_path.as_str(), file.additions, file.deletions))
+            .collect();
+        assert_eq!(rows, [("api/a.txt", 1, 1), ("web/a.txt", 1, 1)]);
+    }
+}

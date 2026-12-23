@@ -236,6 +236,20 @@ const FORBIDDEN_E2EE_ACTIONS = [
   'sign'
 ]
 
+// Zero-key desktop E2EE actions whose names contain substrings in
+// FORBIDDEN_E2EE_ACTIONS (`sign`, `passkey`). `lody-app-server` enforces
+// `UI_CLIENT_ALLOWED_E2EE_ACTIONS` and never returns key material from them.
+const ALLOWED_UI_ZERO_KEY_E2EE_ACTIONS = new Set<string>([
+  'desktop_sign_permission_response',
+  'desktop_sign_schedule_declaration',
+  'desktop_sign_fork_claim_resolution',
+  'desktop_recovery_passkey_available',
+  'desktop_recovery_passkey_default_label',
+  'desktop_list_recovery_passkeys',
+  'desktop_add_recovery_passkey',
+  'desktop_remove_recovery_passkey'
+])
+
 const FORBIDDEN_EXTENDED_NAMESPACES = new Set([
   'e2ee_local_only',
   'custody',
@@ -300,9 +314,10 @@ export function authorizeUiClientRpc(
     const actionLower = cmd.action.trim().toLowerCase()
     if (cmd.domain === 'e2ee') {
       if (
-        FORBIDDEN_E2EE_ACTIONS.some((token) => actionLower.includes(token)) ||
-        actionLower.startsWith('local_only') ||
-        actionLower.startsWith('local-only')
+        !ALLOWED_UI_ZERO_KEY_E2EE_ACTIONS.has(actionLower) &&
+        (FORBIDDEN_E2EE_ACTIONS.some((token) => actionLower.includes(token)) ||
+          actionLower.startsWith('local_only') ||
+          actionLower.startsWith('local-only'))
       ) {
         return {
           ok: false,
