@@ -2886,6 +2886,103 @@ fn live_daemon_code_collab_machine_rpc_reads_session_workspace_and_enforces_boun
         "{res_owner_json}"
     );
 
+    // Local /machine-rpc routes file/download-chunk, markdown link resolution, and open-*-diff.
+    let (dl_code, dl_body) = post_rpc(
+        token,
+        "file/download-chunk",
+        fixed_machine_id,
+        json!({ "sessionId": sid, "path": "src/hello.ts", "offset": 0 }),
+    );
+    assert_eq!(
+        dl_code, 200,
+        "file/download-chunk over /machine-rpc: {dl_body}"
+    );
+    let dl_json: Value = serde_json::from_str(&dl_body).unwrap();
+    assert_eq!(dl_json["ok"], true, "{dl_json}");
+    assert_eq!(dl_json["result"]["status"], "error", "{dl_json}");
+    assert_eq!(dl_json["result"]["code"], "paid_plan_required", "{dl_json}");
+
+    let (att_code, att_body) = post_rpc(
+        token,
+        "file/download-chunk",
+        fixed_machine_id,
+        json!({
+            "sessionId": sid,
+            "path": "external-note.txt",
+            "offset": 0,
+            "attachment": {
+                "type": "local_attachment",
+                "machineId": fixed_machine_id,
+                "path": ext_file.canonicalize().unwrap().to_string_lossy(),
+                "kind": "file",
+                "fileName": "external-note.txt",
+                "mimeType": "text/plain",
+                "sizeBytes": 13,
+            },
+        }),
+    );
+    assert_eq!(
+        att_code, 200,
+        "attachment download over /machine-rpc: {att_body}"
+    );
+    let att_json: Value = serde_json::from_str(&att_body).unwrap();
+    assert_eq!(att_json["ok"], true, "{att_json}");
+    assert_eq!(att_json["result"]["status"], "ok", "{att_json}");
+    assert_eq!(
+        att_json["result"]["path"], "external-note.txt",
+        "{att_json}"
+    );
+
+    let (md_code, md_body) = post_rpc(
+        token,
+        "file/preview",
+        fixed_machine_id,
+        json!({
+            "v": 3,
+            "sessionId": sid,
+            "path": "src/hello.ts",
+            "resolveMarkdownLink": true,
+        }),
+    );
+    assert_eq!(
+        md_code, 200,
+        "markdown link preview over /machine-rpc: {md_body}"
+    );
+    let md_json: Value = serde_json::from_str(&md_body).unwrap();
+    assert_eq!(md_json["ok"], true, "{md_json}");
+    assert_eq!(md_json["result"]["status"], "resolved-link", "{md_json}");
+    assert_eq!(
+        md_json["result"]["candidates"][0]["path"], "src/hello.ts",
+        "{md_json}"
+    );
+
+    for (method, params) in [
+        (
+            "code-collab/open-current-diff",
+            json!({ "sessionId": sid, "path": "src/hello.ts" }),
+        ),
+        (
+            "code-collab/open-all-changes-diff",
+            json!({ "sessionId": sid }),
+        ),
+        (
+            "code-collab/open-turn-diff",
+            json!({ "sessionId": sid, "turnId": "missing-turn", "path": "src/hello.ts" }),
+        ),
+    ] {
+        let (code, body) = post_rpc(token, method, fixed_machine_id, params);
+        assert_eq!(code, 200, "{method} over /machine-rpc: {body}");
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["ok"], true, "{method}: {parsed}");
+        assert!(
+            matches!(
+                parsed["result"]["status"].as_str(),
+                Some("ok" | "unavailable")
+            ),
+            "{method}: {parsed}"
+        );
+    }
+
     // 1b. Modern write and content-addressed diff methods route through /machine-rpc.
     let hello_digest = open_json["result"]["digest"].as_str().unwrap().to_string();
     let (save_code, save_body) = post_rpc(

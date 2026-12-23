@@ -50,6 +50,7 @@ mod diff;
 mod diff_detail_v3;
 mod diff_list_v3;
 mod file_and_diff;
+mod file_links_and_attachments;
 mod files_v3;
 #[cfg(test)]
 #[path = "code_collab_rpc/tests/files_v3_tests.rs"]
@@ -59,6 +60,9 @@ mod remote_sensitive_path;
 pub(crate) use browse_v3::BrowseV3Registry;
 pub(crate) use diff_detail_v3::DiffDetailV3Registry;
 pub(crate) use diff_list_v3::DiffV3Registry;
+pub(crate) use file_links_and_attachments::{
+    encrypted_markdown_link_error, parse_local_attachment,
+};
 pub(crate) use files_v3::FilesV3Registry;
 
 /// Authorized session + root context shared by v3 Browse (`browse_v3`) and v3 Diff (`diff_list_v3`).
