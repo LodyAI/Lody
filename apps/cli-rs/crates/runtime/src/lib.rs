@@ -141,6 +141,10 @@ mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
 mod workspace_git_state;
+mod worktree_archive;
+#[cfg(test)]
+#[path = "worktree_archive_tests.rs"]
+mod worktree_archive_tests;
 mod worktree_script;
 mod worktree_setup;
 

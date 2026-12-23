@@ -1988,8 +1988,8 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
         expected_wt_canon
     );
 
-    // Archiving the parent session itself also preserves its worktree, ignored files, and branch
-    // (deferred to TS-parity worktree GC rather than immediate deletion on archive).
+    // Archiving the parent session removes its clean worktree directory (and ignored files,
+    // matching TS) while preserving its git branch.
     runtime
         .execute_async(
             &caller,
@@ -2000,14 +2000,14 @@ async fn p1_archiving_child_or_grandchild_preserves_parent_worktree_branch_conte
         )
         .await
         .expect("archive parent");
-    assert!(
-        expected_wt.is_dir(),
-        "archiving parent itself must preserve its worktree directory"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&env_path).expect("read .env after parent archive"),
-        "DUMMY_TOKEN=temp_fixture_only\n"
-    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while expected_wt.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("archiving parent must remove its clean worktree directory");
+    assert!(!env_path.exists(), "ignored files are discarded on archive");
     assert!(
         Command::new("git")
             .args(["rev-parse", "--verify", &parent_branch])
