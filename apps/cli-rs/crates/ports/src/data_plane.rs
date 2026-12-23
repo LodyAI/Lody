@@ -1704,6 +1704,13 @@ pub trait DataPlaneSyncPort: Send + Sync {
         ))
     }
 
+    /// Runs one-time private Agent store migration when a workspace opens so
+    /// existing plain builtin Agents remain launchable without waiting for the
+    /// first `machine/agent-config` RPC.
+    fn ensure_machine_agent_store_migrated(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
     /// Preparation may read a queued configuration. Session launch must not.
     fn read_provider_config(
         &self,

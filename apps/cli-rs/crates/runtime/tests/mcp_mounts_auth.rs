@@ -957,6 +957,22 @@ fn encrypted_stdio_mcp_requires_owner_approval_and_blocks_env_change() {
         !item.to_string().contains("secret-v1"),
         "awaiting approval record must never leak env secret values"
     );
+    // Recording an `awaiting` item before the first sync must not mark the store as migrated.
+    {
+        use sha2::{Digest, Sha256};
+        let store_path = root.path().join("agent-configs").join(format!(
+            "{}.json",
+            hex::encode(Sha256::digest(json!([ws.0, machine.0]).to_string()))
+        ));
+        let persisted: Value =
+            serde_json::from_slice(&std::fs::read(&store_path).expect("read owner store"))
+                .expect("parse owner store");
+        assert_eq!(
+            persisted["migrated"],
+            json!(false),
+            "recording awaiting approval before first sync must not mark agent store migrated"
+        );
+    }
     let hash_v1 = item["hash"].as_str().expect("hash string").to_owned();
 
     // 4. Owner approves the exact hash -> stdio server now mounts.

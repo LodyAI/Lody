@@ -2,9 +2,10 @@
 //! and worktree scripts) in encrypted workspaces.
 
 use crate::LoroEngineHub;
-use crate::agent_store::{AgentStore, Receipt, invalid, unavailable};
+use crate::agent_store::unavailable;
 use lody_ports::{PortResult, WorkspaceId, WorkspaceSecurityMode};
-use serde_json::{Value, json};
+use loro_repo_engine::RoomKey;
+use serde_json::Value;
 
 const MAX_AWAITING: usize = 64;
 
@@ -39,17 +40,18 @@ impl LoroEngineHub {
             WorkspaceSecurityMode::Unknown => return Err(unavailable()),
             WorkspaceSecurityMode::Encrypted { .. } => {}
         }
+        if !self.is_unlocked_encrypted_workspace(ws) {
+            return Err(unavailable());
+        }
 
         let hash = valid_approval_item(&item)
             .ok_or_else(unavailable)?
             .to_owned();
         let file = self.owner_path(ws)?;
         let mid = &self.machine_id().0;
+        let room = RoomKey::flock(format!("{}:mf:{mid}", ws.0));
         let mut stores = self.agents.lock();
-        if !stores.contains_key(ws) {
-            let store = AgentStore::load_encrypted(mid, &file)?;
-            stores.insert(ws.clone(), store);
-        }
+        self.load_and_migrate_store(&mut stores, ws, mid, &file, &room, false)?;
         let store = stores.get_mut(ws).ok_or_else(unavailable)?;
         if store.approved.contains_key(&hash) {
             return Ok(true);
@@ -76,77 +78,5 @@ impl LoroEngineHub {
         }
         *store = next;
         Ok(false)
-    }
-
-    /// Serves `approvals`, `approve`, and `revoke` for an encrypted workspace's
-    /// private owner store without touching shared Flock rows or Agent configs.
-    pub(crate) fn control_encrypted_approvals(
-        &self,
-        ws: &WorkspaceId,
-        op: Value,
-    ) -> PortResult<Value> {
-        if !matches!(
-            self.workspace_security_mode(ws),
-            WorkspaceSecurityMode::Encrypted { .. }
-        ) {
-            return Err(unavailable());
-        }
-        let mid = &self.machine_id().0;
-        let file = self.owner_path(ws)?;
-        let mut stores = self.agents.lock();
-        if !stores.contains_key(ws) {
-            let store = AgentStore::load_encrypted(mid, &file)?;
-            stores.insert(ws.clone(), store);
-        }
-        let store = stores.get_mut(ws).ok_or_else(unavailable)?;
-        let now = op["_now"].as_u64().unwrap_or(0);
-        match op["action"].as_str() {
-            Some("approvals") => {
-                let approved: Vec<_> = store
-                    .approved
-                    .iter()
-                    .map(|(hash, v)| {
-                        json!({
-                            "hash": hash,
-                            "kind": v["kind"],
-                            "id": v["id"],
-                            "approvedAt": v["approvedAt"],
-                        })
-                    })
-                    .collect();
-                Ok(json!({
-                    "ok": true,
-                    "approvals": {
-                        "awaiting": store.awaiting.values().collect::<Vec<_>>(),
-                        "approved": approved,
-                    }
-                }))
-            }
-            Some("approve" | "revoke") => {
-                let Some(id) = op["operationId"]
-                    .as_str()
-                    .filter(|v| v.len() == 36)
-                    .map(str::to_owned)
-                else {
-                    return Ok(invalid());
-                };
-                if let Some(prev) = store.operations.iter().find(|r| r.id == id) {
-                    return Ok(prev.result.clone());
-                }
-                let mut next = store.clone();
-                let result = next.apply(op, mid, now);
-                next.operations.push_back(Receipt {
-                    id,
-                    result: result.clone(),
-                });
-                while next.operations.len() > 256 {
-                    next.operations.pop_front();
-                }
-                next.persist(&file)?;
-                *store = next;
-                Ok(result)
-            }
-            _ => Err(unavailable()),
-        }
     }
 }
