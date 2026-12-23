@@ -148,6 +148,7 @@ pub(crate) enum ConnEvent {
         supports_load: bool,
         agent_info_name: Option<String>,
         advertises_session_activity: bool,
+        advertises_subagent_events: bool,
         steer_capability: Option<AcknowledgedSteerCapability>,
     },
     BeginAuthenticating {
@@ -230,6 +231,8 @@ pub(crate) struct ConnState {
     pub quirks: ProviderQuirks,
     pub router_obs: RouterObservationState,
     pub advertises_session_activity: bool,
+    pub advertises_subagent_events: bool,
+    pub subagent_tracker: crate::subagent_events::SubagentTracker,
     pub steer_capability: Option<AcknowledgedSteerCapability>,
     pub mcp_http_bridges: HashMap<String, HttpMcpBridgeTarget>,
     pub v2_child_session_ids: BTreeSet<String>,
@@ -249,6 +252,8 @@ impl ConnState {
             quirks: ProviderQuirks::from_adapter_id(adapter_id),
             router_obs: RouterObservationState::default(),
             advertises_session_activity: false,
+            advertises_subagent_events: false,
+            subagent_tracker: crate::subagent_events::SubagentTracker::default(),
             steer_capability: None,
             mcp_http_bridges: HashMap::new(),
             v2_child_session_ids: BTreeSet::new(),
@@ -356,11 +361,13 @@ impl ConnState {
                 supports_load,
                 agent_info_name,
                 advertises_session_activity,
+                advertises_subagent_events,
                 steer_capability,
             } => match self.phase {
                 ConnPhase::Negotiating => {
                     self.quirks.on_agent_info(agent_info_name.as_deref());
                     self.advertises_session_activity = advertises_session_activity;
+                    self.advertises_subagent_events = advertises_subagent_events;
                     self.steer_capability = steer_capability;
                     self.phase = ConnPhase::Negotiated {
                         version,
@@ -1855,6 +1862,7 @@ mod tests {
                 supports_load: false,
                 agent_info_name: None,
                 advertises_session_activity: true,
+                advertises_subagent_events: false,
                 steer_capability: None,
             })
             .is_ok()
@@ -2029,6 +2037,7 @@ mod tests {
                 supports_load: false,
                 agent_info_name: None,
                 advertises_session_activity: false,
+                advertises_subagent_events: false,
                 steer_capability: None,
             })
             .unwrap();
@@ -2114,6 +2123,7 @@ mod tests {
             supports_load: false,
             agent_info_name: Some("Antigravity ACP Server".to_string()),
             advertises_session_activity: false,
+            advertises_subagent_events: false,
             steer_capability: None,
         })
         .unwrap();

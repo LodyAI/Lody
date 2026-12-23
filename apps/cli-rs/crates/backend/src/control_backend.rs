@@ -91,6 +91,8 @@ struct ConvexEntitlementReply {
     valid: bool,
     #[serde(default)]
     checkout_pending: bool,
+    #[serde(default)]
+    effective_plan_tier: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1227,12 +1229,11 @@ impl NotificationPort for ConvexControlBackend {
     }
 }
 
-#[async_trait]
-impl EntitlementControlPort for ConvexControlBackend {
-    async fn workspace_entitlement(
+impl ConvexControlBackend {
+    async fn query_entitlement_reply(
         &self,
         workspace_id: &WorkspaceId,
-    ) -> PortResult<EntitlementStatus> {
+    ) -> PortResult<ConvexEntitlementReply> {
         if !self.profile.supports(PlatformCapability::Billing) {
             return Err(PortError::capability_unavailable("billing"));
         }
@@ -1248,13 +1249,23 @@ impl EntitlementControlPort for ConvexControlBackend {
                 }),
             )
             .await?;
-        let reply: ConvexEntitlementReply = serde_json::from_value(val).map_err(|e| {
+        serde_json::from_value(val).map_err(|e| {
             PortError::from_source(
                 PortErrorKind::Internal,
                 format!("getWorkspaceBillingEntitlementForCliToken decode: {e}"),
                 e,
             )
-        })?;
+        })
+    }
+}
+
+#[async_trait]
+impl EntitlementControlPort for ConvexControlBackend {
+    async fn workspace_entitlement(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<EntitlementStatus> {
+        let reply = self.query_entitlement_reply(workspace_id).await?;
         if !reply.valid {
             return Err(PortError::auth_revoked(
                 "workspace entitlement token is not valid",
@@ -1268,6 +1279,19 @@ impl EntitlementControlPort for ConvexControlBackend {
         } else {
             Ok(EntitlementStatus::Active)
         }
+    }
+
+    async fn allows_large_file_download(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        if !self.profile.supports(PlatformCapability::Billing) {
+            return Ok(false);
+        }
+        let reply = self.query_entitlement_reply(workspace_id).await?;
+        Ok(reply.valid
+            && !reply.checkout_pending
+            && reply
+                .effective_plan_tier
+                .as_deref()
+                .is_some_and(|tier| !tier.is_empty() && tier != "free"))
     }
 }
 
@@ -1544,6 +1568,13 @@ impl EntitlementPort for ControlBackendPortAdapter {
         };
         Self::run_sync(entitlement.workspace_entitlement(workspace_id))
     }
+
+    fn allows_large_file_download(&self, workspace_id: &WorkspaceId) -> PortResult<bool> {
+        let Some(entitlement) = self.control.entitlement() else {
+            return Ok(false);
+        };
+        Self::run_sync(entitlement.allows_large_file_download(workspace_id))
+    }
 }
 
 impl BackendPort for ControlBackendPortAdapter {
@@ -1813,6 +1844,12 @@ mod tests {
                         "valid": true,
                         "effectivePlanTier": "plus",
                         "checkoutPending": true
+                    })
+                } else if ws == "ws_free" {
+                    json!({
+                        "valid": true,
+                        "effectivePlanTier": "free",
+                        "checkoutPending": false
                     })
                 } else {
                     json!({
@@ -2131,6 +2168,21 @@ mod tests {
                 .expect("grace entitlement"),
             EntitlementStatus::GracePeriod { .. }
         ));
+        assert!(
+            ent.allows_large_file_download(&WorkspaceId("ws_1".to_string()))
+                .await
+                .expect("paid active entitlement allows large file download")
+        );
+        assert!(
+            !ent.allows_large_file_download(&WorkspaceId("ws_grace".to_string()))
+                .await
+                .expect("checkout pending blocks large file download")
+        );
+        assert!(
+            !ent.allows_large_file_download(&WorkspaceId("ws_free".to_string()))
+                .await
+                .expect("free plan blocks large file download")
+        );
 
         // Self-hosted profile with missing capabilities gates optional ports to None and rejects sync token.
         let minimal_profile = ServerProfile::from_discovery_json(

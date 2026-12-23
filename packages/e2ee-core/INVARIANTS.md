@@ -42,6 +42,8 @@
   asynchronous verification (WebAssembly ML-DSA plus WebCrypto ECDSA after the strict
   pre-checks) adds an exact tuple to the bounded success cache that synchronous replay
   consults. A cache hit proves the mathematics only, never permission or authority.
+  Separately, `wasm/pq-signature` keeps the last 8 expanded ML-DSA-65 public keys, matched by
+  their full bytes. It caches keys, not results, and every signature is still verified.
   `test/pq-signature-vector.json` comes from an independent Python generator
   (cryptography + dilithium-py) written from the byte layouts; never regenerate it
   from this code.
