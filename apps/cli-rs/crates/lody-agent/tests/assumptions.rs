@@ -147,7 +147,7 @@ fn explicit_termination_suppresses_spurious_crash_while_unexpected_exit_surfaces
             if let AcpInboundEvent::SessionActivity { activity } = ev {
                 match directive {
                     "[SCRIPTED:ACTIVITY:requires_action:0]" => {
-                        assert_eq!(activity, AcpNativeActivity::Running);
+                        assert_eq!(activity, AcpNativeActivity::RequiresAction);
                     }
                     "[SCRIPTED:ACTIVITY:idle:2]" => {
                         assert_eq!(activity, AcpNativeActivity::Background);

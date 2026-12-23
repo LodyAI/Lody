@@ -4076,6 +4076,30 @@ async fn stop_then_human_message_unpauses_and_delivers_pending_receipt_once() {
         )
         .unwrap();
     assert_eq!(disp, "accepted");
+    // The message itself syncs in after the offer. The turn waits for it, and the
+    // receipt waits for the turn to end.
+    hub.mutate_loro_session_doc(
+        &ws,
+        "sess-caller",
+        false,
+        &LoroSessionDocMutation::AppendUserTurn {
+            turn_id: "human-turn-1".to_string(),
+            user_id: "user-1".to_string(),
+            author: None,
+            status: "pending".to_string(),
+            text: "please continue".to_string(),
+            items: None,
+            input_config: json!({ "prompt": "please continue" }),
+            timestamp: "2026-12-23T10:00:00.000Z".to_string(),
+        },
+    )
+    .unwrap();
+    runtime.notify_data_plane_room_changed(
+        &ws,
+        &DataPlaneRoom::Doc {
+            doc_id: "session-sess-caller".to_string(),
+        },
+    );
 
     // Pending receipt must now be delivered once after the human message unpauses the inbox.
     tokio::time::timeout(Duration::from_secs(5), inbox.receipt_delivered.notified())
