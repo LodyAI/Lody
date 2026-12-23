@@ -4,10 +4,6 @@ mod ext;
 mod fork_conflicts;
 
 pub use ext::E2eeLocalProjectControlPort;
-pub use fork_conflicts::{
-    ForkConflictInput, ForkConflictKey, ForkConflictRecord, ForkConflictResolveOutcome,
-    ForkConflictResolveResult, ForkConflictStatus, ForkConflictStore,
-};
 
 use super::{AuthorizedRemoteE2eeRequest, E2eeBusinessRpcExecutor, E2eeWorkspaceTrustPort};
 use async_trait::async_trait;
@@ -45,7 +41,6 @@ pub struct DaemonE2eeBusinessRpcExecutor {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
-    fork_conflicts: Arc<fork_conflicts::ForkConflictStore>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -55,7 +50,6 @@ struct DispatchContext {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
-    fork_conflicts: Arc<fork_conflicts::ForkConflictStore>,
     trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
@@ -74,20 +68,9 @@ impl DaemonE2eeBusinessRpcExecutor {
             code_collab,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
-            fork_conflicts: Arc::new(fork_conflicts::ForkConflictStore::new()),
             machine_id,
             data_dir,
         }
-    }
-
-    /// Attaches a shared fork-conflict store for encrypted fork-conflict RPCs.
-    #[must_use]
-    pub fn with_fork_conflicts(
-        mut self,
-        fork_conflicts: Arc<fork_conflicts::ForkConflictStore>,
-    ) -> Self {
-        self.fork_conflicts = fork_conflicts;
-        self
     }
 
     /// Attaches the encrypted `local-project/control` executor from the L3 assembly root.
@@ -177,7 +160,6 @@ impl DaemonE2eeBusinessRpcExecutor {
         let code_collab = self.code_collab.as_ref().map(Arc::clone);
         let local_project_control = self.local_project_control.as_ref().map(Arc::clone);
         let agent_config_exchanges = Arc::clone(&self.agent_config_exchanges);
-        let fork_conflicts = Arc::clone(&self.fork_conflicts);
         let machine_id = self.machine_id.clone();
         let data_dir = self.data_dir.clone();
         let principal = principal.clone();
@@ -191,7 +173,6 @@ impl DaemonE2eeBusinessRpcExecutor {
                     code_collab,
                     local_project_control,
                     agent_config_exchanges,
-                    fork_conflicts,
                     trust,
                     machine_id,
                     data_dir,
@@ -384,19 +365,12 @@ fn dispatch(
             params,
         ),
         "machine/list-fork-conflicts" => fork_conflicts::handle_machine_list_fork_conflicts(
-            context.fork_conflicts.as_ref(),
             context.trust.as_ref(),
             !matches!(access, CodeCollabAccess::Member),
             workspace_id,
             params,
         ),
-        "machine/resolve-fork-claim" => fork_conflicts::handle_machine_resolve_fork_claim(
-            &context.service,
-            context.fork_conflicts.as_ref(),
-            context.trust.as_ref(),
-            workspace_id,
-            params,
-        ),
+        "machine/resolve-fork-claim" => fork_conflicts::handle_machine_resolve_fork_claim(params),
         "machine/agent-config" => ext::handle_machine_agent_config(
             &context.service,
             context.agent_config_exchanges.as_ref(),
@@ -1559,6 +1533,7 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };
