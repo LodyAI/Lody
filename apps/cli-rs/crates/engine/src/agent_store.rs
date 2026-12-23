@@ -122,8 +122,17 @@ fn missing() -> Value {
     json!({"ok":false,"code":"not-found","error":"This entry no longer exists."})
 }
 
+fn strip_display_only_fields(c: &mut Value) {
+    if let Some(obj) = c.as_object_mut() {
+        obj.remove("needsReview");
+        obj.remove("accountKind");
+        obj.remove("usesManagedRuntime");
+    }
+}
+
 fn view(c: &Value, revision: u64) -> Value {
     let mut v = lody_ports::strip_managed_profile_legacy_guards(c);
+    strip_display_only_fields(&mut v);
     v["revision"] = json!(revision);
     if let Some(env) = v["env"].as_object_mut() {
         for val in env.values_mut() {
@@ -133,7 +142,57 @@ fn view(c: &Value, revision: u64) -> Value {
     v
 }
 
+fn managed_builtin_runtime_path_key(agent_type: &str) -> Option<&'static str> {
+    match agent_type {
+        "antigravity" => Some("antigravityPath"),
+        "kimi" => Some("kimiPath"),
+        "devin" => Some("devinPath"),
+        "grok" => Some("grokPath"),
+        "claude" => Some("claudeCodeExecutable"),
+        "codex" => Some("codexPath"),
+        "pi" => Some("piPath"),
+        _ => None,
+    }
+}
+
+fn resolve_agent_account_kind(config: &Value) -> Option<&'static str> {
+    if config
+        .get("magpieGatewayUrl")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Some("gateway");
+    }
+    if config
+        .get("codexAuth")
+        .and_then(|v| v.get("mode"))
+        .and_then(Value::as_str)
+        == Some("api-key")
+    {
+        return Some("custom-api");
+    }
+    let has_managed_profile = config.get("codexAuth").is_some_and(|v| !v.is_null())
+        || config.get("accountProfile").is_some_and(|v| !v.is_null());
+    if has_managed_profile {
+        return Some(
+            if config.get("profileSharedAssets").and_then(Value::as_bool) == Some(true) {
+                "isolated-shared"
+            } else {
+                "isolated"
+            },
+        );
+    }
+    match config.get("accountKind").and_then(Value::as_str) {
+        Some("custom-api") => Some("custom-api"),
+        Some("isolated") => Some("isolated"),
+        Some("isolated-shared") => Some("isolated-shared"),
+        Some("gateway") => Some("gateway"),
+        _ => None,
+    }
+}
+
 fn display(config: &Value) -> Value {
+    let clean = lody_ports::strip_managed_profile_legacy_guards(config);
     let mut result = json!({"env":{}});
     for key in [
         "id",
@@ -146,11 +205,37 @@ fn display(config: &Value) -> Value {
         "sessionDefaults",
         "brandId",
     ] {
-        if let Some(v) = config.get(key) {
+        if let Some(v) = clean.get(key).filter(|v| !v.is_null()) {
             result[key] = v.clone();
         }
     }
+    if let Some(account_kind) = resolve_agent_account_kind(&clean) {
+        result["accountKind"] = json!(account_kind);
+    }
+    if clean["cliType"].as_str() == Some("builtin")
+        && let Some(path_key) = clean["agentType"]
+            .as_str()
+            .and_then(managed_builtin_runtime_path_key)
+        && clean
+            .get("runtimeOverrides")
+            .and_then(|o| o.get(path_key))
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+    {
+        result["usesManagedRuntime"] = json!(true);
+    }
     result
+}
+
+fn is_own_machine_flock_row(family: &str, row: &Value, mid: &str) -> bool {
+    let row_machine_id = if family == "providerSetup" {
+        row.get("machineId")
+            .or_else(|| row.get("config").and_then(|c| c.get("machineId")))
+            .and_then(Value::as_str)
+    } else {
+        row.get("machineId").and_then(Value::as_str)
+    };
+    row_machine_id.is_none_or(|m| m == mid)
 }
 
 impl AgentStore {
@@ -806,7 +891,7 @@ impl LoroEngineHub {
                     migrated.insert(id.clone(), row);
                 }
             }
-            for (id, cfg) in migrated {
+            for (id, mut cfg) in migrated {
                 if store.deleted.contains(&id)
                     || store.revisions.contains_key(&id)
                     || store.has_pending_review(&id)
@@ -814,9 +899,11 @@ impl LoroEngineHub {
                 {
                     continue;
                 }
+                let had_account_kind = cfg.get("accountKind").is_some_and(|v| !v.is_null());
+                strip_display_only_fields(&mut cfg);
                 store.sequence += 1;
                 store.revisions.insert(id.clone(), store.sequence);
-                if keep_all || is_plain_local_agent(&cfg) {
+                if keep_all || (!had_account_kind && is_plain_local_agent(&cfg)) {
                     store.put("agentConfig", &id, cfg);
                 } else {
                     store
@@ -842,6 +929,61 @@ impl LoroEngineHub {
             }
             store.migrated = true;
             store.persist(file)?;
+            self.publish_store_projection(ws, room, mid, store)?;
+        }
+        Ok(())
+    }
+
+    fn publish_store_projection(
+        &self,
+        ws: &WorkspaceId,
+        room: &RoomKey,
+        mid: &str,
+        store: &AgentStore,
+    ) -> PortResult<()> {
+        if !store.migrated {
+            return Ok(());
+        }
+        for family in ["agentConfig", "providerSetup"] {
+            let mut desired = Rows::new();
+            for r in &store.rows {
+                if r["key"][0] != family {
+                    continue;
+                }
+                let id = r["key"][1].as_str().ok_or_else(unavailable)?;
+                let mut v = r["value"].clone();
+                if family == "providerSetup" {
+                    v["config"] = display(&v["config"]);
+                } else {
+                    v = display(&v);
+                }
+                desired.insert(id.into(), v);
+            }
+            if family == "agentConfig" {
+                for r in &store.pending_review {
+                    if r["key"][0] != "agentConfig" {
+                        continue;
+                    }
+                    let id = r["key"][1].as_str().ok_or_else(unavailable)?;
+                    let mut v = display(&r["value"]);
+                    v["needsReview"] = json!(true);
+                    desired.insert(id.into(), v);
+                }
+            }
+            for (key, old) in self.flock_scan_prefix(ws, room, &[family])? {
+                let Some(id) = key.get(1) else { continue };
+                match desired.remove(id) {
+                    Some(v) if old != v => self.flock_put(ws, room, &[family, id], &v)?,
+                    Some(_) => {}
+                    None if is_own_machine_flock_row(family, &old, mid) => {
+                        self.flock_delete(ws, room, &[family, id])?
+                    }
+                    None => {}
+                }
+            }
+            for (id, v) in desired {
+                self.flock_put(ws, room, &[family, &id], &v)?;
+            }
         }
         Ok(())
     }
@@ -965,37 +1107,7 @@ impl LoroEngineHub {
                 }
             }
         };
-        for family in ["agentConfig", "providerSetup"] {
-            let mut desired = Rows::new();
-            for r in &store.rows {
-                if r["key"][0] != family {
-                    continue;
-                }
-                let id = r["key"][1].as_str().ok_or_else(unavailable)?;
-                let mut v = r["value"].clone();
-                if family == "providerSetup" {
-                    v["config"] = display(&v["config"]);
-                } else {
-                    v = display(&v);
-                }
-                desired.insert(id.into(), v);
-            }
-            for (key, old) in self.flock_scan_prefix(ws, &room, &[family])? {
-                let Some(id) = key.get(1) else { continue };
-                match desired.remove(id) {
-                    Some(v) if old != v => self.flock_put(ws, &room, &[family, id], &v)?,
-                    None if store.deleted.contains(id)
-                        || store.get("agentConfig", id).is_some() =>
-                    {
-                        self.flock_delete(ws, &room, &[family, id])?
-                    }
-                    _ => {}
-                }
-            }
-            for (id, v) in desired {
-                self.flock_put(ws, &room, &[family, &id], &v)?;
-            }
-        }
+        self.publish_store_projection(ws, &room, mid, store)?;
         if !published_capabilities.is_empty() {
             self.publish_machine_protocol_capabilities(ws, mid, published_capabilities)?;
         }
