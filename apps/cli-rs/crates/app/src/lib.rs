@@ -1415,6 +1415,7 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("machineRpcProxy"))
     }
+    fn refresh_local_project_git_metadata(&self) {}
     /// Workspace RPCs are restricted to approved builtin launch settings.
     fn cloud_provider_check(
         &self,
@@ -1766,6 +1767,28 @@ pub trait ApplicationService: Send + Sync {
         Err(PortError::capability_unavailable("lody_today_edit"))
     }
 
+    /// Dispatches a `plugin/*` machine RPC through the lazy plugin worker.
+    fn plugin_machine_rpc(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _scope_grant: Option<Value>,
+        _method: &str,
+        _params: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+
+    /// Dispatches a local CLI `POST /plugin/control` request through the lazy plugin worker.
+    fn plugin_control_http(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _body: &Value,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("pluginHost"))
+    }
+
     /// Submits concise product feedback from an MCP agent session (`lody_feedback`).
     fn submit_agent_feedback(
         &self,
@@ -1788,6 +1811,17 @@ pub trait ApplicationService: Send + Sync {
         _command: Value,
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("lody_simulator_preview"))
+    }
+
+    /// Handles `ios-simulator/control` and `ios-simulator/agent-control` RPCs.
+    fn ios_simulator_control(
+        &self,
+        _caller: &VerifiedPrincipal,
+        _workspace_id: &WorkspaceId,
+        _params: Value,
+        _path: DevicePreviewCallerPath,
+    ) -> PortResult<Value> {
+        Err(PortError::capability_unavailable("iosSimulator"))
     }
 
     /// Proposes a schedule with optional `destination` and `target` routing fields.
@@ -1836,4 +1870,16 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<Value> {
         Err(PortError::capability_unavailable("codeCollabRpc"))
     }
+}
+
+/// Explicit caller transport path for device preview RPCs (`ios-simulator/*`, `android-emulator/*`).
+/// Callers must pass this explicitly rather than inferring authority from request payload fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicePreviewCallerPath {
+    /// Local host (`/machine-rpc` or MCP tool).
+    Local { from_agent: bool },
+    /// Plaintext remote Streams RPC; requires a verified `proof` from the control plane.
+    PlaintextRemote,
+    /// Encrypted E2EE gateway RPC; already authorized by the E2EE gateway.
+    EncryptedRemote,
 }

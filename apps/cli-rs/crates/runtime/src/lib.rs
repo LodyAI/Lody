@@ -45,6 +45,7 @@ mod mcp_session_read;
 mod mcp_session_read_helpers;
 mod mcp_tools_extra;
 pub(crate) mod memory_providers;
+mod plugin_worker;
 pub mod pr_poller_runner;
 mod project_ops;
 pub mod pty;
@@ -220,6 +221,7 @@ pub struct DaemonRuntime {
     workspaces: Arc<RwLock<FleetWorkspaceTable>>,
     archived_sessions: loro_session_lifecycle::ArchiveTombstoneMap,
     preview_worker: Arc<web_preview::Supervisor>,
+    plugin_worker: Arc<plugin_worker::PluginWorkerSupervisor>,
     preview_candidates: Arc<RwLock<BTreeMap<(WorkspaceId, SessionId), PreviewCandidateRecord>>>,
     auto_title_in_flight: Arc<parking_lot::Mutex<std::collections::BTreeSet<(String, String)>>>,
     fallback_dispatch_locks: FallbackDispatchLockMap,
@@ -344,6 +346,7 @@ impl DaemonRuntime {
             workspaces,
             archived_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             preview_worker: Arc::default(),
+            plugin_worker: Arc::default(),
             preview_candidates: Arc::new(RwLock::new(BTreeMap::new())),
             auto_title_in_flight: Arc::new(parking_lot::Mutex::new(
                 std::collections::BTreeSet::new(),
@@ -537,16 +540,24 @@ impl DaemonRuntime {
         )
     }
 
+    pub fn refresh_local_project_git_metadata(&self) {
+        project_ops::refresh_local_project_git_metadata(self);
+    }
+
     fn register_workspace_project(
         &self,
         workspace_id: &WorkspaceId,
         name: &str,
         root_path: &Path,
     ) -> PortResult<AppResponse> {
-        let git_summary = self.deps.worktree.inspect_git_summary(root_path);
+        let descriptors = project_ops::git_host_descriptors(self);
+        let git_summary = self
+            .deps
+            .worktree
+            .inspect_git_summary_with_hosts(root_path, &descriptors);
         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
         let mut record = project_ops::with_project_store(&self.deps, workspace_id, |store| {
-            store.register_project_at(name, root_path, now_ms)
+            store.register_project_with_git_summary(name, root_path, now_ms, Some(&git_summary))
         })?;
         self.notify_project_catalog_changed(workspace_id);
         if record.git_summary.is_none() {
@@ -2426,6 +2437,7 @@ impl DaemonRuntime {
 
     pub async fn shutdown_with_budget(&self, budget: Duration) {
         self.preview_worker.shutdown();
+        self.plugin_worker.shutdown();
         self.root_cancel.cancel();
         self.release_all_delegated_operation_watches();
         *self.store_mirror_sub.lock() = None;
@@ -2579,8 +2591,11 @@ impl DaemonRuntime {
                     local_project_id.as_ref(),
                     root_path,
                 )?;
+                let descriptors = project_ops::git_host_descriptors(self);
                 Ok(AppResponse::ProjectGitSummary(
-                    self.deps.worktree.inspect_git_summary(&root),
+                    self.deps
+                        .worktree
+                        .inspect_git_summary_with_hosts(&root, &descriptors),
                 ))
             }
             AppQuery::ProbeLocalProjectMember {

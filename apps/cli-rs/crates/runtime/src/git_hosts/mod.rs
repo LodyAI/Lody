@@ -1,4 +1,5 @@
 pub mod discovery;
+pub mod git_transport;
 pub mod github_prs;
 pub mod mr_api;
 pub mod protocol;

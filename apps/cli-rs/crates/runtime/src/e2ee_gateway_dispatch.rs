@@ -283,6 +283,12 @@ fn dispatch(
         "session/preview-create" | "session/preview-status" | "session/preview-revoke" => {
             session_preview(&context.service, principal, workspace_id, method, params)
         }
+        "ios-simulator/control" => context.service.ios_simulator_control(
+            principal,
+            workspace_id,
+            params.clone(),
+            lody_app::DevicePreviewCallerPath::EncryptedRemote,
+        ),
         "project/probe-local-member" => {
             let local_project_id = params
                 .get("localProjectId")
@@ -409,6 +415,10 @@ fn dispatch(
                 .memory_provider_rpc(principal, workspace_id, false, params)
         }
         "plugin/control" => Err(PortError::capability_unavailable("pluginControl")),
+        "plugin/session-create" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "plugin_session_create_unavailable",
+        )),
         "file/preview"
         | "file/download-chunk"
         | "code-collab/open-current-diff"
@@ -1628,6 +1638,7 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
         };

@@ -70,6 +70,7 @@ pub mod keys {
     pub const LODY_E2EE_PRE_HEALTH_BARRIER_FILE: &str = "LODY_E2EE_PRE_HEALTH_BARRIER_FILE";
     pub const LODY_MACHINE_HOST_TYPE: &str = "LODY_MACHINE_HOST_TYPE";
     pub const LODY_SCHEDULES_DISABLED: &str = "LODY_SCHEDULES_DISABLED";
+    pub const LODY_PLUGIN_SAFE_MODE: &str = "LODY_PLUGIN_SAFE_MODE";
     pub const LODY_E2EE_WIPING_BARRIER_FILE: &str = "LODY_E2EE_WIPING_BARRIER_FILE";
     pub const LODY_TONBO_HOLD_SOCKET: &str = "LODY_TONBO_HOLD_SOCKET";
     pub const LODY_TONBO_HOLD_TTL_SECONDS: &str = "LODY_TONBO_HOLD_TTL_SECONDS";
@@ -1093,6 +1094,11 @@ pub fn schedules_disabled_from_process() -> bool {
     std::env::var(keys::LODY_SCHEDULES_DISABLED).as_deref() == Ok("1")
 }
 
+/// Returns `true` when `LODY_PLUGIN_SAFE_MODE=1` disables the plugin host.
+pub fn plugin_safe_mode_from_process() -> bool {
+    std::env::var(keys::LODY_PLUGIN_SAFE_MODE).as_deref() == Ok("1")
+}
+
 /// Isolate a managed checkout from ambient Git auth, URL rewriting and trace sinks.
 pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
@@ -1127,6 +1133,72 @@ pub fn github_checkout_env(repository: &str, header: String) -> BTreeMap<String,
     );
     env.insert("GIT_CONFIG_VALUE_0".into(), header);
     env
+}
+
+/// Isolate a GitHub checkout/fork without adding an auth header (e.g., public or local-only fork).
+pub fn github_isolated_env() -> BTreeMap<String, String> {
+    let mut env = github_checkout_env("", String::new());
+    env.remove("GIT_CONFIG_COUNT");
+    env.remove("GIT_CONFIG_KEY_0");
+    env.remove("GIT_CONFIG_VALUE_0");
+    env
+}
+
+const LODY_BROKER_ENV_KEYS: [&str; 5] = [
+    "LODY_GIT_CRED_BROKER_URL",
+    "LODY_GIT_CRED_BROKER_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_TOKEN",
+    "LODY_GIT_CRED_CONTEXT_FILE",
+    "LODY_GIT_CRED_BROKER_STATE_FILE",
+];
+
+/// Appends `(key, value)` pairs as `GIT_CONFIG_KEY_N`/`GIT_CONFIG_VALUE_N` without clobbering
+/// existing `GIT_CONFIG_*` entries in `base_env` (mirrors TS `appendGitConfigEnvOverlay`).
+pub fn append_git_config_env_overlay(
+    base_env: &BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    if entries.is_empty() {
+        return BTreeMap::new();
+    }
+    let base_index = base_env
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut overlay = BTreeMap::new();
+    for (idx, (key, value)) in entries.iter().enumerate() {
+        overlay.insert(format!("GIT_CONFIG_KEY_{}", base_index + idx), key.clone());
+        overlay.insert(
+            format!("GIT_CONFIG_VALUE_{}", base_index + idx),
+            value.clone(),
+        );
+    }
+    overlay.insert(
+        "GIT_CONFIG_COUNT".to_string(),
+        (base_index + entries.len()).to_string(),
+    );
+    overlay
+}
+
+/// Builds a GitLab checkout environment preserving the daemon's git setup (global config,
+/// credential helpers, proxies, company CAs), dropping Lody broker vars, setting
+/// `GIT_TERMINAL_PROMPT=0`, and appending host-scoped `GIT_CONFIG_*` entries (mirrors TS
+/// `buildGitAuthEnv` for `gitlab-config`).
+pub fn gitlab_checkout_env_from(
+    mut base_env: BTreeMap<String, String>,
+    entries: &[(String, String)],
+) -> BTreeMap<String, String> {
+    for key in LODY_BROKER_ENV_KEYS {
+        base_env.remove(key);
+    }
+    base_env.insert("GIT_TERMINAL_PROMPT".into(), "0".into());
+    let overlay = append_git_config_env_overlay(&base_env, entries);
+    base_env.extend(overlay);
+    base_env
+}
+
+pub fn gitlab_checkout_env(entries: &[(String, String)]) -> BTreeMap<String, String> {
+    gitlab_checkout_env_from(std::env::vars().collect(), entries)
 }
 
 /// Reads an arbitrary environment variable by name, trimming whitespace and returning `None`
