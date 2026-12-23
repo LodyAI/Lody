@@ -79,6 +79,49 @@ impl DaemonRuntime {
             };
             worker.close_session_with_ctx(&ctx, ws, sid, reason, runtime_base_url);
         }));
+        let plugin_worker = Arc::downgrade(&self.plugin_worker);
+        let plugin_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
+        let plugin_dp = Arc::clone(&dp_for_hook);
+        let plugin_e2ee = Arc::clone(&self.e2ee_gateway);
+        let plugin_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
+        let plugin_machine_id = self.deps.machine_id.0.clone();
+        runner.set_interaction_resolved_callback(Arc::new(
+            move |ws, sid, turn_id, req_id, options, selected_opt, cancelled| {
+                let Some(worker) = plugin_worker.upgrade() else {
+                    return;
+                };
+                let ctx = plugin_ctx.clone();
+                let dp = Arc::clone(&plugin_dp);
+                let e2ee = Arc::clone(&plugin_e2ee);
+                let enc_roots = Arc::clone(&plugin_enc_roots);
+                let machine_id = plugin_machine_id.clone();
+                let ws_owned = ws.clone();
+                let sid_owned = sid.to_string();
+                let turn_owned = turn_id.map(ToOwned::to_owned);
+                let req_owned = req_id.to_string();
+                let opts_owned = options.to_vec();
+                let sel_owned = selected_opt.map(ToOwned::to_owned);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || {
+                        crate::plugin_session_events::dispatch_interaction_resolved_event(
+                            &worker,
+                            &ctx,
+                            &dp,
+                            &e2ee,
+                            &enc_roots,
+                            &ws_owned,
+                            &machine_id,
+                            &sid_owned,
+                            turn_owned.as_deref(),
+                            &req_owned,
+                            &opts_owned,
+                            sel_owned.as_deref(),
+                            cancelled,
+                        );
+                    }));
+                }
+            },
+        ));
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,

@@ -84,7 +84,7 @@ pub trait EncryptedPluginRootResolver: Send + Sync {
     fn encrypted_plugin_root(&self, workspace_id: &WorkspaceId) -> PortResult<Option<PathBuf>>;
 }
 
-fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
+pub(crate) fn validate_encrypted_plugin_root(data_dir: &Path, root: &Path) -> PortResult<PathBuf> {
     if !root.is_absolute() {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
@@ -241,7 +241,9 @@ fn map_worker_error(code: Option<&str>, message: &str) -> PortError {
     PortError::new(kind, message)
 }
 
-fn resolve_worker_host_env(data_dir_override: Option<&Path>) -> PortResult<lody_env::HostEnv> {
+pub(crate) fn resolve_worker_host_env(
+    data_dir_override: Option<&Path>,
+) -> PortResult<lody_env::HostEnv> {
     let mut host = lody_env::HostEnv::from_process()
         .map_err(|err| unavailable(format!("Plugin worker host env unavailable: {err}")))?;
     if let Some(dir) = data_dir_override {
@@ -506,7 +508,19 @@ impl PluginWorkerSupervisor {
         Ok((stdin_slot, pending))
     }
 
-    fn send_and_wait(
+    #[cfg(test)]
+    pub(crate) fn set_script_override_for_test(&self, node: PathBuf, script: PathBuf) {
+        *self.script_override.lock() = Some((node, script));
+    }
+
+    pub(crate) fn is_worker_alive(&self) -> bool {
+        self.active
+            .lock()
+            .as_ref()
+            .is_some_and(ActiveWorker::is_alive)
+    }
+
+    pub(crate) fn send_and_wait(
         &self,
         ctx: &PluginLaunchContext,
         user_id: &str,

@@ -1,6 +1,7 @@
 use super::{
-    ArchiveTombstoneMap, DaemonDependencies, LocalProjectDeleteCoordinator, LoroSessionRunner,
-    PreviewCleanupCallback, RoostMutatedCallback, STREAM_FLUSH_INTERVAL,
+    ArchiveTombstoneMap, DaemonDependencies, InteractionResolvedCallback,
+    LocalProjectDeleteCoordinator, LoroSessionRunner, PreviewCleanupCallback, RoostMutatedCallback,
+    STREAM_FLUSH_INTERVAL,
 };
 use crate::kernel_action_exec::{
     LoroActionStep, SessionSlot, TaggedAcpEvent, execute_or_classify_loro_action,
@@ -215,8 +216,8 @@ impl LoroSessionRunner {
                             &ws,
                             session_id,
                             stored.is_none(),
-                            request_id,
-                            selected_option_id,
+                            request_id.clone(),
+                            selected_option_id.clone(),
                             cancelled,
                             decision.notes.clone(),
                             now_ms,
@@ -224,6 +225,15 @@ impl LoroSessionRunner {
                         .await
                         {
                             forwarded = true;
+                            self.notify_interaction_resolved(
+                                &ws,
+                                session_id,
+                                Some(perm_meta.owner.user_turn_id.as_str()),
+                                &request_id,
+                                &perm_meta.options,
+                                selected_option_id.as_deref(),
+                                cancelled,
+                            );
                         }
                     }
                     LoroActionStep::PublishRunningPresence { reason } => {
@@ -622,6 +632,35 @@ impl LoroSessionRunner {
 
     pub(crate) fn set_preview_cleanup_callback(&self, cb: PreviewCleanupCallback) {
         *self.preview_cleanup.write() = Some(cb);
+    }
+
+    pub(crate) fn set_interaction_resolved_callback(&self, cb: InteractionResolvedCallback) {
+        *self.interaction_resolved.write() = Some(cb);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn notify_interaction_resolved(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        turn_id: Option<&str>,
+        request_id: &str,
+        options: &[Value],
+        selected_option_id: Option<&str>,
+        cancelled: bool,
+    ) {
+        let Some(cb) = self.interaction_resolved.read().clone() else {
+            return;
+        };
+        cb(
+            workspace_id,
+            session_id,
+            turn_id,
+            request_id,
+            options,
+            selected_option_id,
+            cancelled,
+        );
     }
 
     pub(crate) fn close_session_preview(&self, workspace_id: &WorkspaceId, session_id: &str) {

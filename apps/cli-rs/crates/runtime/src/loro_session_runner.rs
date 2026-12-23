@@ -87,6 +87,8 @@ pub(crate) type PreviewCleanupCallback = Arc<
         + Send
         + Sync,
 >;
+pub(crate) type InteractionResolvedCallback =
+    Arc<dyn Fn(&WorkspaceId, &str, Option<&str>, &str, &[Value], Option<&str>, bool) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
@@ -98,6 +100,7 @@ pub(crate) struct LoroSessionRunner {
     settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
     supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     preview_cleanup: Arc<RwLock<Option<PreviewCleanupCallback>>>,
+    interaction_resolved: Arc<RwLock<Option<InteractionResolvedCallback>>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
     mcp_stdio_mount_builder: Option<Arc<McpStdioMountBuilder>>,
     pub(crate) mcp_workspace_trust: Option<McpWorkspaceTrust>,
@@ -162,6 +165,7 @@ impl LoroSessionRunner {
             settlement_hook: Arc::new(RwLock::new(None)),
             supervisor_wake: Arc::new(RwLock::new(None)),
             preview_cleanup: Arc::new(RwLock::new(None)),
+            interaction_resolved: Arc::new(RwLock::new(None)),
             mcp_endpoint,
             mcp_stdio_mount_builder,
             mcp_workspace_trust: None,

@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { Effect } from 'effect';
 import { getLodyDataDir } from '@lody/shared/node/installation-profile';
+import type { InternalMachineInput } from '@lody/shared/plugins/internal-machine-contract';
 import type { PluginMachineRequest } from '@lody/shared/plugins/machine-rpc';
 import type { PluginManifest } from '@lody/shared/plugins/manifest-schema';
 import { formatErrorMessage } from '@/utils/format-error';
@@ -17,6 +18,7 @@ import {
   type PluginControlEnvelope,
 } from './plugin-control-approval';
 import { makePluginRuntime, Registry, type PluginRuntime } from './plugin-runtime';
+import { PluginHost } from './workflow/plugin-host';
 
 type MachineRpcFrame = {
   id: number;
@@ -55,6 +57,16 @@ type EraseIdentityPluginsFrame = {
   root: string;
 };
 
+type SessionEventFrame = {
+  id: number;
+  kind: 'session-event';
+  workspaceId: string;
+  machineId: string;
+  encrypted?: boolean;
+  encryptedRoot?: string;
+  frame: Omit<Extract<InternalMachineInput, { type: 'event' }>, 'contextId'>;
+};
+
 type ShutdownFrame = {
   id: number;
   kind: 'shutdown';
@@ -70,6 +82,7 @@ type HostRpcResponse = {
 type WorkerFrame =
   | MachineRpcFrame
   | PluginControlFrame
+  | SessionEventFrame
   | StopWorkspaceFrame
   | EraseIdentityPluginsFrame
   | ShutdownFrame;
@@ -378,6 +391,43 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
   };
 
+  const handleSessionEvent = async (frame: SessionEventFrame) => {
+    if (isSafeMode() || shuttingDown) {
+      send({ id: frame.id, ok: true, result: { delivered: false } });
+      return;
+    }
+    let encRoot: string | undefined;
+    if (frame.encrypted) {
+      const validated = validateEncryptedRoot(frame.encryptedRoot);
+      if (!validated) {
+        send({
+          id: frame.id,
+          ok: false,
+          code: 'forbidden',
+          error: 'Encrypted plugin root required',
+        });
+        return;
+      }
+      encRoot = validated;
+    }
+    try {
+      const runtime = await getRuntime(frame.workspaceId, frame.machineId, encRoot);
+      await runtime.runPromise(
+        Effect.flatMap(PluginHost, (host) =>
+          host.broadcast(frame.frame, async () => !shuttingDown)
+        )
+      );
+      send({ id: frame.id, ok: true, result: { delivered: true } });
+    } catch (err) {
+      send({
+        id: frame.id,
+        ok: false,
+        code: 'internal',
+        error: formatErrorMessage(err),
+      });
+    }
+  };
+
   const rl = createInterface({ input: inStream, crlfDelay: Infinity });
   rl.on('line', (line) => {
     const trimmed = line.trim();
@@ -418,6 +468,10 @@ export function createRustPluginWorker(options: RustPluginWorkerOptions = {}) {
     }
     if (frame.kind === 'plugin-control') {
       track(handlePluginControl(frame));
+      return;
+    }
+    if (frame.kind === 'session-event') {
+      track(handleSessionEvent(frame));
       return;
     }
     if (frame.kind === 'stop-workspace') {
