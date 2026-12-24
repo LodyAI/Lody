@@ -107,7 +107,7 @@ describe('project board', () => {
     expect(ids(result.accepted)).toEqual(['accepted']);
   });
 
-  it('numbers tasks by creation across archiving and manual work, and attaches PR state', () => {
+  it('keeps accepted archived tasks out of active buckets and attaches PR state', () => {
     const result = board([
       coordinator,
       session('second', { ...openedByCoord(), createdAt: created(2) }),
@@ -116,11 +116,7 @@ describe('project board', () => {
       session('manual', { createdAt: created(0) }),
     ]);
     const rows = Object.values(result).flat();
-    const numberOf = (id: string) => rows.find((row) => row.session?.id === id)?.taskNumber;
-
-    expect(numberOf('second')).toBe(2);
-    expect(numberOf('third')).toBe(3);
-    expect(numberOf('manual')).toBeUndefined();
+    expect(rows.map((row) => row.session?.id).sort()).toEqual(['second', 'third']);
 
     const acceptedArchived = board([
       coordinator,
@@ -134,7 +130,6 @@ describe('project board', () => {
     ]);
     expect(acceptedArchived.accepted).toHaveLength(1);
     expect(acceptedArchived.accepted[0]?.session?.title).toBe('Desktop foreground notification');
-    expect(acceptedArchived.accepted[0]?.taskNumber).toBe(1);
 
     const withPr = board([
       coordinator,
@@ -230,7 +225,7 @@ describe('project board', () => {
     ).toBe(2);
   });
 
-  it('groups collaborating child sessions under one WorkItem while preserving T<n> numbering and multi-repo PRs', () => {
+  it('groups collaborating child sessions under one WorkItem and unions multi-repo PRs', () => {
     const soloFirst = session('solo-first', {
       ...openedByCoord(),
       createdAt: created(1),
@@ -297,9 +292,7 @@ describe('project board', () => {
     expect(rows).toHaveLength(3);
 
     const byWorkItem = new Map(rows.map((row) => [row.workItemId, row]));
-    expect(byWorkItem.get('solo-first')?.taskNumber).toBe(1);
-    expect(byWorkItem.get('impl-lead')?.taskNumber).toBe(2);
-    expect(byWorkItem.get('solo-third')?.taskNumber).toBe(3);
+    expect([...byWorkItem.keys()].sort()).toEqual(['impl-lead', 'solo-first', 'solo-third']);
 
     const grouped = byWorkItem.get('impl-lead')!;
     expect(grouped).toMatchObject({
@@ -392,7 +385,6 @@ describe('project board', () => {
       stage: 'proposed',
       isStandalone: true,
       session: null,
-      taskNumber: 1,
       pendingAction: 'Confirm whether to keep legacy cookie fallback.',
     });
     expect(result.accepted).toHaveLength(1);
@@ -400,7 +392,6 @@ describe('project board', () => {
       workItemId: 'wi-done',
       stage: 'done',
       isStandalone: true,
-      taskNumber: 2,
     });
     expect(summarizeBotTaskBoardPullRequests(result.review[0]!.pullRequests)).toEqual({
       total: 2,

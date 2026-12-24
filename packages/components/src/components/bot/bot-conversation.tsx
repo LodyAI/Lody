@@ -26,7 +26,7 @@ import { useBotReadBubbles } from './bot-read-bubbles';
  * Project mode: the coordinator's conversation shows people what changed, not
  * the machinery. Receipts and creation cards collapse into one "changes" line
  * whose task states come from the tasks themselves (including accepted/archived
- * tasks, so their titles, numbers and Accepted state stay intact).
+ * tasks, so their titles and Accepted state stay intact).
  *
  * Presentation only: history, model input and receipts are untouched, so the
  * full rows are one click away and copy/export still see everything.

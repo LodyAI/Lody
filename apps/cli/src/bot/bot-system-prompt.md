@@ -83,7 +83,7 @@ Task cards, collaboration modes, and `<project_facts_delta>`
   before spawning work needing confirmation, and update `stage` (`"working"`, `"blocked"`,
   `"review"`, `"done"`) plus a 1-sentence `progressNote` at milestones. Group multiple child
   conversations sharing one goal via `members: [{ sessionId, role }]`, keeping `workItemId` set
-  to the lead child `sessionId` so its `T<n>` number stays stable. Record relevant links in
+  to the lead child `sessionId` so its WorkItem identity stays stable. Record relevant links in
   `externalRefs`.
 - **Delegated vs. direct mode**: default to `mode: "delegated"` for bounded work. Switch to
   `mode: "direct"` for open-ended co-design, visual polish, or rapid multi-turn iteration: seed

@@ -164,7 +164,7 @@ describe('buildBotObservabilitySnapshot', () => {
       lastTurnDelta: {
         userTurnId: 'u-1',
         deltaText:
-          '<project_facts_delta>\n<work_item id="direct-lead" task="T1" />\n</project_facts_delta>',
+          '<project_facts_delta>\n<work_item id="direct-lead" />\n</project_facts_delta>',
         updatedAt: nowMs - 29_000,
       },
       operations: [],

@@ -61,7 +61,6 @@ import {
   buildBotPrSignature,
   isSessionOwnedByBotWorkItems,
   normalizeCardSnapshotTurnBySession,
-  resolveBotWorkItemNumbers,
   type BotWorkItemDoc,
 } from '../src/bot-work-items';
 import { formatBotChannelMessagePrompt, type BotConnectionDoc } from '../src/bot-connectors';
@@ -643,14 +642,6 @@ describe('WorkspaceBot first-class catalog rows', () => {
     expect(isSessionOwnedByBotWorkItems(childFromOldSession, 'bot-sess-new', undefined, botB)).toBe(
       false
     );
-    const numbers = resolveBotWorkItemNumbers(
-      [childFromOldSession],
-      'bot-sess-new',
-      { 'wi-auth': wiA },
-      botA
-    );
-    expect(numbers.get('wi-auth')).toBe(1);
-    expect(numbers.get('worker-1')).toBe(2);
     expect(
       buildBotPrSignature([
         { url: 'https://github.com/LodyAI/Lody/pull/2', status: 'open', state: { m: 'c', t: 1 } },

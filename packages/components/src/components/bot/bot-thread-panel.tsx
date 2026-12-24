@@ -50,20 +50,18 @@ import { useBotReadBubbles } from './bot-read-bubbles';
 import { BotComposerReplyBanner } from './bot-reply-ui';
 import {
   collectThreadLinkedSessionIds,
+  dedupeThreadLinkedTasks,
   filterThreadStreamItems,
   resolveAssistantCausalTurnId,
   type BotThreadDirectoryIndex,
 } from './bot-thread-model';
 import { useBotTasksData } from './bot-task-board';
 import {
-  formatTaskNumber,
-  hasMultiplePullRequestRepos,
   resolveOrderedSessionPullRequests,
-  resolveOwnerSessionForPullRequest,
   type BotTaskBoardBucket,
   type BotTaskBoardRow,
 } from './bot-task-board-model';
-import { BotTaskBoardPrMenu } from './bot-task-board-pr-menu';
+import { BotTaskBoardPrStack } from './bot-task-board-pr-stack';
 import {
   useBotActionExecutor,
   type BotBubbleActionExecutionRequest,
@@ -98,6 +96,7 @@ const styles = stylex.create({
     flexWrap: 'wrap',
     alignItems: 'center',
     gap: space[1.5],
+    minWidth: 0,
     paddingBlock: space[2],
     paddingInline: space[3],
     borderBottomWidth: '0.5px',
@@ -115,6 +114,7 @@ const styles = stylex.create({
   },
   linkedItemGroup: {
     display: 'inline-flex',
+    flexWrap: 'wrap',
     alignItems: 'center',
     gap: space[1],
     minWidth: 0,
@@ -124,8 +124,9 @@ const styles = stylex.create({
     display: 'inline-flex',
     alignItems: 'center',
     gap: space[1.5],
-    maxWidth: 260,
+    maxWidth: 'min(260px, 100%)',
     minWidth: 0,
+    overflow: 'hidden',
     paddingBlock: 2,
     paddingInline: space[2],
     borderWidth: 0,
@@ -135,11 +136,6 @@ const styles = stylex.create({
     fontSize: text.footnoteSize,
     lineHeight: text.footnoteLeading,
     cursor: 'pointer',
-  },
-  taskNumber: {
-    flexShrink: 0,
-    fontVariantNumeric: 'tabular-nums',
-    color: colors.secondaryLabel,
   },
   taskTitle: {
     minWidth: 0,
@@ -196,15 +192,24 @@ function ThreadLinkedTaskItem({
     task?.session?.title?.trim() ||
     meta?.title?.trim() ||
     t('sessions.untitled', 'Untitled session');
-  const number = formatTaskNumber(task?.taskNumber ?? null);
   const bucket = task?.bucket ?? (meta?.isArchived ? 'accepted' : undefined);
-  const prs =
-    task?.pullRequests && task.pullRequests.length > 0
-      ? task.pullRequests
-      : meta
-        ? resolveOrderedSessionPullRequests(meta)
-        : [];
-  const showRepo = hasMultiplePullRequestRepos(prs);
+  const prs = useMemo(
+    () =>
+      task?.pullRequests && task.pullRequests.length > 0
+        ? task.pullRequests
+        : meta
+          ? resolveOrderedSessionPullRequests(meta)
+          : [],
+    [meta, task?.pullRequests]
+  );
+  const prStackRow = useMemo(
+    () => ({
+      session: task?.session ?? meta ?? null,
+      members: task?.members ?? [],
+      pullRequests: prs,
+    }),
+    [meta, prs, task?.members, task?.session]
+  );
 
   return (
     <div {...stylex.props(styles.linkedItemGroup)} data-coordinator-thread-linked-task="">
@@ -214,7 +219,6 @@ function ThreadLinkedTaskItem({
         onClick={() => onOpenTask(sessionId)}
         {...stylex.props(styles.taskChip)}
       >
-        {number ? <span {...stylex.props(styles.taskNumber)}>{number}</span> : null}
         <span {...stylex.props(styles.taskTitle)}>{title}</span>
         {bucket ? (
           <span {...stylex.props(styles.state, styles[`state${bucket}`])}>
@@ -222,15 +226,14 @@ function ThreadLinkedTaskItem({
           </span>
         ) : null}
       </button>
-      {prs.map((pr) => (
-        <BotTaskBoardPrMenu
-          key={pr.url}
-          sessionId={task ? resolveOwnerSessionForPullRequest(task, pr.url) : sessionId}
-          pr={pr}
-          showRepoPrefix={showRepo}
+      {prs.length > 0 ? (
+        <BotTaskBoardPrStack
+          row={prStackRow}
+          fallbackSessionId={sessionId}
+          popoverAlign="start"
           onOpenPr={onOpenPr}
         />
-      ))}
+      ) : null}
     </div>
   );
 }
@@ -482,9 +485,9 @@ export function BotThreadPanel({
     [filteredItems]
   );
 
-  const linkedSessionIds = useMemo(
-    () => collectThreadLinkedSessionIds(threadMessages),
-    [threadMessages]
+  const linkedTasks = useMemo(
+    () => dedupeThreadLinkedTasks(collectThreadLinkedSessionIds(threadMessages), tasks),
+    [tasks, threadMessages]
   );
 
   const defaultRootReplyRef = useMemo<BotReplyRef | null>(() => {
@@ -749,16 +752,16 @@ export function BotThreadPanel({
       <SessionConversationPage
         className={stylex.props(styles.fullHeight).className}
         subHeaderSlot={
-          linkedSessionIds.length > 0 ? (
+          linkedTasks.length > 0 ? (
             <div {...stylex.props(styles.linkedHeader)} data-coordinator-thread-linked-bar="">
               <span {...stylex.props(styles.linkedLabel)}>
                 {t('bot.thread.linkedTasks', 'Linked conversations')}
               </span>
-              {linkedSessionIds.map((id) => (
+              {linkedTasks.map(({ key, sessionId, task }) => (
                 <ThreadLinkedTaskItem
-                  key={id}
-                  sessionId={id}
-                  task={tasks.get(id)}
+                  key={key}
+                  sessionId={sessionId}
+                  task={task}
                   onOpenTask={onOpenTask}
                   onOpenPr={onOpenPr}
                 />

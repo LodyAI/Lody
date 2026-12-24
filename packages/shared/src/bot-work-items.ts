@@ -69,7 +69,6 @@ export type BotExternalRef = z.infer<typeof BotExternalRefSchema>;
 
 export type BotWorkItemDoc = {
   id: string;
-  taskNumber?: number;
   title?: string;
   stage?: BotWorkItemStage;
   origin?: BotWorkItemOrigin;
@@ -171,16 +170,11 @@ export function normalizeBotWorkItemDoc(
     }
   );
   const modeParsed = BotCollaborationModeSchema.safeParse(raw.mode);
-  const taskNumber =
-    typeof raw.taskNumber === 'number' && Number.isSafeInteger(raw.taskNumber) && raw.taskNumber > 0
-      ? raw.taskNumber
-      : undefined;
   const acceptedAt = normalizePositiveTimestamp(raw.acceptedAt);
   const archivedAt = normalizePositiveTimestamp(raw.archivedAt);
   const externalRefs = normalizeBotExternalRefs(raw.externalRefs);
   return {
     id,
-    ...(taskNumber !== undefined ? { taskNumber } : {}),
     ...(title ? { title } : {}),
     ...(stageParsed.success ? { stage: stageParsed.data } : {}),
     ...(originParsed.success ? { origin: originParsed.data } : {}),
@@ -357,81 +351,6 @@ export function isSessionOwnedByBotWorkItems(
   }
   const explicitWorkItemId = session.workItemId?.trim();
   return Boolean(explicitWorkItemId && workItems && workItems[explicitWorkItemId]);
-}
-
-function workItemSessionCreatedMs(createdAt: string | undefined): number {
-  return createdAt ? (normalizePositiveTimestamp(Date.parse(createdAt)) ?? 0) : 0;
-}
-
-/**
- * Single source of truth for stable `T1..Tn` numbering across all `0..N`-member
- * WorkItems (session-backed groups AND standalone Blackboard task cards).
- *
- * Indexes both `workItemId -> number` and `memberSessionId -> number`.
- */
-export function resolveBotWorkItemNumbers(
-  sessions: readonly BotWorkItemSessionRef[],
-  botSessionId: string | null,
-  workItems?: Readonly<Record<string, BotWorkItemDoc>> | null,
-  botId?: BotId | null
-): Map<string, number> {
-  const groups = new Map<string, { earliestMs: number; memberIds: string[] }>();
-
-  for (const session of sessions) {
-    if (!isSessionOwnedByBotWorkItems(session, botSessionId, workItems, botId)) continue;
-    const workItemId = resolveEffectiveWorkItemId(session);
-    const ts = workItemSessionCreatedMs(session.createdAt);
-    const existing = groups.get(workItemId);
-    if (existing) {
-      if (ts > 0 && (existing.earliestMs === 0 || ts < existing.earliestMs)) {
-        existing.earliestMs = ts;
-      }
-      existing.memberIds.push(session.id);
-    } else {
-      const docCreated = workItems?.[workItemId]?.createdAt;
-      const initialEarliest =
-        ts > 0 ? ts : typeof docCreated === 'number' && docCreated > 0 ? docCreated : 0;
-      groups.set(workItemId, { earliestMs: initialEarliest, memberIds: [session.id] });
-    }
-  }
-
-  for (const [workItemId, doc] of Object.entries(workItems ?? {})) {
-    if (groups.has(workItemId)) continue;
-    const docCreated = typeof doc?.createdAt === 'number' && doc.createdAt > 0 ? doc.createdAt : 0;
-    groups.set(workItemId, { earliestMs: docCreated, memberIds: [] });
-  }
-
-  const ordered = [...groups.entries()].sort(
-    ([idA, a], [idB, b]) => a.earliestMs - b.earliestMs || idA.localeCompare(idB)
-  );
-  const used = new Set<number>();
-  for (const [workItemId] of ordered) {
-    const explicitNum = workItems?.[workItemId]?.taskNumber;
-    if (typeof explicitNum === 'number' && Number.isSafeInteger(explicitNum) && explicitNum > 0) {
-      used.add(explicitNum);
-    }
-  }
-  const result = new Map<string, number>();
-  let nextFallback = 1;
-  for (const [workItemId, group] of ordered) {
-    const explicitNum = workItems?.[workItemId]?.taskNumber;
-    let num: number;
-    if (typeof explicitNum === 'number' && Number.isSafeInteger(explicitNum) && explicitNum > 0) {
-      num = explicitNum;
-    } else {
-      while (used.has(nextFallback)) {
-        nextFallback += 1;
-      }
-      num = nextFallback;
-      used.add(num);
-      nextFallback += 1;
-    }
-    result.set(workItemId, num);
-    for (const memberId of group.memberIds) {
-      result.set(memberId, num);
-    }
-  }
-  return result;
 }
 
 /**
