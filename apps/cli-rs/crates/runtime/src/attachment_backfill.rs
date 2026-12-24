@@ -282,10 +282,8 @@ async fn scan_and_enqueue_workspace(
             if meta.is_deleted || meta.is_archived {
                 return None;
             }
-            let entries = ctx_read
-                .data_plane
-                .read_loro_session_history_entries(&ctx_read.workspace_id, &sid_read)
-                .ok()?;
+            let is_roost = meta.history_backend.as_deref() == Some("roost");
+            let entries = read_history_entries(&ctx_read, &sid_read, is_roost).ok()?;
             let mq_entries = ctx_read
                 .data_plane
                 .read_loro_session_mq_entries(&ctx_read.workspace_id, &sid_read)
@@ -730,6 +728,20 @@ struct ReferencedLocalFile {
     mime_type: String,
 }
 
+fn read_history_entries(
+    ctx: &BackfillContext,
+    session_id: &str,
+    is_roost: bool,
+) -> PortResult<Vec<Value>> {
+    if is_roost {
+        ctx.data_plane
+            .roost_read_raw_entries(&ctx.workspace_id, session_id)
+    } else {
+        ctx.data_plane
+            .read_loro_session_history_entries(&ctx.workspace_id, session_id)
+    }
+}
+
 fn find_referenced_local_file(
     entries: &[Value],
     file_id: &str,
@@ -937,9 +949,7 @@ fn backfill_session_file_once(
         return Ok(());
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let entries = ctx
-        .data_plane
-        .read_loro_session_history_entries(&ctx.workspace_id, session_id)?;
+    let entries = read_history_entries(ctx, session_id, is_roost)?;
     let mq_entries = ctx
         .data_plane
         .read_loro_session_mq_entries(&ctx.workspace_id, session_id)
@@ -1098,9 +1108,7 @@ fn backfill_session_image_once(
         return Ok(());
     }
     let is_roost = meta.history_backend.as_deref() == Some("roost");
-    let entries = ctx
-        .data_plane
-        .read_loro_session_history_entries(&ctx.workspace_id, session_id)?;
+    let entries = read_history_entries(ctx, session_id, is_roost)?;
     let mq_entries = ctx
         .data_plane
         .read_loro_session_mq_entries(&ctx.workspace_id, session_id)

@@ -30,8 +30,9 @@ export async function control(daemon: DaemonHandle, payload: Record<string, unkn
 
 /** Everything a conversation needs in one workspace: a project, an Agent and a reader. */
 export async function openWorkspace(daemon: DaemonHandle, workspaceId: string) {
-  const { ownerUserId } = await control(daemon, { type: 'list' });
-  const userId = workspaceId.startsWith('lw_') ? ownerUserId : daemon.userId;
+  // The Node daemon has one local workspace and no endpoint for them.
+  const local = daemon.target === 'rust' && workspaceId.startsWith('lw_');
+  const userId = local ? (await control(daemon, { type: 'list' })).ownerUserId : daemon.userId;
   const scoped = { ...daemon, workspaceId, userId } as DaemonHandle;
   const dp = await daemon.connectDataPlane();
   const parent = fs.mkdtempSync(path.join(daemon.tmpRoot, 'repo-'));
@@ -54,7 +55,14 @@ export async function openWorkspace(daemon: DaemonHandle, workspaceId: string) {
     projectId: added.json.result.localProjectId as string,
   };
 }
-export type OpenWorkspace = Awaited<ReturnType<typeof openWorkspace>>;
+type SignTurn = (turn: {
+  machineId: string;
+  sessionId: string;
+  turnId: string;
+  inputConfig: unknown;
+}) => Promise<string>;
+/** `sign` is set for encrypted workspaces, where Agents only run signed messages. */
+export type OpenWorkspace = Awaited<ReturnType<typeof openWorkspace>> & { sign?: SignTurn };
 
 /** Starts a conversation, waits for the Agent's reply and returns the session id. */
 export async function chat(
@@ -62,7 +70,8 @@ export async function chat(
   backend: Backend,
   prompt: string,
   attachments: Record<string, unknown>[] = [],
-  sessionId: string = crypto.randomUUID()
+  sessionId: string = crypto.randomUUID(),
+  replyFinished = true
 ) {
   const { daemon, dp } = ws;
   const { workspaceId, machineId, userId } = daemon;
@@ -104,6 +113,7 @@ export async function chat(
       inputBlocks: [{ type: 'text', text: prompt }, ...attachments],
     }),
   };
+  const e2eeIntent = await ws.sign?.({ machineId, sessionId, turnId, inputConfig });
   if (backend === 'loro') {
     const room = { scope: 'doc' as const, docId: roomId };
     await dp.join(workspaceId, peer, room);
@@ -112,6 +122,7 @@ export async function chat(
       userId,
       inputBlocks: inputConfig.inputBlocks,
       extraItems: attachments,
+      e2eeIntent,
     });
     dp.sendUpdate(workspaceId, peer, room, {
       kind: 'doc-update',
@@ -136,67 +147,100 @@ export async function chat(
           finished: true,
           items: [{ type: 'text', text: prompt }, ...attachments],
           inputConfig,
+          ...(e2eeIntent && { e2eeIntent }),
         },
       },
     });
     assert.equal(written.final?.success, true, JSON.stringify(written.final));
   }
   setMeta({ ...fields, latestUserMsgId: turnId });
-  await waitUntil(
-    async () => {
-      const turns = (await history(daemon, sessionId)) ?? [];
-      return turns.some((turn) => turn.role === 'assistant' && turn.finished === true);
-    },
-    `${backend} reply in ${workspaceId}`,
-    25_000
-  );
+  await waitForReply(daemon, sessionId, turnId, prompt, replyFinished);
   return sessionId;
 }
 
-/** Sends another message to a conversation of either kind and waits for the reply. */
-export async function continueChat(ws: OpenWorkspace, sessionId: string, prompt: string) {
+async function waitForReply(
+  daemon: DaemonHandle,
+  sessionId: string,
+  id: string,
+  prompt: string,
+  finished = true
+) {
+  const reply = await waitUntil(
+    async () => {
+      const turns = (await history(daemon, sessionId)) ?? [];
+      return turns.find((turn) => turn.userTurnId === id && turn.finished === finished);
+    },
+    `reply to "${prompt}"`,
+    25_000
+  );
+  // The Agent repeats what it was sent. Nobody but the owner writes in these tests.
+  assert.doesNotMatch(JSON.stringify(reply.items), /another workspace member/);
+}
+
+/** Sends another message to a conversation and waits for the reply. */
+export async function continueChat(
+  ws: OpenWorkspace,
+  backend: Backend,
+  sessionId: string,
+  prompt: string
+) {
   const { machineId, workspaceId, userId } = ws.daemon;
   const id = crypto.randomUUID();
-  const written = await ws.daemon.sessionControl({
-    type: 'session/history-write',
-    machineId,
-    workspaceId,
-    sessionId,
-    operation: 'append',
-    payload: {
-      entry: {
-        id,
-        role: 'user',
-        userId,
-        timestamp: new Date().toISOString(),
-        status: 'pending',
-        finished: true,
-        items: [{ type: 'text', text: prompt }],
-        inputConfig: { prompt, cliType: 'custom', agentType: 'mock-parity-v2' },
-      },
-    },
-  });
-  assert.equal(written.final?.success, true, JSON.stringify(written.final));
+  const peer = `peer-${id.slice(0, 8)}`;
+  const docId = `session-${sessionId}`;
+  const inputConfig = {
+    prompt,
+    cliType: 'custom',
+    agentType: 'mock-parity-v2',
+    modelId: 'v2-pro',
+    modeId: 'agent',
+  };
+  const e2eeIntent = await ws.sign?.({ machineId, sessionId, turnId: id, inputConfig });
   const dp = await ws.daemon.connectDataPlane();
   try {
-    const peer = `peer-${id.slice(0, 8)}`;
+    if (backend === 'loro') {
+      const room = { scope: 'doc' as const, docId };
+      const joined = await dp.join(workspaceId, peer, room);
+      const doc = new LoroDoc();
+      doc.import(Buffer.from(joined.payload.dataBase64, 'base64'));
+      appendSessionUserTurn(doc, sessionId, id, prompt, { userId, e2eeIntent });
+      dp.sendUpdate(workspaceId, peer, room, {
+        kind: 'doc-update',
+        dataBase64: Buffer.from(doc.export({ mode: 'snapshot' })).toString('base64'),
+      });
+    } else {
+      const { final } = await ws.daemon.sessionControl({
+        type: 'session/history-write',
+        machineId,
+        workspaceId,
+        sessionId,
+        operation: 'append',
+        payload: {
+          entry: {
+            id,
+            role: 'user',
+            userId,
+            timestamp: new Date().toISOString(),
+            status: 'pending',
+            finished: true,
+            items: [{ type: 'text', text: prompt }],
+            inputConfig,
+            ...(e2eeIntent && { e2eeIntent }),
+          },
+        },
+      });
+      assert.equal(final?.success, true, JSON.stringify(final));
+    }
     await dp.join(workspaceId, peer, { scope: 'meta' });
     const meta = new Flock(peer);
-    meta.set(['m', `session-${sessionId}`, 'latestUserMsgId'], id);
+    meta.set(['m', docId, 'latestUserMsgId'], id);
     dp.sendUpdate(
       workspaceId,
       peer,
       { scope: 'meta' },
       { kind: 'flock-json', bundle: meta.exportJson() }
     );
-    await waitUntil(
-      async () => {
-        const turns = (await history(ws.daemon, sessionId)) ?? [];
-        return turns.some((turn) => turn.userTurnId === id && turn.finished === true);
-      },
-      `reply to "${prompt}"`,
-      25_000
-    );
+    await waitForReply(ws.daemon, sessionId, id, prompt);
   } finally {
     await dp.close();
   }
@@ -284,10 +328,49 @@ export async function history(daemon: DaemonHandle, sessionId: string, allowMiss
     query: { kind: 'readAll' },
   });
   if (status !== 200 || final?.success !== true) {
+    // The Node daemon serves these conversations as documents only.
+    if (final?.error === 'Session does not use Roost history.') return document(daemon, sessionId);
     if (allowMissing) return null;
     throw new Error(`history-read failed: ${status} ${JSON.stringify(final)}`);
   }
   return final.result as any[];
+}
+
+/** The turns in the conversation's Loro document. */
+export async function document(daemon: DaemonHandle, sessionId: string) {
+  const dp = await daemon.connectDataPlane();
+  try {
+    const room = { scope: 'doc' as const, docId: `session-${sessionId}` };
+    const joined = await dp.join(daemon.workspaceId, `reader-${sessionId.slice(0, 8)}`, room);
+    const doc = new LoroDoc();
+    doc.import(Buffer.from(joined.payload.dataBase64, 'base64'));
+    return doc.toJSON().history as any[];
+  } finally {
+    dp.close();
+  }
+}
+
+/** Calls a Lody tool as the Agent of `sessionId` would. */
+export async function callMcp(ws: OpenWorkspace, sessionId: string, name: string, args: object) {
+  const { daemon } = ws;
+  const response = await daemon.requestUds(
+    daemon.runInfo.controlSocketPath,
+    'POST',
+    '/mcp-control',
+    { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } },
+    {
+      'x-lody-local-token': daemon.runInfo.token,
+      'x-lody-local-control': '1',
+      'x-lody-mcp-session-id': sessionId,
+      'x-lody-mcp-workspace-id': daemon.workspaceId,
+      'x-lody-mcp-machine-id': daemon.machineId,
+      'x-lody-mcp-workdir-b64': Buffer.from(daemon.tmpRoot).toString('base64url'),
+    },
+    { timeoutMs: 20_000 }
+  );
+  const result = response.json?.result;
+  assert.ok(result && !result.isError, JSON.stringify(response.json));
+  return JSON.parse(result.content[0].text);
 }
 
 /** Files under `root` that contain `needle`. */

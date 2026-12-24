@@ -675,6 +675,27 @@ impl ApplicationService for DaemonRuntime {
         self.local_workspaces.clone()
     }
 
+    fn is_workspace_busy(&self, workspace_id: &WorkspaceId) -> bool {
+        self.loro_runner
+            .as_ref()
+            .is_some_and(|runner| runner.is_workspace_busy(workspace_id))
+    }
+
+    fn copy_workspace_files(&self, source: &WorkspaceId, target: &WorkspaceId) -> PortResult<()> {
+        self.deps.diff_store.copy_workspace_diffs(source, target)?;
+        let root = self.attachments.root_dir();
+        let folder = self
+            .local_workspaces
+            .as_ref()
+            .and_then(|port| port.directory(source));
+        let from = folder.as_deref().unwrap_or(&root);
+        crate::workspace_move_files::copy_workspace_files(from, &root, source, target)
+    }
+
+    fn upload_workspace_files(&self, workspace_id: &WorkspaceId) {
+        self.maybe_enable_attachment_backfill(workspace_id);
+    }
+
     fn clock(&self) -> Arc<dyn ClockPort> {
         Arc::clone(&self.deps.clock)
     }

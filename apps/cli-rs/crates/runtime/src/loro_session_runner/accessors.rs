@@ -8,7 +8,7 @@ use crate::kernel_action_exec::{
 };
 use crate::loro_session_lifecycle::{
     SessionSlotMap, SupervisorWakeCallback, collect_active_session_ids,
-    collect_busy_or_draining_session_ids, wait_for_slot_drain_finish,
+    collect_busy_or_draining_session_ids, is_busy_or_draining, wait_for_slot_drain_finish,
 };
 use crate::machine_monitor::ResidentAgent;
 use crate::session_history_sink::{
@@ -1141,6 +1141,14 @@ impl LoroSessionRunner {
 
     pub(crate) fn busy_or_draining_session_ids(&self) -> Vec<String> {
         collect_busy_or_draining_session_ids(&self.slots, self.deps.clock.now_epoch_ms().as_u64())
+    }
+
+    pub(crate) fn is_workspace_busy(&self, workspace_id: &WorkspaceId) -> bool {
+        let now_ms = self.deps.clock.now_epoch_ms().as_u64();
+        let slots = self.slots.lock();
+        slots.iter().any(|((workspace, _), slot)| {
+            *workspace == workspace_id.0 && is_busy_or_draining(&slot.lock(), now_ms)
+        })
     }
 
     pub(crate) fn spawn_tracked_task<F>(&self, handle: &tokio::runtime::Handle, fut: F)

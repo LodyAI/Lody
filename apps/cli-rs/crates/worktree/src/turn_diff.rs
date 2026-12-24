@@ -2578,6 +2578,27 @@ impl DiffStorePort for LocalTurnDiffStore {
         drop(self.stores.lock().remove(&workspace_id.0));
     }
 
+    fn copy_workspace_diffs(&self, source: &WorkspaceId, target: &WorkspaceId) -> PortResult<()> {
+        let (from, to) = (self.db_path(&source.0), self.db_path(&target.0));
+        if !from.exists() || to.exists() {
+            return Ok(());
+        }
+        let io_failed = |err: std::io::Error| {
+            PortError::from_source(PortErrorKind::Unavailable, "copy workspace diffs", err)
+        };
+        let partial = to.with_extension("moving");
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir).map_err(io_failed)?;
+        }
+        if partial.exists() {
+            fs::remove_file(&partial).map_err(io_failed)?;
+        }
+        Connection::open(&from)
+            .and_then(|db| db.execute("VACUUM INTO ?1", [partial.to_string_lossy()]))
+            .map_err(map_sql)?;
+        fs::rename(&partial, &to).map_err(io_failed)
+    }
+
     fn erase_workspace_diffs(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
         drop(self.stores.lock().remove(&workspace_id.0));
         let dir = self

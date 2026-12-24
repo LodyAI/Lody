@@ -46,6 +46,7 @@ mod startup_workspaces;
 pub mod terminal;
 mod today_assets_ipc;
 mod workspace_bundle_cli;
+mod workspace_move;
 pub use workspace_bundle_cli::{
     WORKSPACE_BUNDLE_PLAINTEXT_WARNING, WorkspaceExportArgs, WorkspaceImportArgs,
     format_import_plan,

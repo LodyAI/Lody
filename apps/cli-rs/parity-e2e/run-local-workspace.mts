@@ -20,6 +20,8 @@ const nodeArgs = [
   ...process.argv.slice(2),
   path.join(here, 'local-workspace-offline.e2e.mts'),
   path.join(here, 'local-workspace-cloud.e2e.mts'),
+  path.join(here, 'local-workspace-move.e2e.mts'),
+  path.join(here, 'local-workspace-legacy.e2e.mts'),
 ];
 
 if (process.platform !== 'linux') {
@@ -42,7 +44,13 @@ const result = spawnSync(
   ['-rn', 'sh', '-c', setup, 'sh', process.execPath, ...nodeArgs],
   {
     cwd: electronDir,
-    env: { ...process.env, LODY_PARITY_TARGET: 'rust', LODY_LW_OFFLINE: '1' },
+    env: {
+      ...process.env,
+      LODY_PARITY_TARGET: 'rust',
+      LODY_LW_OFFLINE: '1',
+      // The encrypted rig has its own name for the binary under test.
+      LODY_RUST_CLI_BIN: process.env.LODY_PARITY_RUST_BIN ?? process.env.LODY_RUST_CLI_BIN,
+    },
     stdio: 'inherit',
   }
 );

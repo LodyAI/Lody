@@ -12,7 +12,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use lody_app::{
     AppCommand, LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, PortError, PortErrorKind,
-    PortResult, UserId, VerifiedPrincipal, WorkspaceId,
+    PortResult, UserId, VerifiedPrincipal, WorkspaceId, is_local_workspace_id,
 };
 use lody_wire::ControlOkResponse;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ use serde_json::Value;
 use crate::error_map;
 use crate::ipc::{ServerState, check_token, write_private_file_atomic};
 use crate::startup_workspaces::local_identity_user_id;
+use crate::workspace_move::{self, MoveView};
 
 #[derive(Deserialize)]
 #[serde(
@@ -30,26 +31,40 @@ use crate::startup_workspaces::local_identity_user_id;
 )]
 enum Command {
     List,
-    Create { directory: PathBuf, name: String },
-    Open { directory: PathBuf },
-    Close { workspace_id: String },
+    Create {
+        directory: PathBuf,
+        name: String,
+    },
+    Open {
+        directory: PathBuf,
+    },
+    Close {
+        workspace_id: String,
+    },
+    /// Continues in the background; `list` shows how far it is.
+    Move {
+        workspace_id: String,
+        target_workspace_id: String,
+    },
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Listing {
     owner_user_id: Option<String>,
-    workspaces: Vec<Value>,
+    workspaces: Vec<Listed>,
 }
 
-/// The workspace Lody keeps in its own data directory, listed like a [`LocalWorkspace`].
+/// `directory` is `None` for the workspace Lody keeps in its own data directory.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DefaultWorkspace<'a> {
-    workspace_id: &'a str,
-    name: &'a str,
+struct Listed {
+    workspace_id: String,
+    name: String,
     directory: Option<PathBuf>,
     state: LocalWorkspaceState,
+    #[serde(rename = "move", skip_serializing_if = "Option::is_none")]
+    moving: Option<MoveView>,
 }
 
 #[derive(Serialize)]
@@ -89,7 +104,7 @@ async fn run(st: &Arc<ServerState>, payload: Value) -> PortResult<Value> {
         Command::List => {
             return to_value(Listing {
                 owner_user_id: local_identity_user_id(&st.data_dir),
-                workspaces: list(st, port.as_ref())?,
+                workspaces: list(st, port.as_ref()),
             });
         }
         Command::Create { directory, name } => {
@@ -105,6 +120,14 @@ async fn run(st: &Arc<ServerState>, payload: Value) -> PortResult<Value> {
             close(st, port, id).await?;
             return Ok(Value::Object(serde_json::Map::new()));
         }
+        Command::Move {
+            workspace_id,
+            target_workspace_id,
+        } => {
+            let target = WorkspaceId(target_workspace_id);
+            workspace_move::start(st, WorkspaceId(workspace_id), &target)?;
+            return Ok(Value::Object(serde_json::Map::new()));
+        }
     };
     announce(st, &workspace).await;
     to_value(workspace)
@@ -116,29 +139,34 @@ fn to_value(value: impl Serialize) -> PortResult<Value> {
 }
 
 /// Folder workspaces, plus the one Lody keeps in its own data directory.
-fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> PortResult<Vec<Value>> {
+fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Listed> {
     let folders = port.list();
     let catalog = read_catalog(&catalog_path(st)).unwrap_or_default();
-    let mut rows: Vec<Value> = catalog["workspaces"]
+    let listed = |workspace_id: String, name, directory, state| Listed {
+        moving: workspace_move::view(&st.data_dir, &workspace_id),
+        workspace_id,
+        name,
+        directory,
+        state,
+    };
+    let mut rows: Vec<_> = catalog["workspaces"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|row| Some((row["workspaceId"].as_str()?, row)))
-        .filter(|(id, _)| *id == "local" || id.starts_with("lw_"))
+        .filter(|(id, _)| is_local_workspace_id(id))
         .filter(|(id, _)| !folders.iter().any(|ws| ws.workspace_id.0 == *id))
         .map(|(id, row)| {
-            to_value(DefaultWorkspace {
-                workspace_id: id,
-                name: row["name"].as_str().unwrap_or_default(),
-                directory: None,
-                state: LocalWorkspaceState::Open,
-            })
+            let name = row["name"].as_str().unwrap_or_default().to_string();
+            listed(id.to_string(), name, None, LocalWorkspaceState::Open)
         })
-        .collect::<PortResult<_>>()?;
-    for ws in &folders {
-        rows.push(to_value(ws)?);
-    }
-    Ok(rows)
+        .collect();
+    rows.extend(
+        folders
+            .into_iter()
+            .map(|ws| listed(ws.workspace_id.0, ws.name, Some(ws.directory), ws.state)),
+    );
+    rows
 }
 
 /// Makes an opened workspace usable without a restart.
@@ -177,6 +205,13 @@ async fn close(
         // Reports the unknown workspace before anything is torn down.
         return blocking(move || port.close(&id)).await;
     }
+    stop_using(st, &id).await?;
+    forget(st, &id);
+    blocking(move || port.close(&id)).await
+}
+
+/// Ends all work in a workspace and disconnects its readers.
+pub(crate) async fn stop_using(st: &Arc<ServerState>, id: &WorkspaceId) -> PortResult<()> {
     let service = Arc::clone(&st.service);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
@@ -190,10 +225,13 @@ async fn close(
     if let Some(data_plane) = &st.data_plane {
         data_plane.remove_workspace(&id.0);
     }
+    Ok(())
+}
+
+pub(crate) fn forget(st: &ServerState, id: &WorkspaceId) {
     edit_catalog(&catalog_path(st), |rows| {
         rows.retain(|row| row["workspaceId"] != id.0.as_str());
     });
-    blocking(move || port.close(&id)).await
 }
 
 /// Lists open folder workspaces as active and takes the others out, so nothing starts work in
@@ -245,7 +283,7 @@ fn edit_catalog(path: &Path, edit: impl FnOnce(&mut Vec<Value>)) {
     }
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> PortResult<T> + Send + 'static,
 ) -> PortResult<T> {
     tokio::task::spawn_blocking(work)

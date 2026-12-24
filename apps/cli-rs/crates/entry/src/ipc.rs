@@ -298,8 +298,8 @@ pub(crate) fn check_token(
 mod ipc_helpers;
 use ipc_helpers::*;
 pub(crate) use ipc_helpers::{
-    NdjsonChannelStream, send_ndjson_response_frame, session_control_err, session_control_ok,
-    session_control_port_err, wants_ndjson,
+    NdjsonChannelStream, derive_local_hex_id, send_ndjson_response_frame, session_control_err,
+    session_control_ok, session_control_port_err, wants_ndjson,
 };
 pub use ipc_helpers::{format_history_json, resolve_local_machine_name};
 
@@ -1837,10 +1837,7 @@ async fn serve_local_daemon_inner(
         }
         boot.user_id.clone()
     } else {
-        let derived_ws = format!(
-            "lw_{}",
-            derive_local_hex_id("lody/local-workspace-id/v1", &machine_id)
-        );
+        let derived_ws = crate::workspace_move::default_workspace_id(data_dir, &machine_id);
         crate::data_plane::ensure_local_catalog(
             data_dir,
             &catalog_path,
@@ -2472,6 +2469,7 @@ async fn serve_local_daemon_inner(
         shutdown: entry_scope.cancel.clone(),
         task_tracker: entry_scope.tracker.clone(),
     });
+    crate::workspace_move::resume(&shared);
 
     let probe_app = Router::new()
         .route("/healthz", get(handle_healthz))

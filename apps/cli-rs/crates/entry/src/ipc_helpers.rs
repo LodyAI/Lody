@@ -241,7 +241,7 @@ pub(super) fn optional_workspace_id(payload: &Value) -> WorkspaceId {
         .unwrap_or_else(|| WorkspaceId("*".to_string()))
 }
 
-pub(super) fn derive_local_hex_id(domain: &str, seed: &str) -> String {
+pub(crate) fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(domain.as_bytes());
     hasher.update(b"\0");

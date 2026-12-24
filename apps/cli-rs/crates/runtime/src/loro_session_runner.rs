@@ -1937,10 +1937,12 @@ impl LoroSessionRunner {
                             .as_ref()
                             .and_then(std::sync::Weak::upgrade)
                             .map(|gateway| gateway.trust_port());
+                        // A local workspace has only its owner's messages to label.
                         let prompt_owner_id: Option<String> = self
                             .deps
                             .backend
                             .as_ref()
+                            .filter(|_| !lody_ports::is_local_workspace_id(&workspace_id.0))
                             .and_then(|b| b.control_plane().cached_authenticated_user_id())
                             .map(|u| u.0);
                         let decorations = crate::prompt_provenance::resolve_turn_prompt_decorations(

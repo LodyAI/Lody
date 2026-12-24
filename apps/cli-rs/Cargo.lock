@@ -2735,6 +2735,7 @@ dependencies = [
  "loro-json-patch",
  "loro-repo-engine",
  "loro-repo-types",
+ "loro-roost",
  "parking_lot",
  "rusqlite",
  "serde",

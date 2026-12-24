@@ -397,15 +397,6 @@ impl LoroEngineHub {
         external_at_rest: Option<Arc<dyn AtRestKeyProvider>>,
     ) -> PortResult<Arc<Self>> {
         let root = data_dir.join("loro");
-        let legacy_dir = data_dir.join("loro-repo");
-        if !root.exists() && legacy_dir.exists() {
-            lody_telemetry::tracing::info!(
-                op = "engine.open_dir",
-                isolated_dir = "loro",
-                legacy_dir = "loro-repo",
-                "opening isolated data_dir/loro directory; legacy data_dir/loro-repo is left untouched and connected mode will backfill via cloud sync"
-            );
-        }
         let keyring = Arc::new(LodyKeyringProtector::new());
         let protector: Arc<dyn ContentProtector> = keyring.clone();
         let at_rest_keys = Arc::new(AtRestKeyRegistry::default());
@@ -433,7 +424,7 @@ impl LoroEngineHub {
         engine.set_max_loaded_bytes(16 << 20);
         let session_peer_id = derive_session_peer_id(&machine_id);
         let roost_owner_b64 = derive_roost_owner_b64(&machine_id);
-        Ok(Arc::new(Self {
+        let hub = Arc::new(Self {
             engine,
             keyring,
             at_rest_keys,
@@ -462,7 +453,9 @@ impl LoroEngineHub {
             clock: RwLock::new(None),
             host_node_version: RwLock::new(None),
             registered_machines: RwLock::new(BTreeSet::new()),
-        }))
+        });
+        hub.import_node_workspaces(data_dir);
+        Ok(hub)
     }
 
     pub fn in_memory(machine_id: MachineId) -> Arc<Self> {
@@ -566,6 +559,10 @@ impl LoroEngineHub {
 
     pub fn clear_push_sink(&self) {
         *self.push_sink_slot.write() = None;
+    }
+
+    pub(crate) fn push_sink(&self) -> Option<Arc<dyn DataPlanePushSink>> {
+        self.push_sink_slot.read().clone()
     }
 
     pub(crate) fn notify_push_sink(&self, workspace_id: &str, room: DataPlaneRoom) {

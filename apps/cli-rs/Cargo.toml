@@ -131,6 +131,7 @@ loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f
 loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf", default-features = false }
 loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf" }
 loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf" }
+loro-roost = { git = "https://github.com/loro-dev/roost", rev = "591dafc5ba05803f17b087104e310150f133790a", default-features = false }
 loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf" }
 zip = { version = "=9.9.0", default-features = false }
 

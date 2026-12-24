@@ -147,6 +147,7 @@ mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
 mod workspace_git_state;
+mod workspace_move_files;
 mod worktree_archive;
 #[cfg(test)]
 #[path = "worktree_archive_tests.rs"]

@@ -25,6 +25,9 @@ struct Manifest {
     version: u32,
     workspace_id: String,
     name: String,
+    /// The cloud workspace that continues this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moved_to: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -154,6 +157,7 @@ impl LocalWorkspacesPort for LoroEngineHub {
                 version: FORMAT_VERSION,
                 workspace_id: entry.workspace_id.clone(),
                 name: entry.name.clone(),
+                moved_to: None,
             },
         )?;
         entries.push(entry.clone());
@@ -175,6 +179,13 @@ impl LocalWorkspacesPort for LoroEngineHub {
             return Err(PortError::new(
                 PortErrorKind::CapabilityUnavailable,
                 format!("{} needs a newer Lody", directory.display()),
+            ));
+        }
+        if manifest.moved_to.is_some() {
+            return Err(coded(
+                ErrorCode::Conflict,
+                "LOCAL_WORKSPACE_MOVED",
+                &directory,
             ));
         }
         let known = entries
@@ -231,6 +242,18 @@ impl LocalWorkspacesPort for LoroEngineHub {
         self.save_local_workspaces(&entries)
     }
 
+    fn set_moved(&self, workspace_id: &WorkspaceId, target: &WorkspaceId) -> PortResult<()> {
+        let Some(directory) = self.directory(workspace_id) else {
+            return Ok(());
+        };
+        let path = directory.join(MANIFEST_FILE);
+        if let Some(mut manifest) = read_json::<Manifest>(&path)? {
+            manifest.moved_to = Some(target.0.clone());
+            write_json(&path, &manifest)?;
+        }
+        self.close(workspace_id)
+    }
+
     fn directory(&self, workspace_id: &WorkspaceId) -> Option<PathBuf> {
         self.local_workspaces
             .lock()
@@ -242,7 +265,7 @@ impl LocalWorkspacesPort for LoroEngineHub {
 
 fn attach(engine: &RepoEngine, entry: &mut Entry, create: bool) -> PortResult<()> {
     let result =
-        engine.attach_namespace_dir(&entry.workspace_id, &entry.directory.join("loro"), create);
+        engine.attach_namespace_dir(&entry.workspace_id, entry.directory.join("loro"), create);
     let (state, err) = match result {
         Ok(()) => {
             entry.failure = None;

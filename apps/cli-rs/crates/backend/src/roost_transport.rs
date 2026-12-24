@@ -1640,6 +1640,27 @@ impl RoostTransportCoordinator {
         });
     }
 
+    /// Uploads what the session holds locally and reports whether the server has it.
+    pub async fn push_session_confirmed(
+        self: &Arc<Self>,
+        workspace_id: &str,
+        session_id: &str,
+        link: &WorkspaceCloudLink,
+    ) -> PortResult<()> {
+        let base = link.auth.current()?.gateway_base_url;
+        let entry = self.get_or_register_entry(workspace_id, session_id, &base)?;
+        let _guard = entry.lock.lock().await;
+        self.push_session_locked(workspace_id, session_id, &entry, link)
+            .await?;
+        if entry.dirty.load(Ordering::SeqCst) {
+            return Err(PortError::retryable(
+                "Workspace synchronization stopped during the upload",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn push_session_now(
         self: &Arc<Self>,
         workspace_id: &str,

@@ -193,7 +193,10 @@ pub use identity::{
     StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
     parse_machine_id,
 };
-pub use local_workspaces::{LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort};
+pub use local_workspaces::{
+    LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, WorkspaceMove, WorkspaceMovePort,
+    WorkspaceMoveProgress,
+};
 pub use machine_monitor::{
     AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
     LODY_MACHINE_MONITOR_MAX_SESSION_ROWS, LODY_MACHINE_MONITOR_STATE_TTL_MS,
