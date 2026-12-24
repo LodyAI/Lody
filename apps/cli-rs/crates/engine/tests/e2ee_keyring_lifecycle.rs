@@ -866,3 +866,57 @@ fn revoking_or_holding_one_owner_removes_only_its_signer_and_keeps_other_owner_a
         "sealing_held when no owner may seal"
     );
 }
+
+/// Revoking this computer's Agent must not delete the workspace data the signed-in person still
+/// uses, which may hold edits that were never uploaded. The last owner to leave deletes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_one_owner_keeps_the_data_until_the_last_owner_leaves() {
+    let hub = LoroEngineHub::in_memory(MachineId("m-drop".to_string()));
+    let ws = WorkspaceId("ws-drop".to_string());
+    let owner_state = |writer: &str, device: u8| {
+        let signing_key = [device; 48];
+        HubKeyringState {
+            genesis: [0x33u8; 32],
+            content_version: 1,
+            admitted_writers: BTreeSet::new(),
+            admitted_devices: vec![([device; 32], derive_p384_pubkey(signing_key))],
+            epoch_keys: vec![(0, [0xA0u8; 32])],
+            seal_epoch: Some(0),
+            local_signer: Some(HubKeyringSigner {
+                writer: writer.to_string(),
+                device_id: [device; 32],
+                signing_key: signing_key.to_vec(),
+            }),
+            sealing_held: false,
+            receiving_held: false,
+        }
+    };
+    let personal = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Personal);
+    let machine = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Machine);
+    personal
+        .apply_state(&ws, &owner_state("default", 0x11))
+        .expect("apply personal");
+    machine
+        .apply_state(&ws, &owner_state(MACHINE_WRITER_ID, 0x12))
+        .expect("apply machine");
+    let notes = RoomKey::flock("notes");
+    let note = || {
+        hub.flock_get_optional(&ws, &notes, &["note"])
+            .expect("read note")
+    };
+    hub.flock_put(&ws, &notes, &["note"], &json!("not uploaded yet"))
+        .expect("write note");
+
+    machine
+        .drop_namespace_async(&ws)
+        .await
+        .expect("drop machine");
+    assert!(note().is_some(), "the person's data must survive");
+    assert!(hub.workspace_e2ee_state(&ws).is_some());
+
+    personal
+        .drop_namespace_async(&ws)
+        .await
+        .expect("drop personal");
+    assert!(note().is_none(), "the last owner deletes the data");
+}

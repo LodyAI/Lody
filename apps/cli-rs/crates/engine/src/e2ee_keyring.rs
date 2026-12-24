@@ -279,19 +279,22 @@ impl HubKeyringAdapter {
         Ok(())
     }
 
-    /// Fail-closed namespace wipe (Red Line 5): clears in-memory keyring state, then drops the
-    /// durable namespace and propagates any `DropNamespace` error.
+    /// Fail-closed namespace wipe (Red Line 5): clears this owner's in-memory keyring state,
+    /// then drops the durable namespace and propagates any `DropNamespace` error. The owners
+    /// share one copy of the data, so it stays until the last of them leaves.
     pub fn drop_namespace(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        let _op = self.hub.keyring_op_lock.lock();
-        self.hub.keyring_owners.lock().remove(workspace_id);
+        self.clear_namespace(workspace_id)?;
+        if self.has_cached_namespace(workspace_id) {
+            return Ok(());
+        }
         self.hub.drop_workspace_fail_closed(workspace_id)
     }
 
     /// Async counterpart to [`Self::drop_namespace`] for `NamespaceWiper` bridges.
     pub async fn drop_namespace_async(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        {
-            let _op = self.hub.keyring_op_lock.lock();
-            self.hub.keyring_owners.lock().remove(workspace_id);
+        self.clear_namespace(workspace_id)?;
+        if self.has_cached_namespace(workspace_id) {
+            return Ok(());
         }
         self.hub
             .drop_workspace_fail_closed_async(workspace_id)

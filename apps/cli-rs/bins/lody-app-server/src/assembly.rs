@@ -2221,13 +2221,8 @@ impl KeyringSync for PersonalHubKeyringSync {
 #[async_trait]
 impl NamespaceWiper for PersonalHubKeyringSync {
     async fn drop_namespace(&self, namespace: &str) -> Result<(), RuntimeError> {
-        let ws = WorkspaceId(namespace.to_string());
-        // Drop the shared namespace only when no other local owner (the machine) remains active.
-        if self.adapter.has_cached_namespace(&ws) {
-            return Ok(());
-        }
         self.adapter
-            .drop_namespace_async(&ws)
+            .drop_namespace_async(&WorkspaceId(namespace.to_string()))
             .await
             .map_err(|err| RuntimeError::Keyring(KeyringError::Transport(err.to_string())))
     }
