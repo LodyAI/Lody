@@ -18,6 +18,7 @@ import {
   makeEncryptedRpcListener,
   makeEncryptedStreamsChannel,
   makeEncryptedStreamsEnvelopeDelivery,
+  type E2eeStreamReaderEvent,
 } from '../src/e2ee-streams';
 import { createLoroStreamsJsonStreamClient, type LoroStreamsJsonStreamClient } from '../src/rpc';
 import {
@@ -1197,6 +1198,175 @@ describe('encrypted streams WebSocket autoCreate and delivery', () => {
       ]);
     } finally {
       await Effect.runPromise(Scope.close(scope, Effect.void as never));
+    }
+  });
+
+  it('omits autoCreate on positive offset and emits content-free diagnostics when recovering a recreated stream', async () => {
+    const runtime = ManagedRuntime.make(TestClock.layer({ warningDelay: '1 hour' }));
+    try {
+      await runtime.context();
+      const requesterDevice = 'aa'.repeat(32);
+      const requesterDeviceId = 'bb'.repeat(32);
+      const requestId = '56'.repeat(16);
+      const frameHex = 'ab'.repeat(150);
+
+      const reqEvents: E2eeStreamReaderEvent[] = [];
+      const resEvents: E2eeStreamReaderEvent[] = [];
+      const reqAutoCreate: boolean[] = [];
+      const resAutoCreate: boolean[] = [];
+      const reqOffsets: Array<string | undefined> = [];
+      const resOffsets: Array<string | undefined> = [];
+      const receivedByListener: string[] = [];
+      const receivedSignal = await runtime.runPromise(Deferred.make<string>());
+      let reqAttempt = 0;
+      let resAttempt = 0;
+
+      const client = {
+        webSocketEnabled: true,
+        ensureJsonStream: async () => {},
+        appendJson: async () => '00000000000000000060',
+        readJsonLive: async (
+          stream: string,
+          state: { nextOffset?: string; cursor?: string },
+          onBatch: (batch: { messages: unknown[]; nextOffset?: string; upToDate: boolean }) => void,
+          options?: { signal?: AbortSignal; autoCreate?: unknown }
+        ) => {
+          if (stream.includes(':req:')) {
+            reqOffsets.push(state.nextOffset);
+            reqAutoCreate.push(options?.autoCreate !== undefined);
+            reqAttempt += 1;
+            if (reqAttempt === 1) {
+              // Advance to a positive offset, then simulate sender recreating stream and a clean reconnect.
+              state.nextOffset = '00000000000000000500';
+              return;
+            }
+            if (reqAttempt === 2) {
+              // On positive offset autoCreate must be omitted; recreated stream triggers 410 from HEAD probe.
+              throw Object.assign(new Error('offset_gone'), { status: 410 });
+            }
+            if (reqAttempt === 3) {
+              onBatch({
+                messages: [{ id: requestId, frame: frameHex }],
+                nextOffset: '00000000000000000060',
+                upToDate: true,
+              });
+            }
+          } else {
+            resOffsets.push(state.nextOffset);
+            resAutoCreate.push(options?.autoCreate !== undefined);
+            resAttempt += 1;
+            if (resAttempt === 1) {
+              state.nextOffset = '00000000000000000500';
+              return;
+            }
+            if (resAttempt === 2) {
+              throw Object.assign(new Error('offset_gone'), { status: 410 });
+            }
+            if (resAttempt === 3) {
+              onBatch({
+                messages: [{ id: requestId, frame: frameHex }],
+                nextOffset: '00000000000000000060',
+                upToDate: true,
+              });
+            }
+          }
+          await new Promise<void>((resolve) => {
+            options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+          });
+        },
+      } as unknown as LoroStreamsJsonStreamClient;
+
+      const scope = await runtime.runPromise(Scope.make());
+      try {
+        await runtime.runPromise(
+          Scope.provide(scope)(
+            makeEncryptedRpcListener({
+              workspaceId: 'ws-1',
+              machineId: 'machine-1',
+              client,
+              onStreamEvent: (event) => reqEvents.push(event),
+              receive: (envelope) =>
+                Effect.gen(function* () {
+                  receivedByListener.push(envelope.id);
+                  yield* Deferred.succeed(receivedSignal, envelope.id);
+                }),
+            })
+          )
+        );
+        const channel = await runtime.runPromise(
+          Scope.provide(scope)(
+            makeEncryptedStreamsChannel<{ tag: string }, string>({
+              workspaceId: 'ws-1',
+              requesterDevice,
+              requesterDeviceId,
+              client,
+              onStreamEvent: (event) => resEvents.push(event),
+              acceptResponse: async (_prepared, _input, frame) => `recovered:${frame.slice(0, 4)}`,
+            })
+          )
+        );
+
+        const pendingSend = runtime.runPromise(
+          channel.send(
+            {
+              requestId,
+              requesterDevice,
+              requesterDeviceId,
+              targetMachineId: 'machine-1',
+              frameHex,
+            } as never,
+            { tag: 'after-recreate' },
+            5_000
+          )
+        );
+
+        await runtime.runPromise(TestClock.adjust(0));
+        // Attempt 2 runs on the positive offset (no autoCreate) and throws 410.
+        await runtime.runPromise(TestClock.adjust(1_000));
+        expect(await runtime.runPromise(Deferred.await(receivedSignal))).toBe(requestId);
+        expect(await pendingSend).toBe('recovered:abab');
+
+        expect(reqOffsets).toEqual(['-1', '00000000000000000500', '-1']);
+        expect(reqAutoCreate).toEqual([true, false, true]);
+        expect(resOffsets).toEqual(['-1', '00000000000000000500', '-1']);
+        expect(resAutoCreate).toEqual([true, false, true]);
+        expect(receivedByListener).toEqual([requestId]);
+
+        expect(reqEvents).toMatchObject([
+          {
+            kind: 'read-recovery',
+            stream: 'ws-1:e2ee-rpc:req:bWFjaGluZS0x',
+            recovery: 'reset_offset',
+            previousOffset: '00000000000000000500',
+            status: 410,
+          },
+          {
+            kind: 'recovered',
+            stream: 'ws-1:e2ee-rpc:req:bWFjaGluZS0x',
+            failures: 1,
+          },
+        ]);
+        expect(resEvents).toMatchObject([
+          {
+            kind: 'read-recovery',
+            stream: `ws-1:e2ee-rpc:res:${requesterDeviceId}`,
+            recovery: 'reset_offset',
+            previousOffset: '00000000000000000500',
+            status: 410,
+          },
+          {
+            kind: 'recovered',
+            stream: `ws-1:e2ee-rpc:res:${requesterDeviceId}`,
+            failures: 1,
+          },
+        ]);
+        // Diagnostics must never include encrypted frame material.
+        expect(JSON.stringify([...reqEvents, ...resEvents])).not.toContain(frameHex);
+      } finally {
+        await runtime.runPromise(Scope.close(scope, Effect.void as never));
+      }
+    } finally {
+      await runtime.dispose();
     }
   });
 });

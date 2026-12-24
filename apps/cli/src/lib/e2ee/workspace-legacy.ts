@@ -3175,11 +3175,54 @@ async function openWorkspaceOwned(
                   client,
                 });
                 let failureReported = false;
+                let lastStreamFailureKey = '';
+                let lastStreamFailureLogAt = 0;
+                const STREAM_FAILURE_LOG_INTERVAL_MS = 60_000;
                 yield* makeEncryptedRpcListener({
                   workspaceId: options.workspaceId,
                   machineId,
                   client,
                   trace,
+                  onStreamEvent: (event) => {
+                    const log = getLogger('e2ee');
+                    if (event.kind === 'read-recovery') {
+                      log.warn('[e2ee] rpc stream recovery', {
+                        stream: event.stream,
+                        recovery: event.recovery,
+                        previousOffset: event.previousOffset,
+                        status: event.status,
+                        message: event.message,
+                        retryMs: event.retryMs,
+                      });
+                      return;
+                    }
+                    if (event.kind === 'recovered') {
+                      lastStreamFailureKey = '';
+                      lastStreamFailureLogAt = 0;
+                      log.info('[e2ee] rpc stream recovered', {
+                        stream: event.stream,
+                        failures: event.failures,
+                      });
+                      return;
+                    }
+                    const key = `${event.kind}:${event.stream}:${event.status ?? ''}:${event.message}`;
+                    const now = Date.now();
+                    if (
+                      key === lastStreamFailureKey &&
+                      now - lastStreamFailureLogAt < STREAM_FAILURE_LOG_INTERVAL_MS
+                    ) {
+                      return;
+                    }
+                    lastStreamFailureKey = key;
+                    lastStreamFailureLogAt = now;
+                    log.warn(`[e2ee] rpc stream ${event.kind}`, {
+                      stream: event.stream,
+                      status: event.status,
+                      message: event.message,
+                      attempt: event.attempt,
+                      retryMs: event.retryMs,
+                    });
+                  },
                   receive: (envelope) =>
                     Effect.gen(function* () {
                       if (receiveFeature && (yield* receiveFeature(envelope))) return;
