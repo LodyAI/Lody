@@ -5,9 +5,8 @@ use crate::hub::{LoroEngineHub, map_v2_err, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MachineFlockSessionCommand, PortError, PortErrorKind, PortResult, WorkspaceId,
-    encode_uri_component,
+    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation, PortError,
+    PortErrorKind, PortResult, WorkspaceId, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
@@ -2760,15 +2759,6 @@ pub(crate) fn discard_legacy_machine_flock_session_commands(
     }
 
     Ok(discarded_flock_rows)
-}
-
-pub(crate) fn drain_machine_flock_session_commands(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-) -> PortResult<Vec<MachineFlockSessionCommand>> {
-    discard_legacy_machine_flock_session_commands(hub, workspace_id, machine_id)
-        .map(|_count| Vec::new())
 }
 
 pub(crate) fn encode_session_presence(

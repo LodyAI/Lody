@@ -155,6 +155,14 @@ impl DataPlaneSyncPort for FailMetaArchiveDataPlane {
         self.inner.list_machine_sessions_needing_dispatch(ws, mid)
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner.scan_machine_session_lifecycle(ws, mid)
+    }
+
     fn read_pending_loro_session_turns(
         &self,
         ws: &WorkspaceId,
@@ -1358,6 +1366,14 @@ impl DataPlaneSyncPort for CatalogControlDataPlane {
         mid: &str,
     ) -> PortResult<Vec<LoroMetaSessionInfo>> {
         self.inner.list_machine_sessions_needing_dispatch(ws, mid)
+    }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner.scan_machine_session_lifecycle(ws, mid)
     }
 
     fn read_pending_loro_session_turns(

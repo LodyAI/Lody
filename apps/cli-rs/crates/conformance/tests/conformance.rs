@@ -365,9 +365,6 @@ mod e2ee_sorbet_ipc_conformance {
     #[derive(Default)]
     struct ConfInbox;
     impl InboxStorePort for ConfInbox {
-        fn store_name(&self) -> &'static str {
-            "conf"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }

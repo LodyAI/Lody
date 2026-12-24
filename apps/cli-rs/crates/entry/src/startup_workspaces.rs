@@ -58,7 +58,7 @@ fn is_trusted_local_workspace_entry(
     e2ee_catalog_map: Option<&serde_json::Map<String, Value>>,
 ) -> Option<String> {
     let ws_id = non_empty_str(ws.get("workspaceId"))?.to_string();
-    if ws_id != "local" && !ws_id.starts_with("lw_") {
+    if !lody_ports::names_local_workspace(&ws_id) {
         return None;
     }
 

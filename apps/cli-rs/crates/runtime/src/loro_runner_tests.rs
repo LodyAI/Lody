@@ -10,11 +10,11 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, DataPlaneDelta, DataPlaneRoom,
-    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial, LocalProjectId,
-    ManagedArtifactSource, PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId,
-    SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+    DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, LocalProjectId, ManagedArtifactSource,
+    PortError, PortErrorKind, PortResult, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
+    StorageLeaseMode, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
+    WorkspaceSecurityMode, WorktreeLease, WorktreePort,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -215,21 +215,7 @@ impl EnginePort for StubEngine {
     fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -1587,6 +1573,14 @@ impl DataPlaneSyncPort for GatedForeignMetaDp {
         self.inner.list_machine_sessions_needing_dispatch(ws, mid)
     }
 
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        mid: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        self.inner.scan_machine_session_lifecycle(ws, mid)
+    }
+
     fn list_machine_mcp_servers(&self, ws: &WorkspaceId, mid: &str) -> PortResult<Vec<Value>> {
         self.inner.list_machine_mcp_servers(ws, mid)
     }
@@ -1995,7 +1989,7 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
             &self,
             _: &WorkspaceId,
             mid: &str,
-        ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+        ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
             let call_num = self.scan_calls.fetch_add(1, Ordering::SeqCst) + 1;
             if call_num == 1 {
                 self.scan_entered_tx.send_replace(call_num);
@@ -2039,10 +2033,10 @@ async fn notify_room_changed_meta_coalesces_bursts_and_runs_single_pass_lifecycl
             }
             self.scan_done_tx.send_replace(call_num);
             assert_eq!(mid, self.mid);
-            Ok(Some(lody_ports::MachineSessionLifecycleScan {
+            Ok(lody_ports::MachineSessionLifecycleScan {
                 active: Vec::new(),
                 tombstoned,
-            }))
+            })
         }
         fn roost_read_raw_entries(&self, _: &WorkspaceId, _: &str) -> PortResult<Vec<Value>> {
             Ok(Vec::new())
@@ -2195,25 +2189,11 @@ async fn collect_workspace_pr_poll_targets_uses_single_pass_projection_without_p
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -2428,7 +2408,7 @@ async fn meta_scan_unavailable_preserves_live_session_slot_and_skips_tombstone_w
             &self,
             _: &WorkspaceId,
             _: &str,
-        ) -> PortResult<Option<lody_ports::MachineSessionLifecycleScan>> {
+        ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
             let call = self.scan_calls.fetch_add(1, Ordering::SeqCst) + 1;
             self.scan_attempted_tx.send_replace(call);
             Err(PortError::new(

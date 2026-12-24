@@ -21,10 +21,6 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 struct DisabledExecution;
 
 impl InboxStorePort for DisabledExecution {
-    fn store_name(&self) -> &'static str {
-        "disabled"
-    }
-
     fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         Err(PortError::capability_unavailable("inbox"))
     }

@@ -6,6 +6,7 @@ use crate::mcp_catalog_helpers::{
 use crate::mcp_session_read_helpers::{NormalizedSessionMeta, non_empty_str};
 use crate::text::non_empty_trimmed_owned;
 use lody_app::{AppResponse, McpStructuredError};
+use lody_ports::names_local_workspace;
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, LocalImageSource, OperationItemStatus, OperationState,
     PortError, PortErrorKind, PortResult, PrepareLocalImageRequest, SESSION_FILE_MAX_COUNT,
@@ -1054,10 +1055,6 @@ fn infer_mime_type_and_is_image(path: &Path) -> (&'static str, bool) {
     }
 }
 
-fn is_local_workspace(workspace_id: &str) -> bool {
-    workspace_id == "local" || workspace_id.starts_with("lw_")
-}
-
 pub(super) fn validate_and_resolve_attachments(
     raw_attachments: Option<&Value>,
     base_dir: &Path,
@@ -1262,7 +1259,7 @@ impl DaemonRuntime {
             .map_err(|e| err_struct("INTERNAL_ERROR", e.to_string(), false))?;
         }
         let use_cloud_relay = is_remote
-            || (!is_local_workspace(&workspace_id.0)
+            || (!names_local_workspace(&workspace_id.0)
                 && matches!(mode, WorkspaceSecurityMode::Plaintext)
                 && self
                     .deps

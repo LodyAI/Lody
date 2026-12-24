@@ -378,7 +378,7 @@ pub(super) fn read_local_machine_data_plane_config(
                     else {
                         continue;
                     };
-                    let is_local_workspace = ws_id.starts_with("lw_")
+                    let is_local_workspace = lody_ports::is_local_workspace_id(ws_id)
                         || ws.get("slug").and_then(Value::as_str) == Some("local");
                     if crate::data_plane::has_e2ee_evidence(ws)
                         || (!is_local_workspace

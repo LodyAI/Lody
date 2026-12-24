@@ -565,15 +565,13 @@ pub(crate) fn build_turn_settlement_hook(
                     .ok()
                     .flatten()
                     .and_then(|m| m.history_backend);
-                if meta_backend.as_deref() == Some("roost") {
-                    data_plane
-                        .roost_read_raw_entries(&event.workspace_id, &event.session_id)
-                        .unwrap_or_default()
-                } else {
-                    data_plane
-                        .read_loro_session_history_entries(&event.workspace_id, &event.session_id)
-                        .unwrap_or_default()
-                }
+                data_plane
+                    .read_history_entries(
+                        &event.workspace_id,
+                        &event.session_id,
+                        meta_backend.as_deref() == Some("roost"),
+                    )
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -2043,12 +2041,9 @@ impl DaemonRuntime {
                     &meta_fields,
                 )?;
             }
-            let existing_entries = if is_roost {
-                data_plane.roost_read_raw_entries(&req.workspace_id, &target_sid)
-            } else {
-                data_plane.read_loro_session_history_entries(&req.workspace_id, &target_sid)
-            }
-            .unwrap_or_default();
+            let existing_entries = data_plane
+                .read_history_entries(&req.workspace_id, &target_sid, is_roost)
+                .unwrap_or_default();
             let already_has_turn = existing_entries.iter().any(|e| {
                 e.get("role").and_then(Value::as_str) == Some("user")
                     && e.get("id").and_then(Value::as_str) == Some(user_turn_id.as_str())

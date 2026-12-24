@@ -1688,25 +1688,11 @@ mod tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[lody_ports::EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -1926,9 +1912,6 @@ mod tests {
     }
 
     impl lody_ports::InboxStorePort for GatedInboxStore {
-        fn store_name(&self) -> &'static str {
-            "gated-inbox"
-        }
         fn admit_turn(
             &self,
             input: &lody_ports::AdmittedTurnInput,
@@ -2551,25 +2534,11 @@ mod tests {
             fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
                 Ok(())
             }
-            fn promote_next_queued_draft(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-            ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-                Ok(None)
-            }
             fn set_message_queue_paused(
                 &self,
                 _: &WorkspaceId,
                 _: &SessionId,
                 _: bool,
-            ) -> PortResult<()> {
-                Ok(())
-            }
-            fn install_workspace_epoch_keys(
-                &self,
-                _: &WorkspaceId,
-                _: &[lody_ports::EpochKeyMaterial],
             ) -> PortResult<()> {
                 Ok(())
             }

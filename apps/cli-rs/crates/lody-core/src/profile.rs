@@ -761,11 +761,6 @@ impl ServerProfile {
     pub fn server_origin_typed(&self) -> PortResult<SiteOrigin> {
         SiteOrigin::parse(&self.server_origin)
     }
-
-    /// Returns the validated strongly-typed recovery vault [`SiteOrigin`].
-    pub fn recovery_site_origin(&self) -> PortResult<SiteOrigin> {
-        SiteOrigin::parse(&self.recovery_service_locator())
-    }
 }
 
 /// Derives the canonical E2EE recovery vault locator (`*.lody.ai` -> `https://lody.ai`),

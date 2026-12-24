@@ -1350,7 +1350,7 @@ pub(crate) fn write_remote_workspace_catalog(
     }
 
     for (workspace_id, workspace) in &mut workspaces {
-        let is_local_workspace = workspace_id.starts_with("lw_")
+        let is_local_workspace = lody_ports::is_local_workspace_id(workspace_id)
             || workspace.get("slug").and_then(Value::as_str) == Some("local");
         if remote_ids.contains(workspace_id.as_str())
             || has_e2ee_evidence(workspace)

@@ -1041,10 +1041,6 @@ fn admit_batch_for_input_tx(
 }
 
 impl InboxStorePort for SqliteStore {
-    fn store_name(&self) -> &'static str {
-        "operations.sqlite3"
-    }
-
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         let mut conn = self.conn.lock();
         let tx = conn
@@ -1788,50 +1784,6 @@ impl InboxStorePort for SqliteStore {
             }
         }
         Ok(out)
-    }
-
-    fn get_delegated_result_by_operation(
-        &self,
-        workspace_id: &WorkspaceId,
-        operation_id: &str,
-    ) -> PortResult<Option<DelegatedResultRecord>> {
-        let conn = self.conn.lock();
-        let row = conn
-            .query_row(
-                "SELECT workspace_id, session_id, user_id, operation_id, source_turn_id, chain_depth, completion_json
-                 FROM inbox_results
-                 WHERE workspace_id = ?1 AND operation_id = ?2
-                   AND operation_id NOT LIKE '__lody_turn:%'
-                 ORDER BY rowid DESC LIMIT 1",
-                params![&workspace_id.0, operation_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                        r.get::<_, i64>(5)?,
-                        r.get::<_, String>(6)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(map_sql_err)?;
-        Ok(row.map(|(ws, ps, u, op, st, d, cj)| {
-            let (child_sid, succeeded, summary_preview) = decode_delegated_completion_json(&cj);
-            DelegatedResultRecord {
-                workspace_id: WorkspaceId(ws),
-                parent_session_id: SessionId(ps),
-                user_id: UserId(u),
-                operation_id: op,
-                child_session_id: SessionId(child_sid),
-                source_turn_id: st.map(TurnId),
-                chain_depth: u8::try_from(d.max(0)).unwrap_or(u8::MAX),
-                succeeded,
-                summary_preview,
-            }
-        }))
     }
 
     fn is_unbatched_automation_orphan_candidate(

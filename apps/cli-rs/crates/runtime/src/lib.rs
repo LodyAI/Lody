@@ -693,17 +693,7 @@ impl DaemonRuntime {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<WorkspaceSecurityMode> {
-        match self.deps.engine.read_workspace_security_mode(workspace_id) {
-            Ok(mode) => Ok(mode),
-            Err(err)
-                if err.kind == PortErrorKind::Unavailable
-                    && !self.deps.engine.is_connected()
-                    && workspace_id.0 == "local" =>
-            {
-                Ok(WorkspaceSecurityMode::Plaintext)
-            }
-            Err(err) => Err(err),
-        }
+        cloud_mounts::resolve_workspace_mode(self.deps.engine.as_ref(), workspace_id)
     }
 
     pub(crate) fn ensure_connected_member_plaintext_workspace(

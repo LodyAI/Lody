@@ -422,9 +422,6 @@ struct ActiveOpsInbox {
 }
 
 impl lody_ports::InboxStorePort for ActiveOpsInbox {
-    fn store_name(&self) -> &'static str {
-        "active-ops-test"
-    }
     fn admit_turn(
         &self,
         _: &lody_ports::AdmittedTurnInput,

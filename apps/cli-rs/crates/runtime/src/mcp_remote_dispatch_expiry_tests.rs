@@ -7,15 +7,14 @@ mod cases {
         AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
         BackendPort, BackendProfile, CapabilitySet, ClockPort as _, ControlPlanePort,
         DataPlaneDelta, DataPlanePushSink, DataPlaneSyncResult, DiffCaptureScope, DiffStorePort,
-        EnginePort, EpochKeyMaterial, HistoryPort, HistoryTurnRecord, InboxStorePort,
-        InstalledArtifact, LocalProjectId, LocalProjectRecord, MachineAccessCheck,
-        MachineAccessDecision, ManagedArtifactSource, OperationItemRecord, OperationItemStatus,
-        PortErrorKind, ProfileId, ProjectStorePort, QueuedDraftItem, RemoteMachinePresence,
-        RemoteSyncHandle, SequentialIdGenerator, SessionId, SessionMetaSnapshot,
-        StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, SubmissionStage,
-        TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
-        UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
-        UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
+        EnginePort, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
+        LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision,
+        ManagedArtifactSource, OperationItemRecord, OperationItemStatus, PortErrorKind, ProfileId,
+        ProjectStorePort, RemoteMachinePresence, RemoteSyncHandle, SequentialIdGenerator,
+        SessionId, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken,
+        SubmissionStage, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, VirtualClock,
         WellKnownDiscoveryDocument, WorktreeLease, WorktreePort, build_operation_completion_value,
         format_iso_millis,
     };
@@ -44,25 +43,11 @@ mod cases {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -393,9 +378,6 @@ mod cases {
     }
 
     impl InboxStorePort for FaultyOpInbox {
-        fn store_name(&self) -> &'static str {
-            "faulty-op-inbox"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }

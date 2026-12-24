@@ -16,11 +16,11 @@ use lody_kernel::{
 };
 use lody_ports::{
     AcpSessionPort, ClockPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
-    DataPlaneSyncResult, EnginePort, EpochKeyMaterial, EpochMs, ManagedArtifactSource, MonotonicMs,
-    PermissionDecision, PortResult, QueuedDraftItem, SessionId, SessionMetaSnapshot,
-    StaticMachineIdentity, SteerVerdict, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, WorkspaceSecurityMode,
+    DataPlaneSyncResult, EnginePort, EpochMs, ManagedArtifactSource, MonotonicMs,
+    PermissionDecision, PortResult, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
+    SteerVerdict, StorageLeaseMode, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
+    WorkspaceSecurityMode,
 };
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeMap, VecDeque};
@@ -111,21 +111,7 @@ impl EnginePort for StubEngine {
     fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }

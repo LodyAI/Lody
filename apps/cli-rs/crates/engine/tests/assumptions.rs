@@ -194,9 +194,6 @@ fn persistent_loro_engine_adapters_survive_reopen_for_meta_projects_roost_and_sc
         Some(json!(true))
     );
 
-    let promote_err = engine2.promote_next_queued_draft(&ws, &sid).unwrap_err();
-    assert_eq!(promote_err.kind, PortErrorKind::CapabilityUnavailable);
-
     assert!(history2.is_user_turn_durable(&ws, &sid, &tid).unwrap());
     let turns = history2.read_turns_by_session_id(&sid).unwrap();
     assert_eq!(turns.len(), 1);
@@ -326,8 +323,8 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
     let hub = LoroEngineHub::in_memory(mid.clone());
     let unconfigured_engine = RepoEngineClient::new(Arc::clone(&hub));
 
-    let missing_genesis_err = unconfigured_engine
-        .install_workspace_epoch_keys(
+    let missing_genesis_err = hub
+        .install_epoch_keys(
             &ws,
             &[EpochKeyMaterial {
                 epoch: 1,
@@ -368,15 +365,14 @@ fn encrypted_workspace_signs_machine_intents_and_enforces_schedule_authorization
             signer_device_id: "dev_p384_1".to_string(),
         },
     ));
-    engine
-        .install_workspace_epoch_keys(
-            &ws,
-            &[EpochKeyMaterial {
-                epoch: 1,
-                key_bytes: vec![0x99u8; 32],
-            }],
-        )
-        .unwrap();
+    hub.install_epoch_keys(
+        &ws,
+        &[EpochKeyMaterial {
+            epoch: 1,
+            key_bytes: vec![0x99u8; 32],
+        }],
+    )
+    .unwrap();
 
     assert!(matches!(
         engine.read_workspace_security_mode(&ws).unwrap(),
@@ -1773,13 +1769,8 @@ fn legacy_machine_flock_session_commands_are_discarded_without_archiving_or_dele
     )
     .unwrap();
 
-    let cmds = hub
-        .drain_machine_flock_session_commands(&ws, &mid.0)
+    hub.discard_legacy_machine_flock_session_commands(&ws, &mid.0)
         .unwrap();
-    assert!(
-        cmds.is_empty(),
-        "legacy archiveSession/deleteSession commands must not emit execution commands"
-    );
 
     // Neither active nor restored session is archived or deleted.
     let active_info = hub

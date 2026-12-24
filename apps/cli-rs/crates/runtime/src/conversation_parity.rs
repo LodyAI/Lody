@@ -518,11 +518,8 @@ pub(crate) fn maybe_emit_turn_completed_from_settlement(
         return;
     }
     let is_roost = fields.get("historyBackend").and_then(Value::as_str) == Some("roost");
-    let entries = if is_roost {
-        dp.roost_read_raw_entries(&settlement.workspace_id, &settlement.session_id)
-    } else {
-        dp.read_loro_session_history_entries(&settlement.workspace_id, &settlement.session_id)
-    };
+    let entries =
+        dp.read_history_entries(&settlement.workspace_id, &settlement.session_id, is_roost);
     let Ok(entries) = entries else {
         return;
     };

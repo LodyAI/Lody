@@ -1053,16 +1053,15 @@ mod upload_attachment_tests {
         AdmittedTurnInput, BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet,
         CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneRoom,
         DataPlaneSyncPort, DataPlaneSyncResult, DiffCaptureScope, DiffStorePort, EnginePort,
-        EpochKeyMaterial, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
-        LocalProjectId, LocalProjectRecord, LoroMetaSessionInfo, LoroPendingUserTurn,
-        LoroSessionDocMutation, MachineAccessCheck, MachineAccessDecision, ManagedArtifactSource,
-        PortErrorKind, ProfileId, ProjectStorePort, QueuedDraftItem, SessionId,
-        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken,
-        TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
-        UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
-        UnavailableScheduleLedger, UnavailableScheduleRepo, UploadedSessionFile,
-        UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceId, WorkspaceSecurityMode,
-        WorktreeLease, WorktreePort,
+        HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
+        LocalProjectRecord, LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionDocMutation,
+        MachineAccessCheck, MachineAccessDecision, ManagedArtifactSource, PortErrorKind, ProfileId,
+        ProjectStorePort, SessionId, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode,
+        StreamsSyncToken, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
+        UploadedSessionFile, UploadedSessionImage, WellKnownDiscoveryDocument, WorkspaceId,
+        WorkspaceSecurityMode, WorktreeLease, WorktreePort,
     };
     use parking_lot::Mutex;
     use serde_json::json;
@@ -1089,13 +1088,6 @@ mod upload_attachment_tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
@@ -1104,20 +1096,10 @@ mod upload_attachment_tests {
         ) -> PortResult<()> {
             Ok(())
         }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
-        ) -> PortResult<()> {
-            Ok(())
-        }
     }
 
     struct StubInbox;
     impl InboxStorePort for StubInbox {
-        fn store_name(&self) -> &'static str {
-            "stub"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
             Ok(lody_ports::AdmissionVerdict::Admitted)
         }

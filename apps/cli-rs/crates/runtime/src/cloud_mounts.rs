@@ -1,23 +1,37 @@
 //! Which cloud workspaces the daemon has mounted, as its catalog and encryption state on disk say.
 
 use crate::DaemonRuntime;
+use crate::ts_schedule_sync_gate::{is_safe_workspace_segment, read_json_file};
 use lody_app::{ApplicationService, PortErrorKind, WorkspaceId};
-use lody_ports::{WorkspaceSecurityMode, workspace_catalog::has_e2ee_catalog_evidence};
+use lody_ports::{
+    EnginePort, PortResult, WorkspaceSecurityMode, workspace_catalog::has_e2ee_catalog_evidence,
+};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
-pub(crate) fn is_cloud_workspace_id(workspace_id: &WorkspaceId) -> bool {
-    let ws = workspace_id.0.trim();
-    !ws.is_empty() && ws != "local" && !ws.starts_with("lw_") && ws != "*"
+/// The engine's security mode; a disconnected engine leaves only `local` plaintext.
+pub(crate) fn resolve_workspace_mode(
+    engine: &dyn EnginePort,
+    workspace_id: &WorkspaceId,
+) -> PortResult<WorkspaceSecurityMode> {
+    match engine.read_workspace_security_mode(workspace_id) {
+        Ok(mode) => Ok(mode),
+        Err(err)
+            if err.kind == PortErrorKind::Unavailable
+                && !engine.is_connected()
+                && workspace_id.0 == "local" =>
+        {
+            Ok(WorkspaceSecurityMode::Plaintext)
+        }
+        Err(err) => Err(err),
+    }
 }
 
-fn is_safe_workspace_segment(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+pub(crate) fn is_cloud_workspace_id(workspace_id: &WorkspaceId) -> bool {
+    let ws = workspace_id.0.trim();
+    !ws.is_empty() && !lody_ports::names_local_workspace(ws) && ws != "*"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,11 +44,6 @@ enum CloudWorkspaceDiskStatus {
         e2ee_active_binding: bool,
     },
     Absent,
-}
-
-fn read_json_doc(path: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&raw).ok()
 }
 
 fn scan_e2ee_dir_for_workspace(data_dir: &Path, workspace_id: &str) -> (bool, bool) {
@@ -110,7 +119,7 @@ fn inspect_cloud_workspace_disk_status(
     let mut e2ee_evidence =
         e2ee_active_binding || catalog_e2ee_lists_workspace(dir, &workspace_id.0);
 
-    if let Some(catalog) = read_json_doc(&dir.join("workspace-catalog.json"))
+    if let Some(catalog) = read_json_file(&dir.join("workspace-catalog.json"))
         && let Some(rows) = catalog.get("workspaces").and_then(Value::as_array)
         && let Some(row) = rows
             .iter()
@@ -307,7 +316,7 @@ pub(crate) fn reconcile_cloud_catalog_mounts(runtime: &DaemonRuntime) {
     }
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
         for name in ["workspace-catalog.json", "workspace-catalog.json.e2ee"] {
-            if let Some(doc) = read_json_doc(&dir.join(name))
+            if let Some(doc) = read_json_file(&dir.join(name))
                 && let Some(rows) = doc.get("workspaces").and_then(Value::as_array)
             {
                 for row in rows {

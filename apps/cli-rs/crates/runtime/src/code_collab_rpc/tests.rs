@@ -3,10 +3,10 @@ use crate::{DaemonDependencies, DaemonRuntime, SystemClock, SystemIdGenerator};
 use lody_app::{CodeCollabEncodedTextPayload, MachineId, ProfileId, TurnId, UserId};
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionPort, AcpSpawnSpec, AdmittedTurnInput, DataPlaneDelta,
-    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial,
-    HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectRecord,
-    ManagedArtifactSource, PortError, PortErrorKind, ProjectStorePort, QueuedDraftItem,
-    SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
+    DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, HistoryPort,
+    HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectRecord,
+    ManagedArtifactSource, PortError, PortErrorKind, ProjectStorePort, SessionMetaSnapshot,
+    StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
     UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
     UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceSecurityMode,
 };
@@ -186,21 +186,7 @@ impl EnginePort for StubEngine {
     fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -232,9 +218,6 @@ impl HistoryPort for NoopHistory {
 
 struct NoopInbox;
 impl InboxStorePort for NoopInbox {
-    fn store_name(&self) -> &'static str {
-        "noop"
-    }
     fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
         Ok(lody_ports::AdmissionVerdict::Admitted)
     }

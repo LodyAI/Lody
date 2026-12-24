@@ -5,19 +5,19 @@ use crate::loro_cancel::{
 };
 use crate::loro_local_project_delete::process_delete_local_project_commands;
 use crate::loro_session_lifecycle::{
-    clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_list_machine_sessions_checked,
-    dp_read_session_meta_entry, dp_scan_machine_session_lifecycle, evict_archived_idle_slot,
-    evict_slot_and_take_rescan, wait_for_slot_drain_finish, workspace_slot_session_ids,
+    clear_archive_tombstone, dp_discard_legacy_flock_commands, dp_read_session_meta_entry,
+    dp_scan_machine_session_lifecycle, evict_archived_idle_slot, evict_slot_and_take_rescan,
+    wait_for_slot_drain_finish, workspace_slot_session_ids,
 };
 use crate::session_history_sink::active_turn_id;
 use crate::worktree_archive::is_safe_worktree_segment;
 use lody_kernel::{KernelEvent, SessionPhase};
 use lody_ports::{
-    DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, SessionId, WorkspaceId, WorktreeLease,
+    DataPlaneRoom, LocalProjectId, LoroMetaSessionInfo, MachineSessionLifecycleScan, SessionId,
+    WorkspaceId, WorktreeLease,
 };
 use lody_telemetry::ResultObserveExt as _;
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -325,27 +325,17 @@ impl LoroSessionRunner {
                         );
                     }
                 }
-                let (sessions, tombstoned_opt) = match dp_scan_machine_session_lifecycle(
+                let Ok(MachineSessionLifecycleScan {
+                    active: sessions,
+                    tombstoned,
+                }) = dp_scan_machine_session_lifecycle(
                     Arc::clone(&self.data_plane),
                     workspace_id.clone(),
                     mid.clone(),
                 )
                 .await
-                {
-                    Ok(Some(scan)) => (scan.active, Some(scan.tombstoned)),
-                    Ok(None) => {
-                        let Ok(sessions) = dp_list_machine_sessions_checked(
-                            Arc::clone(&self.data_plane),
-                            workspace_id.clone(),
-                            mid.clone(),
-                        )
-                        .await
-                        else {
-                            return;
-                        };
-                        (sessions, None)
-                    }
-                    Err(_) => return,
+                else {
+                    return;
                 };
 
                 let owned_ids: BTreeSet<&str> = sessions
@@ -511,13 +501,8 @@ impl LoroSessionRunner {
                     self.wake_history_sync_slot(&workspace_id, &info.session_id);
                 }
                 self.reconcile_collaboration_stops(&workspace_id).await;
-                if let Some(tombstoned) = tombstoned_opt {
-                    self.apply_tombstoned_deleted_sessions(&workspace_id, tombstoned, &sessions)
-                        .await;
-                } else {
-                    self.reconcile_tombstoned_deleted_sessions(&workspace_id, &mid, &sessions)
-                        .await;
-                }
+                self.apply_tombstoned_deleted_sessions(&workspace_id, tombstoned, &sessions)
+                    .await;
                 self.worktree_archive
                     .mark_initial_meta_sync_done(&workspace_id.0);
                 drop(_meta_guard);
@@ -736,68 +721,6 @@ impl LoroSessionRunner {
         }
     }
 
-    /// Scans Flock Meta for sessions owned by `mid` whose existence flag (`e["session-<id>"]`)
-    /// was removed or set to `false` by permanent deletion (`deleteDoc`), ensuring their runtime
-    /// state and owned git worktrees are cleaned up even if they were previously archived.
-    async fn reconcile_tombstoned_deleted_sessions(
-        &self,
-        workspace_id: &WorkspaceId,
-        mid: &str,
-        scanned_sessions: &[LoroMetaSessionInfo],
-    ) {
-        let dp = Arc::clone(&self.data_plane);
-        let ws = workspace_id.clone();
-        let mid_owned = mid.to_string();
-        let Ok(Ok(tombstoned)) = tokio::task::spawn_blocking(move || {
-            let existence_rows = dp.flock_scan_prefix(&ws, &DataPlaneRoom::Meta, &["e"])?;
-            let mut active_rooms: BTreeSet<String> = BTreeSet::new();
-            for (mut key, val) in existence_rows {
-                if key.len() == 2 && key[1].starts_with("session-") && val.as_bool() == Some(true) {
-                    active_rooms.insert(key.swap_remove(1));
-                }
-            }
-            let meta_rows = dp.flock_scan_prefix(&ws, &DataPlaneRoom::Meta, &["m"])?;
-            let mut deleted_fields: BTreeMap<String, serde_json::Map<String, Value>> =
-                BTreeMap::new();
-            for (key, val) in meta_rows {
-                if key.len() < 2
-                    || !key[1].starts_with("session-")
-                    || active_rooms.contains(&key[1])
-                {
-                    continue;
-                }
-                let fields = deleted_fields.entry(key[1].clone()).or_default();
-                if key.len() == 2
-                    && let Some(obj) = val.as_object()
-                {
-                    for (k, v) in obj {
-                        fields.insert(k.clone(), v.clone());
-                    }
-                } else if key.len() >= 3 {
-                    fields.insert(key[2].clone(), val);
-                }
-            }
-            let mut out = Vec::new();
-            for (room_id, fields) in deleted_fields {
-                let Some(sid) = room_id.strip_prefix("session-") else {
-                    continue;
-                };
-                let info = parse_deleted_meta_info(sid, &fields);
-                if info.machine_id == mid_owned {
-                    out.push(info);
-                }
-            }
-            Ok::<_, lody_ports::PortError>(out)
-        })
-        .await
-        else {
-            return;
-        };
-
-        self.apply_tombstoned_deleted_sessions(workspace_id, tombstoned, scanned_sessions)
-            .await;
-    }
-
     async fn apply_tombstoned_deleted_sessions(
         &self,
         workspace_id: &WorkspaceId,
@@ -974,99 +897,6 @@ impl LoroSessionRunner {
     }
 }
 
-fn non_empty_trimmed_str(val: Option<&Value>) -> Option<String> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-}
-
-fn parse_deleted_meta_info(
-    session_id: &str,
-    fields: &serde_json::Map<String, Value>,
-) -> LoroMetaSessionInfo {
-    let project_obj = fields.get("project").and_then(Value::as_object);
-    let project_kind = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("kind")))
-        .or_else(|| non_empty_trimmed_str(fields.get("projectKind")));
-    let local_project_id = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("localProjectId")))
-        .or_else(|| non_empty_trimmed_str(fields.get("localProjectId")));
-    let local_project_path = project_obj
-        .and_then(|p| non_empty_trimmed_str(p.get("path")))
-        .or_else(|| non_empty_trimmed_str(fields.get("localProjectPath")));
-    let use_worktree = project_obj
-        .and_then(|p| p.get("useWorktree").and_then(Value::as_bool))
-        .or_else(|| fields.get("useWorktree").and_then(Value::as_bool))
-        .unwrap_or(false);
-    let is_worktree = fields
-        .get("isWorktree")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let project_branch = project_obj.and_then(|p| non_empty_trimmed_str(p.get("branch")));
-    let base_branch = non_empty_trimmed_str(fields.get("baseBranch"));
-    let branch_name = non_empty_trimmed_str(fields.get("branchName"));
-    let parent_session_id = non_empty_trimmed_str(fields.get("parentSessionId"));
-    let is_gitlab_project = project_kind.as_deref() == Some("gitlab");
-    let repo_full_name = if is_gitlab_project {
-        None
-    } else {
-        project_obj
-            .and_then(|p| non_empty_trimmed_str(p.get("repoFullName")))
-            .or_else(|| non_empty_trimmed_str(fields.get("repoFullName")))
-    };
-    let gitlab_remote = is_gitlab_project
-        .then(|| {
-            project_obj
-                .and_then(|p| p.get("remoteRepo"))
-                .and_then(Value::as_object)
-        })
-        .flatten();
-    let gitlab_base_url = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("baseUrl")));
-    let gitlab_repo_path = gitlab_remote.and_then(|r| non_empty_trimmed_str(r.get("repoPath")));
-    LoroMetaSessionInfo {
-        session_id: session_id.to_string(),
-        machine_id: fields
-            .get("machineId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        owner_user_id: non_empty_trimmed_str(fields.get("userId")),
-        agent_config_id: non_empty_trimmed_str(fields.get("agentConfigId")),
-        cli_type: fields
-            .get("cliType")
-            .and_then(Value::as_str)
-            .unwrap_or("builtin")
-            .to_string(),
-        agent_type: fields
-            .get("agentType")
-            .and_then(Value::as_str)
-            .unwrap_or("codex")
-            .to_string(),
-        project_kind,
-        local_project_id,
-        local_project_path,
-        use_worktree,
-        is_worktree,
-        project_branch,
-        base_branch,
-        branch_name,
-        parent_session_id,
-        repo_full_name,
-        gitlab_base_url,
-        gitlab_repo_path,
-        acp_session_id: None,
-        history_backend: non_empty_trimmed_str(fields.get("historyBackend")),
-        message_queue_updated_at: None,
-        latest_user_msg_id: None,
-        last_handled_user_msg_id: None,
-        processing_user_msg_id: None,
-        last_canceled_turn: None,
-        is_archived: true,
-        is_deleted: true,
-    }
-}
-
 #[cfg(test)]
 mod deleted_row_cleanup_tests {
     use super::*;
@@ -1078,14 +908,15 @@ mod deleted_row_cleanup_tests {
     use crate::{SystemClock, SystemIdGenerator};
     use lody_ports::{
         ClockPort, DataPlaneDelta, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort,
-        EpochKeyMaterial, IdGeneratorPort, InboxStorePort, MachineId, ManagedArtifactSource,
-        PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionAttachmentPort,
-        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
+        IdGeneratorPort, InboxStorePort, MachineId, ManagedArtifactSource, PortError,
+        PortErrorKind, PortResult, SessionAttachmentPort, SessionMetaSnapshot,
+        StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
         UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
         UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
         WorkspaceSecurityMode,
     };
     use parking_lot::RwLock;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct StubEngine;
@@ -1109,25 +940,11 @@ mod deleted_row_cleanup_tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -1138,9 +955,6 @@ mod deleted_row_cleanup_tests {
         fail_next: AtomicBool,
     }
     impl InboxStorePort for CountingInbox {
-        fn store_name(&self) -> &'static str {
-            "counting"
-        }
         fn admit_turn(
             &self,
             _: &lody_ports::AdmittedTurnInput,

@@ -4,7 +4,7 @@ use crate::session_loro::{
     resolve_session_pull_request_links, write_session_meta_entry,
 };
 use lody_ports::{
-    DataPlaneRoom, EnginePort, EpochKeyMaterial, LocalProjectId, MachineId, MachineSignTurnRequest,
+    DataPlaneRoom, EnginePort, LocalProjectId, MachineId, MachineSignTurnRequest,
     MachineSignedTurnIntent, PortError, PortErrorKind, PortResult, QueuedDraftItem,
     SessionDocAutomationTurnProbe, SessionId, SessionMetaSnapshot, SessionRunStatus, TurnId,
     WorkspaceId, WorkspaceSecurityMode,
@@ -14,7 +14,6 @@ use loro_repo_engine::{ClientRequest, DocRootContainerKind, RepoError, RoomKey, 
 use loro_repo_types::{WirePatch, WirePath};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Upper-layer ECDSA-P384 `ExecutionIntentV2` authority injected into [`RepoEngineClient`].
@@ -44,7 +43,6 @@ pub trait ExecutionIntentAuthority: Send + Sync {
 
 pub struct RepoEngineClient {
     hub: Arc<LoroEngineHub>,
-    socket_path: Option<PathBuf>,
     intent_authority: Option<Arc<dyn ExecutionIntentAuthority>>,
 }
 
@@ -67,14 +65,8 @@ impl RepoEngineClient {
     pub fn new(hub: Arc<LoroEngineHub>) -> Self {
         Self {
             hub,
-            socket_path: None,
             intent_authority: None,
         }
-    }
-
-    pub fn with_socket_path(mut self, socket_path: Option<PathBuf>) -> Self {
-        self.socket_path = socket_path;
-        self
     }
 
     pub fn with_intent_authority(mut self, authority: Arc<dyn ExecutionIntentAuthority>) -> Self {
@@ -84,10 +76,6 @@ impl RepoEngineClient {
 
     pub fn hub(&self) -> &Arc<LoroEngineHub> {
         &self.hub
-    }
-
-    pub fn socket_path(&self) -> Option<&PathBuf> {
-        self.socket_path.as_ref()
     }
 
     pub fn enqueue_draft(
@@ -395,14 +383,6 @@ impl EnginePort for RepoEngineClient {
         Ok(())
     }
 
-    fn promote_next_queued_draft(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _session_id: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Err(PortError::capability_unavailable("promoteNextQueuedDraft"))
-    }
-
     fn is_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,
@@ -467,14 +447,6 @@ impl EnginePort for RepoEngineClient {
             self.upsert_session_meta(&meta)?;
         }
         Ok(())
-    }
-
-    fn install_workspace_epoch_keys(
-        &self,
-        workspace_id: &WorkspaceId,
-        keys: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
-        self.hub.install_epoch_keys(workspace_id, keys)
     }
 
     fn sign_machine_turn_intent(

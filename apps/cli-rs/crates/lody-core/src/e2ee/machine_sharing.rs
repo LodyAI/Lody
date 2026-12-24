@@ -1087,12 +1087,6 @@ pub enum MachineExecutionDecision {
     },
 }
 
-impl MachineExecutionDecision {
-    pub fn is_allowed(&self) -> bool {
-        matches!(self, Self::Allowed { .. })
-    }
-}
-
 /// Pure, `ClockPort`-driven `MachineSharingV4` state machine enforcing:
 /// - Generation isolation (resources keyed by `(workspace, genesis, machine, owner, generation)`),
 /// - Monotonic high-water pin persistence (refusing rollback, same-revision digest conflict, or
@@ -1543,45 +1537,6 @@ impl MachineSharingHostState {
         Ok(MachineExecutionDecision::Allowed {
             reason: MachineExecutionAllowReason::Team,
         })
-    }
-
-    /// Evaluates a verified pinned policy locally on offline/timeout/restart paths.
-    ///
-    /// A pinned denial (`MachineNotShared` / `ProjectNotShared`) stays known until a newer
-    /// verified head replaces it; a pinned *grant* never authorizes offline execution.
-    pub fn known_denial_from_pin(
-        &self,
-        scope: &MachineSharingScope,
-        requester_membership_id: &str,
-        local_project_id: Option<&LocalProjectId>,
-        verified_pinned_policy: Option<&MachineSharingPolicyBody>,
-    ) -> PortResult<Option<MachineExecutionDenialReason>> {
-        scope.validate()?;
-        if requester_membership_id == scope.owner_membership_id {
-            return Ok(None);
-        }
-        let key = scope.resource_key()?;
-        let Some(pin) = self.pins.get(&key) else {
-            return Ok(None);
-        };
-        if pin.head.is_removed() {
-            return Ok(Some(MachineExecutionDenialReason::MachineNotShared));
-        }
-        let Some(policy) = verified_pinned_policy else {
-            return Ok(None);
-        };
-        if policy.scope != *scope || policy.revision != pin.head.revision {
-            return Ok(None);
-        }
-        if !policy.shared_with_team {
-            return Ok(Some(MachineExecutionDenialReason::MachineNotShared));
-        }
-        if let Some(proj) = local_project_id
-            && !policy.projects.iter().any(|p| p == &proj.0)
-        {
-            return Ok(Some(MachineExecutionDenialReason::ProjectNotShared));
-        }
-        Ok(None)
     }
 
     /// Observes retained RAM objects only. Never reads a clock, triggers a refresh, or

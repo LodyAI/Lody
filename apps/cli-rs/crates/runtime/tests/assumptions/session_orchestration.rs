@@ -70,9 +70,6 @@ impl RecordingInbox {
 }
 
 impl InboxStorePort for RecordingInbox {
-    fn store_name(&self) -> &'static str {
-        self.inner.store_name()
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         self.inner.admit_turn(input)
     }
@@ -426,23 +423,7 @@ impl EnginePort for ConfigurableEngine {
         Ok(())
     }
 
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
-
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -622,6 +603,17 @@ impl DataPlaneSyncPort for StubDataPlane {
             .filter(|((w, _), m)| w == &ws.0 && m.machine_id == machine_id)
             .map(|(_, m)| m.clone())
             .collect())
+    }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        Ok(lody_ports::MachineSessionLifecycleScan {
+            active: self.list_machine_sessions_needing_dispatch(ws, machine_id)?,
+            tombstoned: Vec::new(),
+        })
     }
 
     fn read_session_meta_entry(

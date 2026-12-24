@@ -5,12 +5,11 @@ use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
 use lody_app::{MachineId, WorkspaceId};
 use lody_ports::{
     DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort,
-    EpochKeyMaterial, LocalProjectId, LoroMetaSessionInfo, ManagedArtifactSource, PortResult,
-    PtyPort, QueuedDraftItem, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
-    StorageLeaseMode, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
-    TerminalOpenSpec, TerminalSnapshot, UnavailableAutomationSandbox, UnavailableAutomationStore,
-    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
-    WorkspaceSecurityMode, WorktreePort,
+    LocalProjectId, LoroMetaSessionInfo, ManagedArtifactSource, PortResult, PtyPort, SessionId,
+    SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, TerminalAttachReplay,
+    TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec, TerminalSnapshot,
+    UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailablePrPollerStore,
+    UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreePort,
 };
 use lody_worktree::GitWorktreeManager;
 use parking_lot::{Mutex, RwLock};
@@ -40,21 +39,7 @@ impl EnginePort for StubEngine {
     fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -259,6 +244,17 @@ impl DataPlaneSyncPort for ArchiveFakeDataPlane {
             })
             .map(|((_, sid), fields)| Self::info_from(sid, fields))
             .collect())
+    }
+
+    fn scan_machine_session_lifecycle(
+        &self,
+        ws: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<lody_ports::MachineSessionLifecycleScan> {
+        Ok(lody_ports::MachineSessionLifecycleScan {
+            active: self.list_machine_sessions_needing_dispatch(ws, machine_id)?,
+            tombstoned: Vec::new(),
+        })
     }
 }
 

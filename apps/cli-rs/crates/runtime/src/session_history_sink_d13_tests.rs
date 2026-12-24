@@ -1637,11 +1637,7 @@ mod cases {
 
             sink.mark_turn_seen(turn_id).await;
 
-            let entries = if is_roost {
-                dp.roost_read_raw_entries(&ws, sid).unwrap()
-            } else {
-                dp.read_loro_session_history_entries(&ws, sid).unwrap()
-            };
+            let entries = dp.read_history_entries(&ws, sid, is_roost).unwrap();
             let user_row = entries
                 .iter()
                 .find(|e| e.get("id").and_then(Value::as_str) == Some(turn_id))

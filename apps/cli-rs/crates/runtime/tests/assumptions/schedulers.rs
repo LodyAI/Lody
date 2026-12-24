@@ -971,25 +971,11 @@ async fn encrypted_signing_gate_process_containment_real_reads_and_supervisor_de
             );
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -2126,25 +2112,11 @@ async fn cloud_workspace_mounts_skip_interrupted_prepare_on_restart_until_pairin
         fn upsert_session_meta(&self, _meta: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _workspace_id: &WorkspaceId,
-            _session_id: &SessionId,
-        ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _workspace_id: &WorkspaceId,
             _session_id: &SessionId,
             _paused: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _workspace_id: &WorkspaceId,
-            _keys: &[lody_ports::EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }

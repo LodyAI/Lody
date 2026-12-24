@@ -1901,12 +1901,9 @@ impl DaemonRuntime {
             self.sync_remote_roost_history_for_read(&ws, &ctx.target_sid)
                 .await;
         }
-        let entries = if is_roost {
-            dp.roost_read_raw_entries(&ws, &ctx.target_sid)
-        } else {
-            dp.read_loro_session_history_entries(&ws, &ctx.target_sid)
-        }
-        .unwrap_or_default();
+        let entries = dp
+            .read_history_entries(&ws, &ctx.target_sid, is_roost)
+            .unwrap_or_default();
 
         if remote_turn_already_progressed(meta_opt.as_ref(), &entries, &ctx.user_turn_id) {
             if !ctx.input_durable {

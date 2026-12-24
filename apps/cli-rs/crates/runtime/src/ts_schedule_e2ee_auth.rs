@@ -1,5 +1,5 @@
 use crate::DaemonRuntime;
-use crate::ts_schedule_sync_gate::read_json_file;
+use crate::ts_schedule_sync_gate::{is_safe_workspace_segment, read_json_file};
 use lody_core::{ExecutionIntentSubject, ExecutionIntentV2, IntentKind};
 use lody_ports::{
     DataPlaneSyncPort, LocalProjectId, PortResult, TsScheduleAuthSnapshot, WorkspaceId,
@@ -23,13 +23,6 @@ pub(crate) struct E2eeScheduleAuthRequest<'a> {
     pub(crate) expected_owner_uid: &'a str,
     pub(crate) manual_run_key: Option<&'a str>,
     pub(crate) allow_disabled: bool,
-}
-
-fn is_safe_workspace_segment(id: &str) -> bool {
-    (1..=128).contains(&id.len())
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
@@ -530,9 +523,6 @@ mod tests {
     #[derive(Default)]
     struct TestInbox;
     impl InboxStorePort for TestInbox {
-        fn store_name(&self) -> &'static str {
-            "test-inbox"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }

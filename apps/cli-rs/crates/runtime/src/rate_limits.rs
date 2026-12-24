@@ -416,10 +416,9 @@ mod tests {
         use crate::{DaemonDependencies, SystemClock, SystemIdGenerator, test_support};
         use lody_ports::{
             AgentConfigRecord, ArtifactRegistryPort, DataPlaneDelta, DataPlaneRoom,
-            DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, EpochKeyMaterial,
-            InstalledArtifact, MachineId, ManagedArtifactSource, PortError, PortErrorKind,
-            QueuedDraftItem, SessionId, StaticMachineIdentity, StorageLeaseMode,
-            UnavailableAutomationSandbox, UnavailableAutomationStore,
+            DataPlaneSyncPort, DataPlaneSyncResult, EnginePort, InstalledArtifact, MachineId,
+            ManagedArtifactSource, PortError, PortErrorKind, SessionId, StaticMachineIdentity,
+            StorageLeaseMode, UnavailableAutomationSandbox, UnavailableAutomationStore,
             UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
             UnavailableScheduleLedger, UnavailableScheduleRepo, UserId, WorkspaceSecurityMode,
         };
@@ -568,25 +567,11 @@ mod tests {
             fn upsert_session_meta(&self, _: &lody_ports::SessionMetaSnapshot) -> PortResult<()> {
                 Ok(())
             }
-            fn promote_next_queued_draft(
-                &self,
-                _: &WorkspaceId,
-                _: &SessionId,
-            ) -> PortResult<Option<QueuedDraftItem>> {
-                Ok(None)
-            }
             fn set_message_queue_paused(
                 &self,
                 _: &WorkspaceId,
                 _: &SessionId,
                 _: bool,
-            ) -> PortResult<()> {
-                Ok(())
-            }
-            fn install_workspace_epoch_keys(
-                &self,
-                _: &WorkspaceId,
-                _: &[EpochKeyMaterial],
             ) -> PortResult<()> {
                 Ok(())
             }

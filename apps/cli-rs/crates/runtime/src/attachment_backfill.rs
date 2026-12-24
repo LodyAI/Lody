@@ -1195,13 +1195,13 @@ mod tests {
     use lody_ports::{
         BackendNetworkPolicy, BackendPort, BackendProfile, CapabilitySet, ClockPort,
         CloudAttachmentUploadPort, ControlPlanePort, DataPlaneDelta, DataPlaneSyncResult,
-        EnginePort, EpochKeyMaterial, IdGeneratorPort, LoroMetaSessionInfo, MachineAccessCheck,
-        MachineAccessDecision, MachineId, ManagedArtifactSource, ProfileId, QueuedDraftItem,
-        SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken,
-        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, UploadedSessionFile, UploadedSessionImage,
-        WellKnownDiscoveryDocument, WorkspaceSecurityMode,
+        EnginePort, IdGeneratorPort, LoroMetaSessionInfo, MachineAccessCheck,
+        MachineAccessDecision, MachineId, ManagedArtifactSource, ProfileId, SessionMetaSnapshot,
+        StaticMachineIdentity, StorageLeaseMode, StreamsSyncToken, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
+        UploadedSessionFile, UploadedSessionImage, WellKnownDiscoveryDocument,
+        WorkspaceSecurityMode,
     };
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1227,25 +1227,11 @@ mod tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
