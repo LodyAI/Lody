@@ -671,6 +671,10 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn local_workspaces(&self) -> Option<Arc<dyn lody_ports::LocalWorkspacesPort>> {
+        self.local_workspaces.clone()
+    }
+
     fn clock(&self) -> Arc<dyn ClockPort> {
         Arc::clone(&self.deps.clock)
     }

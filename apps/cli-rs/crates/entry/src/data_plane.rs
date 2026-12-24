@@ -1065,6 +1065,22 @@ impl DataPlaneBroadcaster {
         }
     }
 
+    pub(crate) async fn add_workspace(&self, workspace_id: &str, owner_user_id: String) {
+        if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+            cfg.workspace_owners
+                .insert(workspace_id.to_string(), owner_user_id);
+        }
+        self.hub.ensure_workspace_registered(workspace_id).await;
+    }
+
+    pub(crate) fn remove_workspace(&self, workspace_id: &str) {
+        if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+            cfg.workspace_owners.remove(workspace_id);
+        }
+        self.hub.known_workspaces.lock().remove(workspace_id);
+        self.hub.registered_workspaces.lock().remove(workspace_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn active_connection_count(&self) -> usize {
         self.hub.connections.lock().len()

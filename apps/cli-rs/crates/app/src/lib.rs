@@ -80,7 +80,8 @@ pub use lody_ports::{
     HistoryTurnRecord, IdGeneratorPort, InboxCategory, LODY_MACHINE_MONITOR_STATE_TTL_MS,
     LocalImageSource, LocalMachineRegistration, LocalProjectGitSummary, LocalProjectId,
     LocalProjectRecord, LocalProjectRemovalPreflight, LocalProjectWorktreeCleanupItem,
-    LoroMetaSessionInfo, LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
+    LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, LoroMetaSessionInfo,
+    LoroPendingUserTurn, LoroSessionControlSnapshot, LoroSessionDocMutation,
     MAX_SCHEDULE_PROMPT_BYTES, MachineDiskInfo, MachineFlockSessionCommand, MachineId,
     MachineIdentityRestoreOutcome, MachineLifecycleCapability, MachineMonitorObserverState,
     MachineMonitorResourceUsage, MachineMonitorSampler, MachineMonitorSnapshot,
@@ -1649,6 +1650,9 @@ pub trait ApplicationService: Send + Sync {
         None
     }
     fn workspace_bundle(&self) -> Option<Arc<dyn WorkspaceBundlePort>> {
+        None
+    }
+    fn local_workspaces(&self) -> Option<Arc<dyn LocalWorkspacesPort>> {
         None
     }
     fn clock(&self) -> Arc<dyn ClockPort> {

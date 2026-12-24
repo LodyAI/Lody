@@ -14,6 +14,7 @@ pub mod error;
 pub mod error_map;
 pub mod execution;
 pub mod identity;
+pub mod local_workspaces;
 pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod notifications;
@@ -192,6 +193,7 @@ pub use identity::{
     StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
     parse_machine_id,
 };
+pub use local_workspaces::{LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort};
 pub use machine_monitor::{
     AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
     LODY_MACHINE_MONITOR_MAX_SESSION_ROWS, LODY_MACHINE_MONITOR_STATE_TTL_MS,

@@ -1839,6 +1839,9 @@ async fn serve_local_daemon_inner(
         )
     };
 
+    if let Some(workspaces) = service.local_workspaces() {
+        crate::local_workspaces_ipc::sync_catalog(&catalog_path, &workspaces.list(), now_ms);
+    }
     let mut local_machine_cfg = read_local_machine_data_plane_config(
         &catalog_path,
         &machine_id,
@@ -2580,6 +2583,10 @@ pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
         .route(
             "/workspace-bundle",
             post(crate::controls_ipc::handle_workspace_bundle),
+        )
+        .route(
+            "/local-workspace-control",
+            post(crate::local_workspaces_ipc::handle_local_workspace_control),
         )
         .route(
             "/session-inbox-deliver",

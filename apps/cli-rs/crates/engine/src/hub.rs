@@ -3,8 +3,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ed25519_dalek::SigningKey;
 use lody_ports::{
-    DataPlanePushSink, DataPlaneRoom, EpochKeyMaterial, MachineId, PortError, PortErrorKind,
-    PortResult, RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
+    DataPlanePushSink, DataPlaneRoom, EpochKeyMaterial, LocalWorkspaceState,
+    LocalWorkspacesPort as _, MachineId, PortError, PortErrorKind, PortResult,
+    RemoteRoomConnectionSyncStatus, WorkspaceCatalogBaselineStatus, WorkspaceId,
     WorkspaceRemoteSyncHealth, WorkspaceRemoteSyncOutcome, WorkspaceSecurityMode,
 };
 use loro_json_patch::codec::JsonCodecOptions;
@@ -249,6 +250,8 @@ pub struct LoroEngineHub {
     keyring: Arc<LodyKeyringProtector>,
     at_rest_keys: Arc<AtRestKeyRegistry>,
     data_dir: Option<PathBuf>,
+    /// Workspaces whose files are in folders of their own.
+    pub(crate) local_workspaces: Mutex<Vec<crate::local_workspaces::Entry>>,
     machine_id: MachineId,
     session_peer_id: u64,
     roost_owner_b64: String,
@@ -425,6 +428,7 @@ impl LoroEngineHub {
         .map_err(map_v2_err)?;
         // Keep per-namespace resident room budgets bounded so multi-workspace
         // daemons stay well within the <100 MB process RSS budget.
+        let local_workspaces = crate::local_workspaces::attach_registered(&engine, data_dir)?;
         engine.set_max_idle_loaded_bytes(8 << 20);
         engine.set_max_loaded_bytes(16 << 20);
         let session_peer_id = derive_session_peer_id(&machine_id);
@@ -434,6 +438,7 @@ impl LoroEngineHub {
             keyring,
             at_rest_keys,
             data_dir: Some(root),
+            local_workspaces: Mutex::new(local_workspaces),
             machine_id,
             session_peer_id,
             roost_owner_b64,
@@ -471,6 +476,7 @@ impl LoroEngineHub {
             keyring,
             at_rest_keys: Arc::new(AtRestKeyRegistry::default()),
             data_dir: None,
+            local_workspaces: Mutex::default(),
             machine_id,
             session_peer_id,
             roost_owner_b64,
@@ -593,8 +599,8 @@ impl LoroEngineHub {
     }
 
     fn namespace_db_path(&self, workspace_id: &WorkspaceId) -> Option<PathBuf> {
-        self.data_dir.as_deref().map(|dir| {
-            dir.join("namespaces").join(format!(
+        self.engine.namespace_files_dir(&workspace_id.0).map(|dir| {
+            dir.join(format!(
                 "ns_{}.sqlite3",
                 hex::encode(workspace_id.0.as_bytes())
             ))
@@ -639,6 +645,11 @@ impl LoroEngineHub {
                     {
                         available.insert(name);
                     }
+                }
+            }
+            for workspace in self.list() {
+                if workspace.state == LocalWorkspaceState::Open {
+                    available.insert(workspace.workspace_id.0);
                 }
             }
             read_catalog_workspace_hints(loro_dir)
@@ -1722,7 +1733,7 @@ impl LoroEngineHub {
         })
     }
 
-    fn clear_workspace_memory_for_drop(&self, workspace_id: &WorkspaceId) {
+    pub(crate) fn clear_workspace_memory_for_drop(&self, workspace_id: &WorkspaceId) {
         self.created_rooms
             .write()
             .retain(|(ns, _, _)| ns != &workspace_id.0);

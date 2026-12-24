@@ -140,6 +140,12 @@ pub struct SentLocalFileRecord {
 }
 
 pub trait SessionAttachmentPort: Send + Sync {
+    /// The folder of a workspace that has one of its own. Its attachments move with it, so
+    /// they are found there whatever path or machine a message recorded.
+    fn workspace_folder(&self, _workspace_id: &WorkspaceId) -> Option<PathBuf> {
+        None
+    }
+
     fn prepare_local_image(
         &self,
         request: &PrepareLocalImageRequest,
@@ -166,6 +172,7 @@ pub trait SessionAttachmentPort: Send + Sync {
     /// Resolves the on-disk blob path of a locally stored `session/file-send-local` file, if present.
     fn resolve_local_sent_file(
         &self,
+        _workspace_id: &WorkspaceId,
         _session_id: &SessionId,
         _storage_session_id: Option<&str>,
         _file_id: &str,
