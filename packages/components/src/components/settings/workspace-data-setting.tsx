@@ -246,9 +246,9 @@ export function WorkspaceDataSettingContent({
 
   const onConfirm = () => {
     if (encrypted || !review) return;
+    setReview(null);
     void run('import', async () => {
       const result = await api.importWorkspace({ workspaceId, token: review.token });
-      setReview(null);
       if (result.status === 'error') {
         setError(describeError(result.message));
         return;
@@ -334,7 +334,7 @@ export function WorkspaceDataSettingContent({
       <AlertDialog.Root
         open={review !== null}
         onOpenChange={(open) => {
-          if (!open && busy !== 'import') setReview(null);
+          if (!open) setReview(null);
         }}
       >
         {review ? (
@@ -391,18 +391,10 @@ export function WorkspaceDataSettingContent({
               ) : null}
             </div>
             <AlertDialog.Footer>
-              <AlertDialog.Cancel
-                data-testid="workspace-bundle-cancel"
-                disabled={busy === 'import'}
-              >
+              <AlertDialog.Cancel data-testid="workspace-bundle-cancel">
                 {t('common.cancel')}
               </AlertDialog.Cancel>
-              <Button
-                data-testid="workspace-bundle-confirm"
-                disabled={busy === 'import'}
-                onClick={onConfirm}
-              >
-                {busy === 'import' ? <Spinner size="small" /> : null}
+              <Button data-testid="workspace-bundle-confirm" onClick={onConfirm}>
                 {t('settings.workspaceData.review.confirm')}
               </Button>
             </AlertDialog.Footer>

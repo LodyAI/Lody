@@ -870,10 +870,8 @@ describe.each([
           ) as HTMLButtonElement
         ).click()
       );
-      expect(
-        document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')?.textContent
-      ).toContain(copy[key]);
-      expect(document.querySelector('[data-testid="e2ee-member-transfer-confirm"]')).not.toBeNull();
+      expect(document.querySelector('[data-testid="e2ee-member-transfer-dialog"]')).toBeNull();
+      expect(container!.textContent).toContain(copy[key]);
     }
   );
 });

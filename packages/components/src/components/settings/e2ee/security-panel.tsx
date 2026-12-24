@@ -555,11 +555,9 @@ export function E2eeDevicesPanel({
     setTypedWorkspaceName('');
   };
   const run = (action: () => void | Promise<void>) => {
+    closeConfirm();
     setRevoking(true);
-    void Promise.resolve(action()).finally(() => {
-      setRevoking(false);
-      closeConfirm();
-    });
+    void Promise.resolve(action()).finally(() => setRevoking(false));
   };
   return (
     <div {...stylex.props(styles.panel)}>
@@ -685,7 +683,7 @@ export function E2eeDevicesPanel({
       <Dialog.Root
         open={confirmKey !== null}
         onOpenChange={(open) => {
-          if (!open && !updating) closeConfirm();
+          if (!open) closeConfirm();
         }}
       >
         <Dialog.Content
@@ -755,7 +753,7 @@ export function E2eeDevicesPanel({
             </Alert.Root>
           )}
           <Dialog.Footer>
-            <Button variant="ghost" disabled={updating} onClick={closeConfirm}>
+            <Button variant="ghost" onClick={closeConfirm}>
               {t('common.cancel')}
             </Button>
             {lastPersonalWithoutRecovery && !confirmingIrreversible ? (

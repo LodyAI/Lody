@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { toastManager } from '../src/lib/toast';
 import { useVisibleSessionMetas } from '../src/hooks/use-visible-session-metas';
 import { act, Profiler, useState, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -1178,7 +1179,6 @@ async function renderEmbeddedLanding(
 ) {
   const repo = await LoroRepo.create({});
   const accepted: SessionId[] = [];
-  const pending: boolean[] = [];
   const rendered = await renderLanding(
     (store) => {
       store.set(runtimeAtom, {
@@ -1228,7 +1228,6 @@ async function renderEmbeddedLanding(
         embedding={{
           surface: 'today-convert',
           onSessionAccepted: ({ sessionId }) => accepted.push(sessionId),
-          onPendingChange: (next) => pending.push(next),
         }}
       />
     )
@@ -1246,7 +1245,7 @@ async function renderEmbeddedLanding(
       'page-reserved'
     );
   };
-  return { ...rendered, repo, accepted, pending, send, expectPageDraftUntouched };
+  return { ...rendered, repo, accepted, send, expectPageDraftUntouched };
 }
 
 it('an embedded landing hands the accepted session to its host instead of navigating', async () => {
@@ -1270,8 +1269,6 @@ it('an embedded landing hands the accepted session to its host instead of naviga
       title: 'Ship the outline',
     });
     expect(landing.router.state.location.pathname).toBe('/chat');
-    expect(landing.pending).toContain(true);
-    expect(landing.pending.at(-1)).toBe(false);
     expect(landing.store.get(chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY)).prompt).toBe('');
     landing.expectPageDraftUntouched();
   } finally {
@@ -1393,7 +1390,7 @@ it('unmounting an embedded landing releases its attachments and draft, not the p
   }
 });
 
-it('the Convert-to-task dialog seeds its draft, holds while sending and closes on acceptance', async () => {
+it('the Convert-to-task dialog seeds its draft, closes on Start task and hands over the accepted session', async () => {
   let releaseWrite!: () => void;
   const written: SessionId[] = [];
   const openChanges: boolean[] = [];
@@ -1443,11 +1440,9 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
 
     await landing.send();
     expect(written).toHaveLength(1);
-    await escape(false);
-    expect(cancel.disabled).toBe(true);
-    // Even a Cancel that reaches the host mid-send cannot release the draft.
-    await act(async () => cancel.click());
-    expect(openChanges).toEqual([]);
+    // The write has not answered, and the dialog has already asked to close.
+    expect(landing.accepted).toEqual([]);
+    expect(openChanges).toEqual([false]);
 
     await act(async () => releaseWrite());
     expect(landing.accepted).toEqual(written);
@@ -1455,6 +1450,55 @@ it('the Convert-to-task dialog seeds its draft, holds while sending and closes o
     expect(landing.router.state.location.pathname).toBe('/chat');
     landing.expectPageDraftUntouched();
   } finally {
+    await landing.repo.destroy();
+  }
+});
+
+it('a task whose dialog is gone retries with the same input and leaves the next draft alone', async () => {
+  const attempts: SessionId[] = [];
+  let fail = true;
+  const reported = vi.spyOn(toastManager, 'add');
+  function Host({ accepted }: { accepted: SessionId[] }) {
+    const [open, setOpen] = useState(true);
+    return open ? (
+      <TodayConvertDialog
+        open
+        prompt="Plan the launch"
+        onAccepted={(sessionId) => accepted.push(sessionId)}
+        onOpenChange={setOpen}
+      />
+    ) : null;
+  }
+  const landing = await renderEmbeddedLanding(
+    async (sessionId) => {
+      attempts.push(sessionId as SessionId);
+      if (fail) throw new Error('Workspace storage unavailable');
+    },
+    undefined,
+    (accepted) => <Host accepted={accepted} />
+  );
+  try {
+    await landing.send();
+    expect(document.querySelector('[data-testid="today-convert-dialog"]')).toBeNull();
+    expect(landing.accepted).toEqual([]);
+    const failure = reported.mock.lastCall![0];
+    expect(failure.description).toBe('Workspace storage unavailable');
+
+    const draft = chatLandingSessionStateAtomFamily(SURFACE_DRAFT_KEY);
+    await act(async () =>
+      landing.store.set(draft, (previous) => ({ ...previous, prompt: 'the next node' }))
+    );
+    fail = false;
+    await act(async () => failure.actionProps!.onClick!({} as React.MouseEvent<HTMLButtonElement>));
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]).toBe(attempts[0]);
+    expect(landing.accepted).toEqual([attempts[0]]);
+    expect((await landing.repo.getDocMeta(getSessionRoomId(attempts[0]!)))?.meta).toMatchObject({
+      title: 'Plan the launch',
+    });
+    expect(landing.store.get(draft).prompt).toBe('the next node');
+  } finally {
+    reported.mockRestore();
     await landing.repo.destroy();
   }
 });

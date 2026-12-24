@@ -88,6 +88,7 @@ export function E2eeIdentityRecovery({
     const scope = confirm;
     const resetId = resetIds.current.get(scope) ?? crypto.randomUUID();
     resetIds.current.set(scope, resetId);
+    setConfirm(null);
     setBusy(true);
     setFailure(false);
     try {
@@ -100,7 +101,6 @@ export function E2eeIdentityRecovery({
         });
       resetIds.current.clear();
       onReset();
-      setConfirm(null);
     } catch {
       setFailure(true);
     } finally {
@@ -166,6 +166,12 @@ export function E2eeIdentityRecovery({
         </StatusPageActions>
       )}
 
+      {failure && (
+        <p role="alert" {...stylex.props(styles.dialogError)}>
+          {t('e2ee.identity.resetFailed')}
+        </p>
+      )}
+
       {canResetAccount && (
         <StatusPageFootnote>
           <button
@@ -185,10 +191,7 @@ export function E2eeIdentityRecovery({
       <AlertDialog.Root
         open={confirm !== null}
         onOpenChange={(open) => {
-          if (!open && !busy) {
-            setConfirm(null);
-            setFailure(false);
-          }
+          if (!open) setConfirm(null);
         }}
       >
         <AlertDialog.Content>
@@ -210,13 +213,8 @@ export function E2eeIdentityRecovery({
               )}
             </AlertDialog.Description>
           </AlertDialog.Header>
-          {failure && (
-            <p role="alert" {...stylex.props(styles.dialogError)}>
-              {t('e2ee.identity.resetFailed')}
-            </p>
-          )}
           <AlertDialog.Footer>
-            <AlertDialog.Cancel disabled={busy}>{t('common.cancel')}</AlertDialog.Cancel>
+            <AlertDialog.Cancel>{t('common.cancel')}</AlertDialog.Cancel>
             <Button disabled={busy} variant="destructive" onClick={() => void apply()}>
               {t('e2ee.identity.confirm')}
             </Button>

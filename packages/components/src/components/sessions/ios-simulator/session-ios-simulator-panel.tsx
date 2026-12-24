@@ -539,8 +539,10 @@ function InputDialog(p: {
   const ti = (k: string, v?: Record<string, unknown>) => t(`sessions.iosSimulator.input.${k}`, v);
   const fieldId = useId();
   const [st, setSt] = useState({ v: '', t: false, p: false });
+  const refused = useRef<{ kind: 'text' | 'url'; v: string } | null>(null);
   useEffect(() => {
-    if (p.kind !== null) setSt({ v: '', t: false, p: false });
+    if (p.kind !== null)
+      setSt({ v: refused.current?.kind === p.kind ? refused.current.v : '', t: false, p: false });
   }, [p.kind]);
 
   const isUrl = p.kind === 'url';
@@ -567,13 +569,13 @@ function InputDialog(p: {
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setSt((x) => ({ ...x, t: true }));
-    if (
-      p.kind &&
-      prob === null &&
-      !p.busy &&
-      (await p.onSubmit(p.kind, isUrl ? st.v.trim() : st.v)) !== false
-    )
-      p.onClose();
+    if (!p.kind || prob !== null || p.busy) return;
+    const { kind } = p;
+    const sent = p.onSubmit(kind, isUrl ? st.v.trim() : st.v);
+    refused.current = null;
+    p.onClose();
+    // The control reports its own failure; the next open starts from what was refused.
+    if ((await sent) === false) refused.current = { kind, v: st.v };
   };
 
   return (
@@ -1485,7 +1487,16 @@ function PanelController(p: PanelProps) {
       },
       cacheScope
     );
-  }, [cacheKey, cacheScope.instanceId, cacheScope.machineId, cacheScope.platform, cacheScope.sessionId, cacheScope.userId, cacheScope.workspaceId, st]);
+  }, [
+    cacheKey,
+    cacheScope.instanceId,
+    cacheScope.machineId,
+    cacheScope.platform,
+    cacheScope.sessionId,
+    cacheScope.userId,
+    cacheScope.workspaceId,
+    st,
+  ]);
 
   const devices = st.catalog.phase === 'ready' ? st.catalog.devices : [];
   const selectedUdid = M.resolveIosSimulatorSelection(devices, {
