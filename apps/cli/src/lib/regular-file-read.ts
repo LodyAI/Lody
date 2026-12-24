@@ -3,6 +3,7 @@ import fs from 'node:fs';
 export type ReadRegularFileOptions = {
   maxBytes: number;
   prefixBytes?: number;
+  allowEmpty?: boolean;
   noFollow?: boolean;
   label?: string;
   emptyError?: string;
@@ -49,6 +50,9 @@ export async function readRegularFileBytes(
       throw new Error(options.notFileError ?? `${label} path is not a file: ${filePath}`);
     }
     if (stat.size <= 0) {
+      if (options.allowEmpty && stat.size === 0) {
+        return { bytes: Buffer.alloc(0), sizeBytes: 0 };
+      }
       throw new Error(options.emptyError ?? `${label} is empty: ${filePath}`);
     }
     if (stat.size > options.maxBytes) {

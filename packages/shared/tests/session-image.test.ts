@@ -241,9 +241,13 @@ describe('image magic-byte sniffing and reconciliation', () => {
     });
 
     expect(resolveSessionImageMimeType(JPEG_HEADER, 'image/png')).toBe('image/jpeg');
-    expect(resolveSessionImageMimeType(new Uint8Array([1, 2, 3]), 'application/octet-stream', 'image/jpg')).toBe(
-      'image/jpeg'
-    );
+    expect(
+      resolveSessionImageMimeType(
+        new Uint8Array([1, 2, 3]),
+        'application/octet-stream',
+        'image/jpg'
+      )
+    ).toBe('image/jpeg');
     expect(resolveSessionImageMimeType(new Uint8Array([1, 2, 3]), undefined)).toBe('image/png');
     expect(parseAllowedSessionImageMimeType('image/pjpeg; charset=binary')).toBe('image/jpeg');
     expect(parseAllowedSessionImageMimeType('image/svg+xml')).toBeNull();

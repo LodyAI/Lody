@@ -209,12 +209,25 @@ fn resolve_local_attachment_blocks(
                 "Local image exceeds image input limit",
             ));
         }
-        let resolved_mime = lody_ports::SessionImageMime::heal_from_bytes(&bytes, Some(mime_type));
-        primary_blocks.push(AcpPromptBlock::Image {
-            data: STANDARD.encode(&bytes),
-            mime_type: resolved_mime.clone(),
-        });
-        (actual_size, resolved_mime)
+        let link_mime = match lody_ports::SessionImageMime::sniff_bytes(&bytes) {
+            lody_ports::ImageSniffOutcome::Disallowed(kind) => {
+                if kind.starts_with("image/") {
+                    kind.to_string()
+                } else {
+                    mime_type.to_string()
+                }
+            }
+            lody_ports::ImageSniffOutcome::Allowed(_) | lody_ports::ImageSniffOutcome::Unknown => {
+                let resolved_mime =
+                    lody_ports::SessionImageMime::heal_from_bytes(&bytes, Some(mime_type));
+                primary_blocks.push(AcpPromptBlock::Image {
+                    data: STANDARD.encode(&bytes),
+                    mime_type: resolved_mime.clone(),
+                });
+                resolved_mime
+            }
+        };
+        (actual_size, link_mime)
     } else {
         (resolved.size_bytes, mime_type.to_string())
     };
@@ -1826,6 +1839,12 @@ mod tests {
         let jpeg_b64 = STANDARD.encode(jpeg_bytes);
         let local_path = dir.path().join("qq.png");
         fs::write(&local_path, jpeg_bytes).unwrap();
+        let mut bmp_bytes = vec![0u8; 26];
+        bmp_bytes[0] = 0x42;
+        bmp_bytes[1] = 0x4d;
+        bmp_bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        let bmp_path = dir.path().join("legacy.bmp");
+        fs::write(&bmp_path, &bmp_bytes).unwrap();
 
         let prepared = store
             .prepare_local_image(&PrepareLocalImageRequest {
@@ -1867,6 +1886,15 @@ mod tests {
                     "transport": "local",
                     "mimeType": "image/png"
                 }),
+                json!({
+                    "type": "local_attachment",
+                    "machineId": "m-1",
+                    "path": bmp_path,
+                    "kind": "image",
+                    "fileName": "legacy.bmp",
+                    "mimeType": "image/bmp",
+                    "sizeBytes": bmp_bytes.len()
+                }),
             ],
         );
         let blocks = build_loro_prompt_blocks(&store, &ws, sid, &turn, false, Some("u-owner"))
@@ -1888,6 +1916,9 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(link_mimes, vec![Some("image/jpeg"), Some("image/jpeg")]);
+        assert_eq!(
+            link_mimes,
+            vec![Some("image/jpeg"), Some("image/bmp"), Some("image/jpeg")]
+        );
     }
 }

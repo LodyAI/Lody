@@ -422,7 +422,20 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             ));
         }
         let safe_sid = validate_safe_id("sessionId", &request.session_id.0)?;
-        let (_, bytes) = read_regular_file(&request.path, SESSION_FILE_MAX_SIZE_BYTES, true)?;
+        let (_, bytes) =
+            read_regular_file(&request.path, SESSION_FILE_MAX_SIZE_BYTES, kind == "file")?;
+        let mime_type = if kind == "image" {
+            let hint = request.mime_type.trim();
+            SessionImageMime::validate_for_upload(
+                &bytes,
+                Some(&request.path),
+                (!hint.is_empty()).then_some(hint),
+            )?
+            .as_str()
+            .to_string()
+        } else {
+            request.mime_type.trim().to_string()
+        };
         let size_bytes = bytes.len() as u64;
         let att_dir = self
             .session_files_dir(&request.workspace_id)
@@ -437,7 +450,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             path: canonical.to_string_lossy().into_owned(),
             kind: kind.to_string(),
             file_name: sanitize_file_name(&request.file_name),
-            mime_type: request.mime_type.trim().to_string(),
+            mime_type,
             size_bytes,
         })
     }
@@ -1934,5 +1947,82 @@ mod upload_attachment_tests {
             materialized.turn.input_blocks[0]["data"].as_str(),
             Some(STANDARD.encode(&png_bytes).as_str())
         );
+    }
+
+    #[test]
+    fn prepare_attachment_allows_empty_files_and_validates_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalSessionAttachmentStore::new(
+            "m-1".to_string(),
+            dir.path().join("data"),
+            Arc::new(SystemClock::new()),
+            Arc::new(SystemIdGenerator::new()),
+        );
+        let ws = WorkspaceId("ws-att".to_string());
+        let sid = SessionId("s-att".to_string());
+
+        let empty_txt = dir.path().join("empty.txt");
+        fs::write(&empty_txt, b"").unwrap();
+        let prepared_file = store
+            .prepare_attachment(&PrepareAttachmentRequest {
+                workspace_id: ws.clone(),
+                session_id: sid.clone(),
+                path: empty_txt,
+                kind: "file".to_string(),
+                file_name: "empty.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+            })
+            .expect("empty regular file should be allowed");
+        assert_eq!(prepared_file.size_bytes, 0);
+
+        let empty_png = dir.path().join("empty.png");
+        fs::write(&empty_png, b"").unwrap();
+        assert!(
+            store
+                .prepare_attachment(&PrepareAttachmentRequest {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    path: empty_png,
+                    kind: "image".to_string(),
+                    file_name: "empty.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                })
+                .is_err()
+        );
+
+        let fake_pdf = dir.path().join("evil.png");
+        fs::write(&fake_pdf, b"%PDF-1.7 fake").unwrap();
+        assert!(
+            store
+                .prepare_attachment(&PrepareAttachmentRequest {
+                    workspace_id: ws.clone(),
+                    session_id: sid.clone(),
+                    path: fake_pdf,
+                    kind: "image".to_string(),
+                    file_name: "evil.png".to_string(),
+                    mime_type: "image/png".to_string(),
+                })
+                .is_err()
+        );
+
+        let qq_jpg = dir.path().join("qq.png");
+        fs::write(
+            &qq_jpg,
+            [
+                0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+            ],
+        )
+        .unwrap();
+        let prepared_img = store
+            .prepare_attachment(&PrepareAttachmentRequest {
+                workspace_id: ws,
+                session_id: sid,
+                path: qq_jpg,
+                kind: "image".to_string(),
+                file_name: "qq.png".to_string(),
+                mime_type: "image/png".to_string(),
+            })
+            .expect("mislabeled JPEG should heal");
+        assert_eq!(prepared_img.mime_type, "image/jpeg");
     }
 }

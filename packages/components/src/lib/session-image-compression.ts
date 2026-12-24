@@ -184,7 +184,12 @@ const brandOrFallback = (
   }
   const branded = workingFile as CanonicalSessionImageFile;
   if (kind === 'compressed' && dimensions) {
-    return { kind: 'compressed', file: branded, width: dimensions.width, height: dimensions.height };
+    return {
+      kind: 'compressed',
+      file: branded,
+      width: dimensions.width,
+      height: dimensions.height,
+    };
   }
   return dimensions
     ? { kind: 'kept', file: branded, width: dimensions.width, height: dimensions.height }
@@ -259,7 +264,12 @@ async function executePhotoCompressionPlan(
     if (!meetsCompressionTarget(blob, workingFile.size, plan)) {
       return brandOrFallback(rawFile, workingFile, measured);
     }
-    return brandOrFallback(rawFile, buildCompressedFile(workingFile, blob), { width, height }, 'compressed');
+    return brandOrFallback(
+      rawFile,
+      buildCompressedFile(workingFile, blob),
+      { width, height },
+      'compressed'
+    );
   };
 
   try {
@@ -317,42 +327,6 @@ async function readImageHeaderBytes(file: File): Promise<Uint8Array> {
     });
   }
   return new Uint8Array(0);
-}
-
-/**
- * Reconciles and validates an image file without compression for direct callers
- * that bypass `compressSessionImage`, returning a branded `CanonicalSessionImageFile`.
- */
-export async function prepareSessionImageFile(
-  file: File,
-  options: { signal?: AbortSignal } = {}
-): Promise<CanonicalSessionImageFile> {
-  options.signal?.throwIfAborted();
-  const headerBytes = file.size > 0 ? await readImageHeaderBytes(file) : new Uint8Array(0);
-  options.signal?.throwIfAborted();
-
-  const inspection = inspectSessionImageBytes(headerBytes);
-  if (inspection.kind === 'non-image') {
-    throw new Error('Unsupported image content');
-  }
-  if (inspection.kind === 'unsupported-image') {
-    throw new Error(`Unsupported image type: ${inspection.mimeType}`);
-  }
-  const declaredAllowedMime = parseAllowedSessionImageMimeType(file.type);
-  const canonicalFile =
-    inspection.kind === 'allowed'
-      ? canonicalizeFileForAllowedMime(file, inspection.mimeType)
-      : declaredAllowedMime && file.type !== declaredAllowedMime
-        ? new File([file], file.name, {
-            type: declaredAllowedMime,
-            lastModified: file.lastModified,
-          })
-        : file;
-  const validationError = validateSessionImageFile(canonicalFile);
-  if (validationError) {
-    throw new Error(validationError);
-  }
-  return canonicalFile as CanonicalSessionImageFile;
 }
 
 /**
@@ -457,6 +431,13 @@ export async function compressSessionImage(
     case 'lossless-only':
       return executeLosslessPlan(file, workingFile, plan, codec.encodeLossless!, signal);
     case 'compress-photo':
-      return executePhotoCompressionPlan(file, workingFile, plan, codec.encodeLossy, measured, signal);
+      return executePhotoCompressionPlan(
+        file,
+        workingFile,
+        plan,
+        codec.encodeLossy,
+        measured,
+        signal
+      );
   }
 }

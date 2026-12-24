@@ -288,7 +288,9 @@ test('06.2 End-to-end prompt dispatch delivers locally prepared image block to A
       .split('\n')
       .filter(Boolean)
       .map((line) => JSON.parse(line));
-    const tracedImage = traced.flatMap((entry: any) => entry.blocks ?? []).find((b: any) => b.type === 'image');
+    const tracedImage = traced
+      .flatMap((entry: any) => entry.blocks ?? [])
+      .find((b: any) => b.type === 'image');
     assert.equal(tracedImage?.mimeType, 'image/jpeg');
   } finally {
     dp.close();

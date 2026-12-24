@@ -3239,13 +3239,15 @@ export class MessageHandler {
           resolvedPath = local.path;
           resolvedSizeBytes = local.sizeBytes;
           resolvedMimeType = local.mimeType;
-          const imageBlock: ContentBlock = {
-            type: 'image',
-            mimeType: resolvedMimeType,
-            data: local.bytes.toString('base64'),
-          };
-          localAttachmentBlocks.push(imageBlock);
-          primary.push(imageBlock);
+          if (local.bytes !== null) {
+            const imageBlock: ContentBlock = {
+              type: 'image',
+              mimeType: resolvedMimeType,
+              data: local.bytes.toString('base64'),
+            };
+            localAttachmentBlocks.push(imageBlock);
+            primary.push(imageBlock);
+          }
         } else {
           const resolved = await resolveLocalAttachment(block, this.machineId);
           resolvedPath = resolved.path;

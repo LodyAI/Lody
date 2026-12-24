@@ -15,10 +15,7 @@ import {
   type SessionInputBlock,
 } from '@lody/shared';
 import { formatAttachmentWorkspaceAccessError } from './attachment-workspace-access';
-import {
-  compressSessionImage,
-  type CanonicalSessionImageFile,
-} from './session-image-compression';
+import { compressSessionImage, type CanonicalSessionImageFile } from './session-image-compression';
 import { prepareSessionFile } from './session-file-preparation';
 import { uploadSessionImage } from './session-image-upload';
 import { throwIfSendAborted, type SessionSendResources } from './session-send-resources';

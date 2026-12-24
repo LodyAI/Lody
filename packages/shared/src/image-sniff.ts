@@ -47,22 +47,13 @@ export type SessionImageInspection =
 export const SESSION_IMAGE_SNIFF_MAX_BYTES = 64 * 1024;
 
 export const SESSION_IMAGE_MIME_TYPE_BY_EXTENSION: Readonly<
-  Record<string, AllowedSessionImageMimeType>
+  Partial<Record<string, AllowedSessionImageMimeType>>
 > = {
   png: 'image/png',
   jpg: 'image/jpeg',
   jpeg: 'image/jpeg',
   webp: 'image/webp',
   gif: 'image/gif',
-};
-
-export const SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME: Readonly<
-  Record<AllowedSessionImageMimeType, string>
-> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
 };
 
 const IMAGE_EXTENSIONS_BY_MIME: Record<
@@ -73,6 +64,15 @@ const IMAGE_EXTENSIONS_BY_MIME: Record<
   'image/jpeg': ['jpg', 'jpeg'],
   'image/png': ['png'],
   'image/gif': ['gif'],
+};
+
+export const SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME: Readonly<
+  Record<AllowedSessionImageMimeType, string>
+> = {
+  'image/png': IMAGE_EXTENSIONS_BY_MIME['image/png'][0],
+  'image/jpeg': IMAGE_EXTENSIONS_BY_MIME['image/jpeg'][0],
+  'image/webp': IMAGE_EXTENSIONS_BY_MIME['image/webp'][0],
+  'image/gif': IMAGE_EXTENSIONS_BY_MIME['image/gif'][0],
 };
 
 const ALLOWED_IMAGE_MIME_SET: ReadonlySet<string> = new Set(SESSION_IMAGE_ALLOWED_MIME_TYPES);

@@ -2,6 +2,7 @@ import crypto from 'crypto';
 
 import {
   omittedToolImageContent,
+  parseAllowedSessionImageMimeType,
   readToolImageMimeType,
   inspectSessionImageBytes,
   SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME,
@@ -53,9 +54,7 @@ const readImageBytes = (value: unknown): ToolImageBytes | undefined => {
   const mimeType =
     inspection.kind === 'allowed'
       ? inspection.mimeType
-      : readToolImageMimeType(value) in SESSION_IMAGE_CANONICAL_EXTENSION_BY_MIME
-        ? (readToolImageMimeType(value) as AllowedSessionImageMimeType)
-        : undefined;
+      : parseAllowedSessionImageMimeType(readToolImageMimeType(value));
   if (!mimeType) return undefined;
   const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
   return {

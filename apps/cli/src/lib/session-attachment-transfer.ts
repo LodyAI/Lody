@@ -65,6 +65,17 @@ export type UploadedSessionFile = SessionFilePayload & { downloadUrl: string };
 const SESSION_FILE_MAX_PART_RETRIES = 3;
 const DEFAULT_SESSION_FILE_MIME_TYPE = 'application/octet-stream';
 
+function inspectUploadImageBytes(bytes: Uint8Array, fileName: string) {
+  const inspection = inspectSessionImageBytes(bytes);
+  if (inspection.kind === 'non-image') {
+    throw new Error(`Unsupported image file content: ${fileName}`);
+  }
+  if (inspection.kind === 'unsupported-image') {
+    throw new Error(`Unsupported image format (${inspection.mimeType}): ${fileName}`);
+  }
+  return inspection;
+}
+
 // Backend multipart contract (backend/server/src/session-file-server.ts). Validated
 // at the trust boundary since these are HTTP responses (cli-type-safety rule).
 const MultipartCreateResponseSchema = z.object({
@@ -116,13 +127,7 @@ export class SessionAttachmentTransfer {
 
     const rawFileName = path.basename(absolutePath);
     const extension = path.extname(rawFileName).slice(1).trim().toLowerCase();
-    const inspection = inspectSessionImageBytes(bytes);
-    if (inspection.kind === 'non-image') {
-      throw new Error(`Unsupported image file content: ${rawFileName}`);
-    }
-    if (inspection.kind === 'unsupported-image') {
-      throw new Error(`Unsupported image format (${inspection.mimeType}): ${rawFileName}`);
-    }
+    const inspection = inspectUploadImageBytes(bytes, rawFileName);
     const mimeType =
       inspection.kind === 'allowed'
         ? inspection.mimeType
@@ -150,13 +155,7 @@ export class SessionAttachmentTransfer {
     file: UploadableImageFile;
     signal?: AbortSignal;
   }): Promise<UploadedSessionImage> {
-    const inspection = inspectSessionImageBytes(args.file.bytes);
-    if (inspection.kind === 'non-image') {
-      throw new Error(`Unsupported image file content: ${args.file.fileName}`);
-    }
-    if (inspection.kind === 'unsupported-image') {
-      throw new Error(`Unsupported image format (${inspection.mimeType}): ${args.file.fileName}`);
-    }
+    const inspection = inspectUploadImageBytes(args.file.bytes, args.file.fileName);
     const uploadFile: UploadableImageFile =
       inspection.kind === 'allowed'
         ? {

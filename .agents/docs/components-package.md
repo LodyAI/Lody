@@ -649,12 +649,15 @@ inside `session-attachment-preparation.ts`:
   `GIF`), reject or degrade known non-image/active payloads (`PDF`, `ZIP`, `SVG`, `XML`,
   `HTML`, `<script>`) and non-allowlisted rasters (`BMP`, `TIFF`, `AVIF`, `HEIC`, `HEIF`,
   `ICO`), and fall back to normalized hints for unrecognized synthetic bytes. Client
-  send-time preparation (`compressSessionImage` / `prepareSessionImageFile`) sniffs leading
+  send-time preparation (`compressSessionImage`) sniffs leading
   bytes once and returns a branded `CanonicalSessionImageFile` required by
   `uploadSessionImage` (preserving synchronous `authorizePlaintextAttachmentUpload`
   initiation). Both TS and Rust CLIs enforce strict sniffing on upload/prepare ingestion
-  (including E2EE IPC uploads) and permissive self-healing on read/download and ACP V1+V2
-  wire egress so legacy, E2EE, bot, and MCP history self-heal before reaching model APIs.
+  (including E2EE IPC and encrypted MCP uploads) and permissive self-healing on
+  read/download and ACP V1+V2 wire egress so legacy, E2EE, bot, and MCP history self-heal
+  before reaching model APIs. Legacy `local_attachment` images whose leading bytes are a
+  recognized unsupported raster or non-image omit the ACP `image` block and preserve their
+  resource-link MIME type instead of relabeling to `image/png`.
 - **Electron local handoff invariant**: `ElectronLocalAttachmentDraft` makes
   `localSourcePath` mutually exclusive with compressed image bytes, so `prepareDraftAttachments`
   cannot silently read the uncompressed disk file after compressing a dropped photo.

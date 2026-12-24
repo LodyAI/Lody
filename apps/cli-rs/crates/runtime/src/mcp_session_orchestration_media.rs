@@ -18,6 +18,7 @@ use lody_telemetry::ResultObserveExt as _;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -1029,16 +1030,15 @@ pub(super) struct ValidatedAttachmentInput {
 }
 
 fn infer_mime_type_and_is_image(path: &Path) -> (&'static str, bool) {
+    if let Some(mime) = lody_ports::SessionImageMime::from_path(path) {
+        return (mime.as_str(), true);
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
     match ext.as_str() {
-        "png" => ("image/png", true),
-        "jpg" | "jpeg" => ("image/jpeg", true),
-        "gif" => ("image/gif", true),
-        "webp" => ("image/webp", true),
         "bmp" => ("image/bmp", false),
         "svg" => ("image/svg+xml", false),
         "ico" => ("image/x-icon", false),
@@ -1225,6 +1225,39 @@ impl DaemonRuntime {
                 let mut blocks = Vec::with_capacity(items.len());
                 for item in &items {
                     let kind = if item.is_image { "image" } else { "file" };
+                    let validated_mime;
+                    let mime_type = if item.is_image {
+                        let mut file = fs::File::open(&item.resolved_path).map_err(|e| {
+                            err_struct(
+                                "INVALID_INPUT",
+                                format!("Attachment path '{}' is unreadable: {e}", item.file_name),
+                                false,
+                            )
+                        })?;
+                        let mut header = Vec::new();
+                        file.by_ref()
+                            .take(4096)
+                            .read_to_end(&mut header)
+                            .map_err(|e| {
+                                err_struct(
+                                    "INVALID_INPUT",
+                                    format!(
+                                        "Attachment path '{}' is unreadable: {e}",
+                                        item.file_name
+                                    ),
+                                    false,
+                                )
+                            })?;
+                        validated_mime = lody_ports::SessionImageMime::validate_for_upload(
+                            &header,
+                            Some(&item.resolved_path),
+                            Some(&item.mime_type),
+                        )
+                        .map_err(map_port_err)?;
+                        validated_mime.as_str()
+                    } else {
+                        item.mime_type.as_str()
+                    };
                     let mut record = ctrl
                         .upload_encrypted_file(
                             &ws.0,
@@ -1232,7 +1265,7 @@ impl DaemonRuntime {
                             kind,
                             &item.resolved_path,
                             &item.file_name,
-                            &item.mime_type,
+                            mime_type,
                         )
                         .map_err(map_port_err)?;
                     if let Some(obj) = record.as_object_mut() {

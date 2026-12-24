@@ -240,7 +240,11 @@ describe('compressSessionImage', () => {
       measure: vi.fn(),
       encodeLossy: vi.fn(),
     };
-    const svg = makeFile(enc.encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>'), 'a.png', 'image/png');
+    const svg = makeFile(
+      enc.encode('<svg xmlns="http://www.w3.org/2000/svg"></svg>'),
+      'a.png',
+      'image/png'
+    );
     const pdf = makeFile(enc.encode('%PDF-1.7 fake'), 'b.png', 'image/png');
     expect(await compressSessionImage(svg, { codec })).toEqual({
       kind: 'fallback-file',

@@ -779,43 +779,6 @@ fn read_regular_file_bytes(path: &Path, expected_len: u64) -> PortResult<Vec<u8>
     })
 }
 
-/// Normalizes and validates an allowed image MIME type (`image/png|jpeg|webp|gif`).
-pub fn resolve_allowed_image_mime(
-    path: &Path,
-    mime_type_hint: Option<&str>,
-) -> PortResult<&'static str> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let by_ext = lody_ports::SessionImageMime::from_path(path);
-    let normalized_hint = mime_type_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(lody_ports::SessionImageMime::parse_hint);
-    if let Some(None) = normalized_hint {
-        return Err(PortError::with_code(
-            ErrorCode::InvalidInput,
-            format!(
-                "Unsupported image MIME type '{}' (expected PNG, JPG, JPEG, WEBP, or GIF)",
-                mime_type_hint.unwrap_or_default()
-            ),
-        ));
-    }
-    match (by_ext, normalized_hint.flatten()) {
-        (Some(m), _) => Ok(m.as_str()),
-        (None, Some(m)) if ext.is_empty() => Ok(m.as_str()),
-        _ => Err(PortError::with_code(
-            ErrorCode::InvalidInput,
-            format!(
-                "Unsupported image file extension '{}' (expected PNG, JPG, JPEG, WEBP, or GIF)",
-                path.display()
-            ),
-        )),
-    }
-}
-
 fn validate_and_inspect_image(
     path: &Path,
     mime_type_hint: Option<&str>,

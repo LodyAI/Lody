@@ -37,6 +37,7 @@ export async function prepareLocalAttachment(
   const source = await regularFile(input.path);
   const { bytes } = await readRegularFileBytes(source.canonical, {
     maxBytes: 100 * 1024 * 1024,
+    allowEmpty: input.kind === 'file',
     label: 'Generated attachment',
     tooLargeError: () => 'Generated attachment exceeds local storage limit',
   });
@@ -89,6 +90,15 @@ export async function readLocalImageAttachment(
     label: 'Local image',
     tooLargeError: () => 'Local image exceeds image input limit',
   });
+  const inspection = inspectSessionImageBytes(bytes);
+  if (inspection.kind === 'unsupported-image' || inspection.kind === 'non-image') {
+    return {
+      path: resolved.path,
+      sizeBytes,
+      bytes: null,
+      mimeType: inspection.kind === 'unsupported-image' ? inspection.mimeType : attachment.mimeType,
+    };
+  }
   const mimeType = resolveSessionImageMimeType(bytes, attachment.mimeType);
   return { path: resolved.path, sizeBytes, bytes, mimeType };
 }

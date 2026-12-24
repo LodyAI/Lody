@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   prepareLocalAttachment,
+  readLocalImageAttachment,
   resolveLocalAttachment,
   downloadLocalAttachment,
 } from './session-local-attachments';
@@ -99,4 +100,44 @@ it('downloads local content in existing RPC chunks without copying or publishing
   expect(await resolveLocalAttachment(attachment, f.scope.machineId)).toMatchObject({
     path: await realpath(f.source),
   });
+});
+
+it('allows empty regular files, rejects empty images, and keeps unsupported local image attachments link-only', async () => {
+  const f = await fixture();
+  const emptyTxt = path.join(f.root, 'empty.txt');
+  await writeFile(emptyTxt, '');
+  const fileReceipt = await prepareLocalAttachment(
+    { ...f.input, path: emptyTxt, fileName: 'empty.txt' },
+    f.root
+  );
+  expect(fileReceipt.sizeBytes).toBe(0);
+
+  const emptyPng = path.join(f.root, 'empty.png');
+  await writeFile(emptyPng, '');
+  await expect(
+    prepareLocalAttachment(
+      { ...f.input, path: emptyPng, kind: 'image', fileName: 'empty.png', mimeType: 'image/png' },
+      f.root
+    )
+  ).rejects.toThrow();
+
+  const bmpBytes = Buffer.alloc(26);
+  bmpBytes[0] = 0x42;
+  bmpBytes[1] = 0x4d;
+  bmpBytes.writeUInt32LE(40, 14);
+  const bmpPath = path.join(f.root, 'legacy.bmp');
+  await writeFile(bmpPath, bmpBytes);
+  const local = await readLocalImageAttachment(
+    {
+      ...f.attachment,
+      path: bmpPath,
+      kind: 'image',
+      fileName: 'legacy.bmp',
+      mimeType: 'image/bmp',
+      sizeBytes: bmpBytes.byteLength,
+    },
+    f.scope.machineId
+  );
+  expect(local.bytes).toBeNull();
+  expect(local.mimeType).toBe('image/bmp');
 });
