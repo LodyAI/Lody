@@ -126,13 +126,13 @@ zstd = "=0.14.5"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 loro = "=1.21.2"
 flock-rs = { git = "https://github.com/loro-dev/flock", rev = "928f7f95b2ebb71e2e701d13daea05438888fbcd" }
-loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf", default-features = false }
-loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf", features = ["content"] }
-loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf", default-features = false }
-loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf" }
-loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf" }
+loro-e2ee = { git = "https://github.com/loro-dev/loro-repo", rev = "1b75abe7fd9b0e589057c12aae737845e08828d0", default-features = false }
+loro-e2ee-core = { git = "https://github.com/loro-dev/loro-repo", rev = "1b75abe7fd9b0e589057c12aae737845e08828d0", features = ["content"] }
+loro-repo-client = { git = "https://github.com/loro-dev/loro-repo", rev = "1b75abe7fd9b0e589057c12aae737845e08828d0", default-features = false }
+loro-json-patch = { git = "https://github.com/loro-dev/loro-repo", rev = "1b75abe7fd9b0e589057c12aae737845e08828d0" }
+loro-repo-engine = { git = "https://github.com/loro-dev/loro-repo", rev = "1b75abe7fd9b0e589057c12aae737845e08828d0" }
 loro-roost = { git = "https://github.com/loro-dev/roost", rev = "591dafc5ba05803f17b087104e310150f133790a", default-features = false }
-loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "7eb685f6507a60ac365bce0d4f3436eb0d1cbddf" }
+loro-repo-types = { git = "https://github.com/loro-dev/loro-repo", rev = "1b75abe7fd9b0e589057c12aae737845e08828d0" }
 zip = { version = "=9.9.0", default-features = false }
 
 # Optimize external dependencies (crypto, CRDT, Roost/Flock, compression, SQLite)
