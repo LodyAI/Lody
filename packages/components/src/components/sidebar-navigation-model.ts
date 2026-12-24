@@ -262,6 +262,8 @@ export function buildSidebarNavigationItems({
         // Status tiers keep the shared layout's order; only the recency list ranks.
         bucket.key !== 'all'
       )) {
+        // The conversation it stands for has its own row.
+        if (item.placeholderFor !== undefined) continue;
         items.push({ kind: 'session', sessionId: item.id, groupKey });
       }
     }

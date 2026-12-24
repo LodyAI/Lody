@@ -56,6 +56,7 @@ import {
 } from '@/atoms/doc-meta';
 import { pinSectionsHiddenAtom } from '@/atoms/sidebar-state';
 import { useOptionalWorkspacePinSections } from '@/hooks/use-pin-section-actions';
+import { useSessionFollowsParent } from '@/hooks/use-session-follows-parent';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
 import { writeWorkspacePinSection } from '@/lib/workspace-catalog-write';
 import {
@@ -844,8 +845,10 @@ export function SessionHistoryReader({
 
   const statusViewWritable = useStatusViewWritable();
   const canPrefer = Boolean(sessionAccess.port || (!!accountId && rootMeta?.userId === accountId));
+  const followsParent = useSessionFollowsParent(rootSessionId);
   const canMoveToSection = Boolean(
     rootMeta &&
+    !followsParent &&
     !rootMeta.isArchived &&
     rootMeta.settledAt == null &&
     rootMeta.snoozedUntil == null &&
@@ -1029,7 +1032,7 @@ export function SessionHistoryReader({
           void reference();
         }}
         onTogglePin={
-          sessionAccess.port || (!!accountId && rootMeta?.userId === accountId)
+          !followsParent && (sessionAccess.port || (!!accountId && rootMeta?.userId === accountId))
             ? () => {
                 void preference('pin');
               }

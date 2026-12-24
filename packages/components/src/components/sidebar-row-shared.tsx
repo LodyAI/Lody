@@ -526,7 +526,7 @@ const rowParts = stylex.create({
  * metrics, where PR status owns the right edge when present. Line totals stay
  * off the row (hover card only). The ⋯ and Archive actions replace the trailing content on
  * hover, so the row's rightmost mark never shifts. The leading slot (①) is therefore free to
- * ALWAYS draw the opened-by tree: a running or unread child keeps its ├/└ and an
+ * ALWAYS draw the opened-by tree: a running or unread child keeps its line and an
  * active opener keeps its disclosure.
  */
 export type SidebarRowKind = 'github' | 'gitlab' | 'local' | 'chat';
@@ -706,7 +706,7 @@ export function SessionSendProgressRing({
  *
  * It lives at the end rather than at the leading edge so the opened-by tree can
  * own the leading slot unconditionally: before this, an active child had to drop
- * its ├/└ connectors and the nesting silently disappeared exactly on the rows a
+ * its connector and the nesting silently disappeared exactly on the rows a
  * user watches most.
  */
 export function SessionRowStatusIndicator({

@@ -571,7 +571,10 @@ export function buildSessionActionCatalog(
       label: t('sessions.status.change', 'Change status'),
       searchToken: 'status',
       keywords: 'focus later snooze settled state 状态 修改状态 切换状态 zhuangtai xiugaizhuangtai',
-      description: statusGroup === 'named' ? undefined : formatStatusGroupLabel(statusGroup, t),
+      description:
+        statusGroup === 'named' || statusGroup === 'parent'
+          ? undefined
+          : formatStatusGroupLabel(statusGroup, t),
       icon: CircleDot,
       targetScope: 'status',
     });

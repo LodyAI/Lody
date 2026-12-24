@@ -215,11 +215,10 @@ export function useMobileStatusList({
   const frozen = useRef<StatusViewLayout | null>(null);
   const drag = useStatusListDrag({
     enabled: (statusMode || rowMenus) && Boolean(commands) && (writable || preferable),
-    // A nested row drags on its own, like the desktop sidebar's child rows.
     canDrag: (sessionId) => {
       if (!statusMode) return false;
       const entry = findStatusViewEntry(frozen.current ?? heldLayout, sessionId);
-      if (!entry) return false;
+      if (!entry || entry.row.followsParent) return false;
       return entry.place.area.area === 'pinned' ? entry.row.canPrefer : entry.row.canManage;
     },
     layout: frozen.current ?? heldLayout,
@@ -244,19 +243,20 @@ export function useMobileStatusList({
     const area = place.area.area;
     const defaultPin = place.area.area === 'pinned' && place.area.sectionId === null;
     if (row.canManage && !defaultPin) {
-      if (area !== 'focus')
+      if (row.followsParent ? area === 'settled' : area !== 'focus')
         actions.push({
           id: 'move-to-focus',
           icon: icon(Focus),
           label: t('sessions.contextMenu.moveToFocus', 'Move to Focus'),
           onClick: () => commands?.moveToFocus(sessionId),
         });
-      actions.push({
-        id: 'later',
-        icon: icon(Clock),
-        label: t('sessions.contextMenu.snooze', 'Later'),
-        onClick: () => setLaterFor(sessionId),
-      });
+      if (!row.followsParent)
+        actions.push({
+          id: 'later',
+          icon: icon(Clock),
+          label: t('sessions.contextMenu.snooze', 'Later'),
+          onClick: () => setLaterFor(sessionId),
+        });
     }
     if (row.canManage && area !== 'settled') {
       actions.push({
@@ -266,7 +266,7 @@ export function useMobileStatusList({
         onClick: () => commands?.settle(sessionId),
       });
     }
-    if (row.canPrefer && rowActions?.onTogglePin) {
+    if (row.canPrefer && !row.followsParent && rowActions?.onTogglePin) {
       const pinned = defaultPin;
       actions.push({
         id: 'pin',
@@ -289,7 +289,9 @@ export function useMobileStatusList({
         });
     }
     const reorderable =
-      !nested && ((area === 'focus' && row.canManage) || (area === 'pinned' && row.canPrefer));
+      !nested &&
+      !row.followsParent &&
+      ((area === 'focus' && row.canManage) || (area === 'pinned' && row.canPrefer));
     if (reorderable) {
       const to = place.area as MoveCommand['to'];
       const move = (
@@ -581,14 +583,22 @@ export function useMobileStatusList({
   const canManage = (sessionId: string) =>
     findStatusViewEntry(layout, sessionId)?.row.canManage ?? false;
   /** Whether a rendered row may be pinned, unpinned or placed. */
-  const canPrefer = (sessionId: string) =>
-    findStatusViewEntry(layout, sessionId)?.row.canPrefer ?? false;
+  const canPrefer = (sessionId: string) => {
+    const row = findStatusViewEntry(layout, sessionId)?.row;
+    return row !== undefined && row.canPrefer && !row.followsParent;
+  };
+  /** Whether Later may be offered on a rendered row; a sub-conversation waits with its parent. */
+  const canSnooze = (sessionId: string) => {
+    const row = findStatusViewEntry(layout, sessionId)?.row;
+    return row !== undefined && row.canManage && !row.followsParent;
+  };
 
   return {
     layout,
     drag,
     canManage,
     canPrefer,
+    canSnooze,
     openMenu: setMenuFor,
     dropTarget,
     openLater: setLaterFor,

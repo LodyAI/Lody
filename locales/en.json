@@ -5277,6 +5277,7 @@
   "sidebar.status.focusEmptyDrop": "Drag a conversation here to focus",
   "sidebar.status.later": "Later",
   "sidebar.status.moveRefused": "Nothing moved: this would reorder conversations you can't manage.",
+  "sidebar.status.placeholderParent": "The real conversation is not settled yet",
   "sidebar.status.settled": "Settled",
   "sidebar.section.markAllRead": "Mark all as read",
   "sidebar.section.archiveOlder": "Archive conversations older than {{days}} days",

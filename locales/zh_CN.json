@@ -5276,6 +5276,7 @@
   "sidebar.status.focusEmptyDrop": "将对话拖到这里以移回进行中",
   "sidebar.status.later": "稍后",
   "sidebar.status.moveRefused": "未移动：这样会改动你无权管理的对话的排序。",
+  "sidebar.status.placeholderParent": "真实对话还没有完成",
   "sidebar.status.settled": "已完成",
   "sidebar.section.markAllRead": "全部已读",
   "sidebar.section.archiveOlder": "归档老于 {{days}} 天的对话",
