@@ -1780,9 +1780,31 @@ export interface ReferralOverview {
   adjustment: number;
   newcomerDiscount: boolean;
 }
+/** Privacy-safe referrer display fields resolved server-side. */
+export interface ReferrerIdentity {
+  avatarUrl: string | null;
+  maskedEmail: string | null;
+}
+
+export type ReferralCheckoutOfferStatus =
+  | 'eligible'
+  | 'bound'
+  | 'already_paid'
+  | 'ineligible'
+  | 'expired'
+  | 'self'
+  | 'invalid'
+  | 'unavailable'
+  | 'checkout_in_progress'
+  | 'none';
+
 /**
- * Whether a first checkout now would get the newcomer discount. `sendCode`: pass the
- * stored referral code to checkout. `bound`: the workspace already holds a referral.
+ * Whether a first checkout now would get the newcomer discount. `discount` is the
+ * sole server authority for applying a referral discount; `sendCode` gates whether
+ * the client forwards its local hint to checkout; `bound` means the workspace
+ * already holds a referral. Older backends may omit `status`, `referrer`, and
+ * `ignoredDifferentCode`, and `status: 'unavailable'` may be returned even without
+ * a referral when the coupon is unconfigured or the account is transferring/deleting.
  */
 export interface ReferralCheckoutOffer {
   policy?: ReferralPolicy;
@@ -1791,6 +1813,9 @@ export interface ReferralCheckoutOffer {
   discount: boolean;
   sendCode: boolean;
   bound: boolean;
+  referrer?: ReferrerIdentity;
+  ignoredDifferentCode?: boolean;
+  status?: ReferralCheckoutOfferStatus;
 }
 export interface ReferralLedgerEntry {
   id: string;
