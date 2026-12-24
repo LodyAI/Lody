@@ -41,6 +41,7 @@ runtime method returns it.
   not silently reconcile a different intent or re-sign an unknown submission.
 - `close()` fences admission, interrupts/joins operations, then releases key,
   credential and database owners. Close/logout/cache cleanup never delete identity.
+  Replacing an identity the verified ledger shows removed deletes its KEK.
   The composition creates no timer, document Repo or ordinary transport.
 
 ## Sealing epoch

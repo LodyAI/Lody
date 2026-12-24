@@ -7605,7 +7605,7 @@
   "e2ee.recovery.restoreStatus.restoring": "Restoring…",
   "e2ee.recovery.restoreStatus.restored": "Restored",
   "e2ee.recovery.restoreStatus.partial": "Partly restored",
-  "e2ee.recovery.restoreStatus.partialHelp": "Current access is back, but some older history is unavailable. Update your recovery backup on another authorized device to fill it in.",
+  "e2ee.recovery.restoreStatus.partialHelp": "This workspace is unlocked, but your recovery backup doesn't have the keys for its newest changes yet. Update the backup on another authorized device, then restore again.",
   "e2ee.recovery.restoreStatus.waiting": "Waiting for keys",
   "e2ee.recovery.restoreStatus.waitingHelp": "Please try again shortly.",
   "e2ee.recovery.restoreStatus.notBackedUp": "Not in this backup",

@@ -7319,7 +7319,7 @@
   "e2ee.recovery.restoreStatus.restoring": "Restauration…",
   "e2ee.recovery.restoreStatus.restored": "Restauré",
   "e2ee.recovery.restoreStatus.partial": "Partiellement restauré",
-  "e2ee.recovery.restoreStatus.partialHelp": "L'accès actuel est rétabli, mais une partie de l'historique ancien est indisponible. Mettez à jour la sauvegarde de récupération sur un autre appareil autorisé pour le compléter.",
+  "e2ee.recovery.restoreStatus.partialHelp": "Cet espace de travail est déverrouillé, mais votre sauvegarde de récupération ne contient pas encore les clés de ses modifications les plus récentes. Mettez à jour la sauvegarde sur un autre appareil autorisé, puis restaurez à nouveau.",
   "e2ee.recovery.restoreStatus.waiting": "En attente des clés",
   "e2ee.recovery.restoreStatus.waitingHelp": "Réessayez dans un instant.",
   "e2ee.recovery.restoreStatus.notBackedUp": "Absent de cette sauvegarde",

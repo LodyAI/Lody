@@ -56,9 +56,10 @@ stopped must not offer its old identity again. Before a new offer, the CLI retir
 workspace's identity when it is known revoked: the daemon's device-bound
 `revoked-device.json`, written from the exact `e2ee_device_revoked` answer to its own
 credential, or the same exact answer to a probe made with the retained credential at
-pairing time. The original device file is renamed for historical evidence, never deleted
-or reused, and the existing replacement path creates a new signing and encryption
-identity. Any other probe outcome is unknown and keeps the identity. Membership, content
+pairing time. The original device file is renamed and never reused, and the existing
+replacement path creates a new signing and encryption identity. Since 2026-12-23 the
+renamed file is no longer kept as evidence: once `activation.json` names the new
+identity, it is deleted with that identity's credential and runtime directory. Any other probe outcome is unknown and keeps the identity. Membership, content
 and other workspaces are untouched, unlike member removal. A desktop that still receives
 a reused historical key reports `e2ee_pairing_key_revoked` instead of `invalid-input`,
 and the page asks for a new identity. Local pairing has no cloud probe and relies on the

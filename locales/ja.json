@@ -7318,7 +7318,7 @@
   "e2ee.recovery.restoreStatus.restoring": "復元中…",
   "e2ee.recovery.restoreStatus.restored": "復元済み",
   "e2ee.recovery.restoreStatus.partial": "一部復元",
-  "e2ee.recovery.restoreStatus.partialHelp": "現在のアクセスは復元されましたが、古い履歴の一部は利用できません。別の承認済み端末で復元バックアップを更新すると補完されます。",
+  "e2ee.recovery.restoreStatus.partialHelp": "このワークスペースのロックは解除されましたが、復元バックアップには最新の変更に対応するキーがまだ含まれていません。別の承認済み端末でバックアップを更新してから、もう一度復元してください。",
   "e2ee.recovery.restoreStatus.waiting": "鍵を待機中",
   "e2ee.recovery.restoreStatus.waitingHelp": "しばらくしてからもう一度お試しください。",
   "e2ee.recovery.restoreStatus.notBackedUp": "このバックアップに含まれていません",

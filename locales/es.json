@@ -7319,7 +7319,7 @@
   "e2ee.recovery.restoreStatus.restoring": "Restaurando…",
   "e2ee.recovery.restoreStatus.restored": "Restaurado",
   "e2ee.recovery.restoreStatus.partial": "Restaurado en parte",
-  "e2ee.recovery.restoreStatus.partialHelp": "El acceso actual se ha recuperado, pero parte del historial antiguo no está disponible. Actualiza la copia de recuperación en otro dispositivo autorizado para completarlo.",
+  "e2ee.recovery.restoreStatus.partialHelp": "Este espacio de trabajo está desbloqueado, pero tu copia de recuperación aún no tiene las claves de sus cambios más recientes. Actualiza la copia en otro dispositivo autorizado y vuelve a restaurar.",
   "e2ee.recovery.restoreStatus.waiting": "Esperando claves",
   "e2ee.recovery.restoreStatus.waitingHelp": "Vuelve a intentarlo en unos momentos.",
   "e2ee.recovery.restoreStatus.notBackedUp": "No está en esta copia",
