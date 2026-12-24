@@ -101,6 +101,7 @@ import {
   SidebarRowEndSlot,
   SidebarListSkeleton,
   SidebarSectionHeader,
+  SidebarShowMoreButton,
   SIDEBAR_STICKY_SECTION_HEADER_CLASS,
   buildFoldedChildrenActivityMap,
   summarizeSidebarGroupActivity,
@@ -1292,28 +1293,20 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                     });
                   })()}
                   {showMoreRow ? (
-                    <button
-                      type="button"
+                    <SidebarShowMoreButton
                       data-sidebar-updated-show-more={bucket.key}
-                      {...stylex.props(updatedStyles.showMore)}
-                      aria-label={showMoreLabel}
+                      label={showMoreLabel}
+                      isMobile={isMobile}
                       onClick={() => onShowMore?.(bucket.key)}
-                    >
-                      <span {...stylex.props(updatedStyles.showMoreIcon)} aria-hidden="true" />
-                      <span>{showMoreLabel}</span>
-                    </button>
+                    />
                   ) : null}
                   {showLessRow ? (
-                    <button
-                      type="button"
+                    <SidebarShowMoreButton
                       data-sidebar-updated-show-less={bucket.key}
-                      {...stylex.props(updatedStyles.showMore)}
-                      aria-label={showLessLabel}
+                      label={showLessLabel}
+                      isMobile={isMobile}
                       onClick={() => onShowLess?.(bucket.key)}
-                    >
-                      <span {...stylex.props(updatedStyles.showMoreIcon)} aria-hidden="true" />
-                      <span>{showLessLabel}</span>
-                    </button>
+                    />
                   ) : null}
                 </div>
               ) : null}
@@ -2526,37 +2519,6 @@ const updatedStyles = stylex.create({
     marginBottom: { default: themeSpace[4], ':last-child': 0 },
   },
   collapsedBucket: { marginBottom: { default: themeSpace[1], ':last-child': 0 } },
-  showMore: {
-    display: 'flex',
-    userSelect: 'none',
-    alignItems: 'center',
-    gap: themeSpace[2],
-    borderRadius: themeRadius.md,
-    padding: themeSpace[2],
-    textAlign: 'left',
-    fontSize: themeFontSize.xs,
-    lineHeight: themeLineHeight.xs,
-    color: {
-      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
-      '@media (hover: hover)': { ':hover': themeColors.sidebarHoverForeground },
-    },
-    backgroundColor: {
-      default: null,
-      '@media (hover: hover)': { ':hover': themeColors.sidebarHover },
-    },
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-    boxShadow: { default: null, ':focus-visible': 'none' },
-  },
-  showMoreIcon: {
-    display: 'flex',
-    width: themeSpace[4],
-    height: themeSpace[4],
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   ownerIcon: { width: themeSpace[4], height: themeSpace[4], opacity: 0.6 },
   glyph12: { width: themeSpace[3], height: themeSpace[3] },
   projectGroupGlyph: {

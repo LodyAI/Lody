@@ -1,4 +1,3 @@
-import { text } from '@lody/ui/tokens/scales.stylex';
 import { tooltip } from '@lody/ui/tooltip/tooltip.tokens.stylex';
 import { PluginProjectMenu, NativePluginRow } from '../plugins/shell-surfaces';
 import { isSidebarBucketCollapsed, sidebarIdleSessionIds } from '@/lib/sidebar-status-group';
@@ -149,12 +148,7 @@ const appStyles = stylex.create({
     borderColor: 'transparent',
     backgroundColor: 'transparent',
   },
-  rowNormalPadding: {
-    paddingBlock: themeSpace[1],
-    // Border, padding and the 20px end slot; the tree connector reads this.
-    '--sidebar-row-height': `calc(10px + max(20px, ${text.subheadlineLeading}))`,
-  },
-  rowMetaPadding: { paddingBlock: themeSpace[1.5] },
+  rowNormalPadding: { paddingBlock: themeSpace[1] },
   rowInk: { color: themeColors.sidebarRowForeground },
   rowHover: {
     backgroundColor: {
@@ -286,25 +280,6 @@ const appStyles = stylex.create({
     fontFamily: 'var(--font-mono)',
     fontVariantLigatures: 'var(--lody-font-ligatures, contextual)',
   },
-  showMore: {
-    display: 'flex',
-    height: '30px',
-    userSelect: 'none',
-    alignItems: 'center',
-    gap: themeSpace[2],
-    borderRadius: themeRadius.md,
-    paddingInline: themeSpace[2],
-    textAlign: 'left',
-    color: {
-      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
-      ':hover': themeColors.sidebarHoverForeground,
-    },
-    backgroundColor: { default: null, ':hover': themeColors.sidebarHover },
-    transitionProperty:
-      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
-    transitionDuration: themeDuration[150],
-    transitionTimingFunction: themeEasing['in-out'],
-  },
   sortable: { width: '100%', marginBottom: { default: themeSpace[0.5], ':last-child': 0 } },
   headerActions: { display: 'flex', alignItems: 'center', gap: themeSpace[1] },
   sectionLabel: { display: 'inline-flex', minWidth: 0, alignItems: 'center', gap: themeSpace[1.5] },
@@ -321,17 +296,6 @@ const appStyles = stylex.create({
   shellFill: { width: '100%', height: '100%' },
   desktopFill: { backgroundColor: themeColors.sidebar },
   electronShell: { zIndex: 20 },
-  /**
-   * The focus state these controls had before the migration. The hover
-   * actions carried `focus-visible:ring-2 focus-visible:ring-ring/60` and the
-   * group's "show more" row carried
-   * `focus-visible:ring-2 focus-visible:ring-sidebar-ring/40`. Each of them
-   * declared a full box-shadow in the utilities layer, which erased the app's
-   * global inset focus ring, and the app forces Tailwind's own ring
-   * transparent — so the focused control painted NO focus indicator of its
-   * own. Keep that: no resting shadow, and no focus shadow.
-   */
-  noFocusRing: { boxShadow: { default: null, ':focus-visible': 'none' } },
   glyph16: { width: themeSpace[4], height: themeSpace[4] },
   /** A title the row owns: one clipped line, regular weight. */
   titleText: {
@@ -343,13 +307,6 @@ const appStyles = stylex.create({
   glyph12: { width: themeSpace[3], height: themeSpace[3] },
   waitingGlyph: { flexShrink: 0 },
   glyph14: { width: themeSpace[3.5], height: themeSpace[3.5] },
-  glyphBox16: {
-    display: 'flex',
-    width: themeSpace[4],
-    height: themeSpace[4],
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   /** A muted glyph that never changes colour. */
   mutedGlyph12: {
     width: themeSpace[3],
@@ -614,6 +571,7 @@ import {
   SidebarRowArchiveButton,
   SidebarRowEndSlot,
   SidebarSectionHeader,
+  SidebarShowMoreButton,
   SIDEBAR_STICKY_SECTION_HEADER_CLASS,
   SIDEBAR_STICKY_SUBSECTION_HEADER_CLASS,
   SidebarGroupActivityMark,
@@ -933,9 +891,7 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
           tallOpener: followsOpener && followsTallOpener,
         }
       : baseOpenedByTree;
-  const lineBoxClassName = showMetaLine
-    ? cn(stylex.props(appStyles.lineBox).className, SIDEBAR_ROW_LINE_CLASS)
-    : stylex.props(appStyles.contents).className;
+  const lineBoxClassName = cn(stylex.props(appStyles.lineBox).className, SIDEBAR_ROW_LINE_CLASS);
   const readOnly = sharing?.access === 'read';
   const showInlineArchive = !isMobile && !readOnly;
   const showWorktreeIcon = session.isWorktree === true;
@@ -1031,10 +987,10 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
         'group',
         stylex.props(
           appStyles.rowBox,
-          showMetaLine ? appStyles.rowMetaPadding : appStyles.rowNormalPadding,
-          appStyles.rowInk,
+          sidebarSurface.row,
+          showMetaLine ? sidebarSurface.tall : sidebarSurface.snug,
           !showSelectedState && !isMobile && appStyles.rowHover,
-          showSelectedState && appStyles.rowSelected
+          showSelectedState && sidebarSurface.selected
         ).className
       )}
       onClick={(event) => {
@@ -1061,7 +1017,11 @@ const LocalProjectSessionItem = memo(function LocalProjectSessionItem({
         </div>
         <div {...stylex.props(showMetaLine ? appStyles.titleColumn : appStyles.contents)}>
           <div
-            className={cn(SIDEBAR_ROW_TEXT_CLASS, stylex.props(appStyles.titleContent).className)}
+            className={cn(
+              SIDEBAR_ROW_LINE_CLASS,
+              SIDEBAR_ROW_TEXT_CLASS,
+              stylex.props(appStyles.titleContent).className
+            )}
             // Double-click to rename is scoped to the title only, so it can't be
             // triggered by double-clicking the Archive confirm button.
             onDoubleClick={(event) => {
@@ -2025,36 +1985,24 @@ export const LocalProjectItem = memo(function LocalProjectItem({
             );
           })}
           {canRevealRows && hasMoreRows ? (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-more:${groupKey}`}
               data-scope-item="row"
               data-sidebar-show-more={groupKey}
-              className={cn(
-                // Same 30px pitch as a conversation row (py-1 + 1px borders + 20px line).
-                SIDEBAR_CAPTION_TEXT_CLASS,
-                stylex.props(appStyles.showMore, appStyles.noFocusRing).className
-              )}
-              aria-label={showMoreLabel}
+              label={showMoreLabel}
+              isMobile={isMobile}
               onClick={() => onShowMore(groupKey)}
-            >
-              <span {...stylex.props(appStyles.glyphBox16)} aria-hidden="true" />
-              <span>{showMoreLabel}</span>
-            </button>
+            />
           ) : null}
           {canRevealRows && revealedRows > 0 ? (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-less:${groupKey}`}
               data-scope-item="row"
               data-sidebar-show-less={groupKey}
-              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(appStyles.showMore).className)}
-              aria-label={showLessLabel}
+              label={showLessLabel}
+              isMobile={isMobile}
               onClick={() => onShowLess(groupKey)}
-            >
-              <span {...stylex.props(appStyles.glyphBox16)} aria-hidden="true" />
-              <span>{showLessLabel}</span>
-            </button>
+            />
           ) : null}
         </div>
       ) : null}
