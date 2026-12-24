@@ -1,0 +1,201 @@
+---
+title: CRDT 之上的 ACP，與為對話而生的 Roost
+date: 2026-12-24
+author: Lody 團隊
+authorLink: https://lody.ai
+description: 介紹我們獨具一格的 CRDT 同步機制，以及專為 AI 會話打造的資料結構 Roost
+tag: 技術
+sidebar: false
+aside: false
+---
+
+import {
+  AcpCrdtLoopDiagram,
+  AcpProtocolDiagram,
+  AcpWorkspaceDiagram,
+  CrdtFullHydrationDiagram,
+  DocVsChatDiagram,
+  E2eeBlobVsCrdtDiagram,
+  GitVsCrdtDiagram,
+  LinearVsBranchTreeDiagram,
+  LodyLayeredArchDiagram,
+  OfflineConflictDiagram,
+  RoostBenchmarkDiagram,
+  RoostDagTreeDiagram,
+  RoostPartialLoadDiagram,
+  RoostStorageTransportDiagram,
+  RoostTurnLifecycleDiagram,
+  TeamScenariosDiagram,
+} from '@site/components/blog-diagrams';
+
+我們的產品 [Lody](/zh-hant/docs/team) 是面向團隊和 Coding Agent（[Claude Code](https://claude.com/product/claude-code)、[Codex](https://github.com/openai/codex) 等）的共享工作區。跑在你機器上的 Agent 工作階段，可以同時分享給自己的手機、其他裝置或團隊內的所有人。你們可以在任何地方接手和了解大家做的一切事情，並獲得流暢安全的協作體驗。
+
+為了支撐這種多端、多人的即時協作，Lody 採用了市面上比較少見的 [CRDT](https://crdt.tech/) 技術，而這篇文章將會介紹我們為什麼會使用這種技術來完成 ACP 同步，以及為什麼我們設計了新的資料結構 —— Roost。
+
+## 什麼是 ACP，以及多端同步的問題
+
+最開始我們應該聊一聊 ACP 是什麼。
+
+如果沒有接觸過 [ACP（Agent Client Protocol）](https://agentclientprotocol.com/)，可以拿更熟悉的 [MCP（Model Context Protocol）](https://modelcontextprotocol.io/) 來對照。MCP 描述了 Agent 應該怎樣使用一個外部介面，根據這套協定寫好一個 MCP Server，Claude Code、Codex 這些不同的 Agent 只需要安裝對應 MCP 就可以使用遠端的工具。而 ACP 站在另一側，使用者很多時候並不滿足於讓自己的 Harness 使用官方的用戶端，例如 Lody 就是獨立於官方但可以獨立創造需求的 Vibe Coding 用戶端，因此 ACP 應運而生。
+
+以前 Claude Code、Codex、[Antigravity](https://antigravity.google) 各有各的輸出格式、串流事件和互動方式，用戶端每接一個新 Agent 就得重寫一套解析和適配。有了 ACP 之後，用戶端和 Agent 之間有了一套統一的雙向工作階段協定：
+
+- 用戶端透過 ACP 協定向本機啟動的 Agent 程序發起工作階段，傳入專案目錄、提示詞、模型和權限模式。
+- Agent 執行過程中透過 ACP 協定持續往回串流推送思考過程、回覆文字、計畫步驟、工具呼叫和檔案 Diff。
+- 碰到需要人工確認的操作（例如執行一條 shell 指令或修改敏感檔案），Agent 透過 ACP 協定發回一個權限請求，等用戶端回覆「允許」或「拒絕」後再繼續往下跑。
+
+<AcpProtocolDiagram locale="zh-hant" />
+
+ACP 定義的是本機上**一個用戶端程序 ↔ 一個 Agent 程序**之間的通訊，預設兩邊都在同一台電腦裡，在這個範圍內 ACP 的同步是很簡單的，幾乎只需要把執行 ACP Server 的機器作為中心對其他裝置進行廣播即可。
+
+到了 Lody 的團隊工作區中，情況發生了一些改變。原本只在本機程序間流轉的對話變成了多台裝置、多位成員同時讀寫的共享狀態，本機 ACP 程序同一時刻只按順序處理一輪任務，而手機上的權限確認、同事發來的補充指令、桌面端的中止操作隨時可能同時到達。
+
+<AcpWorkspaceDiagram locale="zh-hant" />
+
+## 什麼是 CRDT，Lody 為什麼用它
+
+像 [T3 Code](https://github.com/pingdotgg/t3code) 這樣由單個服務端維護狀態的 Coding Agent 工具，用戶端直連同一台在線主機讀寫，因此 CRDT 對他們的幫助有限。但只要那台主機離線，或者另一台裝置在斷網時做了操作，就沒法繼續離線寫入和合併同步。在 Lody 裡，不管是你自己在多台電腦和手機之間切換，還是團隊成員同時在線或離線操作同一個工作區，每台裝置都需要能直接在本機讀寫。
+
+在傳統的中心化架構裡，修改怎麼合併、衝突聽誰的，全在伺服器上完成。用戶端把改動發上去，伺服器按順序寫進中心資料庫，再把結果推給其他人。一旦多端離線改了同一份資料，合併就會出衝突，就像用 [Git](https://git-scm.com/) 時兩個人離線改了同一處，合併時只能標出 `<<<<<<<` 停下來手動解決。
+
+<OfflineConflictDiagram locale="zh-hant" />
+
+CRDT（Conflict-free Replicated Data Type，無衝突複製資料型別）把「怎麼合併」的規則直接寫進了資料結構本身。像 [Figma](https://www.figma.com/) 或線上協作文件那樣，幾個人同時改同一份內容，哪怕有人斷網在本機繼續寫，重新連上網之後兩邊也能自動合併。每台裝置都在本機直接讀寫，同步時把各自產生的增量發給對方，無論訊息按什麼順序到達，兩邊在本機算出來的結果都完全一致。
+
+<GitVsCrdtDiagram locale="zh-hant" />
+
+Lody 依然有雲端同步伺服器，用來在不同地點的裝置間中轉和暫存資料。因為狀態合併都在各台裝置本機完成，團隊協作裡幾個核心需求都能直接實現：
+
+- **多人多機同時改**：工作區裡的專案目錄、待執行的指令佇列、Diff 上的程式碼評論、權限審批都在被多位成員和多台裝置同時修改。放進 CRDT 裡，本機寫入立刻生效，增量透過同步服務匯過來後自動合併。
+- **弱網與離線繼續工作**：搭地鐵、搭飛機、在 Wi-Fi 與 5G 之間頻繁切網，或某台開發機臨時離線時，網路連線隨時可能卡頓、中斷或重傳。放在 CRDT 裡，你依然可以在手機或電腦上本機直接查看程式碼改動、寫 Diff 評論、批權限，或把下一步指令排進佇列；網路恢復後，本機副本從同步服務拉回期間的新增操作並自動合併。
+- **端到端加密（E2EE）**：傳統的服務端合併必須先讀懂明文才能處理衝突；合併全放到每位成員自己的裝置上之後，雲端同步伺服器只負責儲存和轉發加密後的密文增量，這套架構也就天然支援[端到端加密（E2EE）](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/)。
+
+<TeamScenariosDiagram locale="zh-hant" />
+
+### 為什麼端到端加密需要 CRDT
+
+說到端到端加密，為什麼不能直接在用戶端把整份資料加密後上傳給傳統資料庫？
+
+在多人和多端場景下，整塊密文上傳一遇到離線並發就會撞牆。兩台裝置離線各自改了一部分，重新聯網後把兩份不同的密文塊傳給伺服器；伺服器解不開密文，沒法把兩邊改動合在一起，最後只能拿後到達的那份直接覆蓋掉前一份，或者乾脆禁止離線寫入。
+
+換成 CRDT 之後，用戶端上傳的是加密後的增量操作。雲端中繼只要把這些密文包存下來、按位元組轉發給其他裝置，各端解密後就能在本機用同一套確定性規則合出完全一致的狀態。「多端隨時可寫」和「雲端零知識」在這個結構下天然相容。
+
+<E2eeBlobVsCrdtDiagram locale="zh-hant" />
+
+### ACP 如何跑在 CRDT 之上
+
+具體到 ACP 工作階段，在 Lody 裡，用戶端把發送指令、補充插話、中止和權限答覆寫進共享的 CRDT 狀態，讓開發機上的[本機 Daemon](/zh-hant/docs/cli) 持續監聽這份狀態，按確定順序取出待執行指令餵給本機 ACP 程序，再把 Agent 吐出的串流輸出、工具呼叫、檔案 Diff 和權限請求寫回共享狀態。遇到弱網或斷網中斷時，新指令穩妥地留在本機和待執行佇列裡，網路一恢復立刻接著跑；在本機上，桌面端和本機 Daemon 透過本機資料通道直連同步，連雲端中轉都可以繞開。
+
+<AcpCrdtLoopDiagram locale="zh-hant" />
+
+每個人的本機副本都存著完整可合併的資料（[本機優先](https://www.inkandswitch.com/local-first/)），就算雲端臨時不可用，本機照樣能打開、查看和繼續紀錄。
+
+Lody 的工作區同步層基於開源 CRDT 引擎 [Loro](https://loro.dev) 實作。
+
+## 為什麼不用通用 CRDT 存對話
+
+我們本身就是 Loro 的創始與維護團隊，做 Lody 時自然先用 Loro。專案目錄、任務佇列、審批狀態、程式碼評論、共享設定這些資料體量不大，隨時會被多個人在不同位置同時修改，和協作文件的讀寫特徵一致，放進 Loro 裡都很順手。
+
+最初我們也直接把 AI Agent 的對話歷史存進了 Loro，用自己的引擎一套管到底最省事。真拿真實開發工作階段跑起來之後，我們先在 Loro 上做過局部尾部寫入最佳化，緩解了串流輸出時的寫入開銷，但很快發現文件型 CRDT 和對話歷史在三個根本結構上完全對不上。
+
+### 寫完即唯讀，卻要維護字元級並發中繼資料
+
+文件型 CRDT 假設任意位置的字元下一秒都可能被多人同時增刪，得給每個字元記下唯一編號、先後順序和刪除標記（[tombstone](https://en.wikipedia.org/wiki/Tombstone_(data_store))）。
+
+AI 對話則完全反過來，一輪內只由 Agent 單向串流輸出思考過程、指令日誌、報錯堆疊和程式碼 Diff，寫完就固定為唯讀，本身沒有原地編輯歷史訊息的機制。繼續為這些唯讀文字維護字元級合併中繼資料，記憶體佔用、打開耗時和同步流量都會跟著膨脹。
+
+<DocVsChatDiagram locale="zh-hant" />
+
+### 只能整份同步和載入，沒法局部拉取和分頁
+
+文件型 CRDT 的歷史操作交織在同一份狀態裡，打開和同步都以整份文件為單位，沒法只讀取其中某幾輪。
+
+Coding Agent 跑上幾十輪，帶上終端輸出、檔案讀取和程式碼 Diff，單個工作階段很快就能到幾十 MB。在手機或 Web 端打開舊工作階段時，通常只想先看末尾最新一頁，往上翻再載入更早的上下文；每次都先把整份快照下完並完整還原進記憶體，首屏會很慢，記憶體也會迅速漲起來。
+
+<CrdtFullHydrationDiagram locale="zh-hant" />
+
+### 需要按輪分岔，結構更像提交樹
+
+用 Coding Agent 幹活時，經常要把前面已經鋪好的上下文複用起來分頭推進。例如主對話還在繼續改功能，順手從當前這一輪分岔出去並行補測試、開側邊對話追問細節，或基於同一份上下文同時試兩種方案、讓同事分出一條自己的分支，幾條線各跑各的互不干擾。
+
+在我們對 AI 對話的預期裡，多條支線應該共用同一段前置歷史，結構更像 Git 的提交樹。但文件型 CRDT 維護的是單份文件的線性狀態，一旦要分岔，只能把整份幾十 MB 的歷史原樣複製一份另存，冗餘儲存和同步開銷成倍放大。
+
+<LinearVsBranchTreeDiagram locale="zh-hant" />
+
+## Roost 怎麼存對話歷史
+
+因此我們單獨寫了資料結構 Roost，專門用來存和同步 AI 對話歷史。
+
+Roost 以一整輪對話（Turn）為單位做多端同步。輪與輪之間保留離線追加和無衝突自動合併，單輪內部則由單一寫入者串流追加，同時支援即時同步、緊湊儲存、雜湊校驗和按需局部載入。
+
+### 建立、追加、封存
+
+如果用通用 CRDT 存一輪串流輸出，Agent 每產生一段文字或工具日誌，都要作為共享容器的編輯操作寫進去，記下每個操作的編號、位置和前後關係；就算這一輪結束，這些用於並發合併的中繼資料也得一直跟著歷史存下來，因為文件 CRDT 預設任意位置之後還可能被多人同時修改。
+
+在 Roost 裡，一段對話由一輪一輪的 Turn 組成，使用者發一條指令是一個 Turn，Agent 思考、調工具並回覆結果是下一個 Turn。每個 Turn 在建立時就綁定唯一的寫入者，生命週期分三步：
+
+- **Create（`seq 0`）**：開啟新一輪，記錄寫入者和上一輪的雜湊；
+- **Append（`seq 1..n`）**：Agent 串流產生時，按嚴格遞增的 `seq` 把增量同步給其他裝置，同事和手機都能即時看到進度；
+- **Seal**：這一輪結束時，把整輪最終內容和上一輪雜湊一起算出內容雜湊並簽名封存，定稿成一塊唯讀資料，只存最終結果本身。
+
+<RoostTurnLifecycleDiagram locale="zh-hant" />
+
+單寫入者加遞增 `seq` 能直接應對弱網環境。網路抖動導致的重複分片按 `seq` 冪等去重，切網重連後順著最後一個收到的 `seq` 直接續傳，尚未發出的批次留在本機持久化發件佇列裡等網路恢復後繼續重發。如果開發機在產生到一半時突然斷網或程序崩潰、沒來得及 `Seal`，這批未封存的串流資料會作為臨時狀態和已封存的雜湊鏈嚴格隔離開，不會污染歷史節點，後續對話依然可以乾淨地接在上一輪有效封存節點之後繼續往下跑。
+
+### 像 Git 一樣的對話樹
+
+每個封存的 Turn 都把上一輪的雜湊算進了自己的雜湊裡，整段對話自然連成一棵[內容定址](https://en.wikipedia.org/wiki/Content-addressable_storage)的不可變樹（[Merkle-DAG](https://en.wikipedia.org/wiki/Merkle_tree)），結構和 Git commit 非常像。
+
+因為封存後的節點不可變且由雜湊唯一標識，多端同步本質上是對不可變節點做聯集，天然滿足交換律、結合律和冪等性，在輪次這一層就能自動合併出完全一致的結果。正常一問一答沿著主幹往下長；想複用當前上下文並行補測試、開側邊對話追問，或分岔出去試另一種方案，只要以那個封存的 Turn 為父節點長出新分支，前面的歷史透過雜湊直接共享，不用複製整份對話，原分支也互不干擾。
+
+兩台離線裝置各自基於同一個歷史節點繼續往下聊，重連同步後兩邊的新輪次會自然掛在同一棵樹下。弱網裡如果某個子節點比父節點先一步到達，Roost 會先把它暫存在待依賴佇列裡，等父節點補齊後再自動接入樹中。
+
+配合零知識雲端中繼時，這條雜湊鏈還能順帶防篡改。雲端中繼只能按密文轉發，連靜默刪掉中間某輪紀錄、調換順序或偽造歷史都做不到，用戶端沿雜湊鏈一驗就能立刻發現異常。
+
+<RoostDagTreeDiagram locale="zh-hant" />
+
+### 只拉最新一頁，按需載入歷史
+
+因為封存後的每個 Turn 都按雜湊獨立儲存，打開長工作階段時，手機和 Web 端直接從末尾拉最新一頁就能顯示；往上翻看更早的內容時，再順著父雜湊一頁一頁往前載入。
+
+藉助按需載入，行動端和 Web 端可以直接以**局部副本**的方式運行。本機只快取最近活躍視窗和分支頭節點，依然能即時接收新的串流輸出、繼續追問和建立分支，只有真正向上回溯歷史時才按雜湊補拉更早的節點。
+
+<RoostPartialLoadDiagram locale="zh-hant" />
+
+### 儲存和傳輸分開
+
+Roost 的本機儲存是獨立的，每批寫入都在本機 SQLite 或 IndexedDB 的交易裡一起提交，同時記好待發佇列和接收位置；同步走雲端中繼、區域網直連還是 P2P，或者同時備份到多個遠端，全部由上層傳輸決定。配合端到端加密時，資料先存進本機、加密發出，對端解密並驗完雜湊後合進本機樹。
+
+<RoostStorageTransportDiagram locale="zh-hant" />
+
+### 實測數據
+
+我們在同一台 Apple M4 上用相同業務資料對比了 Loro 和 Roost 0.5.0（SQLite WAL + FULL 持久化，每條 Agent 回覆含 `1 KiB` 文字和 `16 KiB` 工具輸出，`10,000` 條約 `88 MB` 原始內容，程序啟動基線約 `342 MiB`）：
+
+<RoostBenchmarkDiagram locale="zh-hant" />
+
+| 規模 | 後端 | 打開耗時 | 記憶體淨增（RSS） | 首次檢索 | 追加 p95 |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 100 條 | Loro | 40 ms | +37 MiB | 3.1 ms | 10.4 ms |
+| 100 條 | Roost | 146 ms | +61 MiB | 2.4 ms | 8.4 ms |
+| 1,000 條 | Loro | 175 ms | +183 MiB | 11.8 ms | 16.8 ms |
+| 1,000 條 | Roost | **93 ms** | **+62 MiB** | **2.3 ms** | **8.3 ms** |
+| 10,000 條 | Loro | 2,466 ms | +1,355 MiB | 111.0 ms | 65.3 ms |
+| 10,000 條 | Roost | **372 ms** | **+73 MiB** | **3.1 ms** | **10.5 ms** |
+
+隨著工作階段從 `100` 條拉長到 `10,000` 條，Loro 的打開耗時和記憶體增量呈線性攀升，到達 `10,000` 條時本機打開耗時 `2,466 ms`、記憶體淨增 `+1,355 MiB`（程序總 RSS `1.70 GiB`）。同樣的 `10,000` 條資料上，Roost 的打開記憶體淨增始終穩在一條幾乎水平的線上（`+61 → +73 MiB`，總 RSS `415 MiB`），打開速度提升 **6.6 倍**（`372 ms`），首次檢索快了 **35 倍**（`111.0 ms → 3.1 ms`），追加尾延遲保持在 `10.5 ms`。而在百條以內的輕量狀態上，Loro 保持了 `40 ms` 打開和 `+37 MiB` 的輕巧表現，兩套引擎各自命中自己最擅長的讀寫區間。
+
+## Loro 與 Roost 怎麼配合
+
+在 Lody 裡，**[Loro](https://loro.dev)** 管專案目錄、工作階段列表、待執行指令佇列、權限審批、Diff 評論和共享設定這些體量輕、多人高頻並發修改的協作狀態；**Roost** 管體量大、需要按輪分岔和倒序分頁讀取的對話歷史。
+
+哪怕一個團隊工作區裡已經攢了幾百條歷史工作階段，打開用戶端時 Loro 也只需同步輕量的目錄和活躍指標，側邊欄、任務佇列和審批狀態馬上就能顯示出來；歷史工作階段的正文都留在 Roost 裡，不點開就不佔記憶體也不耗流量，點開之後也只先拉末尾最新一頁。
+
+兩層資料在離開裝置前都做端到端加密，雲端只中轉密文；真正啟動 Agent、讀寫程式碼和跑測試的 [ACP](/zh-hant/docs/acp-feature-support) 執行環境，始終留在每位成員自己的開發機上。
+
+<LodyLayeredArchDiagram locale="zh-hant" />
+
+Lody 和 Loro 都已經開源：
+
+- Lody：[github.com/LodyAI/Lody](https://github.com/LodyAI/Lody) · [下載試用](/zh-hant/download)
+- Loro：[loro.dev](https://loro.dev)

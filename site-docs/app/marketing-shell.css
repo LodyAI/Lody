@@ -336,9 +336,18 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   color: inherit;
   text-decoration: none;
 }
-:is(.blog-prose, .cl-prose) a:hover {
+:is(.blog-prose, .cl-prose) a:not(:is(h1, h2, h3, h4, h5, h6) *, .not-prose *) {
+  color: var(--page-focus);
   text-decoration: underline;
-  text-underline-offset: 0.18em;
+  text-decoration-color: hsl(var(--landing-primary) / 0.38);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.22em;
+  transition:
+    color 0.15s ease,
+    text-decoration-color 0.15s ease;
+}
+:is(.blog-prose, .cl-prose) a:not(:is(h1, h2, h3, h4, h5, h6) *, .not-prose *):hover {
+  text-decoration-color: var(--page-focus);
 }
 :is(.blog-prose, .cl-prose) :not(pre) > code {
   background: var(--control-fill);
@@ -374,14 +383,17 @@ html.light .site-page :is(.pricing-card-featured, .download-card[data-active='tr
   padding-inline-start: 1em;
 }
 :is(.blog-prose, .cl-prose) table {
-  display: block;
-  overflow: auto;
+  width: 100%;
+  border-collapse: collapse;
   text-align: start;
   font-size: 0.9em;
+  font-variant-numeric: tabular-nums;
 }
 :is(.blog-prose, .cl-prose) :is(th, td) {
   padding: 8px 12px;
   border: 1px solid var(--page-rule);
+  white-space: nowrap;
+  overflow-wrap: normal;
 }
 :is(.blog-prose, .cl-prose) > :first-child {
   margin-top: 0;

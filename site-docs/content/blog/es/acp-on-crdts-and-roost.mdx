@@ -1,0 +1,201 @@
+---
+title: ACP sobre CRDTs y Roost para conversaciones
+date: 2026-12-24
+author: Lody Team
+authorLink: https://lody.ai
+description: Un recorrido por nuestro particular mecanismo de sincronización con CRDT y por Roost, la estructura de datos diseñada para sesiones de IA.
+tag: Ingeniería
+sidebar: false
+aside: false
+---
+
+import {
+  AcpCrdtLoopDiagram,
+  AcpProtocolDiagram,
+  AcpWorkspaceDiagram,
+  CrdtFullHydrationDiagram,
+  DocVsChatDiagram,
+  E2eeBlobVsCrdtDiagram,
+  GitVsCrdtDiagram,
+  LinearVsBranchTreeDiagram,
+  LodyLayeredArchDiagram,
+  OfflineConflictDiagram,
+  RoostBenchmarkDiagram,
+  RoostDagTreeDiagram,
+  RoostPartialLoadDiagram,
+  RoostStorageTransportDiagram,
+  RoostTurnLifecycleDiagram,
+  TeamScenariosDiagram,
+} from '@site/components/blog-diagrams';
+
+Nuestro producto [Lody](/es/docs/team) es un espacio de trabajo compartido para equipos y agentes de programación ([Claude Code](https://claude.com/product/claude-code), [Codex](https://github.com/openai/codex) y más). Una sesión de agente que se ejecuta en tu máquina puede compartirse al mismo tiempo con tu teléfono, tus otros dispositivos o todo tu equipo, para que cualquiera pueda ver qué está pasando y tomar el relevo desde cualquier lugar con una colaboración fluida y segura.
+
+Para sostener esa colaboración en tiempo real entre varios dispositivos y personas, Lody se apoya en tecnología [CRDT](https://crdt.tech/), todavía poco habitual en este terreno. Este artículo explica por qué usamos CRDTs para sincronizar ACP y por qué diseñamos una nueva estructura de datos: Roost.
+
+## Qué es ACP y el problema de la sincronización multidispositivo
+
+Empecemos por qué es ACP.
+
+Si aún no has trabajado con [ACP (Agent Client Protocol)](https://agentclientprotocol.com/), sirve compararlo con el más conocido [MCP (Model Context Protocol)](https://modelcontextprotocol.io/). MCP define cómo un agente utiliza una interfaz externa: escribes un servidor MCP siguiendo el protocolo y distintos agentes como Claude Code o Codex pueden conectarse para usar herramientas remotas. ACP se sitúa en el lado opuesto. Muchas veces los usuarios no quieren limitarse al cliente oficial de su agente; Lody, por ejemplo, es un cliente de vibe coding independiente que construye sus propios flujos fuera de los clientes oficiales, y ACP nació precisamente para eso.
+
+Antes de ACP, Claude Code, Codex y [Antigravity](https://antigravity.google) tenían cada uno sus propios formatos de salida, eventos en streaming e interacciones, así que un cliente tenía que reescribir el parser y el adaptador para cada agente nuevo. Con ACP, cliente y agente comparten un único protocolo de sesión bidireccional:
+
+- El cliente inicia una sesión por ACP contra un proceso de agente lanzado en local, pasando el directorio del proyecto, el prompt, el modelo y el modo de permisos.
+- Durante la ejecución, el agente transmite continuamente por ACP su razonamiento, texto de respuesta, pasos del plan, llamadas a herramientas y diffs de archivos.
+- Cuando llega a una acción que requiere confirmación humana (como ejecutar un comando de shell o editar un archivo sensible), el agente envía una solicitud de permiso por ACP y espera hasta que el cliente responda permitir o denegar.
+
+<AcpProtocolDiagram locale="es" />
+
+ACP define la comunicación en una misma máquina entre **un proceso cliente ↔ un proceso agente**, asumiendo que ambos viven en el mismo equipo. Dentro de ese alcance la sincronización es sencilla: basta casi con que la máquina que ejecuta el servidor ACP haga broadcast hacia otros dispositivos.
+
+Dentro de un espacio de trabajo de equipo en Lody las cosas cambian. Una conversación que antes fluía solo entre procesos locales pasa a ser estado compartido leído y escrito al mismo tiempo por varios dispositivos y miembros del equipo. El proceso ACP local sigue atendiendo un turno a la vez en orden, mientras que una aprobación desde el teléfono, una instrucción adicional de un compañero y una detención desde el escritorio pueden llegar en el mismo instante.
+
+<AcpWorkspaceDiagram locale="es" />
+
+## Qué es un CRDT y por qué Lody lo usa
+
+Herramientas de agentes como [T3 Code](https://github.com/pingdotgg/t3code) mantienen el estado en un único servidor central, donde los clientes leen y escriben directamente contra ese host conectado, así que un CRDT les aporta un beneficio limitado. Pero en cuanto ese host se desconecta, o otro dispositivo realiza cambios sin conexión, ya no es posible seguir escribiendo offline y fusionar después. En Lody, tanto si cambias entre tus propios portátiles y teléfono como si varios compañeros trabajan online y offline sobre el mismo espacio, cada dispositivo necesita leer y escribir directamente en local.
+
+En una arquitectura centralizada tradicional, cómo se fusionan los cambios y quién gana un conflicto se decide por completo en el servidor. Los clientes envían ediciones, el servidor las escribe en orden en una base de datos central y redistribuye el resultado. Si varios dispositivos editan sin conexión los mismos datos, la fusión genera conflictos, igual que en [Git](https://git-scm.com/) cuando dos personas editan la misma línea sin conexión y todo se detiene con marcadores `<<<<<<<` hasta resolverlo a mano.
+
+<OfflineConflictDiagram locale="es" />
+
+Un CRDT (Conflict-free Replicated Data Type, tipo de dato replicado sin conflictos) incorpora las reglas de fusión directamente en la propia estructura de datos. Como ocurre en [Figma](https://www.figma.com/) o en un documento colaborativo, varias personas pueden editar el mismo contenido incluso sin conexión y fusionarse automáticamente al volver a conectarse. Cada dispositivo lee y escribe en local, y al sincronizar solo intercambia las operaciones incrementales; lleguen en el orden que lleguen, ambos extremos calculan localmente exactamente el mismo estado.
+
+<GitVsCrdtDiagram locale="es" />
+
+Lody sigue contando con un servidor de sincronización en la nube para retransmitir y almacenar temporalmente datos entre dispositivos en distintas ubicaciones. Como la fusión del estado ocurre siempre en local en cada dispositivo, tres requisitos clave de la colaboración en equipo encajan directamente:
+
+- **Edición concurrente entre personas y máquinas**: el catálogo de proyectos, la cola de prompts pendientes, los comentarios en diffs y las aprobaciones de permisos cambian al mismo tiempo desde varios miembros y dispositivos. Sobre un CRDT, las escrituras locales surten efecto al instante y los incrementos que llegan por el servicio de sincronización se fusionan automáticamente.
+- **Redes inestables y trabajo offline**: en el metro, en un vuelo, alternando entre Wi-Fi y 5G o cuando una máquina de desarrollo queda temporalmente offline, la conexión se atasca, cae y reintenta constantemente. Con un CRDT puedes seguir revisando diffs, comentando código, aprobando permisos o encolando el siguiente prompt en local desde tu teléfono o portátil; cuando vuelve la red, la réplica local descarga las operaciones acumuladas y las fusiona de forma automática.
+- **Cifrado de extremo a extremo (E2EE)**: la fusión tradicional en servidor exige leer texto plano para resolver conflictos. Al mover toda la fusión al dispositivo de cada miembro, el servidor de sincronización solo almacena y reenvía incrementos cifrados, por lo que esta arquitectura admite de forma natural el [cifrado de extremo a extremo (E2EE)](https://www.cloudflare.com/learning/privacy/what-is-end-to-end-encryption/).
+
+<TeamScenariosDiagram locale="es" />
+
+### Por qué el cifrado de extremo a extremo necesita un CRDT
+
+Al hablar de E2EE surge una pregunta lógica: ¿por qué no cifrar el bloque completo en el cliente y subirlo a una base de datos tradicional?
+
+En un entorno multidispositivo y de equipo, subir bloques cifrados completos choca contra un muro en cuanto hay edición offline concurrente. Dos dispositivos editan por separado sin conexión y al reconectar suben dos bloques cifrados distintos al servidor; el servidor no puede descifrarlos para combinar ambos cambios, así que solo puede sobrescribir uno con el que llegue último o prohibir las escrituras sin conexión.
+
+Con un CRDT, el cliente sube operaciones incrementales cifradas. El relay en la nube solo guarda esos paquetes cifrados y los reenvía byte a byte al resto de dispositivos; cada extremo los descifra y aplica exactamente las mismas reglas deterministas para llegar al mismo estado. «Escribir desde cualquier dispositivo en cualquier momento» y «nube de conocimiento cero» encajan de forma natural.
+
+<E2eeBlobVsCrdtDiagram locale="es" />
+
+### Cómo corre ACP sobre un CRDT
+
+En el caso concreto de las sesiones ACP, los clientes de Lody escriben prompts, intervenciones de seguimiento, detenciones y respuestas de permisos en el estado CRDT compartido. El [daemon local](/es/docs/cli) de la máquina de desarrollo observa ese estado, toma las instrucciones en cola en orden determinista para alimentar al proceso ACP local y vuelve a escribir en el estado compartido la salida en streaming, llamadas a herramientas, diffs y solicitudes de permiso. Ante cortes o redes inestables, las nuevas instrucciones permanecen a salvo en local y en la cola pendiente, y se reanudan en cuanto vuelve la red; dentro de la propia máquina de desarrollo, la app de escritorio sincroniza directamente con el daemon local por un canal de datos local, sin siquiera pasar por la nube.
+
+<AcpCrdtLoopDiagram locale="es" />
+
+Cada dispositivo conserva una réplica local completa y fusionable ([local-first](https://www.inkandswitch.com/local-first/)): incluso si la nube no está disponible temporalmente, puedes seguir abriendo, consultando y registrando trabajo en local.
+
+La capa de sincronización del espacio de trabajo de Lody está construida sobre el motor CRDT open source [Loro](https://loro.dev).
+
+## Por qué no guardar conversaciones en un CRDT genérico
+
+Nosotros mismos somos el equipo fundador y mantenedor de Loro, así que empezar construyendo Lody sobre Loro fue la decisión natural. Catálogos de proyectos, colas de tareas, aprobaciones, comentarios de código y configuración compartida tienen un tamaño moderado y reciben ediciones concurrentes de varias personas en posiciones arbitrarias, igual que un documento colaborativo, y encajan de maravilla en Loro.
+
+Al principio también guardamos el historial de conversaciones del agente en Loro: gestionar todo con nuestro propio motor era lo más directo. Al ponerlo a prueba con sesiones reales de programación, primero implementamos optimizaciones de escritura dispersa al final dentro de Loro para aliviar el coste del streaming, pero pronto aparecieron tres desajustes estructurales de fondo entre un CRDT de documentos y el historial de conversación.
+
+### Historial de solo lectura pagando metadatos de concurrencia por carácter
+
+Un CRDT de documentos asume que cualquier carácter en cualquier posición puede ser insertado o borrado por varias personas en el instante siguiente, así que guarda un identificador único, orden y marcadores de borrado ([tombstones](https://en.wikipedia.org/wiki/Tombstone_(data_store))) para cada carácter.
+
+Una conversación con IA funciona justo al revés: dentro de un turno solo el agente emite en una dirección su razonamiento, logs de comandos, trazas de error y diffs, y una vez cerrado ese turno queda como registro de solo lectura sin ningún mecanismo para editar mensajes pasados en sitio. Mantener metadatos de fusión por carácter para decenas de megabytes de texto inmutable infla la memoria, el tiempo de apertura y el tráfico de sincronización.
+
+<DocVsChatDiagram locale="es" />
+
+### Sincronización y carga de documento completo, sin paginación parcial
+
+En un CRDT de documentos todo el historial de operaciones está entrelazado en un único estado, de modo que abrir y sincronizar operan sobre el documento entero y no permiten leer solo unos cuantos turnos.
+
+Tras decenas de turnos con salidas de terminal, lecturas de archivos y diffs, una sola sesión de programación alcanza fácilmente decenas de megabytes. Al abrir una sesión antigua en el teléfono o en la web normalmente solo quieres ver primero la última página y cargar contexto anterior al desplazarte hacia arriba; descargar e hidratar primero toda la instantánea en memoria retrasa la primera pantalla y dispara el consumo de RAM.
+
+<CrdtFullHydrationDiagram locale="es" />
+
+### Ramificación por turnos con forma de árbol de commits
+
+Al trabajar con un agente de programación es habitual reutilizar el contexto ya construido para avanzar en paralelo: seguir implementando una función en el hilo principal mientras bifurcas desde el turno actual para escribir pruebas, abres un chat lateral para preguntar un detalle, pruebas dos enfoques desde el mismo punto o dejas que un compañero saque su propia rama sin interferir entre sí.
+
+En lo que esperamos de una conversación con IA, varias ramas deberían compartir el mismo historial previo con una estructura parecida al árbol de commits de Git. Sin embargo, un CRDT de documentos mantiene el estado lineal de un único documento: para bifurcar obliga a duplicar decenas de megabytes de historial previo en otro documento, multiplicando el almacenamiento redundante y la sincronización.
+
+<LinearVsBranchTreeDiagram locale="es" />
+
+## Cómo almacena Roost el historial de conversación
+
+Por eso escribimos **Roost**, una estructura de datos dedicada a almacenar y sincronizar el historial de conversaciones con IA.
+
+Roost sincroniza entre dispositivos turno a turno (Turn). Entre turnos conserva la escritura offline y la fusión automática sin conflictos; dentro de un mismo turno un único escritor hace streaming secuencial, ofreciendo a la vez sincronización en vivo, almacenamiento compacto, verificación por hash y carga parcial bajo demanda.
+
+### Create, Append y Seal
+
+Si transmites un turno en streaming directamente sobre un CRDT genérico, cada fragmento de texto o log de herramienta entra como una operación de edición en un contenedor compartido con su propio ID, posición y relación de orden. Incluso después de terminar el turno, todos esos metadatos de concurrencia permanecen pegados al historial porque el CRDT de documentos deja cualquier posición abierta a futuras ediciones simultáneas.
+
+En Roost una conversación es una secuencia de Turns: una instrucción del usuario es un Turn, y el razonamiento, uso de herramientas y respuesta del agente forman el siguiente. Cada Turn queda vinculado a un único escritor al crearse y pasa por tres fases:
+
+- **Create (`seq 0`)**: abre un nuevo turno registrando su escritor y el hash del turno anterior.
+- **Append (`seq 1..n`)**: mientras el agente genera en streaming, los incrementos se sincronizan con números `seq` estrictamente crecientes para que compañeros y móviles vean el avance en tiempo real.
+- **Seal**: al terminar el turno, el contenido final se combina con el hash padre para calcular un hash de contenido firmado, sellándolo como un bloque inmutable de solo lectura que guarda únicamente el resultado final.
+
+<RoostTurnLifecycleDiagram locale="es" />
+
+Un único escritor con `seq` creciente resuelve directamente las redes inestables: los fragmentos duplicados por reintentos se deduplican de forma idempotente por `seq`, las reconexiones tras cambiar de red reanudan justo desde el último `seq` recibido y los lotes aún no enviados quedan en una cola local persistente hasta recuperar conexión. Si la máquina de desarrollo se desconecta o falla a mitad de un turno sin llegar a `Seal`, esos datos en streaming sin sellar permanecen estrictamente aislados como estado provisional fuera de la cadena de hashes sellados, sin contaminar el historial y permitiendo retomar la conversación limpiamente desde el último turno sellado válido.
+
+### Un árbol de conversación como Git
+
+Cada Turn sellado incluye el hash del turno anterior en su propio hash, así que toda la conversación se enlaza de forma natural en un árbol inmutable [direccionado por contenido](https://en.wikipedia.org/wiki/Content-addressable_storage) ([Merkle-DAG](https://en.wikipedia.org/wiki/Merkle_tree)), muy similar a los commits de Git.
+
+Como los nodos sellados son inmutables y se identifican de forma única por su hash, sincronizar entre dispositivos se reduce a la unión de conjuntos de nodos inmutables, naturalmente conmutativa, asociativa e idempotente, logrando fusión automática exacta a nivel de turno. El intercambio normal crece a lo largo del tronco principal; si quieres reutilizar el contexto actual para añadir pruebas en paralelo, abrir un chat lateral o probar otra solución, basta con crear una rama nueva con ese Turn sellado como padre: todo el historial previo se comparte por hash sin copiar la conversación y sin afectar a la rama original.
+
+Si dos dispositivos offline continúan por separado desde el mismo nodo histórico, al reconectar sus nuevos turnos cuelgan limpiamente del mismo árbol. Y si en una red inestable un nodo hijo llega antes que su padre, Roost lo retiene en una cola de dependencias pendientes y lo conecta automáticamente en cuanto llega el padre.
+
+Combinado con un relay en la nube de conocimiento cero, esta cadena de hashes protege además contra manipulaciones: el relay solo reenvía texto cifrado y no puede borrar silenciosamente un turno intermedio, reordenar el historial ni falsificar salidas pasadas, porque la verificación de hashes en el cliente detecta cualquier anomalía de inmediato.
+
+<RoostDagTreeDiagram locale="es" />
+
+### Traer solo la última página y cargar el resto bajo demanda
+
+Como cada Turn sellado se almacena de forma independiente por hash, al abrir una sesión larga el teléfono y la web descargan directamente solo la última página del final para mostrarla al instante, y luego siguen los hashes padre página a página hacia atrás cuando el usuario hace scroll.
+
+Gracias a esta carga bajo demanda, móvil y web funcionan como **réplicas parciales** ligeras: en local solo guardan en caché la ventana reciente y las cabezas de rama, mientras siguen recibiendo streaming en vivo, enviando mensajes y creando ramas, y solo piden nodos más antiguos por hash si realmente navegas hacia atrás.
+
+<RoostPartialLoadDiagram locale="es" />
+
+### Almacenamiento desacoplado del transporte
+
+El almacenamiento local de Roost es independiente: cada lote de escritura se confirma de forma atómica dentro de transacciones locales de SQLite o IndexedDB junto con la cola de salida y la posición de recepción. Sincronizar por relay en la nube, red local, P2P o respaldar a la vez en varios remotos es una decisión pura de la capa de transporte. Con cifrado de extremo a extremo, los datos se guardan primero en local, salen cifrados y el otro extremo los descifra y verifica sus hashes antes de integrarlos en su árbol local.
+
+<RoostStorageTransportDiagram locale="es" />
+
+### Datos medidos
+
+Comparamos Loro y Roost 0.5.0 en el mismo Apple M4 con datos de negocio idénticos (persistencia SQLite WAL + FULL, `1 KiB` de texto + `16 KiB` de salida de herramientas por respuesta del agente, unos `88 MB` de contenido bruto en `10,000` mensajes y un RSS base de arranque de ~`342 MiB`):
+
+<RoostBenchmarkDiagram locale="es" />
+
+| Escala | Motor | Apertura | Aumento RSS | Primera consulta | Append p95 |
+| :---: | :---: | :---: | :---: | :---: | :---: |
+| 100 msgs | Loro | 40 ms | +37 MiB | 3.1 ms | 10.4 ms |
+| 100 msgs | Roost | 146 ms | +61 MiB | 2.4 ms | 8.4 ms |
+| 1,000 msgs | Loro | 175 ms | +183 MiB | 11.8 ms | 16.8 ms |
+| 1,000 msgs | Roost | **93 ms** | **+62 MiB** | **2.3 ms** | **8.3 ms** |
+| 10,000 msgs | Loro | 2,466 ms | +1,355 MiB | 111.0 ms | 65.3 ms |
+| 10,000 msgs | Roost | **372 ms** | **+73 MiB** | **3.1 ms** | **10.5 ms** |
+
+Al crecer la sesión de `100` a `10,000` mensajes, el tiempo de apertura y el incremento de memoria de Loro suben de forma lineal hasta alcanzar `2,466 ms` de apertura local y `+1,355 MiB` de RSS neto (`1.70 GiB` de RSS total) en `10,000` mensajes. Con exactamente los mismos `10,000` mensajes, Roost mantiene el crecimiento de memoria al abrir casi plano (`+61 → +73 MiB`, `415 MiB` de RSS total), abre **6.6× más rápido** (`372 ms`), acelera **35×** la primera consulta (`111.0 ms → 3.1 ms`) y sostiene el p95 de escritura en `10.5 ms`. Mientras tanto, en estado ligero por debajo de `100` entradas, Loro mantiene `40 ms` de apertura y `+37 MiB`, de modo que cada motor trabaja justo en la zona para la que fue diseñado.
+
+## Cómo trabajan juntos Loro y Roost
+
+En Lody, **[Loro](https://loro.dev)** gestiona el catálogo de proyectos, la lista de sesiones, la cola de prompts, las aprobaciones de permisos, los comentarios en diffs y la configuración compartida: estado ligero y editado con alta concurrencia. **Roost** gestiona el historial de conversaciones, voluminoso, ramificable por turnos y paginado desde el final.
+
+Incluso cuando un espacio de equipo acumula cientos de sesiones históricas, al abrir el cliente Loro solo sincroniza el catálogo ligero y los punteros activos para mostrar de inmediato la barra lateral, las colas y las aprobaciones; el cuerpo de las conversaciones pasadas permanece en Roost sin ocupar memoria ni ancho de banda hasta que abres una, y aun entonces solo carga primero la última página.
+
+Ambas capas se cifran de extremo a extremo antes de salir del dispositivo para que la nube solo retransmita texto cifrado, mientras que el entorno de ejecución [ACP](/es/docs/acp-feature-support) que lanza agentes, edita código y corre pruebas permanece siempre en la máquina de desarrollo de cada miembro.
+
+<LodyLayeredArchDiagram locale="es" />
+
+Tanto Lody como Loro son open source:
+
+- Lody: [github.com/LodyAI/Lody](https://github.com/LodyAI/Lody) · [Descargar](/es/download)
+- Loro: [loro.dev](https://loro.dev)
