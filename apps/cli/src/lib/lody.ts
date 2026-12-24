@@ -1079,10 +1079,10 @@ export class Lody {
     return this.runtime.readBotStoreDiagnostics(sessionId);
   }
 
-  getBotChannelImageStore():
-    | import('@/automations/connectors/types').BotChannelImageStore
+  getBotChannelMediaStore():
+    | import('@/automations/connectors/types').BotChannelMediaStore
     | undefined {
-    return this.runtime.getBotChannelImageStore();
+    return this.runtime.getBotChannelMediaStore();
   }
 
   async dispatchLocalMachineRpc(

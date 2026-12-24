@@ -28,7 +28,7 @@ import type {
   StoredIdentityRow,
   StoredPairingRow,
 } from './schema';
-import type { BotChannelImageStore, ConnectorConnectionHandle } from './types';
+import type { BotChannelMediaStore, ConnectorConnectionHandle } from './types';
 
 export const PAIRING_TTL_MS = 10 * 60_000;
 export const MAX_PAIRINGS_PER_CONNECTION = 50;
@@ -47,7 +47,7 @@ export interface ChannelRuntimeContext {
   readonly registry: ConnectorPluginRegistry;
   readonly now: () => number;
   readonly enqueueSessionCheck?: (sessionId: SessionId) => void;
-  readonly imageStore?: BotChannelImageStore;
+  readonly mediaStore?: BotChannelMediaStore;
   readonly getHandle: (connectionId: string) => ConnectorConnectionHandle | undefined;
   readonly getLiveStatus: (connectionId: string) => BotConnectionRuntimeStatus | undefined;
   readonly trackInflight: <T>(promise: Promise<T>) => Promise<T>;

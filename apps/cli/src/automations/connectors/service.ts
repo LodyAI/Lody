@@ -83,7 +83,7 @@ import {
   type ConnectorSecretStore,
 } from './secret-store';
 import type {
-  BotChannelImageStore,
+  BotChannelMediaStore,
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
@@ -320,7 +320,7 @@ export interface BotTriggerServiceDeps {
   /** Optional local runtime wake hook to immediately process freshly queued background turns. */
   enqueueSessionCheck?: (sessionId: SessionId) => void;
   /** Optional session image blob store for inbound/outbound IM image attachments. */
-  imageStore?: BotChannelImageStore;
+  mediaStore?: BotChannelMediaStore;
   /** Max trigger turns before rotating a trigger's background context session (default 10). */
   triggerContextMaxTurns?: number;
   /** Max age in ms before rotating a trigger's background context session (default 24h). */
@@ -410,7 +410,7 @@ export class BotTriggerService {
       credentialProviders: this.credentialProviders,
       ...(deps.fetchImpl ? { fetchImpl: deps.fetchImpl } : {}),
       ...(deps.enqueueSessionCheck ? { enqueueSessionCheck: deps.enqueueSessionCheck } : {}),
-      ...(deps.imageStore ? { imageStore: deps.imageStore } : {}),
+      ...(deps.mediaStore ? { mediaStore: deps.mediaStore } : {}),
     });
   }
 
@@ -1884,7 +1884,7 @@ export class BotTriggerService {
               card: extracted.card,
               externalRefs,
             });
-            if (!deliveryText && extracted.images.length === 0) {
+            if (!deliveryText && extracted.attachments.length === 0) {
               deliveryFailures.push('Empty trigger summary');
             } else {
               for (const target of deliveryTargets) {
@@ -1903,8 +1903,8 @@ export class BotTriggerService {
                     target,
                     text: deliveryText,
                     ...(deliveryCard ? { card: deliveryCard } : {}),
-                    ...(extracted.images.length > 0
-                      ? { images: extracted.images, sourceSessionId: contextSessionId }
+                    ...(extracted.attachments.length > 0
+                      ? { attachments: extracted.attachments, sourceSessionId: contextSessionId }
                       : {}),
                     idempotencyKey: `trg-out:${turnRow.trigger_id}:${turnRow.user_turn_id}:${targetKey}`,
                   });

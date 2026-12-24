@@ -212,13 +212,31 @@ interface ExternalConversationRef {
   readonly messageId: string;
 }
 
-export interface ExternalMessageImageRef {
-  /** Provider-owned image resource identifier (e.g. Feishu `image_key`). */
-  readonly imageKey: string;
-  /** Provider message ID that owns this resource. */
-  readonly messageId: string;
-  readonly fileName?: string;
-}
+export type ExternalMessageFileKind = 'file' | 'video' | 'audio';
+export type ExternalMessageAttachmentKind = 'image' | ExternalMessageFileKind;
+
+/**
+ * Provider-neutral inbound media/file attachment reference.
+ * Discriminated on `kind` so image-only vs file/media-only metadata cannot drift.
+ */
+export type ExternalMessageAttachmentRef =
+  | {
+      readonly kind: 'image';
+      /** Provider-owned image resource identifier (e.g. Feishu `image_key`). */
+      readonly resourceKey: string;
+      /** Provider message ID that owns this resource. */
+      readonly messageId: string;
+      readonly fileName?: string;
+    }
+  | {
+      readonly kind: ExternalMessageFileKind;
+      /** Provider-owned file/media resource identifier (e.g. Feishu `file_key`). */
+      readonly resourceKey: string;
+      /** Provider message ID that owns this resource. */
+      readonly messageId: string;
+      readonly fileName?: string;
+      readonly durationMs?: number;
+    };
 
 export interface ExternalQuotedMessage {
   readonly messageId: string;
@@ -229,7 +247,7 @@ export interface ExternalQuotedMessage {
   readonly senderName?: string;
   readonly createdAt?: number;
   readonly deleted?: boolean;
-  readonly images?: readonly ExternalMessageImageRef[];
+  readonly attachments?: readonly ExternalMessageAttachmentRef[];
 }
 
 export interface ExternalConversationMessage {
@@ -239,7 +257,7 @@ export interface ExternalConversationMessage {
   readonly text: string;
   readonly messageType: string;
   readonly mentionedBot?: boolean;
-  readonly images?: readonly ExternalMessageImageRef[];
+  readonly attachments?: readonly ExternalMessageAttachmentRef[];
   readonly quotedMessage?: ExternalQuotedMessage;
 }
 
@@ -359,6 +377,9 @@ interface BotChannelMessageHeader {
   attachedImageCount?: number;
   attachedQuotedImageCount?: number;
   imageWarnings?: readonly string[];
+  attachedFileCount?: number;
+  attachedQuotedFileCount?: number;
+  fileWarnings?: readonly string[];
 }
 
 const CHANNEL_MSG_TAG = 'bot_channel_message';
@@ -370,11 +391,13 @@ const MAX_QUOTED_MESSAGE_CHARS = 2_000;
 
 function formatQuotedMessageBlock(
   quoted: ExternalQuotedMessage,
-  attachedQuotedImageCount?: number
+  attachedQuotedImageCount?: number,
+  attachedQuotedFileCount?: number
 ): string | null {
   const rawText = quoted.deleted ? '[deleted message]' : quoted.text.trim();
-  if (!rawText && !attachedQuotedImageCount) return null;
-  const effectiveText = rawText || '[图片]';
+  if (!rawText && !attachedQuotedImageCount && !attachedQuotedFileCount) return null;
+  const fallbackLabel = attachedQuotedImageCount ? '[图片]' : '[文件]';
+  const effectiveText = rawText || fallbackLabel;
   const boundedText =
     effectiveText.length > MAX_QUOTED_MESSAGE_CHARS
       ? `${effectiveText.slice(0, MAX_QUOTED_MESSAGE_CHARS - 1).trimEnd()}…`
@@ -395,6 +418,9 @@ function formatQuotedMessageBlock(
     ...(attachedQuotedImageCount && attachedQuotedImageCount > 0
       ? { attachedImageCount: attachedQuotedImageCount }
       : {}),
+    ...(attachedQuotedFileCount && attachedQuotedFileCount > 0
+      ? { attachedFileCount: attachedQuotedFileCount }
+      : {}),
   };
   return [
     `${QUOTED_MSG_OPEN}${escapeJsonForXmlTag(JSON.stringify(meta))}`,
@@ -403,21 +429,31 @@ function formatQuotedMessageBlock(
   ].join('\n');
 }
 
+export interface BotChannelAttachmentPromptSummary {
+  readonly messageCount?: number;
+  readonly quotedCount?: number;
+  readonly warnings?: readonly string[];
+}
+
 export function formatBotChannelMessagePrompt(args: {
   message: ExternalConversationMessage;
   verifiedOwner: boolean;
-  attachedImageCount?: number;
-  attachedQuotedImageCount?: number;
-  imageWarnings?: readonly string[];
+  images?: BotChannelAttachmentPromptSummary;
+  files?: BotChannelAttachmentPromptSummary;
 }): string {
   const { ref } = args.message;
   const attachedImageCount =
-    args.attachedImageCount && args.attachedImageCount > 0 ? args.attachedImageCount : undefined;
-  const attachedQuotedImageCount =
-    args.attachedQuotedImageCount && args.attachedQuotedImageCount > 0
-      ? args.attachedQuotedImageCount
+    args.images?.messageCount && args.images.messageCount > 0
+      ? args.images.messageCount
       : undefined;
-  const imageWarnings = args.imageWarnings?.filter(Boolean);
+  const attachedQuotedImageCount =
+    args.images?.quotedCount && args.images.quotedCount > 0 ? args.images.quotedCount : undefined;
+  const imageWarnings = args.images?.warnings?.filter(Boolean);
+  const attachedFileCount =
+    args.files?.messageCount && args.files.messageCount > 0 ? args.files.messageCount : undefined;
+  const attachedQuotedFileCount =
+    args.files?.quotedCount && args.files.quotedCount > 0 ? args.files.quotedCount : undefined;
+  const fileWarnings = args.files?.warnings?.filter(Boolean);
   const header: BotChannelMessageHeader = {
     v: 1,
     pluginId: ref.pluginId,
@@ -432,10 +468,17 @@ export function formatBotChannelMessagePrompt(args: {
     ...(attachedImageCount !== undefined ? { attachedImageCount } : {}),
     ...(attachedQuotedImageCount !== undefined ? { attachedQuotedImageCount } : {}),
     ...(imageWarnings && imageWarnings.length > 0 ? { imageWarnings } : {}),
+    ...(attachedFileCount !== undefined ? { attachedFileCount } : {}),
+    ...(attachedQuotedFileCount !== undefined ? { attachedQuotedFileCount } : {}),
+    ...(fileWarnings && fileWarnings.length > 0 ? { fileWarnings } : {}),
   };
   const parts = [formatJsonTagEnvelope(CHANNEL_MSG_TAG, header)];
   const quotedBlock = args.message.quotedMessage
-    ? formatQuotedMessageBlock(args.message.quotedMessage, attachedQuotedImageCount)
+    ? formatQuotedMessageBlock(
+        args.message.quotedMessage,
+        attachedQuotedImageCount,
+        attachedQuotedFileCount
+      )
     : null;
   if (quotedBlock) {
     parts.push(quotedBlock);
