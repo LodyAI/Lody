@@ -237,7 +237,7 @@ pub(crate) async fn handle_machine_rpc_proxy(
         );
     };
 
-    if requester_machine_id != st.machine_id || requester_user_id != st.current_local_user_id() {
+    if requester_machine_id != st.machine_id || requester_user_id != st.user_id_in(workspace_id) {
         return err_json(
             StatusCode::OK,
             json!({ "ok": false, "code": "daemon_identity_mismatch", "error": "Daemon identity mismatch" }),
@@ -375,7 +375,7 @@ async fn dispatch_local_machine_rpc_payload(
             .unwrap_or("local")
             .to_string(),
     );
-    let local_uid = st.current_local_user_id();
+    let local_uid = st.user_id_in(&workspace_id.0);
     let caller = if method == "session/get-active-invocation-context"
         || method.starts_with("code-collab/v3-")
     {
@@ -706,7 +706,7 @@ async fn dispatch_local_machine_rpc_payload(
                     "MCP local authentication scope mismatch.",
                 ));
             }
-            let local_uid = st.current_local_user_id();
+            let local_uid = st.user_id_in(&workspace_id.0);
             let requester = match parse_optional_nonempty_str(&params, "requesterUserId") {
                 Ok(r) => r,
                 Err(err) => return rpc_port_err(&err),

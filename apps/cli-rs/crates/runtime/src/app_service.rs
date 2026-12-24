@@ -961,8 +961,9 @@ impl ApplicationService for DaemonRuntime {
 
     fn resolve_session_tool_account_binding(
         &self,
+        workspace_id: &WorkspaceId,
     ) -> PortResult<lody_app::SessionToolAccountBinding> {
-        self.resolve_session_tool_account_binding_sync()
+        self.resolve_session_tool_account_binding_sync(workspace_id)
     }
 
     fn resolve_session_tool_invocation_context(

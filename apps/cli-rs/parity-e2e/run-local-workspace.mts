@@ -1,5 +1,6 @@
 // Acceptance chain for local workspaces: specs/local-workspaces.zh.md.
-// The offline gates run in a network namespace without a way out. Its only route leads to
+// Everything, including the self-hosted server, runs in a network namespace without a way
+// out, so nothing can reach the production services by accident. Its only route leads to
 // a dummy device, whose counters show every attempt to leave the machine.
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -18,6 +19,7 @@ const nodeArgs = [
   '--test-concurrency=1',
   ...process.argv.slice(2),
   path.join(here, 'local-workspace-offline.e2e.mts'),
+  path.join(here, 'local-workspace-cloud.e2e.mts'),
 ];
 
 if (process.platform !== 'linux') {

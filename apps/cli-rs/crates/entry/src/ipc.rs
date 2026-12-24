@@ -266,6 +266,15 @@ impl ServerState {
     pub(crate) fn current_local_user_id(&self) -> String {
         self.local_user_id.read().clone()
     }
+
+    /// Who the user of this machine is in `workspace_id`: the logged-in account, except in a
+    /// local workspace, which stays with the machine's own identity through login and logout.
+    pub(crate) fn user_id_in(&self, workspace_id: &str) -> String {
+        lody_ports::is_local_workspace_id(workspace_id)
+            .then(|| crate::startup_workspaces::local_identity_user_id(&self.data_dir))
+            .flatten()
+            .unwrap_or_else(|| self.current_local_user_id())
+    }
 }
 
 pub(crate) fn check_token(
@@ -326,7 +335,7 @@ async fn handle_session_control(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(|s| UserId(s.to_string()))
-        .or_else(|| Some(UserId(st.current_local_user_id())));
+        .or_else(|| Some(UserId(st.user_id_in(&workspace_id.0))));
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: user_id,
@@ -1808,6 +1817,14 @@ async fn serve_local_daemon_inner(
     };
 
     let now_ms = service.clock().now_epoch_ms().as_u64();
+    let local_identity = crate::startup_workspaces::ensure_local_identity(
+        data_dir,
+        &format!(
+            "local:{}",
+            derive_local_hex_id("lody/local-user-id/v1", &machine_id)
+        ),
+        now_ms,
+    );
     let default_user_id = if let Some(ref boot) = remote_bootstrap {
         if !bootstrap_failed_offline {
             crate::data_plane::write_remote_workspace_catalog(
@@ -1820,23 +1837,20 @@ async fn serve_local_daemon_inner(
         }
         boot.user_id.clone()
     } else {
-        let derived_uid = format!(
-            "local:{}",
-            derive_local_hex_id("lody/local-user-id/v1", &machine_id)
-        );
         let derived_ws = format!(
             "lw_{}",
             derive_local_hex_id("lody/local-workspace-id/v1", &machine_id)
         );
-        crate::data_plane::ensure_local_identity_and_catalog(
+        crate::data_plane::ensure_local_catalog(
             data_dir,
             &catalog_path,
             &machine_id,
             &default_machine_name,
-            &derived_uid,
+            &local_identity,
             &derived_ws,
             now_ms,
-        )
+        );
+        local_identity.clone()
     };
 
     if let Some(workspaces) = service.local_workspaces() {
@@ -2092,7 +2106,7 @@ async fn serve_local_daemon_inner(
             &service,
             &catalog_path,
             &machine_id,
-            &default_user_id,
+            &local_identity,
         )
         .await;
         for ws in initial_workspaces {
@@ -2110,7 +2124,7 @@ async fn serve_local_daemon_inner(
                 &service,
                 &catalog_path,
                 &machine_id,
-                &default_user_id,
+                &local_identity,
             )
             .await,
         );

@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use crate::error_map;
 use crate::ipc::{ServerState, check_token, write_private_file_atomic};
+use crate::startup_workspaces::local_identity_user_id;
 
 #[derive(Deserialize)]
 #[serde(
@@ -56,7 +57,12 @@ async fn run(st: &Arc<ServerState>, payload: Value) -> PortResult<Value> {
         .local_workspaces()
         .ok_or_else(|| PortError::capability_unavailable("localWorkspaces"))?;
     let workspace = match command {
-        Command::List => return Ok(json!({ "workspaces": list(st, port.as_ref()) })),
+        Command::List => {
+            return Ok(json!({
+                "ownerUserId": local_identity_user_id(&st.data_dir),
+                "workspaces": list(st, port.as_ref()),
+            }));
+        }
         Command::Create { directory, name } => {
             let id = WorkspaceId(format!(
                 "lw_{}",
@@ -98,7 +104,7 @@ fn list(st: &ServerState, port: &dyn LocalWorkspacesPort) -> Vec<Value> {
 /// Makes an opened workspace usable without a restart.
 async fn announce(st: &Arc<ServerState>, workspace: &LocalWorkspace) {
     let id = &workspace.workspace_id;
-    let owner = st.current_local_user_id();
+    let owner = st.user_id_in(&id.0);
     sync_catalog(
         &catalog_path(st),
         std::slice::from_ref(workspace),
@@ -134,7 +140,7 @@ async fn close(
     let service = Arc::clone(&st.service);
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
-        account_id: Some(UserId(st.current_local_user_id())),
+        account_id: Some(UserId(st.user_id_in(&id.0))),
     };
     let detach = AppCommand::DetachWorkspace {
         workspace_id: id.clone(),

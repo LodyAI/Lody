@@ -21,12 +21,12 @@ pub(crate) struct MachineRpcHost {
     pub(crate) local_user_id: String,
 }
 
-impl From<&ServerState> for MachineRpcHost {
-    fn from(st: &ServerState) -> Self {
+impl MachineRpcHost {
+    fn for_workspace(st: &ServerState, workspace_id: &WorkspaceId) -> Self {
         Self {
             service: Arc::clone(&st.service),
             machine_id: st.machine_id.clone(),
-            local_user_id: st.current_local_user_id(),
+            local_user_id: st.user_id_in(&workspace_id.0),
         }
     }
 }
@@ -173,6 +173,7 @@ async fn handle_rpc_preview_status(
 
     let service = Arc::clone(&st.service);
     let caller_owned = caller.clone();
+    let user_id = st.user_id_in(&workspace_id.0);
     let q = AppQuery::ListPreviewCandidates { workspace_id };
     let res = tokio::task::spawn_blocking(move || service.query(&caller_owned, q))
         .await
@@ -220,7 +221,7 @@ async fn handle_rpc_preview_status(
                         port: cand.port,
                         path: cand.path,
                     }),
-                    approved_by_user_id: Some(st.current_local_user_id()),
+                    approved_by_user_id: Some(user_id),
                 }
             }),
         _ => None,
@@ -249,7 +250,7 @@ async fn handle_rpc_preview_revoke(
     let sid_str = parse_nonempty_str(params, "sessionId")?;
     assert_owner_session_matches(owner_session_id, &sid_str)?;
     let requested_by = parse_nonempty_str(params, "requestedByUserId")?;
-    if requested_by != st.current_local_user_id() {
+    if requested_by != st.user_id_in(&workspace_id.0) {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "requestedByUserId does not match local machine owner",
@@ -671,7 +672,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
                     assert_owner_session_matches(owner_session_id, &sid)?;
                     if params["requestedByUserId"]
                         .as_str()
-                        .is_some_and(|u| u != st.current_local_user_id())
+                        .is_some_and(|u| u != st.user_id_in(&workspace_id.0))
                     {
                         return Err(PortError::new(
                             PortErrorKind::Forbidden,
@@ -704,7 +705,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
                 let from_agent = method.ends_with("/agent-control");
                 if !from_agent {
                     let req_user = parse_nonempty_str(params, "requestedByUserId")?;
-                    if req_user != st.current_local_user_id() {
+                    if req_user != st.user_id_in(&workspace_id.0) {
                         return Err(PortError::new(
                             PortErrorKind::Forbidden,
                             "device-preview owner mismatch",
@@ -736,7 +737,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
         ),
         "local-project/git-state" => Some(
             handle_rpc_local_project_git_state(
-                &MachineRpcHost::from(st.as_ref()),
+                &MachineRpcHost::for_workspace(st, &workspace_id),
                 caller,
                 workspace_id,
                 owner_session_id,
@@ -746,7 +747,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
         ),
         "local-project/list-branches" => Some(
             handle_rpc_local_project_list_branches(
-                &MachineRpcHost::from(st.as_ref()),
+                &MachineRpcHost::for_workspace(st, &workspace_id),
                 caller,
                 workspace_id,
                 owner_session_id,
@@ -756,7 +757,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
         ),
         "project/probe-local-member" => Some(
             handle_rpc_project_probe_local_member(
-                &MachineRpcHost::from(st.as_ref()),
+                &MachineRpcHost::for_workspace(st, &workspace_id),
                 caller,
                 workspace_id,
                 owner_session_id,
@@ -766,7 +767,7 @@ pub(crate) async fn dispatch_machine_rpc_op(
         ),
         "machine/pi-extensions" => Some(
             handle_rpc_machine_pi_extensions(
-                &MachineRpcHost::from(st.as_ref()),
+                &MachineRpcHost::for_workspace(st, &workspace_id),
                 caller,
                 workspace_id,
                 owner_session_id,

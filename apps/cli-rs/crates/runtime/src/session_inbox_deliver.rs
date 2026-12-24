@@ -291,7 +291,7 @@ impl DaemonRuntime {
             });
         }
 
-        let effective_user_id = if !owner_user_id.trim().is_empty() {
+        let effective_user_id = if !owner_user_id.trim().is_empty() && !is_local_workspace(&ws) {
             owner_user_id.to_string()
         } else {
             meta.owner_user_id.clone().unwrap_or_default()

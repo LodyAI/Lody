@@ -10,6 +10,7 @@ import {
   LoroDoc,
   appendSessionUserTurn,
   createGitFixtureRepo,
+  createMockAcpV2Script,
   registerMockAcpV2,
   waitUntil,
 } from './harness.mts';
@@ -29,7 +30,9 @@ export async function control(daemon: DaemonHandle, payload: Record<string, unkn
 
 /** Everything a conversation needs in one workspace: a project, an Agent and a reader. */
 export async function openWorkspace(daemon: DaemonHandle, workspaceId: string) {
-  const scoped = { ...daemon, workspaceId } as DaemonHandle;
+  const { ownerUserId } = await control(daemon, { type: 'list' });
+  const userId = workspaceId.startsWith('lw_') ? ownerUserId : daemon.userId;
+  const scoped = { ...daemon, workspaceId, userId } as DaemonHandle;
   const dp = await daemon.connectDataPlane();
   const parent = fs.mkdtempSync(path.join(daemon.tmpRoot, 'repo-'));
   const repoDir = createGitFixtureRepo(parent);
@@ -40,8 +43,16 @@ export async function openWorkspace(daemon: DaemonHandle, workspaceId: string) {
     workspace: workspaceId,
   });
   assert.equal(added.status, 200, JSON.stringify(added.json));
-  await registerMockAcpV2(scoped, dp);
-  return { daemon: scoped, dp, repoDir, projectId: added.json.result.localProjectId as string };
+  const agentId = `cfg-${crypto.randomUUID()}`;
+  const agent = { id: agentId, name: 'Mock', args: [createMockAcpV2Script(daemon.tmpRoot)] };
+  await registerMockAcpV2(scoped, dp, [agent], { mode: 'rpc' });
+  return {
+    daemon: scoped,
+    dp,
+    repoDir,
+    agentId,
+    projectId: added.json.result.localProjectId as string,
+  };
 }
 export type OpenWorkspace = Awaited<ReturnType<typeof openWorkspace>>;
 
@@ -76,7 +87,7 @@ export async function chat(
     userId,
     cliType: 'custom',
     agentType: 'mock-parity-v2',
-    agentConfigId: 'cfg-parity-v2',
+    agentConfigId: ws.agentId,
     isArchived: false,
     createdAt: new Date().toISOString(),
     status: { type: 'initializing' },
@@ -139,6 +150,39 @@ export async function chat(
     25_000
   );
   return sessionId;
+}
+
+/** Creates a schedule in the workspace, runs it and waits for the Agent to be asked. */
+export async function runSchedule(ws: OpenWorkspace, promptLog: string, prompt: string) {
+  const { machineId, workspaceId } = ws.daemon;
+  const scheduleId = crypto.randomUUID();
+  const send = async (command: Record<string, unknown>) => {
+    const { json } = await ws.daemon.controlPost('/schedule-control', {
+      machineId,
+      workspaceId,
+      command: { scheduleId, requestId: crypto.randomUUID(), ...command },
+    });
+    assert.equal(json?.ok, true, JSON.stringify(json));
+  };
+  const draft = {
+    title: 'Hourly',
+    machineId,
+    trigger: { kind: 'interval', everyMs: 3_600_000, anchorAt: new Date().toISOString() },
+    misfirePolicy: { kind: 'run_once' },
+    overlapPolicy: 'skip',
+    agent: { agentConfigId: ws.agentId },
+    mcpServerIds: [],
+    destination: { kind: 'new_session' },
+    retryPolicy: { dispatchMaxAttempts: 2, dispatchMaxAgeMs: 300_000 },
+    prompt,
+  };
+  await send({ action: 'create', draft });
+  await send({ action: 'run' });
+  await waitUntil(
+    () => fs.existsSync(promptLog) && fs.readFileSync(promptLog, 'utf8').includes(prompt),
+    `scheduled run in ${workspaceId}`,
+    15_000
+  );
 }
 
 /** Stores one file of every kind a workspace keeps and returns the attachment's block. */

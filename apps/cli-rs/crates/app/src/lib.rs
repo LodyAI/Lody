@@ -1826,7 +1826,10 @@ pub trait ApplicationService: Send + Sync {
     ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("session/preview-revoke"))
     }
-    fn resolve_session_tool_account_binding(&self) -> PortResult<SessionToolAccountBinding> {
+    fn resolve_session_tool_account_binding(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<SessionToolAccountBinding> {
         Ok(SessionToolAccountBinding::LocalOnly)
     }
     fn resolve_session_tool_invocation_context(

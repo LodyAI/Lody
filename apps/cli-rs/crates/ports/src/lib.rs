@@ -267,5 +267,5 @@ pub use workspace_bundle::{
     map_bundle_room_id,
 };
 pub use workspace_catalog::{
-    PURE_LOCAL_FORBIDDEN_FILES, has_e2ee_catalog_evidence, pure_local_catalog_owner,
+    has_e2ee_catalog_evidence, is_local_workspace_id, pure_local_catalog_owner,
 };

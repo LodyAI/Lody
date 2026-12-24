@@ -518,7 +518,9 @@ fn verify_workspace_and_owner(
 
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
         let catalog = read_workspace_catalog(dir)?;
-        catalog_owner = read_catalog_or_local_owner(dir, catalog.as_ref())?;
+        let is_local = lody_ports::is_local_workspace_id(&workspace_id.0);
+        let account_catalog = catalog.as_ref().filter(|_| !is_local);
+        catalog_owner = read_catalog_or_local_owner(dir, account_catalog)?;
         if let Some(catalog) = catalog {
             let rows = catalog["workspaces"].as_array().ok_or_else(|| {
                 PortError::new(
