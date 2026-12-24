@@ -199,6 +199,8 @@ function makeFakeUdsServer(options = {}) {
 
   const server = net.createServer((sock) => {
     connections.add(sock)
+    // A window may drop its connection while a reply is still being written.
+    sock.on('error', () => {})
     const decoder = new WireFrameStreamDecoder()
     const reassembler = new WireFrameReassembler()
     let boundRole = null
@@ -718,7 +720,7 @@ void test('real UDS mock server <-> app-server-bridge: 3-step handshake, JSON-RP
     client.request(METHOD_CLIENT_EXECUTE, {
       command: { domain: 'session', action: 'list', workspace_id: 'ws-1' }
     }),
-    (err) => err.code === -32004
+    (err) => err.code === -32050
   )
 
   parentPort.deliver({
@@ -902,7 +904,7 @@ void test('app-server-bridge parent-PID watchdog exits with 0 when ESRCH is obse
   assert.deepEqual(exitCodes, [0])
 })
 
-void test('slow window overflow emits resubscribe_required without pausing shared UDS socket for healthy windows', async () => {
+void test('a window that falls too far behind gets a new connection and does not hold up other windows', async () => {
   const server = makeFakeUdsServer({ snapshotBytes: new Uint8Array(256 * 1024) })
   await server.start()
   const parentPort = new MockParentPort()
@@ -972,16 +974,11 @@ void test('slow window overflow emits resubscribe_required without pausing share
         params: { workspaceId: 'ws-1', docId: `doc-flood-${i}` }
       })
     }
-    const deadline = Date.now() + 2000
-    while (
-      !slowMsgs.some((m) => m.type === 'error' && m.code === 'resubscribe_required') &&
-      Date.now() < deadline
-    ) {
-      await new Promise((resolve) => setImmediate(resolve))
-    }
-
-    const slowResub = slowMsgs.find((m) => m.type === 'error' && m.code === 'resubscribe_required')
-    assert.ok(slowResub, 'slow window should receive resubscribe_required on queue overflow')
+    // Main answers this message with a new port, so the window starts over with nothing missing.
+    await parentPort.waitForMessage(
+      (m) => m.type === 'bridge:window-disconnected' && m.windowId === 101
+    )
+    assert.ok(slowMsgs.some((m) => m.type === 'error' && m.code === 'window_too_slow'))
 
     healthyMsgs.length = 0
     healthyPair.port1.postMessage({

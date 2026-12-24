@@ -10,6 +10,7 @@ import {
   APP_SERVER_PORT_WINDOW_BYTES,
   CreditChannel,
   JSONRPC_VERSION,
+  WINDOW_CONNECTION_LOST,
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
@@ -463,7 +464,6 @@ class WindowBridgeConnection {
   private waitingForSocketDrain = false
   private socketDrainArmed = false
   private inboundAckScheduled = false
-  private resubscribeRequired = false
   private subscribedEvents = false
 
   constructor(
@@ -541,15 +541,8 @@ class WindowBridgeConnection {
     })
 
     conn.on('close', () => {
-      if (this.socket !== conn) return
-      this.socket = null
-      const wasActive = this.handshakePhase !== 'idle'
-      this.handshakePhase = 'idle'
-      this.waitingForSocketDrain = false
-      this.socketDrainArmed = false
-      if (!this.closed && !this.ctx.isShuttingDown() && wasActive) {
-        this.handleSocketDrop('socket_closed', 'Bridge socket closed')
-      }
+      if (this.closed || this.ctx.isShuttingDown() || this.socket !== conn) return
+      this.handleSocketDrop('socket_closed', 'Bridge socket closed')
     })
 
     conn.once('connect', () => {
@@ -653,51 +646,11 @@ class WindowBridgeConnection {
     }
   }
 
-  private unsubscribeSlowWindow(): void {
-    if (this.closed) return
-    this.resubscribeRequired = true
-    if (this.handshakePhase === 'ready' && this.socket && !this.ctx.isShuttingDown()) {
-      for (const docSubKey of this.subscribedDocs) {
-        const { workspaceId, docId } = parseDocSubscriptionKey(docSubKey)
-        this.sendJsonRpcWire({
-          jsonrpc: JSONRPC_VERSION,
-          id: `cleanup:${this.windowId}:${this.nextRpcSeq++}`,
-          method: METHOD_DOC_BRIDGE_CLOSE,
-          params: {
-            ...(workspaceId ? { workspaceId } : {}),
-            docId
-          }
-        })
-      }
-      if (this.subscribedEvents) {
-        this.sendJsonRpcWire({
-          jsonrpc: JSONRPC_VERSION,
-          id: `cleanup:${this.windowId}:${this.nextRpcSeq++}`,
-          method: METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-          params: {}
-        })
-      }
-    }
-    this.subscribedDocs.clear()
-    this.subscribedEvents = false
-    this.pendingRpcs.clear()
-    try {
-      this.port.postMessage({
-        type: 'error',
-        code: 'resubscribe_required',
-        message: 'Window outbound queue exceeded; resubscribe required'
-      })
-    } catch {}
-  }
-
   private postToWindowWithBackpressure(
     message: Exclude<AppServerPortServerMessage, { type: 'credit' }>,
     byteCost?: number
   ): void {
     if (this.closed) return
-    if (this.resubscribeRequired && message.type !== 'ready' && message.type !== 'fence-updated') {
-      return
-    }
     const rawCost =
       byteCost !== undefined && byteCost > 0 ? byteCost : measurePortMessageBytes(message)
     const outcome = this.outboundCredit.trySendOrEnqueue(message, rawCost)
@@ -710,7 +663,8 @@ class WindowBridgeConnection {
       return
     }
     if (outcome.status === 'overflow') {
-      this.unsubscribeSlowWindow()
+      // What it missed cannot be replayed, so the window starts over on a new connection.
+      this.handleSocketDrop('window_too_slow', 'Window fell too far behind')
     }
   }
 
@@ -721,7 +675,7 @@ class WindowBridgeConnection {
     streamId: number,
     seqId: number
   ): void {
-    if (this.closed || this.resubscribeRequired) return
+    if (this.closed || !this.socket) return
     if (payload.byteLength <= APP_SERVER_PORT_MAX_CHUNK_BYTES) {
       const view = new Uint8Array(payload.byteLength)
       view.set(payload)
@@ -740,7 +694,7 @@ class WindowBridgeConnection {
     }
     const totalParts = Math.ceil(payload.byteLength / APP_SERVER_PORT_MAX_CHUNK_BYTES)
     for (let idx = 0; idx < totalParts; idx += 1) {
-      if (this.closed || this.resubscribeRequired) break
+      if (this.closed || !this.socket) break
       const start = idx * APP_SERVER_PORT_MAX_CHUNK_BYTES
       const end = Math.min(start + APP_SERVER_PORT_MAX_CHUNK_BYTES, payload.byteLength)
       const slice = payload.subarray(start, end)
@@ -766,16 +720,15 @@ class WindowBridgeConnection {
 
   private handleSocketDrop(code: string, reason: string): void {
     const sock = this.socket
+    if (!sock) return
     this.socket = null
     this.handshakePhase = 'idle'
     this.initializeRpcId = null
     this.waitingForSocketDrain = false
     this.socketDrainArmed = false
-    if (sock) {
-      try {
-        sock.destroy()
-      } catch {}
-    }
+    try {
+      sock.destroy()
+    } catch {}
 
     const pendingList = [...this.pendingRpcs.values()]
     this.pendingRpcs.clear()
@@ -783,11 +736,13 @@ class WindowBridgeConnection {
     this.subscribedEvents = false
 
     for (const pending of pendingList) {
-      this.postToWindowWithBackpressure({
-        type: 'rpc-response',
-        id: pending.originalId,
-        error: { code: -32005, message: reason }
-      })
+      try {
+        this.port.postMessage({
+          type: 'rpc-response',
+          id: pending.originalId,
+          error: { code: WINDOW_CONNECTION_LOST, message: reason }
+        })
+      } catch {}
     }
     try {
       this.port.postMessage({ type: 'error', code, message: reason })
@@ -1034,13 +989,13 @@ class WindowBridgeConnection {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: msg.id,
-            error: { code: -32004, message: 'Access fence invalidated' }
+            error: { code: WINDOW_CONNECTION_LOST, message: 'Access fence invalidated' }
           })
         } else if (binaryCorrId) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: binaryCorrId,
-            error: { code: -32004, message: 'Access fence invalidated' }
+            error: { code: WINDOW_CONNECTION_LOST, message: 'Access fence invalidated' }
           })
         }
         return
@@ -1051,13 +1006,13 @@ class WindowBridgeConnection {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: msg.id,
-            error: { code: -32005, message: 'App server bridge is not connected' }
+            error: { code: WINDOW_CONNECTION_LOST, message: 'App server bridge is not connected' }
           })
         } else if (binaryCorrId) {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: binaryCorrId,
-            error: { code: -32005, message: 'App server bridge is not connected' }
+            error: { code: WINDOW_CONNECTION_LOST, message: 'App server bridge is not connected' }
           })
         }
         return
@@ -1079,17 +1034,14 @@ class WindowBridgeConnection {
           : undefined
 
         if (msg.method === METHOD_CLIENT_SUBSCRIBE_EVENTS) {
-          this.resubscribeRequired = false
           this.subscribedEvents = true
         } else if (msg.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS) {
           this.subscribedEvents = false
         } else if (msg.method === METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES && docSubKey) {
-          this.resubscribeRequired = false
           this.subscribedDocs.add(docSubKey)
         } else if (msg.method === METHOD_DOC_BRIDGE_CLOSE && docSubKey) {
           this.subscribedDocs.delete(docSubKey)
         } else if (msg.method === METHOD_DOC_BRIDGE_OPEN) {
-          this.resubscribeRequired = false
           if (docSubKey) {
             this.subscribedDocs.add(docSubKey)
           }
@@ -1247,7 +1199,7 @@ class WindowBridgeConnection {
           this.postToWindowWithBackpressure({
             type: 'rpc-response',
             id: binaryCorrId,
-            error: { code: -32005, message: 'App server bridge socket unavailable' }
+            error: { code: WINDOW_CONNECTION_LOST, message: 'App server bridge socket unavailable' }
           })
         }
         wroteToSocket = res.wrote
