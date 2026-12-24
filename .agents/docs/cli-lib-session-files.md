@@ -87,6 +87,12 @@ transfers, not to the `local_attachment` path flow.
 `session-file-blob-store.ts` under `~/.lody/session-files/<ws>/<sess>/<fileId>` and are
 persisted as `transport:'local'`.
 
+Bot channel media (`bot-channel-media-store.ts`, exposed via `MessageHandler.getBotChannelMediaStore`)
+bridges `BotChannelMediaStore` (`storeInbound` / `readOutbound`) over the same local blob store,
+backfill queue, and encrypted attachment transfer paths, keeping all staging and E2EE decryption
+files inside `0o700` `try/finally` temp directories and enforcing pre-/post-read byte budgets with
+`ConnectorMediaError`.
+
 ## Dispatch
 
 `materializeSessionFileAttachments` copies or downloads the bytes to

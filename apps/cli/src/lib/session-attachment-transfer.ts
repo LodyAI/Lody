@@ -22,6 +22,7 @@ import {
   getSessionFileMultipartPartApiPath,
   getSessionFileMultipartCompleteApiPath,
   getSessionFilePartCount,
+  inferSessionFileMimeType,
   shouldUseSingleShotUpload,
   isTextPreviewable,
   SESSION_FILE_MAX_SIZE_BYTES,
@@ -58,38 +59,6 @@ export type ValidatedUploadFile = {
 export type UploadedSessionFile = SessionFilePayload & { downloadUrl: string };
 
 const SESSION_FILE_MAX_PART_RETRIES = 3;
-
-// Best-effort MIME type from a file extension for the agent-send path. The
-// server treats this as advisory only; preview gating re-sniffs content.
-const SESSION_FILE_MIME_TYPE_BY_EXTENSION: Record<string, string> = {
-  txt: 'text/plain',
-  text: 'text/plain',
-  log: 'text/plain',
-  md: 'text/markdown',
-  markdown: 'text/markdown',
-  json: 'application/json',
-  csv: 'text/csv',
-  tsv: 'text/tab-separated-values',
-  xml: 'application/xml',
-  html: 'text/html',
-  htm: 'text/html',
-  css: 'text/css',
-  js: 'text/javascript',
-  ts: 'text/plain',
-  yaml: 'application/yaml',
-  yml: 'application/yaml',
-  pdf: 'application/pdf',
-  zip: 'application/zip',
-  gz: 'application/gzip',
-  tar: 'application/x-tar',
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  svg: 'image/svg+xml',
-};
-
 const DEFAULT_SESSION_FILE_MIME_TYPE = 'application/octet-stream';
 
 // Backend multipart contract (backend/server/src/session-file-server.ts). Validated
@@ -314,9 +283,7 @@ export class SessionAttachmentTransfer {
       }
 
       const fileName = path.basename(absolutePath);
-      const extension = path.extname(fileName).slice(1).trim().toLowerCase();
-      const mimeType =
-        SESSION_FILE_MIME_TYPE_BY_EXTENSION[extension] ?? DEFAULT_SESSION_FILE_MIME_TYPE;
+      const mimeType = inferSessionFileMimeType(fileName) ?? DEFAULT_SESSION_FILE_MIME_TYPE;
 
       // Stream the file once: hash incrementally, capture the first 8 KB for the
       // text-preview sniff. Avoids reading the whole (up to 100 MB) file into RAM.

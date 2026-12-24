@@ -6,7 +6,6 @@ import {
   verifyWorkspaceBot,
   type MachineId,
   type SessionId,
-  type SessionImagePayload,
   type SessionInputBlock,
   type SessionMeta,
   type SessionTurnInputConfig,
@@ -16,6 +15,7 @@ import {
 import { isBotRuntimeAgentAllowed, readWorkspaceBotForSession } from '@/bot/bot-catalog';
 import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
+import type { SessionInputAttachment } from '@/lib/session-input-content';
 import { createSessionBackend } from '@/session/session-backend';
 
 const DEFAULT_HISTORY_WINDOW = 12;
@@ -32,7 +32,7 @@ export interface EnqueueBotSessionTurnOptions {
   readonly doc?: SessionDocument;
   readonly userId: string;
   readonly prompt: string;
-  readonly images?: readonly SessionImagePayload[];
+  readonly attachments?: readonly SessionInputAttachment[];
   readonly operationId: string;
   readonly userTurnId?: string;
   readonly now?: number;
@@ -138,10 +138,7 @@ export async function enqueueBotSessionTurn(
 
   const inputBlocks: SessionInputBlock[] = [
     ...(prompt ? [{ type: 'text' as const, text: prompt }] : []),
-    ...(options.images ?? []).map((image) => ({
-      type: 'image' as const,
-      ...image,
-    })),
+    ...(options.attachments ?? []),
   ];
 
   const acpSessionConfig = {

@@ -561,10 +561,10 @@ export class MachineRuntime {
     return handler.readBotStoreDiagnostics(sessionId);
   }
 
-  getBotChannelImageStore():
-    | import('@/automations/connectors/types').BotChannelImageStore
+  getBotChannelMediaStore():
+    | import('@/automations/connectors/types').BotChannelMediaStore
     | undefined {
-    return this.handler?.getBotChannelImageStore();
+    return this.handler?.getBotChannelMediaStore();
   }
 
   async dispatchRemoteMachineRpcProxy(

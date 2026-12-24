@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
+  SESSION_FILE_MAX_COUNT,
   SESSION_IMAGE_MAX_COUNT,
   SessionStatusFactory,
   createSessionBotMarker,
@@ -16,7 +16,7 @@ import {
   type SessionMeta,
   type WorkspaceId,
 } from '@lody/shared';
-import { SessionImagePayloadSchema } from '@lody/shared/message-schemas';
+import { SessionFileBlockSchema, SessionImagePayloadSchema } from '@lody/shared/message-schemas';
 import {
   isBotRuntimeAgentAllowed,
   resolveSessionBotIdFromRepo,
@@ -29,7 +29,7 @@ import { createSessionBackend } from '@/session/session-backend';
 import { formatErrorMessage } from '@/utils/format-error';
 import type { Logger } from '@/utils/logger';
 import type {
-  BotOutboundImageRef,
+  ChannelAttachment,
   ConnectorAuthKind,
   ConnectorCredentialProvider,
   ConnectorHostContext,
@@ -37,62 +37,50 @@ import type {
   ResolvedConnectorCredential,
 } from './types';
 
-const OUTBOUND_IMAGE_FILE_MAX_BYTES = 10 * 1024 * 1024;
-const ALLOWED_IMAGE_MIME_SET = new Set<string>(SESSION_IMAGE_ALLOWED_MIME_TYPES);
-
-export function isDeliverableImageFile(file: SessionFilePayload): boolean {
-  return (
-    ALLOWED_IMAGE_MIME_SET.has(file.mimeType.trim().toLowerCase()) &&
-    file.sizeBytes > 0 &&
-    file.sizeBytes <= OUTBOUND_IMAGE_FILE_MAX_BYTES
-  );
-}
-
-export function collectBotMessageOutboundImages(args: {
-  readonly images?: readonly SessionImagePayload[];
-  readonly files?: readonly SessionFilePayload[];
-}): BotOutboundImageRef[] {
-  const result: BotOutboundImageRef[] = [];
-  const seen = new Set<string>();
-  for (const image of args.images ?? []) {
-    if (result.length >= SESSION_IMAGE_MAX_COUNT) break;
-    const key = `image:${image.imageId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push({ kind: 'image', payload: image });
-  }
-  for (const file of args.files ?? []) {
-    if (result.length >= SESSION_IMAGE_MAX_COUNT) break;
-    if (!isDeliverableImageFile(file)) continue;
-    const key = `file:${file.fileId}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push({ kind: 'file', payload: file });
-  }
-  return result;
-}
-
 function parseSessionImageRecord(raw: unknown): SessionImagePayload | null {
   const parsed = SessionImagePayloadSchema.safeParse(raw);
   return parsed.success ? (parsed.data as SessionImagePayload) : null;
 }
 
-function parseSessionFileImageRecord(raw: unknown): SessionFilePayload | null {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const rec = raw as Record<string, unknown>;
-  if (
-    rec.type !== 'file' ||
-    typeof rec.fileId !== 'string' ||
-    !rec.fileId.trim() ||
-    typeof rec.fileName !== 'string' ||
-    !rec.fileName.trim() ||
-    typeof rec.mimeType !== 'string' ||
-    typeof rec.sizeBytes !== 'number'
-  ) {
-    return null;
+function parseSessionFileRecord(raw: unknown): SessionFilePayload | null {
+  const parsed = SessionFileBlockSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.sizeBytes <= 0) return null;
+  return parsed.data as SessionFilePayload;
+}
+
+export function channelAttachmentKey(attachment: ChannelAttachment): string {
+  return attachment.kind === 'image'
+    ? `image:${attachment.payload.imageId}`
+    : `file:${attachment.payload.fileId}`;
+}
+
+/**
+ * Deduplicates and bounds outbound channel attachments (at most `SESSION_IMAGE_MAX_COUNT`
+ * image blocks and `SESSION_FILE_MAX_COUNT` file blocks), leaving provider-specific
+ * image-vs-file transport tiering (e.g. Feishu 10 MB image vs 30 MB file) to the provider.
+ */
+export function dedupeChannelAttachments(
+  attachments: readonly ChannelAttachment[]
+): ChannelAttachment[] {
+  const result: ChannelAttachment[] = [];
+  const seen = new Set<string>();
+  let imageCount = 0;
+  let fileCount = 0;
+  for (const attachment of attachments) {
+    if (attachment.kind === 'image') {
+      if (imageCount >= SESSION_IMAGE_MAX_COUNT) continue;
+    } else {
+      if (fileCount >= SESSION_FILE_MAX_COUNT) continue;
+      if (attachment.payload.sizeBytes <= 0) continue;
+    }
+    const key = channelAttachmentKey(attachment);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(attachment);
+    if (attachment.kind === 'image') imageCount += 1;
+    else fileCount += 1;
   }
-  const candidate = rec as unknown as SessionFilePayload;
-  return isDeliverableImageFile(candidate) ? candidate : null;
+  return result;
 }
 
 export type LifecycleState = 'idle' | 'running' | 'disposing' | 'disposed';
@@ -181,14 +169,14 @@ export interface ExtractedBotMessage {
   readonly id: string;
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
-  readonly images?: readonly BotOutboundImageRef[];
+  readonly attachments?: readonly ChannelAttachment[];
 }
 
 export interface ExtractedAssistantReply {
   readonly body: string;
   readonly card?: BotProactiveCardSpec;
-  /** Outbound images attached to `bot_message` bubbles or standalone assistant image items. */
-  readonly images: readonly BotOutboundImageRef[];
+  /** Outbound images and files attached to `bot_message` bubbles or standalone assistant items. */
+  readonly attachments: readonly ChannelAttachment[];
   /** Individual `bot_message` bubbles emitted in this turn (used to skip bubbles already sent live mid-turn). */
   readonly botMessages: readonly ExtractedBotMessage[];
   /** True when the turn invoked `lody_session_create` or `lody_session_chat`. */
@@ -443,7 +431,7 @@ export function createConnectorHostContext(args: {
 
 const EMPTY_ASSISTANT_REPLY: ExtractedAssistantReply = {
   body: '',
-  images: [],
+  attachments: [],
   botMessages: [],
   dispatchedWork: false,
 };
@@ -462,27 +450,12 @@ export async function extractAssistantTurnOutcome(
     if (read.state !== 'ready') return EMPTY_ASSISTANT_REPLY;
 
     const botBodies: string[] = [];
-    const botImages: BotOutboundImageRef[] = [];
-    const botImageKeys = new Set<string>();
+    const botAttachments: ChannelAttachment[] = [];
     const botMessages: ExtractedBotMessage[] = [];
     const fallbackTexts: string[] = [];
-    const fallbackImages: BotOutboundImageRef[] = [];
-    const fallbackImageKeys = new Set<string>();
+    const fallbackAttachments: ChannelAttachment[] = [];
     let card: BotProactiveCardSpec | undefined;
     let dispatchedWork = false;
-
-    const pushUniqueImage = (
-      target: BotOutboundImageRef[],
-      seen: Set<string>,
-      ref: BotOutboundImageRef
-    ) => {
-      if (target.length >= SESSION_IMAGE_MAX_COUNT) return;
-      const key =
-        ref.kind === 'image' ? `image:${ref.payload.imageId}` : `file:${ref.payload.fileId}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      target.push(ref);
-    };
 
     for (const item of read.turn.items ?? []) {
       if (!item || typeof item !== 'object') continue;
@@ -499,47 +472,41 @@ export async function extractAssistantTurnOutcome(
             card = candidateCard;
           }
         }
-        const itemImages: BotOutboundImageRef[] = [];
-        const itemImageKeys = new Set<string>();
+        const rawItemAttachments: ChannelAttachment[] = [];
         if (Array.isArray(rec.images)) {
           for (const candidate of rec.images) {
             const parsed = parseSessionImageRecord(candidate);
-            if (!parsed) continue;
-            const ref: BotOutboundImageRef = { kind: 'image', payload: parsed };
-            pushUniqueImage(itemImages, itemImageKeys, ref);
-            pushUniqueImage(botImages, botImageKeys, ref);
+            if (parsed) rawItemAttachments.push({ kind: 'image', payload: parsed });
           }
         }
         if (Array.isArray(rec.files)) {
           for (const candidate of rec.files) {
-            const parsed = parseSessionFileImageRecord(candidate);
-            if (!parsed) continue;
-            const ref: BotOutboundImageRef = { kind: 'file', payload: parsed };
-            pushUniqueImage(itemImages, itemImageKeys, ref);
-            pushUniqueImage(botImages, botImageKeys, ref);
+            const parsed = parseSessionFileRecord(candidate);
+            if (parsed) rawItemAttachments.push({ kind: 'file', payload: parsed });
           }
         }
-        if (itemId && (itemBody || itemCard || itemImages.length > 0)) {
+        const itemAttachments = dedupeChannelAttachments(rawItemAttachments);
+        botAttachments.push(...itemAttachments);
+        if (itemId && (itemBody || itemCard || itemAttachments.length > 0)) {
           botMessages.push({
             id: itemId,
             body: itemBody,
             ...(itemCard ? { card: itemCard } : {}),
-            ...(itemImages.length > 0 ? { images: itemImages } : {}),
+            ...(itemAttachments.length > 0 ? { attachments: itemAttachments } : {}),
           });
         }
       } else if (rec.type === 'image') {
         const { type: _, ...imageCandidate } = rec;
         const parsed = parseSessionImageRecord(imageCandidate);
-        if (parsed) {
-          pushUniqueImage(fallbackImages, fallbackImageKeys, { kind: 'image', payload: parsed });
-        }
+        if (parsed) fallbackAttachments.push({ kind: 'image', payload: parsed });
       } else if (rec.type === 'image_group' && Array.isArray(rec.images)) {
         for (const candidate of rec.images) {
           const parsed = parseSessionImageRecord(candidate);
-          if (parsed) {
-            pushUniqueImage(fallbackImages, fallbackImageKeys, { kind: 'image', payload: parsed });
-          }
+          if (parsed) fallbackAttachments.push({ kind: 'image', payload: parsed });
         }
+      } else if (rec.type === 'file') {
+        const parsed = parseSessionFileRecord(rec);
+        if (parsed) fallbackAttachments.push({ kind: 'file', payload: parsed });
       } else if (rec.type === 'text' && typeof rec.text === 'string' && rec.text.trim()) {
         fallbackTexts.push(rec.text.trim());
       } else if (rec.type === 'tool_call' && rec.status !== 'failed') {
@@ -556,10 +523,12 @@ export async function extractAssistantTurnOutcome(
       }
     }
 
+    const dedupedBot = dedupeChannelAttachments(botAttachments);
+    const dedupedFallback = dedupeChannelAttachments(fallbackAttachments);
     return {
       body: botBodies.length > 0 ? botBodies.join('\n\n') : fallbackTexts.join('\n\n'),
       ...(card ? { card } : {}),
-      images: botImages.length > 0 ? botImages : fallbackImages,
+      attachments: dedupedBot.length > 0 ? dedupedBot : dedupedFallback,
       botMessages,
       dispatchedWork,
     };
