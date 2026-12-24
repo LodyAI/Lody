@@ -34,6 +34,7 @@ mod plaintext_streams_parity;
 mod preview_ipc;
 mod project_history_ipc;
 mod project_ipc;
+mod remote_attach;
 mod remote_automation;
 pub mod runner;
 mod session_call_tool;

@@ -250,7 +250,7 @@ pub(crate) fn derive_local_hex_id(domain: &str, seed: &str) -> String {
     hex::encode(&digest[..16])
 }
 
-pub(super) fn resolve_host_os_name() -> String {
+pub(crate) fn resolve_host_os_name() -> String {
     match std::env::consts::OS {
         "macos" => "darwin".to_string(),
         "windows" => "win32".to_string(),
