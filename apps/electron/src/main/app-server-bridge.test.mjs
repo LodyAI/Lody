@@ -336,6 +336,41 @@ function makeFakeUdsServer(options = {}) {
     sockPath,
     receivedRpcs,
     receivedBinary,
+    getSockets: () => [...connections],
+    sendNotification(sock, method, params) {
+      const body = encodeWireText(
+        JSON.stringify({
+          jsonrpc: JSONRPC_VERSION,
+          method,
+          ...(params !== undefined ? { params } : {})
+        })
+      )
+      const frames = splitIntoWireChunks({
+        kind: 'rpc_json',
+        streamId: 0,
+        ackId: 0,
+        payload: body,
+        nextSeq: () => nextServerSeq++
+      })
+      for (const frame of frames) {
+        sock.write(encodeWireFrame(frame))
+      }
+    },
+    sendServerShutdown(reason = 'server_shutdown') {
+      const frame = encodeWireFrame({
+        kind: 'close',
+        flags: WIRE_FLAG_FIN,
+        seqId: nextServerSeq++,
+        ackId: 0,
+        streamId: 0,
+        header: { closeReason: reason },
+        payload: new Uint8Array(0)
+      })
+      for (const s of connections) {
+        s.write(frame)
+        s.end()
+      }
+    },
     flushDeferred(id) {
       if (id !== undefined) {
         deferredReplies.get(String(id))?.()
@@ -427,6 +462,21 @@ void test('app-server-bridge drives real socket.pause/resume and single drain li
     accountEpoch: 1,
     workspaceEpoch: 1
   })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair = new MockPortPair()
+  const received = []
+  pair.port1.onmessage = (ev) => received.push(ev.data)
+  pair.port1.start()
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 10,
+      scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair.port2]
+  )
+
   mockSock.emit('connect')
 
   const initFrameRaw = mockSock.written[0]
@@ -459,20 +509,7 @@ void test('app-server-bridge drives real socket.pause/resume and single drain li
       )
     })
   )
-  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
-
-  const pair = new MockPortPair()
-  const received = []
-  pair.port1.onmessage = (ev) => received.push(ev.data)
-  pair.port1.start()
-  parentPort.deliver(
-    {
-      type: 'attach-window',
-      windowId: 10,
-      scope: { accountId: 'acc-1', workspaceIds: ['ws-1'], accountEpoch: 1, workspaceEpoch: 1 }
-    },
-    [pair.port2]
-  )
+  await parentPort.waitForMessage((m) => m.type === 'bridge:window-ready' && m.windowId === 10)
 
   for (let i = 0; i < 16; i += 1) {
     const chunk = new Uint8Array(64 * 1024).fill(i)
@@ -552,17 +589,7 @@ void test('real UDS mock server <-> app-server-bridge: 3-step handshake, JSON-RP
     accountEpoch: 5,
     workspaceEpoch: 3
   })
-  const readyMsg = await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
-  assert.equal(readyMsg.connectionEpoch, 42)
-
-  await new Promise((r) => {
-    const check = () => (server.receivedRpcs.length >= 2 ? r() : setImmediate(check))
-    check()
-  })
-  assert.equal(server.receivedRpcs[0].method, METHOD_INITIALIZE)
-  assert.equal(server.receivedRpcs[0].params.role, 'ui_client')
-  assert.equal(server.receivedRpcs[0].params.token, 'ui-secret-token')
-  assert.equal(server.receivedRpcs[1].method, METHOD_INITIALIZED)
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
 
   const pair = new MockPortPair()
   const client = new AppServerBridgeClient()
@@ -571,7 +598,12 @@ void test('real UDS mock server <-> app-server-bridge: 3-step handshake, JSON-RP
   const readyEvents = []
   const binaryEvents = []
   const fenceEvents = []
-  client.onReady((ev) => readyEvents.push(ev))
+  const readyPromise = new Promise((resolve) => {
+    client.onReady((ev) => {
+      readyEvents.push(ev)
+      resolve()
+    })
+  })
   client.onBinary((ev) => binaryEvents.push(ev))
   client.onFenceUpdated((ev) => fenceEvents.push(ev))
 
@@ -584,9 +616,17 @@ void test('real UDS mock server <-> app-server-bridge: 3-step handshake, JSON-RP
     [pair.port2]
   )
 
-  await new Promise((r) => queueMicrotask(r))
+  await readyPromise
   assert.equal(readyEvents.length, 1)
   assert.equal(readyEvents[0].connectionEpoch, 42)
+  await new Promise((r) => {
+    const check = () => (server.receivedRpcs.length >= 2 ? r() : setImmediate(check))
+    check()
+  })
+  assert.equal(server.receivedRpcs[0].method, METHOD_INITIALIZE)
+  assert.equal(server.receivedRpcs[0].params.role, 'ui_client')
+  assert.equal(server.receivedRpcs[0].params.token, 'ui-secret-token')
+  assert.equal(server.receivedRpcs[1].method, METHOD_INITIALIZED)
 
   const rpcRes = await client.request(METHOD_CLIENT_EXECUTE, {
     command: { domain: 'session', action: 'list', workspace_id: 'ws-1' }
@@ -918,6 +958,10 @@ void test('slow window overflow emits resubscribe_required without pausing share
       },
       [healthyPair.port2]
     )
+    await Promise.all([
+      parentPort.waitForMessage((m) => m.type === 'bridge:window-ready' && m.windowId === 101),
+      parentPort.waitForMessage((m) => m.type === 'bridge:window-ready' && m.windowId === 102)
+    ])
 
     for (let i = 0; i < 26; i += 1) {
       slowPair.port1.postMessage({
@@ -964,7 +1008,7 @@ void test('slow window overflow emits resubscribe_required without pausing share
   }
 })
 
-void test('empty workspaceIds: [] denies all workspace access, portLeaseId blocks late close, and ref-counted unsub waits for last window', async () => {
+void test('empty workspaceIds: [] denies all workspace access, portLeaseId blocks late close, and each window owns its own server connection', async () => {
   const server = makeFakeUdsServer()
   await server.start()
   const parentPort = new MockParentPort()
@@ -999,6 +1043,8 @@ void test('empty workspaceIds: [] denies all workspace access, portLeaseId block
       },
       [emptyPair.port2]
     )
+    await parentPort.waitForMessage((m) => m.type === 'bridge:window-ready' && m.windowId === 201)
+
     emptyPair.port1.postMessage({
       type: 'rpc-request',
       id: 'denied-rpc',
@@ -1049,6 +1095,14 @@ void test('empty workspaceIds: [] denies all workspace access, portLeaseId block
       },
       [w2.port2]
     )
+    await Promise.all([
+      parentPort.waitForMessage(
+        (m) => m.type === 'bridge:window-ready' && m.portLeaseId === 'lease-300-v1'
+      ),
+      parentPort.waitForMessage(
+        (m) => m.type === 'bridge:window-ready' && m.portLeaseId === 'lease-301-v1'
+      )
+    ])
 
     w1Old.port1.postMessage({
       type: 'rpc-request',
@@ -1095,6 +1149,9 @@ void test('empty workspaceIds: [] denies all workspace access, portLeaseId block
       },
       [w1New.port2]
     )
+    await parentPort.waitForMessage(
+      (m) => m.type === 'bridge:window-ready' && m.portLeaseId === 'lease-300-v2'
+    )
     w1Old.port1.close()
     await new Promise((resolve) => setImmediate(resolve))
 
@@ -1113,33 +1170,23 @@ void test('empty workspaceIds: [] denies all workspace access, portLeaseId block
     }
     assert.ok(w1NewMsgs.some((m) => m.type === 'rpc-response' && m.id === 'probe-v2'))
 
-    const unsubsBefore = server.receivedRpcs.filter(
-      (r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS || r.method === METHOD_DOC_BRIDGE_CLOSE
-    ).length
-    assert.equal(unsubsBefore, 0)
-
+    // Detaching w1New and w2 closes each window's own connection and sends cleanup for w2.
     parentPort.deliver({ type: 'detach-window', windowId: 300, portLeaseId: 'lease-300-v2' })
-    await new Promise((resolve) => setImmediate(resolve))
-    assert.equal(
-      server.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS).length,
-      0
-    )
-
     parentPort.deliver({ type: 'detach-window', windowId: 301, portLeaseId: 'lease-301-v1' })
     const unsubDeadline = Date.now() + 2000
     while (
       (server.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS).length <
-        1 ||
-        server.receivedRpcs.filter((r) => r.method === METHOD_DOC_BRIDGE_CLOSE).length < 1) &&
+        2 ||
+        server.receivedRpcs.filter((r) => r.method === METHOD_DOC_BRIDGE_CLOSE).length < 2) &&
       Date.now() < unsubDeadline
     ) {
       await new Promise((resolve) => setImmediate(resolve))
     }
     assert.equal(
       server.receivedRpcs.filter((r) => r.method === METHOD_CLIENT_UNSUBSCRIBE_EVENTS).length,
-      1
+      2
     )
-    assert.equal(server.receivedRpcs.filter((r) => r.method === METHOD_DOC_BRIDGE_CLOSE).length, 1)
+    assert.equal(server.receivedRpcs.filter((r) => r.method === METHOD_DOC_BRIDGE_CLOSE).length, 2)
   } finally {
     emptyPair.port1.close()
     w1Old.port1.close()
@@ -1148,6 +1195,188 @@ void test('empty workspaceIds: [] denies all workspace access, portLeaseId block
     runtime.shutdown('test_end')
     await server.close()
   }
+})
+
+void test('two windows own independent sockets: failing or closing one leaves the other working, forwards desktop-workspace/event, switches workspace, and propagates server shutdown to all', async (t) => {
+  const server = makeFakeUdsServer()
+  await server.start()
+  t.after(() => server.close())
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: server.sockPath,
+    uiToken: 'ui-shared-token',
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair1 = new MockPortPair()
+  const pair2 = new MockPortPair()
+  const client1 = new AppServerBridgeClient()
+  const client2 = new AppServerBridgeClient()
+  t.after(() => {
+    client1.close('test_done')
+    client2.close('test_done')
+  })
+  client1.attachPort(pair1.port1)
+  client2.attachPort(pair2.port1)
+
+  const ready1 = new Promise((resolve) => client1.onReady(resolve))
+  const ready2 = new Promise((resolve) => client2.onReady(resolve))
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 501,
+      portLeaseId: 'lease-501-a',
+      scope: { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair1.port2]
+  )
+  await ready1
+  const sock1 = server.getSockets()[0]
+  assert.ok(sock1, 'window 1 must open its own server socket')
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 502,
+      portLeaseId: 'lease-502-a',
+      scope: { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair2.port2]
+  )
+  await ready2
+  const sock2 = server.getSockets().find((s) => s !== sock1)
+  assert.ok(sock2, 'window 2 must open a second independent server socket')
+  assert.equal(server.getSockets().length, 2)
+
+  // Both handshakes used the same uiToken with distinct clientInstanceIds.
+  const initRpcs = server.receivedRpcs.filter((r) => r.method === METHOD_INITIALIZE)
+  assert.equal(initRpcs.length, 2)
+  assert.equal(initRpcs[0].params.token, 'ui-shared-token')
+  assert.equal(initRpcs[1].params.token, 'ui-shared-token')
+  assert.notEqual(initRpcs[0].params.clientInstanceId, initRpcs[1].params.clientInstanceId)
+
+  // Window 2 switches workspace (ws-1 -> ws-2) on the same window/connection without re-attaching.
+  const ws1Res = await client2.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'list',
+      workspaceId: 'ws-1'
+    }
+  })
+  assert.equal(ws1Res.params.command.workspaceId, 'ws-1')
+  const ws2Res = await client2.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'list',
+      workspaceId: 'ws-2'
+    }
+  })
+  assert.equal(ws2Res.params.command.workspaceId, 'ws-2')
+
+  // Forward desktop-workspace/event unchanged without requiring client/subscribe-events.
+  const notes1 = []
+  const notes2 = []
+  const errors1 = []
+  const errors2 = []
+  client1.onNotification((ev) => notes1.push(ev))
+  client2.onNotification((ev) => notes2.push(ev))
+  client1.onError((ev) => errors1.push(ev))
+  client2.onError((ev) => errors2.push(ev))
+
+  server.sendNotification(sock2, 'desktop-workspace/event', {
+    workspaceId: 'ws-2',
+    kind: 'meta_changed',
+    seq: 7
+  })
+  const waitUntil = async (pred) => {
+    const deadline = Date.now() + 2000
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+  await waitUntil(() => notes2.length === 1)
+  assert.deepEqual(notes2[0], {
+    method: 'desktop-workspace/event',
+    params: { workspaceId: 'ws-2', kind: 'meta_changed', seq: 7 }
+  })
+  assert.equal(notes1.length, 0, 'window 2 push must not leak to window 1')
+
+  // Drop window 1's socket abruptly: window 1 reports disconnect, window 2 keeps working.
+  sock1.destroy()
+  await parentPort.waitForMessage(
+    (m) => m.type === 'bridge:window-disconnected' && m.windowId === 501
+  )
+  await waitUntil(() => errors1.length >= 1)
+  assert.equal(errors2.length, 0, 'window 1 socket drop must not emit error to window 2')
+  assert.equal(
+    parentPort.messages.some((m) => m.type === 'bridge:disconnected'),
+    false,
+    'single-window socket drop must not trigger global bridge:disconnected'
+  )
+
+  const stillAliveRes = await client2.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'ping',
+      workspaceId: 'ws-2'
+    }
+  })
+  assert.equal(stillAliveRes.echoMethod, METHOD_CLIENT_EXECUTE)
+
+  server.sendNotification(sock2, 'desktop-workspace/event', {
+    workspaceId: 'ws-2',
+    kind: 'session_updated',
+    seq: 8
+  })
+  await waitUntil(() => notes2.length === 2)
+  assert.equal(notes2[1].params.seq, 8)
+
+  // Reconnect window 1 via fresh attach-window without disturbing window 2.
+  const pair1b = new MockPortPair()
+  client1.attachPort(pair1b.port1)
+  const ready1b = new Promise((resolve) => client1.onReady(resolve))
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 501,
+      portLeaseId: 'lease-501-b',
+      scope: { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair1b.port2]
+  )
+  await ready1b
+  const reconnRes = await client1.request(METHOD_CLIENT_EXECUTE, {
+    command: {
+      domain: 'extended',
+      namespace: 'desktopWorkspace',
+      action: 'ping',
+      workspaceId: 'ws-1'
+    }
+  })
+  assert.equal(reconnRes.echoMethod, METHOD_CLIENT_EXECUTE)
+
+  // Server shutdown notifies all windows and emits global bridge:disconnected.
+  server.sendServerShutdown('server_shutdown')
+  await parentPort.waitForMessage((m) => m.type === 'bridge:disconnected')
+  await waitUntil(
+    () =>
+      errors1.some((e) => e.code === 'server_closed') &&
+      errors2.some((e) => e.code === 'server_closed')
+  )
+  assert.ok(errors1.some((e) => e.code === 'server_closed'))
+  assert.ok(errors2.some((e) => e.code === 'server_closed'))
 })
 
 void test('AppServerHostControl handles server reverse RPCs (kek/wrap, kek/unwrap, passkey, auth/token) and refuses reconnect when preempted', async () => {

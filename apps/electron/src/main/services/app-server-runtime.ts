@@ -1036,7 +1036,9 @@ export class AppServerRuntime {
         }
       },
       onReady: (info) => {
-        this.connectionEpoch = info.connectionEpoch
+        if (info.connectionEpoch > 0) {
+          this.connectionEpoch = info.connectionEpoch
+        }
         this.serverInstanceId ??= info.assignedConnectionId
         this.logInfo('[app-server-runtime] utility bridge ready', info)
       },
