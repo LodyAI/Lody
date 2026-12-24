@@ -91,7 +91,12 @@ async function loadRuntimeModules(options = {}) {
     electron: electronMock,
     './app-server-host-handlers': await import('./app-server-host-handlers.ts'),
     '@lody/shared/node/process': {
-      nodeProcessLive: { kill() {}, spawnSync: () => ({ status: 1 }) },
+      nodeProcessLive: { kill() {} },
+      runCommandTextLegacy:
+        options.runCommandTextLegacy ??
+        (async () => {
+          throw new Error('unexpected version probe')
+        }),
       startProcessLegacy:
         options.startProcessLegacy ??
         (() => {
@@ -827,6 +832,162 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   assert.equal(busyStatus.activeAgentTurns, 2)
   assert.match(busyStatus.upgradeMessage, /2 active agent turn/i)
   await busyRt.createShutdownResource().close()
+})
+
+void test('target version sidecar drives nightly upgrade hand-off for older version and skips equal version', async () => {
+  const {
+    runtime: { AppServerRuntime }
+  } = await loadRuntimeModules()
+  const binDir = mkdtempSync(join(tmpdir(), 'lody-app-server-ver-'))
+  try {
+    const binaryPath = join(binDir, 'lody-app-server')
+    // Non-executable stub proves the sidecar file is read without spawning the binary.
+    writeFileSync(binaryPath, 'not-executable', { mode: 0o644 })
+    writeFileSync(join(binDir, 'lody-app-server.version'), '0.113.1-nightly.10\n', 'utf8')
+
+    const makeBridgeMgr = () => ({
+      isReady: true,
+      start: async () => {},
+      updateAccessFence: () => {},
+      shutdown: async () => {},
+      createShutdownResource: () => ({ name: 'b', close: async () => {} })
+    })
+
+    // 1. Older nightly (nightly.9 < nightly.10) triggers hand-off when idle.
+    const olderShutdowns = []
+    let olderSpawns = 0
+    let olderPhase = 'old'
+    const olderRt = new AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'setting',
+        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      }),
+      resolveAppServerBinary: () => binaryPath,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        endpoint: `/tmp/lody-${olderPhase}.sock`,
+        ipcPath: `/tmp/lody-${olderPhase}.sock`,
+        hostSecret: `sec-${olderPhase}`,
+        dataDir: '/tmp/lody-data',
+        metadata: {
+          version: olderPhase === 'old' ? '0.113.1-nightly.9' : '0.113.1-nightly.10',
+          pid: olderPhase === 'old' ? 1111 : 2222
+        }
+      }),
+      waitForServerExit: async () => true,
+      spawnAppServer: async () => {
+        olderSpawns += 1
+        olderPhase = 'new'
+        return { pid: 2222, hostSecret: 'sec-new', stop: async () => {} }
+      },
+      waitForServerReady: async () => ({
+        status: 'ready',
+        endpoint: '/tmp/lody-new.sock',
+        ipcPath: '/tmp/lody-new.sock',
+        dataDir: '/tmp/lody-data',
+        metadata: { version: '0.113.1-nightly.10', pid: 2222 }
+      }),
+      createHostControl: (opts) => ({
+        connect: async () => ({
+          serverInstanceId: opts.endpoint.includes('old') ? 'srv-old' : 'srv-new',
+          connectionEpoch: opts.endpoint.includes('old') ? 1 : 2,
+          assignedConnectionId: 'c1',
+          serverVersion: opts.endpoint.includes('old') ? '0.113.1-nightly.9' : '0.113.1-nightly.10'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            version: '0.113.1-nightly.9',
+            serverInstanceId: 'srv-old',
+            activeAgentTurns: 0,
+            pid: 1111
+          }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        shutdownServer: async ({ reason }) => {
+          olderShutdowns.push(reason)
+          return { accepted: true, shuttingDown: true }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-new' }),
+        close: () => {}
+      }),
+      createBridgeManager: makeBridgeMgr,
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await olderRt.start(), true)
+    assert.deepEqual(olderShutdowns, ['upgrade_handoff'])
+    assert.equal(olderSpawns, 1)
+    assert.equal(olderRt.getStatus().ownership, 'spawned')
+    assert.equal(olderRt.getStatus().upgradeState, 'upgraded')
+    assert.equal(olderRt.getStatus().targetServerVersion, '0.113.1-nightly.10')
+    await olderRt.shutdown('test')
+
+    // 2. Equal version (nightly.10 === nightly.10) attaches without hand-off.
+    let equalShutdowns = 0
+    let equalSpawns = 0
+    const equalRt = new AppServerRuntime({
+      getCutoverSwitch: () => ({
+        enabled: true,
+        source: 'setting',
+        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      }),
+      resolveAppServerBinary: () => binaryPath,
+      discoverEndpoint: () => ({
+        status: 'ready',
+        endpoint: '/tmp/lody-same.sock',
+        ipcPath: '/tmp/lody-same.sock',
+        hostSecret: 'sec-same',
+        dataDir: '/tmp/lody-data',
+        metadata: { version: '0.113.1-nightly.10', pid: 3333 }
+      }),
+      spawnAppServer: async () => {
+        equalSpawns += 1
+        return { pid: 4444, hostSecret: 'sec-new', stop: async () => {} }
+      },
+      createHostControl: () => ({
+        connect: async () => ({
+          serverInstanceId: 'srv-same',
+          connectionEpoch: 1,
+          assignedConnectionId: 'c1',
+          serverVersion: '0.113.1-nightly.10'
+        }),
+        agentSubsystem: {
+          status: async () => ({
+            running: true,
+            state: 'running',
+            connectionEpoch: 1,
+            version: '0.113.1-nightly.10',
+            serverInstanceId: 'srv-same',
+            activeAgentTurns: 0,
+            pid: 3333
+          }),
+          setEnabled: async () => ({ running: true, state: 'running', connectionEpoch: 1 })
+        },
+        shutdownServer: async () => {
+          equalShutdowns += 1
+          return { accepted: true, shuttingDown: true }
+        },
+        mintUiToken: async () => ({ uiToken: 'mint-same' }),
+        close: () => {}
+      }),
+      createBridgeManager: makeBridgeMgr,
+      registerPortBroker: () => () => {}
+    })
+
+    assert.equal(await equalRt.start(), true)
+    assert.equal(equalShutdowns, 0)
+    assert.equal(equalSpawns, 0)
+    assert.equal(equalRt.getStatus().ownership, 'attached')
+    assert.equal(equalRt.getStatus().upgradeState, 'idle')
+    assert.equal(equalRt.getStatus().targetServerVersion, '0.113.1-nightly.10')
+    await equalRt.shutdown('test')
+  } finally {
+    rmSync(binDir, { recursive: true, force: true })
+  }
 })
 
 void test('a competing profile owner cannot receive the spawned host secret', async () => {

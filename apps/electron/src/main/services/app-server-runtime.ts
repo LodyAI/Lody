@@ -1,8 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { app, safeStorage, type IpcMainEvent } from 'electron'
 import type { CliOutputEvent, CliRuntimeState, ElectronCliState } from '@lody/shared'
 import type { LocalE2eeResetRequest } from '@lody/shared/e2ee-local-pairing'
-import { nodeProcessLive, startProcessLegacy } from '@lody/shared/node/process'
+import {
+  nodeProcessLive,
+  runCommandTextLegacy,
+  startProcessLegacy
+} from '@lody/shared/node/process'
 import {
   extractIncompatibleE2eeWorkspaces,
   type IncompatibleE2eeWorkspace
@@ -195,27 +201,39 @@ function isRunningVersionOlder(running: string, target: string): boolean {
   if (left[3] === right[3]) return false
   if (left[3] !== '' && right[3] === '') return true
   if (left[3] === '' && right[3] !== '') return false
-  return left[3] < right[3]
+  const leftIds = left[3].split('.')
+  const rightIds = right[3].split('.')
+  const len = Math.min(leftIds.length, rightIds.length)
+  for (let i = 0; i < len; i += 1) {
+    const a = leftIds[i]!
+    const b = rightIds[i]!
+    if (a === b) continue
+    const aNum = /^\d+$/.test(a)
+    const bNum = /^\d+$/.test(b)
+    if (aNum && bNum) return Number(a) < Number(b)
+    if (aNum !== bNum) return aNum
+    return a < b
+  }
+  return leftIds.length < rightIds.length
 }
 
-function defaultQueryBinaryVersion(binaryPath: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    try {
-      const result = nodeProcessLive.spawnSync(binaryPath, ['--version'], {
-        encoding: 'utf8',
-        timeout: 3_000,
-        windowsHide: true
-      })
-      if (result.status !== 0) {
-        resolve(null)
-        return
-      }
-      const out = `${result.stdout?.toString() ?? ''}\n${result.stderr?.toString() ?? ''}`
-      resolve(parseVersionOutput(out))
-    } catch {
-      resolve(null)
-    }
-  })
+async function defaultQueryBinaryVersion(binaryPath: string): Promise<string | null> {
+  try {
+    const sidecar = await readFile(join(dirname(binaryPath), 'lody-app-server.version'), 'utf8')
+    const parsed = parseVersionOutput(sidecar)
+    if (parsed) return parsed
+  } catch {}
+  try {
+    const result = await runCommandTextLegacy({
+      command: binaryPath,
+      args: ['--version'],
+      timeout: 3_000,
+      check: 'exit-0'
+    })
+    return parseVersionOutput(`${result.stdout}\n${result.stderr}`)
+  } catch {
+    return null
+  }
 }
 
 function defaultIsPidAlive(pid: number): boolean {
