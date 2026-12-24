@@ -481,9 +481,16 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
         2,
         "expected only matched w_check and unsubmitted external_event, got: {admitted:?}"
     );
-    let prompts: BTreeSet<String> = admitted.iter().map(|a| a.prompt_text.clone()).collect();
-    assert!(prompts.contains("ts checkpoint green"));
-    assert!(prompts.contains("resumed from ts event.data"));
+    // A wake prompt starts with a notice that no human wrote it, then the frozen text.
+    for text in ["ts checkpoint green", "resumed from ts event.data"] {
+        assert!(
+            admitted.iter().any(|a| {
+                a.prompt_text.contains("This input is an automation wake")
+                    && a.prompt_text.ends_with(text)
+            }),
+            "no wake prompt for {text:?}: {admitted:?}"
+        );
+    }
 
     let checked_wait = auto_store.get_wait(&scope, &w_check.id).unwrap().unwrap();
     assert_eq!(checked_wait.state, AutomationWaitState::Matched);
@@ -522,11 +529,11 @@ async fn automation_runner_reads_ts_checkpoints_and_prevents_duplicate_dispatch(
     let first_prompt = delivered_1[0].0.clone();
     let first_turn_id = admitted[0].turn_id.clone();
     let second_turn_id = admitted[1].turn_id.clone();
-    let (first_rcpt_id, second_rcpt_id) = if first_prompt == "ts checkpoint green" {
+    let (first_rcpt_id, second_rcpt_id) = if first_prompt.ends_with("ts checkpoint green") {
         assert_eq!(first_turn_id, matched_rcpt.turn_id.clone().unwrap());
         (matched_rcpt_id.as_str(), "rcpt_ts_external_event")
     } else {
-        assert_eq!(first_prompt, "resumed from ts event.data");
+        assert!(first_prompt.ends_with("resumed from ts event.data"));
         assert_eq!(first_turn_id.0, "turn_ts_external_1");
         ("rcpt_ts_external_event", matched_rcpt_id.as_str())
     };
