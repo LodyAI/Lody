@@ -434,6 +434,14 @@ mod tests {
         let hub = LoroEngineHub::in_memory(mid.clone());
         hub.configure_workspace_e2ee(&ws, genesis, [0x88u8; 32], &[])
             .unwrap();
+        let room_id = format!("session-{sid}");
+        DataPlaneSyncPort::flock_put_batch(
+            &*hub,
+            &ws,
+            &lody_ports::DataPlaneRoom::Meta,
+            &[(&["e", &room_id], &json!(true))],
+        )
+        .unwrap();
         DataPlaneSyncPort::update_loro_session_meta_fields(
             &*hub,
             &ws,
