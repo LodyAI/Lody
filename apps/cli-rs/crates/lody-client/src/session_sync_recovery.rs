@@ -538,15 +538,15 @@ async fn publish_pending_dispatch_meta_cas(
     let Some(ref target_tid) = target_primary_lower else {
         return PendingDispatchMetaAction::RetryLater;
     };
-    match roost_turn_is_active_user_turn_raw(
-        &roost,
-        target_tid,
-        turn_id,
-        &roost_opts,
-        &target_resolved.authoritative,
-    )
-    .await
+    // Another primary has taken over this turn since the dispatch was recorded.
+    if target_resolved
+        .authoritative
+        .get(turn_id)
+        .is_some_and(|current| current != target_tid)
     {
+        return PendingDispatchMetaAction::Done;
+    }
+    match roost_turn_is_active_user_turn_raw(&roost, target_tid, turn_id, &roost_opts).await {
         Ok(true) => {}
         Ok(false) => return PendingDispatchMetaAction::Done,
         Err(_) => return PendingDispatchMetaAction::RetryLater,
