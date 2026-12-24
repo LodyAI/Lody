@@ -9,6 +9,11 @@ const METHOD_TERMINAL_CLOSE = 'terminal/close'
 const METHOD_TERMINAL_CLOSE_SESSION = 'terminal/close-session'
 const METHOD_TERMINAL_EVENT = 'terminal/event'
 const METHOD_LOCAL_PROJECT_READ = 'local-project/read'
+const METHOD_LORO_IS_CONNECTED = 'loro/is-connected'
+const METHOD_LORO_SUBSCRIBE = 'loro/subscribe'
+const METHOD_LORO_SEND = 'loro/send'
+const METHOD_LORO_EVENT = 'loro/event'
+const METHOD_LORO_STATUS = 'loro/status'
 
 const READ_ONLY_PROJECT_CONTROL_TYPES = new Set<string>([
   'local-project/git-state',
@@ -89,6 +94,10 @@ export function createAppServerTerminalAndFilesBridge(options: {
       if (channel === 'terminal.open') {
         const payload = args[0]
         return options.client.request(METHOD_TERMINAL_OPEN, payload)
+      }
+
+      if (channel === 'loro.isConnected') {
+        return options.client.request(METHOD_LORO_IS_CONNECTED, {})
       }
 
       if (channel === 'localProjects.control') {
@@ -235,16 +244,41 @@ export function createAppServerTerminalAndFilesBridge(options: {
     },
 
     handleOn(channel: string, listener: (payload: unknown) => void): (() => void) | undefined {
-      if (channel !== 'terminal.event' || !options.isActive()) return undefined
-      return options.client.onNotification((event) => {
-        if (event.method === METHOD_TERMINAL_EVENT) {
-          listener(event.params)
-        }
-      })
+      if (!options.isActive()) return undefined
+      if (channel === 'terminal.event') {
+        return options.client.onNotification((event) => {
+          if (event.method === METHOD_TERMINAL_EVENT) {
+            listener(event.params)
+          }
+        })
+      }
+      if (channel === 'loro.event') {
+        return options.client.onNotification((event) => {
+          if (event.method === METHOD_LORO_EVENT) {
+            listener(event.params)
+          }
+        })
+      }
+      if (channel === 'loro.status') {
+        return options.client.onNotification((event) => {
+          if (event.method === METHOD_LORO_STATUS) {
+            listener(event.params)
+          }
+        })
+      }
+      return undefined
     },
 
     handleSend(channel: string, payload: unknown): boolean {
       if (!options.isActive()) return false
+      if (channel === 'loro.subscribe') {
+        options.client.notify(METHOD_LORO_SUBSCRIBE, {})
+        return true
+      }
+      if (channel === 'loro.send') {
+        options.client.notify(METHOD_LORO_SEND, payload)
+        return true
+      }
       const method = TERMINAL_SEND_TO_METHOD[channel]
       if (!method) return false
       options.client.notify(method, payload)

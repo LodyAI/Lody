@@ -2254,3 +2254,226 @@ void test('terminal and read-only project files bypass Main over per-window Mess
   )
   assert.equal(bridge2.handleSend('terminal.input', { terminalId: 'term-2', data: 'x' }), false)
 })
+
+void test('per-window Loro data plane authenticates over MessagePort, isolates windows, closes on reload, honors enable/wake, redials after daemon restart, and falls back when Rust mode is off', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-dp-bridge-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const appServer = makeFakeUdsServer()
+  await appServer.start()
+  t.after(() => appServer.close())
+
+  const makeDataPlaneServer = async (sockPath, expectedToken) => {
+    const sockets = new Set()
+    const closedSockets = []
+    const received = []
+    const server = net.createServer((sock) => {
+      sockets.add(sock)
+      let buf = ''
+      let authed = false
+      sock.on('data', (chunk) => {
+        buf += chunk.toString('utf8')
+        let nl = buf.indexOf('\n')
+        while (nl >= 0) {
+          const line = buf.slice(0, nl).trim()
+          buf = buf.slice(nl + 1)
+          if (line) {
+            const msg = JSON.parse(line)
+            if (!authed) {
+              if (msg.type === 'authenticate' && msg.token === expectedToken) {
+                authed = true
+                sock.write(`${JSON.stringify({ type: 'authenticated' })}\n`)
+              } else {
+                sock.destroy()
+              }
+            } else {
+              received.push({ sock, msg })
+              if (msg.type === 'presence_update') {
+                sock.write(
+                  `${JSON.stringify({
+                    type: 'presence_event',
+                    workspaceId: msg.workspaceId,
+                    peerId: msg.peerId,
+                    payload: msg.payload
+                  })}\n`
+                )
+              }
+            }
+          }
+          nl = buf.indexOf('\n')
+        }
+      })
+      sock.on('close', () => {
+        sockets.delete(sock)
+        closedSockets.push(sock)
+      })
+    })
+    await new Promise((resolve) => server.listen(sockPath, resolve))
+    return {
+      sockets,
+      closedSockets,
+      received,
+      close: () =>
+        new Promise((resolve) => {
+          for (const s of sockets) s.destroy()
+          server.close(() => resolve())
+        })
+    }
+  }
+
+  const dpSock1 = join(dir, 'dp1.sock')
+  const token1 = 'b'.repeat(64)
+  const dpServer1 = await makeDataPlaneServer(dpSock1, token1)
+  t.after(() => dpServer1.close())
+
+  const daemonRunFilePath = join(dir, 'daemon.json')
+  writeFileSync(daemonRunFilePath, JSON.stringify({ dataPlaneSocketPath: dpSock1, token: token1 }))
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: appServer.sockPath,
+    uiToken: 'ui-tok-dp',
+    daemonRunFilePath,
+    localAgentEnabled: true,
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair1 = new MockPortPair()
+  const pair2 = new MockPortPair()
+  const client1 = new AppServerBridgeClient()
+  const client2 = new AppServerBridgeClient()
+  t.after(() => {
+    client1.close('test_done')
+    client2.close('test_done')
+  })
+  client1.attachPort(pair1.port1)
+  client2.attachPort(pair2.port1)
+  const ready1 = new Promise((resolve) => client1.onReady(resolve))
+  const ready2 = new Promise((resolve) => client2.onReady(resolve))
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 801,
+      portLeaseId: 'lease-801',
+      scope: { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair1.port2]
+  )
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 802,
+      portLeaseId: 'lease-802',
+      scope: { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair2.port2]
+  )
+  await Promise.all([ready1, ready2])
+
+  let rustModeEnabled = true
+  const bridge1 = createAppServerTerminalAndFilesBridge({
+    client: client1,
+    isActive: () => rustModeEnabled && client1.isConnected
+  })
+  const bridge2 = createAppServerTerminalAndFilesBridge({
+    client: client2,
+    isActive: () => rustModeEnabled && client2.isConnected
+  })
+
+  const status1 = []
+  const status2 = []
+  const events1 = []
+  const events2 = []
+  const stops = [
+    bridge1.handleOn('loro.status', (s) => status1.push(s)),
+    bridge2.handleOn('loro.status', (s) => status2.push(s)),
+    bridge1.handleOn('loro.event', (e) => events1.push(e)),
+    bridge2.handleOn('loro.event', (e) => events2.push(e))
+  ]
+  t.after(() => stops.forEach((s) => s?.()))
+
+  const waitUntil = async (pred) => {
+    const deadline = Date.now() + 2000
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+
+  assert.equal(bridge1.handleSend('loro.subscribe', null), true)
+  assert.equal(bridge2.handleSend('loro.subscribe', null), true)
+  await waitUntil(() => status1.at(-1) === true && status2.at(-1) === true)
+  assert.equal(dpServer1.sockets.size, 2)
+  assert.equal(await bridge1.handleInvoke('loro.isConnected', []), true)
+  assert.equal(await bridge2.handleInvoke('loro.isConnected', []), true)
+
+  // Window 1 and Window 2 send and receive events only on their own sockets.
+  bridge1.handleSend('loro.send', {
+    type: 'presence_update',
+    workspaceId: 'ws-1',
+    peerId: 'p1',
+    payload: 'from-w1'
+  })
+  bridge2.handleSend('loro.send', {
+    type: 'presence_update',
+    workspaceId: 'ws-1',
+    peerId: 'p2',
+    payload: 'from-w2'
+  })
+  await waitUntil(() => events1.length === 1 && events2.length === 1)
+  assert.equal(events1[0].payload, 'from-w1')
+  assert.equal(events2[0].payload, 'from-w2')
+
+  // Reloading window 1 closes ONLY window 1's data-plane socket (detaching its peers).
+  parentPort.deliver({
+    type: 'detach-window',
+    windowId: 801,
+    portLeaseId: 'lease-801',
+    reason: 'did-navigate'
+  })
+  await waitUntil(() => dpServer1.closedSockets.length === 1)
+  assert.equal(dpServer1.sockets.size, 1)
+
+  // Disabling local agent drops window 2's data-plane socket and flips status false.
+  parentPort.deliver({ type: 'bridge:data-plane-control', enabled: false })
+  await waitUntil(() => status2.at(-1) === false && dpServer1.sockets.size === 0)
+  assert.equal(await bridge2.handleInvoke('loro.isConnected', []), false)
+
+  // Re-enabling local agent reconnects window 2.
+  parentPort.deliver({ type: 'bridge:data-plane-control', enabled: true })
+  await waitUntil(() => status2.at(-1) === true && dpServer1.sockets.size === 1)
+
+  // Daemon restart with a new socket + token: wake redials immediately.
+  const dpSock2 = join(dir, 'dp2.sock')
+  const token2 = 'c'.repeat(64)
+  const dpServer2 = await makeDataPlaneServer(dpSock2, token2)
+  t.after(() => dpServer2.close())
+  writeFileSync(daemonRunFilePath, JSON.stringify({ dataPlaneSocketPath: dpSock2, token: token2 }))
+  await dpServer1.close()
+  await waitUntil(() => status2.at(-1) === false)
+
+  parentPort.deliver({ type: 'bridge:data-plane-control', wake: true })
+  await waitUntil(() => status2.at(-1) === true && dpServer2.sockets.size === 1)
+  assert.equal(await bridge2.handleInvoke('loro.isConnected', []), true)
+
+  // With Rust mode OFF, loro.* falls back to Main IPC.
+  rustModeEnabled = false
+  assert.equal(bridge2.handleInvoke('loro.isConnected', []), undefined)
+  assert.equal(
+    bridge2.handleOn('loro.event', () => {}),
+    undefined
+  )
+  assert.equal(
+    bridge2.handleOn('loro.status', () => {}),
+    undefined
+  )
+  assert.equal(bridge2.handleSend('loro.subscribe', null), false)
+  assert.equal(bridge2.handleSend('loro.send', { type: 'ping' }), false)
+})
