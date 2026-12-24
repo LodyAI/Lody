@@ -733,7 +733,7 @@ export function createHostRequestHandlers(
       if (p.mode === 'save') {
         const res = await fileDialog.showSaveDialog({
           defaultPath: p.defaultPath ?? 'lody-recovery.lodyrecovery',
-          filters: [{ name: 'Lody Recovery File', extensions: ['lodyrecovery'] }]
+          filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery'] }]
         })
         if (res.canceled || !res.filePath) {
           return { canceled: true }
@@ -742,7 +742,7 @@ export function createHostRequestHandlers(
       }
       const res = await fileDialog.showOpenDialog({
         properties: ['openFile'],
-        filters: [{ name: 'Lody Recovery File', extensions: ['lodyrecovery', 'json'] }]
+        filters: [{ name: 'Lody recovery file', extensions: ['lodyrecovery', 'json'] }]
       })
       const filePath = res.filePaths[0]
       if (res.canceled || !filePath) {

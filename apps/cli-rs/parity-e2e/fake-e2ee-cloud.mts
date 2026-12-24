@@ -161,6 +161,15 @@ type WorkspaceListingOverride = { contentMode: 'plaintext' | 'e2ee'; genesisHash
 
 type Mailbox = Effect.Success<ReturnType<typeof makeSqliteKeyMailbox>>;
 
+type PrivateKeyRow = {
+  membershipId: string;
+  version: string;
+  recipient: string;
+  sender: string;
+  frameHex: string;
+  head: boolean;
+};
+type PrivatePolicy = { request: string; previous: string; audience: string[]; cuts: string[] };
 type WorkspaceState = {
   workspaceId: string;
   ownerUserId: string;
@@ -178,6 +187,9 @@ type WorkspaceState = {
   credentialHashes: Map<string, string>;
   groups: Map<string, { group: StageEpochGroupRequest['group']; committed: boolean }>;
   sharing: Map<string, E2eeMachineSharingVersion[]>;
+  privateKeys: PrivateKeyRow[];
+  privatePolicies: Map<string, PrivatePolicy>;
+  privateGrants: Map<string, { request: string; sender: string; frames: string[] }>;
   pairings: Map<
     string,
     {
@@ -536,6 +548,100 @@ export async function startFakeE2eeCloud(options: {
     }
   }
 
+  /** Storage rules of `e2eePrivateKeys.ts`; clients verify every signature themselves. */
+  function privateKeysCall(method: string, input: E2eeDeviceAccess & Record<string, unknown>) {
+    const { ws, device } = identify(input);
+    const anchor = Result.getOrThrow(Bytes.genesisHash(raw(ws.genesisHash)));
+    const { devices } = Result.getOrThrow(viewOf(ws, anchor)).inspectState();
+    const own = [...devices].find(([id]) => id === device)?.[1] ?? fail('e2ee_unauthorized');
+    const membershipId = hex(own.membershipId.toBytes());
+    const personal = own.kind === 'personal';
+    const session = input.session as string;
+    const grantKey = (recipient: string) => `${session}/${recipient}`;
+    switch (method) {
+      case 'read': {
+        const rows = ws.privateKeys.filter((row) => row.membershipId === input.membershipId);
+        const version = input.version ?? rows.find((row) => row.head)?.version;
+        if (!version) return null;
+        const row = rows.find((row) => row.version === version && row.recipient === device);
+        if (!row) return personal ? { version, delivery: null } : null;
+        return { version, delivery: { sender: row.sender, frameHex: row.frameHex } };
+      }
+      case 'put': {
+        const { version, recipient, frameHex, expectedVersion } = input as unknown as {
+          version: string;
+          recipient: string;
+          frameHex: string;
+          expectedVersion?: string | null;
+        };
+        const creating = expectedVersion !== undefined;
+        const rows = ws.privateKeys.filter((row) => row.membershipId === membershipId);
+        const latest = rows.find((row) => row.head);
+        const current = latest?.version ?? null;
+        const prior = rows.find((row) => row.version === version && row.recipient === recipient);
+        if (prior)
+          return { status: prior.frameHex === frameHex ? 'replayed' : 'conflict', current };
+        if (creating ? current !== expectedVersion : current !== version)
+          return { status: 'conflict', current };
+        if (creating && latest) latest.head = false;
+        ws.privateKeys.push({
+          membershipId,
+          version,
+          recipient,
+          sender: device,
+          frameHex,
+          head: creating,
+        });
+        return { status: 'stored', current: version };
+      }
+      case 'directory':
+        return {
+          heads: [...ws.privatePolicies]
+            .filter(
+              ([id, { audience }]) =>
+                !personal ||
+                id.slice(4, 36) === membershipId ||
+                audience.includes('workspace') ||
+                audience.includes(membershipId)
+            )
+            .map(([id, { request }]) => ({ session: id, request })),
+          next: null,
+        };
+      case 'policy': {
+        const policy = ws.privatePolicies.get(session);
+        if (!policy) return null;
+        const recipient = policy.audience.includes('workspace') ? 'workspace' : device;
+        const grant = personal ? ws.privateGrants.get(grantKey(recipient)) : undefined;
+        return {
+          policy,
+          grant:
+            grant?.request === policy.request
+              ? { sender: grant.sender, frames: grant.frames }
+              : null,
+        };
+      }
+      case 'change': {
+        const policy = input.policy as PrivatePolicy;
+        const old = ws.privatePolicies.get(session);
+        if (old?.request === policy.request) return true;
+        if (policy.previous !== (old?.request ?? '0'.repeat(32))) return false;
+        ws.privatePolicies.set(session, policy);
+        return true;
+      }
+      case 'release': {
+        if (ws.privatePolicies.get(session)?.request !== input.request) return false;
+        ws.privateGrants.set(grantKey(input.recipient as string), {
+          request: input.request as string,
+          sender: device,
+          frames: input.frames as string[],
+        });
+        return true;
+      }
+      default:
+        return fail('e2ee_unknown_private_method');
+    }
+  }
+
   const bootstrap = (input: E2eeDeviceAccess) => {
     const { ws } = identify(input);
     return {
@@ -603,6 +709,9 @@ export async function startFakeE2eeCloud(options: {
       kept.credentialHashes.set(seed.credentialHash, seed.deviceId);
       kept.groups.clear();
       kept.sharing.clear();
+      kept.privateKeys.length = 0;
+      kept.privatePolicies.clear();
+      kept.privateGrants.clear();
       kept.pairings.clear();
       if (kept.mailboxDirty) {
         const anchor = Result.getOrThrow(Bytes.genesisHash(raw(seed.genesisHash)));
@@ -939,6 +1048,9 @@ export async function startFakeE2eeCloud(options: {
               credentialHashes: new Map(),
               groups: new Map(),
               sharing: new Map(),
+              privateKeys: [],
+              privatePolicies: new Map(),
+              privateGrants: new Map(),
               pairings: new Map(),
             };
             const create = createMailboxForWorkspace(ws, anchor).then((createdMailbox) => {
@@ -1205,6 +1317,11 @@ export async function startFakeE2eeCloud(options: {
           return mailbox(
             path.slice('e2eeMailbox:'.length),
             wire as E2eeMailboxRequests[keyof E2eeMailboxRequests]
+          );
+        if (path.startsWith('e2eePrivateKeys:'))
+          return privateKeysCall(
+            path.slice('e2eePrivateKeys:'.length),
+            wire as E2eeDeviceAccess & Record<string, unknown>
           );
         if (path.startsWith('e2eeMachineSharing:'))
           return sharingCall(

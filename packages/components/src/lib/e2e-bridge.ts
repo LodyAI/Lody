@@ -39,6 +39,7 @@ import { settingsDialogOpenAtom, userAtom } from '@/atoms';
 import { createBotSession } from '@/components/bot/bot-session-lifecycle';
 import { createBotMemoryRepo } from '@/hooks/use-memory-catalog';
 import { prepareAndWriteLocalProject } from '@/lib/local-project-import';
+import { getElectronIpcBridgeOverride } from '@/lib/electron-ipc-client';
 import { createSessionSubmission } from '@/lib/session-submission';
 import { peekWorkspaceCatalog } from '@/lib/workspace-catalog-room';
 import {
@@ -125,6 +126,8 @@ export type E2eBridgeState = {
 };
 
 export type LodyE2eBridge = {
+  /** Calls a host channel the way the page does, including the direct app-server route. */
+  invoke: (channel: string, ...args: unknown[]) => Promise<unknown>;
   getState: () => E2eBridgeState;
   isAgentStoreReady: () => Promise<boolean>;
   seedCustomAgent: (
@@ -196,6 +199,12 @@ export function E2eBridgeMount() {
     };
 
     const bridge: LodyE2eBridge = {
+      async invoke(channel, ...args) {
+        const ipc = getElectronIpcBridgeOverride() ?? window.ipc;
+        if (!ipc) throw new Error('E2E bridge: host IPC is not available');
+        return await ipc.invoke(channel, ...args);
+      },
+
       getState() {
         const runtime = store.get(activeWorkspaceRuntimeAtom);
         const machineId = store.get(localMachineIdAtom);
