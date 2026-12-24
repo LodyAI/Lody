@@ -198,6 +198,7 @@ import {
   runSessionOperationWithSyncedMetadata,
   selectDefaultAgentConfigForCreate,
   resolveTurnDispatchConfig,
+  readSessionEffectiveAgentRoleId,
   readSessionMcpIdsForAuthoring,
   sendSessionChatResult,
   SESSION_CHAT_DELIVERY_MODES,
@@ -5022,6 +5023,39 @@ const appendQuotedMessages = async (
   return [prompt, ...blocks].filter(Boolean).join('\n\n');
 };
 
+const assertTriggerTurnDelegationAllowed = async (args: {
+  requestedCount: number;
+  requestedRoleIds?: readonly string[];
+  resolveRequestedRoleIds?: () => Promise<readonly string[]>;
+  currentSession?: SessionMeta;
+}): Promise<void> => {
+  const daemon = getDaemonWorkspace();
+  if (!daemon) return;
+  const ctx = getSessionContext();
+  const sessionId = ctx.sessionId as SessionId;
+  if (!daemon.botTriggers) {
+    const meta =
+      args.currentSession ??
+      (daemon.manager?.repo
+        ? await getAliveDocMeta<SessionMeta>(daemon.manager, getSessionRoomId(sessionId))
+        : undefined);
+    if (readSessionBotContextKind(meta) === 'trigger') {
+      throw new Error(
+        'TRIGGER_POLICY_UNAVAILABLE: Coordinator trigger service is unavailable on this daemon; delegation from trigger contexts cannot be verified.'
+      );
+    }
+    return;
+  }
+  const invocation = daemon.readInvocation(sessionId);
+  await daemon.botTriggers.assertDelegationAllowed({
+    sessionId,
+    sourceTurnId: invocation.active ? invocation.sourceTurnId : undefined,
+    requestedCount: args.requestedCount,
+    requestedRoleIds: args.requestedRoleIds,
+    resolveRequestedRoleIds: args.resolveRequestedRoleIds,
+  });
+};
+
 const startSessionChatOperation = async (args: SessionChatToolInput): Promise<unknown> => {
   if (!args.operationId) {
     throw new Error('operationId is required');
@@ -5169,6 +5203,20 @@ const startSessionChatOperation = async (args: SessionChatToolInput): Promise<un
       }
       throw new LodyOperationStoreError('COMMAND_REJECTED', formatMcpErrorMessage(error), false);
     }
+    const resolvedTarget = validatedTarget ?? targetSession;
+    await assertTriggerTurnDelegationAllowed({
+      requestedCount: 1,
+      currentSession,
+      resolveRequestedRoleIds: async () => {
+        const roleId = await readSessionEffectiveAgentRoleId(manager, resolvedTarget, {
+          auth,
+          workspaceId: workspace.id as WorkspaceId,
+          machineId: resolvedTarget.machineId,
+          requesterUserId: invoking.identity.userId,
+        });
+        return roleId ? [roleId] : [];
+      },
+    });
     const targetDispatchConfig = {
       mcpServerIds: await readSessionMcpIdsForAuthoring(
         manager,
@@ -6431,6 +6479,26 @@ const startSessionChatManyOperation = async (args: SessionChatManyToolInput): Pr
         return activeOperationItem(target.id, randomUUID(), item.label);
       }
     );
+    const activeTargets = initialItems
+      .map((item, index) => (item.status === 'active' ? validatedTargets[index] : undefined))
+      .filter((target): target is SessionMeta => Boolean(target));
+    await assertTriggerTurnDelegationAllowed({
+      requestedCount: activeTargets.length,
+      currentSession: requester,
+      resolveRequestedRoleIds: async () => {
+        const roleIds = await Promise.all(
+          activeTargets.map((target) =>
+            readSessionEffectiveAgentRoleId(manager, target, {
+              auth,
+              workspaceId: workspace.id as WorkspaceId,
+              machineId: target.machineId,
+              requesterUserId: invoking.identity.userId,
+            })
+          )
+        );
+        return roleIds.filter((id): id is string => Boolean(id));
+      },
+    });
     const targetDispatchConfigs = await Promise.all(
       initialItems.map(async (item, index) =>
         item.status === 'active'
@@ -7374,34 +7442,6 @@ export function buildSessionToolServer(
     }
   );
 
-  const assertTriggerTurnDelegationAllowed = async (args: {
-    requestedCount: number;
-    requestedRoleIds: readonly string[];
-    requireRoleWhenAllowlisted?: boolean;
-  }): Promise<void> => {
-    const daemon = getDaemonWorkspace();
-    if (!daemon) return;
-    const ctx = getSessionContext();
-    const sessionId = ctx.sessionId as SessionId;
-    if (!daemon.botTriggers) {
-      const meta = await getAliveDocMeta<SessionMeta>(daemon.manager, getSessionRoomId(sessionId));
-      if (readSessionBotContextKind(meta) === 'trigger') {
-        throw new Error(
-          'TRIGGER_POLICY_UNAVAILABLE: Coordinator trigger service is unavailable on this daemon; delegation from trigger contexts cannot be verified.'
-        );
-      }
-      return;
-    }
-    const invocation = daemon.readInvocation(sessionId);
-    await daemon.botTriggers.assertDelegationAllowed({
-      sessionId,
-      sourceTurnId: invocation.active ? invocation.sourceTurnId : undefined,
-      requestedCount: args.requestedCount,
-      requestedRoleIds: args.requestedRoleIds,
-      requireRoleWhenAllowlisted: args.requireRoleWhenAllowlisted,
-    });
-  };
-
   registerSessionTool(
     SESSION_CREATE_TOOL_NAME,
     {
@@ -7569,19 +7609,9 @@ export function buildSessionToolServer(
       try {
         if (isBatchModeInput(input)) {
           const batch: SessionChatManyToolInput = SessionChatManyToolInputSchema.parse(input);
-          await assertTriggerTurnDelegationAllowed({
-            requestedCount: batch.items.length,
-            requestedRoleIds: [],
-            requireRoleWhenAllowlisted: false,
-          });
           return jsonTextResult(await startSessionChatManyOperation(batch));
         }
         const args: SessionChatToolInput = SessionChatToolInputSchema.parse(input);
-        await assertTriggerTurnDelegationAllowed({
-          requestedCount: 1,
-          requestedRoleIds: [],
-          requireRoleWhenAllowlisted: false,
-        });
         if (args.operationId) {
           return jsonTextResult(await startSessionChatOperation(args));
         }
@@ -7604,6 +7634,19 @@ export function buildSessionToolServer(
           if (sessionId === (await readInvokingChatSender(manager, currentSession, invoking))) {
             throw reverseChatError();
           }
+          await assertTriggerTurnDelegationAllowed({
+            requestedCount: 1,
+            currentSession,
+            resolveRequestedRoleIds: async () => {
+              const roleId = await readSessionEffectiveAgentRoleId(manager, targetSession, {
+                auth,
+                workspaceId: workspace.id as WorkspaceId,
+                machineId: targetSession.machineId,
+                requesterUserId: invoking.identity.userId,
+              });
+              return roleId ? [roleId] : [];
+            },
+          });
           await freezeInvokingAuthor(manager, currentSession, invoking);
           const result = await sendSessionChatResult(
             auth,

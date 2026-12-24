@@ -1723,4 +1723,85 @@ describe('BotTriggerService Feishu channel integration', () => {
     expect(feishu.sent).toHaveLength(1);
     expect(feishu.sent[0]!.text).toContain('im:resource');
   });
+
+  it('revokes allowlisted group card actions once the owner unbinds the last identity', async () => {
+    const h = await createTriggerHarness({
+      initialNowMs: Date.parse('2026-12-24T01:00:00.000Z'),
+      start: true,
+      withFeishu: {
+        validSecret: 'sec_unbind_card',
+      },
+    });
+    const feishu = h.feishu!;
+
+    const { connectionId } = await connectAndPairFeishu(h, {
+      connectionId: 'conn_feishu_unbind_card',
+      appId: 'cli_unbind_card',
+      appSecret: 'sec_unbind_card',
+      enableGroupAt: true,
+      allowedGroupIds: ['oc_team_card'],
+      chatId: 'oc_dm_owner',
+      pairMessageId: 'om_pair_unbind',
+    });
+
+    await feishu.emit(
+      makeFeishuMessageInput({
+        connectionId,
+        chatType: 'group',
+        chatId: 'oc_team_card',
+        senderId: 'ou_member',
+        messageId: 'om_group_init',
+        occurredAt: h.now() + 2_000,
+        text: '请给个审批卡片',
+        mentionedBot: true,
+      })
+    );
+    await h.service.awaitPendingWork();
+    const groupSession = h.findChannelContextSession(connectionId, 'group:t1:oc_team_card')!;
+    expect(groupSession).toBeDefined();
+    expect(await h.getQueue(groupSession.id)).toHaveLength(1);
+
+    await h.service.getConnectionRuntime().deliverChannelBotMessage({
+      sessionId: groupSession.id,
+      messageId: 'bm_group_card_unbind',
+      body: '是否继续执行？',
+      card: {
+        kind: 'decision',
+        title: '群卡片操作',
+        actions: [
+          {
+            id: 'act_proceed',
+            label: '继续执行',
+            tone: 'primary',
+            intent: { kind: 'bot_prompt', prompt: '执行群卡片审批通过后的步骤' },
+          },
+        ],
+      },
+    });
+    const actionToken = feishu.sent.at(-1)!.card!.buttons![0]!.token;
+
+    const unbindRes = await h.service.handleAction(h.coordinatorId, {
+      kind: 'connection_unbind_identity',
+      connectionId,
+      externalUserId: 'ou_owner',
+    });
+    expect(unbindRes.ok).toBe(true);
+    expect(unbindRes.connectionStatus?.boundIdentities ?? []).toHaveLength(0);
+
+    const revokedResp = await feishu.emit(
+      makeFeishuCardActionInput({
+        connectionId,
+        operatorId: 'ou_member',
+        messageId: 'om_group_card_click_after_unbind',
+        chatId: 'oc_team_card',
+        actionToken,
+        occurredAt: h.now() + 3_000,
+      })
+    );
+    expect(revokedResp?.toast?.type).toBe('warning');
+    expect(revokedResp?.toast?.content).toContain('权限');
+    expect(revokedResp?.updatedCard).toBeUndefined();
+    await h.service.awaitPendingWork();
+    expect(await h.getQueue(groupSession.id)).toHaveLength(1);
+  });
 });

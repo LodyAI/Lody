@@ -7563,3 +7563,27 @@ export async function readSessionMcpIdsForAuthoring(
       .mcpServerIds ?? []
   );
 }
+
+export async function readSessionEffectiveAgentRoleId(
+  manager: LoroDocumentManager,
+  target: Pick<SessionMeta, 'id' | 'agentRoleId'>,
+  authorityContext?: SessionDocReadAuthorityContext
+): Promise<string | undefined> {
+  await syncSessionDocUnlessLocalDaemon({
+    manager,
+    sessionId: target.id,
+    reason: 'session-role-check',
+    authorityContext,
+  });
+  const doc = await manager.getOrCreateSessionDoc(target.id);
+  const backend = await createSessionBackend(doc, await doc.getMetaState());
+  const history = await readSessionHistoryMetadata(backend.history);
+  const queue =
+    typeof backend.getMessageQueue === 'function' ? await backend.getMessageQueue() : [];
+  const conversationConfig = resolveSessionConversationConfig(history, queue);
+  if (conversationConfig.agentRoleId !== undefined) {
+    return conversationConfig.agentRoleId ?? undefined;
+  }
+  const metaRoleId = target.agentRoleId?.trim();
+  return metaRoleId || undefined;
+}

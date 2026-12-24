@@ -18,6 +18,12 @@ Spawning child conversations, PR/CI observation and grouping by project already 
 
 This is a proposal. Round 4 changed direction: the coordinator reuses the existing providers and the first version is product code (see "Settled (round 4)"). That first version is built: a coordinator marker on the conversation and its system prompt delivered over ACP, offered behind Developer mode only for agents that accept it (see "First version as built"). The contracts for the later steps are not designed yet.
 
+## Workspace Bots and project coordinators
+
+The earlier project conversation aggregates child work within one project. Work spanning projects, people and channels needs longer-lived ownership. The [workspace Bot draft](../../../../specs/bot-workspace-collaboration.md) keeps task aggregation and delegation while separating identity, knowledge and commitments from the current conversation. The per-project conversations and early gaps below describe the prototype stage only.
+
+[Orca's custody transfer](https://github.com/stablyai/orca/blob/ec478d4304ee1aab02c81d318e711925b46bacc4/src/main/bots/bot-side-chat-handover.ts) shows how a successor can receive later worker reports. [DS Bot's context rotation](https://github.com/Fei-Craft/DS-Bot/blob/f45bf59c9820616ed0d774d96eb2dc28f51a9288/ds-bot/src/host/parts.js) shows how to maintain continuity across execution sessions. A summary cannot rebind workers, and changing a return address cannot explain prior decisions. The proposal handles both without requiring users to manage background chats. This costs additional coordination of work ownership, origin permissions and return addresses across devices. The comparison is from source inspection. Cross-member authorization and offline rotation remain unverified.
+
 ## Settled (stated by the owner in the request)
 
 - The project is the basic unit of the new mode; the sidebar gains a Projects / Conversations switch and the conversation mode stays.

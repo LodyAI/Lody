@@ -285,8 +285,15 @@ test(
       await expect(inboxList).toBeHidden({ timeout: 10_000 });
     }
 
-    await firstBubble.getByText(FIRST_BUBBLE_TEXT).hover();
-    await firstBubble.locator('[data-coordinator-bubble-reply]').click();
+    const conversation = desktop.page.locator('[data-conversation-scroll-engine]').first();
+    await conversation.hover();
+    await desktop.page.mouse.wheel(0, -1000);
+    const firstBubbleText = firstBubble.getByText(FIRST_BUBBLE_TEXT);
+    await expect(firstBubbleText).toBeInViewport({ ratio: 1, timeout: 10_000 });
+    await firstBubbleText.hover();
+    const firstReplyButton = firstBubble.locator('[data-coordinator-bubble-reply]');
+    await expect(firstReplyButton).toBeInViewport({ ratio: 1, timeout: 5_000 });
+    await firstReplyButton.click();
     const replyBanner = desktop.page.locator('[data-coordinator-reply-banner]');
     await expect(replyBanner).toBeVisible({ timeout: 10_000 });
     await replyBanner.locator('button').first().click();

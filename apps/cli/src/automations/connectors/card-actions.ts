@@ -29,6 +29,7 @@ import {
   findBoundIdentity,
   findChannelContextBySession,
   getConnectionRow,
+  listConnectionIdentities,
   parseConnectionConfig,
   pluginDisplayName,
   stageChannelInboundTurn,
@@ -469,8 +470,13 @@ export function handleChannelCardAction(
   );
   const ownerUserId = connRow.owner_user_id || ctx.userId;
   const isOwner = Boolean(identity && identity.lody_user_id === ownerUserId);
+  const hasBoundOwner = listConnectionIdentities(ctx.connection, connectionId).some(
+    (bound) => bound.lodyUserId === ownerUserId
+  );
   const isAuthorizedGroup =
-    actionRow.chat_type === 'group' && config.channel.allowedGroupIds.includes(actionRow.chat_id);
+    actionRow.chat_type === 'group' &&
+    hasBoundOwner &&
+    config.channel.allowedGroupIds.includes(actionRow.chat_id);
   if (!isOwner && !isAuthorizedGroup) {
     return { toast: { type: 'warning', content: '当前没有操作该卡片的权限。' } };
   }

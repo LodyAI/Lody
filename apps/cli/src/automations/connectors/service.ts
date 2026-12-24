@@ -2069,14 +2069,14 @@ export class BotTriggerService {
     sourceTurnId: string | undefined;
     requestedCount: number;
     requestedRoleIds?: readonly string[];
-    requireRoleWhenAllowlisted?: boolean;
+    resolveRequestedRoleIds?: () => Promise<readonly string[]>;
   }): Promise<void> {
     const {
       sessionId,
       sourceTurnId,
       requestedCount,
       requestedRoleIds = [],
-      requireRoleWhenAllowlisted = true,
+      resolveRequestedRoleIds,
     } = args;
     if (!sourceTurnId) return;
     if (this.lifecycle.isDisposingOrDisposed) {
@@ -2114,6 +2114,32 @@ export class BotTriggerService {
           }
         }
 
+        if (!hasTurnPolicyRow && !fallbackTriggerId) return;
+
+        let effectiveRoleIds: readonly string[] = requestedRoleIds;
+        if (resolveRequestedRoleIds && requestedCount > 0) {
+          const previewRow = this.connection.raw
+            .prepare(
+              `SELECT policy_json FROM bot_trigger_turns WHERE user_turn_id = ? AND bot_session_id = ?`
+            )
+            .get(sourceTurnId, sessionId) as { policy_json: string } | undefined;
+          let previewPolicy: BotTriggerPolicy | null = null;
+          if (previewRow) {
+            previewPolicy = parsePolicy(previewRow.policy_json);
+          } else if (fallbackTriggerId) {
+            const schedPolicyRow = this.getRow(fallbackTriggerId);
+            previewPolicy = schedPolicyRow
+              ? parsePolicy(schedPolicyRow.policy_json)
+              : { mode: 'summarize_and_notify', maxChildrenPerRun: 2 };
+          }
+          if (previewPolicy && previewPolicy.mode !== 'summarize_and_notify') {
+            effectiveRoleIds = await resolveRequestedRoleIds();
+            if (this.lifecycle.isDisposingOrDisposed) {
+              throw new Error('Bot trigger service is disposed');
+            }
+          }
+        }
+
         const now = this.now();
         this.connection.withImmediate(() => {
           const turnPolicyRow = this.connection.raw
@@ -2146,18 +2172,14 @@ export class BotTriggerService {
             );
           }
 
-          if (
-            requireRoleWhenAllowlisted &&
-            policy.allowedRoleIds &&
-            policy.allowedRoleIds.length > 0
-          ) {
-            if (requestedRoleIds.length < requestedCount) {
+          if (policy.allowedRoleIds && policy.allowedRoleIds.length > 0) {
+            if (effectiveRoleIds.length < requestedCount) {
               throw new Error(
-                `TRIGGER_ROLE_NOT_ALLOWED: This trigger restricts child creation to Role IDs (${policy.allowedRoleIds.join(', ')}); pass agentRoleId explicitly.`
+                `TRIGGER_ROLE_NOT_ALLOWED: This trigger restricts delegation to Role IDs (${policy.allowedRoleIds.join(', ')}); create with an allowed agentRoleId or chat an existing Session running one of those Roles.`
               );
             }
             const allowed = new Set(policy.allowedRoleIds);
-            for (const roleId of requestedRoleIds) {
+            for (const roleId of effectiveRoleIds) {
               if (!allowed.has(roleId)) {
                 throw new Error(
                   `TRIGGER_ROLE_NOT_ALLOWED: Role "${roleId}" is outside this trigger's allowedRoleIds (${policy.allowedRoleIds.join(', ')}).`
@@ -2173,6 +2195,8 @@ export class BotTriggerService {
               `TRIGGER_BUDGET_EXCEEDED: This trigger allows at most ${cap} child dispatch(es) per run (already used: ${alreadyDispatched}).`
             );
           }
+
+          if (requestedCount <= 0) return;
 
           if (turnPolicyRow) {
             this.connection.raw
