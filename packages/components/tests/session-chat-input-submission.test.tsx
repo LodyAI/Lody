@@ -1379,6 +1379,7 @@ describe('SessionChatInputArea submission feedback', () => {
     } as MachineMeta;
     const docs = new Map<string, LoroDoc>();
     const rows = new Map<string, unknown>();
+    const flushed = Promise.withResolvers<void>();
     const port: ScheduleRepositoryPort = {
       openPersistedDoc: async (id) => {
         if (!docs.has(id)) docs.set(id, new LoroDoc());
@@ -1393,6 +1394,7 @@ describe('SessionChatInputArea submission feedback', () => {
       }),
       flush: async () => {
         if (fail) throw new Error('Synthetic durable write failure');
+        flushed.resolve();
       },
     };
     store.set(runtimeAtom, {
@@ -1436,6 +1438,7 @@ describe('SessionChatInputArea submission feedback', () => {
     return {
       composerRef,
       ordinary,
+      flushed: flushed.promise,
       repository: new ScheduleRepository(port, 'workspace-upload' as never),
     };
   }
@@ -1555,6 +1558,7 @@ describe('SessionChatInputArea submission feedback', () => {
     expect(container!.querySelector('img[alt="sample.png"]')).not.toBeNull();
     await act(async () => {
       container!.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.click();
+      await h.flushed;
     });
     const saved = await h.repository.read('scheduled-test');
     expect(saved?.message?.inputBlocks).toContainEqual(

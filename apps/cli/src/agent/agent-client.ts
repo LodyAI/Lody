@@ -36,6 +36,7 @@ import {
   SessionContextWindowUsage,
   type SessionPromptCacheObservation,
   SessionId,
+  resolveSessionImageMimeType,
   type WorkspaceId,
   type ModelInfo,
   parseAskUserQuestionElicitationRequest,
@@ -696,6 +697,17 @@ export type AcpWriteTextFileEvidence = {
   readonly oldText: string | null;
   readonly newText: string;
 };
+
+// Self-heal legacy/external image blocks before crossing the ACP V1 wire.
+const healWireImageBlocks = (blocks: acp.ContentBlock[]): acp.ContentBlock[] =>
+  blocks.map((block) =>
+    block.type === 'image'
+      ? {
+          ...block,
+          mimeType: resolveSessionImageMimeType({ base64: block.data }, block.mimeType),
+        }
+      : block
+  );
 
 export class AgentClient {
   private transport: ActiveTransport = { kind: 'disconnected' };
@@ -3203,7 +3215,7 @@ export class AgentClient {
           prompt: acp.ContentBlock[];
           steerId: string;
         }
-      >(method, { sessionId, prompt, steerId });
+      >(method, { sessionId, prompt: healWireImageBlocks(prompt), steerId });
       this.trackPendingExecution(request);
     } catch (error) {
       // Nothing was written to the agent, so the prompt is provably still ours.
@@ -3520,7 +3532,7 @@ export class AgentClient {
       const usageAccountingId = antigravityModel ? `${sessionId}:scope:${randomUUID()}` : undefined;
       const rawPromptPromise = transport.connection.prompt({
         sessionId,
-        prompt: effectiveBlocks,
+        prompt: healWireImageBlocks(effectiveBlocks),
         ...(promptMeta ? { _meta: promptMeta } : {}),
       });
       if (!rawPromptPromise) {

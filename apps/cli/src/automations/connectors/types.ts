@@ -1,4 +1,5 @@
 import type {
+  AllowedSessionImageMimeType,
   BotConnectionConfig,
   BotConnectionRuntimeStatus,
   ConnectorCapability,
@@ -11,13 +12,12 @@ import type {
   ExternalMessageAttachmentRef,
   ExternalQuotedMessage,
   NormalizedTriggerEvent,
-  SESSION_IMAGE_ALLOWED_MIME_TYPES,
   SessionFilePayload,
   SessionId,
   SessionImagePayload,
 } from '@lody/shared';
 
-export type AllowedSessionImageMimeType = (typeof SESSION_IMAGE_ALLOWED_MIME_TYPES)[number];
+export type { AllowedSessionImageMimeType };
 
 export type ConnectorMediaErrorCode =
   | 'permission_denied'

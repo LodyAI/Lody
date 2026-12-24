@@ -27,8 +27,7 @@ pub mod server_clock;
 pub mod sync_fsm;
 
 pub use cloud_attachments::{
-    CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_allowed_image_mime,
-    resolve_file_mime_type,
+    CloudAttachmentClient, attach_cloud_uploader, is_text_previewable, resolve_file_mime_type,
 };
 pub use cloud_auth::{
     CloudAuthEndpoints, DaemonStartAuthPreflight, LogoutOutcome, MACHINE_PAIRING_TOKEN_PREFIX,

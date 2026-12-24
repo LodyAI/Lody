@@ -14,6 +14,7 @@ pub mod error;
 pub mod error_map;
 pub mod execution;
 pub mod identity;
+pub mod image_sniff;
 pub mod local_workspaces;
 pub mod machine_monitor;
 pub mod monitor_lease;
@@ -192,6 +193,7 @@ pub use identity::{
     SessionId, StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
     WorkspaceSecurityMode, parse_machine_id,
 };
+pub use image_sniff::{ImageSniffOutcome, SessionImageMime};
 pub use local_workspaces::{
     LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, WorkspaceMove, WorkspaceMovePort,
     WorkspaceMoveProgress,
