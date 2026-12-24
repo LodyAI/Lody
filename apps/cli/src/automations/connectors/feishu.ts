@@ -5,10 +5,10 @@ import type {
   ExternalConversationMessage,
 } from '@lody/shared';
 import { formatErrorMessage } from '@/utils/format-error';
-import { FeishuApiClient } from './feishu-api';
+import { FEISHU_UPLOAD_FILE_MAX_BYTES, FeishuApiClient } from './feishu-api';
 import {
   buildFeishuCardJson2Payloads,
-  extractFeishuMessageImages,
+  extractFeishuMessageAttachments,
   extractFeishuReadableMessageText,
   type FeishuDomain,
 } from './feishu-format';
@@ -134,7 +134,11 @@ export function parseFeishuInboundMessage(args: {
     stripMentionIds.add(args.remoteBotOpenId);
   }
   const text =
-    (messageType === 'text' || messageType === 'post') && message.content
+    (messageType === 'text' ||
+      messageType === 'post' ||
+      messageType === 'share_chat' ||
+      messageType === 'share_user') &&
+    message.content
       ? messageType === 'text'
         ? extractFeishuReadableMessageText({
             messageType,
@@ -145,19 +149,33 @@ export function parseFeishuInboundMessage(args: {
           })
             .replace(/\s+/g, ' ')
             .trim()
-        : extractFeishuReadableMessageText({
-            messageType,
-            rawContent: message.content,
-            mentions,
-            keepMentionNames: false,
-            fallbackOnEmpty: false,
-            omitImagePlaceholders: true,
-            stripMentionIds,
-          }).trim()
+        : messageType === 'post'
+          ? extractFeishuReadableMessageText({
+              messageType,
+              rawContent: message.content,
+              mentions,
+              keepMentionNames: false,
+              fallbackOnEmpty: false,
+              omitImagePlaceholders: true,
+              omitMediaPlaceholders: true,
+              stripMentionIds,
+            }).trim()
+          : extractFeishuReadableMessageText({
+              messageType,
+              rawContent: message.content,
+              mentions,
+              keepMentionNames: false,
+              fallbackOnEmpty: true,
+            }).trim()
       : '';
-  const images =
-    (messageType === 'image' || messageType === 'post') && message.content
-      ? extractFeishuMessageImages({
+  const attachments =
+    (messageType === 'image' ||
+      messageType === 'file' ||
+      messageType === 'media' ||
+      messageType === 'audio' ||
+      messageType === 'post') &&
+    message.content
+      ? extractFeishuMessageAttachments({
           messageId,
           messageType,
           rawContent: message.content,
@@ -192,7 +210,7 @@ export function parseFeishuInboundMessage(args: {
     text,
     messageType,
     ...(chatType === 'group' ? { mentionedBot } : {}),
-    ...(images.length > 0 ? { images } : {}),
+    ...(attachments.length > 0 ? { attachments } : {}),
   };
 }
 
@@ -381,14 +399,14 @@ export function createFeishuConnectorPlugin(options?: {
       }
 
       const messenger: ConnectorMessenger = {
+        maxOutboundMediaBytes: FEISHU_UPLOAD_FILE_MAX_BYTES,
         sendMessage: api.sendMessage.bind(api),
         replyMessage: api.replyMessage.bind(api),
         getChatTitle: api.getChatName.bind(api),
         listChats: api.listChats.bind(api),
         getMessage: api.getMessage.bind(api),
-        downloadMessageImage: api.downloadMessageImage.bind(api),
-        sendImage: api.sendImage.bind(api),
-        replyImage: api.replyImage.bind(api),
+        downloadMedia: api.downloadMedia.bind(api),
+        sendMedia: api.sendMedia.bind(api),
         addReaction: api.addReaction.bind(api),
       };
 
@@ -455,6 +473,7 @@ export function createFeishuConnectorPlugin(options?: {
         getRuntimeStatus: () => wsClient.getRuntimeStatus(),
         dispose: () => {
           disposed = true;
+          api.dispose();
           return wsClient.close();
         },
       };

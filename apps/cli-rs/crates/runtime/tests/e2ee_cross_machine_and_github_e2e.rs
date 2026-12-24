@@ -168,9 +168,6 @@ struct TestOpInbox {
 }
 
 impl InboxStorePort for TestOpInbox {
-    fn store_name(&self) -> &'static str {
-        "test-op-inbox"
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         let key = (
             input.workspace_id.clone(),

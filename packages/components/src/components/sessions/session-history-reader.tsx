@@ -1,6 +1,13 @@
 import { useSessionSharing } from '@/hooks/use-session-sharing';
 import { useWorkspaceMembers } from '@/hooks/use-workspace-members';
-import { useCallback, useEffect, useMemo, type ComponentProps, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ReactNode,
+} from 'react';
 import { useAtomValue, useSetAtom, useStore } from 'jotai';
 import { userAtom } from '@/atoms';
 import { useSessionAccess } from '@/hooks/use-session-access';
@@ -24,11 +31,16 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
 import {
   buildConversationMarkdown,
+  buildPinnedSectionLayout,
   getSessionRoomId,
+  normalizePinSection,
+  planNewPinSectionOrderKey,
+  planPinnedSessionMove,
   resolveProjectGitHubRepo,
   resolveSessionEffectiveUnreadAt,
   resolveSessionHistoryBackendKind,
   type MachineId,
+  type PinSection,
   type RoostHistorySyncState,
   type SessionId,
   type SessionMeta,
@@ -40,7 +52,19 @@ import {
   archivedChildSessionsAtomFamily,
   childSessionsAtomFamily,
   sessionMetaAtomFamily,
+  sessionMetaCacheAtom,
 } from '@/atoms/doc-meta';
+import { pinSectionsHiddenAtom } from '@/atoms/sidebar-state';
+import { useOptionalWorkspacePinSections } from '@/hooks/use-pin-section-actions';
+import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
+import { writeWorkspacePinSection } from '@/lib/workspace-catalog-write';
+import {
+  PinSectionNameDialog,
+  resolveSessionPinSectionId,
+  type PinSectionNameDialogTarget,
+  type SidebarPinSectionMenu,
+} from '../pin-section-menu';
+import { pinSectionKey } from '../pinned-rows-dnd';
 import { sessionLiveStatusAtomFamily } from '@/atoms/presence';
 import { useSessionDoc } from '@/hooks/use-session-doc';
 import { useConversationTail, useConversationVersion } from '@/hooks/use-conversation-view';
@@ -263,6 +287,8 @@ export function SessionHistoryView({
   onReference,
   onTogglePin,
   pinned = false,
+  pinSectionMenu,
+  pinSectionTargetId,
   onMarkUnread,
   sharing,
 }: {
@@ -294,6 +320,8 @@ export function SessionHistoryView({
   onReference?: () => void;
   onTogglePin?: () => void;
   pinned?: boolean;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  pinSectionTargetId?: string;
   onMarkUnread?: () => void;
   sharing?: SessionSharingState;
 }) {
@@ -436,6 +464,8 @@ export function SessionHistoryView({
         sharing={sharing}
         pinned={pinned}
         onTogglePin={onTogglePin}
+        pinSectionMenu={pinSectionMenu}
+        pinSectionTargetId={pinSectionTargetId}
         onMarkUnread={onMarkUnread}
         onCopyConversationHistory={onCopy && ready ? onCopy : undefined}
         onCopyUrl={onCopyUrl}
@@ -812,6 +842,109 @@ export function SessionHistoryReader({
     }
   };
 
+  const statusViewWritable = useStatusViewWritable();
+  const canPrefer = Boolean(sessionAccess.port || (!!accountId && rootMeta?.userId === accountId));
+  const canMoveToSection = Boolean(
+    rootMeta &&
+    !rootMeta.isArchived &&
+    rootMeta.settledAt == null &&
+    rootMeta.snoozedUntil == null &&
+    statusViewWritable &&
+    canPrefer &&
+    typeof runtime?.repo?.openFlockDoc === 'function'
+  );
+  const pinSections = useOptionalWorkspacePinSections(canMoveToSection);
+  const [createPinSectionTarget, setCreatePinSectionTarget] =
+    useState<PinSectionNameDialogTarget | null>(null);
+
+  const moveToSection = useCallback(
+    async (sectionId: string | null, sectionsOverride?: readonly PinSection[]) => {
+      if (!runtime) return;
+      const entry = await runtime.repo.getDocMeta(getSessionRoomId(rootSessionId));
+      if (!entry || store.get(activeWorkspaceRuntimeAtom) !== runtime) return;
+      const source = { ...(entry.meta as SessionMeta), id: rootSessionId };
+      if (source.isArchived || source.settledAt != null || source.snoozedUntil != null) return;
+      const assigned = !!accountId && source.userId === accountId;
+      const view = !assigned
+        ? await sessionAccess.port?.read(runtime.workspaceId, source.machineId)
+        : undefined;
+      const current = await runtime.repo.getDocMeta(getSessionRoomId(rootSessionId));
+      if (
+        !current ||
+        current.meta.machineId !== source.machineId ||
+        current.meta.parentSessionId !== source.parentSessionId
+      )
+        return;
+      if (
+        store.get(activeWorkspaceRuntimeAtom) !== runtime ||
+        (!(!!accountId && current.meta.userId === accountId) &&
+          !(
+            view &&
+            isSessionReadShared(source, new Map([[view.machineId, view]]), undefined, accountId)
+          ))
+      )
+        return;
+      const sections = sectionsOverride ?? pinSections;
+      const pinnedPlacements = Object.values(store.get(sessionMetaCacheAtom))
+        .filter(
+          (item) => item.isArchived !== true && !item.parentSessionId && item.isPinned === true
+        )
+        .map((item) => ({
+          id: item.id,
+          pinSectionId: item.pinSectionId ?? null,
+          orderKey: item.orderKey ?? null,
+          recency:
+            typeof item.lastMessageAt === 'number' && Number.isFinite(item.lastMessageAt)
+              ? item.lastMessageAt
+              : Date.parse(item.createdAt ?? '') || 0,
+        }));
+      const layout = buildPinnedSectionLayout(
+        pinnedPlacements,
+        sections,
+        (placement) => placement,
+        { sectionsLoaded: true }
+      );
+      const writes = planPinnedSessionMove(layout, {
+        sessionId: rootSessionId,
+        toSectionId: sectionId,
+        toIndex: 0,
+      });
+      const targetWrite = writes.find((write) => write.sessionId === rootSessionId);
+      if (!targetWrite) return;
+      const key = pinSectionKey(sectionId);
+      const hidden = store.get(pinSectionsHiddenAtom);
+      if (hidden[key]) {
+        const { [key]: _removed, ...rest } = hidden;
+        store.set(pinSectionsHiddenAtom, rest);
+      }
+      await runtime.writer.upsertDocMeta(getSessionRoomId(rootSessionId), {
+        isPinned: true,
+        pinSectionId: sectionId ?? undefined,
+        orderKey: targetWrite.orderKey,
+      });
+    },
+    [accountId, pinSections, rootSessionId, runtime, sessionAccess.port, store]
+  );
+
+  const pinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!canMoveToSection || !rootMeta) return undefined;
+    return {
+      sections: [
+        { id: null, name: t('sidebar.pinned', 'Pinned') },
+        ...pinSections.map((section) => ({ id: section.id, name: section.name })),
+      ],
+      currentSectionId: resolveSessionPinSectionId(rootMeta, pinSections),
+      onMove: (_itemId, sectionId) => {
+        void moveToSection(sectionId).catch(() => toast.error(t('sessions.access.failed')));
+      },
+      onCreate: (itemId) => setCreatePinSectionTarget({ kind: 'create', moveItemId: itemId }),
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [canMoveToSection, moveToSection, pinSections, rootMeta, t]);
+
   const reference = async () => {
     if (!runtime || !rootMeta) return;
     try {
@@ -902,6 +1035,8 @@ export function SessionHistoryReader({
               }
             : undefined
         }
+        pinSectionMenu={pinSectionMenu}
+        pinSectionTargetId={rootSessionId}
         onMarkUnread={
           sessionAccess.port || (!!accountId && rootMeta?.userId === accountId)
             ? () => {
@@ -950,6 +1085,23 @@ export function SessionHistoryReader({
             });
         }}
       />
+      {canMoveToSection ? (
+        <PinSectionNameDialog
+          target={createPinSectionTarget}
+          onClose={() => setCreatePinSectionTarget(null)}
+          onSubmit={async (name) => {
+            if (!runtime) return;
+            const section = normalizePinSection({
+              id: crypto.randomUUID(),
+              name,
+              orderKey: planNewPinSectionOrderKey(pinSections),
+            });
+            if (!section) return;
+            await writeWorkspacePinSection(runtime, section);
+            await moveToSection(section.id, [...pinSections, section]);
+          }}
+        />
+      ) : null}
     </>
   );
 }

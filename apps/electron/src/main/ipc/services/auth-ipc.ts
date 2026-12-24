@@ -1,3 +1,4 @@
+import { isLocalWorkspaceId } from '@lody/shared/platform-kind'
 import { ProductWindowIpcService } from '../product-window-ipc-service'
 import { closeDesktopE2eeAccount } from '../../services/e2ee-account-runtime'
 import { productWindows } from '../../window-state'
@@ -90,6 +91,8 @@ export class AuthIpc extends ProductWindowIpcService {
     const url = new URL(sender.getURL())
     const path = url.protocol === 'file:' ? url.hash.slice(1) : url.pathname
     const slug = path.split('/')[1]?.split('?')[0]
+    // The account knows nothing about local workspaces, and their ids stay on this computer.
+    if (slug && isLocalWorkspaceId(slug)) return { data: null, error: null }
     const query =
       workspaceSelections.get(sender) ??
       (slug && !['onboarding', 'sign-in', 'login'].includes(slug)

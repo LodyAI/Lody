@@ -8,11 +8,10 @@ use lody_app::{MachineId, WorkspaceId};
 use lody_kernel::{FrozenTurnInvocation, Generation, KernelEvent, TurnSourceKind, WarmAgentHandle};
 use lody_ports::{
     AcpSessionPort, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult,
-    EnginePort, EpochKeyMaterial, LoroMetaSessionInfo, MachineSessionLifecycleScan,
-    ManagedArtifactSource, PermissionDecision, PortResult, PtyPort, QueuedDraftItem, SessionId,
-    SessionMetaSnapshot, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
-    TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome, TerminalOpenSpec,
-    TerminalSnapshot, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    EnginePort, LoroMetaSessionInfo, MachineSessionLifecycleScan, ManagedArtifactSource,
+    PermissionDecision, PortResult, PtyPort, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
+    SteerVerdict, StorageLeaseMode, TerminalAttachReplay, TerminalEventSink, TerminalOpenOutcome,
+    TerminalOpenSpec, TerminalSnapshot, UnavailableAutomationSandbox, UnavailableAutomationStore,
     UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
     WorkspaceSecurityMode,
 };
@@ -111,21 +110,7 @@ impl EnginePort for StubEngine {
     fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -280,7 +265,7 @@ impl DataPlaneSyncPort for FakeMetaDataPlane {
         &self,
         ws: &WorkspaceId,
         machine_id: &str,
-    ) -> PortResult<Option<MachineSessionLifecycleScan>> {
+    ) -> PortResult<MachineSessionLifecycleScan> {
         let active = self.list_machine_sessions_needing_dispatch(ws, machine_id)?;
         let tombstoned = self
             .deleted
@@ -291,7 +276,7 @@ impl DataPlaneSyncPort for FakeMetaDataPlane {
             })
             .map(|((_, sid), fields)| Self::info_from_fields(sid, fields, true))
             .collect();
-        Ok(Some(MachineSessionLifecycleScan { active, tombstoned }))
+        Ok(MachineSessionLifecycleScan { active, tombstoned })
     }
 }
 

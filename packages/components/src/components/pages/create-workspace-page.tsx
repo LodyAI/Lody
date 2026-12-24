@@ -68,6 +68,8 @@ export interface CreateWorkspacePageProps {
   slugErrorType?: string | null;
   canResetSlug?: boolean;
   hasExistingWorkspaces?: boolean;
+  /** The new workspace receives a local workspace's content. */
+  movingLocalWorkspace?: boolean;
   paidRequired?: boolean;
   billingInterval?: 'month' | 'year';
   /** Per-seat Plus pricing; `undefined`/`null` = not loaded, prices hidden. */
@@ -96,6 +98,7 @@ export function CreateWorkspacePage({
   slugErrorType = null,
   canResetSlug = false,
   hasExistingWorkspaces = false,
+  movingLocalWorkspace = false,
   paidRequired = false,
   billingInterval = 'year',
   pricing = null,
@@ -132,24 +135,32 @@ export function CreateWorkspacePage({
               <Building2 size={18} strokeWidth={1.75} aria-hidden="true" />
             </div>
             <Card.Title {...stylex.props(surface.authTitle)}>
-              {paidRequired
-                ? t('organization.createPlusWorkspaceTitle', 'Create a Plus workspace')
-                : hasExistingWorkspaces
-                  ? t('organization.createNewWorkspace', 'Create New Workspace')
-                  : t('organization.welcomeTitle', 'Welcome to Lody')}
+              {movingLocalWorkspace
+                ? t('localWorkspace.move.title')
+                : paidRequired
+                  ? t('organization.createPlusWorkspaceTitle', 'Create a Plus workspace')
+                  : hasExistingWorkspaces
+                    ? t('organization.createNewWorkspace', 'Create New Workspace')
+                    : t('organization.welcomeTitle', 'Welcome to Lody')}
             </Card.Title>
             <Card.Description {...stylex.props(styles.description)}>
-              {paidRequired
+              {movingLocalWorkspace
                 ? t(
-                    'organization.createPlusWorkspaceDescription',
-                    'Your free workspace limit is full. This workspace will activate after checkout.'
+                    paidRequired
+                      ? 'localWorkspace.move.descriptionPaid'
+                      : 'localWorkspace.move.description'
                   )
-                : hasExistingWorkspaces
-                  ? t('organization.createNewWorkspaceDescription')
-                  : t(
-                      'organization.welcomeDescription',
-                      "Let's create your first workspace to get started"
-                    )}
+                : paidRequired
+                  ? t(
+                      'organization.createPlusWorkspaceDescription',
+                      'Your free workspace limit is full. This workspace will activate after checkout.'
+                    )
+                  : hasExistingWorkspaces
+                    ? t('organization.createNewWorkspaceDescription')
+                    : t(
+                        'organization.welcomeDescription',
+                        "Let's create your first workspace to get started"
+                      )}
             </Card.Description>
           </Card.Header>
           <Card.Content>

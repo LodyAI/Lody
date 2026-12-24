@@ -1,6 +1,7 @@
 use crate::DaemonDependencies;
 use crate::kernel_action_exec::SessionSlot;
 use crate::session_history_sink::LoroHistorySink;
+use crate::text::non_empty_str;
 use lody_ports::{
     ClockPort, DataPlaneRoom, DataPlaneSyncPort, DiffCaptureScope, DiffStorePort,
     LoroMetaSessionInfo, LoroSessionDocMutation, SessionId, TurnDiffBaseline, TurnDiffRoot,
@@ -39,14 +40,6 @@ pub(crate) fn wire_file_diff_from_summary(summary: &TurnDiffSummary) -> Vec<Valu
             })
         })
         .collect()
-}
-
-fn non_empty_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn sanitize_safe_segment(raw: &str) -> Option<String> {
@@ -144,7 +137,7 @@ fn resolve_owner_meta_fields(
             return None;
         }
         if let Some(parent_sid) = non_empty_str(fields.get("parentSessionId")) {
-            current_sid = parent_sid;
+            current_sid = parent_sid.to_owned();
             continue;
         }
         return Some((current_sid, fields));
@@ -167,7 +160,7 @@ pub(crate) fn resolve_turn_diff_roots(
         && let Some(project_run) = fields.get("projectRun").and_then(Value::as_object)
     {
         let group_root = non_empty_str(project_run.get("root"))
-            .and_then(|root| sanitize_safe_segment(&root))
+            .and_then(sanitize_safe_segment)
             .and_then(|safe_root| {
                 let safe_sid = sanitize_worktree_session_segment(&owner_sid)?;
                 data_dir.map(|dir| {
@@ -188,7 +181,7 @@ pub(crate) fn resolve_turn_diff_roots(
                     continue;
                 };
                 if matches!(
-                    non_empty_str(member_obj.get("access")).as_deref(),
+                    non_empty_str(member_obj.get("access")),
                     Some("additional" | "link")
                 ) {
                     continue;
@@ -196,7 +189,7 @@ pub(crate) fn resolve_turn_diff_roots(
                 let Some(member_rel) = non_empty_str(member_obj.get("path")) else {
                     continue;
                 };
-                if let Some(dir) = resolve_contained_member_dir(&group_root, &member_rel) {
+                if let Some(dir) = resolve_contained_member_dir(&group_root, member_rel) {
                     roots.push(TurnDiffRoot {
                         root_id: format!("member:{member_id}"),
                         path: dir,

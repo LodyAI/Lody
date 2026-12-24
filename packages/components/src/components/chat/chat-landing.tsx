@@ -21,6 +21,7 @@ import { McpDefaultsRecovery } from './mcp-defaults-recovery';
 import { useLegacyWorkspaceMutation } from '@/hooks/use-legacy-workspace-query';
 import { useLegacyWorkspaceQueryStatus } from '@/hooks/use-workspace-feature';
 import { E2eeLocalAgentApproval, localAgentRunsWorkspace } from '../e2ee-local-agent-approval';
+import { useIsMoveTarget } from '../local-workspaces/local-workspace-notices';
 import { E2eeRecoveryNotice } from '../e2ee-recovery-notice';
 import { E2eeAddPhoneNotice } from '../e2ee-add-phone-notice';
 import { E2eeNewDeviceNotice } from '../e2ee-new-device-notice';
@@ -1051,6 +1052,7 @@ function WorkspaceChatLanding({
   const nativeE2ee = e2eeWorkspacesPort?.runtime;
   const scanToJoin = useScanToJoinEntry();
   const { state: localCliState } = useElectronCliDaemon();
+  const isMoveTarget = useIsMoveTarget(runtime?.workspaceId ?? null);
   const workspaceRuntime = useAtomValue(runtimeAtom);
   const postHog = usePostHog();
   const multiWorkspaceAvailable = useAppCapability('multiWorkspace');
@@ -7552,8 +7554,8 @@ function WorkspaceChatLanding({
   /* Permanent delete from the mobile archive view's multi-select
      mode. Caller hands us the full id batch; we delete them in
      parallel via the same `deleteArchivedSession` the desktop archive
-     view uses. Returns a promise so the list UI can wait before
-     clearing its selection / exiting multi-select. */
+     view uses. The list closes its confirmation without waiting, so
+     this reports its own failure. */
   const handleMobileChatPermanentDelete = useCallback(
     async (chatIds: string[]) => {
       try {
@@ -8225,6 +8227,7 @@ function WorkspaceChatLanding({
         runtime={nativeE2ee}
         enabled
         localAgentRunning={localAgentRunsWorkspace(localCliState, runtime.workspaceId)}
+        askNow={isMoveTarget}
       />
     ) : null;
   const e2eeRecoveryNoticeNode =

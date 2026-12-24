@@ -1,5 +1,7 @@
 use crate::loro_session_lifecycle::ArchiveTombstoneMap;
 use crate::loro_session_runner::LoroSessionRunner;
+use crate::text::non_empty_str;
+use lody_ports::names_local_workspace;
 use lody_ports::{
     DataPlaneRoom, DataPlaneSyncPort, PortError, PortErrorKind, PortResult, SessionId,
     WorkspaceCatalogBaselineStatus, WorkspaceId, WorkspaceSecurityMode,
@@ -38,14 +40,6 @@ impl LocalProjectDeleteCoordinator {
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
-}
-
-fn non_empty_trimmed_str(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn parse_cleanup_item(value: &Value) -> bool {
@@ -174,13 +168,8 @@ struct VerifiedWorkspaceOwner {
     catalog_evidence: CatalogWorkspaceEvidence,
 }
 
-fn is_local_workspace_id(workspace_id: &WorkspaceId) -> bool {
-    workspace_id.0 == "local" || workspace_id.0.starts_with("lw_")
-}
-
 fn is_local_catalog_entry(workspace_id: &str, entry: &Value) -> bool {
-    workspace_id == "local"
-        || workspace_id.starts_with("lw_")
+    lody_ports::names_local_workspace(workspace_id)
         || entry.get("slug").and_then(Value::as_str) == Some("local")
 }
 
@@ -225,7 +214,7 @@ fn inspect_workspace_catalog_evidence(
             "workspace-catalog.json root must be an object",
         ));
     }
-    if let Some(cat_mid) = non_empty_trimmed_str(parsed.pointer("/machine/machineId"))
+    if let Some(cat_mid) = non_empty_str(parsed.pointer("/machine/machineId"))
         && cat_mid != machine_id
     {
         return Err(PortError::new(
@@ -234,7 +223,7 @@ fn inspect_workspace_catalog_evidence(
         ));
     }
 
-    let identity_uid = non_empty_trimmed_str(parsed.pointer("/identity/userId"));
+    let identity_uid = non_empty_str(parsed.pointer("/identity/userId")).map(ToOwned::to_owned);
     if let Some(workspaces) = parsed.get("workspaces").and_then(Value::as_array) {
         if let Some(entry) = workspaces.iter().find(|row| {
             row.get("workspaceId").and_then(Value::as_str) == Some(workspace_id.0.as_str())
@@ -274,9 +263,9 @@ fn inspect_workspace_catalog_evidence(
                     "local workspace catalog entry must have owner role",
                 ));
             }
-            let expected_owner =
-                non_empty_trimmed_str(entry.pointer("/accessSnapshot/ownerUserId"))
-                    .or(identity_uid);
+            let expected_owner = non_empty_str(entry.pointer("/accessSnapshot/ownerUserId"))
+                .map(ToOwned::to_owned)
+                .or(identity_uid);
             return Ok(if is_local_ws {
                 CatalogWorkspaceEvidence::ConfirmedLocalStandalone {
                     owner_user_id: expected_owner,
@@ -321,7 +310,7 @@ fn is_confirmed_local_standalone(
         CatalogWorkspaceEvidence::AbsentOrUnlisted {
             local_only_identity,
             ..
-        } => *local_only_identity && is_local_workspace_id(workspace_id),
+        } => *local_only_identity && names_local_workspace(&workspace_id.0),
     }
 }
 
@@ -356,7 +345,7 @@ fn resolve_verified_machine_owner(
         | CatalogWorkspaceEvidence::ConfirmedRemote { owner_user_id } => owner_user_id.clone(),
         CatalogWorkspaceEvidence::AbsentOrUnlisted {
             identity_user_id, ..
-        } if is_local_workspace_id(workspace_id) => identity_user_id.clone(),
+        } if names_local_workspace(&workspace_id.0) => identity_user_id.clone(),
         CatalogWorkspaceEvidence::AbsentOrUnlisted { .. } => None,
     };
 
@@ -416,7 +405,7 @@ fn resolve_verified_machine_owner(
             &["m", &machine_room_id, "ownerUserId"],
         )?
         .or_else(|| map_obj.and_then(|m| m.get("ownerUserId")).cloned());
-    let Some(owner_user_id) = non_empty_trimmed_str(meta_owner.as_ref()) else {
+    let Some(owner_user_id) = non_empty_str(meta_owner.as_ref()).map(ToOwned::to_owned) else {
         return Ok(None);
     };
 
@@ -487,18 +476,18 @@ fn member_source_matches_local_project(
 }
 
 fn project_github_repo_full_name(project: &Value) -> Option<String> {
-    if let Some(direct) = non_empty_trimmed_str(project.get("githubRepoFullName")) {
-        return Some(direct);
+    if let Some(direct) = non_empty_str(project.get("githubRepoFullName")) {
+        return Some(direct.to_owned());
     }
     let remote = project.get("remoteRepo")?.as_object()?;
     if remote.get("provider").and_then(Value::as_str) != Some("github") {
         return None;
     }
-    let base_url = non_empty_trimmed_str(remote.get("baseUrl"))?;
+    let base_url = non_empty_str(remote.get("baseUrl"))?;
     if !base_url.eq_ignore_ascii_case("https://github.com") {
         return None;
     }
-    non_empty_trimmed_str(remote.get("repoPath"))
+    non_empty_str(remote.get("repoPath")).map(ToOwned::to_owned)
 }
 
 fn is_local_project_referenced(
@@ -593,13 +582,11 @@ fn is_session_in_local_project_scope(
     if !is_local {
         return false;
     }
-    non_empty_trimmed_str(
+    non_empty_str(
         project_obj
             .get("localProjectId")
             .or_else(|| project_obj.get("id")),
-    )
-    .as_deref()
-        == Some(local_project_id)
+    ) == Some(local_project_id)
 }
 
 /// Runs one blocking data-plane call off the async runtime.
@@ -723,7 +710,7 @@ async fn archive_local_project_sessions(
             .get("isArchived")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let has_parent = non_empty_trimmed_str(fields.get("parentSessionId")).is_some();
+        let has_parent = non_empty_str(fields.get("parentSessionId")).is_some();
         if !is_archived && !has_parent {
             roots.push(sid);
         } else {

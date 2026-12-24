@@ -16,12 +16,11 @@ import {
   type SessionId,
 } from '@lody/shared';
 import { Button } from '@lody/ui/button';
-import { Spinner } from '@lody/ui/spinner';
+import { ScrollToLatestButton } from '../shared/scroll-to-latest-button';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
 import {
-  ArrowDown,
   Check,
   CheckCheck,
   CheckCircle2,
@@ -330,18 +329,6 @@ const styles = stylex.create({
   scrollToLatestInner: {
     display: 'flex',
     justifyContent: 'center',
-  },
-  scrollToLatestBtn: {
-    pointerEvents: 'auto',
-    borderRadius: radius.full,
-    boxShadow: shadow.medium,
-  },
-  scrollToLatestDark: {
-    backgroundColor: colors.elevatedBackground,
-  },
-  scrollIcon: {
-    width: 14,
-    height: 14,
   },
   rowMessageWrap: {
     minWidth: 0,
@@ -2202,23 +2189,18 @@ export const BotMessageStream = forwardRef<BotMessageStreamHandle, BotMessageStr
                   <ConversationColumn
                     className={stylex.props(styles.scrollToLatestInner).className}
                   >
-                    <Button
-                      type="button"
-                      variant="secondary"
+                    <ScrollToLatestButton
+                      visible
                       size="small"
-                      xstyle={[
-                        styles.scrollToLatestBtn,
-                        resolvedTheme === 'dark' && styles.scrollToLatestDark,
-                      ]}
+                      isDark={resolvedTheme === 'dark'}
+                      working={isWorking}
+                      ariaLabel={
+                        isWorking
+                          ? t('sessions.scrollToLatestWorking', 'Scroll to latest message (working)')
+                          : t('sessions.scrollToLatest')
+                      }
                       onClick={scrollToBottom}
-                      aria-label={t('sessions.scrollToLatest')}
-                    >
-                      {isWorking ? (
-                        <Spinner size="small" aria-hidden="true" />
-                      ) : (
-                        <ArrowDown {...stylex.props(styles.scrollIcon)} aria-hidden="true" />
-                      )}
-                    </Button>
+                    />
                   </ConversationColumn>
                 </div>
               ) : null}

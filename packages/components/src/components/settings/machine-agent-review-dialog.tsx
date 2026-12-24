@@ -1,12 +1,9 @@
-import { useState } from 'react';
 import * as stylex from '@stylexjs/stylex';
 import { useTranslation } from 'react-i18next';
 import { formatCustomAcpCommandLine, type OwnerAgentConfigView } from '@lody/shared';
 import { Button } from '@lody/ui/button';
-import { Spinner } from '@lody/ui/spinner';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { space, text } from '@lody/ui/tokens/scales.stylex';
-import { machineAgentErrorMessage } from '@/lib/machine-agent-control';
 import { Dialog } from '@/ui/dialog';
 import { FormMessage } from './form-primitives';
 import { labelForAgent } from './provider-row';
@@ -30,8 +27,8 @@ export type MachineAgentReviewDialogProps = {
   onOpenChange: (open: boolean) => void;
   machineName: string;
   view: OwnerAgentConfigView;
-  /** Must reject on failure; the dialog stays open and says why. */
-  onDecide: (decision: 'keep' | 'remove') => Promise<void>;
+  /** Runs in the background; the dialog has already closed. */
+  onDecide: (decision: 'keep' | 'remove') => void;
 };
 
 /**
@@ -46,22 +43,9 @@ export function MachineAgentReviewDialog({
   onDecide,
 }: MachineAgentReviewDialogProps) {
   const { t } = useTranslation();
-  const [pending, setPending] = useState<'keep' | 'remove' | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const decide = async (decision: 'keep' | 'remove') => {
-    setPending(decision);
-    setError(null);
-    try {
-      await onDecide(decision);
-      onOpenChange(false);
-    } catch (failure) {
-      setError(
-        machineAgentErrorMessage(failure, t) ??
-          t('agents.updateConfigError', 'Failed to update configuration')
-      );
-    } finally {
-      setPending(null);
-    }
+  const decide = (decision: 'keep' | 'remove') => {
+    onOpenChange(false);
+    onDecide(decision);
   };
   const overrides = Object.entries(view.runtimeOverrides ?? {});
   const env = Object.entries(view.env);
@@ -132,7 +116,7 @@ export function MachineAgentReviewDialog({
       : []),
   ];
   return (
-    <Dialog.Root open={open} onOpenChange={(next) => (pending ? undefined : onOpenChange(next))}>
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content data-testid="machine-agent-review">
         <Dialog.Title>
           {t('settings.agent.machineOwned.review.title', 'Review {{name}}', { name: view.name })}
@@ -160,14 +144,11 @@ export function MachineAgentReviewDialog({
             )}
           </FormMessage>
         ) : null}
-        {error ? <FormMessage tone="error">{error}</FormMessage> : null}
         <Dialog.Footer>
-          <Button variant="secondary" disabled={!!pending} onClick={() => void decide('remove')}>
-            {pending === 'remove' ? <Spinner size="small" /> : null}
+          <Button variant="secondary" onClick={() => decide('remove')}>
             {t('settings.agent.machineOwned.review.remove', 'Remove')}
           </Button>
-          <Button disabled={!!pending} onClick={() => void decide('keep')}>
-            {pending === 'keep' ? <Spinner size="small" /> : null}
+          <Button onClick={() => decide('keep')}>
             {t('settings.agent.machineOwned.review.keep', 'Keep')}
           </Button>
         </Dialog.Footer>

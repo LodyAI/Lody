@@ -671,6 +671,31 @@ impl ApplicationService for DaemonRuntime {
         }
     }
 
+    fn local_workspaces(&self) -> Option<Arc<dyn lody_ports::LocalWorkspacesPort>> {
+        self.local_workspaces.clone()
+    }
+
+    fn is_workspace_busy(&self, workspace_id: &WorkspaceId) -> bool {
+        self.loro_runner
+            .as_ref()
+            .is_some_and(|runner| runner.is_workspace_busy(workspace_id))
+    }
+
+    fn copy_workspace_files(&self, source: &WorkspaceId, target: &WorkspaceId) -> PortResult<()> {
+        self.deps.diff_store.copy_workspace_diffs(source, target)?;
+        let root = self.attachments.root_dir();
+        let folder = self
+            .local_workspaces
+            .as_ref()
+            .and_then(|port| port.directory(source));
+        let from = folder.as_deref().unwrap_or(&root);
+        crate::workspace_move_files::copy_workspace_files(from, &root, source, target)
+    }
+
+    fn upload_workspace_files(&self, workspace_id: &WorkspaceId) {
+        self.maybe_enable_attachment_backfill(workspace_id);
+    }
+
     fn clock(&self) -> Arc<dyn ClockPort> {
         Arc::clone(&self.deps.clock)
     }
@@ -684,7 +709,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.handle_local_e2ee_pairing(payload)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 
@@ -693,7 +718,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.handle_local_e2ee_reset_identity(payload)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 
@@ -702,7 +727,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.pair_remote_machine_offer(offer_token, json_output)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 
@@ -957,8 +982,9 @@ impl ApplicationService for DaemonRuntime {
 
     fn resolve_session_tool_account_binding(
         &self,
+        workspace_id: &WorkspaceId,
     ) -> PortResult<lody_app::SessionToolAccountBinding> {
-        self.resolve_session_tool_account_binding_sync()
+        self.resolve_session_tool_account_binding_sync(workspace_id)
     }
 
     fn resolve_session_tool_invocation_context(

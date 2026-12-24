@@ -416,15 +416,9 @@ impl DaemonRuntime {
             .ok()
             .flatten();
         let is_roost = meta.as_ref().and_then(|m| m.history_backend.as_deref()) == Some("roost");
-        let entries = if is_roost {
-            data_plane
-                .roost_read_raw_entries(&ws, session_id)
-                .unwrap_or_default()
-        } else {
-            data_plane
-                .read_loro_session_history_entries(&ws, session_id)
-                .unwrap_or_default()
-        };
+        let entries = data_plane
+            .read_history_entries(&ws, session_id, is_roost)
+            .unwrap_or_default();
         let is_remote_target = meta
             .as_ref()
             .is_none_or(|m| m.machine_id != self.deps.machine_id.0);
@@ -757,13 +751,9 @@ impl DaemonRuntime {
                             &p.target_sid,
                             &p.meta_fields,
                         )?;
-                        let entries = if p.is_roost {
-                            data_plane.roost_read_raw_entries(&req.workspace_id, &p.target_sid)
-                        } else {
-                            data_plane
-                                .read_loro_session_history_entries(&req.workspace_id, &p.target_sid)
-                        }
-                        .unwrap_or_default();
+                        let entries = data_plane
+                            .read_history_entries(&req.workspace_id, &p.target_sid, p.is_roost)
+                            .unwrap_or_default();
                         let already_has_turn = entries.iter().any(|e| {
                             e.get("role").and_then(Value::as_str) == Some("user")
                                 && e.get("id").and_then(Value::as_str)

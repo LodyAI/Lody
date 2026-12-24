@@ -28,7 +28,10 @@ import {
   getEffectiveSessionActivitySummary,
   resolveSidebarLogicalParentRowId,
 } from './session-list-rows';
-import { MobileLaterSheet } from '../mobile/mobile-later-sheet';
+import { MobileLaterSheet, MobileSectionNameSheet } from '../mobile/mobile-later-sheet';
+import { resolveSessionPinSectionId } from '@/components/pin-section-menu';
+import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
+import { useOrganization } from '@/hooks/useOrganization';
 import { isDefaultSessionPin } from '@/lib/sidebar-status-group';
 import {
   useCanManageSessionStatus,
@@ -42,6 +45,7 @@ import {
   Clock,
   Ellipsis,
   Focus,
+  FolderInput,
   FileText,
   Folder,
   GitBranch,
@@ -53,6 +57,8 @@ import {
   LockKeyhole,
   Monitor,
   Pencil,
+  Pin,
+  Plus,
   Search,
   Trash2,
   Unlink,
@@ -262,9 +268,10 @@ import {
   type ConversationTabEntry,
   type ViewerTabEntry,
 } from '@/components/mobile/mobile-session-tab-sheet';
-import type {
-  MobileSessionMenuAction,
-  MobileSessionMenuInfoRow,
+import {
+  MobileSessionMenuSheet,
+  type MobileSessionMenuAction,
+  type MobileSessionMenuInfoRow,
 } from '@/components/mobile/mobile-session-menu-sheet';
 import { SessionShareMobileMenu } from '@/components/sharing/session-share-mobile-menu';
 import { MobileFileViewerDrawer } from '@/components/mobile/mobile-file-viewer-drawer';
@@ -272,6 +279,7 @@ import {
   GlassIconButton,
   MobileSessionHeaderBackButton,
 } from '@/components/mobile/glass-icon-button';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 
 import { SessionConversationDiffPanel } from './session-conversation-diff-panel';
@@ -1732,7 +1740,6 @@ const SessionDetail = ({
     [activeSession, resolveSessionSharing, showSessionSharing]
   );
   const [pendingSessionShare, setPendingSessionShare] = useState<PendingSessionShare | null>(null);
-  const [isSharingSession, setIsSharingSession] = useState(false);
 
   useEffect(() => {
     if (!showSessionSharing) setPendingSessionShare(null);
@@ -3800,32 +3807,22 @@ const SessionDetail = ({
     [resolveSessionSharing, showSessionSharing, t]
   );
 
-  const handleConfirmSessionShare = useCallback(async () => {
+  const handleConfirmSessionShare = useCallback(() => {
     const pending = pendingSessionShare;
-    if (!showSessionSharing || !pending || isSharingSession) return;
-    setIsSharingSession(true);
-    try {
-      await shareSessionWithTeam(pending.sharing);
-      await handleCopyUrl(
-        t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link'),
-        t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
-      );
-      setPendingSessionShare(null);
-    } catch (error) {
-      toast.error(t('sessions.sharing.shareFailed', "Couldn't share this conversation"), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setIsSharingSession(false);
-    }
-  }, [
-    handleCopyUrl,
-    isSharingSession,
-    pendingSessionShare,
-    shareSessionWithTeam,
-    showSessionSharing,
-    t,
-  ]);
+    if (!showSessionSharing || !pending) return;
+    setPendingSessionShare(null);
+    void runConfirmedAction(
+      t,
+      async () => {
+        await shareSessionWithTeam(pending.sharing);
+        await handleCopyUrl(
+          t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link'),
+          t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
+        );
+      },
+      { failureTitle: t('sessions.sharing.shareFailed', "Couldn't share this conversation") }
+    );
+  }, [handleCopyUrl, pendingSessionShare, shareSessionWithTeam, showSessionSharing, t]);
 
   const handleCopyText = useCallback(
     (text: string, successMessage?: string) => {
@@ -6022,7 +6019,19 @@ const SessionDetail = ({
 
   const mobileStatusActions = useMobileStatusActions();
   const canManageActiveStatus = useCanManageSessionStatus(activeSession);
+  const workspaceRole = useOrganization().role;
+  const {
+    pinSections: mobilePinSections,
+    canManageSections: canManageMobilePinSections,
+    moveToSection: moveMobileSessionToSection,
+    createSectionAndMove: createMobileSectionAndMove,
+  } = useWorkspacePinSectionActions({
+    enabled: isMobile && Boolean(activeSession && !activeSession.isArchived),
+    workspaceRole,
+  });
   const [mobileLaterSheetOpen, setMobileLaterSheetOpen] = useState(false);
+  const [mobileSectionPickerOpen, setMobileSectionPickerOpen] = useState(false);
+  const [mobileNewSectionOpen, setMobileNewSectionOpen] = useState(false);
 
   // Drafts and pending children can resolve to the parent for display only.
   const canRenameCurrentSession =
@@ -7762,6 +7771,23 @@ const SessionDetail = ({
           });
         }
       }
+      const canMoveMobileToSection = Boolean(
+        activeSession &&
+        !activeSession.isArchived &&
+        !activeSession.parentSessionId &&
+        canManageMobilePinSections &&
+        (canManageActiveStatus ||
+          (activeSession.settledAt == null && activeSession.snoozedUntil == null))
+      );
+      if (canMoveMobileToSection) {
+        mobileMenuActions.push({
+          id: 'move-to-section',
+          icon: <FolderInput {...stylex.props(detailStyles.icon14)} />,
+          label: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+          onClick: () => setMobileSectionPickerOpen(true),
+          separatorBefore: !(activeStatusTier && canManageActiveStatus),
+        });
+      }
       if (canRenameCurrentSession) {
         mobileMenuActions.push({
           id: 'rename',
@@ -8002,6 +8028,68 @@ const SessionDetail = ({
             nowMs={getServerNow()}
             onPick={(until) => mobileStatusActions.snooze(activeSession.id, until)}
           />
+          {!activeSession.isArchived ? (
+            <>
+              <MobileSessionMenuSheet
+                open={mobileSectionPickerOpen}
+                onOpenChange={setMobileSectionPickerOpen}
+                title={t('sidebar.pinSections.moveToSection', 'Move to Section')}
+                infoRows={[]}
+                actions={(() => {
+                  const currentSectionId = resolveSessionPinSectionId(
+                    activeSession,
+                    mobilePinSections
+                  );
+                  return [
+                    {
+                      id: 'section:default',
+                      icon: <Pin {...stylex.props(detailStyles.icon14)} />,
+                      label: t('chat.mobileHome.groupLabels.pinned', 'Pinned'),
+                      disabled: currentSectionId === null,
+                      onClick: () => {
+                        void moveMobileSessionToSection(activeSession.id, null).catch(
+                          mobileStatusActions.report
+                        );
+                      },
+                    },
+                    ...mobilePinSections.map((section) => ({
+                      id: `section:${section.id}`,
+                      icon: <FolderInput {...stylex.props(detailStyles.icon14)} />,
+                      label: section.name,
+                      disabled: currentSectionId === section.id,
+                      onClick: () => {
+                        void moveMobileSessionToSection(activeSession.id, section.id).catch(
+                          mobileStatusActions.report
+                        );
+                      },
+                    })),
+                    ...(canManageMobilePinSections
+                      ? [
+                          {
+                            id: 'section:new',
+                            icon: <Plus {...stylex.props(detailStyles.icon14)} />,
+                            label: t('sidebar.pinSections.newSection', 'New Section…'),
+                            onClick: () => setMobileNewSectionOpen(true),
+                            separatorBefore: true,
+                          },
+                        ]
+                      : []),
+                  ];
+                })()}
+              />
+              <MobileSectionNameSheet
+                open={mobileNewSectionOpen}
+                onOpenChange={setMobileNewSectionOpen}
+                heading={t('sidebar.pinSections.createTitle', 'New Section')}
+                initialName=""
+                onSubmit={(name) => {
+                  void createMobileSectionAndMove(activeSession.id, name).catch(
+                    mobileStatusActions.report
+                  );
+                }}
+              />
+            </>
+          ) : null}
           <SessionShareMobileMenu
             key={`${currentWorkspaceId}:${activeTabSessionId}`}
             workspaceId={currentWorkspaceId}
@@ -8586,13 +8674,10 @@ const SessionDetail = ({
               t('sessions.untitled', 'Untitled session')
             }
             state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-            isSharing={isSharingSession}
             onOpenChange={(open) => {
-              if (!open && !isSharingSession) setPendingSessionShare(null);
+              if (!open) setPendingSessionShare(null);
             }}
-            onConfirm={() => {
-              void handleConfirmSessionShare();
-            }}
+            onConfirm={handleConfirmSessionShare}
           />
           <RenameSessionDialog
             target={renameDialogTarget}
@@ -9417,13 +9502,10 @@ const SessionDetail = ({
             pendingSessionShare?.session.title?.trim() || t('sessions.untitled', 'Untitled session')
           }
           state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-          isSharing={isSharingSession}
           onOpenChange={(open) => {
-            if (!open && !isSharingSession) setPendingSessionShare(null);
+            if (!open) setPendingSessionShare(null);
           }}
-          onConfirm={() => {
-            void handleConfirmSessionShare();
-          }}
+          onConfirm={handleConfirmSessionShare}
         />
         <RenameSessionDialog
           target={renameDialogTarget}

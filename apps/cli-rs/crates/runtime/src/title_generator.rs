@@ -1596,14 +1596,14 @@ mod tests {
     use crate::{DaemonDependencies, SystemClock, SystemIdGenerator};
     use lody_ports::{
         AcpLauncherPort, AcpSessionPort, AdmittedTurnInput, ArtifactRegistryPort, DataPlaneDelta,
-        DataPlanePushSink, DataPlaneSyncResult, EnginePort, EpochKeyMaterial, HistoryPort,
-        HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord,
-        MachineId, ManagedArtifactSource, McpServerMount, PermissionDecision, PortErrorKind,
-        ProjectStorePort, QueuedDraftItem, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
-        SteerVerdict, StorageLeaseMode, TurnDiffSummary, TurnId, UnavailableAutomationSandbox,
-        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
-        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
-        WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+        DataPlanePushSink, DataPlaneSyncResult, EnginePort, HistoryPort, HistoryTurnRecord,
+        InboxStorePort, InstalledArtifact, LocalProjectId, LocalProjectRecord, MachineId,
+        ManagedArtifactSource, McpServerMount, PermissionDecision, PortErrorKind, ProjectStorePort,
+        SessionId, SessionMetaSnapshot, StaticMachineIdentity, SteerVerdict, StorageLeaseMode,
+        TurnDiffSummary, TurnId, UnavailableAutomationSandbox, UnavailableAutomationStore,
+        UnavailableGithubPollerClient, UnavailablePrPollerStore, UnavailablePtyPort,
+        UnavailableScheduleLedger, UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease,
+        WorktreePort,
     };
     use std::path::Path;
 
@@ -1715,25 +1715,11 @@ mod tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -1771,9 +1757,6 @@ mod tests {
 
     struct StubInbox;
     impl InboxStorePort for StubInbox {
-        fn store_name(&self) -> &'static str {
-            "noop"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<lody_ports::AdmissionVerdict> {
             Ok(lody_ports::AdmissionVerdict::Admitted)
         }

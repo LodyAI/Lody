@@ -7,11 +7,11 @@ use lody_app::{MachineId, WorkspaceId};
 use lody_ports::{
     AcpEventSink, AcpLauncherPort, AcpSessionArchiveOutcome, AcpSessionPort, AcpSpawnSpec,
     DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort, DataPlaneSyncResult, EnginePort,
-    EpochKeyMaterial, LoroMetaSessionInfo, MachineSessionLifecycleScan, ManagedArtifactSource,
-    PortError, PortErrorKind, PortResult, QueuedDraftItem, SessionId, SessionMetaSnapshot,
-    StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
-    UnavailableAutomationStore, UnavailablePrPollerStore, UnavailableScheduleLedger,
-    UnavailableScheduleRepo, WorkspaceSecurityMode,
+    LoroMetaSessionInfo, MachineSessionLifecycleScan, ManagedArtifactSource, PortError,
+    PortErrorKind, PortResult, SessionId, SessionMetaSnapshot, StaticMachineIdentity,
+    StorageLeaseMode, UnavailableAutomationSandbox, UnavailableAutomationStore,
+    UnavailablePrPollerStore, UnavailableScheduleLedger, UnavailableScheduleRepo,
+    WorkspaceSecurityMode,
 };
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
@@ -95,21 +95,7 @@ impl EnginePort for StubEngine {
     fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
         Ok(())
     }
-    fn promote_next_queued_draft(
-        &self,
-        _: &WorkspaceId,
-        _: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>> {
-        Ok(None)
-    }
     fn set_message_queue_paused(&self, _: &WorkspaceId, _: &SessionId, _: bool) -> PortResult<()> {
-        Ok(())
-    }
-    fn install_workspace_epoch_keys(
-        &self,
-        _: &WorkspaceId,
-        _: &[EpochKeyMaterial],
-    ) -> PortResult<()> {
         Ok(())
     }
 }
@@ -185,7 +171,7 @@ impl DataPlaneSyncPort for FakeArchiveDataPlane {
         &self,
         ws: &WorkspaceId,
         machine_id: &str,
-    ) -> PortResult<Option<MachineSessionLifecycleScan>> {
+    ) -> PortResult<MachineSessionLifecycleScan> {
         let active = self
             .sessions
             .lock()
@@ -193,10 +179,10 @@ impl DataPlaneSyncPort for FakeArchiveDataPlane {
             .filter(|((w, _), info)| w == &ws.0 && info.machine_id == machine_id)
             .map(|(_, info)| info.clone())
             .collect();
-        Ok(Some(MachineSessionLifecycleScan {
+        Ok(MachineSessionLifecycleScan {
             active,
             tombstoned: Vec::new(),
-        }))
+        })
     }
 }
 

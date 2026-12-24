@@ -7,8 +7,8 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use lody_ports::{
     DiffCaptureScope, DiffDescriptorList, DiffFileEntry, DiffStoreOldSnapshot, DiffStorePort,
-    NonGitCurrentDiffDescriptor, PortError, PortErrorKind, PortResult, SessionId,
-    TurnDiffCompression, TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffSummary,
+    LocalWorkspacesPort, NonGitCurrentDiffDescriptor, PortError, PortErrorKind, PortResult,
+    SessionId, TurnDiffCompression, TurnDiffEventInput, TurnDiffFileDescriptor, TurnDiffSummary,
     TurnFileTexts, TurnId, WorkspaceId,
 };
 use lody_telemetry::ResultObserveExt as _;
@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const TURN_DIFF_APPLICATION_ID: i32 = 0x4c54_4431;
 pub const TURN_DIFF_SCHEMA_VERSION: i32 = 2;
@@ -2157,6 +2157,7 @@ fn collect_candidate_changed_paths(
 
 pub struct LocalTurnDiffStore {
     data_dir: PathBuf,
+    local_workspaces: OnceLock<Arc<dyn LocalWorkspacesPort>>,
     stores: Mutex<HashMap<String, Arc<SqliteTurnDiffStore>>>,
 }
 
@@ -2164,8 +2165,22 @@ impl LocalTurnDiffStore {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
+            local_workspaces: OnceLock::new(),
             stores: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Keeps the changes of folder workspaces in their folders.
+    pub fn set_local_workspaces(&self, workspaces: Arc<dyn LocalWorkspacesPort>) {
+        drop(self.local_workspaces.set(workspaces));
+    }
+
+    fn db_path(&self, workspace_id: &str) -> PathBuf {
+        let folder = self
+            .local_workspaces
+            .get()
+            .and_then(|port| port.directory(&WorkspaceId(workspace_id.to_string())));
+        workspace_diff_db_path(folder.as_deref().unwrap_or(&self.data_dir), workspace_id)
     }
 
     pub(crate) fn get_or_open_workspace_store(
@@ -2175,7 +2190,7 @@ impl LocalTurnDiffStore {
         if let Some(existing) = self.stores.lock().get(workspace_id).cloned() {
             return Ok(existing);
         }
-        let db_path = workspace_diff_db_path(&self.data_dir, workspace_id);
+        let db_path = self.db_path(workspace_id);
         let store = Arc::new(SqliteTurnDiffStore::open(TurnDiffStoreConfig::new(
             db_path,
         ))?);
@@ -2201,7 +2216,7 @@ impl LocalTurnDiffStore {
         &self,
         workspace_id: &str,
     ) -> PortResult<Option<Arc<SqliteTurnDiffStore>>> {
-        let db_path = workspace_diff_db_path(&self.data_dir, workspace_id);
+        let db_path = self.db_path(workspace_id);
         if !db_path
             .try_exists()
             .map_err(|err| PortError::new(PortErrorKind::Unavailable, err.to_string()))?
@@ -2304,7 +2319,7 @@ impl DiffStorePort for LocalTurnDiffStore {
         now_ms: i64,
         max_raw_bytes: usize,
     ) -> PortResult<TurnFileTexts> {
-        if !workspace_diff_db_path(&self.data_dir, &workspace_id.0).exists() {
+        if !self.db_path(&workspace_id.0).exists() {
             return Ok(TurnFileTexts::Unavailable);
         }
         let store = self.get_or_open_workspace_store(&workspace_id.0)?;
@@ -2500,7 +2515,7 @@ impl DiffStorePort for LocalTurnDiffStore {
         turn_id: &TurnId,
         now_ms: i64,
     ) -> PortResult<Option<TurnDiffSummary>> {
-        let db_path = workspace_diff_db_path(&self.data_dir, &workspace_id.0);
+        let db_path = self.db_path(&workspace_id.0);
         if !db_path.exists() {
             return Ok(None);
         }
@@ -2557,6 +2572,31 @@ impl DiffStorePort for LocalTurnDiffStore {
             }
         }
         Ok(None)
+    }
+
+    fn close_workspace(&self, workspace_id: &WorkspaceId) {
+        drop(self.stores.lock().remove(&workspace_id.0));
+    }
+
+    fn copy_workspace_diffs(&self, source: &WorkspaceId, target: &WorkspaceId) -> PortResult<()> {
+        let (from, to) = (self.db_path(&source.0), self.db_path(&target.0));
+        if !from.exists() || to.exists() {
+            return Ok(());
+        }
+        let io_failed = |err: std::io::Error| {
+            PortError::from_source(PortErrorKind::Unavailable, "copy workspace diffs", err)
+        };
+        let partial = to.with_extension("moving");
+        if let Some(dir) = to.parent() {
+            fs::create_dir_all(dir).map_err(io_failed)?;
+        }
+        if partial.exists() {
+            fs::remove_file(&partial).map_err(io_failed)?;
+        }
+        Connection::open(&from)
+            .and_then(|db| db.execute("VACUUM INTO ?1", [partial.to_string_lossy()]))
+            .map_err(map_sql)?;
+        fs::rename(&partial, &to).map_err(io_failed)
     }
 
     fn erase_workspace_diffs(&self, workspace_id: &WorkspaceId) -> PortResult<()> {

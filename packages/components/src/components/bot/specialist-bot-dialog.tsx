@@ -18,7 +18,6 @@ import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { Button } from '@lody/ui/button';
 import { Dialog } from '@lody/ui/dialog';
 import { Input } from '@lody/ui/input';
-import { Spinner } from '@lody/ui/spinner';
 import { colors, shadow } from '@lody/ui/tokens/colors.stylex';
 import { corner, duration, radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { useAtomValue } from 'jotai';
@@ -57,6 +56,7 @@ import { useSessionActions } from '@/hooks/use-session-actions';
 import { useVisibleMachineMetas } from '@/hooks/use-visible-machine-metas';
 import { useWorkspaceCatalog } from '@/hooks/use-workspace-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 import {
   BotAvatarPicker,
@@ -677,7 +677,6 @@ export function SpecialistBotDialog({
   const [mcpServerIds, setMcpServerIds] = useState<McpServerId[]>([]);
   const [skillNames, setSkillNames] = useState<string[]>([]);
   const [customSkillInput, setCustomSkillInput] = useState('');
-  const [saving, setSaving] = useState(false);
   const initializedKeyRef = useRef<string | null>(null);
   const soulLoadGenRef = useRef(0);
   const loadedMemoryIdRef = useRef<string | null>(null);
@@ -997,7 +996,15 @@ export function SpecialistBotDialog({
     setCreateStep(nextStep);
   };
 
-  const handleSubmit = async () => {
+  /** The person may have gone elsewhere while the write ran; only the same page follows it. */
+  const followIfStillHere = (follow: () => void) => {
+    const from = window.location.href;
+    return () => {
+      if (window.location.href === from) follow();
+    };
+  };
+
+  const handleSubmit = () => {
     const cleanName = name.trim();
     if (!cleanName) {
       toast.error(t('bot.specialist.nameRequired', 'Enter a name for this specialist Bot.'));
@@ -1005,12 +1012,101 @@ export function SpecialistBotDialog({
       else setActiveTab('general');
       return;
     }
-    if (!userId || saving) return;
+    if (!userId) return;
+    // Kept across a retry, so it never creates the same memory or chat twice.
+    let finalMemoryBinding = memoryBinding;
 
-    setSaving(true);
-    try {
-      if (mode === 'edit' && editBot) {
-        let finalMemoryBinding = memoryBinding;
+    if (mode === 'edit' && editBot) {
+      onOpenChange(false);
+      void runConfirmedAction(
+        t,
+        async () => {
+          if (!finalMemoryBinding) {
+            if (!runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
+              throw new Error(
+                t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.')
+              );
+            }
+            const createdMemory = await createBotMemoryRepo({
+              runtime,
+              workspaceId,
+              machineId: editBot.machineId,
+              name: cleanName,
+              description: description.trim() || undefined,
+              soul,
+              visibility,
+            });
+            finalMemoryBinding = createdMemory.binding;
+          } else if (
+            soulLoaded &&
+            initialLoadedSoul !== null &&
+            soul !== initialLoadedSoul &&
+            isLodyMemoryBinding(finalMemoryBinding) &&
+            memoryTargetMachineId &&
+            !memoryTargetMachineOffline
+          ) {
+            const writeRes = await writeFile(memoryTargetMachineId, {
+              memoryId: finalMemoryBinding.memoryId,
+              path: MEMORY_SOUL_FILE,
+              content: soul,
+            });
+            if (!writeRes.ok) {
+              throw new Error(
+                writeRes.error || t('bot.memory.soulSaveFailed', 'Could not save SOUL.md.')
+              );
+            }
+          }
+
+          await saveBotProfileAndTitle({
+            bot: editBot,
+            patch: {
+              name: cleanName,
+              description: description.trim() || undefined,
+              avatarUrl: avatarUrl ?? undefined,
+              visibility,
+              memory: finalMemoryBinding,
+              mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
+              skillNames: skillNames.length > 0 ? skillNames : undefined,
+            },
+            upsertBot,
+            updateSessionMetadata,
+          });
+          toast.success(
+            t('bot.specialist.savedToast', 'Specialist Bot “{{name}}” updated', { name: cleanName })
+          );
+        },
+        {
+          pendingTitle: t('common.saving'),
+          failureTitle: t('common.saveNamedFailed', { name: cleanName }),
+        }
+      );
+      return;
+    }
+
+    const candidate =
+      (selectedMachineId && machineCandidates.find((m) => m.id === selectedMachineId)) ||
+      machineCandidates[0];
+    const candidateAgents = candidate ? (agentsByMachine.get(candidate.id) ?? []) : [];
+    const selectedAgent =
+      (selectedAgentId && candidateAgents.find((a) => a.id === selectedAgentId)) ||
+      candidateAgents[0];
+    if (!candidate || !selectedAgent) {
+      toast.error(
+        t(
+          'bot.specialist.noLodyAgent',
+          'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
+        )
+      );
+      return;
+    }
+
+    const botId = createSpecialistBotId(userId, uuid());
+    let created: Awaited<ReturnType<typeof createBotSession>> | undefined;
+    const openCreated = followIfStillHere(() => onCreated?.(botId));
+    onOpenChange(false);
+    void runConfirmedAction(
+      t,
+      async () => {
         if (!finalMemoryBinding) {
           if (!runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
             throw new Error(
@@ -1020,154 +1116,79 @@ export function SpecialistBotDialog({
           const createdMemory = await createBotMemoryRepo({
             runtime,
             workspaceId,
-            machineId: editBot.machineId,
+            machineId: candidate.id,
             name: cleanName,
             description: description.trim() || undefined,
             soul,
             visibility,
           });
           finalMemoryBinding = createdMemory.binding;
-        } else if (
-          soulLoaded &&
-          initialLoadedSoul !== null &&
-          soul !== initialLoadedSoul &&
-          isLodyMemoryBinding(finalMemoryBinding) &&
-          memoryTargetMachineId &&
-          !memoryTargetMachineOffline
-        ) {
-          const writeRes = await writeFile(memoryTargetMachineId, {
-            memoryId: finalMemoryBinding.memoryId,
-            path: MEMORY_SOUL_FILE,
-            content: soul,
-          });
-          if (!writeRes.ok) {
-            throw new Error(
-              writeRes.error || t('bot.memory.soulSaveFailed', 'Could not save SOUL.md.')
-            );
-          }
-          setInitialLoadedSoul(soul);
         }
 
-        await saveBotProfileAndTitle({
-          bot: editBot,
-          patch: {
-            name: cleanName,
-            description: description.trim() || undefined,
-            avatarUrl: avatarUrl ?? undefined,
-            visibility,
-            memory: finalMemoryBinding,
-            mcpServerIds: mcpServerIds.length > 0 ? mcpServerIds : undefined,
-            skillNames: skillNames.length > 0 ? skillNames : undefined,
-          },
-          upsertBot,
-          updateSessionMetadata,
-        });
-        toast.success(
-          t('bot.specialist.savedToast', 'Specialist Bot “{{name}}” updated', { name: cleanName })
-        );
-        onOpenChange(false);
-        return;
-      }
-
-      const candidate =
-        (selectedMachineId && machineCandidates.find((m) => m.id === selectedMachineId)) ||
-        machineCandidates[0];
-      const candidateAgents = candidate ? (agentsByMachine.get(candidate.id) ?? []) : [];
-      const selectedAgent =
-        (selectedAgentId && candidateAgents.find((a) => a.id === selectedAgentId)) ||
-        candidateAgents[0];
-      if (!candidate || !selectedAgent) {
-        toast.error(
-          t(
-            'bot.specialist.noLodyAgent',
-            'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
-          )
-        );
-        return;
-      }
-
-      let finalMemoryBinding = memoryBinding;
-      if (!finalMemoryBinding) {
-        if (!runtime || !workspaceId || runtime.workspaceId !== workspaceId) {
-          throw new Error(t('bot.memory.runtimeUnavailable', 'Workspace runtime is unavailable.'));
-        }
-        const createdMemory = await createBotMemoryRepo({
-          runtime,
-          workspaceId,
+        created ??= await createBotSession(createSession, {
+          userId,
           machineId: candidate.id,
-          name: cleanName,
-          description: description.trim() || undefined,
-          soul,
-          visibility,
+          botId,
+          title: cleanName,
+          agentConfig: selectedAgent,
         });
-        finalMemoryBinding = createdMemory.binding;
+
+        const now = Date.now();
+        await upsertBot({
+          v: 1,
+          id: botId,
+          kind: 'specialist',
+          ownerUserId: userId,
+          visibility,
+          name: cleanName,
+          ...(description.trim() ? { description: description.trim() } : {}),
+          ...(avatarUrl ? { avatarUrl } : {}),
+          activeSessionId: created.sessionId,
+          machineId: candidate.id,
+          agentConfigId: selectedAgent.id,
+          memory: finalMemoryBinding,
+          ...(mcpServerIds.length > 0 ? { mcpServerIds } : {}),
+          ...(skillNames.length > 0 ? { skillNames } : {}),
+          createdAt: now,
+          updatedAt: now,
+          revision: 1,
+        });
+
+        toast.success(
+          t('bot.specialist.createdToast', 'Specialist Bot “{{name}}” created', { name: cleanName })
+        );
+        openCreated();
+      },
+      {
+        pendingTitle: t('common.saving'),
+        failureTitle: t('common.saveNamedFailed', { name: cleanName }),
       }
-
-      const botId = createSpecialistBotId(userId, uuid());
-      const created = await createBotSession(createSession, {
-        userId,
-        machineId: candidate.id,
-        botId,
-        title: cleanName,
-        agentConfig: selectedAgent,
-      });
-
-      const now = Date.now();
-      await upsertBot({
-        v: 1,
-        id: botId,
-        kind: 'specialist',
-        ownerUserId: userId,
-        visibility,
-        name: cleanName,
-        ...(description.trim() ? { description: description.trim() } : {}),
-        ...(avatarUrl ? { avatarUrl } : {}),
-        activeSessionId: created.sessionId,
-        machineId: candidate.id,
-        agentConfigId: selectedAgent.id,
-        memory: finalMemoryBinding,
-        ...(mcpServerIds.length > 0 ? { mcpServerIds } : {}),
-        ...(skillNames.length > 0 ? { skillNames } : {}),
-        createdAt: now,
-        updatedAt: now,
-        revision: 1,
-      });
-
-      toast.success(
-        t('bot.specialist.createdToast', 'Specialist Bot “{{name}}” created', { name: cleanName })
-      );
-      onOpenChange(false);
-      onCreated?.(botId);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
+    );
   };
 
-  const handleArchive = async () => {
-    if (mode !== 'edit' || !editBot || saving) return;
-    setSaving(true);
-    try {
-      await upsertBot({
-        ...editBot,
-        isArchived: true,
-        updatedAt: Date.now(),
-        revision: editBot.revision + 1,
-      });
-      await archiveSession(editBot.activeSessionId).catch(() => {});
-      toast.success(
-        t('bot.specialist.archivedToast', 'Specialist Bot “{{name}}” archived', {
-          name: editBot.name,
-        })
-      );
-      onOpenChange(false);
-      onArchived?.(editBot.id);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
+  const handleArchive = () => {
+    if (mode !== 'edit' || !editBot) return;
+    const leaveArchived = followIfStillHere(() => onArchived?.(editBot.id));
+    onOpenChange(false);
+    void runConfirmedAction(
+      t,
+      async () => {
+        await upsertBot({
+          ...editBot,
+          isArchived: true,
+          updatedAt: Date.now(),
+          revision: editBot.revision + 1,
+        });
+        await archiveSession(editBot.activeSessionId).catch(() => {});
+        toast.success(
+          t('bot.specialist.archivedToast', 'Specialist Bot “{{name}}” archived', {
+            name: editBot.name,
+          })
+        );
+        leaveArchived();
+      },
+      { failureTitle: t('common.removeNamedFailed', { name: editBot.name }) }
+    );
   };
 
   const toolsCount = mcpServerIds.length + skillNames.length;
@@ -1347,7 +1368,6 @@ export function SpecialistBotDialog({
           onChange={setMemoryBinding}
           allowClear
           machineId={preferredBotMachineId}
-          disabled={saving}
           onCreateNew={handleCreateMemory}
         />
       </div>
@@ -1760,8 +1780,7 @@ export function SpecialistBotDialog({
             {mode === 'edit' && editBot ? (
               <button
                 type="button"
-                disabled={saving}
-                onClick={() => void handleArchive()}
+                onClick={handleArchive}
                 data-specialist-archive-btn=""
                 {...stylex.props(styles.archiveBtn)}
               >
@@ -1771,7 +1790,6 @@ export function SpecialistBotDialog({
             ) : mode === 'create' && createStep > 1 ? (
               <Button
                 variant="ghost"
-                disabled={saving}
                 data-specialist-wizard-back=""
                 onClick={() => setCreateStep((prev) => (prev === 3 ? 2 : 1))}
               >
@@ -1781,7 +1799,7 @@ export function SpecialistBotDialog({
             ) : null}
 
             <div {...stylex.props(styles.footerRight)}>
-              <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={saving}>
+              <Button variant="ghost" onClick={() => onOpenChange(false)}>
                 {t('common.cancel', 'Cancel')}
               </Button>
 
@@ -1798,20 +1816,14 @@ export function SpecialistBotDialog({
               ) : (
                 <Button
                   variant="primary"
-                  disabled={saving || (mode === 'create' && machineCandidates.length === 0)}
-                  onClick={() => void handleSubmit()}
+                  disabled={mode === 'create' && machineCandidates.length === 0}
+                  onClick={handleSubmit}
                   data-specialist-submit-btn=""
                 >
-                  {saving ? (
-                    <Spinner size="small" />
-                  ) : mode === 'create' ? (
-                    <Sparkles size={14} aria-hidden="true" />
-                  ) : null}
-                  {saving
-                    ? t('common.saving', 'Saving…')
-                    : mode === 'edit'
-                      ? t('common.save', 'Save')
-                      : t('bot.specialist.createBtn', 'Create Bot')}
+                  {mode === 'create' ? <Sparkles size={14} aria-hidden="true" /> : null}
+                  {mode === 'edit'
+                    ? t('common.save', 'Save')
+                    : t('bot.specialist.createBtn', 'Create Bot')}
                 </Button>
               )}
             </div>

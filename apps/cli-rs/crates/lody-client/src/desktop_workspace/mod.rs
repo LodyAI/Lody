@@ -25,7 +25,10 @@ mod visibility;
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
+use lody_ports::{
+    DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId, is_local_workspace_id,
+    local_identity_user_id,
+};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -273,10 +276,17 @@ impl DesktopWindow {
         ))
     }
 
-    async fn current_user_id(&self) -> Option<String> {
+    /// Who acts in this workspace. Local workspaces belong to this machine's identity, signed in
+    /// or not.
+    async fn acting_user_id(&self, workspace_id: &WorkspaceId) -> Option<String> {
         #[cfg(test)]
         if let Some(hook) = &self.test_access {
             return hook.user_id();
+        }
+        if is_local_workspace_id(&workspace_id.0) {
+            let path = self.runtime.base_data_dir()?.join("local-identity.json");
+            let identity = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+            return local_identity_user_id(&identity).map(ToOwned::to_owned);
         }
         self.runtime.resolved_user_id().await
     }

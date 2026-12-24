@@ -5,9 +5,8 @@ use crate::hub::{LoroEngineHub, map_v2_err, wire_to_value};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use lody_ports::{
-    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation,
-    MachineFlockSessionCommand, PortError, PortErrorKind, PortResult, WorkspaceId,
-    encode_uri_component,
+    LoroMetaSessionInfo, LoroSessionControlSnapshot, LoroSessionDocMutation, PortError,
+    PortErrorKind, PortResult, WorkspaceId, encode_uri_component,
 };
 use loro::awareness::EphemeralStore;
 use loro::{ExportMode, LoroDoc, LoroList, LoroMap, LoroText, LoroValue, ValueOrContainer};
@@ -606,19 +605,18 @@ pub(crate) fn read_loro_session_history_entry(
 
 mod roost;
 pub(crate) use roost::{
-    RoostExportRead, RoostStoredEntry, resolve_roost_active_room, roost_append_raw_entry,
+    RoostExportRead, RoostStoredEntry, roost_append_raw_entry, roost_copy_history,
     roost_export_visible_entries, roost_read_raw_entries, roost_read_raw_entry_records,
     roost_read_stored_entries, roost_replace_raw_entries, roost_upsert_raw_entry,
     roost_upsert_raw_entry_with_seal,
 };
 #[cfg(test)]
 pub(in crate::session_loro) use roost::{
-    canonical_roost_room, legacy_roost_room, roost_append_raw_entry_with_seal,
+    canonical_roost_room, roost_append_raw_entry_with_seal,
     roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
-    roost_test_repair_with_conditional_write_override, roost_test_room_exists,
-    roost_test_seed_legacy_raw_turn, roost_test_turn_next_seq, roost_test_turn_sealed,
-    roost_test_update_entry_with_after_read_hook,
+    roost_test_repair_with_conditional_write_override, roost_test_turn_next_seq,
+    roost_test_turn_sealed, roost_test_update_entry_with_after_read_hook,
 };
 use roost::{
     retry_roost_locked_write, roost_append_raw_entry_locked, roost_find_queued_turn_status,
@@ -2761,15 +2759,6 @@ pub(crate) fn discard_legacy_machine_flock_session_commands(
     }
 
     Ok(discarded_flock_rows)
-}
-
-pub(crate) fn drain_machine_flock_session_commands(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    machine_id: &str,
-) -> PortResult<Vec<MachineFlockSessionCommand>> {
-    discard_legacy_machine_flock_session_commands(hub, workspace_id, machine_id)
-        .map(|_count| Vec::new())
 }
 
 pub(crate) fn encode_session_presence(

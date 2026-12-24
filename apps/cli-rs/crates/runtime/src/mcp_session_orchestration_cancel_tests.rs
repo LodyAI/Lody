@@ -8,9 +8,9 @@ mod cases {
         AdmittedTurnInput, ArtifactRegistryPort, AuthMethodDescriptor, BackendNetworkPolicy,
         BackendPort, BackendProfile, CapabilitySet, ControlPlanePort, DataPlaneDelta,
         DataPlanePushSink, DataPlaneSyncResult, DiffCaptureScope, DiffStorePort, EnginePort,
-        EpochKeyMaterial, HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact,
-        LocalProjectId, LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
-        ManagedArtifactSource, ProfileId, ProjectStorePort, QueuedDraftItem, RemoteMachinePresence,
+        HistoryPort, HistoryTurnRecord, InboxStorePort, InstalledArtifact, LocalProjectId,
+        LocalProjectRecord, MachineAccessCheck, MachineAccessDecision, MachineId,
+        ManagedArtifactSource, ProfileId, ProjectStorePort, RemoteMachinePresence,
         RemoteSyncHandle, SequentialIdGenerator, SessionMetaSnapshot, StaticMachineIdentity,
         StorageLeaseMode, StoredOperationRecord, StreamsSyncToken, SubmissionStage,
         TurnDiffSummary, UnavailableAutomationSandbox, UnavailableAutomationStore,
@@ -45,25 +45,11 @@ mod cases {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }
@@ -436,9 +422,6 @@ mod cases {
     }
 
     impl InboxStorePort for MemoryOpInbox {
-        fn store_name(&self) -> &'static str {
-            "cancel-race-memory-inbox"
-        }
         fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
             Ok(AdmissionVerdict::Admitted)
         }

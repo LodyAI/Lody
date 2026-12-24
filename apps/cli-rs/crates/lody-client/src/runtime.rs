@@ -9,7 +9,7 @@ use crate::auth::LodyAuthTokenProvider;
 use crate::catalog_sync::{CatalogSyncHub, WorkspaceCatalogCoordinator};
 use crate::commands;
 use crate::doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
-use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine, VerifiedNamespaceEncryption};
+use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
 use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
@@ -18,7 +18,7 @@ use crate::port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, WorkspaceRolePolicy,
 };
-use crate::rooms::lody_workspace_routes;
+use crate::rooms::workspace_remote_config;
 use crate::session_sync::{SessionSyncHub, WorkspaceSessionCoordinator};
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile, StreamsSyncUrl};
@@ -28,9 +28,9 @@ use lody_mobile_projection::{
 };
 use lody_ports::{
     ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId,
-    WorkspaceSecurityMode,
+    WorkspaceSecurityMode, is_local_workspace_id,
 };
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, RemoteConfig};
+use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
@@ -1061,6 +1061,9 @@ impl LodyClientRuntime {
     }
 
     fn remote_configured_for(&self, workspace_id: &WorkspaceId) -> bool {
+        if is_local_workspace_id(&workspace_id.0) {
+            return false;
+        }
         let guard = self.state.lock();
         match &*guard {
             RuntimePhase::Running {
@@ -1483,16 +1486,6 @@ impl LodyClientRuntime {
         Ok(ns)
     }
 
-    fn remote_security_config(
-        workspace_id: &WorkspaceId,
-        security_mode: &WorkspaceSecurityMode,
-    ) -> PortResult<(bool, String, Option<String>)> {
-        let verified =
-            VerifiedNamespaceEncryption::from_security_mode(workspace_id, security_mode)?;
-        let (encrypted, bucket, aad_domain) = verified.remote_security_config();
-        Ok((encrypted, bucket.to_string(), aad_domain))
-    }
-
     async fn configure_workspace_remote(
         &self,
         workspace_id: &WorkspaceId,
@@ -1501,8 +1494,6 @@ impl LodyClientRuntime {
         profile: &ServerProfile,
         configured_sync_url: &StreamsSyncUrl,
     ) -> PortResult<bool> {
-        let (encrypted, bucket, aad_domain) =
-            Self::remote_security_config(workspace_id, security_mode)?;
         let host_token = match self
             .host_bridge
             .current_auth_token(&profile.server_id)
@@ -1573,19 +1564,12 @@ impl LodyClientRuntime {
                 (configured_sync_url.as_str().to_string(), None)
             }
         };
-        ns.configure_remote(RemoteConfig {
-            remote_id: DEFAULT_REMOTE_ID.to_string(),
-            base_url: sync_url,
-            encrypted,
-            bucket: Some(bucket),
-            space: None,
-            snapshot_zstd: true,
-            paused: false,
+        ns.configure_remote(workspace_remote_config(
+            workspace_id,
+            security_mode,
+            sync_url,
             auth_token,
-            routes: lody_workspace_routes(&workspace_id.0),
-            shard_urls: None,
-            aad_domain,
-        })
+        )?)
         .await
         .map_err(map_client_err)?;
         Ok(true)
@@ -1677,6 +1661,12 @@ impl LodyClientRuntime {
         )
     }
 
+    /// Whether connecting the workspace again could change anything. A local one never has a remote.
+    fn workspace_settled(&self, workspace_id: &WorkspaceId) -> bool {
+        self.workspace_remote_attached(workspace_id)
+            || (is_local_workspace_id(&workspace_id.0) && self.is_workspace_connected(workspace_id))
+    }
+
     /// True once the workspace is open on this device, with or without a reachable remote.
     pub(crate) fn is_workspace_connected(&self, workspace_id: &WorkspaceId) -> bool {
         matches!(
@@ -1693,11 +1683,11 @@ impl LodyClientRuntime {
         workspace_id: &WorkspaceId,
         known_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<()> {
-        if self.workspace_remote_attached(workspace_id) {
+        if self.workspace_settled(workspace_id) {
             return Ok(());
         }
         let _connecting = self.connecting.lock().await;
-        if self.workspace_remote_attached(workspace_id) {
+        if self.workspace_settled(workspace_id) {
             return Ok(());
         }
         if known_mode.is_none() {
@@ -1719,7 +1709,11 @@ impl LodyClientRuntime {
         }
         let security_mode = self.enforce_workspace_gate(workspace_id).await?;
         let ns = self.open_namespace(workspace_id).await?;
-        let remote_target = self.state.lock().remote_target();
+        let local = is_local_workspace_id(&workspace_id.0);
+        // Signing in must not give a local workspace a remote.
+        let remote_target = (!local)
+            .then(|| self.state.lock().remote_target())
+            .flatten();
         let mut remote_ready = false;
         if let Some((ref profile, ref sync_url)) = remote_target {
             remote_ready = self
@@ -1750,7 +1744,7 @@ impl LodyClientRuntime {
         let remote_configured = remote_state == WorkspaceRemoteState::Attached;
         self.doc_bridge.set_workspace_remote_degraded(
             workspace_id,
-            remote_state == WorkspaceRemoteState::Degraded,
+            local || remote_state == WorkspaceRemoteState::Degraded,
         );
         let ns = if remote_state != WorkspaceRemoteState::OfflineLocalOnly {
             self.open_namespace(workspace_id).await?
@@ -2365,35 +2359,33 @@ mod tests {
         }
     }
 
+    /// Domain assumption: encrypted content only ever goes to the encrypted bucket, and a workspace
+    /// whose mode is not known yet does not sync.
     #[test]
-    fn remote_security_config_selects_e2ee_bucket_and_fails_closed_on_unknown() {
+    fn the_workspace_mode_decides_the_bucket() {
         let ws = WorkspaceId("ws-bucket-check".to_string());
         let genesis = "ab".repeat(32);
+        let config = |mode| {
+            crate::rooms::workspace_remote_config(&ws, &mode, "https://streams.test".into(), None)
+        };
 
-        let (plain_enc, plain_bucket, plain_aad) =
-            LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Plaintext)
-                .expect("plaintext config");
-        assert!(!plain_enc);
-        assert_eq!(plain_bucket, "lody");
-        assert_eq!(plain_aad, None);
-
-        let (e2ee_enc, e2ee_bucket, e2ee_aad) = LodyClientRuntime::remote_security_config(
-            &ws,
-            &WorkspaceSecurityMode::Encrypted {
-                genesis_hash: genesis.clone(),
-            },
-        )
-        .expect("encrypted config");
-        assert!(e2ee_enc);
-        assert_eq!(e2ee_bucket, "lody-ec");
+        let plain = config(WorkspaceSecurityMode::Plaintext).expect("plaintext");
+        assert!(!plain.encrypted);
         assert_eq!(
-            e2ee_aad.as_deref(),
-            Some(format!("lody-e2ee:{genesis}")).as_deref()
+            (plain.bucket.as_deref(), plain.aad_domain),
+            (Some("lody"), None)
         );
 
-        let err = LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Unknown)
-            .expect_err("unknown security mode must fail closed");
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        let encrypted = config(WorkspaceSecurityMode::Encrypted {
+            genesis_hash: genesis.clone(),
+        })
+        .expect("encrypted");
+        assert!(encrypted.encrypted);
+        assert_eq!(encrypted.bucket.as_deref(), Some("lody-ec"));
+        assert_eq!(encrypted.aad_domain, Some(format!("lody-e2ee:{genesis}")));
+
+        let unknown = config(WorkspaceSecurityMode::Unknown).expect_err("unknown mode");
+        assert_eq!(unknown.kind, PortErrorKind::Forbidden);
     }
 
     #[test]

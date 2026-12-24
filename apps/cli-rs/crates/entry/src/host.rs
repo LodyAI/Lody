@@ -149,27 +149,6 @@ impl<R, E> DaemonHost<R, E> {
     pub fn into_parts(self) -> (String, R, Arc<dyn ApplicationService>, E) {
         (self.machine_id, self.runtime, self.service, self.extra)
     }
-
-    /// Dispatches a canonical `machine/*` or `session/*` RPC against this host.
-    pub async fn dispatch_machine_rpc(
-        &self,
-        caller: VerifiedPrincipal,
-        workspace_id: WorkspaceId,
-        method: &str,
-        session_id_hint: Option<&str>,
-        params: &Value,
-    ) -> PortResult<Value> {
-        dispatch_machine_rpc_value(
-            Arc::clone(&self.service),
-            &self.machine_id,
-            caller,
-            workspace_id,
-            method,
-            session_id_hint,
-            params,
-        )
-        .await
-    }
 }
 
 /// Resolves [`HostEnv`], falls back cleanly to a synthetic directory-scoped env when unset,
@@ -398,6 +377,8 @@ macro_rules! open_standard_daemon_host {
                 )?,
             };
             engine_hub.set_clock(::std::sync::Arc::clone(&ctx.clock));
+            diff_store.set_local_workspaces(::std::sync::Arc::clone(&engine_hub)
+                as ::std::sync::Arc<dyn lody_ports::LocalWorkspacesPort>);
             {
                 let base_env = (ctx.agent_env_builder)(::std::path::Path::new(""));
                 lody_agent::login_shell_env::warmup_login_shell_env(
@@ -496,6 +477,8 @@ macro_rules! open_standard_daemon_host {
             .with_data_dir(ctx.effective_data_dir)
             .with_data_plane(::std::sync::Arc::clone(&engine_hub)
                 as ::std::sync::Arc<dyn lody_ports::DataPlaneSyncPort>)
+            .with_local_workspaces(::std::sync::Arc::clone(&engine_hub)
+                as ::std::sync::Arc<dyn lody_ports::LocalWorkspacesPort>)
             .with_sorbet_control(sorbet_control)
             .with_e2ee_remote_control($e2ee_remote_control_enabled);
 

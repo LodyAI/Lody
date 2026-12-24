@@ -6711,6 +6711,7 @@ const SESSION_COLLABORATION_GUIDANCE = [
   'During a turn started by another Session, do not send a new chat back to that sender. REVERSE_CHAT_FORBIDDEN is not retryable; finish with your result instead.',
   `The causal delegation chain is limited to ${LODY_MAX_CHAIN_DEPTH} hops. If CHAIN_DEPTH_EXCEEDED is returned, stop delegating and report the remaining work to the user; do not retry or create another session to evade the limit.`,
   'Use standalone=true when spawning an independent conversation whose completion receipt you do not need.',
+  'Do not automatically settle completed sub-conversations; call lody_session_manage(action="settle") only when the user explicitly asks.',
 ].join(' ');
 
 const SESSION_CHAT_EFFECTS_GUIDANCE = [
@@ -8214,9 +8215,10 @@ export function buildSessionToolServer(
   });
 
   const settleAction = defineToolAction({
-    summary: 'Mark one or more completed conversations as settled (moves them out of Focus).',
+    summary:
+      'Mark one or more conversations as settled (moves them out of Focus) only when the user explicitly asks.',
     description:
-      'Mark a conversation (or 1-20 unique conversations via sessionIds) as settled in the Status view, moving finished sub-conversations out of Focus without archiving or deleting them. Omit both sessionId and sessionIds to settle the calling conversation; if a targeted conversation has an active turn on this machine, settledAt is also stamped after that turn completes. Sending a new message later automatically returns a settled conversation to Focus.',
+      'Use only when the user explicitly asks to settle conversations; do not automatically settle completed sub-conversations on your own. Marks one conversation (or 1-20 unique conversations via sessionIds) as settled in the Status view, moving them out of Focus without archiving or deleting them. Omit both sessionId and sessionIds to settle the calling conversation; if a targeted conversation has an active turn on this machine, settledAt is also stamped after that turn completes. Sending a new message later automatically returns a settled conversation to Focus.',
     inputSchema: SessionSettleToolInputSchema,
     run: async (args: SessionSettleToolInput) => {
       try {
@@ -8351,10 +8353,10 @@ export function buildSessionToolServer(
     SESSION_MANAGE_TOOL_NAME,
     {
       summary:
-        'Manage Sessions: rename, archive, settle, change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.',
+        'Manage Sessions: rename, archive, settle (only on explicit user request), change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.',
       title: 'Manage Lody sessions',
       description:
-        'Actions: rename (one Session or a batch), archive (one or a batch), settle (mark one or a batch settled to move completed sub-conversations out of Focus), set_parent (attach under a parent conversation or pass null to detach as standalone), share (a user-approved static share link), and pr_link, pr_unlink and pr_list, which link, unlink or list the pull requests (PRs, merge requests) of the calling Session only.',
+        'Actions: rename (one Session or a batch), archive (one or a batch), settle (mark one or a batch settled to move them out of Focus — only when the user explicitly asks, never automatically after sub-conversations finish), set_parent (attach under a parent conversation or pass null to detach as standalone), share (a user-approved static share link), and pr_link, pr_unlink and pr_list, which link, unlink or list the pull requests (PRs, merge requests) of the calling Session only.',
       inputSchema: actionToolInputSchema(sessionManageActions, ['archive']),
       actions: sessionManageActions,
       // Sharing needs this request's abort signal and the CLI account, as before.

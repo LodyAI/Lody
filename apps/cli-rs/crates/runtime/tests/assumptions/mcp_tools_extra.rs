@@ -119,9 +119,6 @@ impl ExtraOpInbox {
     }
 }
 impl InboxStorePort for ExtraOpInbox {
-    fn store_name(&self) -> &'static str {
-        self.inner.store_name()
-    }
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         self.inner.admit_turn(input)
     }

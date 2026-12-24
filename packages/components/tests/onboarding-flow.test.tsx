@@ -219,32 +219,46 @@ describe('desktop onboarding flow', () => {
   });
 
   it('derives steps and repairs stale phases from platform capabilities', () => {
-    expect(getDesktopOnboardingSteps({ cloudAccount: false, multiWorkspace: false })).toEqual([
-      'ceremony',
-      'providers',
-      'projects',
-      'firstTask',
-    ]);
-    expect(getDesktopOnboardingSteps({ cloudAccount: true, multiWorkspace: true })).toEqual([
-      'ceremony',
-      'login',
-      'workspace',
-      'providers',
-      'projects',
-      'firstTask',
-    ]);
+    expect(
+      getDesktopOnboardingSteps({
+        cloudAccount: false,
+        multiWorkspace: false,
+        localWorkspaces: false,
+      })
+    ).toEqual(['ceremony', 'providers', 'projects', 'firstTask']);
+    expect(
+      getDesktopOnboardingSteps({
+        cloudAccount: true,
+        multiWorkspace: true,
+        localWorkspaces: false,
+      })
+    ).toEqual(['ceremony', 'login', 'workspace', 'providers', 'projects', 'firstTask']);
     expect(
       resolveDesktopOnboardingPhase('login', {
         cloudAccount: false,
         multiWorkspace: false,
+        localWorkspaces: false,
         hasAgent: false,
         hasProject: false,
       })
     ).toBe('providers');
+    // Without an account, a desktop with local workspaces still offers signing in.
+    const local = { cloudAccount: false, multiWorkspace: false, localWorkspaces: true };
+    expect(getDesktopOnboardingSteps(local)).toEqual([
+      'ceremony',
+      'login',
+      'providers',
+      'projects',
+      'firstTask',
+    ]);
+    expect(
+      resolveDesktopOnboardingPhase('login', { ...local, hasAgent: false, hasProject: false })
+    ).toBe('login');
     expect(
       resolveDesktopOnboardingPhase('firstTask', {
         cloudAccount: false,
         multiWorkspace: false,
+        localWorkspaces: false,
         hasAgent: true,
         hasProject: false,
       })

@@ -256,3 +256,24 @@ it('shows only the concise blocker while seat admission is blocked, and restores
   expect(container.textContent).toContain('added to your next renewal');
   expect(container.textContent).not.toContain('Sending an invitation is free');
 });
+
+it('opens a failed invitation again with the address and role that were sent', async () => {
+  const sent: string[][] = [];
+  await act(async () =>
+    root.render(
+      createElement(InviteMemberDialog, {
+        open: true,
+        onOpenChange: () => {},
+        workspaceName: 'Example',
+        initial: { email: 'teammate@example.test', role: 'admin' },
+        onInvite: (email, role) => void sent.push([email, role]),
+        seatPreview: { status: 'not_billed', reason: 'free' },
+      })
+    )
+  );
+  const invite = [...document.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Invite'
+  )!;
+  await act(async () => invite.click());
+  expect(sent).toEqual([['teammate@example.test', 'admin']]);
+});

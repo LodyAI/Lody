@@ -22,6 +22,7 @@ import {
 } from '@/hooks/use-workspace-feature';
 import { resolveLinkedWorkspaceGitHubRepo } from '@/lib/session-repo';
 import { useIosSimulatorPreviewRequest } from './ios-simulator/use-ios-simulator-preview-request';
+import { useAutoDeliveryDisplay } from './use-auto-delivery-display';
 import { useLocalSessionContinuation } from './use-local-session-continuation';
 import { sessionContinuationTarget } from './session-continuation-target';
 import { SessionContinuationNote } from './session-continuation-note';
@@ -31,6 +32,7 @@ import {
 } from './session-continuation-tweaks';
 import {
   AutoDeliveryDialog,
+  DEFAULT_AUTO_DELIVER_OPTIONS,
   formatAutoDeliveryDisabledReason,
   SessionAutoDeliveryNote,
 } from './session-auto-delivery';
@@ -141,7 +143,15 @@ import {
   resolveSessionStatusGroup,
 } from '@/lib/sidebar-status-group';
 import { useStatusViewWritable } from '@/hooks/use-status-view-writable';
+import { useWorkspacePinSectionActions } from '@/hooks/use-pin-section-actions';
 import { useOrganization } from '@/hooks/useOrganization';
+import {
+  PinSectionNameDialog,
+  SessionHeaderPinSectionSubmenu,
+  resolveSessionPinSectionId,
+  type PinSectionNameDialogTarget,
+  type SidebarPinSectionMenu,
+} from '@/components/pin-section-menu';
 import { CustomSnoozeDialog, type CustomSnoozeDialogTarget } from '../sidebar-status-snooze-dialog';
 import { useRouter } from '@tanstack/react-router';
 import { Spinner } from '@lody/ui/spinner';
@@ -1713,6 +1723,8 @@ export function SessionHeaderMenu({
   onDelete,
   pinned = false,
   onTogglePin,
+  pinSectionMenu,
+  pinSectionTargetId,
   onMarkUnread,
   readOnly = false,
   compact = false,
@@ -1762,6 +1774,8 @@ export function SessionHeaderMenu({
   onDelete?: () => void | Promise<void>;
   pinned?: boolean;
   onTogglePin?: () => void | Promise<void>;
+  pinSectionMenu?: SidebarPinSectionMenu;
+  pinSectionTargetId?: string;
   onMarkUnread?: () => void | Promise<void>;
   readOnly?: boolean;
   compact?: boolean;
@@ -1851,6 +1865,7 @@ export function SessionHeaderMenu({
       (statusGroup !== 'settled' && onSettle) ||
       (statusGroup !== 'focus' && onMoveToFocus)
     );
+  const canMoveToSection = Boolean(pinSectionMenu) && !isArchived;
 
   const openedBySession = openedByRelations?.openedBy ?? null;
   const openedSessions = openedByRelations?.opened ?? [];
@@ -2042,6 +2057,15 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
+          {canMoveToSection && pinSectionMenu ? (
+            <SessionHeaderPinSectionSubmenu
+              itemId={pinSectionTargetId ?? session.id}
+              menu={pinSectionMenu}
+              currentSectionId={pinSectionMenu.currentSectionId}
+              xstyle={styles.headerMenuItem}
+            />
+          ) : null}
+
           {onMarkUnread ? (
             <Menu.Item
               xstyle={styles.headerMenuItem}
@@ -2212,7 +2236,7 @@ export function SessionHeaderMenu({
             </Menu.Item>
           ) : null}
 
-          {!readOnly || onTogglePin || onMarkUnread || openedByRelationRows ? (
+          {!readOnly || onTogglePin || canMoveToSection || onMarkUnread || openedByRelationRows ? (
             <Menu.Separator />
           ) : null}
 
@@ -3065,11 +3089,19 @@ export const SessionChatInterface = memo(
         requesterUserId: currentUser?.id,
         hasAutomationProofIssuer: !!getAutomationProofIssuer(),
       }),
-      isVisible
+      isVisible,
+      session.title
     );
     const continuationNow = useStableNow(10_000).getTime();
     const [autoDeliveryDialogOpen, setAutoDeliveryDialogOpen] = useState(false);
     const autoDeliveryStatus = session.autoDelivery ?? null;
+    const autoDeliveryDisplay = useAutoDeliveryDisplay({
+      sessionId: session.id,
+      status: autoDeliveryStatus,
+      enabled: continuation.value?.autoDeliver === true,
+      setAutoDeliver: continuation.setAutoDeliver,
+    });
+    const setAutoDeliver = autoDeliveryDisplay.setAutoDeliver;
     const autoDeliveryActiveKey =
       autoDeliveryStatus === null
         ? 'none'
@@ -3760,6 +3792,52 @@ export const SessionChatInterface = memo(
     } = useSessionActions();
     const workspaceRole = useOrganization().role;
     const statusViewWritable = useStatusViewWritable(workspaceRole);
+    const sectionTargetSession = workspaceSession ?? session;
+    const canMoveToSection = Boolean(
+      runtime &&
+      !sectionTargetSession.isArchived &&
+      !sectionTargetSession.parentSessionId &&
+      statusViewWritable &&
+      ((toolbar?.actions ? toolbar.actions.sharing : sharing)?.access !== 'read' ||
+        (sectionTargetSession.snoozedUntil == null && sectionTargetSession.settledAt == null))
+    );
+    const {
+      pinSections: headerPinSections,
+      canManageSections: canManageHeaderPinSections,
+      moveToSection: moveHeaderSessionToSection,
+      createSectionAndMove: createHeaderSectionAndMove,
+    } = useWorkspacePinSectionActions({ enabled: canMoveToSection, workspaceRole });
+    const [createPinSectionTarget, setCreatePinSectionTarget] =
+      useState<PinSectionNameDialogTarget | null>(null);
+    const headerPinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+      if (!canMoveToSection) return undefined;
+      return {
+        sections: [
+          { id: null, name: t('sidebar.pinned', 'Pinned') },
+          ...headerPinSections.map((section) => ({ id: section.id, name: section.name })),
+        ],
+        currentSectionId: resolveSessionPinSectionId(sectionTargetSession, headerPinSections),
+        onMove: (itemId, sectionId) => {
+          void moveHeaderSessionToSection(itemId as SessionId, sectionId).catch(
+            reportStatusActionError
+          );
+        },
+        onCreate: canManageHeaderPinSections
+          ? (itemId) => setCreatePinSectionTarget({ kind: 'create', moveItemId: itemId })
+          : undefined,
+        labels: {
+          moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+          newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+        },
+      };
+    }, [
+      canManageHeaderPinSections,
+      canMoveToSection,
+      headerPinSections,
+      moveHeaderSessionToSection,
+      sectionTargetSession,
+      t,
+    ]);
     const openParentPickerForSlash = useOpenParentConversationPicker();
     const slashExportReason = useWorkspaceFeatureReason('export');
     const slashSharingReason = useWorkspaceFeatureReason('sharing');
@@ -7280,7 +7358,6 @@ export const SessionChatInterface = memo(
       if (autoDeliveryActionState.active) {
         return {
           active: true,
-          busy: continuation.busy,
           onOpen: () => setAutoDeliveryDialogOpen(true),
         };
       }
@@ -7288,15 +7365,9 @@ export const SessionChatInterface = memo(
         active: false,
         hasOpenPr: autoDeliveryOpenPullRequests.length > 0,
         provider: autoDeliveryProvider,
-        busy: continuation.busy,
         onOpen: () => setAutoDeliveryDialogOpen(true),
       };
-    }, [
-      autoDeliveryActionState,
-      autoDeliveryOpenPullRequests.length,
-      autoDeliveryProvider,
-      continuation.busy,
-    ]);
+    }, [autoDeliveryActionState, autoDeliveryOpenPullRequests.length, autoDeliveryProvider]);
 
     // Bridge the "Resolve conflicts" action to the PR tab (a separate subtree).
     // It is offerable exactly when the info bar would show it, so both buttons
@@ -8500,20 +8571,16 @@ export const SessionChatInterface = memo(
 
       const autoDelivery =
         autoDeliveryActionState && !readOnlySession
-          ? !autoDeliveryActionState.available || continuation.busy
+          ? !autoDeliveryActionState.available
             ? {
                 status: 'disabled' as const,
                 enabled: autoDeliveryActionState.active,
-                reason: !autoDeliveryActionState.available
-                  ? formatAutoDeliveryDisabledReason(autoDeliveryActionState.disabledReason, t)
-                  : undefined,
+                reason: formatAutoDeliveryDisabledReason(autoDeliveryActionState.disabledReason, t),
               }
             : autoDeliveryActionState.active
               ? {
                   status: 'on' as const,
-                  onDisable: () => {
-                    void continuation.setAutoDeliver(false);
-                  },
+                  onDisable: () => setAutoDeliver(false),
                 }
               : {
                   status: 'off' as const,
@@ -8554,7 +8621,7 @@ export const SessionChatInterface = memo(
       const automation =
         !readOnlySession && continuation.value
           ? {
-              disabled: continuation.busy || continuation.settingsUnavailable,
+              disabled: continuation.settingsUnavailable,
               items: SESSION_CONTINUATION_TWEAK_ROWS.flatMap((row) => {
                 if (row.key === 'autoDeliver') return [];
                 const tweakKey = row.key;
@@ -8820,8 +8887,14 @@ export const SessionChatInterface = memo(
           continuation.value ? (
             <SessionContinuationTweaks
               value={continuation.value}
-              onChange={continuation.setTweak}
-              disabled={continuation.busy || continuation.settingsUnavailable}
+              onChange={(name, checked) => {
+                if (name === 'autoDeliver') {
+                  setAutoDeliver(checked ? DEFAULT_AUTO_DELIVER_OPTIONS : false);
+                } else {
+                  void continuation.setTweak(name, checked);
+                }
+              }}
+              disabled={continuation.settingsUnavailable}
               unavailable={continuation.settingsUnavailable}
               capabilities={{
                 recoverCapacity: {
@@ -8836,7 +8909,7 @@ export const SessionChatInterface = memo(
                 },
               }}
               autoDeliverOptions={continuation.autoDeliverOptions}
-              onAutoDeliverOptionsChange={continuation.setAutoDeliver}
+              onAutoDeliverOptionsChange={setAutoDeliver}
             />
           ) : undefined
         }
@@ -8865,6 +8938,8 @@ export const SessionChatInterface = memo(
         onSnooze={sessionStatusHandlers?.onSnooze}
         onSettle={sessionStatusHandlers?.onSettle}
         onMoveToFocus={sessionStatusHandlers?.onMoveToFocus}
+        pinSectionMenu={headerPinSectionMenu}
+        pinSectionTargetId={sectionTargetSession.id}
         owner={ownerMenuState}
         openedByRelations={openedByRelations}
         onArchive={headerArchiveAction}
@@ -8984,10 +9059,9 @@ export const SessionChatInterface = memo(
               provider={autoDeliveryProvider}
               initialOptions={continuation.autoDeliverOptions}
               openPullRequests={autoDeliveryOpenPullRequests}
-              busy={continuation.busy}
               onOpenChange={setAutoDeliveryDialogOpen}
-              onSave={(options) => continuation.setAutoDeliver(options)}
-              onTurnOff={() => continuation.setAutoDeliver(false)}
+              onSave={setAutoDeliver}
+              onTurnOff={() => setAutoDeliver(false)}
             />
           ) : (
             <AutoDeliveryDialog
@@ -9012,9 +9086,8 @@ export const SessionChatInterface = memo(
                       }
                     : { kind: 'no-pr-no-changes' }
               }
-              busy={continuation.busy}
               onOpenChange={setAutoDeliveryDialogOpen}
-              onStart={(options) => continuation.setAutoDeliver(options)}
+              onStart={setAutoDeliver}
             />
           )}
           {toolbar?.container &&
@@ -9178,40 +9251,33 @@ export const SessionChatInterface = memo(
                                           unsentFirstMessage ? undefined : (
                                             <>
                                               {pendingMessages.trailingContent}
-                                              {autoDeliveryStatus ||
+                                              {autoDeliveryDisplay.status ||
                                               continuation.views.length > 0 ? (
                                                 // The stream's trailing row is full-bleed, so the
                                                 // automation notes mount one shared conversation column.
                                                 <ConversationColumn
                                                   {...stylex.props(styles.continuationNotesColumn)}
                                                 >
-                                                  {autoDeliveryStatus ? (
+                                                  {autoDeliveryDisplay.status ? (
                                                     <SessionAutoDeliveryNote
-                                                      status={autoDeliveryStatus}
+                                                      status={autoDeliveryDisplay.status}
+                                                      starting={autoDeliveryDisplay.starting}
                                                       now={continuationNow}
                                                       compact={isMobile}
-                                                      busy={continuation.busy}
                                                       options={continuation.autoDeliverOptions}
                                                       onOptionsChange={
                                                         continuation.supported
-                                                          ? (next) =>
-                                                              void continuation.setAutoDeliver(next)
+                                                          ? setAutoDeliver
                                                           : undefined
                                                       }
                                                       onTurnOff={
                                                         continuation.supported
-                                                          ? () =>
-                                                              void continuation.setAutoDeliver(
-                                                                false
-                                                              )
+                                                          ? () => setAutoDeliver(false)
                                                           : undefined
                                                       }
                                                       onDismiss={
                                                         continuation.supported
-                                                          ? () =>
-                                                              void continuation.setAutoDeliver(
-                                                                false
-                                                              )
+                                                          ? () => setAutoDeliver(false)
                                                           : undefined
                                                       }
                                                       onResume={() => {
@@ -9598,10 +9664,8 @@ export const SessionChatInterface = memo(
                           disabledReason={scheduledMessageDisabledReason}
                           onClose={() => setScheduledMessageEdit(null)}
                           onCancel={async () => {
-                            if (await cancelScheduledMessage(scheduledMessageEdit.item))
-                              setScheduledMessageEdit(null);
+                            await cancelScheduledMessage(scheduledMessageEdit.item);
                           }}
-                          onSaved={() => setScheduledMessageEdit(null)}
                         />
                       ) : null}
                       <MessageSelectionToolbar selection={shareSelection} />
@@ -9770,6 +9834,18 @@ export const SessionChatInterface = memo(
                 onConfirm={(_sessionId, snoozedUntil) =>
                   void sessionStatusHandlers.onSnooze(snoozedUntil)
                 }
+              />
+            ) : null}
+            {createPinSectionTarget?.kind === 'create' &&
+            createPinSectionTarget.moveItemId === sectionTargetSession.id ? (
+              <PinSectionNameDialog
+                target={createPinSectionTarget}
+                onClose={() => setCreatePinSectionTarget(null)}
+                onSubmit={async (name) => {
+                  const moveItemId = createPinSectionTarget.moveItemId;
+                  if (!moveItemId) return;
+                  await createHeaderSectionAndMove(moveItemId as SessionId, name);
+                }}
               />
             ) : null}
             {publicShareWorkspaceId && publicShareSessionId === session.id && (

@@ -7,7 +7,7 @@ pub(crate) const TRANSIENT_ROOST_ROOM_RETAIN_MS: u64 = 300_000;
 
 fn is_cloud_workspace(workspace_id: &WorkspaceId) -> bool {
     let ws = workspace_id.0.trim();
-    !ws.is_empty() && ws != "local" && !ws.starts_with("lw_")
+    !ws.is_empty() && !lody_ports::names_local_workspace(ws)
 }
 
 fn should_skip_for_target(

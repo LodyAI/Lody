@@ -17,7 +17,6 @@ import {
 } from 'lucide-react';
 import { cn } from '@lody/views/lib/cn';
 import * as stylex from '@stylexjs/stylex';
-import { Spinner } from '@lody/ui/spinner';
 import { useTranslation } from 'react-i18next';
 import {
   shouldShowPrivateSharingStatus,
@@ -887,7 +886,6 @@ function ShareConfirmationDialog({
   title,
   description,
   actionLabel,
-  isSharing,
   onOpenChange,
   onConfirm,
 }: {
@@ -895,7 +893,6 @@ function ShareConfirmationDialog({
   title: string;
   description: string;
   actionLabel: string;
-  isSharing: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
@@ -909,18 +906,8 @@ function ShareConfirmationDialog({
           <AlertDialog.Description>{description}</AlertDialog.Description>
         </AlertDialog.Header>
         <AlertDialog.Footer>
-          <AlertDialog.Cancel disabled={isSharing}>
-            {t('common.cancel', 'Cancel')}
-          </AlertDialog.Cancel>
-          <Button
-            disabled={isSharing}
-            onClick={() => {
-              onConfirm();
-            }}
-          >
-            {isSharing ? <Spinner className={stylex.props(themeStyles.glyph).className} /> : null}
-            {actionLabel}
-          </Button>
+          <AlertDialog.Cancel>{t('common.cancel', 'Cancel')}</AlertDialog.Cancel>
+          <Button onClick={onConfirm}>{actionLabel}</Button>
         </AlertDialog.Footer>
       </AlertDialog.Content>
     </AlertDialog.Root>
@@ -931,14 +918,12 @@ export function SessionShareDialog({
   open,
   sessionTitle,
   state,
-  isSharing,
   onOpenChange,
   onConfirm,
 }: {
   open: boolean;
   sessionTitle: string;
   state: SessionSharingState | null;
-  isSharing: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
@@ -953,7 +938,6 @@ export function SessionShareDialog({
       })}
       description={getSessionShareDialogDescription(t, state)}
       actionLabel={t('sessions.sharing.shareAndCopy', 'Share and copy link')}
-      isSharing={isSharing}
       onOpenChange={onOpenChange}
       onConfirm={onConfirm}
     />
@@ -985,13 +969,11 @@ function getProjectShareDialogDescription(
 export function ProjectShareDialog({
   open,
   state,
-  isSharing,
   onOpenChange,
   onConfirm,
 }: {
   open: boolean;
   state: SessionSharingState | null;
-  isSharing: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
@@ -1008,7 +990,6 @@ export function ProjectShareDialog({
       })}
       description={getProjectShareDialogDescription(t, state)}
       actionLabel={t('workspace.projects.shareProjectAction', 'Share project')}
-      isSharing={isSharing}
       onOpenChange={onOpenChange}
       onConfirm={onConfirm}
     />
@@ -1023,10 +1004,5 @@ const themeStyles = stylex.create({
     WebkitBoxOrient: 'vertical',
     overflow: 'hidden',
     overflowWrap: 'break-word',
-  },
-  glyph: {
-    marginRight: 'calc(var(--spacing) * 1.5)',
-    height: 'calc(var(--spacing) * 4)',
-    width: 'calc(var(--spacing) * 4)',
   },
 });

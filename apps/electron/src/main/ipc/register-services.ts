@@ -10,6 +10,7 @@ import { E2eeIpc, installE2eePowerLifecycle } from './services/e2ee-ipc'
 import { ImageIpc } from './services/image-ipc'
 import { LocalPlatformIpc } from './services/local-platform-ipc'
 import { LocalProjectsIpc } from './services/local-projects-ipc'
+import { LocalWorkspacesIpc } from './services/local-workspaces-ipc'
 import { LoroIpc } from './services/loro-ipc'
 import { MachineRpcIpc } from './services/machine-rpc-ipc'
 import { NativeWorkspaceMetaIpc } from './services/native-workspace-meta-ipc'
@@ -36,6 +37,7 @@ export const IPC_SERVICE_CONSTRUCTORS = [
   ImageIpc,
   LocalPlatformIpc,
   LocalProjectsIpc,
+  LocalWorkspacesIpc,
   LoroIpc,
   MachineRpcIpc,
   NativeWorkspaceMetaIpc,

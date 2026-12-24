@@ -1,15 +1,15 @@
-import {
-  SESSION_IMAGE_MAX_COUNT,
-  type BotId,
-  type BotProactiveCardSpec,
-  type BotTriggerDeliveryTarget,
-  type ConnectorPluginId,
-  type SessionId,
+import type {
+  BotId,
+  BotProactiveCardSpec,
+  BotTriggerDeliveryTarget,
+  ConnectorPluginId,
+  SessionId,
 } from '@lody/shared';
 import type { OrchestrationConnection } from '@/orchestration/platform/database';
 import { formatErrorMessage } from '@/utils/format-error';
 import { registerInteractiveCardActions } from './card-actions';
 import {
+  dedupeChannelAttachments,
   extractAssistantTurnOutcome,
   pruneRowsByLimit,
   rowBelongsToBot,
@@ -28,7 +28,9 @@ import {
 import type { StoredChannelContextRow, StoredIdentityRow } from './schema';
 import {
   ConnectorMediaError,
-  type BotOutboundImageRef,
+  isNonFallbackableMediaError,
+  type ChannelAttachment,
+  type ConnectorDeliveryTarget,
   type ConnectorMessenger,
   type ConnectorOutboundRichCard,
 } from './types';
@@ -61,6 +63,22 @@ function formatOutboundReplyText(
     return detail ? `处理消息时遇到错误：${detail}` : '处理消息时遇到错误，请在 Lody 中查看详情。';
   }
   return formatBotMessageText(extracted.body, extracted.card);
+}
+
+function attachmentDisplayName(attachment: ChannelAttachment): string {
+  return attachment.kind === 'file'
+    ? attachment.payload.fileName
+    : (attachment.payload.fileName ?? attachment.payload.imageId);
+}
+
+function formatOutboundTooLargeNotice(
+  providerLabel: string,
+  fileNames: readonly string[],
+  maxBytes?: number
+): string {
+  const limitLabel =
+    maxBytes && maxBytes > 0 ? `${Math.round(maxBytes / (1024 * 1024))} MB` : '30 MB';
+  return `以下附件超过${providerLabel} ${limitLabel} 上传限制，未能发送：${fileNames.join('、')}`;
 }
 
 function pruneDeliveriesForConnection(
@@ -163,18 +181,14 @@ export async function sendDirectChannelReply(
   }
 }
 
-function resolveChannelAnchor(
+function resolveChannelDeliveryTarget(
   ctx: ChannelRuntimeContext,
   args: {
     readonly ctxRow: StoredChannelContextRow;
     readonly sessionId: SessionId;
     readonly candidateTurnIds: readonly string[];
   }
-): {
-  readonly shouldReplyToMessage: boolean;
-  readonly anchorMessageId: string | null;
-  readonly anchorThreadId: string | null;
-} {
+): ConnectorDeliveryTarget {
   const { ctxRow, sessionId, candidateTurnIds } = args;
   const connectionRow = getConnectionRow(ctx.connection, ctxRow.connection_id);
   const config = connectionRow
@@ -209,71 +223,70 @@ function resolveChannelAnchor(
     Boolean(anchorMessageId) &&
     (ctxRow.chat_type === 'group' || (isDirectReplyToInbound && replyToMessage));
 
-  return { shouldReplyToMessage, anchorMessageId, anchorThreadId };
+  if (shouldReplyToMessage && anchorMessageId) {
+    return {
+      kind: 'reply',
+      messageId: anchorMessageId,
+      ...(anchorThreadId ? { replyInThread: true } : {}),
+      fallbackChatId: ctxRow.chat_id,
+    };
+  }
+  return { kind: 'chat', chatId: ctxRow.chat_id };
 }
 
-async function deliverTextToChannel(
-  ctx: ChannelRuntimeContext,
+async function deliverTextToTarget(
+  ctx: Pick<ChannelRuntimeContext, 'logger'>,
+  messenger: ConnectorMessenger,
   args: {
-    readonly ctxRow: StoredChannelContextRow;
-    readonly sessionId: SessionId;
-    readonly candidateTurnIds: readonly string[];
+    readonly connectionId: string;
+    readonly target: ConnectorDeliveryTarget;
     readonly text: string;
     readonly card?: ConnectorOutboundRichCard;
     readonly idempotencyKey: string;
   }
 ): Promise<{ remoteMessageId?: string; deliveryError?: string }> {
-  const { ctxRow, sessionId, candidateTurnIds, text, card, idempotencyKey } = args;
-  const messenger = ctx.getHandle(ctxRow.connection_id)?.messenger;
-  if (!messenger) {
-    return { deliveryError: 'Connection messenger unavailable' };
-  }
-
-  const { shouldReplyToMessage, anchorMessageId, anchorThreadId } = resolveChannelAnchor(ctx, {
-    ctxRow,
-    sessionId,
-    candidateTurnIds,
-  });
-
-  const sendDirect = () =>
+  const { target, text, card, idempotencyKey } = args;
+  const sendDirect = (chatId: string) =>
     messenger.sendMessage({
-      chatId: ctxRow.chat_id,
+      chatId,
       text,
       ...(card ? { card } : {}),
       idempotencyKey,
     });
 
   try {
-    if (shouldReplyToMessage && anchorMessageId) {
-      const sent = await messenger
-        .replyMessage({
-          messageId: anchorMessageId,
-          text,
-          ...(card ? { card } : {}),
-          ...(anchorThreadId ? { replyInThread: true } : {}),
-          idempotencyKey,
-        })
-        .catch(sendDirect);
+    if (target.kind === 'reply') {
+      const replyPromise = messenger.replyMessage({
+        messageId: target.messageId,
+        text,
+        ...(card ? { card } : {}),
+        ...(target.replyInThread ? { replyInThread: true } : {}),
+        idempotencyKey,
+      });
+      const sent = target.fallbackChatId
+        ? await replyPromise.catch(() => sendDirect(target.fallbackChatId!))
+        : await replyPromise;
       return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
     }
-    const sent = await sendDirect();
+    const sent = await sendDirect(target.chatId);
     return { ...(sent.messageId ? { remoteMessageId: sent.messageId } : {}) };
   } catch (error) {
     const deliveryError = formatErrorMessage(error).slice(0, 500);
     ctx.logger.warn(
-      `[bot-connections] Outbound delivery failed on ${ctxRow.connection_id}: ${deliveryError}`
+      `[bot-connections] Outbound delivery failed on ${args.connectionId}: ${deliveryError}`
     );
     return { deliveryError };
   }
 }
 
-async function deliverImagesToChannel(
-  ctx: ChannelRuntimeContext,
+async function deliverAttachmentsToTarget(
+  ctx: Pick<ChannelRuntimeContext, 'logger' | 'mediaStore'>,
+  messenger: ConnectorMessenger,
   args: {
-    readonly ctxRow: StoredChannelContextRow;
-    readonly sessionId: SessionId;
-    readonly candidateTurnIds: readonly string[];
-    readonly images: readonly BotOutboundImageRef[];
+    readonly connectionId: string;
+    readonly target: ConnectorDeliveryTarget;
+    readonly sourceSessionId: SessionId;
+    readonly attachments: readonly ChannelAttachment[];
     readonly idempotencyKey: string;
   }
 ): Promise<{
@@ -281,93 +294,80 @@ async function deliverImagesToChannel(
   remoteMessageId?: string;
   deliveryError?: string;
   permissionDenied: boolean;
+  tooLargeFileNames: string[];
 }> {
-  if (args.images.length === 0) {
-    return { sentCount: 0, permissionDenied: false };
+  if (args.attachments.length === 0) {
+    return { sentCount: 0, permissionDenied: false, tooLargeFileNames: [] };
   }
-  const messenger = ctx.getHandle(args.ctxRow.connection_id)?.messenger;
-  if (!messenger) {
+  if (!messenger.sendMedia) {
     return {
       sentCount: 0,
-      deliveryError: 'Connection messenger unavailable',
+      deliveryError: 'Channel does not support outbound attachments',
       permissionDenied: false,
+      tooLargeFileNames: [],
     };
   }
-  if (!messenger.sendImage && !messenger.replyImage) {
+  if (!ctx.mediaStore) {
     return {
       sentCount: 0,
-      deliveryError: 'Channel does not support outbound images',
+      deliveryError: 'Media storage is unavailable on this host',
       permissionDenied: false,
+      tooLargeFileNames: [],
     };
   }
-  if (!ctx.imageStore) {
-    return {
-      sentCount: 0,
-      deliveryError: 'Image storage is unavailable on this host',
-      permissionDenied: false,
-    };
-  }
-
-  const { shouldReplyToMessage, anchorMessageId, anchorThreadId } = resolveChannelAnchor(ctx, {
-    ctxRow: args.ctxRow,
-    sessionId: args.sessionId,
-    candidateTurnIds: args.candidateTurnIds,
-  });
 
   let sentCount = 0;
   let lastMessageId: string | undefined;
   let firstError: string | undefined;
   let permissionDenied = false;
+  const tooLargeFileNames: string[] = [];
 
-  for (let i = 0; i < args.images.length && i < SESSION_IMAGE_MAX_COUNT; i += 1) {
-    const imageRef = args.images[i]!;
-    const imageKey = `${args.idempotencyKey}:img:${i}`;
+  for (let i = 0; i < args.attachments.length; i += 1) {
+    const attachment = args.attachments[i]!;
+    const mediaKey = `${args.idempotencyKey}:media:${i}`;
     try {
-      const loaded = await ctx.imageStore.readOutboundImage({
-        sessionId: args.sessionId,
-        image: imageRef,
+      const loaded = await ctx.mediaStore.readOutbound({
+        sessionId: args.sourceSessionId,
+        attachment,
+        ...(messenger.maxOutboundMediaBytes !== undefined
+          ? { maxBytes: messenger.maxOutboundMediaBytes }
+          : {}),
       });
-      const sendDirect = () => {
-        if (!messenger.sendImage) {
-          throw new Error('Channel does not support direct image send');
-        }
-        return messenger.sendImage({
-          chatId: args.ctxRow.chat_id,
-          bytes: loaded.bytes,
-          mimeType: loaded.mimeType,
-          fileName: loaded.fileName,
-          idempotencyKey: imageKey,
-        });
-      };
-      const sent =
-        shouldReplyToMessage && anchorMessageId && messenger.replyImage
-          ? await messenger
-              .replyImage({
-                messageId: anchorMessageId,
-                bytes: loaded.bytes,
-                mimeType: loaded.mimeType,
-                fileName: loaded.fileName,
-                ...(anchorThreadId ? { replyInThread: true } : {}),
-                idempotencyKey: imageKey,
-              })
-              .catch((error) => {
-                if (error instanceof ConnectorMediaError && error.code === 'permission_denied') {
-                  throw error;
-                }
-                return sendDirect();
-              })
-          : await sendDirect();
+      const fallbackChatId = args.target.kind === 'reply' ? args.target.fallbackChatId : undefined;
+      const sendAttempt = messenger.sendMedia({
+        target: args.target,
+        bytes: loaded.bytes,
+        mimeType: loaded.mimeType,
+        fileName: loaded.fileName,
+        idempotencyKey: mediaKey,
+      });
+      // Non-fallbackable errors (permission_denied, too_large) never retry as direct chat send.
+      const sent = fallbackChatId
+        ? await sendAttempt.catch((error) => {
+            if (isNonFallbackableMediaError(error)) throw error;
+            return messenger.sendMedia!({
+              target: { kind: 'chat', chatId: fallbackChatId },
+              bytes: loaded.bytes,
+              mimeType: loaded.mimeType,
+              fileName: loaded.fileName,
+              idempotencyKey: mediaKey,
+            });
+          })
+        : await sendAttempt;
       sentCount += 1;
       if (sent.messageId) lastMessageId = sent.messageId;
     } catch (error) {
       if (error instanceof ConnectorMediaError && error.code === 'permission_denied') {
         permissionDenied = true;
+      } else if (error instanceof ConnectorMediaError && error.code === 'too_large') {
+        tooLargeFileNames.push(attachmentDisplayName(attachment));
       }
       const errMsg = formatErrorMessage(error).slice(0, 500);
       if (!firstError) firstError = errMsg;
       ctx.logger.warn(
-        `[bot-connections] Outbound image delivery failed on ${args.ctxRow.connection_id}: ${errMsg}`
+        `[bot-connections] Outbound attachment delivery failed on ${args.connectionId}: ${errMsg}`
       );
+      // Permission denial applies to the whole app; short-circuit remaining uploads in this batch.
       if (permissionDenied) {
         break;
       }
@@ -379,6 +379,88 @@ async function deliverImagesToChannel(
     ...(lastMessageId ? { remoteMessageId: lastMessageId } : {}),
     ...(firstError ? { deliveryError: firstError } : {}),
     permissionDenied,
+    tooLargeFileNames,
+  };
+}
+
+/**
+ * Shared outbound delivery routine for live bot bubbles, settled turns, and proactive messages.
+ * Emits at most one `im:resource` guidance message and one size-limit notice per delivery when
+ * `emitUserHints` is true.
+ */
+async function deliverPayloadToTarget(
+  ctx: Pick<ChannelRuntimeContext, 'logger' | 'mediaStore'>,
+  messenger: ConnectorMessenger | undefined,
+  args: {
+    readonly connectionId: string;
+    readonly providerLabel: string;
+    readonly target: ConnectorDeliveryTarget;
+    readonly sourceSessionId: SessionId;
+    readonly text: string;
+    readonly card?: ConnectorOutboundRichCard;
+    readonly attachments: readonly ChannelAttachment[];
+    readonly idempotencyKey: string;
+    readonly emitUserHints: boolean;
+  }
+): Promise<{ remoteMessageId?: string; deliveryError?: string }> {
+  if (!messenger) {
+    return { deliveryError: 'Connection messenger unavailable' };
+  }
+
+  let remoteMessageId: string | undefined;
+  let deliveryError: string | undefined;
+
+  if (args.text) {
+    const textResult = await deliverTextToTarget(ctx, messenger, {
+      connectionId: args.connectionId,
+      target: args.target,
+      text: args.text,
+      ...(args.card ? { card: args.card } : {}),
+      idempotencyKey: args.idempotencyKey,
+    });
+    remoteMessageId = textResult.remoteMessageId;
+    deliveryError = textResult.deliveryError;
+  }
+
+  if (args.attachments.length > 0 && !deliveryError) {
+    const mediaResult = await deliverAttachmentsToTarget(ctx, messenger, {
+      connectionId: args.connectionId,
+      target: args.target,
+      sourceSessionId: args.sourceSessionId,
+      attachments: args.attachments,
+      idempotencyKey: args.idempotencyKey,
+    });
+    if (mediaResult.remoteMessageId) {
+      remoteMessageId = mediaResult.remoteMessageId;
+    }
+    if (args.emitUserHints && mediaResult.permissionDenied) {
+      await deliverTextToTarget(ctx, messenger, {
+        connectionId: args.connectionId,
+        target: args.target,
+        text: `附件发送失败，请在${args.providerLabel}开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。`,
+        idempotencyKey: `${args.idempotencyKey}:media-perm-hint`,
+      }).catch(() => {});
+    }
+    if (args.emitUserHints && mediaResult.tooLargeFileNames.length > 0) {
+      await deliverTextToTarget(ctx, messenger, {
+        connectionId: args.connectionId,
+        target: args.target,
+        text: formatOutboundTooLargeNotice(
+          args.providerLabel,
+          mediaResult.tooLargeFileNames,
+          messenger.maxOutboundMediaBytes
+        ),
+        idempotencyKey: `${args.idempotencyKey}:media-too-large-hint`,
+      }).catch(() => {});
+    }
+    if (!args.text && mediaResult.sentCount === 0) {
+      deliveryError = mediaResult.deliveryError;
+    }
+  }
+
+  return {
+    ...(remoteMessageId ? { remoteMessageId } : {}),
+    ...(deliveryError ? { deliveryError } : {}),
   };
 }
 
@@ -389,7 +471,7 @@ export async function deliverChannelBotMessage(
     readonly turnId?: string;
     readonly messageId: string;
     readonly body: string;
-    readonly images?: readonly BotOutboundImageRef[];
+    readonly attachments?: readonly ChannelAttachment[];
     readonly card?: BotProactiveCardSpec;
   }
 ): Promise<boolean> {
@@ -397,8 +479,8 @@ export async function deliverChannelBotMessage(
   if (!ctxRow) return false;
 
   const replyText = formatBotMessageText(args.body, args.card);
-  const replyImages = (args.images ?? []).slice(0, SESSION_IMAGE_MAX_COUNT);
-  if (!replyText && replyImages.length === 0) return false;
+  const replyAttachments = dedupeChannelAttachments(args.attachments ?? []);
+  if (!replyText && replyAttachments.length === 0) return false;
 
   const deliveryKey = `msg:${args.messageId}`;
   const claimed = claimChannelDelivery(ctx.connection, {
@@ -424,58 +506,32 @@ export async function deliverChannelBotMessage(
     }
   }
 
-  const baseIdempotencyKey = `out:${ctxRow.connection_id}:${deliveryKey}`;
-  let remoteMessageId: string | undefined;
-  let deliveryError: string | undefined;
-
-  if (replyText) {
-    const textResult = await deliverTextToChannel(ctx, {
-      ctxRow,
-      sessionId: args.sessionId,
-      candidateTurnIds,
-      text: replyText,
-      ...(replyCard ? { card: replyCard } : {}),
-      idempotencyKey: baseIdempotencyKey,
-    });
-    remoteMessageId = textResult.remoteMessageId;
-    deliveryError = textResult.deliveryError;
-  }
-
-  if (replyImages.length > 0 && !deliveryError) {
-    const imgResult = await deliverImagesToChannel(ctx, {
-      ctxRow,
-      sessionId: args.sessionId,
-      candidateTurnIds,
-      images: replyImages,
-      idempotencyKey: baseIdempotencyKey,
-    });
-    if (imgResult.remoteMessageId) {
-      remoteMessageId = imgResult.remoteMessageId;
-    }
-    if (imgResult.permissionDenied) {
-      const providerLabel = pluginDisplayName(ctx.registry, ctxRow.plugin_id);
-      await deliverTextToChannel(ctx, {
-        ctxRow,
-        sessionId: args.sessionId,
-        candidateTurnIds,
-        text: `图片发送失败，请在${providerLabel}开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。`,
-        idempotencyKey: `${baseIdempotencyKey}:img-perm-hint`,
-      }).catch(() => {});
-    }
-    if (imgResult.sentCount === 0 && !replyText) {
-      deliveryError = imgResult.deliveryError;
-    }
-  }
+  const target = resolveChannelDeliveryTarget(ctx, {
+    ctxRow,
+    sessionId: args.sessionId,
+    candidateTurnIds,
+  });
+  const result = await deliverPayloadToTarget(ctx, ctx.getHandle(ctxRow.connection_id)?.messenger, {
+    connectionId: ctxRow.connection_id,
+    providerLabel: pluginDisplayName(ctx.registry, ctxRow.plugin_id),
+    target,
+    sourceSessionId: args.sessionId,
+    text: replyText,
+    ...(replyCard ? { card: replyCard } : {}),
+    attachments: replyAttachments,
+    idempotencyKey: `out:${ctxRow.connection_id}:${deliveryKey}`,
+    emitUserHints: true,
+  });
 
   updateChannelDelivery(ctx.connection, {
     contextSessionId: args.sessionId,
     deliveryKey,
-    remoteMessageId,
-    status: deliveryError ? 'failed' : 'sent',
-    error: deliveryError,
+    remoteMessageId: result.remoteMessageId,
+    status: result.deliveryError ? 'failed' : 'sent',
+    error: result.deliveryError,
   });
 
-  return !deliveryError;
+  return !result.deliveryError;
 }
 
 export async function deliverChannelTurnOutcome(
@@ -522,18 +578,7 @@ export async function deliverChannelTurnOutcome(
 
   let replyText = '';
   let replyCard: ConnectorOutboundRichCard | undefined;
-  const replyImages: BotOutboundImageRef[] = [];
-  const replyImageKeys = new Set<string>();
-  const addReplyImages = (list: readonly BotOutboundImageRef[] | undefined) => {
-    for (const ref of list ?? []) {
-      if (replyImages.length >= SESSION_IMAGE_MAX_COUNT) break;
-      const key =
-        ref.kind === 'image' ? `image:${ref.payload.imageId}` : `file:${ref.payload.fileId}`;
-      if (replyImageKeys.has(key)) continue;
-      replyImageKeys.add(key);
-      replyImages.push(ref);
-    }
-  };
+  let replyAttachments: ChannelAttachment[] = [];
 
   if (isFailure) {
     replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
@@ -544,9 +589,7 @@ export async function deliverChannelTurnOutcome(
       .filter(Boolean)
       .join('\n\n')
       .trim();
-    for (const message of unsentMessages) {
-      addReplyImages(message.images);
-    }
+    replyAttachments = dedupeChannelAttachments(unsentMessages.flatMap((m) => m.attachments ?? []));
     if (unsentMessages.length === 1 && unsentMessages[0]?.card) {
       replyCard = registerInteractiveCardActions(ctx, {
         ctxRow,
@@ -556,7 +599,7 @@ export async function deliverChannelTurnOutcome(
     }
   } else {
     replyText = formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
-    addReplyImages(extracted.images);
+    replyAttachments = dedupeChannelAttachments(extracted.attachments);
     if (extracted.card) {
       replyCard = registerInteractiveCardActions(ctx, {
         ctxRow,
@@ -566,7 +609,7 @@ export async function deliverChannelTurnOutcome(
     }
     if (
       !replyText &&
-      replyImages.length === 0 &&
+      replyAttachments.length === 0 &&
       input.outcomeKind === 'succeeded' &&
       extracted.dispatchedWork
     ) {
@@ -575,63 +618,47 @@ export async function deliverChannelTurnOutcome(
   }
 
   const hadPriorLiveDelivery = alreadyDeliveredIds.size > 0;
-  const candidateTurnIds = [input.turnId, ...(input.originTurnIds ?? [])];
-  const baseIdempotencyKey = `out:${ctxRow.connection_id}:${assistantTurnId}`;
-  let remoteMessageId: string | undefined;
-  let deliveryError: string | undefined;
+  const hasContent = Boolean(replyText || replyAttachments.length > 0);
+  const target = resolveChannelDeliveryTarget(ctx, {
+    ctxRow,
+    sessionId: input.sessionId,
+    candidateTurnIds: [input.turnId, ...(input.originTurnIds ?? [])],
+  });
 
-  if (replyText) {
-    const delivered = await deliverTextToChannel(ctx, {
-      ctxRow,
-      sessionId: input.sessionId,
-      candidateTurnIds,
-      text: replyText,
-      ...(replyCard ? { card: replyCard } : {}),
-      idempotencyKey: baseIdempotencyKey,
-    });
-    remoteMessageId = delivered.remoteMessageId;
-    deliveryError = delivered.deliveryError;
-  }
+  const result = hasContent
+    ? await deliverPayloadToTarget(ctx, ctx.getHandle(ctxRow.connection_id)?.messenger, {
+        connectionId: ctxRow.connection_id,
+        providerLabel,
+        target,
+        sourceSessionId: input.sessionId,
+        text: replyText,
+        ...(replyCard ? { card: replyCard } : {}),
+        attachments: replyAttachments,
+        idempotencyKey: `out:${ctxRow.connection_id}:${assistantTurnId}`,
+        emitUserHints: true,
+      })
+    : {};
 
-  if (replyImages.length > 0 && !deliveryError) {
-    const imgResult = await deliverImagesToChannel(ctx, {
-      ctxRow,
-      sessionId: input.sessionId,
-      candidateTurnIds,
-      images: replyImages,
-      idempotencyKey: baseIdempotencyKey,
-    });
-    if (imgResult.remoteMessageId) {
-      remoteMessageId = imgResult.remoteMessageId;
-    }
-    if (imgResult.permissionDenied) {
-      await deliverTextToChannel(ctx, {
-        ctxRow,
-        sessionId: input.sessionId,
-        candidateTurnIds,
-        text: `图片发送失败，请在${providerLabel}开放平台为应用开启 im:resource（获取与上传图片或文件资源）权限并重新发布应用版本后重试。`,
-        idempotencyKey: `${baseIdempotencyKey}:img-perm-hint`,
-      }).catch(() => {});
-    }
-    if (imgResult.sentCount === 0 && !replyText) {
-      deliveryError = imgResult.deliveryError;
-    }
-  }
-
-  const hasContent = Boolean(replyText || replyImages.length > 0);
   updateChannelDelivery(ctx.connection, {
     contextSessionId: input.sessionId,
     deliveryKey: assistantTurnId,
-    remoteMessageId,
-    status: !hasContent && !hadPriorLiveDelivery ? 'skipped' : deliveryError ? 'failed' : 'sent',
-    error: deliveryError,
+    remoteMessageId: result.remoteMessageId,
+    status:
+      !hasContent && !hadPriorLiveDelivery ? 'skipped' : result.deliveryError ? 'failed' : 'sent',
+    error: result.deliveryError,
   });
 
   const botId = (ctxRow.bot_id as BotId | null) ?? null;
   if (ctxRow.work_item_id && botId) {
+    const firstAttachment = replyAttachments[0];
+    const attachmentFallback = firstAttachment
+      ? firstAttachment.kind === 'image'
+        ? '[图片]'
+        : `[文件: ${firstAttachment.payload.fileName}]`
+      : '';
     const finalSummaryText =
       replyText ||
-      (replyImages.length > 0 ? '[图片]' : '') ||
+      attachmentFallback ||
       formatOutboundReplyText(extracted, input.outcomeKind, input.errorMessage);
     await upsertBotWorkItemBestEffort({
       manager: ctx.manager,
@@ -643,17 +670,17 @@ export async function deliverChannelTurnOutcome(
       updater: (existing) => ({
         id: ctxRow.work_item_id!,
         title: existing?.title || ctxRow.title,
-        stage: isFailure || deliveryError ? 'blocked' : 'review',
+        stage: isFailure || result.deliveryError ? 'blocked' : 'review',
         origin: 'channel',
         pluginId: ctxRow.plugin_id as ConnectorPluginId,
         contextSessionId: input.sessionId,
         summary: finalSummaryText ? summarizeSingleLine(finalSummaryText, 240) : existing?.summary,
-        progressNote: deliveryError
-          ? `Failed to deliver reply to ${providerLabel}: ${deliveryError}`.slice(0, 260)
+        progressNote: result.deliveryError
+          ? `Failed to deliver reply to ${providerLabel}: ${result.deliveryError}`.slice(0, 260)
           : isFailure
             ? 'Channel turn failed'
             : `Replied in ${providerLabel}`,
-        ...(deliveryError ? { pendingAction: `Check ${providerLabel} connection` } : {}),
+        ...(result.deliveryError ? { pendingAction: `Check ${providerLabel} connection` } : {}),
         mode: existing?.mode ?? 'delegated',
         createdAt: existing?.createdAt ?? ctxRow.created_at,
         updatedAt: now,
@@ -672,14 +699,16 @@ export async function deliverProactiveChannelMessage(
     readonly target: BotTriggerDeliveryTarget;
     readonly text: string;
     readonly card?: ConnectorOutboundRichCard;
-    readonly images?: readonly BotOutboundImageRef[];
+    readonly attachments?: readonly ChannelAttachment[];
     readonly sourceSessionId?: SessionId;
     readonly idempotencyKey: string;
   }
 ): Promise<{ ok: boolean; remoteMessageId?: string; error?: string }> {
   const cleanText = args.text.trim();
-  const outboundImages = (args.images ?? []).slice(0, SESSION_IMAGE_MAX_COUNT);
-  if (!cleanText && outboundImages.length === 0) return { ok: false, error: 'Empty message text' };
+  const outboundAttachments = dedupeChannelAttachments(args.attachments ?? []);
+  if (!cleanText && outboundAttachments.length === 0) {
+    return { ok: false, error: 'Empty message text' };
+  }
 
   const row = getConnectionRow(ctx.connection, args.target.connectionId);
   if (!row || !rowBelongsToBot(row, args.botSessionId, args.botId)) {
@@ -751,74 +780,41 @@ export async function deliverProactiveChannelMessage(
   if (claim === 'already_sent') return { ok: true };
   if (claim === 'in_flight') return { ok: false, error: 'Delivery already in progress' };
 
-  try {
-    let remoteMessageId: string | undefined;
-    if (cleanText) {
-      const sent = await messenger.sendMessage({
-        chatId,
-        text: cleanText,
-        ...(args.card ? { card: args.card } : {}),
-        idempotencyKey: args.idempotencyKey,
-      });
-      remoteMessageId = sent.messageId;
-    }
-    if (outboundImages.length > 0 && messenger.sendImage && ctx.imageStore) {
-      const sourceSessionId = args.sourceSessionId ?? args.botSessionId;
-      let imagesSent = 0;
-      let firstImageError: string | undefined;
-      for (let i = 0; i < outboundImages.length; i += 1) {
-        const imageRef = outboundImages[i]!;
-        try {
-          const loaded = await ctx.imageStore.readOutboundImage({
-            sessionId: sourceSessionId,
-            image: imageRef,
-          });
-          const sentImg = await messenger.sendImage({
-            chatId,
-            bytes: loaded.bytes,
-            mimeType: loaded.mimeType,
-            fileName: loaded.fileName,
-            idempotencyKey: `${args.idempotencyKey}:img:${i}`,
-          });
-          imagesSent += 1;
-          if (sentImg.messageId) remoteMessageId = sentImg.messageId;
-        } catch (error) {
-          const errMsg = formatErrorMessage(error).slice(0, 500);
-          if (!firstImageError) firstImageError = errMsg;
-          ctx.logger.warn(
-            `[bot-connections] Proactive image delivery failed on ${row.id} (${chatId}): ${errMsg}`
-          );
-          if (error instanceof ConnectorMediaError && error.code === 'permission_denied') {
-            break;
-          }
-        }
-      }
-      if (!cleanText && imagesSent === 0) {
-        throw new Error(firstImageError || 'Failed to deliver proactive images');
-      }
-    } else if (!cleanText) {
-      throw new Error('Channel does not support outbound images');
-    }
-    updateChannelDelivery(ctx.connection, {
-      contextSessionId: deliveryScope,
-      deliveryKey: args.idempotencyKey,
-      remoteMessageId: remoteMessageId ?? null,
-      status: 'sent',
-      error: null,
-    });
-    return { ok: true, ...(remoteMessageId ? { remoteMessageId } : {}) };
-  } catch (error) {
-    const errMsg = formatErrorMessage(error).slice(0, 500);
+  const result = await deliverPayloadToTarget(ctx, messenger, {
+    connectionId: row.id,
+    providerLabel: pluginDisplayName(ctx.registry, row.plugin_id),
+    target: { kind: 'chat', chatId },
+    sourceSessionId: args.sourceSessionId ?? args.botSessionId,
+    text: cleanText,
+    ...(args.card ? { card: args.card } : {}),
+    attachments: outboundAttachments,
+    idempotencyKey: args.idempotencyKey,
+    emitUserHints: false,
+  });
+
+  if (result.deliveryError) {
     updateChannelDelivery(ctx.connection, {
       contextSessionId: deliveryScope,
       deliveryKey: args.idempotencyKey,
       remoteMessageId: null,
       status: 'failed',
-      error: errMsg,
+      error: result.deliveryError,
     });
     ctx.logger.warn(
-      `[bot-connections] Proactive trigger delivery failed on ${row.id} (${chatId}): ${errMsg}`
+      `[bot-connections] Proactive trigger delivery failed on ${row.id} (${chatId}): ${result.deliveryError}`
     );
-    return { ok: false, error: errMsg };
+    return { ok: false, error: result.deliveryError };
   }
+
+  updateChannelDelivery(ctx.connection, {
+    contextSessionId: deliveryScope,
+    deliveryKey: args.idempotencyKey,
+    remoteMessageId: result.remoteMessageId ?? null,
+    status: 'sent',
+    error: null,
+  });
+  return {
+    ok: true,
+    ...(result.remoteMessageId ? { remoteMessageId: result.remoteMessageId } : {}),
+  };
 }

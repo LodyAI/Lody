@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[path = "roost_cas.rs"]
 mod roost_cas;
+#[path = "roost_copy.rs"]
+mod roost_copy;
 #[path = "roost_index.rs"]
 mod roost_index;
 #[path = "roost_repair.rs"]
@@ -27,12 +29,13 @@ pub(in crate::session_loro) use roost_cas::{
     retry_roost_locked_write, roost_promote_pending_apply_user_turn_locked,
     roost_update_entry_by_id_locked,
 };
+pub(crate) use roost_copy::roost_copy_history;
 pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::{
     roost_test_append_cancel_state_with_owner, roost_test_create_turn_with_owner,
     roost_test_edit_turn_at_seq, roost_test_repair_with_after_read_hook,
-    roost_test_repair_with_conditional_write_override, roost_test_seed_legacy_raw_turn,
+    roost_test_repair_with_conditional_write_override,
 };
 pub(in crate::session_loro) use roost_tail::roost_replace_tail_locked;
 
@@ -93,76 +96,6 @@ pub(super) fn canonical_roost_room(
         ));
     }
     Ok(RoomKey::new(RoomKind::RoostStream, stream_id))
-}
-
-pub(super) fn legacy_roost_room(session_id: &str) -> RoomKey {
-    RoomKey::new(RoomKind::RoostStream, format!("session-{session_id}"))
-}
-
-fn roost_room_has_turns(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> PortResult<bool> {
-    let Some(snapshot) = roost_read_query(
-        hub,
-        workspace_id,
-        room,
-        RoostQuery::Headers {
-            before: None,
-            after: None,
-            limit: 1,
-        },
-    )?
-    else {
-        return Ok(false);
-    };
-    Ok(snapshot
-        .get("headers")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty()))
-}
-
-fn roost_room_exists(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> PortResult<bool> {
-    Ok(roost_read_query(hub, workspace_id, room, RoostQuery::Changes)?.is_some())
-}
-
-#[cfg(test)]
-pub(super) fn roost_test_room_exists(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    room: &RoomKey,
-) -> PortResult<bool> {
-    roost_room_exists(hub, workspace_id, room)
-}
-
-/// Resolves the active `RoostStream` room without migrating or double-writing:
-/// 1. Prefer canonical `{workspaceId}:sh:{sessionId}` when it already has turns.
-/// 2. Fall back to legacy `session-{sessionId}` when legacy has turns (or exists
-///    while canonical does not), keeping pre-upgrade Rust history unified and
-///    preventing re-dispatch of already-completed queued turns.
-/// 3. Otherwise use canonical `{workspaceId}:sh:{sessionId}` for new sessions.
-pub(crate) fn resolve_roost_active_room(
-    hub: &LoroEngineHub,
-    workspace_id: &WorkspaceId,
-    session_id: &str,
-) -> PortResult<RoomKey> {
-    let canonical = canonical_roost_room(workspace_id, session_id)?;
-    if roost_room_has_turns(hub, workspace_id, &canonical)? {
-        return Ok(canonical);
-    }
-    let legacy = legacy_roost_room(session_id);
-    if roost_room_has_turns(hub, workspace_id, &legacy)?
-        || (!roost_room_exists(hub, workspace_id, &canonical)?
-            && roost_room_exists(hub, workspace_id, &legacy)?)
-    {
-        return Ok(legacy);
-    }
-    Ok(canonical)
 }
 
 fn roost_owner_hex(owner_b64: &str) -> PortResult<String> {
@@ -1582,7 +1515,7 @@ pub(super) fn roost_find_queued_turn_status(
     session_id: &str,
     queued_turn_id: &str,
 ) -> PortResult<(bool, Option<String>, bool)> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let mut before: Option<String> = None;
     let mut superseded: HashSet<String> = HashSet::new();
     let mut states_newest_first: HashMap<String, Vec<Value>> = HashMap::new();
@@ -1821,7 +1754,7 @@ pub(crate) fn roost_read_stored_entries(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> PortResult<Vec<RoostStoredEntry>> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let projection = read_room_projection(hub, workspace_id, &room)?;
     Ok(projection
         .visible
@@ -1840,7 +1773,7 @@ fn roost_test_turn_header(
     session_id: &str,
     roost_turn_id: &str,
 ) -> PortResult<(u64, bool)> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let Some(val) = roost_read_query(
         hub,
         workspace_id,
@@ -1964,7 +1897,7 @@ pub(crate) fn roost_export_visible_entries(
     workspace_id: &WorkspaceId,
     session_id: &str,
 ) -> RoostExportRead {
-    let projection = resolve_roost_active_room(hub, workspace_id, session_id)
+    let projection = canonical_roost_room(workspace_id, session_id)
         .and_then(|room| read_room_projection_with(hub, workspace_id, &room, true));
     let projection = match projection {
         Ok(p) => p,
@@ -2507,7 +2440,7 @@ fn roost_append_raw_entry_with_seal_once(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let (meta, expected_meta_bytes) =
         match roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)? {
@@ -2600,7 +2533,7 @@ pub(super) fn roost_seed_raw_entries_batch(
     session_id: &str,
     entries: &[Value],
 ) -> PortResult<()> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let owner_b64 = hub.roost_owner_b64().to_string();
     for chunk in entries.chunks(512) {
@@ -2648,7 +2581,7 @@ fn roost_upsert_raw_entry_with_seal_once(
     entry: &Value,
     seal: bool,
 ) -> PortResult<RoostStoredEntry> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     hub.ensure_room(workspace_id, &room, BTreeMap::new())?;
     let (found, used_segments, tid) =
         match roost_index::ensure_roost_index_caught_up(hub, workspace_id, &room)? {

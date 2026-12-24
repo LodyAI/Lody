@@ -2,6 +2,7 @@ use super::auth_reload::{
     InMemoryCredentialReloader, PrepareManagedUpgradeHook, ReadDaemonUpdateStatusHook,
     RecordUpgradePhaseHook, RemoteLifecycleState, RemoteRestartHook,
 };
+use super::engine_sync::wait_blocking;
 use super::{CloudCoordinator, CloudSessionRuntime, CloudSyncHandle};
 use serde_json::Value;
 
@@ -14,17 +15,8 @@ pub(super) fn is_working_session_presence_status(status: &Value) -> bool {
     )
 }
 
-pub(super) fn room_backoff_label(room: &lody_ports::DataPlaneRoom) -> String {
-    match room {
-        lody_ports::DataPlaneRoom::Meta => "meta".to_string(),
-        lody_ports::DataPlaneRoom::Doc { doc_id } => format!("doc:{doc_id}"),
-        lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id } => format!("flock:{flock_doc_id}"),
-        lody_ports::DataPlaneRoom::RoostStream { session_id } => format!("roost:{session_id}"),
-    }
-}
 use crate::cloud_config::{CloudEnvConfig, CloudSessionConfig};
 use crate::cloud_link::E2eeWorkspaceAccessProvider;
-use crate::cloud_monitor::CloudMachineMonitor;
 use crate::convex_client::{ConvexAsyncClient, discover_cloud_catalog_with_e2ee_blocking};
 use crate::loro_streams::StreamsHttpClient;
 use lody_ports::{
@@ -50,16 +42,47 @@ pub struct CloudSyncBridge {
     convex: Arc<RwLock<Arc<ConvexAsyncClient>>>,
     auth_revoked: Arc<AtomicBool>,
     e2ee_provider: Arc<RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>>,
-    active_roost: Mutex<Option<std::sync::Weak<crate::roost_transport::RoostTransportCoordinator>>>,
+    active_roost: Mutex<Option<std::sync::Weak<crate::roost_watchers::RoostWatchers>>>,
     pending_downgrade_conflicts: Arc<RwLock<Vec<String>>>,
     e2ee_workspace_roles: Arc<RwLock<BTreeMap<String, String>>>,
     on_working_presence_heartbeat: Arc<RwLock<Option<WorkingPresenceHeartbeatCallback>>>,
+    paired: Option<(String, String)>,
     in_memory_credentials: bool,
     in_memory_reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
     remote_lifecycle: Arc<RwLock<RemoteLifecycleState>>,
 }
 
 impl CloudSyncBridge {
+    fn build(
+        env: CloudEnvConfig,
+        cfg: CloudSessionConfig,
+        convex: Arc<ConvexAsyncClient>,
+        fixed_profile: Option<lody_core::ServerProfile>,
+        data_dir: &Path,
+    ) -> Self {
+        Self {
+            env,
+            reload_lock: Arc::new(Mutex::new(())),
+            api_base_url: cfg.api_base_url.clone(),
+            convex_base_url: cfg.convex_base_url.clone(),
+            auth_base_url: cfg.auth_base_url.clone(),
+            cfg: Arc::new(RwLock::new(cfg)),
+            fixed_profile,
+            data_dir: data_dir.to_path_buf(),
+            convex: Arc::new(RwLock::new(convex)),
+            auth_revoked: Arc::new(AtomicBool::new(false)),
+            e2ee_provider: Arc::new(RwLock::new(None)),
+            active_roost: Mutex::new(None),
+            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
+            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
+            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            paired: None,
+            in_memory_credentials: false,
+            in_memory_reloader: None,
+            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
+        }
+    }
+
     pub fn from_env_and_data_dir(env: CloudEnvConfig, data_dir: &Path) -> Option<Arc<Self>> {
         Self::from_env_with_ca(env, data_dir, None)
     }
@@ -72,29 +95,35 @@ impl CloudSyncBridge {
         let mut cfg = CloudSessionConfig::resolve(&env, data_dir)?;
         cfg.network.custom_ca_bundle_path = ca;
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).ok()?);
-        let api_base_url = cfg.api_base_url.clone();
-        let convex_base_url = cfg.convex_base_url.clone();
-        let auth_base_url = cfg.auth_base_url.clone();
-        Some(Arc::new(Self {
+        Some(Arc::new(Self::build(env, cfg, convex, None, data_dir)))
+    }
+
+    /// A mounted machine uses device grants only. It has no account catalog or bearer.
+    pub(crate) fn for_paired_machine(
+        env: CloudEnvConfig,
+        profile: &lody_core::ServerProfile,
+        data_dir: &Path,
+        account: &str,
+        workspace: &str,
+    ) -> PortResult<Arc<Self>> {
+        let cfg = CloudSessionConfig::from_profile_and_credentials(
+            profile,
+            &env,
+            crate::cloud_config::CloudCredentials {
+                token: String::new(),
+                user_id: None,
+                machine_id: None,
+                machine_name: None,
+            },
+        )?;
+        Self::in_memory(
             env,
-            cfg: Arc::new(RwLock::new(cfg)),
-            reload_lock: Arc::new(Mutex::new(())),
-            api_base_url,
-            convex_base_url,
-            auth_base_url,
-            fixed_profile: None,
-            data_dir: data_dir.to_path_buf(),
-            convex: Arc::new(RwLock::new(convex)),
-            auth_revoked: Arc::new(AtomicBool::new(false)),
-            e2ee_provider: Arc::new(RwLock::new(None)),
-            active_roost: Mutex::new(None),
-            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
-            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
-            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
-            in_memory_credentials: false,
-            in_memory_reloader: None,
-            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
-        }))
+            cfg,
+            Some(profile.clone()),
+            data_dir,
+            None,
+            Some((account.to_owned(), format!("{account}/{workspace}"))),
+        )
     }
 
     /// Builds a [`CloudSyncBridge`] backed by in-memory credentials (for example supplied by
@@ -118,29 +147,23 @@ impl CloudSyncBridge {
         data_dir: &Path,
         reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
     ) -> PortResult<Arc<Self>> {
+        Self::in_memory(env, cfg, fixed_profile, data_dir, reloader, None)
+    }
+
+    fn in_memory(
+        env: CloudEnvConfig,
+        cfg: CloudSessionConfig,
+        fixed_profile: Option<lody_core::ServerProfile>,
+        data_dir: &Path,
+        reloader: Option<Arc<dyn InMemoryCredentialReloader>>,
+        paired: Option<(String, String)>,
+    ) -> PortResult<Arc<Self>> {
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
-        let api_base_url = cfg.api_base_url.clone();
-        let convex_base_url = cfg.convex_base_url.clone();
-        let auth_base_url = cfg.auth_base_url.clone();
         Ok(Arc::new(Self {
-            env,
-            cfg: Arc::new(RwLock::new(cfg)),
-            reload_lock: Arc::new(Mutex::new(())),
-            api_base_url,
-            convex_base_url,
-            auth_base_url,
-            fixed_profile,
-            data_dir: data_dir.to_path_buf(),
-            convex: Arc::new(RwLock::new(convex)),
-            auth_revoked: Arc::new(AtomicBool::new(false)),
-            e2ee_provider: Arc::new(RwLock::new(None)),
-            active_roost: Mutex::new(None),
-            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
-            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
-            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
+            paired,
             in_memory_credentials: true,
             in_memory_reloader: reloader,
-            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
+            ..Self::build(env, cfg, convex, fixed_profile, data_dir)
         }))
     }
 
@@ -156,29 +179,13 @@ impl CloudSyncBridge {
             return Ok(None);
         };
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone())?);
-        let api_base_url = cfg.api_base_url.clone();
-        let convex_base_url = cfg.convex_base_url.clone();
-        let auth_base_url = cfg.auth_base_url.clone();
-        Ok(Some(Arc::new(Self {
-            env: env.clone(),
-            cfg: Arc::new(RwLock::new(cfg)),
-            reload_lock: Arc::new(Mutex::new(())),
-            api_base_url,
-            convex_base_url,
-            auth_base_url,
-            fixed_profile: Some(profile.clone()),
-            data_dir: effective_data_dir.to_path_buf(),
-            convex: Arc::new(RwLock::new(convex)),
-            auth_revoked: Arc::new(AtomicBool::new(false)),
-            e2ee_provider: Arc::new(RwLock::new(None)),
-            active_roost: Mutex::new(None),
-            pending_downgrade_conflicts: Arc::new(RwLock::new(Vec::new())),
-            e2ee_workspace_roles: Arc::new(RwLock::new(BTreeMap::new())),
-            on_working_presence_heartbeat: Arc::new(RwLock::new(None)),
-            in_memory_credentials: false,
-            in_memory_reloader: None,
-            remote_lifecycle: Arc::new(RwLock::new(RemoteLifecycleState::default())),
-        })))
+        Ok(Some(Arc::new(Self::build(
+            env.clone(),
+            cfg,
+            convex,
+            Some(profile.clone()),
+            effective_data_dir,
+        ))))
     }
 
     pub fn set_remote_lifecycle(
@@ -196,11 +203,6 @@ impl CloudSyncBridge {
         hook: Option<super::automation_rpc::RemoteAutomationControlHook>,
     ) {
         self.remote_lifecycle.write().automation.hook = hook;
-    }
-
-    /// Must be set before `start`; without it the bridge uses its own room transport.
-    pub fn set_engine_rooms(&self, engine: Arc<dyn super::EngineRoomSync>) {
-        self.remote_lifecycle.write().engine_rooms = Some(engine);
     }
 
     pub fn set_workspace_online_hook(&self, hook: Option<super::auth_reload::WorkspaceOnlineHook>) {
@@ -258,14 +260,6 @@ impl CloudSyncBridge {
         {
             roost.set_e2ee_provider(provider);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn attach_active_roost_for_test(
-        &self,
-        roost: &Arc<crate::roost_transport::RoostTransportCoordinator>,
-    ) {
-        *self.active_roost.lock() = Some(Arc::downgrade(roost));
     }
 
     /// Builder-style convenience wrapper around [`Self::set_e2ee_provider`].
@@ -404,7 +398,57 @@ impl CloudSyncBridge {
     }
 }
 
-impl RemoteSyncBridge for CloudSyncBridge {
+impl CloudSyncBridge {
+    /// The bridge as the daemon starts it. It moves no room data itself, so it cannot start before
+    /// the engine that does exists.
+    pub fn with_rooms(
+        self: &Arc<Self>,
+        rooms: Arc<dyn lody_core::EngineRooms>,
+    ) -> Arc<dyn RemoteSyncBridge> {
+        Arc::new(StartableBridge {
+            bridge: Arc::clone(self),
+            rooms,
+        })
+    }
+}
+
+struct StartableBridge {
+    bridge: Arc<CloudSyncBridge>,
+    rooms: Arc<dyn lody_core::EngineRooms>,
+}
+
+impl RemoteSyncBridge for StartableBridge {
+    fn paired_workspace(&self) -> Option<&str> {
+        self.bridge.paired_workspace()
+    }
+
+    fn code_collab_streams_auth(
+        &self,
+        writes_enabled: bool,
+    ) -> Option<Arc<dyn lody_ports::CodeCollabV3StreamsAuthPort>> {
+        self.bridge.code_collab_streams_auth(writes_enabled)
+    }
+
+    fn bootstrap_catalog(
+        &self,
+        data_dir: &Path,
+        machine_id: &str,
+    ) -> PortResult<Option<RemoteCatalogBootstrap>> {
+        self.bridge.bootstrap_catalog(data_dir, machine_id)
+    }
+
+    fn start(&self, ctx: RemoteSyncContext) -> PortResult<Arc<dyn RemoteSyncHandle>> {
+        self.bridge.start(ctx, Arc::clone(&self.rooms))
+    }
+}
+
+impl CloudSyncBridge {
+    fn paired_workspace(&self) -> Option<&str> {
+        self.paired
+            .as_ref()
+            .map(|(_, reference)| reference.as_str())
+    }
+
     fn code_collab_streams_auth(
         &self,
         writes_enabled: bool,
@@ -416,11 +460,19 @@ impl RemoteSyncBridge for CloudSyncBridge {
         )
     }
 
-    fn bootstrap_catalog(
+    pub fn bootstrap_catalog(
         &self,
         data_dir: &Path,
         machine_id: &str,
     ) -> PortResult<Option<RemoteCatalogBootstrap>> {
+        if let Some((account, _)) = &self.paired {
+            // The authenticated machine provider supplies encrypted mounts separately.
+            return Ok(Some(RemoteCatalogBootstrap {
+                user_id: account.clone(),
+                machine_name: None,
+                workspaces: Vec::new(),
+            }));
+        }
         let Some(cfg) = self.resolve_current_session(data_dir)? else {
             return Ok(None);
         };
@@ -472,7 +524,11 @@ impl RemoteSyncBridge for CloudSyncBridge {
         }
     }
 
-    fn start(&self, ctx: RemoteSyncContext) -> PortResult<Arc<dyn RemoteSyncHandle>> {
+    fn start(
+        &self,
+        ctx: RemoteSyncContext,
+        engine_rooms: Arc<dyn lody_core::EngineRooms>,
+    ) -> PortResult<Arc<dyn RemoteSyncHandle>> {
         let cfg = self
             .resolve_current_session(&self.data_dir)?
             .ok_or_else(|| {
@@ -487,41 +543,14 @@ impl RemoteSyncBridge for CloudSyncBridge {
                 format!("cloud bridge requires tokio runtime: {e}"),
             )
         })?;
-        let convex = Arc::clone(&self.convex.read());
         let streams = StreamsHttpClient::new(&cfg.network)?;
         let root_cancel = CancellationToken::new();
-        let monitor = CloudMachineMonitor::new(
-            ctx.machine_id.clone(),
-            ctx.machine_monitor_sampler.clone(),
-            Arc::clone(&ctx.clock),
-            streams.clone(),
-        );
-        let presence_instance_id = ctx.ids.next_uuid();
         let initial_cloud_user_id = cfg
             .credentials
             .user_id
             .clone()
             .filter(|user_id| !user_id.trim().is_empty())
             .unwrap_or_else(|| ctx.bootstrap.user_id.clone());
-        let initial_workspaces = ctx
-            .bootstrap
-            .workspaces
-            .iter()
-            .map(|workspace| (workspace.workspace_id.clone(), workspace.role.clone()))
-            .collect();
-        let roost = Arc::new(crate::roost_transport::RoostTransportCoordinator::new(
-            Arc::clone(&ctx.sync_port),
-            Arc::clone(&ctx.clock),
-            ctx.room_changed_notifier.clone(),
-            Arc::clone(&ctx.local_push_sink),
-            streams.clone(),
-            &cfg.network,
-            Arc::clone(&convex),
-            ctx.machine_id.clone(),
-        )?);
-        roost.set_e2ee_provider(self.e2ee_provider.read().clone());
-        roost.set_engine_rooms(self.remote_lifecycle.read().engine_rooms.clone());
-        *self.active_roost.lock() = Some(Arc::downgrade(&roost));
         let session = CloudSessionRuntime::from_shared(
             Arc::clone(&self.convex),
             Arc::clone(&self.cfg),
@@ -533,44 +562,17 @@ impl RemoteSyncBridge for CloudSyncBridge {
             self.in_memory_reloader.clone(),
             Arc::clone(&self.remote_lifecycle),
         );
-        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let coordinator = Arc::new(CloudCoordinator {
-            ctx,
-            session,
-            streams,
-            roost,
-            monitor,
-            presence_instance_id,
-            root_cancel: root_cancel.clone(),
             auth_revoked: Arc::clone(&self.auth_revoked),
             e2ee_provider: Arc::clone(&self.e2ee_provider),
             cloud_user_id: Mutex::new(initial_cloud_user_id),
-            workspace_links: Mutex::new(BTreeMap::new()),
-            sync_machines: Mutex::new(BTreeMap::new()),
-            rooms: Mutex::new(BTreeMap::new()),
-            synced_schedules: Mutex::new(BTreeSet::new()),
-            room_sync_generations: Mutex::new(BTreeMap::new()),
-            synced_remote_flocks: Mutex::new(BTreeSet::new()),
-            session_watchers: Mutex::new(BTreeMap::new()),
-            pending_offline_rooms: Mutex::new(BTreeMap::new()),
-            retained_observers: Mutex::new(BTreeMap::new()),
-            bootstrap_inflight: Mutex::new(BTreeSet::new()),
-            known_cloud_workspaces: Mutex::new(initial_workspaces),
             e2ee_workspace_roles: Arc::clone(&self.e2ee_workspace_roles),
-            active_session_presence: Mutex::new(BTreeMap::new()),
             on_working_presence_heartbeat: Arc::clone(&self.on_working_presence_heartbeat),
-            presence_states: Mutex::new(BTreeMap::new()),
-            registration: super::registration::CloudRegistrationTracker::default(),
-            registration_wakeup_tx,
-            _registration_wakeup_rx,
-            catalog_wakeup_tx,
-            _catalog_wakeup_rx,
-            link_ready_tx,
-            _link_ready_rx,
+            ..CloudCoordinator::new(ctx, session, streams, engine_rooms, root_cancel.clone())
         });
-        coordinator.bind_roost_token_refresher();
+        let roost = &coordinator.roost;
+        roost.set_e2ee_provider(self.e2ee_provider.read().clone());
+        *self.active_roost.lock() = Some(Arc::downgrade(roost));
         let boot_coord = Arc::clone(&coordinator);
         rt.spawn(async move {
             boot_coord.bootstrap_all_workspaces().await;
@@ -579,10 +581,12 @@ impl RemoteSyncBridge for CloudSyncBridge {
         rt.spawn(async move {
             e2ee_watch_coord.watch_e2ee_state_loop().await;
         });
-        let refresh_coord = Arc::clone(&coordinator);
-        rt.spawn(async move {
-            refresh_coord.refresh_catalog_loop().await;
-        });
+        if self.paired.is_none() {
+            let refresh_coord = Arc::clone(&coordinator);
+            rt.spawn(async move {
+                refresh_coord.refresh_catalog_loop().await;
+            });
+        }
         let clock_sync_clock = Arc::clone(&coordinator.ctx.clock);
         let clock_sync_cancel = root_cancel.clone();
         self.spawn_server_clock_sync(&rt, clock_sync_clock, clock_sync_cancel);
@@ -682,31 +686,6 @@ impl CloudCoordinator {
         }
     }
 
-    /// Registers a room the user asked to upload, so the push below reaches the server.
-    pub(super) fn open_room_for_push(
-        &self,
-        workspace_id: &str,
-        room: &lody_ports::DataPlaneRoom,
-    ) -> PortResult<()> {
-        if let Some(link) = self.workspace_link_for(workspace_id)
-            && let Ok(snap) = link.auth.current()
-            && let Some((url, is_flock)) =
-                self.bundle_room_url(&snap.gateway_base_url, workspace_id, room)?
-        {
-            let entry = self.register_room_entry(workspace_id, room.clone(), url, is_flock, false);
-            // The daemon only reads the workspace catalog, except when the user asks it to write
-            // there: an import or an MCP server change.
-            if matches!(room, lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id }
-                if *flock_doc_id == format!("{workspace_id}:wf:workspace"))
-            {
-                entry
-                    .read_only
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn push_room_blocking_on(
         self: &Arc<Self>,
         rt: &tokio::runtime::Handle,
@@ -714,54 +693,22 @@ impl CloudCoordinator {
         room: lody_ports::DataPlaneRoom,
         timeout_ms: u64,
     ) -> PortResult<()> {
-        self.open_room_for_push(workspace_id, &room)?;
-        let Some((link, entry)) = self.mark_room_dirty(workspace_id, &room) else {
+        let Some(link) = self.workspace_link_for(workspace_id) else {
             return Err(PortError::new(
                 PortErrorKind::Unavailable,
                 "Remote workspace synchronization is pending",
             ));
         };
-        let done = Arc::new((
-            Mutex::new(None::<PortResult<()>>),
-            parking_lot::Condvar::new(),
-        ));
-        let done_cb = Arc::clone(&done);
         let coord = Arc::clone(self);
-        let ws_owned = workspace_id.to_string();
-        rt.spawn(async move {
-            let res = {
-                let _guard = entry.lock.lock().await;
-                if link.cancel.is_cancelled() || link.auth.is_revoked() {
-                    Err(PortError::new(
-                        PortErrorKind::Unavailable,
-                        "Remote workspace link is unavailable",
-                    ))
-                } else {
-                    coord
-                        .push_room_delta_locked(&ws_owned, &room, &entry, &link)
-                        .await
-                }
-            };
-            if let Err(ref err) = res {
-                coord.maybe_schedule_room_push_retry(&ws_owned, &room, &entry, &link, err);
-            }
-            let mut g = done_cb.0.lock();
-            *g = Some(res);
-            done_cb.1.notify_all();
-        });
-        let mut guard = done.0.lock();
-        if guard.is_none()
-            && done
-                .1
-                .wait_for(&mut guard, std::time::Duration::from_millis(timeout_ms))
-                .timed_out()
-        {
-            return Err(PortError::retryable(
+        wait_blocking(rt, timeout_ms, async move {
+            coord.push_room(&link, &room).await
+        })
+        .unwrap_or_else(|| {
+            Err(PortError::retryable(
                 "Timed out waiting for workspace synchronization",
                 None,
-            ));
-        }
-        guard.take().unwrap_or(Ok(()))
+            ))
+        })
     }
 
     pub(super) fn is_session_deleted_in_meta(&self, workspace_id: &str, session_id: &str) -> bool {
@@ -770,59 +717,6 @@ impl CloudCoordinator {
             .sync_port
             .is_meta_doc_deleted(&lody_ports::WorkspaceId(workspace_id.to_string()), &doc_id)
             .unwrap_or(false)
-    }
-
-    /// The stream a workspace-bundle room lives in, and whether it is a Flock. `None` for Roost
-    /// history, which has its own transport.
-    fn bundle_room_url(
-        &self,
-        base: &str,
-        workspace_id: &str,
-        room: &lody_ports::DataPlaneRoom,
-    ) -> PortResult<Option<(String, bool)>> {
-        let target = match room {
-            lody_ports::DataPlaneRoom::Meta => {
-                (self.meta_url_for_workspace(base, workspace_id), true)
-            }
-            lody_ports::DataPlaneRoom::Doc { doc_id } => {
-                let url = if let Some(sid) = doc_id.strip_prefix("session-")
-                    && !doc_id.starts_with("session-comment-")
-                {
-                    self.session_doc_url_for_workspace(base, workspace_id, sid)
-                } else if let Some(sched_id) = doc_id.strip_prefix("schedule-") {
-                    self.schedule_doc_url_for_workspace(base, workspace_id, sched_id)
-                } else if doc_id.starts_with("today-") {
-                    self.today_doc_url(base, workspace_id, doc_id)?
-                } else {
-                    let bucket = self.workspace_bucket_id(workspace_id);
-                    let stream_id = if let Some(tid) = doc_id.strip_prefix("task-") {
-                        format!("{workspace_id}:t:{tid}")
-                    } else if let Some(pid) = doc_id.strip_prefix("preview-comment-") {
-                        format!("{workspace_id}:pc:{pid}")
-                    } else {
-                        doc_id.clone()
-                    };
-                    crate::loro_streams::durable_stream_url_in_bucket(base, bucket, &stream_id)?
-                };
-                (url, false)
-            }
-            lody_ports::DataPlaneRoom::FlockDoc { flock_doc_id } => {
-                let url = if let Some(mid) = flock_doc_id
-                    .strip_prefix(&format!("{workspace_id}:mf:"))
-                    .filter(|s| !s.is_empty())
-                {
-                    self.machine_flock_url_for_workspace(base, workspace_id, mid)
-                } else if *flock_doc_id == format!("{workspace_id}:sr") {
-                    self.schedule_registry_url_for_workspace(base, workspace_id)
-                } else {
-                    let bucket = self.workspace_bucket_id(workspace_id);
-                    crate::loro_streams::durable_stream_url_in_bucket(base, bucket, flock_doc_id)?
-                };
-                (url, true)
-            }
-            lody_ports::DataPlaneRoom::RoostStream { .. } => return Ok(None),
-        };
-        Ok(Some(target))
     }
 
     pub(super) fn sync_bundle_room_for_read_blocking_on(
@@ -838,41 +732,15 @@ impl CloudCoordinator {
                 "Remote workspace link is unavailable",
             ));
         };
-        let snap = link.auth.current()?;
-        let Some((url, is_flock)) =
-            self.bundle_room_url(&snap.gateway_base_url, workspace_id, &room)?
-        else {
-            return Ok(());
-        };
-        let entry = self.register_room_entry(workspace_id, room.clone(), url, is_flock, false);
-        let done = Arc::new((
-            Mutex::new(None::<PortResult<()>>),
-            parking_lot::Condvar::new(),
-        ));
-        let done_cb = Arc::clone(&done);
         let coord = Arc::clone(self);
-        let ws_owned = workspace_id.to_string();
-        rt.spawn(async move {
-            let res = coord
-                .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link)
-                .await
-                .map(|_| ());
-            let mut g = done_cb.0.lock();
-            *g = Some(res);
-            done_cb.1.notify_all();
-        });
-        let mut guard = done.0.lock();
-        if guard.is_none()
-            && done
-                .1
-                .wait_for(&mut guard, std::time::Duration::from_millis(timeout_ms))
-                .timed_out()
-        {
-            return Err(PortError::retryable(
+        wait_blocking(rt, timeout_ms, async move {
+            coord.pull_room(&link, &room).await
+        })
+        .unwrap_or_else(|| {
+            Err(PortError::retryable(
                 "Timed out waiting for room sync before export",
                 None,
-            ));
-        }
-        guard.take().unwrap_or(Ok(()))
+            ))
+        })
     }
 }

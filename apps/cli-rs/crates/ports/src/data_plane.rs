@@ -204,37 +204,6 @@ pub struct EpochKeyMaterial {
     pub key_bytes: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceRemoteSyncConfig {
-    pub remote_id: String,
-    pub sync_url: String,
-    pub auth_token: String,
-    pub encrypted: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub aad_domain: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceRemoteSyncHealth {
-    Idle,
-    CatchingUp,
-    Current,
-    Paused,
-    AuthRequired,
-    WriteDenied,
-    ProtectionBlocked,
-    Retrying,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceRemoteSyncOutcome {
-    pub health: WorkspaceRemoteSyncHealth,
-    pub pending_outbox: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
 pub trait EnginePort: Send + Sync {
     fn is_connected(&self) -> bool;
     fn read_workspace_security_mode(
@@ -274,11 +243,6 @@ pub trait EnginePort: Send + Sync {
         Ok(Vec::new())
     }
     fn upsert_session_meta(&self, meta: &SessionMetaSnapshot) -> PortResult<()>;
-    fn promote_next_queued_draft(
-        &self,
-        workspace_id: &WorkspaceId,
-        session_id: &SessionId,
-    ) -> PortResult<Option<QueuedDraftItem>>;
     fn is_message_queue_paused(
         &self,
         workspace_id: &WorkspaceId,
@@ -293,11 +257,6 @@ pub trait EnginePort: Send + Sync {
         workspace_id: &WorkspaceId,
         session_id: &SessionId,
         paused: bool,
-    ) -> PortResult<()>;
-    fn install_workspace_epoch_keys(
-        &self,
-        workspace_id: &WorkspaceId,
-        keys: &[EpochKeyMaterial],
     ) -> PortResult<()>;
     fn sign_machine_turn_intent(
         &self,
@@ -315,28 +274,8 @@ pub trait EnginePort: Send + Sync {
             "e2eeScheduleAuthorization",
         ))
     }
-    fn configure_workspace_remote(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _config: &WorkspaceRemoteSyncConfig,
-    ) -> PortResult<()> {
-        Ok(())
-    }
-    fn sync_workspace_remote(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _remote_id: &str,
-    ) -> PortResult<WorkspaceRemoteSyncOutcome> {
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "workspace remote sync unavailable",
-        ))
-    }
-    fn remove_workspace_remote(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _remote_id: &str,
-    ) -> PortResult<()> {
+    /// Forgets every cloud connection of the workspace, together with edits not uploaded yet.
+    fn remove_workspace_remotes(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
     }
     /// Inspects session Loro/Meta state for positive confirmation before orphan recovery.
@@ -618,13 +557,6 @@ pub trait ScheduleRepoPort: Send + Sync {
         ))
     }
 
-    fn list_schedules(
-        &self,
-        workspace_id: &WorkspaceId,
-        query: Option<&str>,
-        limit: usize,
-        offset: usize,
-    ) -> PortResult<Vec<ScheduleRecord>>;
     fn get_schedule(
         &self,
         workspace_id: &WorkspaceId,
@@ -805,19 +737,6 @@ pub trait ScheduleRepoPort: Send + Sync {
 pub struct UnavailableScheduleRepo;
 
 impl ScheduleRepoPort for UnavailableScheduleRepo {
-    fn list_schedules(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _query: Option<&str>,
-        _limit: usize,
-        _offset: usize,
-    ) -> PortResult<Vec<ScheduleRecord>> {
-        Err(PortError::new(
-            PortErrorKind::Unavailable,
-            "schedule repository unavailable",
-        ))
-    }
-
     fn get_schedule(
         &self,
         _workspace_id: &WorkspaceId,
@@ -896,29 +815,6 @@ pub enum DataPlaneRoom {
     },
 }
 
-/// Selects the engine boundary for local frames. Encrypted frames are opened
-/// before import and must be sealed after export by the connected transport.
-#[derive(Debug, Clone, Copy)]
-pub enum RoostSyncScope<'a> {
-    Plaintext(&'a WorkspaceId),
-    Encrypted(&'a WorkspaceId),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoostExportFramesBatch {
-    pub frames: Vec<Vec<u8>>,
-    pub next_cursor: u64,
-    pub has_more: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RoostImportFramesOutcome {
-    pub changed: bool,
-    pub remote_changes_applied: bool,
-    pub has_pending_dependencies: bool,
-    pub latest_cursor: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum DataPlaneDelta {
@@ -929,29 +825,12 @@ pub enum DataPlaneDelta {
     FlockJson {
         bundle: Value,
     },
-    FlockBinary {
-        #[serde(rename = "dataBase64")]
-        data_base64: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DataPlaneSyncResult {
     pub server_version: Option<String>,
     pub payload: Option<DataPlaneDelta>,
-}
-
-/// Result of [`DataPlaneSyncPort::stream_room_delta_wire_chunks`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WireChunkExportOutcome {
-    /// Implementation does not support direct wire chunk streaming; callers fall back to
-    /// [`DataPlaneSyncPort::export_room_delta`].
-    Unsupported,
-    /// Streamed `chunk_count` wire items (0 when already up-to-date) via the callback.
-    Streamed {
-        server_version: Option<String>,
-        chunk_count: usize,
-    },
 }
 
 /// Deployment type published in machine metadata. It does not confer permissions.
@@ -1086,6 +965,21 @@ pub enum RpcTurnState {
     AwaitingHistory,
     InHistory,
     Retired,
+}
+
+/// ACP config option ids that may carry a secret and so are never stored or echoed.
+pub fn is_sensitive_acp_config_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("auth")
+        || lower.contains("bearer")
+        || lower.contains("credential")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("secret")
+        || lower.contains("token")
 }
 
 /// Reads the explicit agent configuration ID from a turn input configuration.
@@ -1472,12 +1366,6 @@ pub fn is_user_turn_repair_candidate_entry(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum MachineFlockSessionCommand {
-    Archive { session_id: String },
-    Delete { session_id: String },
-}
-
 /// Readiness state of `{workspaceId}:wf:workspace` before evaluating
 /// local-project references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1654,57 +1542,12 @@ pub trait DataPlaneSyncPort: Send + Sync {
         have_version: Option<&str>,
     ) -> PortResult<DataPlaneSyncResult>;
 
-    /// Optional low-memory path that streams outbound wire items directly as bounded
-    /// raw JSON/binary chunks to `on_chunk` without materializing a `serde_json::Value`
-    /// tree or holding all chunks in memory simultaneously.
-    ///
-    /// `max_chunk_bytes` is a soft chunking target rather than a hard ceiling: a chunk
-    /// is flushed before appending an entry that would push it over `max_chunk_bytes`,
-    /// while any single valid record larger than `max_chunk_bytes` is emitted intact in
-    /// its own 1-entry chunk and is never truncated or dropped.
-    fn stream_room_delta_wire_chunks(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _room: &DataPlaneRoom,
-        _have_version: Option<&str>,
-        _max_chunk_bytes: usize,
-        _on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
-    ) -> PortResult<WireChunkExportOutcome> {
-        Ok(WireChunkExportOutcome::Unsupported)
-    }
-
     fn import_room_delta(
         &self,
         workspace_id: &WorkspaceId,
         room: &DataPlaneRoom,
         payload: DataPlaneDelta,
     ) -> PortResult<Option<String>>;
-
-    fn merge_imported_delta_versions(
-        &self,
-        _room: &DataPlaneRoom,
-        have_version: Option<&str>,
-        _payloads: &[DataPlaneDelta],
-    ) -> PortResult<Option<String>> {
-        Ok(have_version.map(str::to_string))
-    }
-
-    /// Imports one remote delta and merges its version vector into `have_version`
-    /// in a single pass so large snapshots are neither cloned nor decoded twice.
-    fn import_room_delta_and_merge_version(
-        &self,
-        workspace_id: &WorkspaceId,
-        room: &DataPlaneRoom,
-        have_version: Option<&str>,
-        payload: DataPlaneDelta,
-    ) -> PortResult<Option<String>> {
-        let delta_for_merge = payload.clone();
-        drop(self.import_room_delta(workspace_id, room, payload)?);
-        Ok(self
-            .merge_imported_delta_versions(room, have_version, &[delta_for_merge])
-            .ok()
-            .flatten())
-    }
 
     fn flock_get_value(
         &self,
@@ -2068,14 +1911,6 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
-    fn drain_machine_flock_session_commands(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _machine_id: &str,
-    ) -> PortResult<Vec<MachineFlockSessionCommand>> {
-        Ok(Vec::new())
-    }
-
     /// Discards legacy `archiveSession` / `deleteSession` machine commands
     /// without mutating session state and returns the number of flock rows removed.
     fn discard_legacy_machine_flock_session_commands(
@@ -2212,6 +2047,19 @@ pub trait DataPlaneSyncPort: Send + Sync {
         Ok(None)
     }
 
+    fn read_history_entries(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        is_roost: bool,
+    ) -> PortResult<Vec<Value>> {
+        if is_roost {
+            self.roost_read_raw_entries(workspace_id, session_id)
+        } else {
+            self.read_loro_session_history_entries(workspace_id, session_id)
+        }
+    }
+
     fn roost_read_raw_entries(
         &self,
         _workspace_id: &WorkspaceId,
@@ -2264,56 +2112,6 @@ pub trait DataPlaneSyncPort: Send + Sync {
 
     fn roost_is_plaintext_sync_allowed(&self, _workspace_id: &WorkspaceId) -> PortResult<bool> {
         Ok(false)
-    }
-
-    fn roost_read_sync_index(
-        &self,
-        _scope: RoostSyncScope<'_>,
-        _session_id: &str,
-        _index_name: &str,
-        _key: &[u8],
-    ) -> PortResult<Option<Vec<u8>>> {
-        Ok(None)
-    }
-
-    fn roost_cas_sync_index(
-        &self,
-        _scope: RoostSyncScope<'_>,
-        _session_id: &str,
-        _index_name: &str,
-        _key: &[u8],
-        _expected: Option<&[u8]>,
-        _new_value: &[u8],
-    ) -> PortResult<bool> {
-        Ok(false)
-    }
-
-    fn roost_export_local_frames(
-        &self,
-        _scope: RoostSyncScope<'_>,
-        _session_id: &str,
-        after_cursor: u64,
-        _max_bytes: usize,
-    ) -> PortResult<RoostExportFramesBatch> {
-        Ok(RoostExportFramesBatch {
-            frames: Vec::new(),
-            next_cursor: after_cursor,
-            has_more: false,
-        })
-    }
-
-    fn roost_import_remote_frames(
-        &self,
-        _scope: RoostSyncScope<'_>,
-        _session_id: &str,
-        _frames: &[Vec<u8>],
-    ) -> PortResult<RoostImportFramesOutcome> {
-        Ok(RoostImportFramesOutcome {
-            changed: false,
-            remote_changes_applied: false,
-            has_pending_dependencies: false,
-            latest_cursor: 0,
-        })
     }
 
     /// Reads an atomic Loro snapshot and `scheduleAuthorizations` selection for E2EE checks.
@@ -2509,11 +2307,7 @@ pub trait DataPlaneSyncPort: Send + Sync {
             .history_backend
             .as_deref()
             .map_or(request.fallback_is_roost, |backend| backend == "roost");
-        let entries = if is_roost {
-            self.roost_read_raw_entries(workspace_id, session_id)?
-        } else {
-            self.read_loro_session_history_entries(workspace_id, session_id)?
-        };
+        let entries = self.read_history_entries(workspace_id, session_id, is_roost)?;
         let Some(owner_entry) = entries.iter().rev().find(|entry| {
             entry.get("id").and_then(Value::as_str) == Some(request.turn_id.as_str())
         }) else {
@@ -2544,24 +2338,23 @@ pub trait DataPlaneSyncPort: Send + Sync {
         })
     }
 
-    /// Scans active and tombstoned sessions owned by `machine_id` in one pass when supported.
+    /// Scans active and tombstoned sessions owned by `machine_id` in one pass.
     fn scan_machine_session_lifecycle(
         &self,
         _workspace_id: &WorkspaceId,
         _machine_id: &str,
-    ) -> PortResult<Option<MachineSessionLifecycleScan>> {
-        Ok(None)
+    ) -> PortResult<MachineSessionLifecycleScan> {
+        Ok(MachineSessionLifecycleScan::default())
     }
 
     /// Non-deleted, active direct children owned by the specified machine, including archives.
-    /// None means this adapter requires the full metadata fallback for diff aggregation.
     fn list_diff_children(
         &self,
         _workspace_id: &WorkspaceId,
         _machine_id: &str,
         _owner: &str,
-    ) -> PortResult<Option<Vec<SessionId>>> {
-        Ok(None)
+    ) -> PortResult<Vec<SessionId>> {
+        Ok(Vec::new())
     }
 
     /// Lists slim PR-polling metadata for active, non-archived sessions owned by `machine_id`.
@@ -2827,6 +2620,11 @@ pub trait RemoteSyncHandle: DataPlanePushSink {
 }
 
 pub trait RemoteSyncBridge: Send + Sync {
+    /// Device-only sync has no authoritative account directory.
+    fn paired_workspace(&self) -> Option<&str> {
+        None
+    }
+
     /// Connected bridges may verify Session access. Writes require explicit Host opt-in.
     fn code_collab_streams_auth(
         &self,

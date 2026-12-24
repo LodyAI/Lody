@@ -1,4 +1,5 @@
 import { ConvexError } from 'convex/values';
+import { toastManager } from '../src/lib/toast';
 import { WorkspaceOwnershipTransfer } from '../src/components/settings/workspace-ownership-transfer';
 import en from '../../../locales/en.json';
 import zhCN from '../../../locales/zh_CN.json';
@@ -822,8 +823,12 @@ describe.each([
         (button) => button.textContent === i18n.t('workspace.transfer.confirm')
       )!;
       expect(confirm.disabled).toBe(false);
+      const addToast = vi.spyOn(toastManager, 'add');
       await act(async () => confirm.click());
-      expect(document.querySelector('[role="alert"]')?.textContent).toBe(copy[key]);
+      const reported = addToast.mock.lastCall?.[0];
+      addToast.mockRestore();
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(reported?.title).toBe(copy[key]);
       await act(async () => root!.render(null));
 
       await act(async () =>

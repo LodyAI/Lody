@@ -1,9 +1,8 @@
-use super::{CloudCoordinator, SessionWatcherState, WorkspaceCloudLink, WorkspaceStreamMode};
-use lody_ports::{DataPlaneRoom, WorkspaceId};
+use super::{CloudCoordinator, WorkspaceStreamMode};
+use lody_ports::WorkspaceId;
 use lody_telemetry::ResultObserveExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// TS `connection-recovery.ts` errored-room sweep interval (30 s).
@@ -144,57 +143,21 @@ impl ControlPlaneOutageTracker {
 }
 
 impl CloudCoordinator {
+    /// Ends the remote side of `workspace_id`. Edits not uploaded yet stay queued in the engine and
+    /// go out when the workspace attaches again.
     pub(super) fn remove_workspace(&self, workspace_id: &str) {
-        self.teardown_workspace_internal(workspace_id, false);
-    }
-
-    /// Detaches the remote bridge for `workspace_id` during a prolonged control-plane outage
-    /// while preserving dirty rooms and dirty Roost sessions as pending offline work so they
-    /// are flushed automatically when the workspace re-attaches.
-    pub(super) fn detach_workspace_for_outage(&self, workspace_id: &str) {
-        self.teardown_workspace_internal(workspace_id, true);
-    }
-
-    fn teardown_workspace_internal(&self, workspace_id: &str, preserve_dirty: bool) {
-        // Remove the link first so any concurrent edits queue into pending_offline_rooms
-        // while we inspect in-flight push locks, then cancel the link only after collecting
-        // dirty/in-flight rooms and Roost sessions.
         let removed_link = self.workspace_links.lock().remove(workspace_id);
-        let dirty_rooms: Vec<DataPlaneRoom> = {
-            let mut rooms = self.rooms.lock();
-            let dirty = if preserve_dirty {
-                rooms
-                    .iter()
-                    .filter(|((ws, _), entry)| {
-                        ws == workspace_id
-                            && (entry.dirty.load(Ordering::SeqCst)
-                                || entry.push_queued.load(Ordering::SeqCst)
-                                || entry.lock.try_lock().is_err())
-                    })
-                    .map(|((_, room), _)| room.clone())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            rooms.retain(|(ws, _), _| ws != workspace_id);
-            dirty
-        };
-        if preserve_dirty {
-            self.roost.detach_workspace_for_outage(workspace_id);
-        } else {
-            self.roost.remove_workspace(workspace_id);
-        }
+        self.roost.remove_workspace(workspace_id);
         if let Some(link) = removed_link {
             link.shutdown();
         }
-        {
-            let mut gens = self.room_sync_generations.lock();
-            gens.retain(|(ws, _), _| ws != workspace_id);
-            self.ctx
-                .sync_port
-                .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
-                .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
-        }
+        self.room_sync_generations
+            .lock()
+            .retain(|(ws, _), _| ws != workspace_id);
+        self.ctx
+            .sync_port
+            .clear_remote_workspace_bootstrap(&WorkspaceId(workspace_id.to_string()))
+            .log_debug_if_err("cloud_bridge.clear_remote_workspace_bootstrap");
         self.sync_machines.lock().remove(workspace_id);
         self.synced_schedules
             .lock()
@@ -202,62 +165,20 @@ impl CloudCoordinator {
         self.synced_remote_flocks
             .lock()
             .retain(|(ws, _)| ws != workspace_id);
-        let removed_watchers: Vec<Arc<SessionWatcherState>> = {
-            let mut watchers = self.session_watchers.lock();
-            let keys: Vec<(String, String)> = watchers
-                .keys()
-                .filter(|(ws, _)| ws == workspace_id)
-                .cloned()
-                .collect();
-            keys.into_iter()
-                .filter_map(|k| watchers.remove(&k))
-                .collect()
-        };
-        for watcher in removed_watchers {
+        self.session_watchers.lock().retain(|(ws, _), watcher| {
+            if ws != workspace_id {
+                return true;
+            }
             watcher.cancel.cancel();
             watcher.transient_wake.notify_one();
-        }
-        if preserve_dirty {
-            for room in dirty_rooms {
-                self.queue_offline_room(workspace_id, &room);
-            }
-        } else {
-            self.pending_offline_rooms.lock().remove(workspace_id);
-            self.clear_workspace_today_pending(workspace_id);
-        }
+            false
+        });
         self.active_session_presence
             .lock()
             .retain(|(ws, _), _| ws != workspace_id);
         self.presence_states.lock().remove(workspace_id);
         self.registration.on_workspace_removed(workspace_id);
         self.notify_link_state_changed();
-    }
-
-    /// Runs normal (non-410) Meta SSE catch-up recovery:
-    /// 1. Wakes and resets push backoff for any dirty rooms in `workspace_id`.
-    /// 2. Re-queues any rooms that were marked dirty while offline.
-    /// 3. Flushes offline Roost writes for `workspace_id`.
-    /// 4. Re-runs session and schedule sync asynchronously on `link`.
-    pub(super) fn on_meta_sse_caught_up(
-        self: &Arc<Self>,
-        workspace_id: &str,
-        link: &Arc<WorkspaceCloudLink>,
-    ) {
-        link.wake_push_retries();
-        for offline_room in self.take_offline_rooms(workspace_id) {
-            let coord = Arc::clone(self);
-            let ws_owned = workspace_id.to_string();
-            link.spawn(async move {
-                coord.push_room_delta(&ws_owned, offline_room).await;
-            });
-        }
-        self.roost.flush_offline_workspace(Arc::clone(link));
-        let coord = Arc::clone(self);
-        let ws = workspace_id.to_string();
-        link.spawn(async move {
-            coord.ensure_machine_sessions_synced(&ws).await;
-            coord.ensure_workspace_schedules_synced(&ws).await;
-        });
     }
 
     /// Marks all currently attached plaintext workspace remote bridges offline without
@@ -275,7 +196,7 @@ impl CloudCoordinator {
                 workspace_id = %ws,
                 "control-plane outage grace window elapsed; marking plaintext remote bridge offline"
             );
-            self.detach_workspace_for_outage(ws);
+            self.remove_workspace(ws);
         }
         plaintext_ws
     }
@@ -319,7 +240,7 @@ impl CloudCoordinator {
                 workspace_id = %ws,
                 "suspending encrypted remote bridge: control-plane outage exceeded authority limit without ledger confirmation"
             );
-            self.detach_workspace_for_outage(&ws);
+            self.remove_workspace(&ws);
         }
         for ws in actions.resume_encrypted {
             lody_telemetry::tracing::info!(

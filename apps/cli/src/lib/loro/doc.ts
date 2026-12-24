@@ -1055,15 +1055,13 @@ export class LoroDocumentManager {
   }
 
   private startRoostCloudHistory(): void {
-    if (this.nativeRoost && this.encryptedWorkspace) return;
+    // Only the private session provider knows the pair and sharing policy.
+    const privateOnly = Boolean(this.nativeRoost && this.encryptedWorkspace);
     const machineId = this.roostCloudHistoryMachineId;
     const nativePlaintextRemoteReadOnly =
       Boolean(this.nativeRoost) && !this.encryptedWorkspace && Boolean(machineId);
     const commandRemoteReadOnly =
-      !this.nativeRoost &&
-      !machineId &&
-      this.encryptedCommandRoostRemoteReadEnabled &&
-      Boolean(this.encryptedWorkspace);
+      !machineId && this.encryptedCommandRoostRemoteReadEnabled && Boolean(this.encryptedWorkspace);
     const remoteReadOnly = nativePlaintextRemoteReadOnly || commandRemoteReadOnly;
     const config = this.remoteStreamsConfig;
     if (
@@ -1270,6 +1268,7 @@ export class LoroDocumentManager {
         webSocketEnabled: activeConfig.webSocketEnabled,
         auth: activeConfig.auth,
         isOwned: async (sessionId, signal) => {
+          if (privateOnly && !sessionId.startsWith('ps1_')) return false;
           const versionBefore = knownMetaVersion.get(sessionId) ?? 0;
           const meta = await metadata(sessionId, signal);
           if ((knownMetaVersion.get(sessionId) ?? 0) === versionBefore) {
@@ -1373,7 +1372,7 @@ export class LoroDocumentManager {
         }
       },
       {
-        query: { prefix: SESSION_DOC_PREFIX },
+        query: { prefix: privateOnly ? `${SESSION_DOC_PREFIX}ps1_` : SESSION_DOC_PREFIX },
         filter: {
           kinds: ['doc-metadata', 'doc-existence-changed'],
           metadataFields: [...trackedFields],
@@ -1469,7 +1468,7 @@ export class LoroDocumentManager {
     sessionId: SessionId,
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
   ): Promise<boolean> {
-    if (this.nativeRoost) {
+    if (this.hasNativeRoostHistory(sessionId)) {
       if (!this.encryptedWorkspace) {
         const record = await this.repo.getDocMeta(getSessionRoomId(sessionId));
         const sessionMeta = !isLoroRepoDocDeleted(record)
@@ -1925,8 +1924,20 @@ export class LoroDocumentManager {
     await this.nativeCloudWorkspaceAttach;
   }
 
-  hasNativeRoostHistory(): boolean {
-    return this.nativeRoost !== null;
+  hasNativeRoostHistory(sessionId?: SessionId): boolean {
+    return this.nativeRoost !== null && !this.usesPrivateSessionProvider(sessionId);
+  }
+
+  private usesPrivateSessionProvider(sessionId?: SessionId): boolean {
+    return Boolean(this.encryptedWorkspace && sessionId?.startsWith('ps1_'));
+  }
+
+  private sessionBackendFactory(sessionId: SessionId) {
+    return (
+      this.sessionHistoryFactory ??
+      (this.usesPrivateSessionProvider(sessionId) ? undefined : this.nativeRoost?.historyFactory) ??
+      this.ownerHistoryRouter
+    );
   }
 
   private expectsNativeRoostCloudSync(): boolean {
@@ -1976,6 +1987,8 @@ export class LoroDocumentManager {
     sessionId: SessionId,
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal }
   ): Promise<boolean> {
+    if (this.usesPrivateSessionProvider(sessionId))
+      return this.syncRoostCloudHistory(sessionId, options);
     if (!this.nativeRoost) return true;
     const adapter = await this.getNativeRoostAdapter();
     return await adapter.syncStream(getLoroSessionHistoryStreamId(this.workspaceId, sessionId), {
@@ -3893,7 +3906,7 @@ export class LoroDocumentManager {
         sessionId,
         (sessionDocId) => this.unloadDocRoom(sessionDocId),
         this.logger,
-        this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+        this.sessionBackendFactory(sessionId),
         this.encryptedWorkspace?.repositoryDirectory,
         (localStreamId) => this.enqueueRoostCloudHistory(sessionId, false, localStreamId),
         (syncOptions) => this.syncRoostCloudHistory(sessionId, syncOptions),
@@ -3999,7 +4012,7 @@ export class LoroDocumentManager {
           sessionId,
           (snapshotDocId) => this.unloadDocRoom(snapshotDocId),
           this.logger,
-          this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+          this.sessionBackendFactory(sessionId),
           this.encryptedWorkspace?.repositoryDirectory,
           undefined,
           undefined,
@@ -4017,6 +4030,7 @@ export class LoroDocumentManager {
         if (
           historyBackend === 'roost' &&
           this.nativeRoost &&
+          !this.usesPrivateSessionProvider(sessionId) &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
           !this.cleaningUp &&
@@ -4096,7 +4110,7 @@ export class LoroDocumentManager {
             await this.unloadDocRoom(readDocId);
           },
           this.logger,
-          this.sessionHistoryFactory ?? this.nativeRoost?.historyFactory ?? this.ownerHistoryRouter,
+          this.sessionBackendFactory(sessionId),
           this.encryptedWorkspace?.repositoryDirectory,
           undefined,
           undefined,
@@ -4114,6 +4128,7 @@ export class LoroDocumentManager {
         if (
           historyBackend === 'roost' &&
           this.nativeRoost &&
+          !this.usesPrivateSessionProvider(sessionId) &&
           !this.offline &&
           !this.isRemotePlaintextSessionMeta(sessionMeta) &&
           options.remoteSyncTimeoutMs > 0 &&
@@ -5398,7 +5413,12 @@ export class LoroDocumentManager {
    * replica otherwise. Reads through it never open, adopt or arm the document.
    */
   async openIdleSessionReader(sessionId: SessionId) {
-    if (!this.nativeMeta || this.peekSessionDoc(sessionId)) return undefined;
+    if (
+      !this.nativeMeta ||
+      this.usesPrivateSessionProvider(sessionId) ||
+      this.peekSessionDoc(sessionId)
+    )
+      return undefined;
     const roomId = getSessionRoomId(sessionId);
     if (!isNativeSessionDocId(roomId)) return undefined;
     const record = await this.repo.getDocMeta(roomId);

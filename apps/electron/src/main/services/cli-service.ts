@@ -16,6 +16,7 @@ import { basename, dirname, join, resolve as resolvePath } from 'node:path'
 import { app, powerSaveBlocker, type WebContents } from 'electron'
 import { Effect, Layer, Logger, LogLevel, References } from 'effect'
 import type { AutomationControlRequest } from '@lody/shared/automations'
+import type { LocalWorkspaceControlRequest } from '@lody/shared/local-workspaces'
 import {
   signalChildTreeNowLegacy,
   startProcessLegacy,
@@ -1891,6 +1892,12 @@ export class CliService {
       return denied
     }
     return denied
+  }
+
+  async sendLocalWorkspaceControl(message: LocalWorkspaceControlRequest) {
+    return await Effect.runPromise(
+      this.localControlClient.localWorkspaceControl(message, { timeoutMs: 30_000 })
+    )
   }
 
   async sendLocalAutomationControl(message: AutomationControlRequest) {

@@ -228,9 +228,10 @@ async function scan() {
               );
               assert.ok(data.links.includes(guideTab ? blog : `${blog}guides/`));
               assert.equal(data.links.includes(`${blog}handoff-claude-code-session/`), guideTab);
-              if (locale === 'en') {
-                assert.equal(data.links.includes(directoryPath(switchGuide)), guideTab);
-              }
+              assert.equal(
+                data.links.includes(`${localePrefix(locale)}${directoryPath(switchGuide)}`),
+                guideTab
+              );
               assert.equal(data.links.includes(`${blog}1k-stars-remotion-video/`), !guideTab);
             } else if (
               /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?docs(?:\/|$)/u.test(urlPath) ||

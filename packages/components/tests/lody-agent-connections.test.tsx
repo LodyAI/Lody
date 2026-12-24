@@ -7,6 +7,7 @@ import {
   type LodyAgentConnectionsProps,
 } from '../src/components/settings/lody-agent-connections';
 import { initI18n } from '../src/i18n';
+import { toastManager } from '../src/lib/toast';
 
 let container: HTMLDivElement;
 let root: Root;
@@ -176,8 +177,10 @@ describe('LodyAgentConnections', () => {
     expect(props.onRetry).toHaveBeenCalledOnce();
   });
 
-  it('adds a custom endpoint in one form and keeps the draft when saving fails', async () => {
-    vi.mocked(props.onCreate).mockRejectedValueOnce(new Error('bad endpoint'));
+  it('closes the endpoint form at once and reopens it with the draft when saving fails', async () => {
+    const addToast = vi.spyOn(toastManager, 'add');
+    const request = Promise.withResolvers<void>();
+    vi.mocked(props.onCreate).mockReturnValueOnce(request.promise);
     await render({ providers: [], credentials: [] });
     await click(button('Add endpoint'));
     await typeInto(field('Name'), 'Acme Gateway');
@@ -197,10 +200,19 @@ describe('LodyAgentConnections', () => {
       protocol: 'anthropic-messages',
       baseUrl: 'https://gateway.acme.dev',
     });
-    expect(dialog.querySelector('[role="alert"]')?.textContent).toContain('Could not add');
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    await act(async () => request.reject(new Error('bad endpoint')));
+    const failure = addToast.mock.lastCall?.[0];
+    addToast.mockRestore();
+    expect(failure?.actionProps?.children).toBe('Edit');
+    await act(async () => failure?.actionProps?.onClick?.({} as never));
+    const reopened = document.querySelector('[role="dialog"]')!;
+    expect(reopened.querySelector('[role="alert"]')?.textContent).toContain('Could not add');
+    expect(field('Base URL').value).toBe('https://gateway.acme.dev');
     expect(field('Name').value).toBe('Acme Gateway');
 
-    await click(button('Add endpoint', dialog));
+    await click(button('Add endpoint', reopened));
     expect(props.onCreate).toHaveBeenCalledTimes(2);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
   });

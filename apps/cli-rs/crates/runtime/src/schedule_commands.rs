@@ -1,7 +1,7 @@
 use crate::DaemonRuntime;
 use crate::ts_schedule_sync_gate::{
-    TsWorkspaceExecutionGate, evaluate_ts_workspace_gate, is_ts_schedule_doc_synced_for_runtime,
-    verify_connected_schedule_member_access,
+    TsWorkspaceExecutionGate, evaluate_ts_workspace_gate, handle_schedule_room_changed,
+    is_ts_schedule_doc_synced_for_runtime, verify_connected_schedule_member_access,
 };
 use lody_app::AppResponse;
 use lody_kernel::{KernelScheduleTrigger, validate_trigger};
@@ -97,26 +97,13 @@ async fn verify_target_member_access(
 }
 
 impl DaemonRuntime {
-    fn notify_schedule_change(&self, workspace_id: &WorkspaceId) {
-        if let Some(wake) = self
-            .workspaces
-            .read()
-            .get(workspace_id)
-            .and_then(|m| m.supervisor_wake().cloned())
-        {
-            wake.notify_one();
-        }
-    }
-
     fn notify_schedule_rooms_updated(&self, workspace_id: &WorkspaceId, schedule_id: &str) {
-        self.notify_schedule_change(workspace_id);
+        let registry = DataPlaneRoom::FlockDoc {
+            flock_doc_id: format!("{}:sr", workspace_id.0),
+        };
+        handle_schedule_room_changed(self, workspace_id, &registry);
         if let Some(sink) = self.push_sink_slot.read().clone() {
-            sink.notify_room_updated(
-                &workspace_id.0,
-                DataPlaneRoom::FlockDoc {
-                    flock_doc_id: format!("{}:sr", workspace_id.0),
-                },
-            );
+            sink.notify_room_updated(&workspace_id.0, registry);
             sink.notify_room_updated(
                 &workspace_id.0,
                 DataPlaneRoom::Doc {

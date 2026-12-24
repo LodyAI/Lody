@@ -1,5 +1,6 @@
 //! Local/ordinary workspace `machine/agent-config` control over the machine's private store.
 
+use crate::text::non_empty_str;
 use crate::{DaemonRuntime, ProviderSetupChecker};
 
 impl DaemonRuntime {
@@ -518,7 +519,14 @@ fn verify_workspace_and_owner(
 
     if let Some(dir) = runtime.project_catalog_data_dir.as_deref() {
         let catalog = read_workspace_catalog(dir)?;
-        catalog_owner = read_catalog_or_local_owner(dir, catalog.as_ref())?;
+        let is_local = lody_ports::is_local_workspace_id(&workspace_id.0);
+        // A logged-in account does not own local workspaces; the machine's identity does.
+        let owner_catalog = catalog.as_ref().filter(|catalog| {
+            !is_local
+                || non_empty_str(catalog.pointer("/identity/userId"))
+                    .is_some_and(|uid| uid.starts_with("local:"))
+        });
+        catalog_owner = read_catalog_or_local_owner(dir, owner_catalog)?;
         if let Some(catalog) = catalog {
             let rows = catalog["workspaces"].as_array().ok_or_else(|| {
                 PortError::new(
@@ -620,12 +628,6 @@ fn notify_agent_config_rooms_changed(runtime: &DaemonRuntime, workspace_id: &Wor
     }
 }
 
-fn non_empty_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 fn read_workspace_catalog(data_dir: &Path) -> PortResult<Option<Value>> {
     let path = data_dir.join("workspace-catalog.json");
     match fs::read_to_string(&path) {
@@ -679,6 +681,6 @@ fn read_catalog_or_local_owner(
 
 fn is_local_workspace_row(row: &Value, ws_id: &str) -> bool {
     ws_id == LOCAL_WORKSPACE_ID
-        || ws_id.starts_with("lw_")
+        || lody_ports::is_local_workspace_id(ws_id)
         || row.get("slug").and_then(Value::as_str) == Some("local")
 }

@@ -313,7 +313,7 @@ fn select_project_workspaces(
         .into_iter()
         .map(|view| {
             let id = view.workspace_id;
-            let local = id.0 == LOCAL_PROJECT_WORKSPACE || id.0.starts_with("lw_");
+            let local = id.0 == LOCAL_PROJECT_WORKSPACE || lody_ports::is_local_workspace_id(&id.0);
             let name = id.0.clone();
             (id, (name, local))
         })
@@ -347,7 +347,7 @@ fn select_project_workspaces(
                     };
                     catalog_has_legacy_local |= id == LOCAL_PROJECT_WORKSPACE;
                     let local = id == LOCAL_PROJECT_WORKSPACE
-                        || id.starts_with("lw_")
+                        || lody_ports::is_local_workspace_id(id)
                         || row["slug"].as_str() == Some("local");
                     has_cloud_catalog |= !local;
                     let workspace = WorkspaceId(id.to_owned());
@@ -573,12 +573,12 @@ mod tests {
     use crate::{SystemClock, SystemIdGenerator};
     use lody_ports::{
         ClockPort, DataPlaneDelta, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort,
-        DataPlaneSyncResult, EnginePort, EpochKeyMaterial, GitHostInstanceDescriptor,
-        IdGeneratorPort, LocalProjectGitSummary, MachineId, ManagedArtifactSource, QueuedDraftItem,
-        SessionId, SessionMetaSnapshot, StaticMachineIdentity, StorageLeaseMode,
-        UnavailableAutomationSandbox, UnavailableAutomationStore, UnavailableGithubPollerClient,
-        UnavailablePrPollerStore, UnavailablePtyPort, UnavailableScheduleLedger,
-        UnavailableScheduleRepo, WorkspaceSecurityMode, WorktreeLease, WorktreePort,
+        DataPlaneSyncResult, EnginePort, GitHostInstanceDescriptor, IdGeneratorPort,
+        LocalProjectGitSummary, MachineId, ManagedArtifactSource, SessionId, SessionMetaSnapshot,
+        StaticMachineIdentity, StorageLeaseMode, UnavailableAutomationSandbox,
+        UnavailableAutomationStore, UnavailableGithubPollerClient, UnavailablePrPollerStore,
+        UnavailablePtyPort, UnavailableScheduleLedger, UnavailableScheduleRepo,
+        WorkspaceSecurityMode, WorktreeLease, WorktreePort,
     };
     use parking_lot::Mutex;
     use serde_json::json;
@@ -606,25 +606,11 @@ mod tests {
         fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
             Ok(())
         }
-        fn promote_next_queued_draft(
-            &self,
-            _: &WorkspaceId,
-            _: &SessionId,
-        ) -> PortResult<Option<QueuedDraftItem>> {
-            Ok(None)
-        }
         fn set_message_queue_paused(
             &self,
             _: &WorkspaceId,
             _: &SessionId,
             _: bool,
-        ) -> PortResult<()> {
-            Ok(())
-        }
-        fn install_workspace_epoch_keys(
-            &self,
-            _: &WorkspaceId,
-            _: &[EpochKeyMaterial],
         ) -> PortResult<()> {
             Ok(())
         }

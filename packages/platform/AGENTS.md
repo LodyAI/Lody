@@ -17,6 +17,11 @@ telemetry, or managed-runtime downloads, as routed by the root instructions.
   roots may inject `cloud` without forking those shared packages.
 - The default desktop entry is local-only and must not make authenticated product-cloud requests;
   public managed-runtime artifact downloads are the explicit exception.
+- A cloud desktop on the Rust engine also carries local workspaces. The open page's
+  workspace picks the provider tree, so ask `useIsLocalComposition()` whether a page is
+  local, not the build-time platform or `usePlatform().kind` (product tours nest a fake
+  one). Signed out, such a build sends no authenticated product-cloud request and no
+  telemetry. [Spec](../../specs/local-workspaces.zh.md).
 - An absent platform selector resolves to `local`; cloud builds require an explicit platform selector and deployment values; local builds must
   not accept or discover staging/production deployment presets.
 - Local CLI, renderer, and Electron-main telemetry is hard-disabled even when

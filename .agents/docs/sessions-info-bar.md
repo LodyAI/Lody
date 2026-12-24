@@ -297,7 +297,10 @@ offline non-merged `SessionMeta.autoDelivery` remains fallback evidence that it 
 on). Selecting Auto delivery opens `AutoDeliveryDialog`, which detects whether
 an open or draft PR/MR is linked and shows neutral guidance to create one (or make
 changes first) when none is linked, or lets the user retune or turn off an active
-delivery. Intent: [Spec](../../specs/session-auto-delivery.md).
+delivery. The dialog closes on the click: `useLocalSessionContinuation` overlays the
+unconfirmed setting until the owning Host answers, and `useAutoDeliveryDisplay` shows
+"Starting…" (or hides the status line after turning off) until the Host publishes
+`SessionMeta.autoDelivery`. A failed change rolls both back and reports a toast. Intent: [Spec](../../specs/session-auto-delivery.md).
 
 ## Repositories panel and the active repository
 

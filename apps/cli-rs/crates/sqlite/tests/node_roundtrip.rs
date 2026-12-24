@@ -520,7 +520,11 @@ fn pebble_node_to_rust_to_node_sqlite_roundtrip_is_lossless_and_schema_strict() 
 
         // Historical Node delegated operation is readable from Rust.
         let node_op = store
-            .get_delegated_result_by_operation(&ws, "op_node_hist_1")
+            .list_delegated_results(&ws, None, 100)
+            .map(|rows| {
+                rows.into_iter()
+                    .find(|r| r.operation_id == "op_node_hist_1")
+            })
             .expect("read historical node op")
             .expect("op_node_hist_1 present");
         assert!(node_op.succeeded);

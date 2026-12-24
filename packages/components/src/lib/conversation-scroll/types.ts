@@ -59,9 +59,16 @@ export interface EntryAnchorRequest {
   /**
    * How an unread entry positions the viewport:
    * - `'anchor-top'` (default): align `rowKey` to `contentTop` in `read` mode.
-   * - `'follow'`: supersede stale `read` state and follow the bottom.
+   * - `'follow'`: follow the bottom (superseding stale `read` state unless
+   *   `preserveReadIntent` is set).
    */
   mode?: 'anchor-top' | 'follow';
+  /**
+   * When true, an existing `read` intent (restored from `savedState` or held
+   * while a tab was hidden) wins over this entry anchor instead of being pulled
+   * away from the reader's position.
+   */
+  preserveReadIntent?: boolean;
 }
 
 export type Intent =

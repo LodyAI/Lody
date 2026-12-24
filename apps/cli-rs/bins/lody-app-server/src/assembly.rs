@@ -30,6 +30,8 @@ use lody_app_protocol::{
 use lody_backend::{E2eeMachineLifecycleController, E2eeWorkspaceAccessProvider};
 #[cfg(feature = "connected")]
 use lody_client::BlindE2eeBackendFactory;
+#[cfg(feature = "connected")]
+use lody_client::room_sync::{OwnedEngineRooms, SharedEngineRooms};
 use lody_client::{
     AtRestKeyRing, ClientE2eeEngine, ClientHostBridge, LocalAgentE2eeControlPort, LodyClientPort,
     LodyClientRuntime, LoroE2eeRuntimeEngine,
@@ -254,9 +256,9 @@ pub struct DaemonSubsystemConfig {
     pub backend: Option<Arc<dyn BackendPort>>,
     #[cfg(feature = "connected")]
     pub convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
-    /// Set when the workspace client shares this daemon's engine and carries its room sync.
+    /// Set when the workspace client shares this daemon's engine, and so owns its cloud remotes.
     #[cfg(feature = "connected")]
-    pub engine_rooms: Option<Arc<dyn lody_backend::EngineRoomSync>>,
+    pub engine_rooms: Option<Arc<dyn lody_core::EngineRooms>>,
     /// Pre-acquired storage lease owned by the outer `lody-app-server` process so
     /// `LocalDaemonSubsystemFactory` never re-acquires `storage.lock`.
     /// Declared after `in_memory_hub` so the hub (`loro/files.lock`) drops before the lease.
@@ -452,7 +454,7 @@ impl lody_backend::InMemoryCredentialReloader for DesktopHostCredentialReloader 
             Err(err) => return Err(err),
         };
         if let Some(ref ctrl) = self.e2ee_controller {
-            ctrl.set_auth_token(Some(creds.token.clone()));
+            // A CLI API key is an action argument, never a Convex bearer JWT.
             ctrl.set_cli_token(Some(creds.token.clone()));
         }
         sync_control_backend_credentials(self.convex_control.as_ref(), Some(creds.clone()));
@@ -499,7 +501,7 @@ async fn attach_e2ee_controller_to_bridge(
         return;
     };
     if let Some(tok) = cli_token {
-        ctrl.set_auth_token(Some(tok.clone()));
+        // Keep the machine device grant separate from personal Convex authentication.
         ctrl.set_cli_token(Some(tok));
     }
     bridge.set_e2ee_provider(Some(
@@ -519,7 +521,7 @@ pub(crate) async fn resolve_embedded_remote_sync(
     machine_id: &str,
     e2ee_controller: Option<&Arc<E2eeMachineLifecycleController>>,
     remote_automation: Option<&crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring>,
-) -> Option<(Arc<dyn lody_ports::RemoteSyncBridge>, Option<String>)> {
+) -> Option<(Arc<lody_backend::CloudSyncBridge>, Option<String>)> {
     let host_env = config.host_env.as_ref();
     let ca_from_env = host_env.and_then(ca_bundle_from_host_env);
     let profile_with_ca = resolve_embedded_cloud_profile(config);
@@ -571,24 +573,19 @@ pub(crate) async fn resolve_embedded_remote_sync(
                 crate::remote_automation_wiring::configure_embedded_bridge(
                     &bridge,
                     remote_automation,
-                    config.engine_rooms.as_ref(),
                 );
                 let disk_token = lody_backend::load_server_bearer_token(&config.data_dir, profile);
                 attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, disk_token).await;
-                return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
+                return Some((bridge, None));
             }
         } else if let Some(bridge) = lody_backend::CloudSyncBridge::from_env_with_ca(
             cloud_env.clone(),
             &config.data_dir,
             ca_from_env.clone(),
         ) {
-            crate::remote_automation_wiring::configure_embedded_bridge(
-                &bridge,
-                remote_automation,
-                config.engine_rooms.as_ref(),
-            );
+            crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, None).await;
-            return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
+            return Some((bridge, None));
         }
     }
 
@@ -752,16 +749,9 @@ pub(crate) async fn resolve_embedded_remote_sync(
         Some(reloader),
     ) {
         Ok(bridge) => {
-            crate::remote_automation_wiring::configure_embedded_bridge(
-                &bridge,
-                remote_automation,
-                config.engine_rooms.as_ref(),
-            );
+            crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, cli_token).await;
-            Some((
-                bridge as Arc<dyn lody_ports::RemoteSyncBridge>,
-                confirmed_user_id,
-            ))
+            Some((bridge, confirmed_user_id))
         }
         Err(err) => {
             lody_telemetry::tracing::warn!(
@@ -797,7 +787,7 @@ struct EmbeddedDeferredRemoteSyncResolver {
     #[cfg(feature = "connected")]
     convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
     #[cfg(feature = "connected")]
-    engine_rooms: Option<Arc<dyn lody_backend::EngineRoomSync>>,
+    engine_rooms: Arc<dyn lody_core::EngineRooms>,
     #[cfg(feature = "connected")]
     remote_automation: Option<Arc<crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring>>,
 }
@@ -825,7 +815,7 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
                 #[cfg(feature = "connected")]
                 convex_control: self.convex_control.clone(),
                 #[cfg(feature = "connected")]
-                engine_rooms: self.engine_rooms.clone(),
+                engine_rooms: None,
                 server_profile: self.server_profile.clone(),
                 host_bridge: self.host_bridge.clone(),
                 desktop_host_managed: self.desktop_host_managed,
@@ -842,13 +832,14 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
             };
             #[cfg(feature = "connected")]
             {
-                resolve_embedded_remote_sync(
+                let (bridge, user_id) = resolve_embedded_remote_sync(
                     &cfg,
                     &machine_id,
                     self.e2ee_controller.as_ref(),
                     self.remote_automation.as_deref(),
                 )
-                .await
+                .await?;
+                Some((bridge.with_rooms(Arc::clone(&self.engine_rooms)), user_id))
             }
             #[cfg(not(feature = "connected"))]
             {
@@ -1048,7 +1039,15 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                             #[cfg(feature = "connected")]
                             convex_control: self.config.convex_control.clone(),
                             #[cfg(feature = "connected")]
-                            engine_rooms: self.config.engine_rooms.clone(),
+                            engine_rooms: self.config.engine_rooms.clone().unwrap_or_else(|| {
+                                let client = engine_hub
+                                    .engine()
+                                    .connect_in_process(ClientOptions::default());
+                                let hub = Arc::clone(&engine_hub);
+                                Arc::new(OwnedEngineRooms::new(client, move |ws| {
+                                    hub.workspace_security_mode(ws)
+                                }))
+                            }),
                             #[cfg(feature = "connected")]
                             remote_automation: remote_automation.clone(),
                         });
@@ -1091,7 +1090,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
             };
             runtime.tonbo_hold().mark_activity("daemon-start");
             let mut task = tokio::spawn(async move {
-                Box::pin(lody_entry::serve_local_daemon_with_options(
+                Box::pin(lody_entry::serve_local_daemon(
                     &data_dir,
                     &home_dir,
                     &namespace,
@@ -2819,13 +2818,10 @@ pub async fn build_assembled_server_state(
         clock: Arc::clone(&config.clock),
     });
     #[cfg(feature = "connected")]
-    if config.desktop_host_managed
-        && let Some(hub) = daemon_config.in_memory_hub.clone()
-    {
-        daemon_config.engine_rooms = Some(Arc::new(crate::engine_rooms::SharedEngineRooms(
-            lody_client::room_sync::EngineRooms::new(&client_runtime, move |ws| {
-                hub.workspace_security_mode(ws)
-            }),
+    if let Some(hub) = daemon_config.in_memory_hub.clone() {
+        daemon_config.engine_rooms = Some(Arc::new(SharedEngineRooms::new(
+            &client_runtime,
+            move |ws| hub.workspace_security_mode(ws),
         )));
     }
     let client_port: Arc<dyn LodyClientPort> = Arc::new(AssembledLodyClientPort::with_repo_client(

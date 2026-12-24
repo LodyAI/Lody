@@ -1760,11 +1760,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
     let sid = sink.session_id.clone();
     let is_roost = sink.is_roost;
     let Some((entries, control)) = tokio::task::spawn_blocking(move || {
-        let entries = if is_roost {
-            dp.roost_read_raw_entries(&ws, &sid)?
-        } else {
-            dp.read_loro_session_history_entries(&ws, &sid)?
-        };
+        let entries = dp.read_history_entries(&ws, &sid, is_roost)?;
         Ok::<_, PortError>((entries, dp.read_loro_session_control(&ws, &sid)?))
     })
     .await
@@ -1793,6 +1789,13 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
     let user_id = entry["userId"].as_str().or(meta.owner_user_id.as_deref());
     let now_ms = sink.clock.now_epoch_ms().as_u64();
     let now_iso = sink.clock.now_iso_utc();
+    // The Node daemon names replies differently.
+    let assistant_id = entries
+        .iter()
+        .rev()
+        .find(|entry| entry["role"] == "assistant" && entry["userTurnId"] == turn_id)
+        .and_then(|entry| entry["id"].as_str())
+        .map_or_else(|| format!("assistant-{turn_id}"), str::to_string);
     let expected_cont = format!("{INTERRUPTED_TURN_CONTINUATION_ID_PREFIX}{turn_id}");
     let superseded = meta
         .latest_user_msg_id
@@ -1827,7 +1830,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
                 .persist_user_turn_outcome(&tid, "canceled", false)
                 .await;
             let end_ok = sink
-                .end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
+                .end_assistant_turn(&tid, &assistant_id, now_ms, None)
                 .await;
             let cont_ok = if let Some(cont_id) = continuation_turn_id {
                 sink.append_interrupted_continuation(&tid, &cont_id, user_id, &now_iso)
@@ -1851,7 +1854,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
             let end_ok = sink
                 .end_assistant_turn(
                     &tid,
-                    &format!("assistant-{tid}"),
+                    &assistant_id,
                     now_ms,
                     Some("Session interrupted by daemon restart.".to_string()),
                 )
@@ -1859,7 +1862,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
             let notice_ok = sink
                 .record_chat_failed_notice(
                     &tid,
-                    &format!("assistant-{tid}"),
+                    &assistant_id,
                     &notice_id,
                     reason_code,
                     &message,
@@ -2050,12 +2053,10 @@ fn export_flock_room_bundle(
     match result.payload {
         Some(DataPlaneDelta::FlockJson { bundle }) => Ok(bundle),
         None => Ok(json!({ "entries": {} })),
-        Some(DataPlaneDelta::DocUpdate { .. } | DataPlaneDelta::FlockBinary { .. }) => {
-            Err(PortError::new(
-                PortErrorKind::Internal,
-                "agent config lookup expected a Flock export",
-            ))
-        }
+        Some(DataPlaneDelta::DocUpdate { .. }) => Err(PortError::new(
+            PortErrorKind::Internal,
+            "agent config lookup expected a Flock export",
+        )),
     }
 }
 
@@ -2712,11 +2713,7 @@ rl.on("line", (line) => {
             )
             .await;
 
-            let entries = if is_roost {
-                dp.roost_read_raw_entries(&ws, sid).unwrap()
-            } else {
-                dp.read_loro_session_history_entries(&ws, sid).unwrap()
-            };
+            let entries = dp.read_history_entries(&ws, sid, is_roost).unwrap();
             let assistant_entry = entries
                 .iter()
                 .find(|e| e.get("id").and_then(Value::as_str) == Some(assistant_id))

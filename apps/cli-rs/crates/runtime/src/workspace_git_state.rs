@@ -1,5 +1,6 @@
 use crate::project_group::{MemberSource, ProjectRun};
 use crate::session_history_sink::LoroHistorySink;
+use crate::text::non_empty_str;
 use lody_ports::{
     ClockPort, DataPlanePushSink, DataPlaneRoom, DataPlaneSyncPort, GitHostInstanceDescriptor,
     WorkspaceId, WorktreePort,
@@ -12,25 +13,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-fn non_empty_trimmed(value: Option<&Value>) -> Option<&str> {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
 /// Matches `resolveProjectRemoteRepo` in `packages/shared/src/project.ts`.
 pub(crate) fn has_observable_remote(project: Option<&Value>) -> bool {
     let Some(obj) = project.and_then(Value::as_object) else {
         return false;
     };
-    let kind = non_empty_trimmed(obj.get("kind"));
+    let kind = non_empty_str(obj.get("kind"));
     match kind {
-        Some("github") => non_empty_trimmed(obj.get("repoFullName")).is_some(),
+        Some("github") => non_empty_str(obj.get("repoFullName")).is_some(),
         Some("gitlab") => valid_remote_repo(obj.get("remoteRepo"), Some("gitlab")),
         Some("local") => {
             valid_remote_repo(obj.get("remoteRepo"), None)
-                || non_empty_trimmed(obj.get("githubRepoFullName")).is_some()
+                || non_empty_str(obj.get("githubRepoFullName")).is_some()
         }
         _ => false,
     }
@@ -41,9 +35,9 @@ fn valid_remote_repo(value: Option<&Value>, required_provider: Option<&str>) -> 
         return false;
     };
     let (Some(provider), Some(_base_url), Some(_repo_path)) = (
-        non_empty_trimmed(obj.get("provider")),
-        non_empty_trimmed(obj.get("baseUrl")),
-        non_empty_trimmed(obj.get("repoPath")),
+        non_empty_str(obj.get("provider")),
+        non_empty_str(obj.get("baseUrl")),
+        non_empty_str(obj.get("repoPath")),
     ) else {
         return false;
     };
@@ -119,7 +113,7 @@ fn resolve_owner_and_gate(
         .read_session_meta_fields_map(workspace_id, session_id)
         .ok()??;
     let owner_session_id =
-        non_empty_trimmed(active_fields.get("parentSessionId")).unwrap_or(session_id);
+        non_empty_str(active_fields.get("parentSessionId")).unwrap_or(session_id);
     let owner_fields = if owner_session_id == session_id {
         active_fields.clone()
     } else {

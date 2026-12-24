@@ -171,7 +171,6 @@ pub struct PendingInboxInputSummary {
 }
 
 pub trait InboxStorePort: Send + Sync {
-    fn store_name(&self) -> &'static str;
     fn admit_turn(&self, input: &AdmittedTurnInput) -> PortResult<AdmissionVerdict>;
     fn claim_next_runnable(
         &self,
@@ -257,13 +256,6 @@ pub trait InboxStorePort: Send + Sync {
         _limit: usize,
     ) -> PortResult<Vec<DelegatedResultRecord>> {
         Ok(Vec::new())
-    }
-    fn get_delegated_result_by_operation(
-        &self,
-        _workspace_id: &WorkspaceId,
-        _operation_id: &str,
-    ) -> PortResult<Option<DelegatedResultRecord>> {
-        Ok(None)
     }
     /// Positively checks whether `turn_id` is an idle TS-accepted automation row with no batch.
     fn is_unbatched_automation_orphan_candidate(
@@ -757,6 +749,12 @@ pub trait DiffStorePort: Send + Sync {
         _max_raw_bytes: usize,
     ) -> PortResult<DiffStoreOldSnapshot> {
         Ok(DiffStoreOldSnapshot::Unavailable)
+    }
+    /// Releases the workspace's files. The next use opens them again.
+    fn close_workspace(&self, _workspace_id: &WorkspaceId) {}
+    /// Gives `target` a copy of the diffs of `source`, unless it has diffs of its own.
+    fn copy_workspace_diffs(&self, _source: &WorkspaceId, _target: &WorkspaceId) -> PortResult<()> {
+        Ok(())
     }
     fn erase_workspace_diffs(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())

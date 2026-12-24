@@ -648,129 +648,12 @@ mod cases {
             .find(|s| s.entry.get("id").and_then(Value::as_str) == Some("t_roost_cas"))
             .expect("cas turn present");
         assert_eq!(after_cas.entry.get("status"), Some(&json!("canceled")));
-        assert!(
-            !roost_test_room_exists(&hub, &ws, &legacy_roost_room(sid))
-                .expect("check legacy room absence"),
-            "canonical {{ws}}:sh:{{sid}} writes and repairs must not double-write legacy room"
-        );
     }
 
     #[test]
-    fn roost_conditional_late_repair_handles_legacy_room_foreign_owner_and_state_overlay() {
+    fn roost_conditional_late_repair_respects_foreign_owner_and_state_overlay() {
         let hub = LoroEngineHub::in_memory(MachineId("m_cross".to_string()));
         let ws = WorkspaceId("ws-cross-repair".to_string());
-        let leg_sid = "sess-leg-cross";
-        write_session_meta_entry(
-            &hub,
-            &ws,
-            leg_sid,
-            true,
-            &BTreeMap::from([
-                ("id".to_string(), json!(leg_sid)),
-                ("machineId".to_string(), json!("m_cross")),
-                ("historyBackend".to_string(), json!("roost")),
-                ("userId".to_string(), json!("u_cross")),
-                ("cliType".to_string(), json!("custom")),
-                ("agentType".to_string(), json!("ok")),
-            ]),
-        )
-        .expect("seed legacy session meta");
-
-        // Legacy `session-{sid}` rawEntry compatibility without creating canonical `{ws}:sh:{sid}`.
-        let leg_open_id = roost_test_seed_legacy_raw_turn(
-            &hub,
-            &ws,
-            leg_sid,
-            &json!({
-                "id": "t_leg_open",
-                "role": "user",
-                "status": "pending",
-                "read": false,
-                "timestamp": "2026-01-01T00:00:01Z",
-            }),
-            false,
-        )
-        .expect("seed legacy open turn");
-        roost_test_seed_legacy_raw_turn(
-            &hub,
-            &ws,
-            leg_sid,
-            &json!({
-                "id": "t_leg_sealed",
-                "role": "user",
-                "status": "pending",
-                "timestamp": "2026-01-01T00:00:02Z",
-            }),
-            true,
-        )
-        .expect("seed legacy sealed turn");
-
-        let leg_open_seq = roost_test_turn_next_seq(&hub, &ws, leg_sid, &leg_open_id)
-            .expect("read legacy open next_seq");
-        let leg_repair = repair_user_turn_status_if_matches(
-            &hub,
-            &ws,
-            leg_sid,
-            &lody_ports::LoroUserTurnStatusRepair {
-                turn_id: "t_leg_open".to_string(),
-                target_status: "handled".to_string(),
-                mark_read: true,
-                expected_machine_id: "m_cross".to_string(),
-                fallback_is_roost: true,
-                expected_row_status: Some("pending".to_string()),
-                exact_row_status: true,
-                expected_turn_stamp: Some(json!("2026-01-01T00:00:01Z")),
-                check_turn_stamp: true,
-            },
-        )
-        .expect("repair legacy open turn");
-        assert!(leg_repair.applied && leg_repair.is_roost);
-        assert!(
-            roost_test_edit_turn_at_seq(
-                &hub,
-                &ws,
-                leg_sid,
-                "t_leg_open",
-                leg_open_seq,
-                &json!({
-                    "id": "t_leg_open",
-                    "role": "user",
-                    "status": "canceled",
-                }),
-            )
-            .is_err(),
-            "stale next_seq on legacy room must be rejected after repair"
-        );
-        let leg_sealed_repair = repair_user_turn_status_if_matches(
-            &hub,
-            &ws,
-            leg_sid,
-            &lody_ports::LoroUserTurnStatusRepair {
-                turn_id: "t_leg_sealed".to_string(),
-                target_status: "handled".to_string(),
-                mark_read: true,
-                expected_machine_id: "m_cross".to_string(),
-                fallback_is_roost: true,
-                expected_row_status: Some("pending".to_string()),
-                exact_row_status: true,
-                expected_turn_stamp: Some(json!("2026-01-01T00:00:02Z")),
-                check_turn_stamp: true,
-            },
-        )
-        .expect("reject sealed legacy turn");
-        assert!(!leg_sealed_repair.applied && leg_sealed_repair.is_roost);
-        let leg_entries = roost_read_raw_entries(&hub, &ws, leg_sid).expect("read legacy");
-        assert_eq!(leg_entries[0]["status"], json!("handled"));
-        assert_eq!(leg_entries[0]["read"], json!(true));
-        assert_eq!(leg_entries[1]["status"], json!("pending"));
-        let canonical_for_legacy =
-            canonical_roost_room(&ws, leg_sid).expect("canonical room for legacy");
-        assert!(
-            !roost_test_room_exists(&hub, &ws, &canonical_for_legacy)
-                .expect("check canonical room absence"),
-            "legacy room repair must not double-write canonical room"
-        );
-
         // Canonical `{ws}:sh:{sid}`: protect foreign-authored primary turns & multi-segment overlays.
         let canon_sid = "sess-canon-guard";
         write_session_meta_entry(
@@ -1538,7 +1421,7 @@ mod cases {
                             "fileDiff": [],
                         }),
                     )?;
-                    let room = resolve_roost_active_room(&hub, &ws, sid_seal)?;
+                    let room = canonical_roost_room(&ws, sid_seal)?;
                     let stored = roost_read_stored_entries(&hub, &ws, sid_seal)?;
                     let turn_id_hex = stored[0].roost_turn_id.clone();
                     let next_seq = roost_test_turn_next_seq(&hub, &ws, sid_seal, &turn_id_hex)?;
@@ -2374,10 +2257,6 @@ mod cases {
             "b"
         );
         check();
-        hub.flock_sync_cache.detach_watcher(&ws.0, &room);
-        hub.flock_put(&ws, &room, &["m", "session-b", "machineId"], &json!("m1"))
-            .unwrap();
-        assert_eq!(check().active.len(), 3);
     }
 
     #[test]

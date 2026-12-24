@@ -104,9 +104,6 @@ impl HistoryPort for Local {
     }
 }
 impl InboxStorePort for Local {
-    fn store_name(&self) -> &'static str {
-        "test"
-    }
     fn admit_turn(&self, _: &AdmittedTurnInput) -> PortResult<AdmissionVerdict> {
         unreachable!()
     }

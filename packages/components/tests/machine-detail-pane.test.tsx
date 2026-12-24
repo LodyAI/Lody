@@ -190,20 +190,25 @@ describe('MachineDetailPane revoke machine access', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps the confirm dialog open when revoking fails', async () => {
-    const onRevokeCredentials = vi.fn(async () => {
-      throw new Error('auth expired');
-    });
+  it('closes the confirm dialog at once and allows another attempt after a failure', async () => {
+    let reject!: (error: Error) => void;
+    const onRevokeCredentials = vi.fn(
+      () =>
+        new Promise<void>((_, fail) => {
+          reject = fail;
+        })
+    );
     await renderPane(onRevokeCredentials);
 
     await click(findRevokeTrigger());
     const dialog = findConfirmDialog();
     await click(findConfirmButton(dialog));
 
-    await vi.waitFor(() => expect(onRevokeCredentials).toHaveBeenCalledTimes(1));
-    // The rejection must not close the dialog — the machine is still not revoked.
-    expect(document.body.querySelector('[role="alertdialog"]')).not.toBeNull();
-    expect(document.body.textContent).toContain('Revoke machine access?');
+    // The request has not answered yet.
+    await vi.waitFor(() => expect(document.body.querySelector('[role="alertdialog"]')).toBeNull());
+    expect(findRevokeTrigger().disabled).toBe(true);
+    await act(async () => reject(new Error('auth expired')));
+    expect(findRevokeTrigger().disabled).toBe(false);
   });
 
   it('removes an offline owned machine from the current workspace after confirmation', async () => {

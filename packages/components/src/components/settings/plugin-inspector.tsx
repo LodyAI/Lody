@@ -1,3 +1,4 @@
+import { useConfirmedForm } from '@/hooks/use-confirmed-form';
 import { useTranslation } from 'react-i18next';
 import { useMemo, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import * as stylex from '@stylexjs/stylex';
@@ -881,6 +882,8 @@ function Inspection({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [projectId, setProjectId] = useState('');
+  const [failedDraft, setFailedDraft] = useState<SetupDraft>();
+  const runForm = useConfirmedForm();
 
   const phase = resolvePhase(p);
   const pendingWork = p.pendingWork ?? [];
@@ -920,12 +923,48 @@ function Inspection({
         changes,
         action === 'configure' ? activeProject || undefined : undefined
       );
-      setForm(undefined);
     } catch (e) {
       setError(e instanceof Error ? e.message : t('settings.plugins.failed'));
     } finally {
       setBusy(false);
     }
+  }
+
+  const closeForm = () => {
+    setForm(undefined);
+    setFailedDraft(undefined);
+    setError('');
+  };
+
+  function submitForm(changes: Record<string, Value>, draft: SetupDraft) {
+    if (!form) return;
+    const submitted = { form, projectId };
+    setForm(undefined);
+    setFailedDraft(undefined);
+    setBusy(true);
+    setError('');
+    void runForm(
+      async () => {
+        try {
+          await perform(
+            submitted.form,
+            changes,
+            submitted.form === 'configure' ? submitted.projectId || undefined : undefined
+          );
+        } finally {
+          setBusy(false);
+        }
+      },
+      {
+        failureTitle: t('common.saveNamedFailed', { name: p.manifest.title }),
+        reopen: (message) => {
+          setProjectId(submitted.projectId);
+          setFailedDraft(draft);
+          setError(message);
+          setForm(submitted.form);
+        },
+      }
+    );
   }
 
   const phaseText = (() => {
@@ -1235,7 +1274,7 @@ function Inspection({
           <Dialog.Root
             open
             onOpenChange={(open) => {
-              if (!open && !busy) setForm(undefined);
+              if (!open) closeForm();
             }}
           >
             <Dialog.Content>
@@ -1266,10 +1305,9 @@ function Inspection({
                 busy={busy}
                 disabled={pluginSafeMode()}
                 error={error}
-                onSubmit={(changes) => {
-                  if (form) void run(form, changes);
-                }}
-                onCancel={() => setForm(undefined)}
+                initialDraft={failedDraft}
+                onSubmit={submitForm}
+                onCancel={closeForm}
               />
             </Dialog.Content>
           </Dialog.Root>
@@ -1316,6 +1354,8 @@ function Inspection({
  * the machine has not stored yet is stated explicitly, so an untouched default
  * still reaches the plugin; after that only what the reader changed is written.
  */
+type SetupDraft = Record<string, string | boolean>;
+
 function PluginSetupForm({
   title,
   summary,
@@ -1330,6 +1370,7 @@ function PluginSetupForm({
   busy,
   disabled,
   error,
+  initialDraft,
   onSubmit,
   onCancel,
 }: {
@@ -1346,11 +1387,13 @@ function PluginSetupForm({
   busy: boolean;
   disabled: boolean;
   error: string;
-  onSubmit: (changes: Record<string, Value>) => void;
+  /** What was typed in a submission that failed after this form had closed. */
+  initialDraft?: SetupDraft;
+  onSubmit: (changes: Record<string, Value>, draft: SetupDraft) => void;
   onCancel: () => void;
 }) {
   const { t } = useTranslation();
-  const [draft, setDraft] = useState<Record<string, string | boolean>>({});
+  const [draft, setDraft] = useState<SetupDraft>(initialDraft ?? {});
   const locked = busy || disabled;
   const edit = (key: string, value: string | boolean) =>
     setDraft((current) => ({ ...current, [key]: value }));
@@ -1370,7 +1413,7 @@ function PluginSetupForm({
       else if (value !== undefined && value !== null && value !== '')
         changes[key] = field.type === 'number' ? Number(value) : String(value);
     }
-    onSubmit(changes);
+    onSubmit(changes, draft);
   };
 
   return (

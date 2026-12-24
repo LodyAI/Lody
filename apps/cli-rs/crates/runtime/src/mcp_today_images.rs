@@ -7,7 +7,10 @@ use super::rich::TodayWebContext;
 use crate::DaemonRuntime;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use image::{DynamicImage, ImageDecoder, metadata::Orientation};
-use lody_app::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use lody_app::{
+    PortError, PortErrorKind, PortResult, SessionAttachmentPort as _, WorkspaceId,
+    WorkspaceSecurityMode,
+};
 use lody_core::today::{
     TODAY_IMAGE_MAX_BYTES, TODAY_IMAGE_MAX_INPUT_BYTES, TODAY_IMAGE_MIN_SAVING, TodayImageRef,
     TodayImageTransport, TodayImageUploadInput, TodayImageUploadPlan, TodayRejectReason,
@@ -41,7 +44,11 @@ fn decode_error(err: image::ImageError) -> PortError {
 }
 
 fn store_path(runtime: &DaemonRuntime, workspace_id: &str, asset_id: &str) -> PortResult<PathBuf> {
-    let data_dir = runtime.project_catalog_data_dir.as_deref().ok_or_else(|| {
+    let folder = runtime
+        .attachments
+        .workspace_folder(&WorkspaceId(workspace_id.to_string()));
+    let data_dir = folder.or_else(|| runtime.project_catalog_data_dir.clone());
+    let data_dir = data_dir.ok_or_else(|| {
         PortError::new(
             PortErrorKind::Unavailable,
             "Today local asset store unavailable",

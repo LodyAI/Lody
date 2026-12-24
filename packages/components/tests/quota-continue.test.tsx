@@ -26,7 +26,6 @@ const state = vi.hoisted(() => ({
 vi.mock('../src/components/sessions/use-local-session-continuation', () => ({
   useLocalSessionContinuation: () => ({
     recoveryEnabled: state.enabled,
-    busy: false,
     setTweak: state.setTweak,
   }),
 }));
