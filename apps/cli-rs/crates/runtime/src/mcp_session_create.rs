@@ -30,23 +30,13 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// How a `chat` or `local` work context on this machine is checked. Remote targets are always
-/// strict.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LocalWorkContextChecks {
-    /// Single create: rejects a `chat` context that names a project, worktree or branch, and a
-    /// `local` context whose `worktree` or `branch` is malformed.
-    Strict,
-    /// Batch create: ignores those fields instead.
-    Lenient,
-}
-
 /// One session to create, and the state of the session that asked for it.
 pub(super) struct CreateInput<'a> {
     pub(super) req: &'a McpCreateRequest,
     pub(super) prompt: &'a str,
     pub(super) extra_meta: &'a McpExtraCallMeta,
-    pub(super) local_checks: LocalWorkContextChecks,
+    /// Resolved attachment paths. Batch items have none.
+    pub(super) attachments: &'a [String],
     pub(super) requester_uid: &'a UserId,
     pub(super) data_plane: &'a Arc<dyn DataPlaneSyncPort>,
     pub(super) metas: &'a BTreeMap<String, NormalizedSessionMeta>,
@@ -120,6 +110,7 @@ impl CreateSelection {
                     .req
                     .config_option_values
                     .as_ref()
+                    .filter(|values| !values.is_empty())
                     .map(|values| json!(values)),
                 memory: None,
             },
@@ -159,6 +150,9 @@ impl CreateSelection {
             "mcpServerIds": mcp_server_ids,
             "deadlineSeconds": req.deadline_seconds,
         });
+        if !input.attachments.is_empty() {
+            command["attachments"] = json!(input.attachments);
+        }
         if let Some(role) = &self.role {
             command["agentRoleId"] = json!(role.role_id);
             command["agentRoleRevision"] = json!(role.revision);
@@ -250,10 +244,7 @@ struct LocalProjectRequest<'a> {
 }
 
 impl<'a> LocalProjectRequest<'a> {
-    fn parse(
-        work_context: &'a Map<String, Value>,
-        checks: LocalWorkContextChecks,
-    ) -> Result<Self, McpStructuredError> {
+    fn parse(work_context: &'a Map<String, Value>) -> Result<Self, McpStructuredError> {
         let project_id = work_context
             .get("projectId")
             .or_else(|| work_context.get("localProjectId"))
@@ -261,24 +252,23 @@ impl<'a> LocalProjectRequest<'a> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| invalid_input("workContext.projectId is required when kind='local'"))?;
-        let worktree = work_context.get("worktree").filter(|v| !v.is_null());
-        let branch = work_context.get("branch").filter(|v| !v.is_null());
-        if checks == LocalWorkContextChecks::Strict {
-            if worktree.is_some_and(|v| !v.is_boolean()) {
-                return Err(invalid_input("workContext.worktree must be a boolean"));
-            }
-            match branch {
-                Some(Value::String(s)) if s.trim().is_empty() => {
-                    return Err(invalid_input("workContext.branch cannot be empty"));
-                }
-                Some(Value::String(_)) | None => {}
-                Some(_) => return Err(invalid_input("workContext.branch must be a string")),
-            }
-        }
+        let use_worktree = match work_context.get("worktree") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(use_worktree)) => *use_worktree,
+            Some(_) => return Err(invalid_input("workContext.worktree must be a boolean")),
+        };
+        let branch = match work_context.get("branch") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(branch)) => Some(
+                non_empty_trimmed_owned(Some(branch))
+                    .ok_or_else(|| invalid_input("workContext.branch cannot be empty"))?,
+            ),
+            Some(_) => return Err(invalid_input("workContext.branch must be a string")),
+        };
         Ok(Self {
             project_id,
-            use_worktree: worktree.and_then(Value::as_bool).unwrap_or(false),
-            branch: non_empty_trimmed_owned(branch.and_then(Value::as_str)),
+            use_worktree,
+            branch,
         })
     }
 }
@@ -545,9 +535,7 @@ impl DaemonRuntime {
         let malformed = ResolveCreateError::MalformedWorkContext;
         match work_context_kind(work_context) {
             Some("chat") => {
-                if input.local_checks == LocalWorkContextChecks::Strict
-                    && names_project_worktree_or_branch(work_context)
-                {
+                if names_project_worktree_or_branch(work_context) {
                     return Err(malformed(invalid_input(
                         "workContext.kind='chat' cannot specify projectId, worktree, or branch",
                     )));
@@ -555,8 +543,7 @@ impl DaemonRuntime {
                 Ok(None)
             }
             Some("local") => {
-                let request = LocalProjectRequest::parse(work_context, input.local_checks)
-                    .map_err(malformed)?;
+                let request = LocalProjectRequest::parse(work_context).map_err(malformed)?;
                 Ok(Some(self.find_local_project(input, &request)?))
             }
             Some("github") => Ok(Some(

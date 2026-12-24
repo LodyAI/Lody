@@ -2,7 +2,7 @@ use super::mcp_operation_reconcile::{
     TargetEvaluationContext, build_frozen_config_json, evaluate_target_settlement,
     parse_canonical_command_object,
 };
-use super::mcp_session_create::{CreateInput, LocalWorkContextChecks, ResolveCreateError};
+use super::mcp_session_create::{CreateInput, ResolveCreateError};
 use super::mcp_session_orchestration_chat::{ChatTarget, FollowUpSettings, parse_chat_deadline_ms};
 use super::mcp_session_orchestration_media::{
     McpExtraCallMeta, parse_wait_timeout_ms, resolve_run_config_for_agent,
@@ -945,7 +945,7 @@ impl DaemonRuntime {
             req: &item_req,
             prompt: &prompt,
             extra_meta: item_extra,
-            local_checks: LocalWorkContextChecks::Lenient,
+            attachments: &[],
             requester_uid,
             data_plane,
             metas,

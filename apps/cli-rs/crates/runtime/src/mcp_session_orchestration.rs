@@ -38,7 +38,7 @@ use lody_ports::{
 use lody_telemetry::ResultObserveExt as _;
 use mcp_operation_reconcile::find_assistant_preview_in_entries;
 pub(crate) use mcp_operation_reconcile::parse_canonical_command_object;
-use mcp_session_create::{CreateInput, LocalWorkContextChecks, NewSession, ResolveCreateError};
+use mcp_session_create::{CreateInput, NewSession, ResolveCreateError};
 pub(crate) use mcp_session_orchestration_media::notify_wait_operation;
 use mcp_session_orchestration_media::{
     build_user_turn_items_with_attachments, parse_wait_timeout_ms, unpack_defaults_and_meta,
@@ -1103,11 +1103,15 @@ impl DaemonRuntime {
         };
 
         let local_machine_id = self.deps.machine_id.0.clone();
+        let attachment_paths: Vec<String> = validated_attachments
+            .iter()
+            .map(|a| a.resolved_path.to_string_lossy().to_string())
+            .collect();
         let input = CreateInput {
             req: &req,
             prompt: &prompt,
             extra_meta: &extra_meta,
-            local_checks: LocalWorkContextChecks::Strict,
+            attachments: &attachment_paths,
             requester_uid: &requester_uid,
             data_plane: &data_plane,
             metas: &metas,
@@ -1131,14 +1135,6 @@ impl DaemonRuntime {
         };
         let is_remote = selection.is_remote;
         let standalone = selection.standalone;
-        let canonical_att_paths: Option<Vec<String>> =
-            (!validated_attachments.is_empty()).then(|| {
-                validated_attachments
-                    .iter()
-                    .map(|a| a.resolved_path.to_string_lossy().to_string())
-                    .collect()
-            });
-
         let mut deferred_retry_mismatch = false;
         if let Some((existing_op, stored_cmd)) = prechecked_retry {
             let candidate_cmd = selection.unresolved_command(&input);
@@ -1205,7 +1201,8 @@ impl DaemonRuntime {
                         && (stored_agent_cfg.as_deref()
                             != Some(selection.agent_config_selector.as_str())
                             || selection.work_context_kind() == Some("local")
-                            || req.mcp_server_ids.as_ref().is_some_and(|v| !v.is_empty()));
+                            || req.mcp_server_ids.as_ref().is_some_and(|v| !v.is_empty())
+                            || extra_meta.selects_run_settings());
                     if !selector_could_normalize {
                         return Ok(reused_operation_error(&operation_id));
                     }
@@ -1231,14 +1228,7 @@ impl DaemonRuntime {
         };
         let target_machine_id = create.selection.machine_id.clone();
 
-        let mut canonical_command = create.canonical_command(&input);
-        if let Some(ref att) = canonical_att_paths
-            && let Some(obj) = canonical_command.as_object_mut()
-        {
-            obj.insert("attachments".to_string(), json!(att));
-            canonical_command = canonicalize_json(&Value::Object(obj.clone()));
-        }
-        let canonical_command_json = serde_json::to_string(&canonical_command)
+        let canonical_command_json = serde_json::to_string(&create.canonical_command(&input))
             .map_err(|e| PortError::new(PortErrorKind::Internal, e.to_string()))?;
         let fingerprint = sha256_hex(&canonical_command_json);
 

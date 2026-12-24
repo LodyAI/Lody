@@ -90,6 +90,15 @@ pub(super) struct McpExtraCallMeta {
 }
 
 impl McpExtraCallMeta {
+    /// Whether the call names settings that [`resolve_run_config_for_agent`] turns into the target
+    /// agent's own option ids.
+    pub(super) fn selects_run_settings(&self) -> bool {
+        self.reasoning_effort.is_some()
+            || self.fast_mode.is_some()
+            || self.speed_tier.is_some()
+            || self.plan_mode.is_some()
+    }
+
     pub(super) fn from_obj(obj: &Map<String, Value>) -> Self {
         Self {
             timeout_seconds: obj.get("timeoutSeconds").filter(|v| !v.is_null()).cloned(),
