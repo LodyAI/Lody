@@ -297,11 +297,17 @@ fn plan_single_ts_schedule(
         }
 
         let disposition = eval.misfire_disposition.unwrap_or(MisfireDisposition::Run);
+        let has_capacity_deferred_run =
+            crate::automation_capacity::has_capacity_deferred_run_for_schedule(
+                unfinished,
+                &schedule.schedule_id,
+                None,
+            );
         let outcome = decide_planned_slot_outcome(SlotPlanningContext {
             misfire_disposition: disposition,
             overlap_policy: map_overlap(schedule.overlap_policy),
             has_unfinished_auto_run: has_unfinished_auto,
-            has_capacity_deferred_run: false,
+            has_capacity_deferred_run,
         });
 
         if matches!(
@@ -1261,6 +1267,26 @@ pub(crate) async fn process_ts_active_run(
             }
         };
 
+        let model_id_opt = agent_overrides
+            .model_id
+            .as_deref()
+            .filter(|s| !s.is_empty());
+        if let Some(reset_at) = crate::automation_capacity::maybe_defer_schedule_run_for_capacity(
+            &rt.deps,
+            &ws,
+            &run_c,
+            &cfg.id,
+            model_id_opt,
+            initial_c.record.retry_policy.dispatch_max_age_ms,
+            &mut payload_p2,
+            now_ms,
+        ) {
+            return Ok(TsPhase2Result {
+                prepared: None,
+                wake: Some(reset_at),
+            });
+        }
+
         let prior_attempts = payload_p2
             .get("attempts")
             .and_then(Value::as_u64)
@@ -1359,6 +1385,7 @@ pub(crate) async fn process_ts_active_run(
                     msg,
                     agent_prompt.as_deref(),
                     &rt.deps.machine_id.0,
+                    e2ee_genesis_p2.is_some(),
                 )
             {
                 let defer_from = if run_c.state == ScheduleRunState::SessionPrepared {

@@ -2080,6 +2080,7 @@ mod tests {
                 cancelled: false,
                 user_stop: false,
                 error_message: None,
+                latest_usage: None,
             },
         );
         maybe_spawn_auto_title(
@@ -2093,6 +2094,7 @@ mod tests {
                 cancelled: false,
                 user_stop: false,
                 error_message: None,
+                latest_usage: None,
             },
         );
 
@@ -2317,6 +2319,7 @@ mod tests {
                 cancelled: false,
                 user_stop: false,
                 error_message: None,
+                latest_usage: None,
             },
         );
         tokio::time::timeout(Duration::from_secs(2), started_rx)

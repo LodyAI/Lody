@@ -556,6 +556,21 @@ impl LoroSessionRunner {
                         &meta.agent_type,
                         rate_limits,
                     );
+                    if let Some(cid) = meta.agent_config_id.as_deref()
+                        && crate::automation_capacity::observe_rate_limits_into_capacity(
+                            &self.deps,
+                            workspace_id,
+                            cid,
+                            rate_limits,
+                            "push",
+                            self.deps.clock.now_epoch_ms().as_i64(),
+                        )
+                    {
+                        crate::loro_session_lifecycle::notify_supervisor_wake(
+                            &self.supervisor_wake,
+                            workspace_id,
+                        );
+                    }
                 }
                 true
             }

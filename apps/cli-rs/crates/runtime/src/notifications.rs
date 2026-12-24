@@ -345,6 +345,32 @@ pub(crate) struct NotificationDispatcher {
     permission_recipients: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
+/// Returns `true` when `session_id` still has active delegated operations or undelivered
+/// operation receipts for its workspace and machine. Shared by notification holding and
+/// `archive-after-merge` settlement checks.
+pub(crate) fn has_pending_delegated_work(
+    inbox: &dyn InboxStorePort,
+    machine_id: &MachineId,
+    workspace_id: &WorkspaceId,
+    session_id: &str,
+) -> bool {
+    if let Ok(active) = inbox.list_active_operations()
+        && active
+            .iter()
+            .any(|op| op.workspace_id == workspace_id.0 && op.requester_session_id == session_id)
+    {
+        return true;
+    }
+    if let Ok(receipts) = inbox.pending_operation_receipts(workspace_id, &machine_id.0)
+        && receipts
+            .iter()
+            .any(|op| op.requester_session_id == session_id)
+    {
+        return true;
+    }
+    false
+}
+
 impl NotificationDispatcher {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -459,23 +485,12 @@ impl NotificationDispatcher {
     }
 
     fn has_pending_delegated_work(&self, workspace_id: &WorkspaceId, session_id: &str) -> bool {
-        if let Ok(active) = self.inbox.list_active_operations()
-            && active.iter().any(|op| {
-                op.workspace_id == workspace_id.0 && op.requester_session_id == session_id
-            })
-        {
-            return true;
-        }
-        if let Ok(receipts) = self
-            .inbox
-            .pending_operation_receipts(workspace_id, &self.machine_id.0)
-            && receipts
-                .iter()
-                .any(|op| op.requester_session_id == session_id)
-        {
-            return true;
-        }
-        false
+        has_pending_delegated_work(
+            self.inbox.as_ref(),
+            &self.machine_id,
+            workspace_id,
+            session_id,
+        )
     }
 
     fn notify_room_updated(&self, workspace_id: &WorkspaceId, room: DataPlaneRoom) {

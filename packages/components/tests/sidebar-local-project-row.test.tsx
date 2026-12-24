@@ -368,8 +368,6 @@ describe('sidebar project group row', () => {
   });
 
   afterEach(() => {
-    // These tests start a drag but never end it; the drag state is shared by every file in the worker.
-    clearSessionMentionDrag();
     if (root) act(() => root?.unmount());
     root = undefined;
     container?.remove();
@@ -466,6 +464,8 @@ describe('long sidebar titles', () => {
   });
 
   afterEach(() => {
+    // These tests start a drag but never end it; the drag state is shared by every file in the worker.
+    clearSessionMentionDrag();
     if (root) act(() => root?.unmount());
     root = undefined;
     container?.remove();

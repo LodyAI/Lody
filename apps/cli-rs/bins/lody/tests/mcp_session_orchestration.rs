@@ -1961,7 +1961,10 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
     assert!(nest_err);
     assert_eq!(nest_res["error"]["code"], "INVALID_INPUT");
 
-    // 5) branch without worktree=true rejects; worktree=true + branch acquires worktree cwd.
+    // 5) A branch without worktree=true uses the project's own directory, as in the TypeScript
+    // daemon; worktree=true + branch acquires a worktree cwd.
+    h.acp_state
+        .push_script(PromptScript::ImmediateReply("branch done".to_string()));
     let (br_err, br_res) = h
         .call_mcp(
             "sess_parent_a",
@@ -1974,8 +1977,29 @@ async fn work_context_routing_parent_placement_worktree_and_strict_project_id() 
             }),
         )
         .await;
-    assert!(br_err);
-    assert_eq!(br_res["error"]["code"], "INVALID_INPUT");
+    assert!(!br_err, "create on a branch failed: {br_res}");
+    let br_sid = br_res["items"][0]["target"]["sessionId"]
+        .as_str()
+        .expect("br_sid")
+        .to_string();
+    h.poll_operation_finished("sess_parent_a", "op_branch_no_wt")
+        .await;
+    let br_meta = h
+        .hub
+        .read_session_meta_fields_map(&h.ws, &br_sid)
+        .expect("meta")
+        .expect("branch meta");
+    assert_eq!(br_meta["project"]["branch"], json!("feat/x"));
+    assert_ne!(br_meta["project"]["useWorktree"], json!(true));
+    let unused_wt_cwd = h.worktree_base.join(format!("wt-proj_b-{br_sid}"));
+    assert!(
+        h.acp_state
+            .prompts()
+            .iter()
+            .any(|p| p.prompt.ends_with("branch without worktree") && p.cwd != unused_wt_cwd),
+        "expected a turn in the project directory, got {:?}",
+        h.acp_state.prompts()
+    );
 
     h.acp_state
         .push_script(PromptScript::ImmediateReply("worktree done".to_string()));

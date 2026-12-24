@@ -611,7 +611,7 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let auto_next = tick_workspace_automations(
+                let auto_next = match tick_workspace_automations(
                     &rt_clone,
                     &ws_clone,
                     &supervisor_spawner,
@@ -622,8 +622,14 @@ pub(crate) fn spawn_workspace_supervisor(
                     now_ms,
                 )
                 .await
-                .ok()
-                .flatten();
+                {
+                    Ok(next) => next,
+                    Err(err) if err.kind == PortErrorKind::Unavailable => None,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("workspace.tick_automations");
+                        None
+                    }
+                };
                 if cancel.is_cancelled() {
                     break;
                 }
