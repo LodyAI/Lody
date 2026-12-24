@@ -424,6 +424,23 @@ export interface E2eeWorkspaceRuntime
     input: import('@lody/shared/e2ee-rpc').E2eeFeatureInput,
     frame: string
   ): Promise<import('@lody/shared/local-machine-rpc').LocalMachineRpcResponse | null>;
+  privateRole?(workspaceId: string, session: string): Promise<'owner' | 'reader'>;
+  privateDirectory?(workspaceId: string): Promise<{ member: string; sessions: string[] }>;
+  privateSharing?(
+    workspaceId: string,
+    session: string
+  ): Promise<{
+    request: string;
+    audience: string[];
+    members: { membershipId: string; cryptoUserId: string }[];
+  }>;
+  setPrivateSharing?(
+    workspaceId: string,
+    session: string,
+    expected: string,
+    audience: readonly string[]
+  ): Promise<string>;
+  preparePrivateConversation?(workspaceId: string, machineId: string): Promise<string>;
   prepareDispatch?(
     workspaceId: string,
     targetMachineId: string,

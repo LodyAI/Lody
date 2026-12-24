@@ -118,6 +118,7 @@ import {
   SORBET_HOST_SETTINGS_LOCALE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
   SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_REMOTE_RPC_PROTOCOL_VERSION,
   MACHINE_PROTOCOL_CAPABILITIES,
   E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
@@ -3619,23 +3620,33 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
       SORBET_REMOTE_RPC_PROTOCOL_VERSION
     );
+    const requiredProvidersVersion =
+      request.method === 'sorbet/providers-update'
+        ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
+        : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION;
     const capability = local
       ? MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders
       : supportsSorbetRpc
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc
         : 'sorbetProvidersRemote';
-    if (
-      !machineSupportsProtocolCapability(
-        { protocolCapabilities },
-        capability,
-        // Editing an endpoint arrived later than the rest of the catalog.
-        !local && supportsSorbetRpc
-          ? SORBET_REMOTE_RPC_PROTOCOL_VERSION
-          : request.method === 'sorbet/providers-update'
-            ? SORBET_PROVIDERS_UPDATE_PROTOCOL_VERSION
-            : SORBET_PROVIDERS_CATALOG_PROTOCOL_VERSION
-      )
-    ) {
+    const hasProvidersCapability =
+      !local && supportsSorbetRpc
+        ? machineSupportsProtocolCapability(
+            { protocolCapabilities },
+            MACHINE_PROTOCOL_CAPABILITIES.sorbetRemoteRpc,
+            SORBET_REMOTE_RPC_PROTOCOL_VERSION
+          ) &&
+          machineSupportsProtocolCapability(
+            { protocolCapabilities },
+            MACHINE_PROTOCOL_CAPABILITIES.sorbetProviders,
+            requiredProvidersVersion
+          )
+        : machineSupportsProtocolCapability(
+            { protocolCapabilities },
+            capability,
+            requiredProvidersVersion
+          );
+    if (!hasProvidersCapability) {
       throw new Error('Sorbet custom providers are unsupported on this machine.');
     }
     const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };
@@ -3798,13 +3809,12 @@ export function createWorkspaceMachineRpcFacade(deps: WorkspaceMachineRpcFacadeD
       local || ordinaryRemote
         ? MACHINE_PROTOCOL_CAPABILITIES.sorbetPlugins
         : MACHINE_PROTOCOL_CAPABILITIES.sorbetPluginsRemote;
-    if (
-      !machineSupportsProtocolCapability(
-        { protocolCapabilities },
-        capability,
-        SORBET_PLUGINS_PROTOCOL_VERSION
-      )
-    ) {
+    const minimumVersion =
+      request.method === 'sorbet/plugins-scan' &&
+      (request.params.includeCompatibility === true || request.params.locale !== undefined)
+        ? SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION
+        : SORBET_PLUGINS_PROTOCOL_VERSION;
+    if (!machineSupportsProtocolCapability({ protocolCapabilities }, capability, minimumVersion)) {
       throw new Error('Sorbet plugins are unsupported on this machine.');
     }
     const rpcRequest = { ...request, machineId, workspaceId, timeoutMs: 35_000 };

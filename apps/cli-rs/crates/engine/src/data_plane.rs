@@ -365,6 +365,7 @@ fn encrypted_machine_protocol_capabilities() -> Value {
     }
     caps["e2eeSessionEditAndResend"] = json!(1);
     caps["e2eeRoostStreams"] = json!(1);
+    caps["e2eePrivateSessions"] = json!(1);
     caps["e2eeSessionFork"] = json!(1);
     crate::sorbet_capabilities::withdraw_streams_control(&mut caps);
     caps

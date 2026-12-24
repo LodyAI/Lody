@@ -373,6 +373,12 @@ impl RuntimeSessionFork {
         let deps = Arc::clone(&self.runtime.deps);
         let src = spec.source_session_id.as_str();
         let target = spec.target_session_id.as_str();
+        if src.starts_with("ps1_") || target.starts_with("ps1_") {
+            return Err(ForkFailure::new(
+                E::ForkUnavailable,
+                "Private conversations cannot be forked.",
+            ));
+        }
         let read_fields = |sid: &str| {
             dp.read_session_meta_fields_map(workspace_id, sid)
                 .map_err(|e| ForkFailure::new(E::InternalError, e.message().to_string()))

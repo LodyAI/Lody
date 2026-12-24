@@ -157,6 +157,7 @@ import { settingsCatalog as catalog, settingsSurface as surface } from './surfac
 import { BubInstallGuide } from './bub-install-guide';
 import { PiExtensionsField } from './pi-extensions-field';
 import { ProviderSetupRow } from './provider-setup-row';
+import { localMachineIdAtom } from '@/atoms/local-probe';
 import {
   getAgentConfigsByMachineAtomFamily,
   getAgentMetaByIdAtomFamily,
@@ -2540,6 +2541,7 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
     });
   }, [isPreset, titleSelectors, formData.titleGeneration?.configOptionValues]);
 
+  const localMachineId = useAtomValue(localMachineIdAtom);
   const envTextareaRef = useRef<EnvVarsTextareaHandle>(null);
   const additionalEnv = isDeepSeekBuiltin ? omitDeepSeekProtectedEnv(formData.env) : formData.env;
   const isDialogManagedDeepSeekKey = (name: string) =>
@@ -3695,6 +3697,9 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                     setVerifiedBuiltinContext(builtinVerificationContext);
                   }
                 }}
+                onAuthenticatedWithoutCapabilities={() => {
+                  setAccountsRefreshVersion((version) => version + 1);
+                }}
               />
             </Field>
           ) : null}
@@ -3708,7 +3713,8 @@ function SupportedAgentConfigDialog(props: AgentConfigDialogProps) {
                 machineId={machine.id}
                 configId={agentConfigId}
                 supported={
-                  machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1) ||
+                  (machine.id === localMachineId &&
+                    machineSupportsProtocolCapability(machine, 'sorbetCredentials', 1)) ||
                   machineSupportsProtocolCapability(machine, 'sorbetCredentialsRemote', 1) ||
                   machineSupportsProtocolCapability(
                     machine,

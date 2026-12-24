@@ -162,6 +162,19 @@ pub trait E2eeWorkspaceAccessProvider: Send + Sync {
         workspace_id: &str,
     ) -> PortResult<LoroStreamsAuthToken>;
 
+    /// Initialize optional per-room crypto outside the synchronous frame path.
+    async fn prepare_streams_target(
+        &self,
+        _ws: &str,
+        _target: &E2eeStreamsTarget,
+    ) -> PortResult<()> {
+        Ok(())
+    }
+    /// A room update can arrive before the control-plane notification.
+    async fn refresh_private_history(&self, _ws: &str) -> PortResult<()> {
+        Ok(())
+    }
+
     /// Seals one or more plaintext CRDT/Roost items into an LSCE v2 `update_batch` envelope.
     fn seal_streams_payload(
         &self,

@@ -460,7 +460,11 @@ export async function prepareUserTurnWrite(
     // Target routing resolves the owning machine from this metadata, so it
     // precedes the turn. Only absent fields are written; later edits win.
     const patch = Object.fromEntries(
-      Object.entries(send.creation).filter(([key]) => !meta || !(key in meta))
+      Object.entries(send.creation).filter(
+        ([key]) =>
+          (!sessionId.startsWith('ps1_') || !['title', 'titleSource'].includes(key)) &&
+          (!meta || !(key in meta))
+      )
     );
     if (Object.keys(patch).length) await runtime.writer.upsertDocMeta(roomId, patch);
   } else if (!meta?.id) {
@@ -545,6 +549,7 @@ export async function dispatchUserTurn(
   // Local encrypted execution already consumes the signed turn and activation.
   // A redundant remote dispatch can block the machine's feature RPC stream.
   if (
+    !sessionId.startsWith('ps1_') &&
     !options?.waitForUploadAck &&
     runtime.contentMode === 'e2ee' &&
     runtime.prepareEncryptedDispatch &&
@@ -741,6 +746,12 @@ export async function steerUserTurn(
         return false;
       }
       // The request is never sent, so it provably cannot have been applied.
+      await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
+      return false;
+    }
+    // The steer RPC carries the entire input. Use the already signed turn
+    // as a follow-up, through the protected history and activation pointer.
+    if (sessionId.startsWith('ps1_')) {
       await promoteGuideToFollowUp(runtime, sessionId, userTurnId, { inputConfig, machineId });
       return false;
     }

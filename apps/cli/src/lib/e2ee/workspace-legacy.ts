@@ -1,3 +1,4 @@
+import { PrivateSessions } from '@lody/e2ee-core';
 import { cliStreamsHost } from '@/utils/streams-attribution';
 import { deviceByTransportKey, transportKeyHex } from '@lody/e2ee-core/protocol';
 import { E2EE_HISTORY_MAX_PAGE_RECORDS } from '@lody/cloud-api';
@@ -1508,7 +1509,25 @@ async function openWorkspaceOwned(
           throw new Error('e2ee_binding_conflict');
       }
       const readEpochGroup = options.cloud.readEpochGroup?.bind(options.cloud);
+      const readDirectory = options.cloud.readPrivateDirectory?.bind(options.cloud);
+      const readPolicy = options.cloud.readPrivatePolicy?.bind(options.cloud);
+      const readBranch = options.cloud.readPrivateBranch?.bind(options.cloud);
       const runtime = yield* makeCliE2eeRuntime({
+        readDirectory: readDirectory
+          ? (after) =>
+              readDirectory({ workspaceId: options.workspaceId, credential, after }, options.signal)
+          : undefined,
+        readPolicy: readPolicy
+          ? (session) =>
+              readPolicy({ workspaceId: options.workspaceId, credential, session }, options.signal)
+          : undefined,
+        readBranch: readBranch
+          ? (membershipId, version) =>
+              readBranch(
+                { workspaceId: options.workspaceId, credential, membershipId, version },
+                options.signal
+              )
+          : undefined,
         directory: runtimeDirectory,
         workspaceId: options.workspaceId,
         custody,
@@ -3076,6 +3095,22 @@ async function openWorkspaceOwned(
             executionAuthoritySignal: () => opened.runtime.executionAuthoritySignal(),
             resolveHistoryTarget,
             resolveSessionExecutionScope,
+            privateAccess: (session, requester) =>
+              opened.runtime.executionLedger().pipe(
+                Effect.map((view) => {
+                  const state = view.inspectState(),
+                    signer = deviceByTransportKey(state, requester),
+                    local = deviceByTransportKey(state, opened.signingPublicKey);
+                  const parsed = PrivateSessions.parseSessionId(session);
+                  return (
+                    Result.isSuccess(parsed) &&
+                    signer?.kind === 'personal' &&
+                    hex(signer.membershipId.toBytes()) === parsed.success.member &&
+                    local?.kind === 'machine' &&
+                    hex(local.deviceId.toBytes()) === parsed.success.machine
+                  );
+                })
+              ),
             requesterIdentity: (requesterDevice) =>
               opened.runtime.executionLedger().pipe(
                 Effect.map((view) => {

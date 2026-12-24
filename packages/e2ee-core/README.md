@@ -30,6 +30,17 @@ it supplies no persistent protection or host admission. The IndexedDB adapter re
 ledger origins/suffixes, pins, submission results and pairing/approval/claim originals.
 A separate client database retains installation and key/snapshot journals; browser-custody supplies nonextractable AES-GCM protection. Approval verification and network orchestration remain host responsibilities.
 
+### Private conversations (opt in)
+
+A trusted host can bind an installed `PrivateSessions` keyring to a Streams
+document. Keep the borrowed reading keys alive until their bindings close,
+then dispose the keys. Publish only after explicit owner approval. Retain original
+envelopes before sending. Install a new cut only after verifying and persisting
+the change. Until then, existing writers continue using their local cut. An
+offline writer can still send data readable by a former recipient.
+This API does not enable private mode in existing clients or protect copies
+outside the bound stream. See the [wire format](src/internal/private-session/README.md).
+
 ## Start here
 
 | You want to… | Read |

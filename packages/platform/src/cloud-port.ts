@@ -124,6 +124,18 @@ export interface CloudE2eePort {
     signal?: AbortSignal
   ): Promise<E2eeContentToken>;
   /** Untrusted current publication originals; the native host verifies ledger binding and HPKE. */
+  readPrivateDirectory?(
+    input: { workspaceId: string; credential: string; after: string },
+    signal?: AbortSignal
+  ): Promise<import('@lody/cloud-api').PrivateDirectoryPage>;
+  readPrivatePolicy?(
+    input: { workspaceId: string; credential: string; session: string },
+    signal?: AbortSignal
+  ): Promise<import('@lody/cloud-api').PrivateSharingState | null>;
+  readPrivateBranch?(
+    input: { workspaceId: string; credential: string; membershipId: string; version: string },
+    signal?: AbortSignal
+  ): Promise<{ version: string; delivery: { sender: string; frameHex: string } | null } | null>;
   readEpochGroup?(
     input: Omit<import('@lody/cloud-api').ReadEpochGroupRequest, 'cliToken'>,
     signal?: AbortSignal

@@ -95,7 +95,13 @@ export const setupStyles = stylex.create({
   cornerBottomEnd: { bottom: '-3.5px', insetInlineEnd: '-3.5px' },
 
   body: { overflow: 'hidden', borderRadius: `${hx.rLg} ${hx.rLg} 0 0` },
-  bodyInner: { position: 'relative', padding: '24px 24px 22px' },
+  bodyInner: {
+    position: 'relative',
+    padding: {
+      default: '24px 24px 22px',
+      '@media (max-width: 600px)': '18px 16px 16px',
+    },
+  },
   head: { display: 'grid', gap: '5px', marginBlockEnd: '20px' },
   title: {
     margin: 0,
@@ -118,8 +124,15 @@ export const setupStyles = stylex.create({
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
+    flexWrap: {
+      default: 'nowrap',
+      '@media (max-width: 600px)': 'wrap',
+    },
     gap: '12px',
-    padding: '10px 12px 10px 16px',
+    padding: {
+      default: '10px 12px 10px 16px',
+      '@media (max-width: 600px)': '10px 12px',
+    },
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: hx.lineSoft,

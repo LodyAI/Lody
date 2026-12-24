@@ -11,7 +11,7 @@
 //!    `respondPermission` Loro path) return `PortErrorKind::Conflict` on 8-attempt exhaustion
 //!    while preserving `Stale` on missing permission item.
 //! 3. Cold & >40-turn Roost history consumers (`REQ-CONS-01..07`): `session_mcp_selection`,
-//!    30-turn free quota across all 3 RPCs (`checkTurnQuota`, `sendTurn`, `editSession(Send)`),
+//!    free-tier turn admission & checkout-pending quota across all 3 RPCs (`checkTurnQuota`, `sendTurn`, `editSession(Send)`),
 //!    `conversationMarkdown` (including `copy_boundary_missing`), `conversationShareMessages`
 //!    (unlocked E2EE/Guest allowed, locked/revoked/Unknown fail-closed), `forkSession` (with
 //!    `lody_mc_st_v1` patches), `create_proposed_schedule` (with `lody_mc_supp_v1` suppression),
@@ -2168,61 +2168,61 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             .await
             .expect("persist lody_mc_supp_v1");
 
-        // 1) `REQ-CONS-02`: Free-tier 30-turn quota on COLD >40-turn Roost session across ALL 3 RPCs!
+        // 1) `REQ-CONS-02`: Free-tier has no 30-turn cap on COLD >40-turn Roost session,
+        //    while `checkoutPending` still blocks all 3 RPCs with `workspace_payment_required`.
         let free_ent = json!({ "effectivePlanTier": "free", "checkoutPending": false });
         let paid_ent = json!({ "effectivePlanTier": "pro", "checkoutPending": false });
         let pending_ent = json!({ "effectivePlanTier": "pro", "checkoutPending": true });
 
         let q_free = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
-        )
-        .await
-        .expect("checkTurnQuota(free)");
-        assert_eq!(q_free["state"], "not_sent");
-        assert_eq!(q_free["reason"], "free_session_turn_limit_reached");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
+            )
+            .await
+            .expect("checkTurnQuota(free)");
+        assert_eq!(q_free["state"], "allowed");
 
         let q_paid = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": paid_ent }),
-        )
-        .await
-        .expect("checkTurnQuota(pro)");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": paid_ent }),
+            )
+            .await
+            .expect("checkTurnQuota(pro)");
         assert_eq!(q_paid["state"], "allowed");
 
         let q_checkout = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": pending_ent }),
-        )
-        .await
-        .expect("checkTurnQuota(checkoutPending)");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": pending_ent }),
+            )
+            .await
+            .expect("checkTurnQuota(checkoutPending)");
         assert_eq!(q_checkout["state"], "not_sent");
         assert_eq!(q_checkout["reason"], "workspace_payment_required");
 
-        let s_free = runtime
+        let s_pending = runtime
             .runtime_call(
                 Some(&ws),
                 "sendTurn",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_deep.0,
-                    "id": "u-over-quota",
-                    "text": "over quota",
-                    "billingEntitlement": free_ent,
+                    "id": "u-checkout-pending",
+                    "text": "checkout pending",
+                    "billingEntitlement": pending_ent,
                 }),
             )
             .await
-            .expect("sendTurn(free) must return structured NotSent");
-        assert_eq!(s_free["state"], "not_sent");
-        assert_eq!(s_free["reason"], "free_session_turn_limit_reached");
+            .expect("sendTurn(checkoutPending) must return structured NotSent");
+        assert_eq!(s_pending["state"], "not_sent");
+        assert_eq!(s_pending["reason"], "workspace_payment_required");
 
-        let e_free = runtime
+        let e_pending = runtime
             .runtime_call(
                 Some(&ws),
                 "editSession",
@@ -2233,13 +2233,13 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
                     "expectedUserTurnId": "u-30",
                     "userId": "user-1",
                     "text": "edited u-30",
-                    "billingEntitlement": free_ent,
+                    "billingEntitlement": pending_ent,
                 }),
             )
             .await
-            .expect("editSession(send, free) must enforce 30-turn quota");
-        assert_eq!(e_free["state"], "not_sent");
-        assert_eq!(e_free["reason"], "free_session_turn_limit_reached");
+            .expect("editSession(send, checkoutPending) must enforce workspace_payment_required");
+        assert_eq!(e_pending["state"], "not_sent");
+        assert_eq!(e_pending["reason"], "workspace_payment_required");
 
         // 2) `REQ-CONS-03`: Cold >40-turn `conversationMarkdown` (full + `throughMessageId` + `copy_boundary_missing`)
         //    & `conversationShareMessages` (unlocked encrypted Owner & Guest allowed; locked fails closed).
@@ -2630,7 +2630,7 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
         );
 
         // 7) Open `sid_deep` (now HOT, bounded to 40-turn UI window) and verify `checkTurnQuota(free)`
-        //    STILL rejects at 30 billable user turns WITHOUT inflating the 40-turn UI window!
+        //    allows >30-turn Free sessions WITHOUT inflating the 40-turn UI window!
         let mut events_rx = runtime
             .subscribe_events()
             .await
@@ -2683,15 +2683,14 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             "60-turn Roost session must report historyHasMore=true on initial 40-turn window"
         );
         let q_hot_free = runtime
-        .runtime_call(
-            Some(&ws),
-            "checkTurnQuota",
-            json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
-        )
-        .await
-        .expect("hot checkTurnQuota(free)");
-        assert_eq!(q_hot_free["state"], "not_sent");
-        assert_eq!(q_hot_free["reason"], "free_session_turn_limit_reached");
+            .runtime_call(
+                Some(&ws),
+                "checkTurnQuota",
+                json!({ "workspaceId": ws.0, "sessionId": sid_deep.0, "billingEntitlement": free_ent }),
+            )
+            .await
+            .expect("hot checkTurnQuota(free)");
+        assert_eq!(q_hot_free["state"], "allowed");
         runtime
             .runtime_call(
                 Some(&ws),
@@ -2707,6 +2706,138 @@ fn cold_and_deep_roost_consumers_mcp_quota_markdown_share_fork_schedule_edit() {
             "free-tier quota counting must NOT inflate the 40-turn UI window"
         );
         assert_eq!(snap_after["historyHasMore"], json!(true));
+
+        // 8) Regression: an existing Free plaintext Roost session already at 30 user turns can
+        //    keep sending turn 31 and turn 32, and can edit-and-resend on >30 turns, while
+        //    `checkoutPending` still blocks with `workspace_payment_required`.
+        let sid_free_over_30 = SessionId("55555555-5555-4555-8555-555555555555".to_string());
+        seed_roost_session_meta(&ns_plain, &sid_free_over_30, "m-1", "cfg-1").await;
+        for i in 1..=30u32 {
+            append_and_seal_turn(
+                &ns_plain,
+                &ws_plain,
+                &sid_free_over_30,
+                &owner_b64,
+                &format!("free-u-{i}"),
+                make_user_primary_envelope(
+                    &format!("u-free-{i}"),
+                    &format!("Free user turn {i}"),
+                    "handled",
+                    None,
+                    None,
+                ),
+            )
+            .await;
+            append_and_seal_turn(
+                &ns_plain,
+                &ws_plain,
+                &sid_free_over_30,
+                &owner_b64,
+                &format!("free-a-{i}"),
+                make_assistant_primary_envelope(
+                    &format!("a-free-{i}"),
+                    &format!("u-free-{i}"),
+                    &format!("Free reply {i}"),
+                    true,
+                    Some(&format!("acp-turn-{i}")),
+                ),
+            )
+            .await;
+        }
+
+        let q_free_30 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "checkTurnQuota",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("checkTurnQuota(free) at 30 turns");
+        assert_eq!(q_free_30["state"], "allowed");
+
+        let e_free_30 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "editSession",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "action": "send",
+                    "sessionId": sid_free_over_30.0,
+                    "expectedUserTurnId": "u-free-30",
+                    "userId": "user-1",
+                    "text": "edited 30th turn on free plan",
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("editSession(send, free) at 30 turns must succeed");
+        assert!(
+            e_free_30["state"] == "accepted" || e_free_30["state"] == "uploaded",
+            "edit-and-resend at 30 turns on Free session must be accepted/uploaded, got {e_free_30}"
+        );
+
+        let s_free_31 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "id": "u-free-31",
+                    "text": "31st turn on free plan",
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("sendTurn(free) at 30 existing user turns must succeed");
+        assert!(
+            s_free_31["state"] == "accepted"
+                || s_free_31["state"] == "uploaded"
+                || s_free_31["state"] == "queued",
+            "31st turn on Free session must be accepted/uploaded/queued, got {s_free_31}"
+        );
+
+        let s_free_32 = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "id": "u-free-32",
+                    "text": "32nd turn on free plan",
+                    "billingEntitlement": free_ent,
+                }),
+            )
+            .await
+            .expect("sendTurn(free) at >30 existing user turns must succeed");
+        assert!(
+            s_free_32["state"] == "accepted"
+                || s_free_32["state"] == "uploaded"
+                || s_free_32["state"] == "queued",
+            "32nd turn on Free session must be accepted/uploaded/queued, got {s_free_32}"
+        );
+
+        let s_free_pending = runtime
+            .runtime_call(
+                Some(&ws_plain),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws_plain.0,
+                    "sessionId": sid_free_over_30.0,
+                    "id": "u-free-pending",
+                    "text": "blocked by checkoutPending",
+                    "billingEntitlement": pending_ent,
+                }),
+            )
+            .await
+            .expect("sendTurn(checkoutPending) on >30 turn session");
+        assert_eq!(s_free_pending["state"], "not_sent");
+        assert_eq!(s_free_pending["reason"], "workspace_payment_required");
 
         drop(std::fs::remove_dir_all(&dir));
     });

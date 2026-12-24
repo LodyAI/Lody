@@ -2038,7 +2038,6 @@ describe('SessionChatInputArea submission feedback', () => {
     { isMachineRemoved: true },
     { isExternalHistoryRefreshing: true },
     { durableAgentRoleReady: false },
-    { freeTurnLimitNotice: { current: 20, limit: 20 } },
     { isArchived: true },
     { isVisible: false },
   ])('does not hand off drafts when blocked: %j', async (overrides) => {

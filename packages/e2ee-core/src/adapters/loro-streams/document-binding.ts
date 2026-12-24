@@ -3,11 +3,14 @@ import { InstalledEpochHistory } from '../../internal/keys/installed-keys';
 import { VerifiedLedger } from '../../internal/ledger/verified-ledger';
 import { makeStreamsUpdateBinding } from '../../internal/content/streams';
 import { DeviceIdentity, WorkspaceScope } from '../../services/workspace';
+import type { PrivateSessionKeyring } from '../../internal/private-session/content';
 
 export { makeStreamsUpdateBinding };
 
 /** Options of {@link streamsDocumentBinding}. */
 export interface StreamsDocumentBindingOptions {
+  /** Borrow a private session's installed reading keys for this resource. */
+  readonly privateSession?: PrivateSessionKeyring;
   /** Stable logical document id (not a transport URL). */
   readonly resource: string;
   readonly model: 'loro' | 'flock' | 'roost';

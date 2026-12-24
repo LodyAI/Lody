@@ -24,6 +24,34 @@ const m2 = 'machine-2' as MachineId;
 const p1 = 'project-1' as LocalProjectId;
 
 describe('session visibility', () => {
+  it('machine ownership alone cannot list or edit another member’s private conversation and a history grant allows only listing', () => {
+    const privateSession = { id: 'ps1_alice', userId: 'alice', machineId: m1 };
+    const machines = new Set([m1]),
+      projects = new Set<string>();
+    expect(isSessionEditableToUser(privateSession, machines, projects, 'bob', machines)).toBe(
+      false
+    );
+    expect(isSessionEditableToUser(privateSession, machines, projects, 'alice')).toBe(true);
+    expect(
+      filterSessionsByVisibility([privateSession], machines, projects, false, 'bob', true, machines)
+    ).toEqual([]);
+    expect(
+      filterSessionsByVisibility(
+        [privateSession],
+        machines,
+        projects,
+        false,
+        'bob',
+        true,
+        machines,
+        undefined,
+        undefined,
+        'ws',
+        undefined,
+        new Set([privateSession.id])
+      )
+    ).toEqual([privateSession]);
+  });
   it('filters My Tasks by assignment without removing machine-owner access to teammates tasks', () => {
     const sessions = [
       { id: 'mine-remote', machineId: m2, userId: 'me' },

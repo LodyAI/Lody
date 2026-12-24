@@ -940,6 +940,7 @@ export function useSessionActions(): SessionActions {
 
   const updateSessionTitle = useCallback(
     async (sessionId: SessionId, title: string) => {
+      if (sessionId.startsWith('ps1_')) return;
       if (!runtime) {
         throw new Error('Runtime not ready');
       }
@@ -965,6 +966,7 @@ export function useSessionActions(): SessionActions {
    */
   const transferSessionOwner = useCallback(
     async (sessionId: SessionId, nextUserId: string) => {
+      if (sessionId.startsWith('ps1_')) throw new Error('private_session_owner_is_immutable');
       if (!runtime) {
         throw new Error('Runtime not ready');
       }

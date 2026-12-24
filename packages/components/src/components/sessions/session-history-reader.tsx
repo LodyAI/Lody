@@ -682,6 +682,8 @@ export function SessionHistoryReader({
     backend === 'roost' && onlineStatus === 'offline' && !canReadThroughStreams;
   const { history, historySync, ready, synced, loadError } = useSessionDoc(sessionId, {
     enabled: !!backend && !machineUnavailable,
+    // A private reader gets the Roost history key only. Never join the owner's control room.
+    syncEnabled: !sessionId.startsWith('ps1_') && !!backend && !machineUnavailable,
   });
   const ownedHistory = runtime?.peekSessionStore?.(sessionId)?.history === history ? history : null;
   const historyReady =
