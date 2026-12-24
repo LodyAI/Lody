@@ -4,7 +4,13 @@ import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { structure } from 'fumadocs-core/mdx-plugins';
-import { collectSitePaths, isSitemapPath, localePrefix, SITE_LOCALES } from './site-paths.mjs';
+import {
+  collectSitePaths,
+  isSitemapPath,
+  localePrefix,
+  SITE_LOCALES,
+  slugFromMdxFile,
+} from './site-paths.mjs';
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -125,6 +131,44 @@ await test('site links preserve query, fragment, files and off-site/app destinat
   assert.equal(absolutePageUrl('/docs/package.json'), 'https://lody.ai/docs/package.json/');
 });
 
+await test('Guides keep their published links in the guide index and stay out of team subscriptions', async () => {
+  const { execFileSync } = await import('node:child_process');
+  for (const generator of ['generate-rss.mjs', 'generate-llms.mjs']) {
+    execFileSync(process.execPath, [path.join(packageRoot, 'scripts', generator)]);
+  }
+  const published = collectSitePaths(packageRoot);
+  const index = readFileSync(path.join(packageRoot, 'public', 'llms.txt'), 'utf8');
+  const [posts, guides] = index.split('## Guides');
+  for (const slug of [
+    'handoff-claude-code-session',
+    'guides/switch-claude-code-codex-antigravity',
+  ]) {
+    const href = `https://lody.ai/blog/${slug}/`;
+    assert.ok(guides.includes(href), href);
+    assert.ok(!posts.includes(href), href);
+  }
+
+  for (const locale of SITE_LOCALES) {
+    const prefix = `${localePrefix(locale)}/blog/`;
+    const feed = locale === 'en' ? 'rss.xml' : `rss-${locale}.xml`;
+    const xml = readFileSync(path.join(packageRoot, 'public', feed), 'utf8');
+    const urls = [...xml.matchAll(/<guid isPermaLink="true">([^<]+)<\/guid>/gu)].map(
+      ([, href]) => href
+    );
+    const handoff = `${prefix}handoff-claude-code-session`;
+    assert.ok(published.includes(`${prefix}guides`));
+    assert.ok(published.includes(handoff), 'Existing session-sharing links must remain valid');
+    assert.ok(!published.includes(`${prefix}guides/handoff-claude-code-session`));
+    const team = published
+      .filter(
+        (route) =>
+          route.startsWith(prefix) && route !== handoff && !route.startsWith(`${prefix}guides`)
+      )
+      .map((route) => `https://lody.ai${route}/`);
+    assert.deepEqual(urls.sort(), team.sort(), feed);
+  }
+});
+
 await test('generated sitemap index and 8 locale sitemaps use canonical directory URLs with real lastmod', async () => {
   const { execFileSync } = await import('node:child_process');
   const { detectPathLocale } = await import('./site-paths.mjs');
@@ -185,11 +229,12 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
 
   assert.equal(seenUrls.size, allPaths.length);
 
-  // Every published route must have 8-locale parity so hreflang alternates never 404.
+  // Both collections and the existing articles have translations. New guides may ship in English first.
   const { stripLocalePrefix } = await import('./site-paths.mjs');
   const basePathsByLocale = new Map(SITE_LOCALES.map((locale) => [locale, new Set()]));
   for (const sitePath of allPaths) {
     const { locale, basePath } = stripLocalePrefix(sitePath);
+    if (basePath.startsWith('/blog/guides/')) continue;
     basePathsByLocale.get(locale).add(basePath);
   }
   const enBasePaths = [...basePathsByLocale.get('en')].sort();
@@ -540,7 +585,7 @@ await test('all MDX internal routes, locale prefixes, and #fragment anchors reso
           return slug ? `${prefix}/docs/${slug}` : `${prefix}/docs`;
         },
       ],
-      ['blog', (rel) => `${prefix}/blog/${rel.replace(/\.mdx$/u, '')}`],
+      ['blog', (rel) => `${prefix}/blog/${slugFromMdxFile(rel, '.')}`],
       ['changelog', (rel) => `${prefix}/changelog/${rel.replace(/\.mdx$/u, '')}`],
       ['pages', (rel) => `${prefix}/${rel.replace(/\.mdx$/u, '')}`],
     ];

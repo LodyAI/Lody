@@ -97,6 +97,7 @@ import { useSessionMentionSource } from '@/hooks/use-session-mention-source';
 import * as stylex from '@stylexjs/stylex';
 import { composerActionButtonTheme } from '../chat/composer-action-button.stylex';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { space, text as textScale } from '@lody/ui/tokens/scales.stylex';
 import {
   snapshotAttachmentDrafts,
   type SessionAttachmentDraft,
@@ -126,7 +127,7 @@ import {
   MessageSquareQuote,
   Pencil,
   Trash2,
-  TriangleAlert,
+  Undo2,
   X,
 } from 'lucide-react';
 import { Spinner } from '@lody/ui/spinner';
@@ -431,80 +432,37 @@ const styles = stylex.create({
     cursor: 'pointer',
   },
   agentSwitchBanner: {
-    flexDirection: 'column',
-    gap: 'calc(var(--spacing) * 1)',
-    paddingBlock: 'calc(var(--spacing) * 1.5)',
-    paddingInline: 'calc(var(--spacing) * 2)',
-    marginBottom: 'calc(var(--spacing) * 1.5)',
-    borderRadius: 'var(--radius-md)',
-    fontSize: '12px',
-    lineHeight: '16px',
-  },
-  agentSwitchHeader: {
     display: 'flex',
     alignItems: 'center',
-    gap: 'calc(var(--spacing) * 1.5)',
-  },
-  agentSwitchGlyph: {
-    flexShrink: 0,
-    color: {
-      default: 'var(--color-amber-600, oklch(66.6% 0.179 58.318))',
-      ':where(.dark, .dark *, .dark-scope, .dark-scope *):not(:where(.light-scope, .light-scope *))':
-        'var(--color-amber-300, oklch(87.9% 0.169 91.605))',
-    },
-  },
-  agentSwitchTitle: {
-    fontWeight: 600,
-    marginInlineEnd: 'auto',
-  },
-  agentSwitchRevert: {
-    borderWidth: 0,
-    padding: 0,
-    backgroundColor: 'transparent',
-    fontSize: '12px',
-    fontWeight: 500,
-    lineHeight: '16px',
-  },
-  agentSwitchBody: {
-    opacity: 0.9,
+    flexWrap: 'wrap',
+    columnGap: space[1],
+    paddingInline: space[1],
+    color: colors.secondaryLabel,
+    fontSize: textScale.footnoteSize,
+    lineHeight: textScale.footnoteLeading,
+    overflowWrap: 'anywhere',
   },
 });
 
 function AgentSwitchBanner({ switchInfo }: { switchInfo: PendingSwitchNotice }) {
   const { t } = useTranslation();
   return (
-    <div
-      {...stylex.props(styles.amberBannerSurface, styles.agentSwitchBanner)}
-      role="status"
-      data-agent-switch-banner=""
-    >
-      <div {...stylex.props(styles.agentSwitchHeader)}>
-        <TriangleAlert
-          size={13}
-          strokeWidth={2}
-          aria-hidden="true"
-          {...stylex.props(styles.agentSwitchGlyph)}
-        />
-        <span {...stylex.props(styles.agentSwitchTitle)}>
-          {t('sessions.agentSwitch.bannerTitle', 'Switching to {{to}} on next message', {
-            to: switchInfo.toName,
-          })}
-        </span>
-        <button
-          type="button"
-          data-agent-switch-revert=""
-          {...stylex.props(styles.amberBannerLink, styles.agentSwitchRevert)}
-          onClick={switchInfo.onRevert}
-        >
-          {t('sessions.agentSwitch.revert', 'Revert')}
-        </button>
-      </div>
-      <div {...stylex.props(styles.agentSwitchBody)}>
-        {t(
-          'sessions.agentSwitch.bannerDescription',
-          'Starts a fresh session for the next turn: prompt cache resets (responses may be slower or lower quality), long history is passed as bounded text, and permissions reset to target defaults.'
-        )}
-      </div>
+    <div {...stylex.props(styles.agentSwitchBanner)} role="status" data-agent-switch-banner="">
+      <span>
+        {t('sessions.agentSwitch.bannerTitle', 'Next message goes to {{to}}', {
+          to: switchInfo.toName,
+        })}
+      </span>
+      <Button
+        type="button"
+        variant="ghost"
+        size="mini"
+        data-agent-switch-revert=""
+        onClick={switchInfo.onRevert}
+      >
+        <Undo2 size={13} strokeWidth={1.5} aria-hidden="true" />
+        {t('sessions.agentSwitch.revert', 'Revert')}
+      </Button>
     </div>
   );
 }

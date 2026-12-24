@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
-import { collectSitePaths } from './site-paths.mjs';
+import { collectSitePaths, stripLocalePrefix, localePrefix } from './site-paths.mjs';
 import { createStaticHost } from './static-host.mjs';
 
 // Run against the real production build, never a dev server or synthetic page.
@@ -21,6 +21,7 @@ const browser = await chromium.launch({
 });
 const results = [];
 const baselines = new Map();
+const switchGuide = '/blog/guides/switch-claude-code-codex-antigravity';
 const LOCALE_HTML_LANG = [
   ['/zh-hant', 'zh-Hant'],
   ['/zh', 'zh-CN'],
@@ -217,7 +218,21 @@ async function scan() {
             }
             assert.ok(await page.locator('h1').first().isVisible());
             assert.ok(data.text.length > 80);
-            if (
+            const { basePath, locale } = stripLocalePrefix(urlPath);
+            if (basePath === '/blog' || basePath === '/blog/guides') {
+              const guideTab = basePath === '/blog/guides';
+              const blog = `${localePrefix(locale)}/blog/`;
+              assert.equal(
+                await page.locator('main nav a[aria-current="page"]').getAttribute('href'),
+                directoryPath(urlPath)
+              );
+              assert.ok(data.links.includes(guideTab ? blog : `${blog}guides/`));
+              assert.equal(data.links.includes(`${blog}handoff-claude-code-session/`), guideTab);
+              if (locale === 'en') {
+                assert.equal(data.links.includes(directoryPath(switchGuide)), guideTab);
+              }
+              assert.equal(data.links.includes(`${blog}1k-stars-remotion-video/`), !guideTab);
+            } else if (
               /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?docs(?:\/|$)/u.test(urlPath) ||
               /^\/(?:(?:zh-hant|zh|ja|ko|es|fr|ru)\/)?blog\//u.test(urlPath)
             ) {
@@ -352,6 +367,9 @@ async function faults() {
     '/zh/docs/compare/share-link-vs-live-handoff',
     '/blog',
     '/zh/blog',
+    '/blog/guides',
+    '/blog/handoff-claude-code-session',
+    switchGuide,
     '/blog/introducing-lody',
     '/zh/blog/introducing-lody',
   ]) {
@@ -421,11 +439,14 @@ async function faults() {
       }
     }
     assert.ok(routeScript, `No route chunk found for ${urlPath}`);
-    const articleScript = scripts.find((s) =>
-      /\/(quickstart|introducing-lody|share-link-vs-live-handoff)-/u.test(s)
-    );
-    if (/quickstart|introducing-lody|share-link-vs-live-handoff/u.test(urlPath))
-      assert.ok(articleScript);
+    const { basePath } = stripLocalePrefix(urlPath);
+    const isArticle =
+      basePath.startsWith('/docs/') ||
+      (basePath.startsWith('/blog/') && basePath !== '/blog/guides');
+    const articleScript = isArticle
+      ? scripts.find((script) => script.includes(`/${urlPath.split('/').at(-1)}-`))
+      : undefined;
+    if (isArticle) assert.ok(articleScript, `Missing article chunk for ${urlPath}`);
     const cases = [['route', (url) => url.pathname === routeScript]];
     if (articleScript) cases.push(['article', (url) => url.pathname === articleScript]);
     if (urlPath.includes('/docs') || urlPath.includes('/blog/'))
@@ -823,6 +844,11 @@ async function navigation() {
             await clickTo(page, nav.locator(`a[href="${prefix}/docs/"]`), `${prefix}/docs`);
             await clickTo(
               page,
+              page.locator(`#nd-page a[href="${prefix}/docs/team/"]`).first(),
+              `${prefix}/docs/team`
+            );
+            await clickTo(
+              page,
               page.locator(`#nd-page a[href="${prefix}/docs/session-handoff/"]`).first(),
               `${prefix}/docs/session-handoff`
             );
@@ -838,9 +864,20 @@ async function navigation() {
             assert.ok(await page.locator('h1').first().isVisible());
             assert.equal(new URL(page.url()).pathname, `${prefix}/download/nightly/`);
             await page.goto(origin + prefix + '/blog');
-            const article = page
-              .locator(`main a[href^="${prefix}/blog/"]:not([href="${prefix}/blog/"])`)
-              .first();
+            await clickTo(
+              page,
+              page.locator(`main a[href="${prefix}/blog/guides/"]`),
+              `${prefix}/blog/guides`
+            );
+            const handoff = `${prefix}/blog/handoff-claude-code-session`;
+            await clickTo(page, page.locator(`main a[href="${handoff}/"]`), handoff);
+            await clickTo(
+              page,
+              page.locator(`article a[href="${prefix}/blog/guides/"]`),
+              `${prefix}/blog/guides`
+            );
+            await clickTo(page, page.locator(`main a[href="${prefix}/blog/"]`), `${prefix}/blog`);
+            const article = page.locator('main .blog-lead');
             const target = normalize(new URL(await article.getAttribute('href'), origin).pathname);
             await clickTo(page, article, target);
             await page.screenshot({

@@ -415,12 +415,12 @@ const styles = stylex.create({
   },
   bottomBar: { userSelect: 'none', paddingInline: themeSpace[4], paddingTop: themeSpace[1] },
 
-  /* The focus hint, hidden once the box takes focus. */
+  /* Anchor the shortcut to the prompt so it never covers a header action. */
   focusHint: {
     pointerEvents: 'none',
     position: 'absolute',
-    top: themeSpace[3],
-    right: themeSpace[3],
+    top: themeSpace[1],
+    insetInlineEnd: themeSpace[0.5],
     zIndex: 10,
     display: 'flex',
     alignItems: 'center',
@@ -429,6 +429,12 @@ const styles = stylex.create({
     transitionProperty: 'opacity',
     transitionDuration: duration.fast,
     transitionTimingFunction: ease.standard,
+  },
+
+  // The landing prompt has a larger inset than the session prompt.
+  focusHintLanding: {
+    top: `calc(-1 * ${themeSpace[1]})`,
+    insetInlineEnd: `calc(-1 * ${themeSpace[1]})`,
   },
 
   /* The composer's status line. */
@@ -2148,20 +2154,20 @@ export function ChatComposer({
                     </span>
                   </div>
                 ) : null}
+                {showFocusHint ? (
+                  <div
+                    {...stylex.props(styles.focusHint, isLanding && styles.focusHintLanding)}
+                    data-testid="composer-focus-hint"
+                    title={t('chat.composer.focusHint', {
+                      defaultValue: 'Press {{shortcut}} to focus',
+                      shortcut: formatKeyBinding(focusHintBinding!),
+                    })}
+                    aria-hidden="true"
+                  >
+                    <Kbd binding={focusHintBinding!} />
+                  </div>
+                ) : null}
               </div>
-
-              {showFocusHint ? (
-                <div
-                  {...stylex.props(styles.focusHint)}
-                  title={t('chat.composer.focusHint', {
-                    defaultValue: 'Press {{shortcut}} to focus',
-                    shortcut: formatKeyBinding(focusHintBinding!),
-                  })}
-                  aria-hidden="true"
-                >
-                  <Kbd binding={focusHintBinding!} />
-                </div>
-              ) : null}
 
               {statusMessage ? (
                 <div
