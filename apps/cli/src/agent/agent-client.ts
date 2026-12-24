@@ -2602,6 +2602,11 @@ export class AgentClient {
         : readSystemPromptCapability(handshake.initResponse.agentCapabilities?.sessionCapabilities);
 
     const transport = this.transport;
+    if (this.options.agentConfig?.agentType === 'sorbet' && transport.agentInfo) {
+      this.logger.info(
+        `[AgentClient] Sorbet ACP service initialized: ${transport.agentInfo.name}@${transport.agentInfo.version ?? 'unknown'}`
+      );
+    }
     captureAcpProtocolInitCompleted({
       ...startupAnalyticsProps,
       initDurationMs,

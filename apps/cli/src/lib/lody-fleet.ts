@@ -29,6 +29,7 @@ import { WorkspaceWatchCoordinator } from '@/lib/code-collab/workspace-watch-coo
 import { listAliveSessionMetas, sendDesktopSessionControl } from '@/lib/command-runtime';
 import type { DaemonWorkspaceAccess } from '@/lib/session-command-environment';
 import { TonboHoldManager } from '@/lib/tonbo-hold';
+import { retireSorbetAcpService } from '@/lib/sorbet-service-retire';
 import { watchTonboResume } from '@/lib/tonbo-resume';
 import type { CliE2eeRemoteActivation, CliE2eeWorkspaceLegacy } from '@/lib/e2ee/workspace-legacy';
 import {
@@ -1163,6 +1164,17 @@ export class LodyFleet {
     await this.workspaceWatchCoordinator.dispose();
     await this.cloudPort.dispose();
     await disposeDefaultGitHostService().catch(() => undefined);
+    // Retire the machine-wide shared Sorbet ACP service once at daemon shutdown
+    // (never when only a single workspace stops) so install-tree file locks
+    // release cleanly even if 0 workspaces were mounted.
+    try {
+      const retired = await retireSorbetAcpService();
+      this.logger.debug(
+        `[sorbet-acp-service] Global retire ${retired ? 'acknowledged' : 'not acknowledged'}`
+      );
+    } catch {
+      // Best-effort exit path; never fail daemon shutdown.
+    }
 
     this.terminalPtyService.closeAll();
     await this.tonboHold.stop();
@@ -1744,6 +1756,7 @@ export class LodyFleet {
           },
           workspaceWatchCoordinator: this.workspaceWatchCoordinator,
           encryptedWorkspace: handed,
+          retireSorbetOnCleanup: false,
         });
         // The opener read the binding: any earlier unreadable episode has ended.
         this.clearUnreadableBinding(workspace.id);
