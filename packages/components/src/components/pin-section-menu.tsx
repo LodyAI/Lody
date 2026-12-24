@@ -16,8 +16,8 @@ import { ContextMenu } from '@/ui/armed-overlays';
 import { Dialog } from '@/ui/dialog';
 import { Menu } from '@/ui/menu';
 import { isImeComposingKeyboardEvent } from '@/lib/ime';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { resolveSessionStatusGroup } from '@/lib/sidebar-status-group';
-import { toast } from '@/lib/toast';
 import { themeSpace as appSpace } from '../style/theme-scale.stylex';
 import { DEFAULT_PIN_SECTION_KEY } from './pinned-rows-dnd';
 
@@ -156,32 +156,23 @@ export function PinSectionNameDialog({
   const { t } = useTranslation();
   const initialName = target?.kind === 'rename' ? target.initialName : '';
   const [draft, setDraft] = useState(initialName);
-  const [saving, setSaving] = useState(false);
   const [openFor, setOpenFor] = useState<PinSectionNameDialogTarget | null>(null);
   if (target !== openFor) {
     // Reset the field whenever the dialog opens for a new target.
     setOpenFor(target);
     setDraft(initialName);
-    setSaving(false);
   }
   const name = draft.trim();
-  const submit = async () => {
-    if (!name || saving) return;
-    try {
-      setSaving(true);
-      await onSubmit(name);
-      onClose();
-    } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSaving(false);
-    }
+  const submit = () => {
+    if (!name) return;
+    onClose();
+    void runConfirmedAction(t, () => onSubmit(name));
   };
   return (
     <Dialog.Root
       open={target !== null}
       onOpenChange={(open) => {
-        if (!open && !saving) onClose();
+        if (!open) onClose();
       }}
     >
       <Dialog.Content xstyle={styles.nameDialog}>
@@ -196,7 +187,6 @@ export function PinSectionNameDialog({
           <Input
             autoFocus
             value={draft}
-            disabled={saving}
             maxLength={PIN_SECTION_NAME_MAX_LENGTH}
             placeholder={t('sidebar.pinSections.namePlaceholder', 'Section name')}
             aria-label={t('sidebar.pinSections.namePlaceholder', 'Section name')}
@@ -204,16 +194,16 @@ export function PinSectionNameDialog({
             onKeyDown={(event) => {
               if (event.key === 'Enter' && !isImeComposingKeyboardEvent(event)) {
                 event.preventDefault();
-                void submit();
+                submit();
               }
             }}
           />
         </div>
         <Dialog.Footer xstyle={styles.nameDialogFooter}>
-          <Button variant="secondary" size="small" onClick={onClose} disabled={saving}>
+          <Button variant="secondary" size="small" onClick={onClose}>
             {t('common.cancel', 'Cancel')}
           </Button>
-          <Button size="small" onClick={() => void submit()} disabled={saving || !name}>
+          <Button size="small" onClick={submit} disabled={!name}>
             {t('common.save', 'Save')}
           </Button>
         </Dialog.Footer>

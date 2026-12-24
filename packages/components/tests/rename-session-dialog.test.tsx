@@ -109,7 +109,8 @@ describe('RenameSessionDialogView', () => {
   });
 
   it('focuses the title and ignores Enter while the IME is composing', async () => {
-    const onRename = vi.fn();
+    // The write never answers: the dialog must not wait for it.
+    const onRename = vi.fn(() => new Promise<void>(() => {}));
     const onClose = vi.fn();
 
     await act(async () => {
@@ -333,7 +334,8 @@ describe('RenameSessionDialogView', () => {
   });
 
   it('resolves shared AI title availability across presence, archived, capability, and RPC failure cases', async () => {
-    const t = ((_key: string, fallback?: string) => fallback ?? _key) as unknown as import('i18next').TFunction;
+    const t = ((_key: string, fallback?: string) =>
+      fallback ?? _key) as unknown as import('i18next').TFunction;
     const machineId = 'machine-1' as import('@lody/shared').MachineId;
     const runtime = {
       accountId: 'user-1',

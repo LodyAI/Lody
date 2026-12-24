@@ -109,6 +109,15 @@ when migration facts change.
 - Viewer packaging/version changes must follow its [rules](packages/code-review-viewer/AGENTS.md).
   Package-scope or cloud/local composition changes require `pnpm check:public-boundary`.
 
+## Interaction
+
+- Every client (desktop, web, iOS, Android) answers a confirmed action at once: close
+  the dialog or sheet in the same interaction, show the chosen state, and never hold
+  the interface for a remote reply. A failure rolls that state back and reports without
+  a modal, with the user's input still retryable. Only a step whose result the user
+  needs in order to continue (sign-in, payment, pairing, a one-time secret) may wait in
+  place, and it stays dismissible.
+
 ## Contributions and checks
 
 - Identify once: Lody team if the user says so or GitHub login is `zxch3n`,

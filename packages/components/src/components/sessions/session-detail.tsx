@@ -279,6 +279,7 @@ import {
   GlassIconButton,
   MobileSessionHeaderBackButton,
 } from '@/components/mobile/glass-icon-button';
+import { runConfirmedAction } from '@/lib/run-confirmed-action';
 import { toast } from '@/lib/toast';
 
 import { SessionConversationDiffPanel } from './session-conversation-diff-panel';
@@ -1739,7 +1740,6 @@ const SessionDetail = ({
     [activeSession, resolveSessionSharing, showSessionSharing]
   );
   const [pendingSessionShare, setPendingSessionShare] = useState<PendingSessionShare | null>(null);
-  const [isSharingSession, setIsSharingSession] = useState(false);
 
   useEffect(() => {
     if (!showSessionSharing) setPendingSessionShare(null);
@@ -3807,32 +3807,22 @@ const SessionDetail = ({
     [resolveSessionSharing, showSessionSharing, t]
   );
 
-  const handleConfirmSessionShare = useCallback(async () => {
+  const handleConfirmSessionShare = useCallback(() => {
     const pending = pendingSessionShare;
-    if (!showSessionSharing || !pending || isSharingSession) return;
-    setIsSharingSession(true);
-    try {
-      await shareSessionWithTeam(pending.sharing);
-      await handleCopyUrl(
-        t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link'),
-        t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
-      );
-      setPendingSessionShare(null);
-    } catch (error) {
-      toast.error(t('sessions.sharing.shareFailed', "Couldn't share this conversation"), {
-        description: error instanceof Error ? error.message : String(error),
-      });
-    } finally {
-      setIsSharingSession(false);
-    }
-  }, [
-    handleCopyUrl,
-    isSharingSession,
-    pendingSessionShare,
-    shareSessionWithTeam,
-    showSessionSharing,
-    t,
-  ]);
+    if (!showSessionSharing || !pending) return;
+    setPendingSessionShare(null);
+    void runConfirmedAction(
+      t,
+      async () => {
+        await shareSessionWithTeam(pending.sharing);
+        await handleCopyUrl(
+          t('sessions.sharing.sharedAndCopied', 'Shared with team and copied link'),
+          t('sessions.sharing.sharedCopyFailed', "Shared with team, but couldn't copy the link")
+        );
+      },
+      { failureTitle: t('sessions.sharing.shareFailed', "Couldn't share this conversation") }
+    );
+  }, [handleCopyUrl, pendingSessionShare, shareSessionWithTeam, showSessionSharing, t]);
 
   const handleCopyText = useCallback(
     (text: string, successMessage?: string) => {
@@ -8684,13 +8674,10 @@ const SessionDetail = ({
               t('sessions.untitled', 'Untitled session')
             }
             state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-            isSharing={isSharingSession}
             onOpenChange={(open) => {
-              if (!open && !isSharingSession) setPendingSessionShare(null);
+              if (!open) setPendingSessionShare(null);
             }}
-            onConfirm={() => {
-              void handleConfirmSessionShare();
-            }}
+            onConfirm={handleConfirmSessionShare}
           />
           <RenameSessionDialog
             target={renameDialogTarget}
@@ -9515,13 +9502,10 @@ const SessionDetail = ({
             pendingSessionShare?.session.title?.trim() || t('sessions.untitled', 'Untitled session')
           }
           state={showSessionSharing ? (pendingSessionShare?.sharing ?? null) : null}
-          isSharing={isSharingSession}
           onOpenChange={(open) => {
-            if (!open && !isSharingSession) setPendingSessionShare(null);
+            if (!open) setPendingSessionShare(null);
           }}
-          onConfirm={() => {
-            void handleConfirmSessionShare();
-          }}
+          onConfirm={handleConfirmSessionShare}
         />
         <RenameSessionDialog
           target={renameDialogTarget}
