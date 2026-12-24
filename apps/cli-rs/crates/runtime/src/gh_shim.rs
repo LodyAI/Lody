@@ -970,6 +970,26 @@ pub fn apply_github_session_env(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    trait OutputWhenReady {
+        fn output_when_ready(&mut self) -> std::process::Output;
+    }
+
+    #[cfg(unix)]
+    impl OutputWhenReady for Command {
+        /// Another test that forks while a script is being written briefly holds it open for writing.
+        fn output_when_ready(&mut self) -> std::process::Output {
+            loop {
+                match self.output() {
+                    Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                        std::thread::yield_now();
+                    }
+                    result => return result.unwrap(),
+                }
+            }
+        }
+    }
+
     #[test]
     fn encode_uri_component_matches_js_and_paths_match_ts_layout() {
         assert_eq!(
@@ -1205,8 +1225,7 @@ mod tests {
         let stub_out = Command::new(shim_dir.join("gh"))
             .arg("auth")
             .arg("token")
-            .output()
-            .unwrap();
+            .output_when_ready();
         assert!(!stub_out.status.success());
         assert!(String::from_utf8_lossy(&stub_out.stderr).contains("machine_identity_not_allowed"));
 
@@ -1219,8 +1238,7 @@ mod tests {
             .env("BASH_ENV", &env["BASH_ENV"])
             .env("GH_TOKEN", "reinjected_gh")
             .env("LODY_TOKEN", "reinjected_lody")
-            .output()
-            .unwrap();
+            .output_when_ready();
         assert!(sh_out.status.success());
         let stdout = String::from_utf8_lossy(&sh_out.stdout);
         assert!(stdout.starts_with("GH=|LODY=|DATA="));
@@ -1371,8 +1389,7 @@ mod tests {
             .env("LODY_GIT_CRED_CONTEXT_FILE", &ctx)
             .env("LODY_GIT_CRED_CONTEXT_TOKEN", "ctx_ssh")
             .env("LODY_GIT_OPERATION", "write")
-            .output()
-            .unwrap();
+            .output_when_ready();
         assert!(
             out.status.success(),
             "ssh fallback must succeed: {}",
@@ -1465,8 +1482,7 @@ mod tests {
             .env("LODY_GIT_CRED_BROKER_STATE_FILE", &state)
             .env("LODY_GIT_CRED_CONTEXT_FILE", &ctx)
             .env("LODY_GIT_CRED_CONTEXT_TOKEN", "ctx_gh_retry")
-            .output()
-            .unwrap();
+            .output_when_ready();
         assert!(
             out.status.success(),
             "single-write command must retry with local gh on integration denial: {}",
@@ -1521,7 +1537,7 @@ mod tests {
         write_file_atomic(
             &fake_git,
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--exec-path\" ]; then echo '{}'; exit 0; fi\nif [ \"$1\" = \"config\" ] && [ \"$2\" = \"--get-urlmatch\" ]; then echo 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46c3ludGhfaGRyX3Rvaw=='; exit 0; fi\nif [ \"$1\" = \"remote-https\" ]; then echo \"$* PARAMS=$GIT_CONFIG_PARAMETERS\" >> '{}'; exit 0; fi\nexit 1\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--exec-path\" ]; then echo '{}'; exit 0; fi\nif [ \"$1\" = \"config\" ] && [ \"$2\" = \"--get-urlmatch\" ]; then echo 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46c3ludGhfaGRyX3Rvaw=='; exit 0; fi\nif [ \"$1\" = \"remote-https\" ]; then echo \"$* PARAMS=$GIT_CONFIG_PARAMETERS\" >> '{}'; cat >/dev/null; exit 0; fi\nexit 1\n",
                 exec_dir.display(),
                 log_file.display()
             ),
@@ -1552,8 +1568,7 @@ mod tests {
             .env("LODY_GIT_CRED_CONTEXT_FILE", &ctx)
             .env("LODY_GIT_CRED_CONTEXT_TOKEN", "ctx_hdr")
             .env("LODY_GIT_OPERATION", "read")
-            .output()
-            .unwrap();
+            .output_when_ready();
         assert!(
             out.status.success(),
             "local extraHeader fallback must succeed: {}",
