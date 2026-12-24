@@ -827,16 +827,29 @@ pub async fn fetch_github_pr_details(
     }))
 }
 
+pub struct GitHubPrChangesRequest<'a> {
+    pub repo_full_name: &'a str,
+    pub pr_number: u64,
+    pub base_ref: &'a str,
+    pub base_sha: Option<&'a str>,
+    pub head_sha: &'a str,
+    pub selection: Option<&'a GitHostMrCommitSelection>,
+    pub rest_base_override: Option<&'a str>,
+}
+
 pub async fn fetch_github_pr_changes(
     token: &str,
-    repo_full_name: &str,
-    pr_number: u64,
-    base_ref: &str,
-    base_sha: Option<&str>,
-    head_sha: &str,
-    selection: Option<&GitHostMrCommitSelection>,
-    rest_base_override: Option<&str>,
+    request: GitHubPrChangesRequest<'_>,
 ) -> Result<Value, GitHubPrFetchError> {
+    let GitHubPrChangesRequest {
+        repo_full_name,
+        pr_number,
+        base_ref,
+        base_sha,
+        head_sha,
+        selection,
+        rest_base_override,
+    } = request;
     let base = rest_base_override
         .unwrap_or(DEFAULT_GITHUB_API_BASE)
         .trim_end_matches('/');
@@ -1012,16 +1025,29 @@ async fn fetch_github_file_side(
     String::from_utf8(bytes.to_vec()).map_err(|_| Ok("binary"))
 }
 
+pub struct GitHubPrFileContentRequest<'a> {
+    pub repo_full_name: &'a str,
+    pub path: &'a str,
+    pub previous_path: Option<&'a str>,
+    pub base_sha: &'a str,
+    pub head_sha: &'a str,
+    pub status: &'a str,
+    pub rest_base_override: Option<&'a str>,
+}
+
 pub async fn fetch_github_pr_file_content(
     token: &str,
-    repo_full_name: &str,
-    path: &str,
-    previous_path: Option<&str>,
-    base_sha: &str,
-    head_sha: &str,
-    status: &str,
-    rest_base_override: Option<&str>,
+    request: GitHubPrFileContentRequest<'_>,
 ) -> Result<Value, GitHubPrFetchError> {
+    let GitHubPrFileContentRequest {
+        repo_full_name,
+        path,
+        previous_path,
+        base_sha,
+        head_sha,
+        status,
+        rest_base_override,
+    } = request;
     let base = rest_base_override
         .unwrap_or(DEFAULT_GITHUB_API_BASE)
         .trim_end_matches('/');

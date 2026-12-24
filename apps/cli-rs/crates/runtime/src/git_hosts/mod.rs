@@ -13,8 +13,9 @@ mod tests;
 use discovery::discover_gitlab_host_candidates;
 use futures_util::stream::{self, StreamExt};
 use github_prs::{
-    GhTokenHarvest, GitHubPrFetchError, fetch_github_pr_changes, fetch_github_pr_details,
-    fetch_github_pr_file_content, fetch_github_repo_pull_requests, harvest_local_gh_token,
+    GhTokenHarvest, GitHubPrChangesRequest, GitHubPrFetchError, GitHubPrFileContentRequest,
+    fetch_github_pr_changes, fetch_github_pr_details, fetch_github_pr_file_content,
+    fetch_github_repo_pull_requests, harvest_local_gh_token,
 };
 use lody_ports::ClockPort;
 use mr_api::{
@@ -1192,13 +1193,15 @@ impl GitHostService {
             |token| async move {
                 fetch_github_pr_changes(
                     &token,
-                    repo_full_name,
-                    pr_number,
-                    base_ref,
-                    base_sha,
-                    head_sha,
-                    selection,
-                    rest_base,
+                    GitHubPrChangesRequest {
+                        repo_full_name,
+                        pr_number,
+                        base_ref,
+                        base_sha,
+                        head_sha,
+                        selection,
+                        rest_base_override: rest_base,
+                    },
                 )
                 .await
             },
@@ -1233,13 +1236,15 @@ impl GitHostService {
             |token| async move {
                 fetch_github_pr_file_content(
                     &token,
-                    repo_full_name,
-                    path,
-                    previous_path,
-                    base_sha,
-                    head_sha,
-                    status,
-                    rest_base,
+                    GitHubPrFileContentRequest {
+                        repo_full_name,
+                        path,
+                        previous_path,
+                        base_sha,
+                        head_sha,
+                        status,
+                        rest_base_override: rest_base,
+                    },
                 )
                 .await
             },
