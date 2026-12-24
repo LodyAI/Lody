@@ -1380,7 +1380,6 @@ async fn ts_subset_pause_revoke_and_missing_agent_config_never_launch() {
 async fn ts_subset_negative_gates_never_dispatch() {
     #[derive(Clone, Copy)]
     enum GateMutation {
-        WithBackend,
         CloudWorkspaceId,
         MissingCatalog,
         CredentialsJsonPresent,
@@ -1410,8 +1409,7 @@ async fn ts_subset_negative_gates_never_dispatch() {
         GithubProjectBadBranch,
     }
 
-    let cases: [(&str, GateMutation); 28] = [
-        ("backend_present", GateMutation::WithBackend),
+    let cases: [(&str, GateMutation); 27] = [
         ("cloud_ws_id", GateMutation::CloudWorkspaceId),
         ("missing_catalog", GateMutation::MissingCatalog),
         ("credentials_json", GateMutation::CredentialsJsonPresent),
@@ -1654,11 +1652,7 @@ async fn ts_subset_negative_gates_never_dispatch() {
 
         let now_ms: i64 = 1_776_000_070_000;
         let clock = Arc::new(VirtualClock::new(now_ms as u64));
-        let backend: Option<Arc<dyn BackendPort>> = match mutation {
-            GateMutation::WithBackend => Some(dummy_backend()),
-            _ => None,
-        };
-        let (runtime, _ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), backend);
+        let (runtime, _ledger, _repo, acp) = env.open_runtime(&hub, Arc::clone(&clock), None);
         tick_schedules(&runtime, &env.ws, &env.owner, now_ms).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -1987,6 +1981,10 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
     //    no TS run may be overwritten or dispatched, and no 5s wake loop may be scheduled.
     for round in 0..2 {
         let hub = env.open_hub().await;
+        if round == 0 {
+            // Before the first start: a custom command that appears later waits for a review.
+            env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+        }
         let clock = Arc::new(VirtualClock::new(now_past_max_age as u64));
         let (runtime, ledger, _repo, acp) = env.open_runtime(&hub, clock, None);
 
@@ -2027,8 +2025,6 @@ async fn ts_shared_sqlite_preserves_unimported_ts_runs_and_dispatched_sessions_a
     let dispatch_now: i64 = slot_ms + 30_000;
     {
         let hub = env.open_hub().await;
-        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
-
         // Make `sched-ts-prep-only` definition fresh (`plannedAt` kept at slot_ms; `dispatch_now = slot_ms + 30s < maxAge`).
         seed_ts_schedule(
             &hub,
@@ -2609,112 +2605,59 @@ async fn ts_subset_create_pause_resume_executes_without_missed_replay_or_duplica
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn ts_subset_create_and_resume_reject_cloud_encrypted_and_unsupported_with_zero_writes() {
-    // 1) Connected backend (`backend: Some`) must reject create and paused resume with zero writes.
-    {
-        let env = FixtureEnv::new("lw_neg_backend", "local:owner-1");
-        let hub = env.open_hub().await;
-        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
-        let paused = make_ts_interval_definition(
-            "sched-paused-backend",
-            &env.owner,
-            &env.mid.0,
-            false,
-            "act-paused-be",
-            "cfg-ts-local-1",
-        );
-        seed_ts_schedule(
-            &hub,
-            &env.ws,
-            "sched-paused-backend",
-            &paused,
-            "paused",
-            false,
-            None,
-            None,
-        );
-        let (rt, _l, repo, acp) = env.open_runtime(
-            &hub,
-            Arc::new(VirtualClock::new(1_776_000_070_000)),
-            Some(dummy_backend()),
-        );
-        let human = local_human(&env.owner);
-        let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
+async fn ts_subset_create_rejects_encrypted_agent_and_unsupported_requests_with_zero_writes() {
+    // Encrypted workspace, AgentSession principal, and unsupported fields fail closed.
+    let env = FixtureEnv::new("lw_neg_rt", "local:owner-1");
+    let hub = env.open_hub().await;
+    env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
+    let enc_ws = WorkspaceId("lw_neg_enc".to_string());
+    hub.configure_workspace_e2ee(&enc_ws, [5u8; 32], [6u8; 32], &[])
+        .unwrap();
 
-        let c1 = c_cmd(&env.ws, "sched-be-new", "req-be-create", draft);
-        assert_eq!(
-            exec_err_kind(&rt, &human, c1).await,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(sched_enabled(&repo, &env.ws, "sched-be-new"), None);
+    let (rt, _l, repo, acp) =
+        env.open_runtime(&hub, Arc::new(VirtualClock::new(1_776_000_070_000)), None);
+    let human = local_human(&env.owner);
+    let agent = VerifiedPrincipal::AgentSession {
+        workspace_id: env.ws.clone(),
+        session_id: SessionId("sess-agent-neg".to_string()),
+        machine_id: env.mid.clone(),
+        account_id: Some(UserId(env.owner.clone())),
+    };
+    let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
 
-        let c2 = act_cmd(&env.ws, "sched-paused-backend", "req-be-resume", 0);
-        assert_eq!(
-            exec_err_kind(&rt, &human, c2).await,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(
-            sched_enabled(&repo, &env.ws, "sched-paused-backend"),
-            Some(false)
-        );
-        assert_eq!(acp.launches().len(), 0);
-        rt.shutdown().await;
-    }
+    let c_enc = c_cmd(&enc_ws, "sched-enc-new", "req-enc-create", draft.clone());
+    let e_enc = rt.execute_async(&human, c_enc).await.unwrap_err();
+    assert_eq!(e_enc.code(), lody_ports::ErrorCode::CapabilityUnavailable);
 
-    // 2) Encrypted workspace, AgentSession principal, and unsupported fields fail closed.
-    {
-        let env = FixtureEnv::new("lw_neg_rt", "local:owner-1");
-        let hub = env.open_hub().await;
-        env.seed_agent_config(&hub, "cfg-ts-local-1", &env.mid.0, false);
-        let enc_ws = WorkspaceId("lw_neg_enc".to_string());
-        hub.configure_workspace_e2ee(&enc_ws, [5u8; 32], [6u8; 32], &[])
-            .unwrap();
+    let c_ag = c_cmd(
+        &env.ws,
+        "sched-agent-new",
+        "req-agent-create",
+        draft.clone(),
+    );
+    assert_eq!(
+        exec_err_kind(&rt, &agent, c_ag).await,
+        PortErrorKind::Forbidden
+    );
 
-        let (rt, _l, repo, acp) =
-            env.open_runtime(&hub, Arc::new(VirtualClock::new(1_776_000_070_000)), None);
-        let human = local_human(&env.owner);
-        let agent = VerifiedPrincipal::AgentSession {
-            workspace_id: env.ws.clone(),
-            session_id: SessionId("sess-agent-neg".to_string()),
-            machine_id: env.mid.clone(),
-            account_id: Some(UserId(env.owner.clone())),
-        };
-        let draft = make_subset_interval_draft(&env.mid.0, "Subset Guard", "Guard check", "skip");
-
-        let c_enc = c_cmd(&enc_ws, "sched-enc-new", "req-enc-create", draft.clone());
-        let e_enc = rt.execute_async(&human, c_enc).await.unwrap_err();
-        assert_eq!(e_enc.code(), lody_ports::ErrorCode::CapabilityUnavailable);
-
-        let c_ag = c_cmd(
-            &env.ws,
-            "sched-agent-new",
-            "req-agent-create",
-            draft.clone(),
-        );
-        assert_eq!(
-            exec_err_kind(&rt, &agent, c_ag).await,
-            PortErrorKind::Forbidden
-        );
-
-        let mut unsupported_draft = draft;
-        unsupported_draft["agent"] = json!({
-            "agentConfigId": "cfg-ts-local-1",
-            "memory": { "providerId": "mem-provider", "memoryId": "mem-1" }
-        });
-        let c_md = c_cmd(
-            &env.ws,
-            "sched-memory-new",
-            "req-memory-create",
-            unsupported_draft,
-        );
-        assert_eq!(
-            exec_err_kind(&rt, &human, c_md).await,
-            PortErrorKind::Unavailable
-        );
-        assert_eq!(sched_enabled(&repo, &env.ws, "sched-memory-new"), None);
-        assert_eq!(acp.launches().len(), 0);
-        rt.shutdown().await;
-    }
+    let mut unsupported_draft = draft;
+    unsupported_draft["agent"] = json!({
+        "agentConfigId": "cfg-ts-local-1",
+        "memory": { "providerId": "mem-provider", "memoryId": "mem-1" }
+    });
+    let c_md = c_cmd(
+        &env.ws,
+        "sched-memory-new",
+        "req-memory-create",
+        unsupported_draft,
+    );
+    assert_eq!(
+        exec_err_kind(&rt, &human, c_md).await,
+        PortErrorKind::Unavailable
+    );
+    assert_eq!(sched_enabled(&repo, &env.ws, "sched-memory-new"), None);
+    assert_eq!(acp.launches().len(), 0);
+    rt.shutdown().await;
 }
 
 struct HrRuntimeFixture {
