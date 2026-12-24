@@ -1,15 +1,19 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { LoroRepo } from 'loro-repo';
 import { afterEach, describe, expect, it } from 'vitest';
-import type {
-  MemoryStorageEntry,
-  MemoryStorageReadResult,
-  MemoryStorageSearchHit,
-  MemoryStorageStat,
-  MemoryStorageStatus,
+import {
+  CloudMemoryHttpError,
+  createCloudMemoryHttpClient,
+  type MemoryStorageCommit,
+  type MemoryStorageEntry,
+  type MemoryStorageReadResult,
+  type MemoryStorageSearchHit,
+  type MemoryStorageStat,
+  type MemoryStorageStatus,
 } from '@lody/cloud-api';
 import type { CloudMemoryRepoBackend, CloudMemoryStoragePort } from '@lody/platform';
 import {
@@ -1408,5 +1412,320 @@ describe('MemoryRepoService', () => {
     );
     expect(await service.getRepoDoc('symlink-repo')).not.toBeNull();
     expect((await fs.lstat(outsideTarget)).isDirectory()).toBe(true);
+  });
+
+  it('runs CloudMemoryHttpClient lifecycle, cloud history/revert, CAS conflicts, and migration guards over HTTP', async () => {
+    expect(() =>
+      createCloudMemoryHttpClient({
+        apiBaseUrl: 'http://cloud.example.com',
+        getBearerToken: () => 'tok',
+      })
+    ).toThrow(CloudMemoryHttpError);
+
+    const calls: string[] = [];
+    const repoFiles = new Map<string, Map<string, { content: string; revision: number }>>();
+    const repoMeta = new Map<
+      string,
+      { ownerUserId: string; visibility: string; isArchived?: boolean }
+    >();
+    const commitsByRepo = new Map<string, MemoryStorageCommit[]>();
+    let failReadMissingRev = false;
+    let corruptStatSize = false;
+
+    const readBody = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const text = Buffer.concat(chunks).toString('utf8');
+      return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+    };
+
+    const send = (res: ServerResponse, status: number, body: unknown) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+
+    const server = createServer(async (req, res) => {
+      if (req.headers.authorization !== 'Bearer cli-token-123') {
+        send(res, 401, { code: 'access_denied', error: 'Unauthorized' });
+        return;
+      }
+      const urlPath = req.url ?? '';
+      calls.push(`${req.method} ${urlPath}`);
+      const body = req.method === 'POST' ? await readBody(req) : {};
+
+      if (urlPath.endsWith('/memory/status')) {
+        send(res, 200, { available: true, provisioned: true });
+        return;
+      }
+      if (urlPath.endsWith('/memory/provision')) {
+        send(res, 200, { available: true, provisioned: true });
+        return;
+      }
+
+      const repoMatch = /\/memory\/repos\/([^/]+)\/([a-z-]+)$/.exec(urlPath);
+      if (!repoMatch) {
+        send(res, 404, { code: 'not_found', error: 'Unknown route' });
+        return;
+      }
+      const memoryId = decodeURIComponent(repoMatch[1]!);
+      const op = repoMatch[2]!;
+
+      if (op === 'init') {
+        const map = new Map<string, { content: string; revision: number }>();
+        const files = body.files as Array<{ path: string; content: string }>;
+        for (const f of files) {
+          map.set(f.path, { content: f.content, revision: 1 });
+        }
+        repoFiles.set(memoryId, map);
+        repoMeta.set(memoryId, {
+          ownerUserId: String(body.ownerUserId),
+          visibility: String(body.visibility),
+        });
+        commitsByRepo.set(memoryId, [
+          {
+            sha: 'snap_01JINITIAL0001',
+            shortSha: 'snap_01J',
+            message: 'Initial cloud snapshot',
+            authorName: 'Lody Memory',
+            authorEmail: 'memory@lody.local',
+            timestamp: '2026-12-24T10:00:00Z',
+          },
+        ]);
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (op === 'meta') {
+        repoMeta.set(memoryId, {
+          ownerUserId: String(body.ownerUserId),
+          visibility: String(body.visibility),
+          ...(body.isArchived !== undefined ? { isArchived: Boolean(body.isArchived) } : {}),
+        });
+        send(res, 200, { ok: true });
+        return;
+      }
+
+      if (op === 'delete-repo') {
+        repoFiles.delete(memoryId);
+        repoMeta.delete(memoryId);
+        send(res, 200, { deleted: true });
+        return;
+      }
+
+      const files = repoFiles.get(memoryId);
+      if (!files) {
+        send(res, 404, { code: 'not_found', error: 'Repo not initialized' });
+        return;
+      }
+
+      if (op === 'stat') {
+        const entry = files.get(String(body.path));
+        if (!entry) {
+          send(res, 200, { stat: null });
+          return;
+        }
+        send(res, 200, {
+          stat: {
+            path: String(body.path),
+            kind: 'file',
+            sizeBytes: corruptStatSize ? 9999 : Buffer.byteLength(entry.content, 'utf8'),
+            revision: entry.revision,
+            updatedAt: 1_700_000_000_000,
+          },
+        });
+        return;
+      }
+
+      if (op === 'list') {
+        send(res, 200, {
+          entries: [...files.entries()].map(([p, f]) => ({
+            path: p,
+            kind: 'file',
+            sizeBytes: Buffer.byteLength(f.content, 'utf8'),
+            revision: f.revision,
+            updatedAt: 1_700_000_000_000,
+          })),
+        });
+        return;
+      }
+
+      if (op === 'read') {
+        const p = String(body.path);
+        const entry = files.get(p);
+        if (!entry) {
+          send(res, 404, { code: 'not_found', error: 'Missing file' });
+          return;
+        }
+        send(res, 200, {
+          file: {
+            path: p,
+            content: entry.content,
+            sizeBytes: Buffer.byteLength(entry.content, 'utf8'),
+            revision: failReadMissingRev ? 0 : entry.revision,
+            updatedAt: 1_700_000_000_000,
+          },
+        });
+        return;
+      }
+
+      if (op === 'write') {
+        const p = String(body.path);
+        const content = String(body.content);
+        const current = files.get(p);
+        const expected = body.expectedRevision as number | undefined;
+        if (expected !== undefined && expected >= 0 && (current?.revision ?? 0) !== expected) {
+          send(res, 409, {
+            code: 'conflict',
+            error: 'Revision conflict',
+            currentRevision: current?.revision ?? 0,
+          });
+          return;
+        }
+        const nextRev = (current?.revision ?? 0) + 1;
+        files.set(p, { content, revision: nextRev });
+        send(res, 200, {
+          writeResult: {
+            path: p,
+            sizeBytes: Buffer.byteLength(content, 'utf8'),
+            revision: nextRev,
+            updatedAt: 1_700_000_000_000,
+            changed: true,
+          },
+        });
+        return;
+      }
+
+      if (op === 'history') {
+        send(res, 200, { commits: commitsByRepo.get(memoryId) ?? [] });
+        return;
+      }
+
+      if (op === 'revert') {
+        files.set('SOUL.md', { content: '# Restored\n', revision: 3 });
+        send(res, 200, { restoredFiles: 1 });
+        return;
+      }
+
+      send(res, 404, { code: 'not_found', error: `Unhandled op ${op}` });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      server.close();
+      throw new Error('Failed to bind test HTTP server');
+    }
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      const dataDir = await makeTempDir();
+      const repo = await LoroRepo.create({});
+      const httpPort = createCloudMemoryHttpClient({
+        apiBaseUrl: baseUrl,
+        getBearerToken: () => 'cli-token-123',
+      });
+      const service = new MemoryRepoService({
+        repo,
+        workspaceId: WORKSPACE_ID,
+        machineId: MACHINE_ID,
+        userId: OWNER_USER_ID,
+        cloudMemory: httpPort,
+        dataDir,
+        logger: silentLogger,
+        now: makeClock(),
+      });
+
+      // 1. Cloud createRepo uses atomic initRepo before Flock persistence, and supports cloud history/revert.
+      const created = await service.createRepo(
+        {
+          id: 'cloud-http',
+          name: 'Cloud HTTP',
+          storageKind: 'cloud',
+          visibility: 'private',
+          initialSoul: '# Initial\n',
+        },
+        OWNER_USER_ID
+      );
+      expect(calls).toContain(`POST /api/workspaces/${WORKSPACE_ID}/memory/repos/cloud-http/init`);
+      expect(repoMeta.get('cloud-http')?.ownerUserId).toBe(OWNER_USER_ID);
+
+      // 2. CAS 409 conflict surfaces typed `conflict` with `currentRevision`.
+      const conflictReply = MachineMemoryRepoResponseSchema.parse(
+        await service.handleRpc(
+          {
+            action: 'writeFile',
+            workspaceId: WORKSPACE_ID,
+            memoryId: created.id,
+            path: 'SOUL.md',
+            content: '# Stale\n',
+            expectedRevision: 99,
+          },
+          OWNER_USER_ID
+        )
+      );
+      expect(conflictReply).toMatchObject({
+        ok: false,
+        errorCode: 'conflict',
+        revision: 1,
+      });
+
+      // 3. Server omitting or returning revision 0 on `read` fails closed (`unavailable`).
+      failReadMissingRev = true;
+      await expectMemoryErrorCode(
+        service.readFile(created.id, OWNER_USER_ID, 'SOUL.md'),
+        'unavailable'
+      );
+      failReadMissingRev = false;
+
+      // 4. Cloud history and Scheme C snapshot restore succeed through handleRpc.
+      const hist = await service.listHistory(created.id, OWNER_USER_ID);
+      expect(hist.map((c) => c.sha)).toEqual(['snap_01JINITIAL0001']);
+      const reverted = await service.revertCommit(created.id, OWNER_USER_ID, 'snap_01JINITIAL0001');
+      expect(reverted.restoredFiles).toBe(1);
+      expect((await service.readFile(created.id, OWNER_USER_ID, 'SOUL.md')).content).toBe(
+        '# Restored\n'
+      );
+
+      // 5. updateRepo syncs cloud metadata; deleteRepo removes cloud repo before Flock row.
+      await service.updateRepo(
+        { memoryId: created.id, visibility: 'workspace', isArchived: true },
+        OWNER_USER_ID
+      );
+      expect(repoMeta.get('cloud-http')).toEqual({
+        ownerUserId: OWNER_USER_ID,
+        visibility: 'workspace',
+        isArchived: true,
+      });
+      await service.deleteRepo(created.id, OWNER_USER_ID);
+      expect(repoFiles.has('cloud-http')).toBe(false);
+      expect(await service.getRepoDoc(created.id)).toBeNull();
+
+      // 6. Local -> Cloud migration skips `.history/` and refuses Flock cutover on target size mismatch.
+      const localDoc = await service.createRepo(
+        { id: 'mig-guard', name: 'Mig Guard', storageKind: 'local' },
+        OWNER_USER_ID
+      );
+      const localDir = getMemoryRepoDir(localDoc.id, dataDir);
+      await fs.mkdir(path.join(localDir, '.history', 'commits'), { recursive: true });
+      await fs.writeFile(path.join(localDir, '.history', 'commits', 'c1.json'), '{"snap":1}');
+
+      corruptStatSize = true;
+      await expectMemoryErrorCode(
+        service.migrateStorage(localDoc.id, 'cloud', OWNER_USER_ID),
+        'unavailable'
+      );
+      expect((await service.getRepoDoc(localDoc.id))?.storage.kind).toBe('local');
+      corruptStatSize = false;
+
+      const migrated = await service.migrateStorage(localDoc.id, 'cloud', OWNER_USER_ID);
+      expect(migrated.repo.storage).toEqual({ kind: 'cloud' });
+      expect([...(repoFiles.get(localDoc.id)?.keys() ?? [])]).not.toContain(
+        '.history/commits/c1.json'
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

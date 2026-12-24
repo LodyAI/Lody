@@ -8,6 +8,9 @@ export const MEMORY_REPO_VERSION = 1 as const;
 export const MEMORY_REPO_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const MEMORY_SOUL_FILE = 'SOUL.md' as const;
 export const MEMORY_INDEX_FILE = 'MEMORY.md' as const;
+export const MEMORY_HISTORY_DIR = '.history' as const;
+export const MEMORY_REPO_COMMIT_ID_PATTERN =
+  /^(?:[0-9a-fA-F]{7,40}|snap_[a-zA-Z0-9][a-zA-Z0-9._-]{5,95}|[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]{8,40})$/;
 export const MEMORY_SOUL_MAX_BYTES = 16_384;
 export const MEMORY_INDEX_MAX_BYTES = 8_192;
 export const MEMORY_FILE_MAX_BYTES = 512 * 1024;
@@ -263,8 +266,12 @@ export function validateMemoryRelativePath(
     if (segment === '.' || segment === '..') {
       return { ok: false, error: 'Memory path must not contain dot segments' };
     }
-    if (segment.toLowerCase() === '.git') {
+    const lowerSegment = segment.toLowerCase();
+    if (lowerSegment === '.git') {
       return { ok: false, error: 'Memory path must not reference .git' };
+    }
+    if (lowerSegment === MEMORY_HISTORY_DIR) {
+      return { ok: false, error: 'Memory path must not reference .history' };
     }
   }
   return { ok: true, path: rawPath };
@@ -436,8 +443,8 @@ export const MemoryRepoStatusSchema = z
 
 export const MemoryRepoCommitSchema = z
   .object({
-    sha: z.string().regex(/^[0-9a-f]{7,40}$/i),
-    shortSha: z.string().min(1).max(16),
+    sha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
+    shortSha: z.string().min(1).max(24),
     message: z.string(),
     authorName: z.string(),
     authorEmail: z.string(),
@@ -580,7 +587,7 @@ export const MachineMemoryRepoRequestSchema = z.discriminatedUnion('action', [
       action: z.literal('revertCommit'),
       workspaceId: z.string().min(1),
       memoryId: MemoryRepoIdSchema,
-      sha: z.string().regex(/^[0-9a-f]{7,40}$/i),
+      sha: z.string().regex(MEMORY_REPO_COMMIT_ID_PATTERN),
       path: MemoryRepoPathSchema.optional(),
     })
     .strict(),

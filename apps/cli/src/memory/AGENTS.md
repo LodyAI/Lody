@@ -24,9 +24,10 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
 - Validate every relative path with `validateMemoryRelativePath` and every prefix
   with `validateMemoryPrefix` before touching disk or dispatching to a backend.
   Reject traversal segments, backslashes, leading or trailing slashes, control
-  characters, any `.git` segment (case-insensitive), and any symbolic link along
-  an ancestor or target segment. Directory listings and searches must skip `.git`,
-  symbolic links, and `.lody-tmp-*` scratch files.
+  characters, any `.git` or `.history` segment (case-insensitive), and any
+  symbolic link along an ancestor or target segment. Directory listings and
+  searches must skip `.git`, `.history`, symbolic links, and `.lody-tmp-*`
+  scratch files.
 - `MEMORY.md` (`MEMORY_INDEX_FILE`) cannot be moved or deleted; enforce that rule
   in both `LocalFsMemoryBackend` and `MemoryRepoService` so cloud backends follow
   the same guarantee.
@@ -65,11 +66,18 @@ Root and [CLI](../../AGENTS.md) rules apply. Design intent lives in
 - `MemoryRepoService` authorizes content reads, writes, moves, deletions, and
   searches with `isMemoryRepoAccessibleToUser` (rejecting archived repositories
   and private repositories owned by other users).
-- `updateRepo` and `migrateStorage` require `doc.ownerUserId === requesterUserId`.
-- `deleteRepo` is owner-only (including for archived repositories); when
-  `deleteLocalFiles` is `true` on a local repository, require the host machine
-  and remove the validated local directory before deleting the Workspace Flock
-  row so a failed deletion cannot orphan files on disk.
+- `updateRepo`, `migrateStorage`, and `deleteRepo` are owner-only (including
+  archived repositories for `deleteRepo`). Cloud repository lifecycle calls
+  (`initRepo`, `syncRepoMeta`, `deleteRepo`) complete before mutating the
+  Workspace Flock row so server-side authorization never drifts from Flock;
+  `migrateStorage` serializes per `memoryId`, migrates only validated content
+  files (excluding `.git` and `.history`), and verifies target file presence
+  and byte size before cutting over Flock. Cloud `listHistory` and
+  `revertCommit` delegate to the cloud backend when supported, accepting
+  `MEMORY_REPO_COMMIT_ID_PATTERN` snapshot IDs.
+- When `deleteLocalFiles` is `true` on a local repository, require the host
+  machine and remove the validated local directory before deleting the
+  Workspace Flock row so a failed deletion cannot orphan files on disk.
 - `handleRpc` rejects workspace ID mismatches with `access_denied`, validates
   requests with `MachineMemoryRepoRequestSchema`, and maps backend and flock
   failures into `MemoryStorageErrorCode` replies without throwing.

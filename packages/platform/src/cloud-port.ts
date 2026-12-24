@@ -5,15 +5,22 @@ import type {
   E2eeContentToken,
   E2eeMailboxRequests,
   E2eeMailboxReplies,
+  MemoryStorageCommit,
   MemoryStorageDeleteOptions,
+  MemoryStorageDeleteRepoInput,
   MemoryStorageEntry,
   MemoryStorageFindOptions,
+  MemoryStorageHistoryOptions,
+  MemoryStorageInitRepoInput,
   MemoryStorageMoveOptions,
   MemoryStorageReadResult,
+  MemoryStorageRevertOptions,
+  MemoryStorageRevertResult,
   MemoryStorageSearchHit,
   MemoryStorageSearchOptions,
   MemoryStorageStat,
   MemoryStorageStatus,
+  MemoryStorageSyncRepoMetaInput,
   MemoryStorageTransactionOp,
   MemoryStorageWriteOptions,
   MemoryStorageWriteResult,
@@ -452,12 +459,24 @@ export interface CloudMemoryRepoBackend {
     options?: MemoryStorageFindOptions,
     signal?: AbortSignal
   ): Promise<readonly MemoryStorageEntry[]>;
+  listHistory?(
+    options?: MemoryStorageHistoryOptions,
+    signal?: AbortSignal
+  ): Promise<readonly MemoryStorageCommit[]>;
+  revertCommit?(
+    sha: string,
+    options?: MemoryStorageRevertOptions,
+    signal?: AbortSignal
+  ): Promise<MemoryStorageRevertResult>;
   transaction?(ops: readonly MemoryStorageTransactionOp[], signal?: AbortSignal): Promise<void>;
 }
 
 export interface CloudMemoryStoragePort {
   getStatus(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
   ensureProvisioned(workspaceId: WorkspaceId, signal?: AbortSignal): Promise<MemoryStorageStatus>;
+  initRepo?(input: MemoryStorageInitRepoInput, signal?: AbortSignal): Promise<void>;
+  syncRepoMeta?(input: MemoryStorageSyncRepoMetaInput, signal?: AbortSignal): Promise<void>;
+  deleteRepo?(input: MemoryStorageDeleteRepoInput, signal?: AbortSignal): Promise<void>;
   openRepo(input: {
     readonly workspaceId: WorkspaceId;
     readonly memoryId: string;

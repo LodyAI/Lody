@@ -1,5 +1,11 @@
-import { resolvePlatformKind, type PlatformCapability, type PlatformKind } from '@lody/platform';
-import { usePlatform } from '@lody/platform/react';
+import { useContext } from 'react';
+import {
+  resolvePlatformKind,
+  type CloudMemoryStoragePort,
+  type PlatformCapability,
+  type PlatformKind,
+} from '@lody/platform';
+import { PlatformContext, usePlatform } from '@lody/platform/react';
 
 /**
  * The single build-time platform probe for GUI apps
@@ -35,4 +41,16 @@ export function useAppCapabilityCheck(): (capability: PlatformCapability) => boo
 
 export function useAppCapability(capability: PlatformCapability): boolean {
   return useAppCapabilityCheck()(capability);
+}
+
+/**
+ * Returns the platform's optional hosted Cloud Memory port when mounted and
+ * enabled by the `cloudMemory` capability, or `null` in local/unconfigured compositions.
+ */
+export function useOptionalCloudMemoryStorage(): CloudMemoryStoragePort | null {
+  const platform = useContext(PlatformContext);
+  if (!platform || !platform.capabilities.has('cloudMemory')) {
+    return null;
+  }
+  return platform.cloudMemory ?? null;
 }

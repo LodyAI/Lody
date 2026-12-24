@@ -783,7 +783,8 @@ export class LocalFsMemoryBackend implements MemoryRepoBackend {
       }
       for (const dirent of dirEntries) {
         if (dirent.isSymbolicLink()) continue;
-        if (dirent.name.toLowerCase() === '.git') continue;
+        const lowerName = dirent.name.toLowerCase();
+        if (lowerName === '.git' || lowerName === '.history') continue;
         if (dirent.name.startsWith(TEMP_FILE_PREFIX)) continue;
         const childRel = current.relPrefix ? `${current.relPrefix}/${dirent.name}` : dirent.name;
         const childAbs = path.join(current.absDir, dirent.name);

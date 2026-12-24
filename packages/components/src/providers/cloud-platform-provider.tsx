@@ -30,6 +30,7 @@ import {
   accountPairingErrorCode,
   createCapabilitySet,
   createStore,
+  type CloudMemoryStoragePort,
   type PlatformProvider,
   type MutableStore,
   type E2eeRuntimeFactory,
@@ -110,11 +111,13 @@ export function CloudPlatformProvider({
   createE2eeRuntime,
   prepareE2eeCreation,
   enableCloudMemory = false,
+  cloudMemory = null,
 }: {
   children: ReactNode;
   createE2eeRuntime?: E2eeRuntimeFactory;
   prepareE2eeCreation?: PlatformE2eeWorkspaces['prepareCreation'];
   enableCloudMemory?: boolean;
+  cloudMemory?: CloudMemoryStoragePort | null;
 }) {
   const electron = isElectronRenderer();
   const cloudClient = useCloudPlatformClient();
@@ -769,15 +772,18 @@ export function CloudPlatformProvider({
           return toWorkspaceSummary(created, 'owner');
         },
       },
-      capabilities: enableCloudMemory
-        ? CLOUD_PLATFORM_CAPABILITIES
-        : DEFAULT_CLOUD_PLATFORM_CAPABILITIES,
+      cloudMemory: enableCloudMemory || cloudMemory ? cloudMemory : null,
+      capabilities:
+        enableCloudMemory || Boolean(cloudMemory)
+          ? CLOUD_PLATFORM_CAPABILITIES
+          : DEFAULT_CLOUD_PLATFORM_CAPABILITIES,
       cloudApi: cloudPlatformApi,
       sync: {
         mode: localAgentSyncMode,
       },
     }),
     [
+      cloudMemory,
       e2eeWorkspaces,
       enableCloudMemory,
       sessionAccess,

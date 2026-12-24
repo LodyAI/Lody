@@ -458,17 +458,20 @@ export function LodyMemorySection({
   }, [onlineIds, rpcMachines]);
 
   const canCreate = Boolean(selectedMachineId && selectedMachineOnline && selectedMachineSupported);
-  const canProbeCloud = cloudMemoryCapability && !isEncryptedWorkspace && canCreate;
+  const cloudAdmissionAllowed = actions.cloudAdmission === 'allowed';
+  const cloudAdmissionBlocked = actions.cloudAdmission === 'blocked' || isEncryptedWorkspace;
+  const canProbeCloud =
+    cloudMemoryCapability && cloudAdmissionAllowed && (actions.canUseDirectCloud || canCreate);
 
   useEffect(() => {
-    if (!canProbeCloud || !selectedMachineId) {
+    if (!canProbeCloud || (!actions.canUseDirectCloud && !selectedMachineId)) {
       setCloudStatus(null);
       return undefined;
     }
     let cancelled = false;
     setCloudStatus(null);
     void actions
-      .getCloudStatus(selectedMachineId)
+      .getCloudStatus(actions.canUseDirectCloud ? null : selectedMachineId)
       .then((response) => {
         if (cancelled) return;
         setCloudStatus(response.ok && response.cloudStatus ? response.cloudStatus : null);
@@ -482,7 +485,7 @@ export function LodyMemorySection({
   }, [actions, canProbeCloud, refreshToken, selectedMachineId]);
 
   const cloudAvailable =
-    cloudMemoryCapability && !isEncryptedWorkspace && Boolean(cloudStatus?.available);
+    cloudMemoryCapability && cloudAdmissionAllowed && Boolean(cloudStatus?.available);
 
   const sortedRepos = useMemo(
     () => repos.slice().sort((left, right) => left.name.localeCompare(right.name)),
@@ -499,11 +502,18 @@ export function LodyMemorySection({
     [sortedRepos]
   );
 
+  const hasCloudRepos = useMemo(
+    () => sortedRepos.some((repo) => repo.storage.kind === 'cloud'),
+    [sortedRepos]
+  );
+
   const searchMachineId = useMemo(() => {
     if (canCreate && selectedMachineId) return selectedMachineId;
     if (localMachineId && supportedOnlineIds.has(localMachineId)) return localMachineId;
     return null;
   }, [canCreate, localMachineId, selectedMachineId, supportedOnlineIds]);
+
+  const canSearchAll = Boolean(searchMachineId) || (actions.canUseDirectCloud && hasCloudRepos);
 
   const clearSearch = () => {
     searchGenRef.current += 1;
@@ -519,7 +529,7 @@ export function LodyMemorySection({
       clearSearch();
       return;
     }
-    if (!searchMachineId) {
+    if (!canSearchAll) {
       setSearchError(t('settings.memory.offline'));
       return;
     }
@@ -563,7 +573,9 @@ export function LodyMemorySection({
       preferredMachineId: selectedMachineId,
       onlineMachineIds: supportedOnlineIds,
     });
-    const online = Boolean(machineId && supportedOnlineIds.has(machineId));
+    const online =
+      (repo.storage.kind === 'cloud' && actions.canUseDirectCloud) ||
+      Boolean(machineId && supportedOnlineIds.has(machineId));
     return { machineId, online, label: resolveMachineLabel(machineId) };
   };
 
@@ -736,7 +748,7 @@ export function LodyMemorySection({
         <span {...stylex.props(catalog.meta)}>{unsupportedNotice}</span>
       ) : null}
 
-      {cloudMemoryCapability && isEncryptedWorkspace ? (
+      {cloudMemoryCapability && cloudAdmissionBlocked ? (
         <FormMessage tone="warning">{encryptedCloudNotice}</FormMessage>
       ) : null}
 
@@ -761,7 +773,7 @@ export function LodyMemorySection({
                 'Search across Lody Memory'
               )}
               value={searchQuery}
-              disabled={!searchMachineId || searching}
+              disabled={!canSearchAll || searching}
               onChange={(event) => {
                 const next = event.target.value;
                 setSearchQuery(next);
@@ -857,9 +869,9 @@ export function LodyMemorySection({
             );
             const isMigrating = migratingRepoId === repo.id;
             const showMigrateButton =
-              isOwner && cloudMemoryCapability && (isEncryptedWorkspace || cloudAvailable);
+              isOwner && cloudMemoryCapability && (cloudAdmissionBlocked || cloudAvailable);
             const migrateDisabled =
-              isEncryptedWorkspace || !migrateMachineReady || Boolean(migratingRepoId);
+              !cloudAdmissionAllowed || !migrateMachineReady || Boolean(migratingRepoId);
             const migrateLabel = isCloud
               ? t('settings.memory.lodyMemory.moveToLocal', 'Move to local')
               : t('settings.memory.lodyMemory.moveToCloud', 'Move to cloud');

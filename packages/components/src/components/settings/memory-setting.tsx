@@ -833,8 +833,11 @@ export function MemorySetting() {
     [visibleMachineIndex]
   );
   const localId = useAtomValue(localMachineIdAtom);
+  const botModeEnabled = useAtomValue(botModeFeatureEnabledAtom);
   const onlineIds = useOnlineMachineIds();
   const remote = useAppCapability('remoteMachines');
+  const cloudMemoryCapability = useAppCapability('cloudMemory');
+  const { repos: lodyRepos } = useMemoryRepos();
   const inPane = useInSettingsPane();
   const [selected, setSelected] = useRequestedMachineSelection({
     available: (machineId) => machines.has(machineId),
@@ -894,7 +897,17 @@ export function MemorySetting() {
           memoryReposSupported={machineSupportsMemoryRepos(machines.get(machineId))}
         />
       ) : (
-        <p>{t('settings.memory.noMachine')}</p>
+        <>
+          {botModeEnabled && (cloudMemoryCapability || lodyRepos.length > 0) ? (
+            <LodyMemorySection
+              selectedMachineId={null}
+              selectedMachineOnline={false}
+              selectedMachineSupported={false}
+              refreshToken={0}
+            />
+          ) : null}
+          <p>{t('settings.memory.noMachine')}</p>
+        </>
       )}
     </div>
   );

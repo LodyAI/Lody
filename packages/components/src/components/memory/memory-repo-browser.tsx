@@ -823,8 +823,10 @@ export function MemoryRepoBrowser({
   const scopeKeyRef = useRef('');
 
   const isCloud = repo.storage.kind === 'cloud';
-  const offline = !machineId || machineOnline === false;
-  const canViewHistory = !isCloud && !offline;
+  const canUseDirectCloud = isCloud && actions.canUseDirectCloud;
+  const offline = canUseDirectCloud ? false : !machineId || machineOnline === false;
+  const effectiveMachineId = canUseDirectCloud ? (machineId ?? null) : machineId;
+  const canViewHistory = !offline;
   const dirty = selectedPath !== null && loadedFilePath === selectedPath && draft !== loadedContent;
   selectedPathRef.current = selectedPath;
   loadedFilePathRef.current = loadedFilePath;
@@ -845,7 +847,7 @@ export function MemoryRepoBrowser({
 
   const openFile = useCallback(
     async (filePath: string) => {
-      if (!machineId) return;
+      if (offline || (!canUseDirectCloud && !effectiveMachineId)) return;
       const gen = ++fileGenRef.current;
       selectedPathRef.current = filePath;
       setSelectedPath(filePath);
@@ -857,7 +859,10 @@ export function MemoryRepoBrowser({
       setRenaming(false);
       setConfirmingDelete(false);
       try {
-        const response = await actions.readFile(machineId, { memoryId: repo.id, path: filePath });
+        const response = await actions.readFile(effectiveMachineId, {
+          memoryId: repo.id,
+          path: filePath,
+        });
         if (fileGenRef.current !== gen) return;
         setFileLoading(false);
         if (!response.ok || !response.file) {
@@ -879,7 +884,7 @@ export function MemoryRepoBrowser({
         );
       }
     },
-    [actions, machineId, repo.id, t]
+    [actions, canUseDirectCloud, effectiveMachineId, offline, repo.id, t]
   );
 
   const loadFiles = useCallback(
@@ -888,12 +893,12 @@ export function MemoryRepoBrowser({
       readonly reloadOpen?: boolean;
       readonly forceReloadOpen?: boolean;
     }) => {
-      if (!machineId) return;
+      if (offline || (!canUseDirectCloud && !effectiveMachineId)) return;
       const gen = ++listGenRef.current;
       setListLoading(true);
       setError(null);
       try {
-        const response = await actions.listFiles(machineId, { memoryId: repo.id });
+        const response = await actions.listFiles(effectiveMachineId, { memoryId: repo.id });
         if (listGenRef.current !== gen) return;
         setListLoading(false);
         if (!response.ok) {
@@ -942,11 +947,11 @@ export function MemoryRepoBrowser({
         );
       }
     },
-    [actions, machineId, openFile, repo.id, t]
+    [actions, canUseDirectCloud, effectiveMachineId, offline, openFile, repo.id, t]
   );
 
   useEffect(() => {
-    const scopeKey = `${repo.id}:${machineId ?? ''}`;
+    const scopeKey = `${repo.id}:${effectiveMachineId ?? ''}:${canUseDirectCloud ? 'cloud' : 'rpc'}`;
     if (scopeKeyRef.current !== scopeKey) {
       scopeKeyRef.current = scopeKey;
       lastInitialPathRef.current = initialPathRef.current;
@@ -995,7 +1000,7 @@ export function MemoryRepoBrowser({
       return;
     }
     void loadFiles();
-  }, [active, loadFiles, machineId, offline, repo.id]);
+  }, [active, canUseDirectCloud, effectiveMachineId, loadFiles, offline, repo.id]);
 
   useEffect(() => {
     if (!active || offline || !initialPath || lastInitialPathRef.current === initialPath) return;
@@ -1008,7 +1013,7 @@ export function MemoryRepoBrowser({
   useEffect(() => {
     const gen = ++infoGenRef.current;
     setLocalPath(null);
-    if (!active || !canViewHistory || !machineId) {
+    if (!active || isCloud || offline || !machineId) {
       return undefined;
     }
     void actions
@@ -1023,20 +1028,20 @@ export function MemoryRepoBrowser({
     return () => {
       infoGenRef.current += 1;
     };
-  }, [actions, active, canViewHistory, machineId, repo.id]);
+  }, [actions, active, isCloud, machineId, offline, repo.id]);
 
   const effectiveHistoryScope: 'file' | 'all' =
     historyScope === 'file' && selectedPath ? 'file' : 'all';
   const historyTargetPath = effectiveHistoryScope === 'file' ? selectedPath : null;
 
   const loadHistory = useCallback(async () => {
-    if (!machineId || !canViewHistory) return;
+    if (!canViewHistory || (!canUseDirectCloud && !effectiveMachineId)) return;
     const gen = ++historyGenRef.current;
     setHistoryLoading(true);
     setHistoryError(null);
     setConfirmRevertSha(null);
     try {
-      const response = await actions.listHistory(machineId, {
+      const response = await actions.listHistory(effectiveMachineId, {
         memoryId: repo.id,
         ...(historyTargetPath ? { path: historyTargetPath } : {}),
         limit: 30,
@@ -1061,7 +1066,7 @@ export function MemoryRepoBrowser({
           : t('memoryBrowser.historyLoadFailed', 'Could not load history.')
       );
     }
-  }, [actions, canViewHistory, historyTargetPath, machineId, repo.id, t]);
+  }, [actions, canUseDirectCloud, canViewHistory, effectiveMachineId, historyTargetPath, repo.id, t]);
 
   useEffect(() => {
     if (!active || !canViewHistory || !historyOpen) {
@@ -1112,13 +1117,13 @@ export function MemoryRepoBrowser({
 
   const handleRevertCommit = useCallback(
     async (sha: string) => {
-      if (!machineId || !canViewHistory || revertingSha) return;
+      if (!canViewHistory || (!canUseDirectCloud && !effectiveMachineId) || revertingSha) return;
       const scope = scopeKeyRef.current;
       const targetPath = historyTargetPath;
       setRevertingSha(sha);
       setHistoryError(null);
       try {
-        const response = await actions.revertCommit(machineId, {
+        const response = await actions.revertCommit(effectiveMachineId, {
           memoryId: repo.id,
           sha,
           ...(targetPath ? { path: targetPath } : {}),
@@ -1153,12 +1158,22 @@ export function MemoryRepoBrowser({
         );
       }
     },
-    [actions, canViewHistory, historyTargetPath, loadFiles, machineId, repo.id, revertingSha, t]
+    [
+      actions,
+      canUseDirectCloud,
+      canViewHistory,
+      effectiveMachineId,
+      historyTargetPath,
+      loadFiles,
+      repo.id,
+      revertingSha,
+      t,
+    ]
   );
 
   const handleSave = useCallback(
     async (overwrite = false) => {
-      if (!machineId || !selectedPath || saving) return;
+      if (offline || (!canUseDirectCloud && !effectiveMachineId) || !selectedPath || saving) return;
       if (!overwrite && !dirty) return;
       const gen = fileGenRef.current;
       const contentToSave = draft;
@@ -1166,7 +1181,7 @@ export function MemoryRepoBrowser({
       setError(null);
       setNotice(null);
       try {
-        const response = await actions.writeFile(machineId, {
+        const response = await actions.writeFile(effectiveMachineId, {
           memoryId: repo.id,
           path: selectedPath,
           content: contentToSave,
@@ -1197,11 +1212,23 @@ export function MemoryRepoBrowser({
         );
       }
     },
-    [actions, dirty, draft, loadedRevision, machineId, repo.id, saving, selectedPath, t]
+    [
+      actions,
+      canUseDirectCloud,
+      dirty,
+      draft,
+      effectiveMachineId,
+      loadedRevision,
+      offline,
+      repo.id,
+      saving,
+      selectedPath,
+      t,
+    ]
   );
 
   const handleCreateFile = useCallback(async () => {
-    if (!machineId || creatingBusy) return;
+    if (offline || (!canUseDirectCloud && !effectiveMachineId) || creatingBusy) return;
     const validated = validateMemoryRelativePath(newFilePath.trim());
     if (!validated.ok) {
       setError(validated.error);
@@ -1212,7 +1239,7 @@ export function MemoryRepoBrowser({
     setError(null);
     setNotice(null);
     try {
-      const response = await actions.writeFile(machineId, {
+      const response = await actions.writeFile(effectiveMachineId, {
         memoryId: repo.id,
         path: validated.path,
         content: '',
@@ -1247,10 +1274,27 @@ export function MemoryRepoBrowser({
           : t('memoryBrowser.createFailed', 'Could not create file.')
       );
     }
-  }, [actions, creatingBusy, loadFiles, machineId, newFilePath, repo.id, t]);
+  }, [
+    actions,
+    canUseDirectCloud,
+    creatingBusy,
+    effectiveMachineId,
+    loadFiles,
+    newFilePath,
+    offline,
+    repo.id,
+    t,
+  ]);
 
   const handleRenameFile = useCallback(async () => {
-    if (!machineId || !selectedPath || selectedPath === MEMORY_INDEX_FILE || renameBusy) return;
+    if (
+      offline ||
+      (!canUseDirectCloud && !effectiveMachineId) ||
+      !selectedPath ||
+      selectedPath === MEMORY_INDEX_FILE ||
+      renameBusy
+    )
+      return;
     const validated = validateMemoryRelativePath(renamePath.trim());
     if (!validated.ok) {
       setError(validated.error);
@@ -1266,7 +1310,7 @@ export function MemoryRepoBrowser({
     setError(null);
     setNotice(null);
     try {
-      const response = await actions.moveFile(machineId, {
+      const response = await actions.moveFile(effectiveMachineId, {
         memoryId: repo.id,
         fromPath: sourcePath,
         toPath: validated.path,
@@ -1286,8 +1330,9 @@ export function MemoryRepoBrowser({
         loadedFilePathRef.current = validated.path;
         setSelectedPath(validated.path);
         setLoadedFilePath(validated.path);
-        if (response.revision !== undefined) {
-          setLoadedRevision(response.revision);
+        const nextRevision = response.writeResult?.revision ?? response.revision;
+        if (nextRevision !== undefined) {
+          setLoadedRevision(nextRevision);
         }
         void loadFiles({ preferredPath: validated.path });
       } else {
@@ -1304,9 +1349,11 @@ export function MemoryRepoBrowser({
     }
   }, [
     actions,
+    canUseDirectCloud,
+    effectiveMachineId,
     loadFiles,
     loadedRevision,
-    machineId,
+    offline,
     renameBusy,
     renamePath,
     repo.id,
@@ -1315,14 +1362,21 @@ export function MemoryRepoBrowser({
   ]);
 
   const handleDeleteFile = useCallback(async () => {
-    if (!machineId || !selectedPath || selectedPath === MEMORY_INDEX_FILE || deleteBusy) return;
+    if (
+      offline ||
+      (!canUseDirectCloud && !effectiveMachineId) ||
+      !selectedPath ||
+      selectedPath === MEMORY_INDEX_FILE ||
+      deleteBusy
+    )
+      return;
     const scope = scopeKeyRef.current;
     const targetPath = selectedPath;
     setDeleteBusy(true);
     setError(null);
     setNotice(null);
     try {
-      const response = await actions.deleteFile(machineId, {
+      const response = await actions.deleteFile(effectiveMachineId, {
         memoryId: repo.id,
         path: targetPath,
         ...(loadedRevision !== null ? { expectedRevision: loadedRevision } : {}),
@@ -1355,17 +1409,28 @@ export function MemoryRepoBrowser({
           : t('memoryBrowser.deleteFailed', 'Could not delete file.')
       );
     }
-  }, [actions, deleteBusy, loadFiles, loadedRevision, machineId, repo.id, selectedPath, t]);
+  }, [
+    actions,
+    canUseDirectCloud,
+    deleteBusy,
+    effectiveMachineId,
+    loadFiles,
+    loadedRevision,
+    offline,
+    repo.id,
+    selectedPath,
+    t,
+  ]);
 
   const handleSearchSubmit = useCallback(async () => {
     const query = searchQuery.trim();
-    if (!machineId || !query) return;
+    if (offline || (!canUseDirectCloud && !effectiveMachineId) || !query) return;
     const gen = ++searchGenRef.current;
     setSearching(true);
     setSearchHits([]);
     setError(null);
     try {
-      const response = await actions.search(machineId, { memoryId: repo.id, query });
+      const response = await actions.search(effectiveMachineId, { memoryId: repo.id, query });
       if (searchGenRef.current !== gen) return;
       setSearching(false);
       if (!response.ok) {
@@ -1384,7 +1449,7 @@ export function MemoryRepoBrowser({
           : t('memoryBrowser.searchFailed', 'Could not search memory.')
       );
     }
-  }, [actions, machineId, repo.id, searchQuery, t]);
+  }, [actions, canUseDirectCloud, effectiveMachineId, offline, repo.id, searchQuery, t]);
 
   const handleEditorKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') {

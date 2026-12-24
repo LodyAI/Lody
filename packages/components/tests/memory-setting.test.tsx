@@ -4,6 +4,13 @@ import { createRoot, type Root } from 'react-dom/client';
 import { createStore, Provider } from 'jotai';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
+  CLOUD_PLATFORM_CAPABILITIES,
+  createStore as createPlatformStore,
+  type CloudMemoryStoragePort,
+  type PlatformProvider,
+} from '@lody/platform';
+import { PlatformContext } from '@lody/platform/react';
+import {
   AGENT_ROLE_VERSION,
   LODY_MEMORY_PROVIDER_ID,
   MEMORY_REPOS_PROTOCOL_VERSION,
@@ -32,7 +39,7 @@ import {
 } from '../src/atoms';
 import { runtimeAtom, type WorkspaceRuntime } from '../src/atoms/runtime';
 import { workspaceContentModeAtom } from '../src/atoms/workspace-content-mode';
-import { currentWorkspaceIdAtom } from '../src/atoms/workspace-context';
+import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '../src/atoms/workspace-context';
 import {
   EMPTY_WORKSPACE_CATALOG,
   type WorkspaceCatalogSnapshot,
@@ -1300,8 +1307,18 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
     store.set(botModeBetaEnabledAtom, true);
     store.set(userAtom, { id: 'user-1' } as never);
     store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws');
     store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
-    store.set(workspaceContentModeAtom, null);
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceSlug: 'ws',
+      workspaceId: 'ws-1',
+      descriptor: {
+        workspaceId: 'ws-1',
+        contentMode: 'plaintext',
+        contentModeVersion: 1,
+      } as never,
+    });
   };
 
   // Hidden when Bot developer beta is off.
@@ -1358,6 +1375,25 @@ it('renders Lody Memory repos with bound Bot/Role usage and gates Move to cloud 
   expect(encryptedMigrate?.disabled).toBe(true);
   expect(encryptedMigrate?.textContent).toContain('Move to cloud');
   expect(container.textContent).toContain('end-to-end encrypted');
+  expect(recorded).toEqual([]);
+
+  // Unknown/unverified workspace admission (`descriptor: null`) also fails closed:
+  // no cloudStatus probe is issued and Move to cloud stays unavailable.
+  await renderSetting((store) => {
+    store.set(developerModeEnabledAtom, true);
+    store.set(botModeBetaEnabledAtom, true);
+    store.set(userAtom, { id: 'user-1' } as never);
+    store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+    store.set(currentWorkspaceSlugAtom, 'ws');
+    store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+    store.set(workspaceContentModeAtom, {
+      accountId: 'user-1',
+      workspaceSlug: 'ws',
+      workspaceId: 'ws-1',
+      descriptor: null,
+    });
+  });
+  expect(container.querySelector('[data-lody-memory-migrate="team-notes"]')).toBeNull();
   expect(recorded).toEqual([]);
 
   await renderSetting(configureOrdinary);
@@ -1510,4 +1546,193 @@ it('expands archived Lody Memory repos to restore or permanently delete with loc
       deleteLocalFiles: true,
     },
   });
+});
+
+it('browses, edits, and views snapshot history on cloud memory repos without any online machine via PlatformProvider.cloudMemory', async () => {
+  mocks.cloudMemory = true;
+  mocks.remote = true;
+  mocks.online = 'offline';
+  mocks.onlineIds = new Set();
+  mocks.machines = new Map();
+  mocks.catalog = {
+    ...EMPTY_WORKSPACE_CATALOG,
+    memoryRepos: [
+      makeMemoryRepo({
+        id: 'cloud-notes',
+        name: 'Cloud Notes',
+        storage: { kind: 'cloud' },
+      }),
+    ],
+    loaded: true,
+  };
+
+  let soulContent = '# Cloud Soul\n';
+  let soulRev = 2;
+  const directCalls: string[] = [];
+  const cloudMemoryPort: CloudMemoryStoragePort = {
+    async getStatus() {
+      directCalls.push('status');
+      return { available: true, provisioned: true };
+    },
+    async ensureProvisioned() {
+      return { available: true, provisioned: true };
+    },
+    openRepo() {
+      return {
+        async stat(filePath) {
+          return {
+            path: filePath,
+            kind: 'file',
+            sizeBytes: soulContent.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+          };
+        },
+        async list() {
+          directCalls.push('list');
+          return [
+            {
+              path: 'SOUL.md',
+              kind: 'file',
+              sizeBytes: soulContent.length,
+              revision: soulRev,
+              updatedAt: 1_700_000_000_000,
+            },
+          ];
+        },
+        async read(filePath) {
+          directCalls.push(`read:${filePath}`);
+          return {
+            path: filePath,
+            content: soulContent,
+            sizeBytes: soulContent.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+          };
+        },
+        async write(filePath, content) {
+          directCalls.push(`write:${filePath}`);
+          soulContent = content;
+          soulRev += 1;
+          return {
+            path: filePath,
+            sizeBytes: content.length,
+            revision: soulRev,
+            updatedAt: 1_700_000_000_000,
+            changed: true,
+          };
+        },
+        async move(_from, to) {
+          return {
+            path: to,
+            sizeBytes: 0,
+            revision: soulRev + 1,
+            updatedAt: 1_700_000_000_000,
+            changed: true,
+          };
+        },
+        async delete() {
+          return { deleted: true };
+        },
+        async search() {
+          return [];
+        },
+        async find() {
+          return [];
+        },
+        async listHistory() {
+          directCalls.push('history');
+          return [
+            {
+              sha: 'snap_01JCLOUD0001',
+              shortSha: 'snap_01J',
+              message: 'Updated SOUL.md',
+              authorName: 'Lody Memory',
+              authorEmail: 'memory@lody.local',
+              timestamp: '2026-12-24T10:00:00Z',
+            },
+          ];
+        },
+        async revertCommit(sha) {
+          directCalls.push(`revert:${sha}`);
+          soulContent = '# Reverted Soul\n';
+          soulRev += 1;
+          return { restoredFiles: 1 };
+        },
+      };
+    },
+  };
+
+  const platform: PlatformProvider = {
+    kind: 'cloud',
+    identity: {
+      session: createPlatformStore({
+        status: 'authenticated',
+        user: { id: 'user-1', name: 'Owner' },
+      }),
+      signOut: async () => {},
+    },
+    workspaces: {
+      state: createPlatformStore({
+        status: 'ready',
+        workspaces: [{ id: 'ws-1', name: 'WS', slug: 'ws', role: 'owner' }],
+        activeWorkspaceId: 'ws-1',
+      }),
+      setActive: async () => {},
+    },
+    cloudMemory: cloudMemoryPort,
+    capabilities: CLOUD_PLATFORM_CAPABILITIES,
+    cloudApi: null,
+    sync: { mode: 'cloud' },
+  };
+
+  const store = createStore();
+  store.set(localProbeResultAtom, { ok: false, error: 'offline' });
+  store.set(developerModeEnabledAtom, true);
+  store.set(botModeBetaEnabledAtom, true);
+  store.set(userAtom, { id: 'user-1' } as never);
+  store.set(currentWorkspaceIdAtom, 'ws-1' as WorkspaceId);
+  store.set(currentWorkspaceSlugAtom, 'ws');
+  store.set(runtimeAtom, makeFakeRuntime({ contentMode: 'ordinary' }));
+  store.set(workspaceContentModeAtom, {
+    accountId: 'user-1',
+    workspaceSlug: 'ws',
+    workspaceId: 'ws-1',
+    descriptor: {
+      workspaceId: 'ws-1',
+      contentMode: 'plaintext',
+      contentModeVersion: 1,
+    } as never,
+  });
+
+  await act(async () =>
+    root.render(
+      <PlatformContext.Provider value={platform}>
+        <Provider store={store}>
+          <MemorySetting />
+        </Provider>
+      </PlatformContext.Provider>
+    )
+  );
+
+  expect(directCalls).toContain('status');
+  expect(mocks.requestMemoryRepo).not.toHaveBeenCalled();
+
+  const browseBtn = container.querySelector<HTMLButtonElement>(
+    '[data-lody-memory-browse="cloud-notes"]'
+  );
+  expect(browseBtn).not.toBeNull();
+  expect(browseBtn?.disabled).toBe(false);
+  await act(async () => browseBtn!.click());
+
+  expect(directCalls).toContain('list');
+  expect(directCalls).toContain('read:SOUL.md');
+  expect(document.body.textContent).toContain('Cloud Soul');
+  expect(mocks.requestMemoryRepo).not.toHaveBeenCalled();
+
+  const historyBtn = document.querySelector<HTMLButtonElement>('[data-memory-history-toggle]');
+  expect(historyBtn).not.toBeNull();
+  await act(async () => historyBtn!.click());
+  expect(directCalls).toContain('history');
+  expect(document.body.textContent).toContain('Updated SOUL.md');
 });

@@ -26,6 +26,7 @@ import { ConvexClient, ConvexHttpClient } from 'convex/browser';
 import { z } from 'zod';
 import {
   api,
+  createCloudMemoryHttpClient,
   makeBatchMailboxStatus,
   makeInlineMachineComplete,
   makeInlineMailboxFetch,
@@ -92,7 +93,10 @@ export interface CloudCliPortOptions {
   serverBaseUrl: string;
   /** Optional operator mirror; the public artifact channel is the default. */
   runtimeArtifactsBaseUrl?: string;
+  /** Explicit override for the cloud memory adapter (`null` disables it). */
   memoryStorage?: CloudMemoryStoragePort | null;
+  /** Opts into the public Cloud Memory HTTP transport against `authSiteUrl` when `memoryStorage` is omitted. */
+  cloudMemoryEnabled?: boolean;
   logger: Logger;
 }
 
@@ -1143,7 +1147,17 @@ export function createCloudCliPort(options: CloudCliPortOptions): CloudPort {
       logger: options.logger,
     }),
     attachmentUpload: { serverBaseUrl },
-    memoryStorage: options.memoryStorage ?? null,
+    memoryStorage:
+      options.memoryStorage !== undefined
+        ? options.memoryStorage
+        : options.cloudMemoryEnabled === true
+          ? createCloudMemoryHttpClient({
+              apiBaseUrl: authSiteUrl,
+              getBearerToken: () => options.token,
+              fetch: getCliHttpFetch({ logger: options.logger }),
+              defaultActor: { kind: 'daemon', requesterUserId: options.identity.userId },
+            })
+          : null,
     remoteAutomation: {
       verifyControl: async (input) => {
         const response = await getCliHttpFetch({ logger: options.logger })(
