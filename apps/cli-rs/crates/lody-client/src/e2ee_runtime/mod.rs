@@ -27,6 +27,7 @@ mod recovery;
 pub use at_rest::AtRestKeyRing;
 pub use custody::encode_key_bundle_cbor;
 pub use desktop_local_agent::LocalAgentE2eeControlPort;
+pub(crate) use desktop_machines::desktop_sharing_policy_epoch;
 pub(crate) use intent::{
     ROOST_WRITER_OWNER, SIGN_MEMBER_TURN, SIGN_PERMISSION_RESPONSE, turn_execution_content,
 };
@@ -762,6 +763,23 @@ impl ClientE2eeEngine for LoroE2eeRuntimeEngine {
         )
         .await?;
         Ok(written)
+    }
+
+    async fn desktop_encrypted_workspace_state(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<crate::e2ee::DesktopEncryptedWorkspaceState> {
+        self.desktop_encrypted_workspace_state_impl(workspace_id)
+            .await
+    }
+
+    async fn desktop_read_machine_sharing_cached(
+        &self,
+        workspace_id: &WorkspaceId,
+        machine_id: &str,
+    ) -> PortResult<crate::e2ee::DesktopEncryptedMachineSharing> {
+        self.desktop_read_machine_sharing_cached_impl(workspace_id, machine_id)
+            .await
     }
 
     async fn execute_e2ee_command(

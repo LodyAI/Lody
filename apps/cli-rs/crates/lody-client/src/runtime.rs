@@ -993,6 +993,17 @@ impl LodyClientRuntime {
         &self.event_bus
     }
 
+    pub(crate) fn scoped_data_dir(&self) -> Option<std::path::PathBuf> {
+        match &*self.state.lock() {
+            RuntimePhase::Running { start_config, .. } => Some(
+                start_config
+                    .server_profile
+                    .scoped_data_dir(&start_config.base_data_dir),
+            ),
+            RuntimePhase::Stopped => None,
+        }
+    }
+
     pub fn read_only_offline(&self) -> bool {
         self.state.lock().connectivity().is_offline()
     }
