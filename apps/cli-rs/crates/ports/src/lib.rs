@@ -187,10 +187,10 @@ pub use execution::{
     WorktreePort, encode_managed_profile_legacy_guards, strip_managed_profile_legacy_guards,
 };
 pub use identity::{
-    AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,
-    MachineIdentityPort, MachineIdentityRestoreOutcome, PlatformCapability, ProfileId, SessionId,
-    StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
-    parse_machine_id,
+    AnchorSyncStatus, CapabilitySet, LocalProjectId, MACHINE_WRITER_ID, MAX_MACHINE_ID_LENGTH,
+    MachineId, MachineIdentityPort, MachineIdentityRestoreOutcome, PlatformCapability, ProfileId,
+    SessionId, StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    WorkspaceSecurityMode, parse_machine_id,
 };
 pub use machine_monitor::{
     AcpSessionMonitorSnapshot, LODY_MACHINE_MONITOR_MACOS_SAMPLE_MS,
