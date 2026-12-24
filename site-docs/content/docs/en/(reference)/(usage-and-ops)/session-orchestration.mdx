@@ -54,7 +54,7 @@ Lody keeps orchestrated sessions tidy in your sidebar so delegated sub-tasks do 
 - **Quiet child completion:** delegated child sessions deliver their completion receipt back to the coordinating agent **without** lighting up a human unread dot. Permission prompts and failed turns still alert you immediately.
 - **Fire-and-forget spin-offs (`standalone: true`):** creating a session with `standalone: true` detaches it from waiting on a parent receipt and lights up unread for you when it finishes.
 - **Flexible reparenting (`set_parent`):** both you (from the sidebar `⋯` menu, conversation header, or Info Bar relations panel) and agents (`lody_session_manage` → `set_parent`) can nest a standalone session under a parent, move it to another parent, or detach it without losing creation provenance.
-- **Folded parent indicators & `settle`:** collapsing a parent row rolls hidden children's attention states (`waiting`, `working`, `failed`, `unread`) onto the parent row. Once a child's work is integrated, either you or the coordinating agent can mark it **`settle`** (or archive it) to clear it from active attention.
+- **Folded parent indicators & `settle`:** collapsing a parent row rolls hidden children's attention states (`waiting`, `working`, `failed`, `unread`) onto the parent row. Completed sub-conversations stay in Focus for you to review and agents do not settle them automatically; mark them **`settle`** (or archive them) yourself, or explicitly ask an agent to call `lody_session_manage` → `settle` when you want them cleared from active attention.
 
 ## Guardrails & Delegation Limits
 
