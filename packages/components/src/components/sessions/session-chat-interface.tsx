@@ -268,6 +268,7 @@ import {
   conversationWideModeAtom,
   currentWorkspaceIdAtom,
   currentWorkspaceSlugAtom,
+  prLinkOpenDestinationAtom,
   queuedMessageBehaviorAtom,
   steerForceInterruptAtom,
   userAtom,
@@ -312,6 +313,7 @@ import { cloudOperations } from '@/lib/cloud-api-operations';
 import { useCloudQuery, usePlatformCapability } from '@lody/platform/react';
 import { openExternalUrl } from '@/lib/native-browser';
 import { ReadyForReviewStillDraftError, useGitHubPrDetails } from '@/hooks/use-github-pr-details';
+import { useMachineGitHubPrFallbackMachineId } from '@/hooks/use-machine-github-pr-fallback';
 import { useGitLabMrDetails } from '@/hooks/use-gitlab-mr-details';
 import { useAwaitedPrStatus } from '@/hooks/use-awaited-pr-status';
 import SessionChatStream, {
@@ -3420,6 +3422,7 @@ export const SessionChatInterface = memo(
       [activeProjectRepository, session, workspaceSession]
     );
     const hasHostedGitHub = usePlatformCapability('githubIntegration');
+    const prLinkOpenDestination = useAtomValue(prLinkOpenDestinationAtom);
     const canUseGitLabMrRpc = canMachineHandleGitLabMrRpc(
       session.machineId,
       sessionMachineOnlineStatus,
@@ -3434,13 +3437,42 @@ export const SessionChatInterface = memo(
         (latestPr?.url ? parsePullRequestUrl(latestPr.url)?.baseUrl : undefined) ??
         DEFAULT_GITLAB_BASE_URL)
       : undefined;
+    const githubFallbackMachineId = useMachineGitHubPrFallbackMachineId({
+      workspaceId,
+      preferredMachineId: session.machineId,
+    });
+    const canUseGitHubMachinePrRpc = Boolean(githubFallbackMachineId);
     const isGitLabContext = gitHostProvider === 'gitlab';
+    const canForceOpenTargetInApp = useCallback(
+      (target: PrLinkTarget) =>
+        Boolean(
+          onOpenPrTab &&
+          canOpenPrTargetInApp(target, {
+            hasHostedGitHub,
+            canUseGitHubMachinePrRpc,
+            canUseGitLabMrRpc,
+          })
+        ),
+      [canUseGitHubMachinePrRpc, canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
+    );
     const canOpenTargetInApp = useCallback(
       (target: PrLinkTarget) =>
         Boolean(
-          onOpenPrTab && canOpenPrTargetInApp(target, { hasHostedGitHub, canUseGitLabMrRpc })
+          onOpenPrTab &&
+          canOpenPrTargetInApp(target, {
+            hasHostedGitHub,
+            canUseGitHubMachinePrRpc,
+            canUseGitLabMrRpc,
+            prLinkOpenDestination,
+          })
         ),
-      [canUseGitLabMrRpc, hasHostedGitHub, onOpenPrTab]
+      [
+        canUseGitHubMachinePrRpc,
+        canUseGitLabMrRpc,
+        hasHostedGitHub,
+        onOpenPrTab,
+        prLinkOpenDestination,
+      ]
     );
     const openLatestPr = useStableCallback(() => {
       if (!latestPr) return;
@@ -3491,7 +3523,7 @@ export const SessionChatInterface = memo(
               number: target.prNumber,
             }
       );
-      if (!canOpenTargetInApp(target) || !onOpenPrTab) {
+      if (!canForceOpenTargetInApp(target) || !onOpenPrTab) {
         void openExternalUrl(fallbackExternalUrl);
         return;
       }
@@ -3511,7 +3543,9 @@ export const SessionChatInterface = memo(
       });
     });
     const markdownPrLinkHandler =
-      (hasHostedGitHub || canUseGitLabMrRpc) && onOpenPrTab ? openAnyPrTarget : undefined;
+      (hasHostedGitHub || canUseGitHubMachinePrRpc || canUseGitLabMrRpc) && onOpenPrTab
+        ? openAnyPrTarget
+        : undefined;
     const launcherPillRef = useRef<HTMLDivElement>(null);
     // Open any associated PR/MR in the in-app tab when its host integration is available;
     // otherwise fall back to opening externally.
@@ -3530,8 +3564,11 @@ export const SessionChatInterface = memo(
       repoFullName: latestPrIsGitLab ? null : latestPrRepoFullName,
       prNumber: latestPrIsGitLab ? null : latestPrNumber,
       headCommitSha: getSessionPullRequestLegacyFields(latestPr).headCommitSha,
+      fallbackMachineId: githubFallbackMachineId,
       enabled:
-        hasHostedGitHub && !latestPrIsGitLab && Boolean(latestPrRepoFullName && latestPrNumber),
+        (hasHostedGitHub || canUseGitHubMachinePrRpc) &&
+        !latestPrIsGitLab &&
+        Boolean(latestPrRepoFullName && latestPrNumber),
     });
     const activeGitLabMrDetails = useGitLabMrDetails({
       sessionId: prSessionId,
@@ -6532,7 +6569,8 @@ export const SessionChatInterface = memo(
     const forkingAsTextRef = useRef(false);
     const handleForkAsText = useCallback(
       async (throughMessageId?: string) => {
-        if (session.id.startsWith('ps1_') || forkingAsTextRef.current || !runtime || !workspaceSlug) return;
+        if (session.id.startsWith('ps1_') || forkingAsTextRef.current || !runtime || !workspaceSlug)
+          return;
         if (!conversationView?.turnCount) {
           toast.error(t('sessions.forkAsText.empty', 'No conversation history to fork'));
           return;
@@ -8282,21 +8320,25 @@ export const SessionChatInterface = memo(
         ? onCopyConversationHistoryExternal
         : handleCopyConversationHistory;
     const privateChat = session.id.startsWith('ps1_');
-    const headerForkAsText = privateChat ? undefined : toolbarActions
-      ? toolbarActions.onForkAsText
-      : hideMessageArea
-        ? onForkAsTextExternal
-        : handleForkAsText;
-    const headerRenameAction = privateChat ? undefined : toolbarActions
-      ? toolbarActions.onRequestRename
-      : headerVariant === 'toolbar'
-        ? onRequestRename
-        : () => {
-            setRenameDialogTarget({
-              sessionId: session.id,
-              initialTitle: session.title ?? '',
-            });
-          };
+    const headerForkAsText = privateChat
+      ? undefined
+      : toolbarActions
+        ? toolbarActions.onForkAsText
+        : hideMessageArea
+          ? onForkAsTextExternal
+          : handleForkAsText;
+    const headerRenameAction = privateChat
+      ? undefined
+      : toolbarActions
+        ? toolbarActions.onRequestRename
+        : headerVariant === 'toolbar'
+          ? onRequestRename
+          : () => {
+              setRenameDialogTarget({
+                sessionId: session.id,
+                initialTitle: session.title ?? '',
+              });
+            };
     const headerArchiveAction = toolbarActions ? toolbarActions.onArchiveSession : onArchiveSession;
     const headerRestoreAction = toolbarActions ? toolbarActions.onRestoreSession : onRestoreSession;
     const headerDeleteAction = toolbarActions ? toolbarActions.onDeleteSession : onDeleteSession;
@@ -8305,13 +8347,15 @@ export const SessionChatInterface = memo(
       : hideMessageArea
         ? onOpenSearchExternal
         : openSearch;
-    const headerForkAction = privateChat ? undefined : toolbarActions
-      ? hasAgentSwitchedAfterLastCompletedAssistant
-        ? undefined
-        : toolbarActions.onForkSession
-      : canForkFromMenu
-        ? handleForkFromMenu
-        : undefined;
+    const headerForkAction = privateChat
+      ? undefined
+      : toolbarActions
+        ? hasAgentSwitchedAfterLastCompletedAssistant
+          ? undefined
+          : toolbarActions.onForkSession
+        : canForkFromMenu
+          ? handleForkFromMenu
+          : undefined;
     const headerIsForking = toolbarActions
       ? toolbarActions.forkingAssistantMessageId != null
       : forkingAssistantMessageId != null;
@@ -8927,7 +8971,11 @@ export const SessionChatInterface = memo(
     );
 
     return (
-      <PrLinkProvider onOpenPrTab={markdownPrLinkHandler} canOpenPrTab={canOpenTargetInApp}>
+      <PrLinkProvider
+        onOpenPrTab={markdownPrLinkHandler}
+        canOpenPrTab={canOpenTargetInApp}
+        canForceOpenPrTab={canForceOpenTargetInApp}
+      >
         <SessionLinkProvider enabled={!!onNavigateSession}>
           {autoDeliveryOn ? (
             <AutoDeliveryDialog
@@ -9235,10 +9283,16 @@ export const SessionChatInterface = memo(
                                         onCopyContext={(messageId) => {
                                           void handleCopyConversationHistory(messageId);
                                         }}
-                                        onForkAsText={privateChat ? undefined : (messageId) => {
-                                          void handleForkAsText(messageId);
-                                        }}
-                                        onForkLastAssistant={privateChat ? undefined : onForkLastAssistant}
+                                        onForkAsText={
+                                          privateChat
+                                            ? undefined
+                                            : (messageId) => {
+                                                void handleForkAsText(messageId);
+                                              }
+                                        }
+                                        onForkLastAssistant={
+                                          privateChat ? undefined : onForkLastAssistant
+                                        }
                                         forkDraftUserId={currentUser?.id}
                                         forkWorktreeAvailability={forkWorktreeAvailability}
                                         onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}

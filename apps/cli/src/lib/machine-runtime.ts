@@ -5,6 +5,7 @@ import { ENCRYPTED_ORDINARY_HANDLER_WRITES } from '@lody/loro-streams-rpc';
 import type { EncryptedFeatureContext } from './e2ee/feature-rpc';
 import {
   isLocalOnlyMemoryProvider,
+  isMachineOwnerGitHubControlAction,
   type LocalSessionControlRequestValidated,
   type LocalSessionControlResponse,
   type LocalMachineRpcRequestValidated,
@@ -71,7 +72,7 @@ export class MachineRuntime {
       throw new Error('Verified machine owner required');
     if (
       request.method === 'machine/git-host-control' &&
-      request.params.action === 'list-github-prs' &&
+      isMachineOwnerGitHubControlAction(request.params.action) &&
       context?.machineOwner !== true
     )
       return {

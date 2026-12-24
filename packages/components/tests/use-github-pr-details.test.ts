@@ -10,10 +10,17 @@ import {
 } from '../src/atoms/session-pr-merge-status';
 import {
   GitHubMergeError,
+  GitHubRateLimitError,
   type GitHubCheckRunsSummary,
   type GitHubMergeResult,
   type GitHubPullRequestDetails,
+  type MachineId,
 } from '@lody/shared';
+import { userAtom } from '../src/atoms';
+import { runtimeAtom } from '../src/atoms/runtime';
+import { setWorkspaceContextAtom } from '../src/atoms/workspace-context';
+import { resolveGitHubPrFallbackMachineId } from '../src/hooks/use-machine-github-pr-fallback';
+import { clearPublicGitHubRepoProbeCacheForTest } from '../src/hooks/use-github-pr-identity';
 
 const githubMocks = vi.hoisted(() => ({
   githubBranchExists: vi.fn(),
@@ -156,9 +163,10 @@ import type {
   UseGitHubPrDetailsResult,
 } from '../src/hooks/use-github-pr-details';
 
-const { getAuthRecoveryBackoffMs, useGitHubPrDetails } =
+const { clearPublicPrMemoryCacheForTest, getAuthRecoveryBackoffMs, useGitHubPrDetails } =
   await import('../src/hooks/use-github-pr-details');
-const { useGitHubPrDiff } = await import('../src/hooks/use-github-pr-diff');
+const { reconstructTextPairFromUnifiedPatch, useGitHubPrDiff } =
+  await import('../src/hooks/use-github-pr-diff');
 const { TestCloudPlatformProvider, TestOrdinaryWorkspaceProvider } =
   await import('./test-platform');
 
@@ -297,6 +305,8 @@ describe('useGitHubPrDetails target isolation', () => {
   };
 
   beforeEach(() => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => new Response(null, { status: 404 }))
@@ -1387,5 +1397,224 @@ describe('useGitHubPrDetails target isolation', () => {
     } finally {
       fetchSpy.mockRestore();
     }
+  });
+
+  it('surfaces a rate-limit error instead of repo_not_linked when the public-repo probe hits 403 rate limit', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ message: 'API rate limit exceeded' }), {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800000000' },
+          })
+      )
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      repoFullName: 'oss-org/rate-limited-repo',
+      prNumber: 77,
+    });
+    await waitForResult((result) => result.state === 'error');
+
+    expect(currentResult?.error).toBeInstanceOf(GitHubRateLimitError);
+    expect(currentResult?.error?.message).toContain('rate limit');
+  });
+
+  it('follows same-host redirects for unassociated renamed public repositories and renders patch diffs without contents API calls', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    const fetchSpy = vi.fn(async () => {
+      const response = new Response(
+        JSON.stringify({ id: 555, private: false, full_name: 'oss-org/new-name' }),
+        { status: 200 }
+      );
+      Object.defineProperty(response, 'url', {
+        value: 'https://api.github.com/repos/oss-org/new-name',
+      });
+      return response;
+    });
+    vi.stubGlobal('fetch', fetchSpy);
+    githubMocks.githubFetchPullRequestDetails.mockResolvedValueOnce(
+      createPullRequest(305, { title: 'Renamed repo PR' })
+    );
+
+    await renderHook({
+      workspaceId: 'workspace-1',
+      repoFullName: 'oss-org/old-name',
+      prNumber: 305,
+    });
+    await waitForResult((result) => result.state === 'ready');
+
+    expect(currentResult?.data?.pullRequest.title).toBe('Renamed repo PR');
+    expect(currentResult?.readSource).toBe('public');
+    expect(githubMocks.githubFetchPullRequestDetails.mock.calls.at(-1)?.[1]).toBe(
+      'oss-org/new-name'
+    );
+
+    const reconstructed = reconstructTextPairFromUnifiedPatch(
+      '@@ -1,3 +1,3 @@\n line1\n-oldLine\n+newLine\n line3'
+    );
+    expect(reconstructed).toEqual({
+      oldText: 'line1\noldLine\nline3',
+      newText: 'line1\nnewLine\nline3',
+    });
+  });
+
+  it('falls back to machine-local gh RPC before unauthenticated API for unlinked repos, and drops to public API if gh is missing', async () => {
+    clearPublicGitHubRepoProbeCacheForTest();
+    clearPublicPrMemoryCacheForTest();
+    identityMocks.versions = null;
+    cacheMocks.readPrCacheEntry.mockResolvedValue(null);
+    const unlinkedError = Object.assign(new Error('Repository is not linked to this workspace'), {
+      code: 'repo_not_linked',
+    });
+    githubTokenMockModule.withGitHubTokenRetry.mockRejectedValueOnce(unlinkedError);
+    const fetchSpy = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const machineId = 'machine-local-1' as MachineId;
+    const requestMachineGitHostControl = vi.fn(async () => ({
+      type: 'machine/git-host-control' as const,
+      ok: true as const,
+      mrDetails: {
+        pullRequest: createPullRequest(661, { title: 'Private repo via local gh' }),
+        reviewThreads: [],
+        reviews: [],
+        issueComments: [],
+        checkRuns: EMPTY_CHECK_RUNS,
+      },
+    }));
+
+    const store = createStore();
+    store.set(userAtom, { id: 'test-cloud-account' } as never);
+    store.set(setWorkspaceContextAtom, {
+      workspaceId: 'workspace-1' as never,
+      slug: 'workspace-1',
+    });
+    store.set(workspaceContentModeAtom, {
+      accountId: 'test-cloud-account',
+      workspaceId: 'workspace-1',
+      workspaceSlug: 'workspace-1',
+      descriptor: { workspaceId: 'workspace-1', contentMode: 'plaintext', contentModeVersion: 1 },
+    });
+    store.set(runtimeAtom, {
+      workspaceId: 'workspace-1',
+      workspaceSlug: 'workspace-1',
+      requestMachineGitHostControl,
+    } as never);
+
+    let latest: UseGitHubPrDetailsResult | null = null;
+    function FallbackProbe() {
+      const result = useGitHubPrDetails({
+        workspaceId: 'workspace-1',
+        repoFullName: 'recall-org/Recall',
+        prNumber: 661,
+        fallbackMachineId: machineId,
+      });
+      useEffect(() => {
+        latest = result;
+      }, [result]);
+      return null;
+    }
+
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        createElement(
+          TestCloudPlatformProvider,
+          null,
+          createElement(Provider, { store }, createElement(FallbackProbe))
+        )
+      );
+    });
+    for (let i = 0; i < 30 && latest?.state !== 'ready'; i++) {
+      await act(async () => {
+        await Promise.resolve();
+      });
+    }
+
+    expect(latest?.state).toBe('ready');
+    expect(latest?.readSource).toBe('machine-gh');
+    expect(latest?.canWrite).toBe(false);
+    expect(latest?.data?.pullRequest.title).toBe('Private repo via local gh');
+    expect(requestMachineGitHostControl).toHaveBeenCalledWith(machineId, {
+      action: 'github-pr-get-details',
+      repoFullName: 'recall-org/Recall',
+      prNumber: 661,
+    });
+    // Must not burn an unauthenticated browser probe when machine gh succeeded.
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('enforces local IPC and E2EE owned-machine boundaries when selecting a GitHub PR fallback machine', () => {
+    const localId = 'm-local' as MachineId;
+    const remoteOwnedId = 'm-remote-owned' as MachineId;
+    const remoteSharedId = 'm-remote-shared' as MachineId;
+    const visibleMachines = new Map([
+      [localId, { id: localId, protocolCapabilities: { gitHostControl: 4 } }],
+      [
+        remoteOwnedId,
+        { id: remoteOwnedId, protocolCapabilities: { gitHostControl: 4, e2eeRemoteControl: 1 } },
+      ],
+      [
+        remoteSharedId,
+        { id: remoteSharedId, protocolCapabilities: { gitHostControl: 4, e2eeRemoteControl: 1 } },
+      ],
+    ]);
+
+    // Plaintext cloud workspace: remote machine must NOT be used for ambient gh credentials.
+    expect(
+      resolveGitHubPrFallbackMachineId({
+        isLocalPlatform: false,
+        workspaceId: 'ws-1',
+        legacyStatus: 'allowed',
+        runtimeWorkspaceId: 'ws-1',
+        runtimeContentMode: 'ordinary',
+        runtimeProtectedRpcAvailable: false,
+        preferredMachineId: remoteOwnedId,
+        localMachineId: null,
+        localCliStarting: false,
+        realOnlineMachineIds: new Set([remoteOwnedId]),
+        visibleMachines,
+        ownedMachineIds: new Set([remoteOwnedId]),
+      })
+    ).toBeNull();
+
+    // Unlocked E2EE workspace: owned remote machine is eligible, encrypted shared machine is never eligible.
+    expect(
+      resolveGitHubPrFallbackMachineId({
+        isLocalPlatform: false,
+        workspaceId: 'ws-e2ee',
+        legacyStatus: 'blocked',
+        runtimeWorkspaceId: 'ws-e2ee',
+        runtimeContentMode: 'e2ee',
+        runtimeProtectedRpcAvailable: true,
+        preferredMachineId: remoteSharedId,
+        localMachineId: null,
+        localCliStarting: false,
+        realOnlineMachineIds: new Set([remoteOwnedId, remoteSharedId]),
+        visibleMachines,
+        ownedMachineIds: new Set([remoteOwnedId, remoteSharedId]),
+        encryptedSharedMachineIds: new Set([remoteSharedId]),
+      })
+    ).toBe(remoteOwnedId);
   });
 });
