@@ -22,7 +22,8 @@ use lody_mobile_projection::roost_history::{
     reconstruct_roost_entries_detailed_with_options,
 };
 use lody_ports::{
-    PortError, PortErrorKind, PortResult, SessionId, WorkspaceId, WorkspaceSecurityMode,
+    DataPlaneRoom, PortError, PortErrorKind, PortResult, SessionId, WorkspaceId,
+    WorkspaceSecurityMode,
 };
 use loro_repo_client::loro_repo_types::{
     BlockedDirection, ProtectFailureKind, RemoteHealthState, RepoError, RoomKey, RoomKind,
@@ -201,9 +202,6 @@ pub(super) async fn execute(
 }
 
 /// Runs a Roost action after [`DesktopWindow::authorize_session`] has succeeded.
-///
-/// Split out so unit tests can exercise the full Roost surface against a temporary
-/// engine while task 3 (`desktop-rust/t3-access`) implements `authorize_session`.
 async fn execute_authorized(
     window: &Arc<DesktopWindow>,
     action: &str,
@@ -364,6 +362,23 @@ async fn ensure_roost_room(roost: &RoostHandle) -> PortResult<()> {
     }
 }
 
+fn roost_edited(window: &DesktopWindow, ws: &WorkspaceId, sid: &SessionId) {
+    let session_id = sid.0.clone();
+    window.edited(ws, DataPlaneRoom::RoostStream { session_id });
+}
+
+/// A person sends messages only under their own name.
+async fn require_own_user_turn(window: &DesktopWindow, turn: &Value) -> PortResult<()> {
+    let user_id = window.current_user_id().await;
+    if user_id.is_some() && turn.get("userId").and_then(Value::as_str) == user_id.as_deref() {
+        return Ok(());
+    }
+    Err(PortError::new(
+        PortErrorKind::Forbidden,
+        "native_roost_user_id_mismatch",
+    ))
+}
+
 async fn optional_local_owner_hex(runtime: &LodyClientRuntime) -> Option<String> {
     load_roost_writer_identity(runtime)
         .await
@@ -506,50 +521,62 @@ async fn handle_observe(window: &Arc<DesktopWindow>, input: ObserveParams) -> Po
 
     let obs_id = input.observation_id;
     let win = Arc::clone(window);
-    window.observe(&obs_id.clone(), async move {
-        let mut last_cursor = initial_cursor;
-        // Task 3 (`desktop-rust/t3-access`) will expose an access-change watch/broadcast
-        // signal that can be polled in `tokio::select!` alongside `obs.next()`.
-        while let Some(ev) = obs.next().await {
-            if !win.runtime().is_workspace_attached(&ws)
-                || win.runtime().is_workspace_receive_halted(&ws)
-            {
-                push_invalidated(&win, &obs_id);
-                return;
-            }
-            match ev {
-                Observed::Invalidated => {
+    let target = (ws.clone(), session_doc_id(&sid));
+    let allowed = move |window: Arc<DesktopWindow>| {
+        let (ws, doc_id) = target.clone();
+        async move {
+            window
+                .authorize_session(&ws, &doc_id, SessionAccess::Read)
+                .await
+        }
+    };
+    window.observe_while_allowed(
+        DesktopChannel::Roost,
+        &obs_id.clone(),
+        allowed,
+        async move {
+            let mut last_cursor = initial_cursor;
+            while let Some(ev) = obs.next().await {
+                if !win.runtime().is_workspace_connected(&ws)
+                    || win.runtime().is_workspace_receive_halted(&ws)
+                {
                     push_invalidated(&win, &obs_id);
                     return;
                 }
-                Observed::Snapshot(val) | Observed::Delta(val) => {
-                    let target_cursor = json_from_wire_value(WireValue(val))
-                        .ok()
-                        .as_ref()
-                        .and_then(parse_roost_obs_cursor_value);
-                    let change = match (last_cursor, target_cursor) {
-                        (Some(prev), Some(target)) if target <= prev => continue,
-                        (Some(prev), Some(target)) => {
-                            let (next_cursor, classified) =
-                                classify_roost_events_since(&roost, prev, target).await;
-                            last_cursor = Some(next_cursor);
-                            classified
+                match ev {
+                    Observed::Invalidated => {
+                        push_invalidated(&win, &obs_id);
+                        return;
+                    }
+                    Observed::Snapshot(val) | Observed::Delta(val) => {
+                        let target_cursor = json_from_wire_value(WireValue(val))
+                            .ok()
+                            .as_ref()
+                            .and_then(parse_roost_obs_cursor_value);
+                        let change = match (last_cursor, target_cursor) {
+                            (Some(prev), Some(target)) if target <= prev => continue,
+                            (Some(prev), Some(target)) => {
+                                let (next_cursor, classified) =
+                                    classify_roost_events_since(&roost, prev, target).await;
+                                last_cursor = Some(next_cursor);
+                                classified
+                            }
+                            (_, target) => {
+                                last_cursor = target;
+                                Some(json!({ "kind": "structure" }))
+                            }
+                        };
+                        if let Some(change_val) = change {
+                            let mut event = Map::new();
+                            event.insert("change".to_string(), change_val);
+                            win.push(DesktopChannel::Roost, &obs_id, event);
                         }
-                        (_, target) => {
-                            last_cursor = target;
-                            Some(json!({ "kind": "structure" }))
-                        }
-                    };
-                    if let Some(change_val) = change {
-                        let mut event = Map::new();
-                        event.insert("change".to_string(), change_val);
-                        win.push(DesktopChannel::Roost, &obs_id, event);
                     }
                 }
             }
-        }
-        push_invalidated(&win, &obs_id);
-    })?;
+            push_invalidated(&win, &obs_id);
+        },
+    )?;
 
     Ok(Value::Null)
 }
@@ -1293,6 +1320,7 @@ async fn handle_accept_user_turn(
             "Native Roost direct write requires a valid user turn",
         ));
     };
+    require_own_user_turn(window, entry).await?;
 
     let ws = WorkspaceId(input.workspace_id);
     let sid = SessionId(input.session_id);
@@ -1326,7 +1354,10 @@ async fn handle_accept_user_turn(
     let key_b64 = roost_binding_key_b64("message", turn_id, "primary");
 
     match atomic_write_and_seal_roost_turn(&ns, &ws, &sid, &owner_b64, &key_b64, &envelope).await {
-        Ok(_) => Ok(json!({ "turnId": turn_id, "active": true })),
+        Ok(_) => {
+            roost_edited(window, &ws, &sid);
+            Ok(json!({ "turnId": turn_id, "active": true }))
+        }
         Err(err) if err.kind == PortErrorKind::Conflict => {
             drop(ensure_client_roost_index_caught_up(&roost, encrypted).await);
             if let Ok(PrimaryMatch::Matched { active }) =
@@ -1605,6 +1636,7 @@ async fn handle_replace_turn(
         encrypted,
     };
     replace_turn_inner(&ctx, &input.turn_id, &input.turn).await?;
+    roost_edited(window, &ws, &sid);
     Ok(Value::Null)
 }
 
@@ -1797,6 +1829,7 @@ async fn handle_respond_permission(
         Vec::new(),
     )
     .await?;
+    roost_edited(window, &ws, &sid);
     Ok(Value::Bool(true))
 }
 
@@ -1914,6 +1947,7 @@ async fn handle_apply_history_action(
                 encrypted,
             };
             replace_turn_inner(&ctx, &turn_id, &turn).await?;
+            roost_edited(window, &ws, &sid);
             Ok(json!({ "matched": true }))
         }
         PlannedHistoryAction::AppendPrimary { turn_id, turn } => {
@@ -1925,11 +1959,15 @@ async fn handle_apply_history_action(
                     "Encrypted user turn requires a signed e2eeIntent",
                 ));
             }
+            if turn.get("role").and_then(Value::as_str) == Some("user") {
+                require_own_user_turn(window, &turn).await?;
+            }
             let (owner_b64, _) = load_roost_writer_identity(runtime).await?;
             let envelope = build_lody_message_envelope(&turn_id, "primary", &turn);
             let key_b64 = roost_binding_key_b64("message", &turn_id, "primary");
             atomic_write_and_seal_roost_turn(&ns, &ws, &sid, &owner_b64, &key_b64, &envelope)
                 .await?;
+            roost_edited(window, &ws, &sid);
             Ok(json!({ "matched": true }))
         }
     }

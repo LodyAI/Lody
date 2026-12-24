@@ -1,9 +1,8 @@
 use super::*;
 use crate::desktop_workspace::visibility::{
     ChildSessionPlacement, MemberReadGrant, SessionImportFence, SessionProject,
-    filter_sessions_by_visibility, is_contained_session, is_session_read_shared,
-    is_session_visible_to_user, is_usable_shared_machine_view, local_project_visibility_key,
-    session_read_grants_from_sharing,
+    is_contained_session, is_session_read_shared, is_session_visible_to_user,
+    is_usable_shared_machine_view, local_project_visibility_key, session_read_grants_from_sharing,
 };
 use crate::e2ee::{
     ClientE2eeEngine, DesktopEncryptedMachineSharing, DesktopEncryptedSessionGrant,
@@ -47,6 +46,21 @@ fn session(id: &str, machine_id: Option<&str>, user_id: Option<&str>) -> Session
         user_id: user_id.map(ToOwned::to_owned),
         ..SessionMachineRecord::default()
     }
+}
+
+fn filter_sessions_by_visibility<'a>(
+    sessions: &'a [SessionMachineRecord],
+    machines: &HashSet<String>,
+    projects: &HashSet<String>,
+    options: &SessionVisibilityOptions<'_>,
+) -> Vec<&'a SessionMachineRecord> {
+    sessions
+        .iter()
+        .filter(|session| {
+            resolve_session_visibility_state(session, machines, projects, options)
+                == SessionVisibilityState::Visible
+        })
+        .collect()
 }
 
 fn local_project(project_id: &str) -> Option<SessionProject> {
@@ -1230,21 +1244,10 @@ async fn local_only_workspace_allows_all_reads_and_writes() {
         readable,
         set(&["mine", "private", "granted", "side", "assigned", "project"])
     );
-    let filtered = window
-        .filter_readable_sessions(
-            &ws,
-            &[
-                session("private", Some("b"), Some("other")),
-                session("mine", Some("a"), Some("automation")),
-            ],
-        )
-        .await
-        .expect("local bulk filter");
-    assert_eq!(filtered, set(&["private", "mine"]));
 }
 
 #[tokio::test]
-async fn plaintext_cloud_bulk_filter_loads_missing_parent_and_respects_member_grant() {
+async fn plaintext_cloud_list_shows_own_and_granted_sessions_with_their_side_panels() {
     let ws = WorkspaceId("ws-bulk".to_owned());
     let tmp = TestTempDir::new("e2ee");
     let clock = Arc::new(VirtualClock::new(50_000));
@@ -1284,15 +1287,10 @@ async fn plaintext_cloud_bulk_filter_loads_missing_parent_and_respects_member_gr
     )
     .await;
 
-    // Pass only the child side-panel session (parent "granted" must be loaded from Meta).
-    let mut side = session("side", Some("b"), Some("other"));
-    side.parent_session_id = Some("granted".to_owned());
-    side.child_session_placement = ChildSessionPlacement::SidePanel;
-    let private = session("private", Some("b"), Some("other"));
-
-    let allowed = window
-        .filter_readable_sessions(&ws, &[side, private])
+    // "project" stays hidden: its project is visible but its machine is not.
+    let readable = window
+        .readable_session_ids(&ws)
         .await
-        .expect("bulk filter");
-    assert_eq!(allowed, set(&["side"]));
+        .expect("readable ids");
+    assert_eq!(readable, set(&["granted", "side", "assigned"]));
 }

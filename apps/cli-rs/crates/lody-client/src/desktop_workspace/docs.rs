@@ -2,15 +2,16 @@
 
 use super::access::SessionAccess;
 use super::flock::encode_uri_component;
+use super::visibility::is_native_preview_comment_doc_id;
 use super::{
     DesktopChannel, DesktopWindow, WireBytes, encode_bytes, params, unsupported, validate_id,
     validate_uuid,
 };
 use crate::error::map_client_err;
 use crate::rooms::{
-    LEGACY_SESSION_COMMENT_DOC_PREFIX, PREVIEW_COMMENT_DOC_PREFIX, SCHEDULE_DOC_PREFIX,
-    SESSION_DOC_PREFIX, is_path_not_found_client_error, json_from_wire_value, session_doc_schema,
-    wire_patch_from_ops, wire_path_from_segments,
+    LEGACY_SESSION_COMMENT_DOC_PREFIX, SCHEDULE_DOC_PREFIX, SESSION_DOC_PREFIX,
+    is_path_not_found_client_error, json_from_wire_value, session_doc_schema, wire_patch_from_ops,
+    wire_path_from_segments,
 };
 use chrono::NaiveDate;
 use lody_ports::{DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId};
@@ -72,10 +73,6 @@ pub(super) fn is_native_session_doc_id(doc_id: &str) -> bool {
 
 fn is_native_schedule_doc_id(doc_id: &str) -> bool {
     has_prefix(doc_id, SCHEDULE_DOC_PREFIX)
-}
-
-fn is_native_preview_comment_doc_id(doc_id: &str) -> bool {
-    has_prefix(doc_id, PREVIEW_COMMENT_DOC_PREFIX)
 }
 
 /// Shared Prompt Shortcut body (`^[^:]+:shortcut:[^:]+$`).
@@ -496,7 +493,7 @@ async fn authorize_replica_read(
     window.require_attached(ws)?;
     if is_native_preview_comment_doc_id(doc_id) {
         window
-            .authorize_session_checked(ws, doc_id, SessionAccess::Read)
+            .authorize_session(ws, doc_id, SessionAccess::Read)
             .await?;
     }
     Ok(())
@@ -510,7 +507,7 @@ async fn authorize_replica_write(
     window.require_attached(ws)?;
     if is_native_preview_comment_doc_id(doc_id) {
         window
-            .authorize_session_checked(ws, doc_id, SessionAccess::Write)
+            .authorize_session(ws, doc_id, SessionAccess::Write)
             .await?;
         return Ok(());
     }
@@ -518,7 +515,7 @@ async fn authorize_replica_write(
     let local_only_shortcut =
         is_native_shortcut_doc_id(doc_id) && !is_native_shared_shortcut_doc_id(doc_id);
     if !local_only_shortcut {
-        window.authorize_workspace_write_checked(ws).await?;
+        window.authorize_workspace_write(ws).await?;
     }
     Ok(())
 }
@@ -634,21 +631,31 @@ async fn open_doc(window: &Arc<DesktopWindow>, input: OpenDocParams) -> PortResu
 
     let obs_id = input.observation_id.clone();
     let win = Arc::clone(window);
-    window.observe(&input.observation_id, async move {
-        while let Some(event) = obs.next().await {
-            match event {
-                Observed::Snapshot(snap) => {
-                    push_doc_snapshot(&win, &obs_id, &snap.bytes, false);
-                }
-                Observed::Delta(delta) => {
-                    push_doc_changes(&win, &obs_id, &delta.updates);
-                }
-                Observed::Invalidated => {
-                    push_doc_invalidated(&win, &obs_id);
+    let doc_id = input.doc_id;
+    let allowed = move |window: Arc<DesktopWindow>| {
+        let (ws, doc_id) = (ws.clone(), doc_id.clone());
+        async move { authorize_replica_read(&window, &ws, &doc_id).await }
+    };
+    window.observe_while_allowed(
+        DesktopChannel::Doc,
+        &input.observation_id,
+        allowed,
+        async move {
+            while let Some(event) = obs.next().await {
+                match event {
+                    Observed::Snapshot(snap) => {
+                        push_doc_snapshot(&win, &obs_id, &snap.bytes, false);
+                    }
+                    Observed::Delta(delta) => {
+                        push_doc_changes(&win, &obs_id, &delta.updates);
+                    }
+                    Observed::Invalidated => {
+                        push_doc_invalidated(&win, &obs_id);
+                    }
                 }
             }
-        }
-    })?;
+        },
+    )?;
 
     Ok(Value::Null)
 }
@@ -682,7 +689,7 @@ async fn read_doc_path(window: &Arc<DesktopWindow>, input: ReadDocPathParams) ->
 
     let ws = WorkspaceId(input.workspace_id);
     window
-        .authorize_session_checked(&ws, &input.doc_id, SessionAccess::Read)
+        .authorize_session(&ws, &input.doc_id, SessionAccess::Read)
         .await?;
     let ns = window.runtime().open_namespace(&ws).await?;
     let handle = doc_handle_for(&ns, &input.doc_id);
@@ -770,7 +777,7 @@ async fn read_doc_list_fields(
 
     let ws = WorkspaceId(input.workspace_id);
     window
-        .authorize_session_checked(&ws, &input.doc_id, SessionAccess::Read)
+        .authorize_session(&ws, &input.doc_id, SessionAccess::Read)
         .await?;
     let ns = window.runtime().open_namespace(&ws).await?;
     let handle = doc_handle_for(&ns, &input.doc_id);
@@ -806,7 +813,7 @@ async fn observe_doc_paths(
 
     let ws = WorkspaceId(input.workspace_id);
     window
-        .authorize_session_checked(&ws, &input.doc_id, SessionAccess::Read)
+        .authorize_session(&ws, &input.doc_id, SessionAccess::Read)
         .await?;
     let ns = window.runtime().open_namespace(&ws).await?;
     let handle = doc_handle_for(&ns, &input.doc_id);
@@ -844,18 +851,32 @@ async fn observe_doc_paths(
 
     let obs_id = input.observation_id.clone();
     let win = Arc::clone(window);
-    window.observe(&input.observation_id, async move {
-        while let Some(event) = obs.next().await {
-            match event {
-                Observed::Snapshot(_) | Observed::Invalidated => {
-                    push_doc_paths_reset(&win, &obs_id);
-                }
-                Observed::Delta(delta) => {
-                    push_doc_paths_changes(&win, &obs_id, delta);
+    let doc_id = input.doc_id;
+    let allowed = move |window: Arc<DesktopWindow>| {
+        let (ws, doc_id) = (ws.clone(), doc_id.clone());
+        async move {
+            window
+                .authorize_session(&ws, &doc_id, SessionAccess::Read)
+                .await
+        }
+    };
+    window.observe_while_allowed(
+        DesktopChannel::DocPaths,
+        &input.observation_id,
+        allowed,
+        async move {
+            while let Some(event) = obs.next().await {
+                match event {
+                    Observed::Snapshot(_) | Observed::Invalidated => {
+                        push_doc_paths_reset(&win, &obs_id);
+                    }
+                    Observed::Delta(delta) => {
+                        push_doc_paths_changes(&win, &obs_id, delta);
+                    }
                 }
             }
-        }
-    })?;
+        },
+    )?;
 
     Ok(Value::Null)
 }
@@ -887,9 +908,9 @@ async fn apply_doc_patch(
 
     let ws = WorkspaceId(input.workspace_id);
     window
-        .authorize_session_checked(&ws, &input.doc_id, SessionAccess::Write)
+        .authorize_session(&ws, &input.doc_id, SessionAccess::Write)
         .await?;
-    let Some(user_id) = window.current_user_id_checked().await else {
+    let Some(user_id) = window.current_user_id().await else {
         return Err(PortError::new(
             PortErrorKind::Forbidden,
             "native_meta_scope_denied",
@@ -942,7 +963,7 @@ async fn session_version(
 
     let ws = WorkspaceId(input.workspace_id);
     window
-        .authorize_session_checked(&ws, &input.doc_id, SessionAccess::Read)
+        .authorize_session(&ws, &input.doc_id, SessionAccess::Read)
         .await?;
     let ns = window.runtime().open_namespace(&ws).await?;
     let handle = doc_handle_for(&ns, &input.doc_id);
@@ -1277,5 +1298,96 @@ mod tests {
                 .map(String::as_str),
             Some("v1")
         );
+    }
+
+    /// Domain assumption: the local Agent acts on what the user does in a window, so every window
+    /// edit is announced to it.
+    #[tokio::test]
+    async fn an_edit_from_a_window_is_announced_to_the_local_agent() {
+        let harness = TestHarness::new().await;
+        let window = harness.window_with_access(Arc::new(TestAccess::allowing(
+            "user-1",
+            HashSet::new(),
+            true,
+        )));
+        let mut edits = window.runtime().local_edits();
+        let doc = LoroDoc::new();
+        doc.get_map("definition")
+            .insert("title", "nightly")
+            .expect("insert");
+        doc.commit();
+
+        window
+            .execute(
+                "commitDoc",
+                json!({
+                    "workspaceId": harness.ws_id(),
+                    "docId": "schedule-1",
+                    "updates": [encode_bytes(
+                        &doc.export(loro::ExportMode::Snapshot).expect("export"),
+                    )],
+                }),
+            )
+            .await
+            .expect("commitDoc");
+
+        assert_eq!(
+            edits.try_recv().expect("announced"),
+            (
+                WorkspaceId(harness.ws_id().to_owned()),
+                DataPlaneRoom::Doc {
+                    doc_id: "schedule-1".to_owned()
+                }
+            )
+        );
+    }
+
+    /// Domain assumption: a Session that is no longer shared disappears from an open page.
+    #[tokio::test]
+    async fn losing_access_ends_an_open_session_observation() {
+        let harness = TestHarness::new().await;
+        let access = Arc::new(TestAccess::allowing(
+            "user-1",
+            HashSet::from(["s1".to_owned()]),
+            true,
+        ));
+        let window = harness.window_with_access(Arc::clone(&access));
+        let obs_id = "11111111-1111-4111-8111-111111111111";
+        let shown = Arc::new(tokio::sync::Notify::new());
+        let still_running = Arc::downgrade(&shown);
+        let target = WorkspaceId(harness.ws_id().to_owned());
+        window
+            .observe_while_allowed(
+                DesktopChannel::DocPaths,
+                obs_id,
+                move |window| {
+                    let ws = target.clone();
+                    async move {
+                        window
+                            .authorize_session(&ws, "session-s1", SessionAccess::Read)
+                            .await
+                    }
+                },
+                async move { shown.notified().await },
+            )
+            .expect("observe");
+
+        let ws = WorkspaceId(harness.ws_id().to_owned());
+        window.access.invalidate_workspace(&ws);
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(harness.take_events().is_empty(), "still shared");
+        assert!(still_running.upgrade().is_some());
+
+        access.revoke_read_on_recheck("s1");
+        window.access.invalidate_workspace(&ws);
+        while still_running.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+        let events = harness.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload["observationId"], obs_id);
+        assert_eq!(events[0].payload["event"]["kind"], "reset");
     }
 }

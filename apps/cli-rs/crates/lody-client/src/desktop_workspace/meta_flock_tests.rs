@@ -1,5 +1,6 @@
 //! Tests for `desktop_workspace::meta` and `desktop_workspace::flock`.
 
+use super::test_support::TestAccess;
 use super::{
     DesktopChannel, DesktopEvent, DesktopEventSink, DesktopWindow, encode_bytes, flock, meta,
 };
@@ -28,7 +29,7 @@ use loro_repo_client::loro_repo_types::{
 use loro_repo_client::{ClientOptions, FramedStreamTransport, RepoClient};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -489,6 +490,15 @@ impl TestHarness {
         )
     }
 
+    /// A window whose account may neither read a Session nor write the workspace.
+    fn window_without_access(&self) -> Arc<DesktopWindow> {
+        Arc::new(DesktopWindow::with_test_access(
+            Arc::clone(&self.runtime),
+            Arc::new(|_| {}),
+            Arc::new(TestAccess::allowing("user-1", HashSet::new(), false)),
+        ))
+    }
+
     fn push_gap(&self, room: &RoomKey) {
         let msgs = self.engine.lock().push_gap(room);
         for msg in msgs {
@@ -809,12 +819,10 @@ async fn meta_available_owns_today_pages_and_roost_supported() {
             .unwrap(),
         json!(true)
     );
-    assert_eq!(
-        win.execute("available", json!({ "workspaceId": "ws-other" }))
-            .await
-            .unwrap(),
-        json!(false)
-    );
+    // A workspace that cannot be opened is an error, so the page never falls back to its own copy.
+    win.execute("available", json!({ "workspaceId": "ws-other" }))
+        .await
+        .expect_err("unverified workspace");
     assert_eq!(
         win.execute("ownsTodayPages", json!({ "workspaceId": "ws-meta-caps" }))
             .await
@@ -887,8 +895,8 @@ async fn meta_two_windows_share_projection_commit_delivers_and_release_stops_eve
         meta_subs_after_a
     );
 
-    // Access check: execute("commit") enforces authorize_workspace_write (currently denied by stub).
-    let denied = win_a
+    let denied = h
+        .window_without_access()
         .execute(
             "commit",
             json!({
@@ -1157,8 +1165,9 @@ async fn flock_two_windows_commit_observe_release_and_wire_shape() {
     let decoded: Value = serde_json::from_slice(&BASE64.decode(file_b64).unwrap()).unwrap();
     assert_eq!(decoded["version"], json!(0));
 
-    // Shared flock commit via execute enforces authorize_workspace_write.
-    let denied = win_b
+    // A shared Flock needs the workspace write role.
+    let denied = h
+        .window_without_access()
         .execute(
             "commitFlockDoc",
             json!({
@@ -1325,8 +1334,9 @@ async fn file_index_access_observe_changes_and_release() {
     assert_eq!(bad.kind, PortErrorKind::Forbidden);
     assert_eq!(bad.message, "native_meta_scope_denied");
 
-    // File index room checks authorize_session(..., Read) (currently denied by stub).
-    let denied = win
+    // A file index is as readable as its Session.
+    let denied = h
+        .window_without_access()
         .execute(
             "observeFileIndex",
             json!({
@@ -1505,7 +1515,9 @@ fn room_id_classifiers_match_typescript_contract() {
         "shortcut-local:ws1:u%201"
     ));
     assert!(super::docs::is_native_shortcut_doc_id("ws1:shortcut:abc"));
-    assert!(super::docs::is_native_shortcut_doc_id("shortcut-working:abc"));
+    assert!(super::docs::is_native_shortcut_doc_id(
+        "shortcut-working:abc"
+    ));
     assert!(!super::docs::is_native_shortcut_doc_id("ws1:shortcut:"));
     assert_eq!(
         flock::file_index_session_doc_id("ws1", "ws1:fi:s1"),
@@ -1517,6 +1529,8 @@ fn room_id_classifiers_match_typescript_contract() {
     );
     assert_eq!(flock::file_index_session_doc_id("ws1", "ws2:fi:s1"), None);
     assert!(super::docs::is_native_session_doc_id("session-123"));
-    assert!(!super::docs::is_native_session_doc_id("session-comment-123"));
+    assert!(!super::docs::is_native_session_doc_id(
+        "session-comment-123"
+    ));
     assert!(!super::docs::is_native_session_doc_id("session-"));
 }

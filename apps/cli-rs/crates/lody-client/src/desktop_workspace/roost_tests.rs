@@ -691,7 +691,7 @@ fn make_window(
                 list.push(ev);
                 list.len()
             };
-            let _ = tx.send_replace(len);
+            tx.send_replace(len);
         }),
     ));
     (win, events, rx)
@@ -1190,7 +1190,19 @@ async fn denied_session_cannot_be_read_or_observed() {
     let sid = "s-deny";
     let (runtime, _store, _owner_hex, srv) =
         setup_runtime(&ws, WorkspaceSecurityMode::Plaintext).await;
-    let (win, events, _) = make_window(&runtime);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&events);
+    let win = Arc::new(DesktopWindow::with_test_access(
+        Arc::clone(&runtime),
+        Arc::new(move |ev| sink.lock().push(ev)),
+        Arc::new(
+            crate::desktop_workspace::test_support::TestAccess::allowing(
+                "user-1",
+                std::collections::HashSet::new(),
+                true,
+            ),
+        ),
+    ));
 
     let read_err = win
         .execute(

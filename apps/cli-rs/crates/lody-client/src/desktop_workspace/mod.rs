@@ -8,18 +8,17 @@
 //! `action` is the method name without the `nativeWorkspaceMeta.` prefix. Payloads, replies and
 //! events keep the TypeScript shapes; bytes travel as `{ "$bytes": "<base64>" }`.
 
-// The method modules are still stubs. Remove this with the last one.
-#![allow(dead_code)]
-
 mod access;
 mod docs;
 mod flock;
 mod meta;
 #[cfg(test)]
+#[path = "meta_flock_tests.rs"]
 mod meta_flock_tests;
 mod roost;
 mod search;
 #[cfg(test)]
+#[path = "test_support.rs"]
 mod test_support;
 mod visibility;
 
@@ -62,6 +61,16 @@ impl DesktopChannel {
             Self::FileIndex => "fileIndex",
             Self::Roost => "roost",
         }
+    }
+
+    /// The event that makes the page drop what it shows and open the observation again.
+    fn access_lost(self) -> Map<String, Value> {
+        let (field, value) = match self {
+            Self::Roost => ("invalidated", json!(true)),
+            Self::DocPaths => ("event", json!({ "kind": "reset" })),
+            _ => ("event", json!({ "kind": "invalidated" })),
+        };
+        Map::from_iter([(field.to_owned(), value)])
     }
 }
 
@@ -186,6 +195,45 @@ impl DesktopWindow {
         Ok(())
     }
 
+    /// Like [`Self::observe`], but checks `allowed` again whenever workspace access changes.
+    /// Once access is refused, the page is told to reopen and the observation ends.
+    fn observe_while_allowed<F, A, Allowed>(
+        self: &Arc<Self>,
+        channel: DesktopChannel,
+        observation_id: &str,
+        allowed: A,
+        task: F,
+    ) -> PortResult<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+        A: Fn(Arc<Self>) -> Allowed + Send + 'static,
+        Allowed: Future<Output = PortResult<()>> + Send,
+    {
+        let window = Arc::clone(self);
+        let id = observation_id.to_owned();
+        let mut changes = self.subscribe_access_changes();
+        self.observe(observation_id, async move {
+            tokio::pin!(task);
+            loop {
+                tokio::select! {
+                    () = &mut task => return,
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let refused = allowed(Arc::clone(&window))
+                            .await
+                            .is_err_and(|err| err.kind == PortErrorKind::Forbidden);
+                        if refused {
+                            window.push(channel, &id, channel.access_lost());
+                            return;
+                        }
+                    }
+                }
+            }
+        })
+    }
+
     fn release(&self, observation_id: &str) {
         if let Some(token) = self.observations.lock().remove(observation_id) {
             token.cancel();
@@ -213,10 +261,10 @@ impl DesktopWindow {
         self.closed.clone()
     }
 
-    /// Fails unless this workspace is attached. The payload's id is routing input only;
-    /// attachment and [`access`] decide what the signed-in account may use.
+    /// Fails unless `available` opened this workspace. The payload's id is routing input only;
+    /// this check and [`access`] decide what the signed-in account may use.
     fn require_attached(&self, workspace_id: &WorkspaceId) -> PortResult<()> {
-        if self.runtime.is_workspace_attached(workspace_id) {
+        if self.runtime.is_workspace_connected(workspace_id) {
             return Ok(());
         }
         Err(PortError::new(
@@ -225,45 +273,7 @@ impl DesktopWindow {
         ))
     }
 
-    async fn authorize_session_checked(
-        &self,
-        workspace_id: &WorkspaceId,
-        doc_id: &str,
-        access: access::SessionAccess,
-    ) -> PortResult<()> {
-        #[cfg(test)]
-        if let Some(hook) = &self.test_access {
-            self.require_attached(workspace_id)?;
-            return hook.authorize_session(doc_id, access);
-        }
-        self.authorize_session(workspace_id, doc_id, access).await
-    }
-
-    async fn readable_session_ids_checked(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> PortResult<std::collections::HashSet<String>> {
-        #[cfg(test)]
-        if let Some(hook) = &self.test_access {
-            self.require_attached(workspace_id)?;
-            return Ok(hook.readable_session_ids());
-        }
-        self.readable_session_ids(workspace_id).await
-    }
-
-    async fn authorize_workspace_write_checked(
-        &self,
-        workspace_id: &WorkspaceId,
-    ) -> PortResult<()> {
-        #[cfg(test)]
-        if let Some(hook) = &self.test_access {
-            self.require_attached(workspace_id)?;
-            return hook.authorize_workspace_write();
-        }
-        self.authorize_workspace_write(workspace_id).await
-    }
-
-    async fn current_user_id_checked(&self) -> Option<String> {
+    async fn current_user_id(&self) -> Option<String> {
         #[cfg(test)]
         if let Some(hook) = &self.test_access {
             return hook.user_id();

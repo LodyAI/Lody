@@ -330,8 +330,7 @@ async fn commit_flock_inner(
 ) -> PortResult<()> {
     let ns = runtime.open_namespace(ws).await?;
     // Ensure the Flock room is declared with the workspace's encryption policy.
-    let _ = ns
-        .flock(flock_doc_id)
+    ns.flock(flock_doc_id)
         .read_many(
             Vec::new(),
             FlockReadBudget {
@@ -397,12 +396,20 @@ async fn observe_file_index(window: &Arc<DesktopWindow>, payload: Value) -> Port
         .authorize_session(&ws, &session_doc_id, SessionAccess::Read)
         .await?;
 
-    observe_file_index_inner(window, &ws, &input.flock_doc_id, &input.observation_id).await
+    observe_file_index_inner(
+        window,
+        &ws,
+        &session_doc_id,
+        &input.flock_doc_id,
+        &input.observation_id,
+    )
+    .await
 }
 
 async fn observe_file_index_inner(
     window: &Arc<DesktopWindow>,
     ws: &WorkspaceId,
+    session_doc_id: &str,
     flock_doc_id: &str,
     observation_id: &str,
 ) -> PortResult<Value> {
@@ -413,76 +420,90 @@ async fn observe_file_index_inner(
     let window_for_task = Arc::clone(window);
     let obs_id = observation_id.to_owned();
 
-    window.observe(observation_id, async move {
-        let mut ready_tx = Some(ready_tx);
-        let mut obs = flock.observe_state(Vec::new());
-        if let Err(err) = obs.ready().await {
+    let target = (ws.clone(), session_doc_id.to_owned());
+    let allowed = move |window: Arc<DesktopWindow>| {
+        let (ws, doc_id) = target.clone();
+        async move {
+            window
+                .authorize_session(&ws, &doc_id, SessionAccess::Read)
+                .await
+        }
+    };
+    window.observe_while_allowed(
+        DesktopChannel::FileIndex,
+        observation_id,
+        allowed,
+        async move {
+            let mut ready_tx = Some(ready_tx);
+            let mut obs = flock.observe_state(Vec::new());
+            if let Err(err) = obs.ready().await {
+                if let Some(tx) = ready_tx.take() {
+                    drop(tx.send(Err(map_client_err(err))));
+                }
+                return;
+            }
+
+            let mut delivered_first = false;
+
+            while let Some(event) = obs.next().await {
+                match event {
+                    Observed::Snapshot(snap) => match encode_live_entries(&snap.entries) {
+                        Ok(entries) => {
+                            let mut map = Map::new();
+                            map.insert(
+                                "event".to_owned(),
+                                json!({
+                                    "kind": "snapshot",
+                                    "entries": entries,
+                                }),
+                            );
+                            window_for_task.push(DesktopChannel::FileIndex, &obs_id, map);
+                            delivered_first = true;
+                            if let Some(tx) = ready_tx.take() {
+                                drop(tx.send(Ok(())));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(tx) = ready_tx.take() {
+                                drop(tx.send(Err(err)));
+                                return;
+                            }
+                        }
+                    },
+                    Observed::Delta(delta) => {
+                        if !delivered_first {
+                            continue;
+                        }
+                        if let Ok(entries) = encode_state_entries(&delta.entries) {
+                            let mut map = Map::new();
+                            map.insert(
+                                "event".to_owned(),
+                                json!({
+                                    "kind": "changes",
+                                    "entries": entries,
+                                }),
+                            );
+                            window_for_task.push(DesktopChannel::FileIndex, &obs_id, map);
+                        }
+                    }
+                    Observed::Invalidated => {
+                        if delivered_first {
+                            let mut map = Map::new();
+                            map.insert("event".to_owned(), json!({ "kind": "invalidated" }));
+                            window_for_task.push(DesktopChannel::FileIndex, &obs_id, map);
+                        }
+                    }
+                }
+            }
+
             if let Some(tx) = ready_tx.take() {
-                drop(tx.send(Err(map_client_err(err))));
+                drop(tx.send(Err(PortError::new(
+                    PortErrorKind::Unavailable,
+                    "file index observation closed before snapshot",
+                ))));
             }
-            return;
-        }
-
-        let mut delivered_first = false;
-
-        while let Some(event) = obs.next().await {
-            match event {
-                Observed::Snapshot(snap) => match encode_live_entries(&snap.entries) {
-                    Ok(entries) => {
-                        let mut map = Map::new();
-                        map.insert(
-                            "event".to_owned(),
-                            json!({
-                                "kind": "snapshot",
-                                "entries": entries,
-                            }),
-                        );
-                        window_for_task.push(DesktopChannel::FileIndex, &obs_id, map);
-                        delivered_first = true;
-                        if let Some(tx) = ready_tx.take() {
-                            drop(tx.send(Ok(())));
-                        }
-                    }
-                    Err(err) => {
-                        if let Some(tx) = ready_tx.take() {
-                            drop(tx.send(Err(err)));
-                            return;
-                        }
-                    }
-                },
-                Observed::Delta(delta) => {
-                    if !delivered_first {
-                        continue;
-                    }
-                    if let Ok(entries) = encode_state_entries(&delta.entries) {
-                        let mut map = Map::new();
-                        map.insert(
-                            "event".to_owned(),
-                            json!({
-                                "kind": "changes",
-                                "entries": entries,
-                            }),
-                        );
-                        window_for_task.push(DesktopChannel::FileIndex, &obs_id, map);
-                    }
-                }
-                Observed::Invalidated => {
-                    if delivered_first {
-                        let mut map = Map::new();
-                        map.insert("event".to_owned(), json!({ "kind": "invalidated" }));
-                        window_for_task.push(DesktopChannel::FileIndex, &obs_id, map);
-                    }
-                }
-            }
-        }
-
-        if let Some(tx) = ready_tx.take() {
-            drop(tx.send(Err(PortError::new(
-                PortErrorKind::Unavailable,
-                "file index observation closed before snapshot",
-            ))));
-        }
-    })?;
+        },
+    )?;
 
     match ready_rx.await {
         Ok(Ok(())) => Ok(Value::Null),
@@ -568,7 +589,13 @@ async fn wait_for_content_remote(window: &Arc<DesktopWindow>, payload: Value) ->
 
     let wait_loop = async {
         loop {
-            if is_remote_ready(&ns).await {
+            if window
+                .runtime()
+                .ensure_workspace_connected(&ws, None)
+                .await
+                .is_ok()
+                && is_remote_ready(&ns).await
+            {
                 return true;
             }
             tokio::time::sleep(REMOTE_WAIT_POLL_INTERVAL).await;
@@ -711,5 +738,6 @@ pub(super) async fn observe_file_index_for_test(
     flock_doc_id: &str,
     observation_id: &str,
 ) -> PortResult<Value> {
-    observe_file_index_inner(window, ws, flock_doc_id, observation_id).await
+    let session_doc_id = file_index_session_doc_id(&ws.0, flock_doc_id).expect("file index room");
+    observe_file_index_inner(window, ws, &session_doc_id, flock_doc_id, observation_id).await
 }

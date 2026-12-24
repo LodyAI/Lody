@@ -136,7 +136,6 @@ pub(crate) struct SessionVisibilityOptions<'a> {
     pub(crate) machine_visibility_loading: bool,
     pub(crate) local_project_visibility_loading: bool,
     pub(crate) current_user_id: Option<&'a str>,
-    pub(crate) workspace_history_readable: bool,
     pub(crate) read_shared_sessions: Option<&'a HashMap<String, SessionReadGrants>>,
     pub(crate) sessions_by_id: Option<&'a HashMap<String, SessionMachineRecord>>,
     pub(crate) owned_machine_ids: Option<&'a HashSet<String>>,
@@ -523,36 +522,6 @@ pub(crate) fn resolve_session_visibility_state(
     } else {
         SessionVisibilityState::Hidden
     }
-}
-
-pub(crate) fn filter_sessions_by_visibility<'a>(
-    sessions: &'a [SessionMachineRecord],
-    visible_machine_ids: &HashSet<String>,
-    visible_local_project_keys: &HashSet<String>,
-    options: &SessionVisibilityOptions<'_>,
-) -> Vec<&'a SessionMachineRecord> {
-    if sessions.is_empty() {
-        return Vec::new();
-    }
-    if !options.workspace_history_readable
-        && visible_machine_ids.is_empty()
-        && visible_local_project_keys.is_empty()
-        && non_empty(options.current_user_id).is_none()
-        && options.read_shared_sessions.is_none_or(HashMap::is_empty)
-    {
-        return Vec::new();
-    }
-    sessions
-        .iter()
-        .filter(|session| {
-            resolve_session_visibility_state(
-                session,
-                visible_machine_ids,
-                visible_local_project_keys,
-                options,
-            ) == SessionVisibilityState::Visible
-        })
-        .collect()
 }
 
 /// Only a current, verified, permitted view shares its machine (`isUsableSharedMachineView`).

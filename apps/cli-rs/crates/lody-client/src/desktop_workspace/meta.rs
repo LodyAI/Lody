@@ -304,7 +304,7 @@ pub(super) async fn execute(
     payload: Value,
 ) -> PortResult<Value> {
     match action {
-        "available" => available(window, payload),
+        "available" => available(window, payload).await,
         "ownsTodayPages" => owns_today_pages(window, payload).await,
         "roostSupported" => roost_supported(window, payload).await,
         "open" => open(window, payload).await,
@@ -313,11 +313,17 @@ pub(super) async fn execute(
     }
 }
 
-fn available(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
+/// Opens the workspace on the shared engine. A failure is an error, never `false`: that would make
+/// the page fall back to its own copy.
+async fn available(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {
     let input: WorkspaceParams = params(payload)?;
     validate_id(&input.workspace_id, "workspaceId")?;
     let ws = WorkspaceId(input.workspace_id);
-    Ok(json!(window.runtime().is_workspace_attached(&ws)))
+    window
+        .runtime()
+        .ensure_workspace_connected(&ws, None)
+        .await?;
+    Ok(json!(true))
 }
 
 async fn owns_today_pages(window: &Arc<DesktopWindow>, payload: Value) -> PortResult<Value> {

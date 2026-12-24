@@ -497,7 +497,7 @@ async fn readable_legacy_session_ids(
     ns: &Namespace,
     ws: &WorkspaceId,
 ) -> PortResult<HashSet<String>> {
-    let mut allowed = window.readable_session_ids_checked(ws).await?;
+    let mut allowed = window.readable_session_ids(ws).await?;
     if allowed.is_empty() {
         return Ok(allowed);
     }
@@ -645,11 +645,11 @@ async fn search_conversations(
                 .text_index(CONVERSATION_SEARCH_INDEX_NAME)
                 .status()
                 .await
-                .ok();
+                .map_err(map_client_err)?;
             let res = WireSearchResult {
                 groups: Vec::new(),
                 next_cursor: None,
-                status: project_status(raw, true, total_readable),
+                status: project_status(Some(raw), true, total_readable),
                 cancelled: Some(true),
             };
             return serde_json::to_value(res).map_err(|err| {
@@ -664,7 +664,7 @@ async fn search_conversations(
     for group in candidates {
         let doc_id = format!("{SESSION_DOC_PREFIX}{}", group.session_id);
         if window
-            .authorize_session_checked(&ws, &doc_id, SessionAccess::Read)
+            .authorize_session(&ws, &doc_id, SessionAccess::Read)
             .await
             .is_ok()
         {
@@ -759,7 +759,7 @@ async fn set_conversation_search_enabled(
         }
         for ws_id in ws_ids {
             let ws = WorkspaceId(ws_id.clone());
-            if !window.runtime().is_workspace_attached(&ws) {
+            if !window.runtime().is_workspace_connected(&ws) {
                 continue;
             }
             if let Ok(ns) = window.runtime().open_namespace(&ws).await {

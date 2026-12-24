@@ -715,6 +715,11 @@ impl DesktopWindow {
         doc_id: &str,
         access: SessionAccess,
     ) -> PortResult<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            self.require_attached(workspace_id)?;
+            return hook.authorize_session(doc_id, access);
+        }
         self.require_attached(workspace_id)?;
         let Some(session_doc_id) = target_session_doc_id(doc_id) else {
             return Ok(());
@@ -853,69 +858,25 @@ impl DesktopWindow {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<HashSet<String>> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            self.require_attached(workspace_id)?;
+            return Ok(hook.readable_session_ids());
+        }
         self.require_attached(workspace_id)?;
         let (sessions_by_id, machines_in_meta) =
             scan_all_meta_sessions_and_machines(self.runtime.repo_client(), workspace_id).await?;
         let sessions: Vec<SessionMachineRecord> = sessions_by_id.values().cloned().collect();
-        self.filter_readable_sessions_with_meta(
-            workspace_id,
-            &sessions,
-            &sessions_by_id,
-            Some(&machines_in_meta),
-        )
-        .await
-    }
-
-    /// Filters a batch of Session records in one call, loading visibility facts and
-    /// per-machine sharing policies at most once per unique machine.
-    pub(super) async fn filter_readable_sessions(
-        &self,
-        workspace_id: &WorkspaceId,
-        sessions: &[SessionMachineRecord],
-    ) -> PortResult<HashSet<String>> {
-        self.require_attached(workspace_id)?;
-        if sessions.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let mut sessions_by_id = HashMap::with_capacity(sessions.len());
-        let mut missing_parents = HashSet::new();
-        for session in sessions {
-            if let Some(id) = session.id.as_deref().filter(|s| !s.is_empty()) {
-                sessions_by_id.insert(id.to_owned(), session.clone());
-            }
-        }
-        for session in sessions {
-            if let Some(parent_id) = session
-                .parent_session_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                && !sessions_by_id.contains_key(parent_id)
-            {
-                missing_parents.insert(parent_id.to_owned());
-            }
-        }
-        if !missing_parents.is_empty() {
-            let repo = self.runtime.repo_client();
-            for parent_id in missing_parents {
-                let doc_id = format!("{SESSION_DOC_PREFIX}{parent_id}");
-                if let Some(fields) = read_live_meta_doc(repo, workspace_id, &doc_id).await? {
-                    sessions_by_id.insert(
-                        parent_id.clone(),
-                        SessionMachineRecord::from_meta_fields(parent_id, &fields),
-                    );
-                }
-            }
-        }
-        self.filter_readable_sessions_with_meta(workspace_id, sessions, &sessions_by_id, None)
+        self.filter_readable_sessions(workspace_id, &sessions, &sessions_by_id, &machines_in_meta)
             .await
     }
 
-    async fn filter_readable_sessions_with_meta(
+    async fn filter_readable_sessions(
         &self,
         workspace_id: &WorkspaceId,
         sessions: &[SessionMachineRecord],
         sessions_by_id: &HashMap<String, SessionMachineRecord>,
-        known_machines_in_meta: Option<&HashSet<String>>,
+        machines_in_meta: &HashSet<String>,
     ) -> PortResult<HashSet<String>> {
         if sessions.is_empty() {
             return Ok(HashSet::new());
@@ -962,25 +923,6 @@ impl DesktopWindow {
                         machine_ids.insert(mid.to_owned());
                     }
                 }
-                let owned_machines_in_meta;
-                let machines_in_meta = match known_machines_in_meta {
-                    Some(set) => set,
-                    None => {
-                        let mut found = HashSet::new();
-                        let repo = self.runtime.repo_client();
-                        for mid in &machine_ids {
-                            let doc_id = format!("{MACHINE_DOC_PREFIX}{mid}");
-                            if read_live_meta_doc(repo, workspace_id, &doc_id)
-                                .await?
-                                .is_some()
-                            {
-                                found.insert(mid.clone());
-                            }
-                        }
-                        owned_machines_in_meta = found;
-                        &owned_machines_in_meta
-                    }
-                };
                 let vis = self
                     .resolve_encrypted_visibility(
                         workspace_id,
@@ -1026,6 +968,11 @@ impl DesktopWindow {
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.test_access {
+            self.require_attached(workspace_id)?;
+            return hook.authorize_workspace_write();
+        }
         self.require_attached(workspace_id)?;
         let mode = match self.resolve_workspace_access_mode(workspace_id).await {
             Ok(mode) => mode,
