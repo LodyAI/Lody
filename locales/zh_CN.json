@@ -7080,6 +7080,7 @@
   "billing.invoiceRemaining": "待付",
   "billing.invoiceCancelConfirm": "现有席位和订阅不受影响。",
   "billing.invoiceCancelError": "取消失败，付款状态可能已变化。",
+  "billing.invoiceCanceledWithRemaining": "订阅续费已取消，但历史周期的席位费用（{{amount}}）仍需支付。",
   "billing.invoicePay": "前往付款",
   "billing.invoiceReceipt": "在 Stripe 查看",
   "billing.invoiceCancel": "取消订单",

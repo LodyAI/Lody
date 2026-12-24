@@ -6791,6 +6791,7 @@
   "billing.invoiceRemaining": "결제할 금액",
   "billing.invoiceCancelConfirm": "기존 시트와 구독은 그대로 유지됩니다.",
   "billing.invoiceCancelError": "취소하지 못했습니다. 결제 상태가 변경되었을 수 있습니다.",
+  "billing.invoiceCanceledWithRemaining": "구독 갱신이 취소되었지만 이전 기간의 시트 요금({{amount}})은 결제가 필요합니다.",
   "billing.invoicePay": "청구서 결제",
   "billing.invoiceReceipt": "Stripe에서 보기",
   "billing.invoiceCancel": "주문 취소",

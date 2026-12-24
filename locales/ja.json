@@ -6791,6 +6791,7 @@
   "billing.invoiceRemaining": "未払い額",
   "billing.invoiceCancelConfirm": "既存のシートとサブスクリプションはそのまま維持されます。",
   "billing.invoiceCancelError": "キャンセルできませんでした。支払いステータスが変更された可能性があります。",
+  "billing.invoiceCanceledWithRemaining": "サブスクリプションの更新はキャンセルされましたが、前期間のシート料金（{{amount}}）のお支払いが必要です。",
   "billing.invoicePay": "請求書を支払う",
   "billing.invoiceReceipt": "Stripe で表示",
   "billing.invoiceCancel": "注文をキャンセル",

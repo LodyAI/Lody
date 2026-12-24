@@ -6792,6 +6792,7 @@
   "billing.invoiceRemaining": "Montant dû",
   "billing.invoiceCancelConfirm": "Vos sièges actuels et votre abonnement restent inchangés.",
   "billing.invoiceCancelError": "Impossible d’annuler. Le statut du paiement a peut-être changé.",
+  "billing.invoiceCanceledWithRemaining": "Renouvellement de l’abonnement annulé. Le solde de sièges de la période précédente ({{amount}}) reste dû.",
   "billing.invoicePay": "Payer la facture",
   "billing.invoiceReceipt": "Voir dans Stripe",
   "billing.invoiceCancel": "Annuler la commande",

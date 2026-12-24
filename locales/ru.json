@@ -6798,6 +6798,7 @@
   "billing.invoiceRemaining": "К оплате",
   "billing.invoiceCancelConfirm": "Ваши текущие места и подписка останутся без изменений.",
   "billing.invoiceCancelError": "Не удалось отменить. Возможно, статус оплаты изменился.",
+  "billing.invoiceCanceledWithRemaining": "Продление подписки отменено. Остаток за места за прошлый период ({{amount}}) по-прежнему подлежит оплате.",
   "billing.invoicePay": "Оплатить счёт",
   "billing.invoiceReceipt": "Открыть в Stripe",
   "billing.invoiceCancel": "Отменить заказ",

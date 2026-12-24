@@ -78,16 +78,28 @@ export function BillingIntervalDialog({
     isPendingSwitch && result?.pendingInvoiceId
       ? outstanding.find((invoice) => invoice.id === result.pendingInvoiceId)
       : undefined;
+  // Never fall back to an unrelated open invoice when pendingInvoiceId is known
+  // but absent from `outstandingInvoices`; only trust exact ID match (or
+  // direct payment fields when `outstandingInvoices` was not supplied).
+  const hasUnmatchedPendingId =
+    isPendingSwitch &&
+    Boolean(result?.pendingInvoiceId) &&
+    outstanding.length > 0 &&
+    !pendingInvoiceMatch;
   const pendingAmountRemaining = isPendingSwitch
-    ? (pendingInvoiceMatch?.amountRemaining ??
-      (outstanding.length <= 1 ? payment?.amountRemaining : undefined))
+    ? hasUnmatchedPendingId
+      ? undefined
+      : (pendingInvoiceMatch?.amountRemaining ?? payment?.amountRemaining)
     : payment?.amountRemaining;
   const pendingCurrency = isPendingSwitch
-    ? (pendingInvoiceMatch?.currency ?? payment?.currency)
+    ? hasUnmatchedPendingId
+      ? undefined
+      : (pendingInvoiceMatch?.currency ?? payment?.currency)
     : payment?.currency;
   const paymentUrl = isPendingSwitch
-    ? (pendingInvoiceMatch?.invoiceUrl ??
-      (outstanding.length <= 1 ? (payment?.invoiceUrl ?? outstanding[0]?.invoiceUrl) : null))
+    ? hasUnmatchedPendingId
+      ? null
+      : (pendingInvoiceMatch?.invoiceUrl ?? payment?.invoiceUrl ?? null)
     : (payment?.invoiceUrl ?? outstanding.find((invoice) => invoice.invoiceUrl)?.invoiceUrl);
   const terminalError =
     errorCode === 'managed_subscription_interval' || errorCode === 'no_active_subscription';

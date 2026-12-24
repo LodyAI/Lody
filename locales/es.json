@@ -6792,6 +6792,7 @@
   "billing.invoiceRemaining": "Importe pendiente",
   "billing.invoiceCancelConfirm": "Tus puestos actuales y tu suscripción se mantienen sin cambios.",
   "billing.invoiceCancelError": "No se pudo cancelar. Es posible que el estado del pago haya cambiado.",
+  "billing.invoiceCanceledWithRemaining": "Renovación de suscripción cancelada. El saldo de puestos del período anterior ({{amount}}) sigue pendiente.",
   "billing.invoicePay": "Pagar factura",
   "billing.invoiceReceipt": "Ver en Stripe",
   "billing.invoiceCancel": "Cancelar pedido",

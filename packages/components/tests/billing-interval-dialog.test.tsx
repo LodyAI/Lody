@@ -355,3 +355,38 @@ it('targets only pendingInvoiceId amount and link when multiple open invoices ex
     'https://invoice.stripe.com/i/switch-70'
   );
 });
+
+it('never falls back to an unrelated open invoice when pendingInvoiceId is missing from outstandingInvoices', async () => {
+  await act(async () =>
+    root.render(
+      createElement(BillingIntervalDialog, {
+        ...props,
+        interval: 'year',
+        onCancelSwitch: vi.fn(),
+        result: {
+          billingInterval: 'month',
+          effectiveAt: null,
+          pending: true,
+          pendingTargetInterval: 'year',
+          pendingInvoiceId: 'in_switch_missing',
+          payment: {
+            status: 'required',
+            amountRemaining: 2000,
+            currency: 'usd',
+            invoiceUrl: 'https://invoice.stripe.com/i/old-20',
+            outstandingInvoices: [
+              {
+                id: 'in_old_20',
+                amountRemaining: 2000,
+                currency: 'usd',
+                invoiceUrl: 'https://invoice.stripe.com/i/old-20',
+              },
+            ],
+          },
+        },
+      })
+    )
+  );
+  expect(document.body.textContent).not.toContain('$20.00');
+  expect(document.querySelector<HTMLAnchorElement>('a')).toBeNull();
+});

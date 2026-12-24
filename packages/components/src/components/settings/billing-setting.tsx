@@ -46,6 +46,7 @@ import {
 import {
   BillingSettingsView,
   formatDate,
+  formatInvoiceAmount,
   formatUsd,
   type BillingOverviewData,
   type BillingInterval,
@@ -708,8 +709,7 @@ function CloudBillingSettings() {
       const status = await getPaymentStatus({ workspaceId });
       setIntervalResult(status);
       const outstanding = status.payment?.outstandingInvoices ?? [];
-      const targetInvoiceId =
-        (status.pending ? status.pendingInvoiceId : undefined) ?? outstanding[0]?.id;
+      const targetInvoiceId = status.pending ? status.pendingInvoiceId : outstanding[0]?.id;
       if (targetInvoiceId) {
         const detail = await getOutstandingInvoice({ workspaceId, invoiceId: targetInvoiceId });
         setSelectedInvoice({ scope: overviewScope, invoice: detail.invoice });
@@ -1156,12 +1156,19 @@ function ManagedBillingInvoiceDetails({
     setCancelPending(true);
     setCancelError(false);
     try {
-      await cancelInvoice({
+      const result = await cancelInvoice({
         workspaceId,
         invoiceId: invoice.id,
         ...(confirmCancelSubscription ? { confirmCancelSubscription: true } : {}),
       });
       if (alive.current) {
+        if (result.remainingAmountCents && result.remainingAmountCents > 0) {
+          toast.info(
+            t('billing.invoiceCanceledWithRemaining', {
+              amount: formatInvoiceAmount(result.remainingAmountCents, invoice.currency),
+            })
+          );
+        }
         onCanceled();
         setReload((value) => value + 1);
       }

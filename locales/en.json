@@ -7081,6 +7081,7 @@
   "billing.invoiceRemaining": "Amount due",
   "billing.invoiceCancelConfirm": "Your existing seats and subscription stay as they are.",
   "billing.invoiceCancelError": "Couldn't cancel. The payment status may have changed.",
+  "billing.invoiceCanceledWithRemaining": "Subscription renewal canceled. Prior-period seat balance ({{amount}}) remains due.",
   "billing.invoicePay": "Pay invoice",
   "billing.invoiceReceipt": "View in Stripe",
   "billing.invoiceCancel": "Cancel order",
