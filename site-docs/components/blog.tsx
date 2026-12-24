@@ -13,6 +13,7 @@ type BlogCopy = {
   guides: string;
   allGuides: string;
   featured: string;
+  aiWritten: string;
   readTime: (minutes: number) => string;
   emptyTitle: string;
   emptyDescription: string;
@@ -31,6 +32,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: 'Guides',
     allGuides: 'All guides',
     featured: 'Featured',
+    aiWritten: 'AI-written',
     readTime: (minutes: number) => `${minutes} min read`,
     emptyTitle: 'No posts yet',
     emptyDescription: "We're still writing. Check back soon.",
@@ -47,6 +49,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: '使用指南',
     allGuides: '全部指南',
     featured: '精选',
+    aiWritten: 'AI 撰写',
     readTime: (minutes: number) => `${minutes} 分钟阅读`,
     emptyTitle: '暂无文章',
     emptyDescription: '我们还在准备内容，稍后再来看看。',
@@ -63,6 +66,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: '使用指南',
     allGuides: '所有指南',
     featured: '精選',
+    aiWritten: 'AI 撰寫',
     readTime: (minutes: number) => `閱讀約 ${minutes} 分鐘`,
     emptyTitle: '尚無文章',
     emptyDescription: '我們正在撰寫內容，歡迎稍後再來看看。',
@@ -79,6 +83,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: 'ガイド',
     allGuides: 'ガイド一覧へ戻る',
     featured: 'おすすめ',
+    aiWritten: 'AI 作成',
     readTime: (minutes: number) => `読了目安 ${minutes} 分`,
     emptyTitle: '記事はまだありません',
     emptyDescription: '現在執筆中です。また後日お越しください。',
@@ -95,6 +100,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: '가이드',
     allGuides: '전체 가이드',
     featured: '추천',
+    aiWritten: 'AI 작성',
     readTime: (minutes: number) => `${minutes}분 소요`,
     emptyTitle: '아직 게시물이 없습니다',
     emptyDescription: '콘텐츠를 준비 중입니다. 곧 다시 방문해 주세요.',
@@ -111,6 +117,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: 'Guías',
     allGuides: 'Todas las guías',
     featured: 'Destacado',
+    aiWritten: 'Escrito por IA',
     readTime: (minutes: number) => `${minutes} min de lectura`,
     emptyTitle: 'Aún no hay publicaciones',
     emptyDescription: 'Todavía estamos escribiendo. Vuelve pronto.',
@@ -127,6 +134,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: 'Guides',
     allGuides: 'Tous les guides',
     featured: 'À la une',
+    aiWritten: 'Rédigé par IA',
     readTime: (minutes: number) => `${minutes} min de lecture`,
     emptyTitle: 'Aucun article pour le moment',
     emptyDescription: 'Nous sommes encore en train de rédiger. Revenez bientôt.',
@@ -143,6 +151,7 @@ export const blogCopy: Record<SiteLocale, BlogCopy> = {
     guides: 'Руководства',
     allGuides: 'Все руководства',
     featured: 'В центре внимания',
+    aiWritten: 'Написано ИИ',
     readTime: (minutes: number) => `${minutes} мин чтения`,
     emptyTitle: 'Публикаций пока нет',
     emptyDescription: 'Мы ещё готовим материалы. Загляните чуть позже.',
@@ -311,8 +320,8 @@ function AdjacentLink({
   );
 }
 
-function writingCredit(entry: BlogEntry) {
-  return entry.aiWritten ? <span key="credit">AI-written</span> : null;
+function writingCredit(entry: BlogEntry, locale: BlogLocale) {
+  return entry.aiWritten ? <span key="credit">{blogCopy[locale].aiWritten}</span> : null;
 }
 
 function BlogList({
@@ -335,7 +344,7 @@ function BlogList({
                   guides ? null : tagItem(entry),
                   dateItem(entry, locale),
                   readTimeItem(entry, locale),
-                  writingCredit(entry) ?? (guides ? authorItem(entry, false) : null),
+                  writingCredit(entry, locale) ?? (guides ? authorItem(entry, false) : null),
                 ]}
               />
               <h2 className="blog-row__title">{entry.title}</h2>
@@ -466,7 +475,7 @@ export function BlogPostPage({
                 guide ? null : tagItem(entry),
                 dateItem(entry, locale),
                 readTimeItem(entry, locale),
-                writingCredit(entry) ?? authorItem(entry),
+                writingCredit(entry, locale) ?? authorItem(entry),
               ]}
             />
             <h1 className="blog-article-title">{entry.title}</h1>

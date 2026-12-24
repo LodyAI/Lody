@@ -1,80 +1,125 @@
 ---
 title: Agent 工作階段控制
-description: Lody 內建跨工作階段 MCP 編排工具參考：訊息投遞模式（queue / steer / interrupt）、父子層級與 standalone、settle 以及 16 跳委派深度上限。
+description: Lody 23 個公開內建 MCP 工具的完整參考：訊息投遞模式（queue / steer / interrupt）、父子層級與 standalone、人工確認規則及 16 跳委派上限。
 ---
 
 # Agent 工作階段控制
 
-每個在 Lody 中執行的 Agent 都會自動獲得一組 **Lody 內建 MCP 工具**，用於建立、查詢、引導其他 Lody 工作階段並彙整它們的執行結果。
+在一般工作階段中，Agent 可以使用**內建 Lody MCP 工具**，用於編排工作階段、讀取工作區脈絡、提議角色與排程、執行背景自動化、編輯 Today 筆記、上傳對話附件及管理預覽。
 
 <Callout type="info" title="我應該看哪一頁？">
 
-- 自己同時開多個並行任務 → [推薦工作流程](/zh-hant/docs/workflow)
-- 多 Agent 協作實戰（協調者、`@工作階段` 引用、跨機器角色配合） → [多 Agent 協作](/zh-hant/docs/agent-collaboration)
-- 把進行中的工作階段直接交給人類同事接管 → [工作階段交接](/zh-hant/docs/session-handoff)
-- Lody 內建跨工作階段 MCP 控制面參考（工具清單、投遞模式、父子層級與上限） → **本頁**
+- 自己手動並行開啟多個獨立工作階段 → [推薦工作流程](/zh-hant/docs/workflow)
+- 多 Agent 協作實戰（主控工作階段 + `@session` 提及 + 跨機器角色）→ [多 Agent 協作](/zh-hant/docs/agent-collaboration)
+- 將進行中的工作階段交給人類同事 → [工作階段交接](/zh-hant/docs/session-handoff)
+- Lody 內建 MCP 工具、投遞模式、層級與限制的完整參考 → **本頁**
 
 </Callout>
 
-<Callout type="idea" title="這些 MCP 工具由 Agent 呼叫，無需人工手敲">
-你不需要在輸入框裡輸入 `lody_session_create` 或 `lody_session_chat`。只要用自然語言說明如何拆分任務（以及偏好的 Agent 角色、模型或推理檔位），協調 Agent 就會自動呼叫下方工具完成編排。
+<Callout type="idea" title="MCP 工具由 Agent 呼叫，無需手動輸入">
+  你不需要在輸入框中輸入 `lody_session_create` 或 `lody_session_chat`。用自然語言說明分工即可，協調
+  Agent 會替你呼叫以下工具。
 </Callout>
 
-## 內建跨工作階段控制 MCP 工具
+## 內建 MCP 工具（23 個公開工具）
 
-| MCP 工具 | 用途 |
-| --- | --- |
-| `lody_session_create` | 在已授權的機器與專案上建立單個或批次子工作階段 / 獨立工作階段，支援指定 Agent 角色或明確模型、模式與設定項 |
-| `lody_session_create_options` | 建立工作階段前偵測目標機器與 Provider 可用的模式、模型和執行設定選項 |
-| `lody_session_chat` | 向既有工作階段傳送單條或批次訊息，支援 `queue`、`steer` 與 `interrupt` 三種投遞模式 |
-| `lody_session_history` | 讀取其他可存取工作階段的有界可見對話紀錄 |
-| `lody_session_list` | 依關鍵字、機器、Provider、角色、封存狀態或發起者篩選工作區工作階段 |
-| `lody_session_status_many` | 一次呼叫批次檢查多個工作階段的目前執行狀態 |
-| `lody_session_manage` | 管理工作階段中繼資料與關係：重新命名、封存、`set_parent`、`settle` 以及目前工作階段 PR 操作 |
-| `lody_session_queue` | 檢視或管理目標工作階段中等待處理的排隊訊息 |
-| `lody_session_cancel` | 取消目標工作階段中正在執行的輪次 |
-| `lody_operation` | 追蹤並等待批次跨工作階段操作與委派回執（也可在終端機用 [`lody operation list`](/zh-hant/docs/cli-automation#lody-operation) 檢視） |
+### 工作階段建立與訊息
 
-此外，Agent 還可透過唯讀工具 `lody_catalog`（查詢 `machines`、`projects`、`agent_configs`、`agent_roles`、`mcp_servers`）發現工作區資源，並透過 `lody_help` 按需檢視各工具的完整參數說明。
+| MCP 工具                      | 操作與用途                                                                                                                                                                              |
+| ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_session_create_options` | 建立工作階段前檢視目前工作階段/工作樹模式，以及可用的機器、專案、模式、模型與設定選項                                                                                                   |
+| `lody_session_create`         | 在已授權的機器/專案上建立單個或批次子工作階段、巢狀工作階段（`parentConversationId`）、共享目錄分頁（`useCurrentSessionAsParent: true`）或獨立即發即忘工作階段（`standalone: true`）    |
+| `lody_session_chat`           | 向現有工作階段傳送單則或批次訊息，支援 `queue`（預設）、`steer`、`interrupt` 投遞模式                                                                                                   |
+| `lody_session_queue`          | 在不取消目前輪次的前提下管理自己尚未開始的排隊輸入：`list`、`withdraw`、`replace`（盡力而為）                                                                                           |
+| `lody_session_cancel`         | 請求停止單個工作階段目前執行中的輪次；保留排隊輸入，不會取消其他工作階段或復原檔案修改                                                                                                  |
+| `lody_session_manage`         | `rename`、`archive`、`settle`（僅在使用者明確要求時）、`set_parent`（重新掛載或傳入 `null` 脫離為 standalone）、`share`（經使用者確認的靜態連結），以及僅限目前呼叫工作階段的 `pr_link`、`pr_unlink`、`pr_list` |
+
+### 檢查與非同步 Operation
+
+| MCP 工具                   | 操作與用途                                                                                                                                                                                                                                                                                |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_session_list`        | 依專案、Agent、建立者 `openedBy`、邏輯父工作階段 `parentConversation`、包含的分頁 `parent`、封存或執行狀態列出並篩選工作階段（預設 20 筆，最多 100 筆，`nextCursor` 分頁）                                                                                                                |
+| `lody_session_status_many` | 一次查詢多個工作階段的執行狀態、機器連線狀態、近期失敗與未認領的已完成 Operation                                                                                                                                                                                                          |
+| `lody_session_history`     | 分頁讀取單個工作階段或分頁的可見訊息（每頁由舊到新，支援前/後向游標，或依 `turnId` + `offset` 讀單則）。完整讀取未認領委派 Operation 的全部成功 assistant 輪次會自動確認其 Inbox 通知                                                                                                     |
+| `lody_operation`           | 唯讀查詢目前工作階段/使用者擁有的非同步 Operation：`get`（讀取單筆快照；讀已完成項會確認未認領的 Inbox 通知）、`batch`（依 `batchId` 分頁讀取完成批次）、`list`（摘要列表）。亦可透過 [`lody operation list`](/zh-hant/docs/cli-automation#lody-operation) 查看。不會等待、恢復或重送任務 |
+| `lody_operation_cancel`    | 取消一個目前工作階段擁有的活躍 Operation（`completion.type=cancelled`）。會盡力停止已建立的目標輪次，但不會遞迴取消其他排隊輸入、Operation 或子委派                                                                                                                                       |
+
+### 資源探索與 Schema 說明
+
+| MCP 工具       | 操作與用途                                                                                                                                                                                                                                  |
+| -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_catalog` | 唯讀列出工作區資源：`machines`、`projects`、`mcp_servers`、`agent_configs`、`agent_roles`、`schedules`、`members`。其中 `agent_configs`、`agent_roles`、`schedules` 支援依 `id` 讀單項；使用 `nextCursor` 分頁（`schedules` 使用 `offset`） |
+| `lody_help`    | 按需檢視精確的指令/操作 schema、參數規則與重試說明（`detail: "full"` 回傳完整簽章）。Agent 在首次呼叫 `lody_session_create` 或 `lody_automation` 前應先讀取說明                                                                             |
+
+### 角色、排程與自動化
+
+| MCP 工具          | 操作與用途                                                                                                                                                                                                                                            |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_agent_role` | `create` 或 `update` Agent 角色提議；需使用者在 Lody 中點擊 **Save** 後才會生效                                                                                                                                                                       |
+| `lody_schedule`   | `propose`（使用者點擊 **Create**）、`propose_edit`（使用者點擊 **Apply**）或 `pause` 自己擁有的排程（恢復需人工操作）。查詢排程請用 `lody_catalog` → `schedules`                                                                                      |
+| `lody_automation` | `register`（透過 `ctx.exec({ command, args })` 註冊持久化 JS 條件檢查）、`run`（超出目前輪次並在結束後喚醒工作階段的背景指令），以及 `list`、`show`、`activities`、`cancel`、`settings`、`configure`。後續喚醒沿用目前工作階段權限並消耗 1 跳委派深度 |
+
+### Today 大綱筆記
+
+| MCP 工具          | 操作與用途                                                                                                                                                                            |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_today`      | 唯讀存取工作區成員的 Today 筆記：`read`、`list`、`search`（關鍵字及/或待辦狀態）、`getImage`                                                                                          |
+| `lody_today_edit` | 編輯 Today 筆記：`add`、`edit`、`todo`（`toggle`/`open`/`done`/`clear`）、`move`（僅限同頁）、`rm`（非空子樹需 `recursive: true`）、`uploadImage`、`cell`、`editImage`、`removeImage` |
+
+### 附件、預覽、MCP 設定與回饋
+
+| MCP 工具                        | 操作與用途                                                                                                                                                                                                                                           |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `lody_upload`                   | 在使用者明確要求展示或分享時，將 1–8 張本機圖片內嵌傳送到目前對話（`kind="images"`，PNG/JPG/JPEG/WEBP/GIF，單張 ≤ 5 MB），或附加 1–8 個可下載檔案（`kind="files"`，單個 ≤ 100 MB；純文字支援內嵌預覽）。不回傳可重複使用的 URL，也不寫入工作區檔案區 |
+| `lody_report_preview_candidate` | 回報執行中的 Web 開發伺服器（`protocol`、`host`、`port`，可選 `path`/中繼資料），讓 Lody 顯示瀏覽器預覽按鈕                                                                                                                                          |
+| `lody_simulator_preview`        | `list`、`start`、`status`、`stop` 原生裝置預覽（macOS 支援 `ios` 和 `android`，其他系統支援 `android`）。不會建置或安裝應用程式                                                                                                                      |
+| `lody_mcp_configure`            | 僅在使用者明確要求時，向工作區共享目錄新增一個 stdio 或 Streamable HTTP MCP 伺服器。預設不勾選，需在受信任的 UI/CLI 中審閱並啟用；僅對後續輪次或新工作階段生效，不會熱載入進目前執行中的 Agent                                                       |
+| `lody_feedback`                 | 提交簡短的 Lody 產品回饋，請勿包含機密、提示詞、對話內容、檔案路徑或日誌                                                                                                                                                                             |
+
+<Callout type="info" title="可用條件與公開範圍">
+  標準工作階段公開上述 23 個工具。`lody_simulator_preview` 的 `ios` 僅在 macOS 主機上可用（`android`
+  適用於所有受支援主機）。
+</Callout>
 
 ## 訊息投遞模式（`lody_session_chat`）
 
-當一個 Agent 向另一個正在忙碌的工作階段發訊息時，`deliveryMode` 決定投遞行為：
+向其他工作階段傳訊時，`deliveryMode` 決定目標工作階段忙碌時的處理方式：
 
-| 模式 | 目標工作階段忙碌時的行為 | 確認與排序說明 |
-| --- | --- | --- |
-| **`queue`**（預設） | 追加到目標工作階段的排隊佇列，待目前輪次結束後依序執行 | 回傳 `queued`，不附帶停止確認；嚴格保持佇列先後順序 |
-| **`steer`** | 請求執行中的 Agent 在目前輪次中途調整方向 | 若目標 Provider 支援引導則併入目前輪次；不支援或參數不同時回退到 `queue` |
-| **`interrupt`** | 先將訊息排入佇列，再請求僅停止觀測到的那一輪（需要具備停止該工作階段的權限） | 回傳 `interrupt_requested`（舊輪次可能仍在收尾）；佇列中更早的訊息仍排在新訊息之前 |
+| 模式                   | 目標工作階段忙碌時的行為                                                             | 確認與順序                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
+| **`queue`** _（預設）_ | 將訊息加入目標工作階段佇列，待目前輪次結束後執行                                     | 回傳 `queued`，無停止確認；保留佇列順序                                          |
+| **`steer`**            | 請求執行中的 Agent 在目前輪次中途調整方向                                            | 若被目前輪次接受則回傳 `steered`；不支援或設定不一致時退回 `queue`               |
+| **`interrupt`**        | 先將訊息排入佇列，再請求停止**僅**目前觀察到的那一輪（需具備停止目標工作階段的權限） | 回傳 `interrupt_requested`（該輪次可能仍在收尾）；較早的排隊訊息仍排在新訊息之前 |
 
 ## 父子層級、`standalone: true` 與 `settle`
 
-Lody 用父子折疊結構管理編排出的子任務，避免側邊欄被大量未讀紅點淹沒：
+- **結果自動回傳**：委派的子工作階段會保存完成結果，並在下一個允許的輸入邊界（目前輪次正常結束後，或隨下一則使用者訊息）自動回傳給協調 Agent。請勿輪詢 `lody_operation` 或 `lody_session_status_many` 等待結果。
+- **靜默完成**：子工作階段正常完成時會將回執送回協調 Agent，**不會**點亮人類未讀紅點；權限確認與失敗仍會立即通知你。
+- **共享目錄分頁（`useCurrentSessionAsParent: true`）**：在同一台機器上建立共享實際目錄/工作樹與未提交檔案的子分頁；共享工作目錄不會複製對話歷史。不可與 `workContext`、`standalone: true` 或 `parentConversationId` 同時使用。
+- **即發即忘（`standalone: true`）**：建立不需要回執的獨立頂層工作階段（不會自動喚醒呼叫方）；不可與 `useCurrentSessionAsParent: true` 或 `parentConversationId` 同時使用。
+- **彈性掛載（`set_parent`）**：你（側邊欄 `⋯` 選單、對話標題列或資訊欄關聯面板）和 Agent（`lody_session_manage` → `set_parent`）都能將未封存的根工作階段掛到父工作階段下，或傳入 `null` 脫離為 standalone，同時保留建立來源（`openedBySessionId`）。共享目錄子分頁不可重新掛載。
+- **摺疊父列提示與 `settle`**：摺疊父列會將隱藏子工作階段的關注狀態（`waiting`、`working`、`failed`、`unread`）彙整到父列。子工作階段完成後預設保留在「進行中（Focus）」供你檢視，Agent 不會自動將其標為完成；你可以在側欄手動標記為 **`settle`（已完成）** 或封存，也可以在需要清理時明確要求 Agent 呼叫 `lody_session_manage` → `settle`。
 
-- **子工作階段正常完成保持安靜**：委派出的子工作階段會把完成回執靜默回傳給協調 Agent，**不會**為你點亮未讀紅點；只有權限核准或執行失敗才會立即提醒你。
-- **獨立發起的任務（`standalone: true`）**：以 `standalone: true` 建立的工作階段以「發後即忘」方式執行，不掛在父工作階段回執鏈下，完成後會正常點亮未讀提示。
-- **彈性調整父子歸屬（`set_parent`）**：你（透過側欄 `⋯` 選單、工作階段頂欄選單或資訊列關係面板）和 Agent（`lody_session_manage` → `set_parent`）都可以將獨立工作階段掛到父工作階段下、遷移到另一個父工作階段或拆分為獨立工作階段，同時完整保留建立來源紀錄。
-- **折疊狀態彙整與 `settle`**：收起父工作階段列時，隱藏子工作階段的關注狀態（等待核准、執行中、失敗、未讀）會自動向上彙整到父列指示器。子工作階段完成後預設保留在「進行中（Focus）」供你檢視，Agent 不會自動將其標為完成；你可以在側欄手動標記為 **`settle`（已完成）** 或封存，也可以在需要清理時明確要求 Agent 呼叫 `lody_session_manage` → `settle`。
+## 權限、限制與護欄
 
-## 安全邊界與 16 跳委派限制
-
-- **16 跳委派鏈上限**：每次委派觸發的輪次消耗 1 跳，整條鏈最多 **16 跳**。從第 **8 跳** 起，Lody 會在操作快照中附帶剩餘預算提醒；到達第 **16 跳** 的輪次仍可讀取已回傳的結果並向你回報，但不能再新建工作階段或繼續傳送跨工作階段訊息——你發出的下一條人工訊息會開啟全新的計數鏈。
-- **資料邊界**：Agent 只能檢查其權限範圍內的 Lody 工作階段紀錄與工作區目錄，不會越權存取外部資料。
-- **非無限背景排程器**：委派等待受逾時約束；若子工作階段在逾時後才完成，結果仍會保留在該子工作階段中。需要定時重複執行或等待外部條件時，請使用 [排程任務](/zh-hant/docs/scheduled-tasks) 與 [自動化](/zh-hant/docs/automations)。
+- **敏感操作需人工確認**：`lody_agent_role` 提議需點擊 **Save**；`lody_schedule` 提議需點擊 **Create** / **Apply**（恢復已暫停的排程需人工操作）；`lody_session_manage` → `share` 會顯示確認卡片後再發佈靜態連結；`lody_mcp_configure` 僅在使用者明確要求時執行，且新增服務預設未勾選，需在受信任的 UI/CLI 中審閱啟用。
+- **16 跳委派鏈上限**：每次委派輪次消耗 1 跳（上限 **16 跳**）。從第 **8** 跳起，Lody 會在 Operation 快照中附加 `chainBudget` 預警。到達第 **16** 跳的輪次會收到 `CHAIN_DEPTH_EXCEEDED`，無法再建立工作階段或傳訊，但仍可讀取已完成結果並回報；你傳送的新訊息會開啟全新鏈條。
+- **權限邊界**：Agent 只能存取其獲授權的工作區目錄與 Lody 託管的工作階段記錄。`lody_session_manage` 的 PR 操作（`pr_link`、`pr_unlink`、`pr_list`）僅作用於目前呼叫工作階段。
+- **重試規則**：重試 `lody_session_create` 或 `lody_session_chat` 時請重複使用相同的 `operationId` 與完全一致的輸入。週期性任務或條件等待請使用[排程任務](/zh-hant/docs/scheduled-tasks)與[自動化](/zh-hant/docs/automations)。
 
 ## 下一步
 
 <Cards>
   <Card href="/zh-hant/docs/agent-collaboration" title="多 Agent 協作">
-    檢視協調者分派、跨儲存庫排查與審查修復循環等實用編排案例。
+    主控、跨儲存庫與審查修復的多 Agent 實戰劇本。
   </Card>
   <Card href="/zh-hant/docs/agent-roles" title="Agent 角色">
-    預設機器、Provider、模型與提示詞，方便協調 Agent 精準委派。
+    定義可重複使用的機器 + 提供商 + 模型 + 提示詞預設供協調 Agent 委派。
   </Card>
   <Card href="/zh-hant/docs/automations" title="自動化">
-    設定 JavaScript 條件等待、長指令監控與 Auto Delivery 自動交付。
+    註冊 JavaScript 條件、長耗時指令與自動投遞規則。
   </Card>
   <Card href="/zh-hant/docs/mcp" title="MCP 伺服器">
-    在內建工具之外接入 15 個官方整合與自訂 MCP 伺服器。
+    在 Lody 內建工具之外接入外部官方與自訂 MCP 伺服器。
   </Card>
 </Cards>

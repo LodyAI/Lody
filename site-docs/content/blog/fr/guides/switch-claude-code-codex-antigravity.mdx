@@ -1,0 +1,111 @@
+---
+title: Vous avez atteint la limite de 5 heures de Claude Code ? Passez à Codex ou Antigravity
+date: 2026-12-24
+description: Claude Code atteint sa limite en plein correctif. Ouvrir un nouveau chat Codex oblige à réexpliquer le bug. Dans Lody, Codex peut prendre le relais dans la même conversation.
+image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
+imageAlt: La mascotte pixelisée de Claude Code avec des yeux en X à côté du message « You hit your 5h limit ».
+tag: Guide
+aiWritten: true
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1796"
+    height="1488"
+    poster="/_docs-assets/switch-agents/conversation.webp"
+    src="https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4"
+    aria-label="Passage de Claude Code à Antigravity puis choix d'un modèle et d'un niveau de raisonnement dans Codex, le tout dans une seule conversation Lody"
+  />
+  <figcaption>
+    Une même conversation passant de Claude Code à Antigravity et Codex dans Lody Desktop. Réponses scriptées et utilisation d'exemple (27 s, sans audio).
+  </figcaption>
+</figure>
+
+Deux builds se sont terminés, votre téléphone n'a affiché qu'une seule alerte et Claude Code venait juste de trouver pourquoi. Puis le quota a été épuisé avant d'appliquer le correctif.
+
+## Limite atteinte ? Deux options s'offrent à vous
+
+- **Besoin de corriger tout de suite ?** Passez la même conversation à Codex ou Antigravity pour le message suivant. Si vous avez commencé dans un terminal, [importez cette conversation](#comment-importer-une-conversation-claude-code-ou-codex) d'abord.
+- **Cela peut attendre ?** Si l'alerte de limite de Claude propose **Activer la reprise automatique**, cliquez dessus et laissez l'ordinateur qui exécute la session en ligne. Lody réessaiera dans le même chat dès que Claude aura de nouveau du quota.
+
+Ouvrez l'[indicateur d'utilisation](/fr/docs/usage-and-quota/) à côté de la zone de message pour voir l'utilisation **5h** et **Hebdomadaire** ainsi que les heures de réinitialisation lorsque votre fournisseur les fournit. **Ctx** suit la fenêtre de contexte. Si la limite de cinq heures se réinitialise dans 20 minutes et qu'il vous reste du quota hebdomadaire, vous préférerez peut-être attendre.
+
+## Lody est un harness pour les harnesses d'agents
+
+Un **agent harness** donne à un modèle des outils pour lire des fichiers, exécuter des commandes et demander des autorisations. Claude Code, Codex et Google Antigravity le font chacun à leur manière.
+
+Lody les coordonne dans un espace de travail et un chat partagés. Dans la vidéo ci-dessus, Claude Code trouve la cause, Antigravity écrit des tests dans `inbox.test.mjs` et Codex termine le correctif.
+
+Lorsque vous envoyez le message suivant après un [changement d'agent](/fr/docs/session/#changer-dagent-en-cours-de-session), Lody démarre une nouvelle session avec le nouvel agent via l'[Agent Client Protocol](/fr/docs/acp-feature-support/). L'agent ouvre le même dossier, avec vos fichiers non validés intacts.
+
+Lody transmet aussi un court extrait de la conversation en priorisant votre demande initiale, les messages récents et les chemins de fichiers. Il omet le raisonnement interne et la sortie brute du terminal.
+
+Les détails plus anciens peuvent être absents de l'extrait. Si Claude a expliqué l'alerte manquante plus haut dans le fil, [recherchez ce message](/fr/docs/session/#rechercher-dans-la-session) avec **Cmd+F** sur Mac ou **Ctrl+F** sur Windows et Linux. Sélectionnez l'explication et cliquez sur **Citer** pour l'inclure dans votre prochain message.
+
+## Comment importer une conversation Claude Code ou Codex
+
+Vous pouvez importer une conversation locale Claude Code ou Codex dans Lody depuis le même ordinateur et le même dossier.
+
+1. Ajoutez ce dossier comme [projet local](/fr/docs/local-project/) dans Lody Desktop sur la même machine.
+2. Ouvrez **Paramètres → Projets**, choisissez le projet et ouvrez l'onglet **Conversations**.
+3. Choisissez **Claude Code** ou **Codex** si les deux apparaissent.
+4. Cliquez sur **Synchroniser** (ou **Synchroniser à nouveau** plus tard) pour [lister les conversations locales](/fr/docs/local-project/#synchroniser-lhistorique-dagent-existant) de ce dossier.
+5. Cochez les conversations souhaitées et cliquez sur **Importer**. Le bouton indique combien vous en avez sélectionnées.
+6. Ouvrez la conversation importée pour reprendre là où vous vous étiez arrêté.
+
+## Passer à Codex ou Antigravity
+
+Les étapes sont identiques que vous ayez importé la conversation ou que vous l'ayez démarrée dans Lody.
+
+1. Cliquez sur l'icône d'agent et le nom du modèle à côté de **+** dans la zone de message.
+2. Ouvrez **Agent** et choisissez **Codex** ou **Antigravity**. S'il en manque un, [configurez-le dans Paramètres → Fournisseurs d'IA](/fr/docs/ai-providers/) sur cet ordinateur.
+3. Choisissez un **Modèle** et un niveau de **Raisonnement** si disponibles, puis vérifiez les autorisations sous l'icône de bouclier.
+4. Envoyez votre message suivant pour effectuer le changement. **Rétablir** l'annule avant l'envoi.
+
+Pour l'alerte manquante, vous pouvez d'abord demander à Antigravity d'écrire les tests.
+
+> Écris un test qui échoue dans `inbox.test.mjs` pour deux alertes de build sans identifiant. Ajoute un second test pour vérifier qu'une nouvelle tentative avec le même identifiant n'apparaît toujours qu'une seule fois.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/switch-agents/agent-menu.png"
+    alt="Menu Agent de Lody avec Claude Code sélectionné, Opus 5.6 et X-High affichés dans la zone de message, et Antigravity et Codex disponibles."
+  />
+  <figcaption>
+    Utilisez Agent pour basculer entre Claude Code, Antigravity et Codex. Utilisez Modèle pour changer de modèle au sein de l'agent sélectionné.
+  </figcaption>
+</figure>
+
+Passez maintenant à Codex et demandez-lui de corriger le bug. Il pourra exécuter les deux tests directement depuis le fichier écrit par Antigravity.
+
+Chaque agent utilise son propre compte, son propre quota et ses propres autorisations. Le changement réinitialise le cache de prompt et laisse les messages précédents en lecture seule. Vous pouvez revenir dès que la [fenêtre de cinq heures](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work) de Claude est réinitialisée.
+
+## Essayer un nouveau modèle sur la tâche déjà ouverte
+
+Lorsqu'un nouveau modèle sort, vous pouvez le tester sur le bug déjà affiché à l'écran sans déplacer votre dépôt ni copier le chat.
+
+- Continuez dans la même conversation pour confier le tour suivant.
+- Ouvrez un [onglet de discussion enfant](/fr/docs/session/#onglets-de-discussion-enfant) avec un autre agent pour un second avis sur les mêmes fichiers sans toucher au fil principal.
+
+Si votre projet dispose d'une [Skill](/fr/docs/skills/) pour exécuter les tests, tapez `$` dans la zone de message pour la réutiliser. Le menu affiche les Skills compatibles disponibles pour l'agent sélectionné sur cet ordinateur.
+
+Si une configuration vous plaît, enregistrez-la sous **Rôle → Créer un rôle à partir des paramètres actuels** et réutilisez ce [rôle](/fr/docs/agent-roles/) dans de nouvelles conversations.
+
+## Continuer depuis votre téléphone ou une autre machine
+
+Sur [iOS ou Android](/fr/docs/mobile/), touchez l'icône d'agent dans la zone de message pour changer d'agent sur le même ordinateur en ligne.
+
+Pour tester un correctif Mac sur un [serveur Linux connecté](/fr/docs/machines/), faites d'abord un commit et un push depuis le Mac. Ouvrez ensuite une session Linux, tapez `@`, choisissez **Sessions** et [mentionnez la conversation Mac](/fr/docs/mention/#sessions) afin qu'elle puisse récupérer et extraire le commit. Les modifications non validées restent sur le Mac.
+
+[Essayer Lody avec votre projet Claude Code existant](/fr/download/)
+
+<footer className="guide-note">
+  Rédigé par IA. La limite d'utilisation et les réponses de la démonstration sont des exemples illustratifs.
+</footer>
