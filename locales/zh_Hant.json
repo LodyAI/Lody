@@ -5262,6 +5262,7 @@
   "sidebar.updateReady.installFailed": "重新啟動並安裝更新失敗。",
   "sidebar.updateReady.later": "稍後",
   "sidebar.updateReady.restart": "更新並重新啟動",
+  "sidebar.updateReady.restartAndUpdate": "重新啟動並更新",
   "sidebar.updateReady.title": "更新已就緒",
   "sidebar.updated.empty.description": "開始對話或開啟 worktree 後，將會顯示在這裡。",
   "sidebar.updated.empty.title": "尚無內容",

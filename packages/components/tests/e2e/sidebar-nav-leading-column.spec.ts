@@ -677,3 +677,46 @@ test('sidebar overlay scrollbar stays above custom pin sections and sticky heade
   await lodyOpsButton.click();
   await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
 });
+
+test('sidebar footer replaces Help with a blue update-ready button and shows Chinese hover tooltip', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 520 });
+  await page.goto(
+    '/iframe.html?id=components-sidebarfooter--update-ready&viewMode=story&globals=locale:zh_CN'
+  );
+
+  const updateButton = page.locator('[data-sidebar-update-ready]');
+  await expect(updateButton).toBeVisible();
+  await expect(updateButton).toHaveAttribute('aria-label', '重启并更新');
+  await expect(page.locator('[data-sidebar-footer] button[aria-label]')).toHaveCount(3);
+  await expect(page.locator('[data-sidebar-footer] button[aria-label="帮助"]')).toHaveCount(0);
+
+  const settingsButton = page.locator('[data-sidebar-footer] button[aria-label="设置"]');
+  const updateBox = await updateButton.boundingBox();
+  const settingsBox = await settingsButton.boundingBox();
+  expect(updateBox).not.toBeNull();
+  expect(settingsBox).not.toBeNull();
+  expect(updateBox!.width).toBe(28);
+  expect(updateBox!.height).toBe(28);
+  expect(
+    Math.abs(updateBox!.y + updateBox!.height / 2 - (settingsBox!.y + settingsBox!.height / 2))
+  ).toBeLessThan(0.5);
+
+  const backgroundColor = await updateButton.evaluate((el) => getComputedStyle(el).backgroundColor);
+  const channels = backgroundColor.match(/[\d.]+/g)?.map(Number) ?? [];
+  expect(channels.length).toBeGreaterThanOrEqual(3);
+  expect(channels[2]!).toBeGreaterThan(channels[0]! + 60);
+  expect(channels[2]!).toBeGreaterThan(channels[1]! + 40);
+
+  await updateButton.hover();
+  await expect(page.getByText('重启并更新', { exact: true })).toBeVisible();
+
+  await page.goto(
+    '/iframe.html?id=components-sidebarfooter--update-ready-restarting&viewMode=story&globals=locale:zh_CN'
+  );
+  const restartingButton = page.locator('[data-sidebar-update-ready]');
+  await expect(restartingButton).toBeDisabled();
+  await expect(restartingButton).toHaveAttribute('aria-busy', 'true');
+  await expect(restartingButton.locator('[data-slot="spinner"]')).toBeVisible();
+});

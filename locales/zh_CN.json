@@ -5264,6 +5264,7 @@
   "sidebar.updateReady.installFailed": "重启安装更新失败。",
   "sidebar.updateReady.later": "稍后",
   "sidebar.updateReady.restart": "更新并重启",
+  "sidebar.updateReady.restartAndUpdate": "重启并更新",
   "sidebar.updateReady.title": "发现新版本",
   "sidebar.updated.empty.description": "开始一个聊天或打开 worktree 后会显示在这里。",
   "sidebar.updated.empty.title": "暂无内容",

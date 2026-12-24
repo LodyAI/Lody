@@ -17,13 +17,12 @@ import {
   lodyAgentBetaEnabledAtom,
 } from '@/atoms/settings';
 import { CloudMachinesBetaPanel } from '@/components/settings/cloud-machines-beta-panel';
-import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
+import { useElectronUpdater } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from '@/components/settings/open-source-attributions-dialog';
 import { JoinCommunityButton } from '@/components/settings/join-community-dialog';
 import { UsageSharingRow } from '@/components/settings/usage-sharing-row';
 import { SyncDiagnosticsRow } from '@/components/settings/sync-diagnostics-row';
 import { openExternalUrl } from '@/lib/native-browser';
-import { getIpcServices } from '@/lib/electron-ipc-client';
 import { getDownloadPageUrl, getWebsiteUrl } from '@/lib/lody-urls';
 import { LODY_APP_INFO_UPDATED_EVENT, readNativeAppInfo } from '@/lib/native-app-info';
 import { collectClientBuildInfo } from '@/lib/client-build-info';
@@ -163,8 +162,12 @@ export function MobileAboutSettings() {
     cloudMachinesBetaEnabledAtom
   );
   const [revealTaps, setRevealTaps] = useState(0);
-  const updaterState = useElectronUpdaterState();
-  const [isInstalling, setIsInstalling] = useState(false);
+  const {
+    state: updaterState,
+    isInstalling,
+    checkForUpdates,
+    quitAndInstall,
+  } = useElectronUpdater();
   const [nativeAppVersion, setNativeAppVersion] = useState<string | null>(() =>
     readNativeAppVersion()
   );
@@ -192,19 +195,13 @@ export function MobileAboutSettings() {
     void openExternalUrl(url);
   }, [i18n.resolvedLanguage]);
 
-  const handleCheckForUpdates = useCallback(async () => {
-    if (!getIpcServices()) return;
-    await getIpcServices()!.updater.checkForUpdates();
-  }, []);
+  const handleCheckForUpdates = useCallback(() => {
+    void checkForUpdates();
+  }, [checkForUpdates]);
 
-  const handleQuitAndInstall = useCallback(async () => {
-    if (!getIpcServices()) return;
-    setIsInstalling(true);
-    const result = await getIpcServices()!.updater.quitAndInstall();
-    if (!result.ok) {
-      setIsInstalling(false);
-    }
-  }, []);
+  const handleQuitAndInstall = useCallback(() => {
+    void quitAndInstall();
+  }, [quitAndInstall]);
 
   const buildInfo = collectClientBuildInfo();
   const buildDate = buildInfo.buildDate ?? 'development';

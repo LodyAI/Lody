@@ -6,12 +6,31 @@ import { normalizeSupportedLanguage } from '@lody/shared/language';
  * phases the banner speaks for: earlier phases have nothing actionable, and
  * later ones are terminal for this app instance.
  */
-export type UpdateBannerState = {
-  stage: 'downloading' | 'downloaded';
-  version: string;
-  /** Rounded 0-100 download progress; null when the feed reports no percent. */
-  percent: number | null;
-};
+export type UpdateBannerState =
+  | {
+      stage: 'downloading';
+      version: string;
+      /** Rounded 0-100 download progress; null when the feed reports no percent. */
+      percent: number | null;
+    }
+  | {
+      stage: 'downloaded';
+      version: string;
+    };
+
+export type SidebarUpdateSurface =
+  | { status: 'inactive' }
+  | {
+      status: 'downloading';
+      version: string;
+      percent: number | null;
+      bannerVisible: boolean;
+    }
+  | {
+      status: 'downloaded';
+      version: string;
+      bannerVisible: boolean;
+    };
 
 function readTargetVersion(state: ElectronUpdaterState): string | null {
   const downloadedVersion = state.downloadedVersion?.trim();
@@ -40,10 +59,40 @@ export function readUpdateBannerState(
   const version = readTargetVersion(state);
   if (!version) return null;
 
+  if (state.phase === 'downloading') {
+    return { stage: 'downloading', version, percent: readPercent(state) };
+  }
+  return { stage: 'downloaded', version };
+}
+
+/**
+ * Split updater visibility between the dismissible floating banner and the
+ * persistent sidebar footer restart action. Keeps `version` even when the
+ * banner is dismissed so callers never need to parse updater state twice.
+ */
+export function resolveSidebarUpdateSurface(
+  state: ElectronUpdaterState | null,
+  dismissed: {
+    downloadingVersion: string | null;
+    downloadedVersion: string | null;
+  }
+): SidebarUpdateSurface {
+  const candidate = readUpdateBannerState(state);
+  if (!candidate) {
+    return { status: 'inactive' };
+  }
+  if (candidate.stage === 'downloading') {
+    return {
+      status: 'downloading',
+      version: candidate.version,
+      percent: candidate.percent,
+      bannerVisible: dismissed.downloadingVersion !== candidate.version,
+    };
+  }
   return {
-    stage: state.phase,
-    version,
-    percent: state.phase === 'downloading' ? readPercent(state) : null,
+    status: 'downloaded',
+    version: candidate.version,
+    bannerVisible: dismissed.downloadedVersion !== candidate.version,
   };
 }
 

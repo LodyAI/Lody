@@ -2,13 +2,17 @@
 
 import { act, createElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { ElectronUpdaterState } from '@lody/shared';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ElectronUpdaterState, QuitAndInstallElectronUpdateResult } from '@lody/shared';
 import {
   pickLocalizedReleaseNotes,
   readUpdateBannerState,
+  resolveSidebarUpdateSurface,
 } from '../src/lib/electron-update-banner';
-import { useElectronUpdaterState } from '../src/hooks/use-electron-updater-state';
+import {
+  useElectronUpdater,
+  type ElectronUpdaterController,
+} from '../src/hooks/use-electron-updater-state';
 
 function state(overrides: Partial<ElectronUpdaterState>): ElectronUpdaterState {
   return { phase: 'idle', currentVersion: '1.0.0', ...overrides };
@@ -38,19 +42,49 @@ describe('readUpdateBannerState', () => {
           percent: 100,
         })
       )
-    ).toEqual({ stage: 'downloaded', version: '1.1.1', percent: null });
+    ).toEqual({ stage: 'downloaded', version: '1.1.1' });
   });
 
   it('falls back to the available version when only that one is reported', () => {
     expect(
       readUpdateBannerState(state({ phase: 'downloaded', availableVersion: '1.1.0' }))
-    ).toEqual({ stage: 'downloaded', version: '1.1.0', percent: null });
+    ).toEqual({ stage: 'downloaded', version: '1.1.0' });
   });
 
   it('stays silent when no version is known', () => {
     expect(
       readUpdateBannerState(state({ phase: 'downloading', availableVersion: '   ' }))
     ).toBeNull();
+  });
+});
+
+describe('resolveSidebarUpdateSurface', () => {
+  it('hides only the banner when a downloaded version is dismissed and re-shows newer versions', () => {
+    const v1 = state({ phase: 'downloaded', downloadedVersion: '1.2.0' });
+    const v2 = state({ phase: 'downloaded', downloadedVersion: '1.3.0' });
+
+    expect(
+      resolveSidebarUpdateSurface(v1, { downloadingVersion: null, downloadedVersion: '1.2.0' })
+    ).toEqual({ status: 'downloaded', version: '1.2.0', bannerVisible: false });
+    expect(
+      resolveSidebarUpdateSurface(v2, { downloadingVersion: null, downloadedVersion: '1.2.0' })
+    ).toEqual({ status: 'downloaded', version: '1.3.0', bannerVisible: true });
+  });
+
+  it('keeps downloading distinct from downloaded regardless of dismissal', () => {
+    const downloading = state({ phase: 'downloading', availableVersion: '1.2.0', percent: 45 });
+    expect(
+      resolveSidebarUpdateSurface(downloading, {
+        downloadingVersion: '1.2.0',
+        downloadedVersion: null,
+      })
+    ).toEqual({ status: 'downloading', version: '1.2.0', percent: 45, bannerVisible: false });
+    expect(
+      resolveSidebarUpdateSurface(state({ phase: 'idle' }), {
+        downloadingVersion: null,
+        downloadedVersion: null,
+      })
+    ).toEqual({ status: 'inactive' });
   });
 });
 
@@ -98,22 +132,37 @@ describe('pickLocalizedReleaseNotes', () => {
   });
 });
 
-describe('Electron update state subscription', () => {
+describe('Electron update state subscription and room lifecycle', () => {
   let root: Root;
   let container: HTMLDivElement;
   let resolveSnapshot: (value: ElectronUpdaterState) => void;
   let rejectSnapshot: (reason: Error) => void;
   let listeners: Set<(payload: unknown) => void>;
+  let subscribeCount: number;
+  let quitAndInstallImpl: () => Promise<QuitAndInstallElectronUpdateResult>;
+  let controllers: Record<string, ElectronUpdaterController>;
 
-  function Probe() {
-    const current = useElectronUpdaterState();
-    const banner = current && readUpdateBannerState(current);
-    return createElement('output', null, JSON.stringify({ current, banner }));
+  function Probe({ id = 'primary' }: { id?: string }) {
+    const controller = useElectronUpdater();
+    controllers[id] = controller;
+    const banner = controller.state && readUpdateBannerState(controller.state);
+    return createElement(
+      'output',
+      { 'data-probe': id },
+      JSON.stringify({
+        current: controller.state,
+        isInstalling: controller.isInstalling,
+        banner,
+      })
+    );
   }
 
   beforeEach(() => {
     (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
     listeners = new Set();
+    subscribeCount = 0;
+    controllers = {};
+    quitAndInstallImpl = vi.fn(async () => ({ ok: true }));
     const snapshot = new Promise<ElectronUpdaterState>((resolve, reject) => {
       resolveSnapshot = resolve;
       rejectSnapshot = reject;
@@ -122,10 +171,14 @@ describe('Electron update state subscription', () => {
     window.ipc = {
       invoke: async (channel) => {
         if (channel === 'updater.getState') return snapshot;
+        if (channel === 'updater.quitAndInstall') return quitAndInstallImpl();
         throw new Error(`unexpected IPC: ${channel}`);
       },
       on: (channel, listener) => {
-        if (channel === 'updater.state') listeners.add(listener);
+        if (channel === 'updater.state') {
+          subscribeCount += 1;
+          listeners.add(listener);
+        }
         return () => listeners.delete(listener);
       },
       send: () => {},
@@ -141,10 +194,12 @@ describe('Electron update state subscription', () => {
     container.remove();
     delete window.ipc;
     delete window.__LODY_ELECTRON__;
+    vi.restoreAllMocks();
   });
 
-  function read() {
-    return JSON.parse(container.textContent ?? '{}');
+  function read(id = 'primary') {
+    const node = container.querySelector(`[data-probe="${id}"]`);
+    return JSON.parse(node?.textContent ?? '{}');
   }
 
   function publish(next: ElectronUpdaterState) {
@@ -164,7 +219,7 @@ describe('Electron update state subscription', () => {
     await act(async () =>
       resolveSnapshot(state({ phase: 'downloading', availableVersion: '1.1.0', percent: 10 }))
     );
-    expect(read().banner).toEqual({ stage: 'downloaded', version: '1.1.0', percent: null });
+    expect(read().banner).toEqual({ stage: 'downloaded', version: '1.1.0' });
     // Later pushes still own the state, including recovery from a terminal phase.
     publish(state({ phase: 'checking' }));
     expect(read().current.phase).toBe('checking');
@@ -183,6 +238,87 @@ describe('Electron update state subscription', () => {
     act(() => root.render(createElement(Probe)));
     publish(state({ phase: 'downloaded', downloadedVersion: '1.1.0' }));
     await act(async () => resolveSnapshot(state({ phase: 'idle' })));
-    expect(read().banner).toEqual({ stage: 'downloaded', version: '1.1.0', percent: null });
+    expect(read().banner).toEqual({ stage: 'downloaded', version: '1.1.0' });
+  });
+
+  it('shares one IPC subscription and isInstalling state across mounted consumers until the last unmounts', async () => {
+    subscribeCount = 0;
+    act(() =>
+      root.render(
+        createElement(
+          'div',
+          null,
+          createElement(Probe, { id: 'a' }),
+          createElement(Probe, { id: 'b' })
+        )
+      )
+    );
+    expect(subscribeCount).toBe(1);
+    expect(listeners.size).toBe(1);
+
+    let resolveInstall!: (result: QuitAndInstallElectronUpdateResult) => void;
+    quitAndInstallImpl = vi.fn(
+      () =>
+        new Promise<QuitAndInstallElectronUpdateResult>((resolve) => {
+          resolveInstall = resolve;
+        })
+    );
+
+    let firstCall!: Promise<QuitAndInstallElectronUpdateResult>;
+    let secondCall!: Promise<QuitAndInstallElectronUpdateResult>;
+    act(() => {
+      firstCall = controllers.a!.quitAndInstall();
+      secondCall = controllers.b!.quitAndInstall();
+    });
+    expect(secondCall).toBe(firstCall);
+    expect(quitAndInstallImpl).toHaveBeenCalledTimes(1);
+    expect(read('a').isInstalling).toBe(true);
+    expect(read('b').isInstalling).toBe(true);
+
+    // Unmounting one consumer keeps the shared IPC subscription alive.
+    act(() => root.render(createElement(Probe, { id: 'b' })));
+    expect(listeners.size).toBe(1);
+
+    await act(async () => {
+      resolveInstall({ ok: false, error: 'install_failed' });
+      await firstCall;
+    });
+    expect(read('b').isInstalling).toBe(false);
+
+    // Last unmount releases the IPC listener.
+    act(() => root.render(null));
+    expect(listeners.size).toBe(0);
+  });
+
+  it('recovers isInstalling when quitAndInstall rejects or a later push supersedes the install', async () => {
+    quitAndInstallImpl = vi.fn(async () => {
+      throw new Error('ipc_disconnected');
+    });
+    let rejectedResult!: QuitAndInstallElectronUpdateResult;
+    await act(async () => {
+      rejectedResult = await controllers.primary!.quitAndInstall();
+    });
+    expect(rejectedResult).toEqual({ ok: false, error: 'ipc_disconnected' });
+    expect(read().isInstalling).toBe(false);
+
+    // Sparkle may resolve `{ ok: true }` before asynchronously reporting an error
+    // or a different version/phase; the room clears `isInstalling` on that push.
+    quitAndInstallImpl = vi.fn(async () => ({ ok: true }));
+    publish(state({ phase: 'downloaded', downloadedVersion: '1.1.0' }));
+    await act(async () => {
+      await controllers.primary!.quitAndInstall();
+    });
+    expect(read().isInstalling).toBe(true);
+
+    publish(state({ phase: 'downloaded', downloadedVersion: '1.2.0' }));
+    expect(read().isInstalling).toBe(false);
+
+    await act(async () => {
+      await controllers.primary!.quitAndInstall();
+    });
+    expect(read().isInstalling).toBe(true);
+
+    publish(state({ phase: 'error', error: 'sparkle_failed' }));
+    expect(read().isInstalling).toBe(false);
   });
 });

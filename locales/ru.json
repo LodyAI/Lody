@@ -4980,6 +4980,7 @@
   "sidebar.updateReady.installFailed": "Не удалось перезапустить и установить обновление.",
   "sidebar.updateReady.later": "Позже",
   "sidebar.updateReady.restart": "Обновить и перезапустить",
+  "sidebar.updateReady.restartAndUpdate": "Перезапустить и обновить",
   "sidebar.updateReady.title": "Обновление готово",
   "sidebar.updated.empty.description": "Начните чат или откройте worktree, чтобы увидеть его здесь.",
   "sidebar.updated.empty.title": "Пока ничего нет",

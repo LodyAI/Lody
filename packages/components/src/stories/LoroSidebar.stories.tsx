@@ -2155,7 +2155,6 @@ export const StickySectionHeadersWithUpdateBanner: Story = {
         <SidebarUpdateBanner
           stage="downloaded"
           version="0.120.0-nightly.4"
-          percent={null}
           isRestarting={false}
           onViewChangelog={() => {}}
           onRestart={() => {}}

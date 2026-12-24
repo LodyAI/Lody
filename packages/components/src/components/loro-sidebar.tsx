@@ -705,6 +705,12 @@ export interface LoroSidebarProps {
    */
   afterSessionListContent?: ReactNode;
   bottomFloatingContent?: ReactNode;
+  /**
+   * Optional desktop-only control replacing the footer Help menu button (used
+   * for the persistent downloaded-update restart action). Mobile always keeps
+   * the Help menu.
+   */
+  footerLeadingAction?: ReactNode;
 
   repoSections?: LoroSidebarRepoSection[];
   chats?: LoroSidebarChatItem[];
@@ -1361,6 +1367,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onFilterShortcut,
   afterSessionListContent,
   bottomFloatingContent,
+  footerLeadingAction = null,
   repoSections = defaultRepoSections,
   chats = defaultChats,
   sessionListProps,
@@ -2492,32 +2499,36 @@ export const LoroSidebar = memo(function LoroSidebar({
             </div>
           ) : null}
           <div {...stylex.props(footerStyles.actions)}>
-            <Menu.Root>
-              <Menu.Trigger
-                render={
-                  <IconButton label={t('menu.help', 'Help')}>
-                    <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-                  </IconButton>
-                }
-              />
-              <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
-                <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
-                  {mergedLabels.docs}
-                </Menu.Item>
-                <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
-                  {t('sidebar.github', 'GitHub')}
-                </Menu.Item>
-                <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
-                  {mergedLabels.joinCommunity}
-                </Menu.Item>
-                <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
-                  {mergedLabels.feedback}
-                </Menu.Item>
-                <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
-                  {mergedLabels.bugReport}
-                </Menu.Item>
-              </Menu.Content>
-            </Menu.Root>
+            {!isMobile && footerLeadingAction ? (
+              footerLeadingAction
+            ) : (
+              <Menu.Root>
+                <Menu.Trigger
+                  render={
+                    <IconButton label={t('menu.help', 'Help')}>
+                      <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                    </IconButton>
+                  }
+                />
+                <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
+                  <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
+                    {mergedLabels.docs}
+                  </Menu.Item>
+                  <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
+                    {t('sidebar.github', 'GitHub')}
+                  </Menu.Item>
+                  <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
+                    {mergedLabels.joinCommunity}
+                  </Menu.Item>
+                  <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
+                    {mergedLabels.feedback}
+                  </Menu.Item>
+                  <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
+                    {mergedLabels.bugReport}
+                  </Menu.Item>
+                </Menu.Content>
+              </Menu.Root>
+            )}
 
             {/* Keep the Archive icon steady while active; WebArchiveScreen's
                 header owns the explicit back affordance. Clicking the active

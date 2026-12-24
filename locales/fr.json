@@ -4976,6 +4976,7 @@
   "sidebar.updateReady.installFailed": "Échec du redémarrage et de l'installation de la mise à jour.",
   "sidebar.updateReady.later": "Plus tard",
   "sidebar.updateReady.restart": "Mettre à jour et redémarrer",
+  "sidebar.updateReady.restartAndUpdate": "Redémarrer et mettre à jour",
   "sidebar.updateReady.title": "Mise à jour prête",
   "sidebar.updated.empty.description": "Démarrez une discussion ou ouvrez un worktree pour le voir ici.",
   "sidebar.updated.empty.title": "Rien pour le moment",

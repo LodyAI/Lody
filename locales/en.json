@@ -5265,6 +5265,7 @@
   "sidebar.updateReady.installFailed": "Failed to restart and install update.",
   "sidebar.updateReady.later": "Later",
   "sidebar.updateReady.restart": "Update & Restart",
+  "sidebar.updateReady.restartAndUpdate": "Restart & Update",
   "sidebar.updateReady.title": "Update ready",
   "sidebar.updated.empty.description": "Start a chat or open a worktree to see it here.",
   "sidebar.updated.empty.title": "Nothing yet",
