@@ -177,7 +177,7 @@ fn active_workspace_candidates(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
             let is_local =
-                lody_ports::names_local_workspace(&id) || slug.as_deref() == Some("local");
+                lody_ports::names_local_workspace(id) || slug.as_deref() == Some("local");
             let mode = row["contentMode"].as_str();
             let cached_plaintext = (mode == Some("plaintext") || (is_local && mode.is_none()))
                 && row["genesisHash"]
