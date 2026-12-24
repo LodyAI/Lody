@@ -35,7 +35,7 @@ use lody_app_protocol::{
 use lody_client::desktop_workspace::{
     DESKTOP_WORKSPACE_NAMESPACE, DesktopEventSink, DesktopWindow,
 };
-use lody_client::{ClientCommand, ClientReply};
+use lody_client::{ClientCommand, ClientReply, ExternalDocBridgePort};
 use lody_ports::{PortError, PortResult, WorkspaceId};
 use lody_runtime::TaskSpawner;
 use lody_telemetry::ErrorClass;
@@ -43,7 +43,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -138,6 +138,9 @@ pub(crate) struct ConnectionSubscriptions {
     client_event_sub: Mutex<Option<JoinHandle<()>>>,
     doc_subs_lock: tokio::sync::Mutex<()>,
     doc_subs: Mutex<HashMap<String, JoinHandle<()>>>,
+    /// Documents this connection holds open. Each is held once however often it is opened,
+    /// and released when the connection closes it or ends.
+    opened_docs: Mutex<HashSet<String>>,
     desktop_window: std::sync::OnceLock<Option<Arc<DesktopWindow>>>,
     closed: AtomicBool,
 }
@@ -149,6 +152,7 @@ impl ConnectionSubscriptions {
             client_event_sub: Mutex::new(None),
             doc_subs_lock: tokio::sync::Mutex::new(()),
             doc_subs: Mutex::new(HashMap::new()),
+            opened_docs: Mutex::new(HashSet::new()),
             desktop_window: std::sync::OnceLock::new(),
             closed: AtomicBool::new(false),
         }
@@ -170,6 +174,34 @@ impl ConnectionSubscriptions {
         }
         if let Some(Some(window)) = self.desktop_window.get() {
             window.close();
+        }
+    }
+
+    /// Opens a document for this connection, taking at most one hold on it.
+    async fn open_doc(&self, bridge: &dyn ExternalDocBridgePort, key: &str) -> PortResult<Vec<u8>> {
+        let snapshot = bridge.open_doc(key).await?;
+        if !self.opened_docs.lock().insert(key.to_owned()) {
+            bridge.close_doc(key).await?;
+        }
+        Ok(snapshot)
+    }
+
+    /// Gives back this connection's hold on a document; other connections keep theirs.
+    async fn close_doc(&self, bridge: &dyn ExternalDocBridgePort, key: &str) -> PortResult<()> {
+        if self.opened_docs.lock().remove(key) {
+            bridge.close_doc(key).await?;
+        }
+        Ok(())
+    }
+
+    /// Releases every document the connection still holds, so a window that disappears without
+    /// closing its documents does not keep them open.
+    pub(crate) async fn release_docs(&self, bridge: &dyn ExternalDocBridgePort) {
+        let keys = std::mem::take(&mut *self.opened_docs.lock());
+        for key in keys {
+            if let Err(err) = bridge.close_doc(&key).await {
+                lody_telemetry::tracing::debug!(error = %err, "document release failed");
+            }
         }
     }
 }
@@ -1239,11 +1271,8 @@ impl ReadySessionContext {
                         }
                     };
                 let snapshot = match self
-                    .server
-                    .ports
-                    .client_port
-                    .doc_bridge()
-                    .open_doc(&scoped_key)
+                    .subscriptions
+                    .open_doc(self.server.ports.client_port.doc_bridge(), &scoped_key)
                     .await
                 {
                     Ok(snapshot) => snapshot,
@@ -1436,14 +1465,14 @@ impl ReadySessionContext {
                 if self.subscriptions.is_closed() {
                     return;
                 }
-                let rx = match self
-                    .server
-                    .ports
-                    .client_port
-                    .doc_bridge()
-                    .subscribe_updates(&scoped_key)
-                    .await
-                {
+                let bridge = self.server.ports.client_port.doc_bridge();
+                let subscribed = async {
+                    if !self.subscriptions.opened_docs.lock().contains(&scoped_key) {
+                        self.subscriptions.open_doc(bridge, &scoped_key).await?;
+                    }
+                    bridge.subscribe_updates(&scoped_key).await
+                };
+                let rx = match subscribed.await {
                     Ok(rx) => rx,
                     Err(err) => {
                         self.record_and_send_port_err(
@@ -1519,11 +1548,8 @@ impl ReadySessionContext {
                     prev.abort();
                 }
                 match self
-                    .server
-                    .ports
-                    .client_port
-                    .doc_bridge()
-                    .close_doc(&scoped_key)
+                    .subscriptions
+                    .close_doc(self.server.ports.client_port.doc_bridge(), &scoped_key)
                     .await
                 {
                     Ok(()) => {
@@ -2112,3 +2138,7 @@ impl ReadySessionContext {
         self.outbound.enqueue_json_response(priority, &resp);
     }
 }
+
+#[cfg(test)]
+#[path = "router_dispatch_tests.rs"]
+mod tests;
