@@ -313,11 +313,11 @@ impl E2eeMachineLifecycleController {
         account: &str,
         workspace: &str,
     ) -> PortResult<Arc<crate::CloudSyncBridge>> {
-        if !self
+        if self
             .workspaces
             .read()
             .get(workspace)
-            .is_some_and(|slot| slot.lock().account_id == account)
+            .is_none_or(|slot| slot.lock().account_id != account)
         {
             return Err(PortError::auth_revoked(
                 "paired machine identity is not mounted",

@@ -1384,8 +1384,6 @@ fn main() -> ExitCode {
             paired_workspace,
             ..
         } => {
-            #[cfg(not(feature = "connected"))]
-            drop(paired_workspace);
             if probe_live_daemon(&effective_data_dir).is_some() {
                 let msg = format!("a live lody daemon already owns {:?}", effective_data_dir);
                 record_daemon_exit(1, Some(&msg));
