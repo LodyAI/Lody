@@ -873,18 +873,16 @@ function RowActions(props: MessageQueueRowProps & { held: boolean; onOpenDetails
         props.roomy && queueSurface.roomyActions
       )}
     >
-      {steer || offerInterrupt ? (
+      {steer ? (
         <div {...stylex.props(queueSurface.primaryActions)}>
-          {steer ? (
-            <QueueActionButton
-              variant="secondary"
-              label={primaryActionText}
-              tooltip={primaryActionAriaLabel}
-              onClick={() => {
-                void onSteer(item);
-              }}
-            />
-          ) : null}
+          <QueueActionButton
+            variant="secondary"
+            label={primaryActionText}
+            tooltip={primaryActionAriaLabel}
+            onClick={() => {
+              void onSteer(item);
+            }}
+          />
           {offerInterrupt ? (
             <QueueActionButton
               variant="ghost"
@@ -924,21 +922,15 @@ function QueueActionButton({
 }: {
   variant: 'secondary' | 'ghost';
   label: string;
-  tooltip?: string;
+  tooltip: string;
   onClick: () => void;
 }) {
   const button = (
-    <Button
-      type="button"
-      variant={variant}
-      size="mini"
-      aria-label={tooltip ?? label}
-      onClick={onClick}
-    >
+    <Button type="button" variant={variant} size="mini" aria-label={tooltip} onClick={onClick}>
       {label}
     </Button>
   );
-  if (!tooltip || tooltip === label) return button;
+  if (tooltip === label) return button;
   return (
     <Tooltip.Root>
       <Tooltip.Trigger delay={300} render={button} />
