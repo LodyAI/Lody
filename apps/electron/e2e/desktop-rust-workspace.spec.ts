@@ -19,7 +19,7 @@ const route = (page: Page): string => new URL(page.url()).hash.slice(1).split('?
 for (const roost of [false, true])
   test(`two windows share sessions, ${roost ? 'Roost' : 'Loro'} chat and Today through the app server`, async () => {
     const { createDesktop } = await fixture()
-    const d = await createDesktop({ binary, modules: 'step3' })
+    const d = await createDesktop({ binary })
     const { testAccount, workspaceId, workspaceSlug } = d.server.readyInfo
     const { email, password, userId } = testAccount
     try {

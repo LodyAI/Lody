@@ -14,7 +14,6 @@ import { dirname, join, resolve } from 'node:path'
 import { request } from 'node:https'
 import { DatabaseSync } from 'node:sqlite'
 import { _electron, test, expect, type Page } from '../../../e2e/node_modules/@playwright/test'
-import type { AppServerBridgeStatus } from '../src/main/services/app-server-runtime'
 
 const fixture = () => import('./e2ee-selfhost-fixture.mts')
 const harness = () => import('../../cli-rs/parity-e2e/e2ee-e2e-lib.mts')
@@ -110,7 +109,7 @@ async function checkLocks(dataDir: string) {
   }
 }
 
-test('Step 3 creates, syncs and reopens an encrypted Today page through the renderer bridge', async () => {
+test('Rust engine creates, syncs and reopens an encrypted Today page through the renderer bridge', async () => {
   const { closeDesktopApp } = await fixture()
   const { startMobileSelfhostServer } =
     await import('../../cli-rs/parity-e2e/mobile-selfhost-server.mts')
@@ -215,7 +214,6 @@ test('Step 3 creates, syncs and reopens an encrypted Today page through the rend
           ...(await allocateE2eeHostEndpoint()),
           CHILD_LOG: log,
           LODY_DESKTOP_APP_SERVER: '1',
-          LODY_DESKTOP_APP_SERVER_MODULES: 'step3',
           LODY_APP_SERVER_BIN: binary,
           LODY_E2E_SELFHOST_URL: serverOrigin,
           LODY_E2E_SELFHOST_SITE_URL: siteUrl,
@@ -224,8 +222,6 @@ test('Step 3 creates, syncs and reopens an encrypted Today page through the rend
           SSL_CERT_FILE: caCertPath!,
           LODY_CLI_RUNTIME: 'rust-strict',
           LODY_RUST_CLI_BIN: process.env.LODY_RUST_CLI_BIN ?? join(dirname(binary), 'lody'),
-          LODY_NATIVE_WORKSPACE_META: '1',
-          LODY_NATIVE_E2EE: '1',
           LODY_E2EE_DEV_CUSTODY: '1',
           LODY_ELECTRON_PLAINTEXT_AUTH_STORAGE: '1',
           LODY_ELECTRON_USER_DATA_DIR: profileDir,
@@ -272,13 +268,7 @@ test('Step 3 creates, syncs and reopens an encrypted Today page through the rend
           bridgeReady: true,
           hostControlActive: true,
           ownership: 'spawned',
-          serverInstanceId: expect.stringMatching(/\S/),
-          modules: {
-            workspaceMeta: true,
-            roostSessions: true,
-            todayBridge: true,
-            e2eeRuntime: true
-          }
+          serverInstanceId: expect.stringMatching(/\S/)
         })
         const run = join(dataDir, 'run')
         const metadata = JSON.parse(await readFile(join(run, 'app-server.json'), 'utf8'))
@@ -488,12 +478,11 @@ test('Step 3 creates, syncs and reopens an encrypted Today page through the rend
   }
 })
 
-test('Step 3 Electron DesktopHost serves KEKs and the current Better Auth session to a UDS test peer', async () => {
+test('Electron DesktopHost serves KEKs and the current Better Auth session to a UDS test peer', async () => {
   const { createDesktop } = await fixture()
   const { listenForDesktopHost } = await import('../src/main/services/app-server-host-peer.mjs')
   const d = await createDesktop({
     binary,
-    modules: 'step3',
     attach: async () => ({ endpoint: peer.endpoint, uiToken: 'test-ui' })
   })
   const peer = await listenForDesktopHost(d.box.root)
@@ -564,168 +553,4 @@ function selfhostServerId(serverOrigin: string) {
     '-' +
     createHash('sha256').update(serverOrigin).digest('hex').slice(0, 12)
   )
-}
-
-async function profile(d: Desktop, dataDir: string) {
-  const serverOrigin = d.server.readyInfo.convexUrl
-  const res = await fetch(serverOrigin + '/.well-known/lody-configuration')
-  expect(res.ok).toBe(true)
-  const discovery = await res.json()
-  const serverId = selfhostServerId(serverOrigin)
-  const scoped = join(dataDir, 'servers', serverId)
-  await mkdir(scoped, { recursive: true })
-  await writeFile(
-    join(dataDir, 'server-profile.json'),
-    JSON.stringify({ serverId, serverOrigin, discovery, network: { no_proxy: [] } }),
-    { mode: 0o600 }
-  )
-  await writeFile(join(scoped, 'credentials.json'), JSON.stringify({ token: d.server.cliToken }), {
-    mode: 0o600
-  })
-  return { serverId, serverOrigin, discoveryJson: JSON.stringify(discovery) }
-}
-
-test('Step 2 UI attachment coexists with the paired Rust daemon across cold restart', async () => {
-  const { createDesktop } = await fixture()
-  const { spawnOwned, waitFor, assertProcessGone } = await harness()
-  const { AppServerHostControl } = await import('../src/main/services/app-server-host-control.ts')
-  const secret = randomBytes(32).toString('hex')
-  const d = await createDesktop({
-    binary,
-    modules: 'step2',
-    attach: async () => ({ endpoint, ...(await host.mintUiToken({ ttlMs: 60000 })) })
-  })
-  const dataDir = join(d.box.root, 'bridge')
-  const endpoint = 'unix://' + join(dataDir, 'run', 'app-server.sock')
-  const host = new AppServerHostControl({ endpoint, hostSecret: secret })
-  try {
-    const saved = await profile(d, dataDir)
-    const proc = spawnOwned(binary, ['serve', '--data-dir', dataDir, '--host-secret-stdin'], {
-      env: { ...d.box.env({ LODY_E2EE_DEV_CUSTODY: '1' }), LODY_DATA_DIR: dataDir },
-      stdio: ['pipe', 'ignore', 'inherit']
-    })
-    d.box.own(async () => {
-      try {
-        if (proc.child.exitCode === null)
-          expect(await host.shutdownServer({ reason: 'user_exit' })).toMatchObject({
-            accepted: true,
-            shuttingDown: true
-          })
-        await expect.poll(() => proc.child.exitCode, { timeout: 10000 }).toBe(0)
-        expect(await proc.exited).toEqual({ code: 0, signal: null })
-      } finally {
-        host.close()
-        await proc.stop()
-        assertProcessGone(proc.pid!)
-      }
-    })
-    proc.child.stdin!.end(secret + '\n')
-    await waitFor(
-      async () => (await stat(endpoint.slice(7)).catch(() => null))?.isSocket() || undefined
-    )
-    expect(await host.switchProfile(saved)).toMatchObject({ serverId: saved.serverId })
-    const check = async () => {
-      const status = await d.invoke<AppServerBridgeStatus>('app.getAppServerBridgeStatus')
-      console.log(status)
-      expect(status).toMatchObject({
-        cutoverEnabled: true,
-        active: true,
-        bridgeReady: true,
-        hostControlActive: false,
-        ownership: 'attached',
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: false }
-      })
-    }
-    const prompt = await d.canary('prompt')
-    const reply = await d.canary('reply')
-    const note = await d.canary('today')
-    const workspaceId = await d.setup()
-    await check()
-    await d.configure()
-    const barrier = join(d.box.root, 'release-turn')
-    await d.page
-      .locator('[data-keyboard-nav="composer"]')
-      .fill('[MARK:' + prompt + '] [SCRIPTED:HOLD:' + barrier + ']', { timeout: 15000 })
-    await d.page.getByRole('button', { name: 'Send', exact: true }).click({ timeout: 10000 })
-    await expect(d.page.getByText('Hold started.', { exact: true })).toBeVisible({ timeout: 30000 })
-    const pending = join(barrier, 'reply.tmp')
-    await writeFile(pending, reply)
-    await rename(pending, join(barrier, 'release'))
-    await expect(d.page.getByText('Hold released: ' + reply)).toBeVisible({ timeout: 20000 })
-    await expect(d.page.getByRole('button', { name: 'Stop', exact: true })).toBeHidden()
-    const events = async () =>
-      (await readFile(d.server.acpEventLogPath, 'utf8'))
-        .trim()
-        .split('\n')
-        .map((line) => JSON.parse(line))
-    await expect
-      .poll(events)
-      .toContainEqual(
-        expect.objectContaining({ event: 'prompt-end', marker: prompt, stop_reason: 'end_turn' })
-      )
-    const path = new URL(d.page.url()).hash.slice(1)
-    const id = path.split('?')[0].split('/').at(-1)!
-    await d.waitForStream(workspaceId + ':s:' + id)
-    const navigate = async (to: string) =>
-      d.page.evaluate((path) => Reflect.get(window, '__LODY_E2E_BRIDGE__').navigate(path), to)
-    const today = '/desktop-core/today'
-    await navigate(today)
-    const section = d.page.locator('[data-today-date]').first()
-    await section.locator('[data-today-bullet]').first().locator('..').click({ timeout: 10000 })
-    await section.getByRole('textbox').pressSequentially(note, { timeout: 10000 })
-    await section.getByRole('textbox').press('Enter')
-    expect(await d.invoke('nativeWorkspaceMeta.ownsTodayPages', { workspaceId })).toBe(true)
-    await d.waitForStream(
-      [
-        workspaceId,
-        'td',
-        d.server.readyInfo.testAccount.userId,
-        await section.getAttribute('data-today-date')
-      ].join(':')
-    )
-    await scanAppServerStore(d, dataDir, { prompt, reply, note })
-    await d.restart(workspaceId)
-    await check()
-    await navigate(path)
-    for (const text of [prompt, reply])
-      await expect(d.page.getByText(text, { exact: false }).first()).toBeVisible({ timeout: 20000 })
-    await navigate(today)
-    await expect(d.page.getByText(note, { exact: true })).toBeVisible({ timeout: 20000 })
-    await d.page.addInitScript(() => {
-      window.addEventListener('message', (event) => {
-        if (event.source !== window) return
-        event.ports[0]?.addEventListener('message', ({ data }) => {
-          const ws = data?.result?.reply?.data
-          if (data?.type === 'rpc-response' && ws?.workspaceId && 'activeWorkspace' in ws)
-            Reflect.set(window, '__cutoverWorkspace', ws.workspaceId)
-        })
-      })
-    })
-    await d.page.reload()
-    await expect
-      .poll(() => d.page.evaluate(() => Reflect.get(window, '__cutoverWorkspace')), {
-        timeout: 15000
-      })
-      .toBe(workspaceId)
-    await expect(d.page.getByText(note, { exact: true })).toBeVisible({ timeout: 20000 })
-    await scanAppServerStore(d, dataDir, { prompt, reply, note })
-  } finally {
-    await d.dispose()
-  }
-})
-
-async function scanAppServerStore(d: Desktop, dataDir: string, canaries: Record<string, string>) {
-  const { scanDirectoryForCanaries } = await harness()
-  const target = await mkdtemp(join(d.box.root, 'app-server-audit-'))
-  const files = (await readdir(dataDir, { recursive: true })).filter((file) =>
-    /\.(sqlite3?|db)(-shm|-wal)?$/.test(file)
-  )
-  expect(files).toContain('e2ee.sqlite3')
-  for (const file of files) {
-    await mkdir(dirname(join(target, file)), { recursive: true })
-    await copyFile(join(dataDir, file), join(target, file))
-  }
-  const hits = await scanDirectoryForCanaries(target, canaries)
-  console.log({ appServerDatabasesAndSidecars: files.length, hits })
-  expect(hits).toEqual([])
 }

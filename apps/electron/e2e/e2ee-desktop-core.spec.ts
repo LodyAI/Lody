@@ -7,8 +7,7 @@ type Desktop = Awaited<ReturnType<typeof import('./e2ee-selfhost-fixture.mts').c
 const appServer = {
   binary:
     process.env.LODY_APP_SERVER_BIN ??
-    resolve(__dirname, '../../cli-rs/target/debug/lody-app-server'),
-  modules: 'step3' as const
+    resolve(__dirname, '../../cli-rs/target/debug/lody-app-server')
 }
 const test = base.extend<{ desktop: Desktop }>({
   desktop: async ({}, use, info) => {

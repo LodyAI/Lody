@@ -107,13 +107,7 @@ async function loadRuntimeModules(options = {}) {
     '../app-server-cutover-switch': {
       initAppServerCutoverSwitch: () => ({
         enabled: false,
-        source: 'default',
-        modules: {
-          workspaceMeta: false,
-          roostSessions: false,
-          todayBridge: false,
-          e2eeRuntime: false
-        }
+        source: 'default'
       })
     },
     '../platform': {
@@ -293,13 +287,7 @@ void test('AppServerRuntime is a zero-cost no-op when cutover switch is disabled
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: false,
-      source: 'default',
-      modules: {
-        workspaceMeta: false,
-        roostSessions: false,
-        todayBridge: false,
-        e2eeRuntime: false
-      }
+      source: 'default'
     }),
     discoverEndpoint: () => {
       discoverCalls += 1
@@ -349,13 +337,7 @@ void test('AppServerRuntime wires bridge manager, host control, monotonic access
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'setting',
-      modules: {
-        workspaceMeta: true,
-        roostSessions: true,
-        todayBridge: true,
-        e2eeRuntime: true
-      }
+      source: 'setting'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -562,8 +544,7 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
   const rt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     discoverEndpoint: () => {
       discoverCount += 1
@@ -633,13 +614,7 @@ void test('R4 coalesces concurrent start() calls and preserves Stable zero-expos
   const stableRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: false,
-      source: 'default',
-      modules: {
-        workspaceMeta: false,
-        roostSessions: false,
-        todayBridge: false,
-        e2eeRuntime: false
-      }
+      source: 'default'
     }),
     discoverEndpoint: () => {
       stableTouched = true
@@ -676,8 +651,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const idleRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
     queryBinaryVersion: () => '0.3.0',
@@ -775,8 +749,7 @@ void test('R4 2A graceful hot-handoff shuts down old idle server and spawns new 
   const busyRt = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env_override',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env_override'
     }),
     resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
     queryBinaryVersion: () => '0.3.0',
@@ -860,8 +833,7 @@ void test('target version sidecar drives nightly upgrade hand-off for older vers
     const olderRt = new AppServerRuntime({
       getCutoverSwitch: () => ({
         enabled: true,
-        source: 'setting',
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+        source: 'setting'
       }),
       resolveAppServerBinary: () => binaryPath,
       discoverEndpoint: () => ({
@@ -932,8 +904,7 @@ void test('target version sidecar drives nightly upgrade hand-off for older vers
     const equalRt = new AppServerRuntime({
       getCutoverSwitch: () => ({
         enabled: true,
-        source: 'setting',
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+        source: 'setting'
       }),
       resolveAppServerBinary: () => binaryPath,
       discoverEndpoint: () => ({
@@ -997,8 +968,7 @@ void test('a competing profile owner cannot receive the spawned host secret', as
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     resolveAppServerBinary: () => '/bin/lody-app-server',
     queryBinaryVersion: () => '0.1.0',
@@ -1166,8 +1136,7 @@ void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliStat
   rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1268,8 +1237,7 @@ void test('AppServerRuntime exposes live embedded agentSubsystem ElectronCliStat
   const restartRt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -1477,8 +1445,7 @@ void test('P1-3, P1-4 & P1-8: logout->login restarts stopped agent, user toggle 
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     getLocalAgentAutoStartEnabled: () => autoStartEnabled,
     discoverEndpoint: () => ({
@@ -1644,8 +1611,7 @@ void test('P0 & P1-2: default spawnAppServer overrides inherited endpoint env va
     const rt = new runtime.AppServerRuntime({
       getCutoverSwitch: () => ({
         enabled: true,
-        source: 'environment',
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+        source: 'environment'
       }),
       resolveAppServerBinary: () => '/usr/local/bin/lody-app-server',
       queryBinaryVersion: async () => '0.1.0',
@@ -1962,8 +1928,7 @@ void test('refreshAgentSubsystemStatus reads live cloudSyncActive and stopped st
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2134,8 +2099,7 @@ void test('P0: prepareSignOut and direct account switch stop lody-client via dae
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2315,8 +2279,7 @@ void test('Round 6 P1-1 & P2: session host/auth-token returns verified userId an
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2568,8 +2531,7 @@ void test('Round 7 P0: unverified fallback cookie is never paired with cached us
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -2631,8 +2593,7 @@ void test('E2EE-PR1 P1-2: workspace client starts via daemon/start independently
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     isLocalPlatform: () => false,
     authService,
@@ -2742,8 +2703,7 @@ void test('E2EE-PR 2: agentSubsystem connectedWorkspaces propagates into cli.get
   const rt = new runtime.AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'environment',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'environment'
     }),
     isLocalPlatform: () => false,
     discoverEndpoint: () => ({
@@ -2848,8 +2808,7 @@ void test('E2EE-PR 2: logout invalidates access fence without reissuing ports an
     authService,
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env'
     }),
     discoverEndpoint: () => ({
       status: 'ready',
@@ -3045,8 +3004,7 @@ void test('AppServerRuntime captures output backlog and exposes/resets incompati
   const runtime = new AppServerRuntime({
     getCutoverSwitch: () => ({
       enabled: true,
-      source: 'env',
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+      source: 'env'
     }),
     discoverEndpoint: () =>
       spawnedOnce
@@ -3197,13 +3155,7 @@ void test('collectDiagnostics queries daemon/debug-snapshot and returns counts-o
       setting: true,
       settingAvailable: true,
       nextSource: 'setting',
-      restartRequired: false,
-      modules: {
-        workspaceMeta: true,
-        roostSessions: true,
-        todayBridge: true,
-        e2eeRuntime: true
-      }
+      restartRequired: false
     }),
     discoverEndpoint: () => ({
       status: 'ready',

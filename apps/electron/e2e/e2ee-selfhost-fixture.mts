@@ -64,7 +64,6 @@ export async function closeDesktopApp(app: ElectronApplication, quitTimeoutMs = 
 
 export async function createDesktop(appServer?: {
   binary: string
-  modules: 'step2' | 'step3'
   attach?: () => Promise<{ endpoint: string; uiToken: string }>
 }) {
   const { startMobileSelfhostServer } =
@@ -185,7 +184,6 @@ export async function createDesktop(appServer?: {
       ...(await allocateE2eeHostEndpoint()),
       ...(appServer && {
         LODY_DESKTOP_APP_SERVER: '1',
-        LODY_DESKTOP_APP_SERVER_MODULES: appServer.modules,
         LODY_APP_SERVER_BIN: appServer.binary
       }),
       ...(!appServer && { LODY_NATIVE_WORKSPACE_META: '1', LODY_NATIVE_E2EE: '1' }),

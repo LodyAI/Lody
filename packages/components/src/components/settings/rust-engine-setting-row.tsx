@@ -9,14 +9,6 @@ type RustEngineView = Awaited<
   ReturnType<NonNullable<ReturnType<typeof getIpcServices>>['app']['getAppServerCutoverSwitch']>
 >;
 
-/** One switch moves the whole engine, so it always turns on every cutover module. */
-const ALL_CUTOVER_MODULES = {
-  workspaceMeta: true,
-  roostSessions: true,
-  todayBridge: true,
-  e2eeRuntime: true,
-};
-
 /**
  * Desktop only: runs Lody on the Rust `lody-app-server`, with the local agent daemon
  * inside it. Main reports the setting available only on Nightly/Canary builds for
@@ -71,9 +63,7 @@ export function RustEngineSettingRow() {
         disabled={locked}
         aria-label={label}
         onCheckedChange={(enabled) => {
-          void getIpcServices()
-            ?.app.setAppServerCutoverEnabled({ enabled, modules: ALL_CUTOVER_MODULES })
-            .then(setView);
+          void getIpcServices()?.app.setAppServerCutoverEnabled(enabled).then(setView);
         }}
       />
     </CompactRow>

@@ -58,13 +58,7 @@ void test('initRendererAppServerBridge stays idle when cutover switch is disable
     async invoke(channel) {
       if (channel === 'app.getAppServerCutoverSwitch') {
         return {
-          enabled: false,
-          modules: {
-            workspaceMeta: false,
-            roostSessions: false,
-            todayBridge: false,
-            e2eeRuntime: false
-          }
+          enabled: false
         }
       }
       return null
@@ -260,11 +254,7 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
   const router = createAppServerIpcRouter({
     client,
     docBridge,
-    fallbackIpc,
-    getCutoverState: () => ({
-      enabled: true,
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    })
+    fallbackIpc
   })
 
   try {
@@ -445,10 +435,6 @@ void test('e2ee.resetIdentity attaches expectedAccountId from auth.getLoginState
     const router = createAppServerIpcRouter({
       client,
       docBridge: new AppServerDocBridgeAdapter({ client }),
-      getCutoverState: () => ({
-        enabled: true,
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-      }),
       fallbackIpc: {
         invoke: async (channel) => {
           if (channel === 'auth.getLoginState') {
@@ -607,10 +593,6 @@ void test('E2EE-PR 2: renderer router routes content crypto, signed RPC, and loc
     const router = createAppServerIpcRouter({
       client,
       docBridge: new AppServerDocBridgeAdapter({ client }),
-      getCutoverState: () => ({
-        enabled: true,
-        modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-      }),
       fallbackIpc: {
         invoke: async (channel) => {
           if (channel === 'auth.getLoginState') {
@@ -1017,11 +999,7 @@ void test('e2eeRuntime routes account pairing and device management channels to 
   const router = createAppServerIpcRouter({
     client,
     docBridge,
-    fallbackIpc,
-    getCutoverState: () => ({
-      enabled: true,
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    })
+    fallbackIpc
   })
 
   const prevWindow = globalThis.window
@@ -1163,11 +1141,7 @@ void test('e2eeRuntime routes member management channels to lody-app-server with
         return () => {}
       },
       send() {}
-    },
-    getCutoverState: () => ({
-      enabled: true,
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    })
+    }
   })
   const offer = { workspaceId: 'ws-m', token: 'f'.repeat(64) }
   const anchor = { checkpointPosition: 3, checkpointHash: 'a'.repeat(64) }
@@ -1279,11 +1253,7 @@ void test('e2eeRuntime routes machine sharing and remote pairing to lody-app-ser
         return () => {}
       },
       send() {}
-    },
-    getCutoverState: () => ({
-      enabled: true,
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    })
+    }
   })
   const session = '2'.repeat(32)
   const change = { kind: 'machine', sharedWithTeam: true }
@@ -1460,11 +1430,7 @@ void test('E2EE recovery: renderer router routes all 19 recovery channels throug
       },
       on: () => () => {},
       send: () => {}
-    },
-    getCutoverState: () => ({
-      enabled: true,
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    })
+    }
   })
 
   try {
@@ -1574,11 +1540,7 @@ void test('human-paced recovery actions survive past 30s renderer timeout while 
       },
       on: () => () => {},
       send: () => {}
-    },
-    getCutoverState: () => ({
-      enabled: true,
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    })
+    }
   })
 
   try {
@@ -1657,10 +1619,6 @@ void test('E2EE push listeners subscribed before bridge ready receive events and
   const router = createAppServerIpcRouter({
     client,
     docBridge,
-    getCutoverState: () => ({
-      enabled: true,
-      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
-    }),
     fallbackIpc: {
       async invoke() {
         return null
@@ -1769,7 +1727,6 @@ void test('private chats are offered in Rust mode and go to the app server', asy
   const router = createAppServerIpcRouter({
     client,
     docBridge: new AppServerDocBridgeAdapter({ client }),
-    getCutoverState: () => ({ enabled: true, modules: { e2eeRuntime: true } }),
     fallbackIpc: {
       invoke: async () => assert.fail('a private chat must not reach Main'),
       on: () => () => {}

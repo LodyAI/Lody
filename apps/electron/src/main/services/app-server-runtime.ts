@@ -70,7 +70,6 @@ export interface AppServerBridgeStatus {
   readonly accountEpoch: number
   readonly workspaceEpoch: number
   readonly source: AppServerCutoverSwitch['source']
-  readonly modules: AppServerCutoverSwitch['modules']
   readonly ownership: AppServerOwnership
   readonly serverInstanceId: string | null
   readonly connectionEpoch: number | null
@@ -483,12 +482,12 @@ export class AppServerRuntime {
   }
 
   /**
-   * True when `lody-app-server` owns desktop E2EE custody (`e2eeRuntime` cutover
+   * True when `lody-app-server` owns desktop E2EE custody (cutover
    * enabled and HostControl is active), fencing legacy Main `e2ee-account-runtime`.
    */
   isE2eeCutoverActive(): boolean {
     const cutover = this.getCutoverSwitch()
-    return cutover.enabled && cutover.modules.e2eeRuntime && this.isHostControlActive
+    return cutover.enabled && this.isHostControlActive
   }
 
   /**
@@ -521,8 +520,8 @@ export class AppServerRuntime {
     return {
       version: 1 as const,
       switch: {
-        workspaceMeta: cutover.modules.workspaceMeta,
-        encrypted: cutover.modules.e2eeRuntime,
+        workspaceMeta: cutover.enabled,
+        encrypted: cutover.enabled,
         source: source as 'environment' | 'setting' | 'default'
       },
       ...(version ? { engine: { version, build: 'app-server', protocolVersion: 1 } } : {}),
@@ -546,7 +545,6 @@ export class AppServerRuntime {
       accountEpoch: this.accountEpoch,
       workspaceEpoch: this.workspaceEpoch,
       source: cutover.source,
-      modules: cutover.modules,
       ownership: this.ownership,
       serverInstanceId: this.serverInstanceId,
       connectionEpoch: this.connectionEpoch,

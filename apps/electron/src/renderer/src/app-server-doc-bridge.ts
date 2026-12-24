@@ -4,7 +4,6 @@ import {
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_CLIENT_UNSUBSCRIBE_EVENTS
 } from '../../shared/app-server-wire'
-import type { AppServerCutoverModuleMap } from '../../main/app-server-cutover-switch'
 import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
 import { createAppServerTerminalAndFilesBridge } from './app-server-terminal-files'
 import { createAppServerWorkspace, WORKSPACE_CHANNEL_PREFIX } from './app-server-workspace'
@@ -73,11 +72,6 @@ export type AppServerClientCommand =
       readonly schema_version: number
       readonly payload: unknown
     }
-
-export interface AppServerCutoverRoutingState {
-  readonly enabled: boolean
-  readonly modules: AppServerCutoverModuleMap
-}
 
 export interface RendererIpcFallback {
   readonly privateSessions?: boolean
@@ -463,7 +457,6 @@ export function createAppServerIpcRouter(options: {
   readonly client: AppServerBridgeClient
   readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
-  readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
   /** How each encrypted workspace was last opened, to open it again on a new connection. */
   const openedE2ee = new Map<string, unknown>()
@@ -539,14 +532,11 @@ export function createAppServerIpcRouter(options: {
       const terminalOrFiles = terminalAndFiles.handleInvoke(channel, args)
       if (terminalOrFiles) return await terminalOrFiles
 
-      const cutover = options.getCutoverState()
-      if (!cutover.enabled || !cutover.modules.e2eeRuntime || !isBridgedE2eeChannel(channel)) {
+      if (!isBridgedE2eeChannel(channel)) {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
       await workspace.whenConnected()
 
-      // Desktop E2EE custody & lifecycle channels routed to `lody-app-server`
-      // when `e2eeRuntime` cutover is active (`E2EE-PR 1`).
       if (channel === 'e2ee.prepareCreation') {
         const input = (args[0] ?? {}) as Record<string, unknown>
         return await executeE2ee('desktop_prepare_creation', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
@@ -1175,27 +1165,19 @@ export function createAppServerIpcRouter(options: {
       const stopTerminal = terminalAndFiles.handleOn(channel, listener)
       if (stopTerminal) return stopTerminal
       if (channel === E2EE_RECOVERY_PROGRESS_CHANNEL) {
-        const cutover = options.getCutoverState()
-        if (cutover.enabled && cutover.modules.e2eeRuntime) {
-          e2eeRecoveryProgressListeners.add(listener)
-          return () => {
-            e2eeRecoveryProgressListeners.delete(listener)
-          }
+        e2eeRecoveryProgressListeners.add(listener)
+        return () => {
+          e2eeRecoveryProgressListeners.delete(listener)
         }
       }
       if (channel === E2EE_ACCESS_LOST_CHANNEL || channel === E2EE_SEALING_HELD_CHANNEL) {
-        const cutover = options.getCutoverState()
-        if (cutover.enabled && cutover.modules.e2eeRuntime) {
-          const targetSet =
-            channel === E2EE_ACCESS_LOST_CHANNEL
-              ? e2eeAccessLostListeners
-              : e2eeSealingHeldListeners
-          targetSet.add(listener)
-          ensureE2eeEventBridge()
-          return () => {
-            targetSet.delete(listener)
-            releaseE2eeEventBridgeIfUnused()
-          }
+        const targetSet =
+          channel === E2EE_ACCESS_LOST_CHANNEL ? e2eeAccessLostListeners : e2eeSealingHeldListeners
+        targetSet.add(listener)
+        ensureE2eeEventBridge()
+        return () => {
+          targetSet.delete(listener)
+          releaseE2eeEventBridgeIfUnused()
         }
       }
       return options.fallbackIpc.on(channel, listener)
@@ -1241,23 +1223,11 @@ export async function initRendererAppServerBridge(
   if (activeRendererBridge) return activeRendererBridge
   if (!ipc || typeof ipc.acquireBridgePort !== 'function') return null
 
-  let cutover: AppServerCutoverRoutingState | null = null
-  try {
-    const raw = await ipc.invoke('app.getAppServerCutoverSwitch')
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      typeof (raw as { enabled?: unknown }).enabled === 'boolean'
-    ) {
-      cutover = raw as AppServerCutoverRoutingState
-    }
-  } catch {
-    return null
-  }
-
-  if (!cutover?.enabled) {
-    return null
-  }
+  // Main decides once per launch, so the answer holds for the life of this page.
+  const cutover = (await ipc.invoke('app.getAppServerCutoverSwitch').catch(() => null)) as {
+    enabled?: unknown
+  } | null
+  if (cutover?.enabled !== true) return null
 
   const client = new AppServerBridgeClient()
   // Rust mode never falls back to the page's own stores: they are a different copy of the data.
@@ -1274,27 +1244,14 @@ export async function initRendererAppServerBridge(
   void connect()
   const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
 
-  let currentState: AppServerCutoverRoutingState = cutover
-  client.onFenceUpdated(() => {
-    void ipc
-      .invoke('app.getAppServerCutoverSwitch')
-      .then((next) => {
-        if (next && typeof next === 'object') {
-          currentState = next as AppServerCutoverRoutingState
-        }
-      })
-      .catch(() => {})
-  })
-
   const docBridge = new AppServerDocBridgeAdapter({
     client,
-    isModeActive: () => currentState.enabled && client.isConnected
+    isModeActive: () => client.isConnected
   })
   const router = createAppServerIpcRouter({
     client,
     docBridge,
-    fallbackIpc: ipc,
-    getCutoverState: () => currentState
+    fallbackIpc: ipc
   })
 
   const session: RendererAppServerSession = {
