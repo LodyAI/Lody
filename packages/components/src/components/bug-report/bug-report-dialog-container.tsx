@@ -22,6 +22,7 @@ import {
   NATIVE_ENGINE_DIAGNOSTICS_MAX_BYTES,
   NativeEngineDiagnosticsSchema,
 } from '@lody/cloud-api/native-engine-diagnostics';
+import { toast } from '@/lib/toast';
 import { appendClientBuildInfo } from '@/lib/client-build-info';
 import { buildClientLogUploadWithin, recordClientLog } from '@/lib/client-log';
 import {
@@ -31,6 +32,7 @@ import {
 } from './bug-report-dialog';
 
 const CLIENT_LOG_UPLOAD_WAIT_MS = 5000;
+const REPORT_TOAST = 'bug-report';
 
 type PendingReport = {
   workspaceId: string;
@@ -93,6 +95,12 @@ export function BugReportDialogContainer() {
           : 'unknown';
   const descriptionOnly = reportMode !== 'ordinary';
   const [state, setState] = useState<BugReportSubmitState>({ status: 'idle' });
+  const openRef = useRef(open);
+  openRef.current = open;
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  // Set while a toast brings the dialog back to show a report's outcome.
+  const showing = useRef(false);
   // Encrypted workspaces may attach counts-only native diagnostics, previewed and
   // included by default: the user sees the exact text and can leave it out.
   const [nativePreview, setNativePreview] = useState<{
@@ -121,6 +129,7 @@ export function BugReportDialogContainer() {
 
   const cancelSubmission = useCallback(() => {
     submissionGeneration.current += 1;
+    toast.dismiss(REPORT_TOAST);
     submitting.current = false;
     const active = attachment.current;
     attachment.current = null;
@@ -133,41 +142,89 @@ export function BugReportDialogContainer() {
     return cancelSubmission;
   }, [workspaceId, user?.id, cancelSubmission]);
 
-  const uploadDiagnostics = useCallback(async (report: PendingReport) => {
-    attachment.current?.abort();
-    const controller = new AbortController();
-    attachment.current = controller;
-    pendingReport.current = report;
-    const saved = {
-      status: 'success' as const,
-      bugReportId: report.bugReportId,
-      withLogs: report.withLogs,
-      attachment: report.attachment,
-    };
-    // The report is already durable. Optional diagnostics must never hold its ID
-    // or dismissal hostage, including during a retry.
-    setState({ ...saved, clientDiagnostics: 'uploading' });
-    let attached = false;
-    try {
-      const attach =
-        report.attachment === 'native' ? attachNativeDiagnostics : attachClientDiagnostics;
-      attached = (
-        await attach({
-          workspaceId: report.workspaceId,
-          bugReportId: report.bugReportId,
-          diagnostics: report.diagnostics,
-          sessionToken: readStoredAuthToken() ?? '',
-          signal: controller.signal,
-        })
-      ).ok;
-    } catch {
-      // A missing host capability must not undo an already-created report either.
+  const show = useCallback(() => {
+    toast.dismiss(REPORT_TOAST);
+    showing.current = true;
+    setOpen(true);
+  }, [setOpen]);
+
+  // Any other way in starts a new report once the previous one is filed. Its
+  // diagnostics finish uploading; only their status has nowhere left to show.
+  useEffect(() => {
+    if (!open) return;
+    if (!showing.current && stateRef.current.status === 'success') {
+      attachment.current = null;
+      pendingReport.current = null;
+      setState({ status: 'idle' });
     }
-    if (attachment.current !== controller) return;
-    attachment.current = null;
-    if (attached) pendingReport.current = null;
-    setState({ ...saved, clientDiagnostics: attached ? 'uploaded' : 'failed' });
-  }, []);
+    showing.current = false;
+  }, [open]);
+
+  // The dialog closed on submit, so a toast carries the outcome and the way back.
+  const reportOutcome = useCallback(
+    (outcome: { error: string } | { filed: true }) => {
+      if (openRef.current) toast.dismiss(REPORT_TOAST);
+      else if ('error' in outcome)
+        toast.error(outcome.error, {
+          id: REPORT_TOAST,
+          duration: 0,
+          action: { label: t('common.edit', 'Edit'), onClick: show },
+        });
+      else
+        toast.success(t('bugReport.successTitle', 'Bug report uploaded'), {
+          id: REPORT_TOAST,
+          action: { label: t('common.view', 'View'), onClick: show },
+        });
+    },
+    [show, t]
+  );
+
+  const uploadDiagnostics = useCallback(
+    async (report: PendingReport) => {
+      attachment.current?.abort();
+      const controller = new AbortController();
+      attachment.current = controller;
+      pendingReport.current = report;
+      const saved = {
+        status: 'success' as const,
+        bugReportId: report.bugReportId,
+        withLogs: report.withLogs,
+        attachment: report.attachment,
+      };
+      // The report is already durable. Optional diagnostics must never hold its ID
+      // or dismissal hostage, including during a retry.
+      setState({ ...saved, clientDiagnostics: 'uploading' });
+      reportOutcome({ filed: true });
+      let attached = false;
+      try {
+        const attach =
+          report.attachment === 'native' ? attachNativeDiagnostics : attachClientDiagnostics;
+        attached = (
+          await attach({
+            workspaceId: report.workspaceId,
+            bugReportId: report.bugReportId,
+            diagnostics: report.diagnostics,
+            sessionToken: readStoredAuthToken() ?? '',
+            signal: controller.signal,
+          })
+        ).ok;
+      } catch {
+        // A missing host capability must not undo an already-created report either.
+      }
+      if (attachment.current !== controller) return;
+      attachment.current = null;
+      if (attached) pendingReport.current = null;
+      setState({ ...saved, clientDiagnostics: attached ? 'uploaded' : 'failed' });
+      if (!attached && !openRef.current)
+        toast.error(
+          report.attachment === 'native'
+            ? t('bugReport.nativeDiagnosticsFailed')
+            : t('bugReport.clientDiagnosticsFailed'),
+          { id: REPORT_TOAST, action: { label: t('common.view', 'View'), onClick: show } }
+        );
+    },
+    [reportOutcome, show, t]
+  );
 
   // Offline machines cannot answer the log-upload RPC, so they are not listed.
   const machines = useMemo<BugReportMachineOption[]>(() => {
@@ -193,6 +250,14 @@ export function BugReportDialogContainer() {
     return (lastUsed ?? machines[0])?.id ?? null;
   }, [machines, workspaceId]);
 
+  const settle = useCallback(
+    (next: Extract<BugReportSubmitState, { status: 'success' | 'error' }>) => {
+      setState(next);
+      reportOutcome(next.status === 'error' ? { error: next.message } : { filed: true });
+    },
+    [reportOutcome]
+  );
+
   const handleSubmit = useCallback(
     async ({ machineId, description }: { machineId: MachineId | null; description: string }) => {
       const reporterUserId = user?.id;
@@ -208,6 +273,13 @@ export function BugReportDialogContainer() {
       const generation = ++submissionGeneration.current;
       const isCurrent = () => submissionGeneration.current === generation;
       setState({ status: 'submitting' });
+      setOpen(false);
+      toast(
+        machineId != null
+          ? t('bugReport.submitting', 'Uploading logs...')
+          : t('bugReport.submittingNoLogs', 'Submitting...'),
+        { id: REPORT_TOAST, duration: 0 }
+      );
       const finish = (bugReportId: string, withLogs: boolean) => {
         if (isCurrent())
           void uploadDiagnostics({
@@ -240,7 +312,7 @@ export function BugReportDialogContainer() {
             });
             return;
           }
-          setState(
+          settle(
             result.ok
               ? {
                   status: 'success',
@@ -265,13 +337,13 @@ export function BugReportDialogContainer() {
           if (result.ok) {
             finish(result.bugReportId, false);
           } else {
-            setState({ status: 'error', message: result.error });
+            settle({ status: 'error', message: result.error });
           }
           return;
         }
 
         if (!runtime) {
-          setState({
+          settle({
             status: 'error',
             message: t('bugReport.notReady', 'Workspace connection is not ready yet.'),
           });
@@ -284,7 +356,7 @@ export function BugReportDialogContainer() {
         });
         if (!isCurrent()) return;
         if (!minted.ok) {
-          setState({ status: 'error', message: minted.error });
+          settle({ status: 'error', message: minted.error });
           return;
         }
         recordClientLog('info', 'bug_report.submitting', undefined, { machineId });
@@ -305,7 +377,7 @@ export function BugReportDialogContainer() {
           finish(response.bugReportId, true);
           return;
         }
-        setState({
+        settle({
           status: 'error',
           message:
             response?.error ??
@@ -316,7 +388,7 @@ export function BugReportDialogContainer() {
         });
       } catch (error) {
         if (isCurrent())
-          setState({
+          settle({
             status: 'error',
             message: error instanceof Error ? error.message : String(error),
           });
@@ -331,6 +403,8 @@ export function BugReportDialogContainer() {
       user?.id,
       workspaceId,
       uploadDiagnostics,
+      settle,
+      setOpen,
       reportMode,
       nativeDiagnostics,
       nativeIncluded,
@@ -338,8 +412,10 @@ export function BugReportDialogContainer() {
   );
 
   const handleClose = useCallback(() => {
-    cancelSubmission();
     setOpen(false);
+    // A report on its way keeps going; its toast still says how it ended.
+    if (submitting.current) return;
+    cancelSubmission();
     setState({ status: 'idle' });
   }, [setOpen, cancelSubmission]);
 

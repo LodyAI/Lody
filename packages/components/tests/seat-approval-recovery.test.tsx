@@ -78,6 +78,7 @@ it('refreshes payment at the actual approval click and waits for it before admit
   await act(async () => approve.click());
   expect(io.refresh).toHaveBeenCalledOnce();
   expect(io.review).not.toHaveBeenCalled();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   await act(async () => finish());
   expect(io.review).toHaveBeenCalledWith({ requestId: 'r1', decision: 'approved' });
 });

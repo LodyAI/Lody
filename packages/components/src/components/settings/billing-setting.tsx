@@ -135,9 +135,9 @@ function CloudBillingSettings() {
   const referral = useCheckoutReferralOffer({
     enabled: Boolean(
       workspaceId &&
-        overview?.referralRewardsSupported &&
-        overview.canManageBilling &&
-        overview.effectivePlanTier === 'free'
+      overview?.referralRewardsSupported &&
+      overview.canManageBilling &&
+      overview.effectivePlanTier === 'free'
     ),
     workspaceId: workspaceId ?? undefined,
   });
@@ -233,6 +233,8 @@ function CloudBillingSettings() {
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelPending, setCancelPending] = useState(false);
   const [switchIntervalDialogOpen, setSwitchIntervalDialogOpen] = useState(false);
+  const switchIntervalDialogOpenRef = useRef(switchIntervalDialogOpen);
+  switchIntervalDialogOpenRef.current = switchIntervalDialogOpen;
   const [switchIntervalPending, setSwitchIntervalPending] = useState(false);
   const [targetInterval, setTargetInterval] = useState<BillingInterval>('month');
   const intervalPreviewAction = useRef(previewSubscriptionIntervalChange);
@@ -671,6 +673,7 @@ function CloudBillingSettings() {
         reason_code: 'interval_change_failed',
       });
       setIntervalError(getBillingErrorCode(error) ?? 'unknown');
+      if (!switchIntervalDialogOpenRef.current) toast.error(t('billing.switchIntervalError'));
       reloadInvoices();
     } finally {
       setSwitchIntervalPending(false);
@@ -1036,6 +1039,7 @@ function ManagedBillingInvoiceDetails({
   onClose: () => void;
   onCanceled: () => void;
 }) {
+  const { t } = useTranslation();
   const getDetail = useCloudAction(cloudOperations.billing.getBillingInvoice);
   const cancelInvoice = useCloudAction(cloudOperations.billing.cancelPendingSeatInvoice);
   const [detail, setDetail] = useState<BillingInvoiceDetail | null>(null);
@@ -1075,15 +1079,13 @@ function ManagedBillingInvoiceDetails({
     setCancelError(false);
     try {
       await cancelInvoice({ workspaceId, invoiceId: invoice.id });
-      if (alive.current) {
-        onCanceled();
-        setReload((value) => value + 1);
-      }
+      onCanceled();
+      if (alive.current) setReload((value) => value + 1);
     } catch {
       if (alive.current) {
         setCancelError(true);
         setReload((value) => value + 1);
-      }
+      } else toast.error(t('billing.invoiceCancelError'));
     } finally {
       if (alive.current) setCancelPending(false);
     }

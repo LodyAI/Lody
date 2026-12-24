@@ -120,12 +120,7 @@ export function BillingIntervalDialog({
     rows.push([t('billing.switchLineDueNow'), preview.amountDueNow]);
   }
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(value) => {
-        if (!pending) onOpenChange(value);
-      }}
-    >
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Content>
         <Dialog.Header>
           <Dialog.Title>
@@ -276,7 +271,7 @@ export function BillingIntervalDialog({
           )}
         </div>
         <Dialog.Footer>
-          <Button variant="ghost" disabled={pending} onClick={() => onOpenChange(false)}>
+          <Button variant="ghost" onClick={() => onOpenChange(false)}>
             {t(result ? 'common.close' : 'common.cancel')}
           </Button>
           {!result && needsRecovery && !terminalError && (
