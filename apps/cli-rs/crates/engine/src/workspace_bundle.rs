@@ -1999,8 +1999,10 @@ mod tests {
         )
         .expect("seed meta");
 
+        let roost_room =
+            |session: &str| RoomKey::new(RoomKind::RoostStream, format!("{}:sh:{session}", ws.0));
         // 2. Genuine empty Roost stream (room exists, 0 turns).
-        let empty_room = RoomKey::new(RoomKind::RoostStream, "session-empty".to_string());
+        let empty_room = roost_room("empty");
         hub.ensure_room(&ws, &empty_room, BTreeMap::new())
             .expect("ensure empty roost stream");
 
@@ -2008,7 +2010,7 @@ mod tests {
         let src_dir = tempfile::TempDir::new().expect("src");
         let src_hub = LoroEngineHub::open_dir(src_dir.path(), MachineId("m-src".to_string()))
             .expect("open src hub");
-        let src_room = RoomKey::new(RoomKind::RoostStream, "session-incomplete".to_string());
+        let src_room = roost_room("incomplete");
         src_hub
             .ensure_room(&ws, &src_room, BTreeMap::new())
             .expect("ensure src stream");
@@ -2091,7 +2093,7 @@ mod tests {
         );
 
         // 4. Corrupt rawEntry and unsupported lodyHistory envelope.
-        let corrupt_room = RoomKey::new(RoomKind::RoostStream, "session-corrupt".to_string());
+        let corrupt_room = roost_room("corrupt");
         hub.ensure_room(&ws, &corrupt_room, BTreeMap::new())
             .expect("ensure corrupt");
         drop(
@@ -2106,7 +2108,7 @@ mod tests {
             })
             .expect("create corrupt turn"),
         );
-        let env_room = RoomKey::new(RoomKind::RoostStream, "session-lodyenv".to_string());
+        let env_room = roost_room("lodyenv");
         hub.ensure_room(&ws, &env_room, BTreeMap::new())
             .expect("ensure lodyenv");
         drop(
@@ -2447,9 +2449,9 @@ mod tests {
             .expect("release recv");
         hub.set_workspace_sealing_state(&ws, Some(1), false)
             .expect("enable sealing");
-        hub.configure_remote(
-            &ws,
-            RemoteConfig {
+        hub.execute(loro_repo_engine::ClientRequest::ConfigureRemote {
+            namespace: ws.0.clone(),
+            remote: RemoteConfig {
                 remote_id: "r_enc".into(),
                 base_url: "https://streams.invalid".into(),
                 encrypted: true,
@@ -2462,7 +2464,7 @@ mod tests {
                 shard_urls: None,
                 aad_domain: None,
             },
-        )
+        })
         .expect("configure encrypted remote");
 
         let doc = LoroDoc::new();

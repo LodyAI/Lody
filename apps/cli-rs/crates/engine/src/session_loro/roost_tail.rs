@@ -11,7 +11,7 @@ pub(in crate::session_loro) fn roost_replace_tail_locked(
     from_business_id: &str,
     replacement: &Value,
 ) -> PortResult<()> {
-    let room = resolve_roost_active_room(hub, workspace_id, session_id)?;
+    let room = canonical_roost_room(workspace_id, session_id)?;
     let owner_b64 = hub.roost_owner_b64().to_string();
     let local_owner_hex = roost_owner_hex(&owner_b64)?;
     let writer = RoostRoomWriter {

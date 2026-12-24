@@ -89,6 +89,7 @@ mod session_inbox_deliver_tests;
 pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
 pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
+mod cloud_mounts;
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
@@ -96,7 +97,6 @@ mod prompt_provenance;
 pub mod pty;
 mod rate_limits;
 mod remote_read_sync;
-pub mod remote_sync_runner;
 mod roost_history;
 mod runtime_query;
 mod runtime_workdir;
@@ -204,10 +204,6 @@ use lody_telemetry::ResultObserveExt as _;
 use parking_lot::RwLock;
 pub use pr_poller_runner::{
     PrPollPassSummary, PrPollTargetSpec, collect_workspace_pr_poll_targets, poll_github_targets,
-};
-pub use remote_sync_runner::{
-    DEFAULT_CLOUD_REMOTE_ID, RemoteSyncWakeReason, WorkspaceRemoteSyncState,
-    tick_workspace_remote_sync, tick_workspace_remote_sync_at,
 };
 use schedule_runner::tick_workspace_schedules;
 use serde_json::{Value, json};
@@ -908,31 +904,12 @@ impl DaemonRuntime {
         }
     }
 
-    /// Signals an explicit remote-sync reconnect for `workspace_id`, clearing any active
-    /// failure backoff window and waking the workspace supervisor immediately.
-    pub fn request_workspace_remote_reconnect(&self, workspace_id: &WorkspaceId) {
-        self.spawn_restore_machine_document(workspace_id);
-        let wake_opt = {
-            let table = self.workspaces.read();
-            let Some(mount) = table.get(workspace_id) else {
-                return;
-            };
-            if let Some(sync) = mount.remote_sync_state() {
-                sync.lock().request_reconnect();
-            }
-            mount.supervisor_wake().cloned()
-        };
-        if let Some(wake) = wake_opt {
-            wake.notify_one();
-        }
-    }
-
-    pub(crate) fn request_all_workspaces_remote_reconnect(&self) {
+    /// Runs once the cloud connection is attached: the state it needs may predate it.
+    pub(crate) fn wake_mounts_after_cloud_attach(&self) {
         for view in self.workspaces.read().list_views() {
             self.spawn_restore_machine_document(&view.workspace_id);
         }
-        let wakes = self.workspaces.read().request_all_remote_reconnects();
-        for wake in wakes {
+        for wake in self.workspaces.read().supervisor_wakes() {
             wake.notify_one();
         }
     }
@@ -1000,11 +977,7 @@ impl DaemonRuntime {
         self.archived_sessions
             .write()
             .retain(|(ws, _), _| ws != workspace_id);
-        ignore_unwired(
-            self.deps
-                .engine
-                .remove_workspace_remote(workspace_id, DEFAULT_CLOUD_REMOTE_ID),
-        )?;
+        ignore_unwired(self.deps.engine.remove_workspace_remotes(workspace_id))?;
         self.deps.inbox.erase_workspace_inbox(workspace_id)?;
         self.deps.diff_store.erase_workspace_diffs(workspace_id)?;
         ignore_unwired(

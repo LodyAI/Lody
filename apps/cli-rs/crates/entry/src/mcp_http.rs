@@ -570,7 +570,7 @@ fn builtin_mcp_tool_definitions() -> Value {
         {
             "name": "lody_session_manage",
             "title": "Manage Lody sessions",
-            "description": "Manage Sessions: rename, archive, settle (only on explicit user request), change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.",
+            "description": "Manage Sessions: rename, archive, settle, change logical parent, request a share link, and link, unlink or list pull requests (PR) of this Session.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],

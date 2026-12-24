@@ -9,10 +9,7 @@
 use crate::data_plane::{encode_flock_vv, merge_hlc_into_vv};
 use crate::hub::wire_to_value;
 use flock::{ExportBundle, ExportRecord, Hlc, VersionVector as FlockVersionVector};
-use lody_ports::{
-    DataPlaneDelta, DataPlaneSyncResult, PortError, PortErrorKind, PortResult,
-    WireChunkExportOutcome,
-};
+use lody_ports::{DataPlaneDelta, DataPlaneSyncResult, PortError, PortErrorKind, PortResult};
 use loro_repo_engine::{ClientRequest, RepoEngine, RoomKey, RoomKind, RpcResult};
 use loro_repo_types::{ClientEnvelope, ServerMessage, TxId, WireValue};
 use parking_lot::{Condvar, Mutex};
@@ -197,7 +194,6 @@ impl FlockRoomCacheEntry {
 
 enum WatcherCmd {
     Subscribe { namespace: String, room: RoomKey },
-    Unsubscribe { sub_id: u64 },
 }
 
 struct CacheInner {
@@ -352,135 +348,6 @@ impl FlockSyncCache {
         None
     }
 
-    /// Low-memory variant of [`Self::try_export_delta`] that streams wire Flock JSON chunks
-    /// directly to `on_chunk` without holding all chunks or a `serde_json::Value` tree in RAM.
-    pub(crate) fn try_stream_wire_chunks(
-        &self,
-        namespace: &str,
-        room: &RoomKey,
-        current_tx: TxId,
-        have_vv: Option<&FlockVersionVector>,
-        max_chunk_bytes: usize,
-        on_chunk: &mut dyn FnMut(Vec<u8>) -> PortResult<()>,
-    ) -> Option<PortResult<WireChunkExportOutcome>> {
-        if current_tx == TxId::ZERO {
-            return None;
-        }
-        let key = room_cache_key(namespace, room);
-        let mut rooms = self.inner.rooms.lock();
-
-        for _ in 0..WATCHER_WAIT_MAX_SLICES {
-            let Some(entry) = rooms.get(&key) else {
-                break;
-            };
-            let watcher_pending =
-                (entry.sub_id.is_some() || entry.sub_starting) && entry.room_tx_id != TxId::ZERO;
-            if !watcher_pending || entry.room_tx_id >= current_tx {
-                break;
-            }
-            if self
-                .inner
-                .notify
-                .wait_for(&mut rooms, WATCHER_WAIT_SLICE)
-                .timed_out()
-            {
-                break;
-            }
-        }
-
-        let entry = rooms.get_mut(&key)?;
-        if entry.room_tx_id != current_tx {
-            return None;
-        }
-
-        let hv = have_vv?;
-        if flock_vv_dominates(hv, &entry.version) {
-            if !entry.recent_overflowed
-                && (entry.recent_bytes > FLOCK_SYNC_RECENT_MAX_BYTES / 2
-                    || entry.recent_entries.len() > FLOCK_SYNC_RECENT_MAX_ENTRIES / 2)
-            {
-                entry.floor_version = entry.version.clone();
-                entry.recent_entries.clear();
-                entry.recent_bytes = 0;
-            }
-            return Some(Ok(WireChunkExportOutcome::Streamed {
-                server_version: Some(entry.encoded_version.clone()),
-                chunk_count: 0,
-            }));
-        }
-        if !entry.recent_overflowed && flock_vv_dominates(hv, &entry.floor_version) {
-            // Snapshot only the delta records under the lock, then release the lock before
-            // invoking `on_chunk` (which may block on a bounded channel).
-            let server_version = Some(entry.encoded_version.clone());
-            let mut pending: Vec<(String, ExportRecord)> = Vec::new();
-            for (k, reg) in &entry.recent_entries {
-                if !hlc_dominated_by(hv, &reg.peer_id, reg.hlc) {
-                    pending.push((k.clone(), reg.record.clone()));
-                }
-            }
-            drop(rooms);
-
-            let limit = max_chunk_bytes.max(16 * 1024);
-            let mut buf: Vec<u8> = Vec::new();
-            let mut entry_buf: Vec<u8> = Vec::with_capacity(1024);
-            let mut chunk_entries = 0usize;
-            let mut chunk_count = 0usize;
-            for (k, record) in pending {
-                entry_buf.clear();
-                if let Err(err) = serde_json::to_writer(&mut entry_buf, &k) {
-                    return Some(Err(PortError::new(
-                        PortErrorKind::Internal,
-                        err.to_string(),
-                    )));
-                }
-                entry_buf.push(b':');
-                if let Err(err) = serde_json::to_writer(&mut entry_buf, &record) {
-                    return Some(Err(PortError::new(
-                        PortErrorKind::Internal,
-                        err.to_string(),
-                    )));
-                }
-                // Flush before appending if adding this record would exceed the soft target
-                // `limit`; a single valid record larger than `limit` is emitted intact alone.
-                if chunk_entries > 0 && buf.len() + entry_buf.len() + 3 > limit {
-                    buf.extend_from_slice(b"}}");
-                    if let Err(err) = on_chunk(std::mem::take(&mut buf)) {
-                        return Some(Err(err));
-                    }
-                    chunk_count += 1;
-                    chunk_entries = 0;
-                }
-                if chunk_entries == 0 {
-                    buf.extend_from_slice(br#"{"version":0,"entries":{"#);
-                } else {
-                    buf.push(b',');
-                }
-                buf.extend_from_slice(&entry_buf);
-                chunk_entries += 1;
-                if buf.len() + 2 >= limit {
-                    buf.extend_from_slice(b"}}");
-                    if let Err(err) = on_chunk(std::mem::take(&mut buf)) {
-                        return Some(Err(err));
-                    }
-                    chunk_count += 1;
-                    chunk_entries = 0;
-                }
-            }
-            if chunk_entries > 0 {
-                buf.extend_from_slice(b"}}");
-                if let Err(err) = on_chunk(buf) {
-                    return Some(Err(err));
-                }
-                chunk_count += 1;
-            }
-            return Some(Ok(WireChunkExportOutcome::Streamed {
-                server_version,
-                chunk_count,
-            }));
-        }
-        None
-    }
-
     /// Seeds or refreshes the cached state for `(namespace, room)` at `room_tx_id`,
     /// preserving any active subscription handle.
     pub(crate) fn seed_room(
@@ -591,26 +458,6 @@ impl FlockSyncCache {
         {
             entry.invalidate_state();
             self.inner.notify.notify_all();
-        }
-    }
-
-    /// Detaches any active `FlockSubscribeChanges` subscription for `(namespace, room)` before
-    /// a full snapshot `ImportRoomState` so `RepoEngine` does not serialize the whole snapshot
-    /// into a `FlockChanges` fanout frame.
-    pub(crate) fn detach_watcher(&self, namespace: &str, room: &RoomKey) {
-        let key = room_cache_key(namespace, room);
-        let sub_id = {
-            let mut rooms = self.inner.rooms.lock();
-            rooms.get_mut(&key).and_then(|entry| {
-                entry.sub_starting = false;
-                entry.sub_id.take()
-            })
-        };
-        if let Some(sub_id) = sub_id {
-            let tx = self.cmd_tx.lock().clone();
-            if let Some(tx) = tx {
-                drop(tx.send(WatcherCmd::Unsubscribe { sub_id }));
-            }
         }
     }
 
@@ -787,18 +634,6 @@ async fn run_watcher_connection(
                                         skip_snapshot: true,
                                         registers: true,
                                     },
-                                };
-                                if write_envelope(&mut write, &env).await.is_err() {
-                                    break 'connection;
-                                }
-                            }
-                            WatcherCmd::Unsubscribe { sub_id } => {
-                                active_subs.remove(&sub_id);
-                                let req_id = next_req_id;
-                                next_req_id += 1;
-                                let env = ClientEnvelope {
-                                    req_id,
-                                    request: ClientRequest::Unsubscribe { sub_id },
                                 };
                                 if write_envelope(&mut write, &env).await.is_err() {
                                     break 'connection;

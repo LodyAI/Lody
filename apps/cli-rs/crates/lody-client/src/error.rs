@@ -6,6 +6,14 @@ fn is_streams_http_403_protocol_msg(msg: &str) -> bool {
     msg.contains("rejected the write") || msg.contains("write denied")
 }
 
+/// The engine reports a dropped network, a timeout, a busy gateway and a token it is about to
+/// replace as plain protocol errors. Callers retry only what is marked retryable, so without this
+/// an Agent waiting for a message would give up while the network is away.
+fn is_transient_streams_msg(msg: &str) -> bool {
+    msg.starts_with("durable streams transient error")
+        || msg == "durable streams rejected the bearer token"
+}
+
 /// Returns `true` when `loro-repo-engine` surfaces a Durable Streams HTTP 403 Forbidden
 /// failure as `RepoError::Protocol` (`streams_backend.rs:226`, `remote_status.rs:621`).
 pub(crate) fn is_streams_http_403_client_err(err: &ClientError) -> bool {
@@ -87,6 +95,9 @@ fn map_repo_err(err: RepoError) -> PortError {
         | RepoError::Cancelled(msg) => PortError::new(PortErrorKind::Conflict, msg),
         RepoError::Protocol(msg) if is_streams_http_403_protocol_msg(&msg) => {
             PortError::new(PortErrorKind::Forbidden, msg)
+        }
+        RepoError::Protocol(msg) if is_transient_streams_msg(&msg) => {
+            PortError::retryable(msg, None)
         }
         RepoError::Storage(msg) | RepoError::Protocol(msg) => {
             PortError::new(PortErrorKind::Internal, msg)

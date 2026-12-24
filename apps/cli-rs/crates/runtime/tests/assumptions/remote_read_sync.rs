@@ -895,7 +895,7 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
     struct RoostOnDemandSink {
         hub: Arc<LoroEngineHub>,
         synced_roost_sessions: Mutex<Vec<(String, String, u64)>>,
-        remote_frame_to_deliver: Mutex<Option<Vec<u8>>>,
+        remote_turn_to_deliver: Mutex<Option<Value>>,
     }
 
     impl DataPlanePushSink for RoostOnDemandSink {
@@ -914,13 +914,9 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
                     session_id.clone(),
                     retain_ms,
                 ));
-                if let Some(frame) = self.remote_frame_to_deliver.lock().expect("frame").take() {
+                if let Some(turn) = self.remote_turn_to_deliver.lock().expect("turn").take() {
                     let ws = WorkspaceId(workspace_id.to_string());
-                    self.hub.roost_import_remote_frames(
-                        lody_ports::RoostSyncScope::Plaintext(&ws),
-                        &session_id,
-                        &[frame],
-                    )?;
+                    self.hub.roost_append_raw_entry(&ws, &session_id, &turn)?;
                 }
             }
             Ok(())
@@ -930,37 +926,20 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
     let ws_cloud = WorkspaceId("ws_roost_read_1".to_string());
     let ws_local = WorkspaceId("local".to_string());
 
-    // Build peer frame on isolated hub via official Roost write -> export.
-    let peer_hub = LoroEngineHub::in_memory(MachineId("m_peer".to_string()));
-    peer_hub
-        .roost_append_raw_entry(
-            &ws_cloud,
-            "sess-roost-remote-1",
-            &json!({
-                "id": "turn-roost-remote-1",
-                "role": "user",
-                "userId": "u_alice",
-                "status": "handled",
-                "read": true,
-                "timestamp": "2026-12-13T01:00:00.000Z",
-                "inputConfig": {
-                    "prompt": "question synced from roost cloud",
-                    "content": [{ "type": "text", "text": "question synced from roost cloud" }],
-                },
-                "items": [{ "type": "text", "text": "question synced from roost cloud" }],
-                "fileDiff": [],
-            }),
-        )
-        .unwrap();
-    let exported = peer_hub
-        .roost_export_local_frames(
-            lody_ports::RoostSyncScope::Plaintext(&ws_cloud),
-            "sess-roost-remote-1",
-            0,
-            256 * 1024,
-        )
-        .unwrap();
-    assert_eq!(exported.frames.len(), 1);
+    let remote_turn = json!({
+        "id": "turn-roost-remote-1",
+        "role": "user",
+        "userId": "u_alice",
+        "status": "handled",
+        "read": true,
+        "timestamp": "2026-12-13T01:00:00.000Z",
+        "inputConfig": {
+            "prompt": "question synced from roost cloud",
+            "content": [{ "type": "text", "text": "question synced from roost cloud" }],
+        },
+        "items": [{ "type": "text", "text": "question synced from roost cloud" }],
+        "fileDiff": [],
+    });
 
     let backend = build_test_backend(BTreeSet::from([(
         "sess-roost-remote-1".to_string(),
@@ -972,7 +951,7 @@ async fn remote_roost_session_history_syncs_on_demand_and_skips_local_workspace(
     let sink = Arc::new(RoostOnDemandSink {
         hub: Arc::clone(&hub),
         synced_roost_sessions: Mutex::new(Vec::new()),
-        remote_frame_to_deliver: Mutex::new(Some(exported.frames[0].clone())),
+        remote_turn_to_deliver: Mutex::new(Some(remote_turn)),
     });
     runtime.set_data_plane_push_sink(Arc::clone(&sink) as Arc<dyn DataPlanePushSink>);
 

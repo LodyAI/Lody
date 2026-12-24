@@ -684,7 +684,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.handle_local_e2ee_pairing(payload)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 
@@ -693,7 +693,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.handle_local_e2ee_reset_identity(payload)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 
@@ -702,7 +702,7 @@ impl ApplicationService for DaemonRuntime {
             .local_e2ee_control()
             .ok_or_else(e2ee_pairing_unavailable)?;
         let res = handler.pair_remote_machine_offer(offer_token, json_output)?;
-        crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
+        crate::cloud_mounts::reconcile_cloud_catalog_mounts(self);
         Ok(res)
     }
 

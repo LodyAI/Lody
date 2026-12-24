@@ -1390,21 +1390,6 @@ async fn stdio_ndjson_duplex_and_binary_subprocess_roundtrip() {
     stdout.read_line(&mut buf).expect("read mcp resp");
     let mcp_resp: JsonRpcResponse = serde_json::from_str(buf.trim()).expect("parse mcp resp");
     assert!(mcp_resp.error.is_none());
-    let tools = mcp_resp.result.expect("mcp result")["tools"]
-        .as_array()
-        .expect("mcp tools array")
-        .clone();
-    let manage = tools
-        .iter()
-        .find(|t| t["name"] == "lody_session_manage")
-        .expect("lody_session_manage advertised");
-    assert!(
-        manage["description"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("settle (only on explicit user request)"),
-        "app-server mcp/list-tools must gate settle on explicit user request"
-    );
 
     drop(stdin);
     let status = child.wait().expect("wait child");

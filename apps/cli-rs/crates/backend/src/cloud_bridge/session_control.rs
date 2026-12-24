@@ -601,10 +601,10 @@ mod proxy_tests {
     use crate::cloud_bridge::auth_reload::CloudSessionRuntime;
     use crate::cloud_config::{CloudCredentials, CloudSessionConfig};
     use crate::cloud_link::{SecretString, TokenSnapshot};
-    use crate::cloud_monitor::CloudMachineMonitor;
+
     use crate::convex_client::ConvexAsyncClient;
     use crate::loro_streams::StreamsHttpClient;
-    use crate::roost_transport::RoostTransportCoordinator;
+
     use axum::extract::State;
     use axum::http::StatusCode;
     use axum::routing::{post, put};
@@ -616,9 +616,9 @@ mod proxy_tests {
         SequentialIdGenerator, VirtualClock,
     };
     use parking_lot::Mutex;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use std::sync::atomic::AtomicBool;
+
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
 
@@ -742,22 +742,6 @@ mod proxy_tests {
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
         let streams = StreamsHttpClient::new(&cfg.network).unwrap();
         let root_cancel = CancellationToken::new();
-        let roost = Arc::new(
-            RoostTransportCoordinator::new(
-                Arc::clone(&sync_port),
-                Arc::clone(&clock) as Arc<dyn ClockPort>,
-                notifier.clone(),
-                Arc::new(NoopSink),
-                streams.clone(),
-                &cfg.network,
-                Arc::clone(&convex),
-                "m_src".to_string(),
-            )
-            .unwrap(),
-        );
-        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let link = WorkspaceCloudLink::new(
             "ws_plain",
             TokenSnapshot {
@@ -768,77 +752,50 @@ mod proxy_tests {
             },
             Arc::clone(&clock) as Arc<dyn ClockPort>,
             &root_cancel,
+            &crate::fake_rooms::FakeRooms::default(),
+            crate::cloud_link::no_refresher(),
         );
         let mut links = BTreeMap::new();
         links.insert("ws_plain".to_string(), link);
         let coord = Arc::new(CloudCoordinator {
-            ctx: RemoteSyncContext {
-                host_type: lody_ports::MachineHostType::User,
-                session_control: None,
-                on_workspace_access_revoked: None,
-                preview_control: None,
-                provider_check: None,
-                code_collab_rpc: None,
-                code_collab_streams_auth: None,
-                data_dir: PathBuf::from("/nonexistent-proxy-test"),
-                machine_id: "m_src".to_string(),
-                default_machine_name: "Src".to_string(),
-                cli_version: "0.1.0".to_string(),
-                os: "macos".to_string(),
-                bootstrap: RemoteCatalogBootstrap {
-                    user_id: "u_owner".to_string(),
-                    machine_name: None,
-                    workspaces: Vec::new(),
-                },
-                sync_port,
-                local_push_sink: Arc::new(NoopSink),
-                room_changed_notifier: notifier,
-                machine_monitor_sampler: None,
-                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
-                ids: Arc::new(SequentialIdGenerator::new(1)),
-            },
-            session: CloudSessionRuntime::new(
-                convex,
-                cfg,
-                None,
-                None,
-                PathBuf::from("/nonexistent-proxy-test"),
-            ),
-            streams,
-            roost,
-            monitor: CloudMachineMonitor::new(
-                "m_src".to_string(),
-                None,
-                Arc::clone(&clock) as Arc<dyn ClockPort>,
-                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
-            ),
-            presence_instance_id: "inst_src".to_string(),
-            root_cancel: root_cancel.clone(),
-            auth_revoked: Arc::new(AtomicBool::new(false)),
-            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
-            cloud_user_id: Mutex::new("u_owner".to_string()),
             workspace_links: Mutex::new(links),
-            sync_machines: Mutex::new(BTreeMap::new()),
-            rooms: Mutex::new(BTreeMap::new()),
-            synced_schedules: Mutex::new(BTreeSet::new()),
-            room_sync_generations: Mutex::new(BTreeMap::new()),
-            synced_remote_flocks: Mutex::new(BTreeSet::new()),
-            session_watchers: Mutex::new(BTreeMap::new()),
-            pending_offline_rooms: Mutex::new(BTreeMap::new()),
-            retained_observers: Mutex::new(BTreeMap::new()),
-            bootstrap_inflight: Mutex::new(BTreeSet::new()),
-            known_cloud_workspaces: Mutex::new(BTreeMap::new()),
-            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
-            active_session_presence: Mutex::new(BTreeMap::new()),
-            on_working_presence_heartbeat: Arc::new(parking_lot::RwLock::new(None)),
-            presence_states: Mutex::new(BTreeMap::new()),
-            registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
-            registration_wakeup_tx,
-            _registration_wakeup_rx,
-            catalog_wakeup_tx,
-            _catalog_wakeup_rx,
-            link_ready_tx,
-            _link_ready_rx,
+            ..CloudCoordinator::new(
+                RemoteSyncContext {
+                    host_type: lody_ports::MachineHostType::User,
+                    session_control: None,
+                    on_workspace_access_revoked: None,
+                    preview_control: None,
+                    provider_check: None,
+                    code_collab_rpc: None,
+                    code_collab_streams_auth: None,
+                    data_dir: PathBuf::from("/nonexistent-proxy-test"),
+                    machine_id: "m_src".to_string(),
+                    default_machine_name: "Src".to_string(),
+                    cli_version: "0.1.0".to_string(),
+                    os: "macos".to_string(),
+                    bootstrap: RemoteCatalogBootstrap {
+                        user_id: "u_owner".to_string(),
+                        machine_name: None,
+                        workspaces: Vec::new(),
+                    },
+                    sync_port,
+                    local_push_sink: Arc::new(NoopSink),
+                    room_changed_notifier: notifier,
+                    machine_monitor_sampler: None,
+                    clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                    ids: Arc::new(SequentialIdGenerator::new(1)),
+                },
+                CloudSessionRuntime::new(
+                    convex,
+                    cfg,
+                    None,
+                    None,
+                    PathBuf::from("/nonexistent-proxy-test"),
+                ),
+                streams,
+                Arc::new(crate::fake_rooms::FakeRooms::default()),
+                root_cancel.clone(),
+            )
         });
 
         let out = coord
@@ -897,22 +854,6 @@ mod proxy_tests {
         let convex = Arc::new(ConvexAsyncClient::new(cfg.clone()).unwrap());
         let streams = StreamsHttpClient::new(&cfg.network).unwrap();
         let root_cancel = CancellationToken::new();
-        let roost = Arc::new(
-            RoostTransportCoordinator::new(
-                Arc::clone(&sync_port),
-                Arc::clone(&clock) as Arc<dyn ClockPort>,
-                notifier.clone(),
-                Arc::new(NoopSink),
-                streams.clone(),
-                &cfg.network,
-                Arc::clone(&convex),
-                "m_src".to_string(),
-            )
-            .unwrap(),
-        );
-        let (registration_wakeup_tx, _registration_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (catalog_wakeup_tx, _catalog_wakeup_rx) = tokio::sync::watch::channel(0_u64);
-        let (link_ready_tx, _link_ready_rx) = tokio::sync::watch::channel(0_u64);
         let link = WorkspaceCloudLink::new(
             "ws_plain",
             TokenSnapshot {
@@ -923,77 +864,50 @@ mod proxy_tests {
             },
             Arc::clone(&clock) as Arc<dyn ClockPort>,
             &root_cancel,
+            &crate::fake_rooms::FakeRooms::default(),
+            crate::cloud_link::no_refresher(),
         );
         let mut links = BTreeMap::new();
         links.insert("ws_plain".to_string(), link);
         let coord = Arc::new(CloudCoordinator {
-            ctx: RemoteSyncContext {
-                host_type: lody_ports::MachineHostType::User,
-                session_control: None,
-                on_workspace_access_revoked: None,
-                preview_control: None,
-                provider_check: None,
-                code_collab_rpc: None,
-                code_collab_streams_auth: None,
-                data_dir: PathBuf::from("/nonexistent-proxy-test"),
-                machine_id: "m_src".to_string(),
-                default_machine_name: "Src".to_string(),
-                cli_version: "0.1.0".to_string(),
-                os: "macos".to_string(),
-                bootstrap: RemoteCatalogBootstrap {
-                    user_id: "u_owner".to_string(),
-                    machine_name: None,
-                    workspaces: Vec::new(),
-                },
-                sync_port,
-                local_push_sink: Arc::new(NoopSink),
-                room_changed_notifier: notifier,
-                machine_monitor_sampler: None,
-                clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
-                ids: Arc::new(SequentialIdGenerator::new(1)),
-            },
-            session: CloudSessionRuntime::new(
-                convex,
-                cfg,
-                None,
-                None,
-                PathBuf::from("/nonexistent-proxy-test"),
-            ),
-            streams,
-            roost,
-            monitor: CloudMachineMonitor::new(
-                "m_src".to_string(),
-                None,
-                Arc::clone(&clock) as Arc<dyn ClockPort>,
-                StreamsHttpClient::new(&BackendNetworkPolicy::default()).unwrap(),
-            ),
-            presence_instance_id: "inst_src".to_string(),
-            root_cancel: root_cancel.clone(),
-            auth_revoked: Arc::new(AtomicBool::new(false)),
-            e2ee_provider: Arc::new(parking_lot::RwLock::new(None)),
-            cloud_user_id: Mutex::new("u_owner".to_string()),
             workspace_links: Mutex::new(links),
-            sync_machines: Mutex::new(BTreeMap::new()),
-            rooms: Mutex::new(BTreeMap::new()),
-            synced_schedules: Mutex::new(BTreeSet::new()),
-            room_sync_generations: Mutex::new(BTreeMap::new()),
-            synced_remote_flocks: Mutex::new(BTreeSet::new()),
-            session_watchers: Mutex::new(BTreeMap::new()),
-            pending_offline_rooms: Mutex::new(BTreeMap::new()),
-            retained_observers: Mutex::new(BTreeMap::new()),
-            bootstrap_inflight: Mutex::new(BTreeSet::new()),
-            known_cloud_workspaces: Mutex::new(BTreeMap::new()),
-            e2ee_workspace_roles: Arc::new(parking_lot::RwLock::new(BTreeMap::new())),
-            active_session_presence: Mutex::new(BTreeMap::new()),
-            on_working_presence_heartbeat: Arc::new(parking_lot::RwLock::new(None)),
-            presence_states: Mutex::new(BTreeMap::new()),
-            registration: crate::cloud_bridge::registration::CloudRegistrationTracker::default(),
-            registration_wakeup_tx,
-            _registration_wakeup_rx,
-            catalog_wakeup_tx,
-            _catalog_wakeup_rx,
-            link_ready_tx,
-            _link_ready_rx,
+            ..CloudCoordinator::new(
+                RemoteSyncContext {
+                    host_type: lody_ports::MachineHostType::User,
+                    session_control: None,
+                    on_workspace_access_revoked: None,
+                    preview_control: None,
+                    provider_check: None,
+                    code_collab_rpc: None,
+                    code_collab_streams_auth: None,
+                    data_dir: PathBuf::from("/nonexistent-proxy-test"),
+                    machine_id: "m_src".to_string(),
+                    default_machine_name: "Src".to_string(),
+                    cli_version: "0.1.0".to_string(),
+                    os: "macos".to_string(),
+                    bootstrap: RemoteCatalogBootstrap {
+                        user_id: "u_owner".to_string(),
+                        machine_name: None,
+                        workspaces: Vec::new(),
+                    },
+                    sync_port,
+                    local_push_sink: Arc::new(NoopSink),
+                    room_changed_notifier: notifier,
+                    machine_monitor_sampler: None,
+                    clock: Arc::clone(&clock) as Arc<dyn ClockPort>,
+                    ids: Arc::new(SequentialIdGenerator::new(1)),
+                },
+                CloudSessionRuntime::new(
+                    convex,
+                    cfg,
+                    None,
+                    None,
+                    PathBuf::from("/nonexistent-proxy-test"),
+                ),
+                streams,
+                Arc::new(crate::fake_rooms::FakeRooms::default()),
+                root_cancel.clone(),
+            )
         });
         (coord, root_cancel)
     }

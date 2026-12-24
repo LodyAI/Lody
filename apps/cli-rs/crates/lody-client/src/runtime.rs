@@ -9,7 +9,7 @@ use crate::auth::LodyAuthTokenProvider;
 use crate::catalog_sync::{CatalogSyncHub, WorkspaceCatalogCoordinator};
 use crate::commands;
 use crate::doc_bridge::{ExternalDocBridgePort, LodyExternalDocBridge};
-use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine, VerifiedNamespaceEncryption};
+use crate::e2ee::{ClientE2eeEngine, PlaintextStubE2eeEngine};
 use crate::e2ee_runtime::LoroE2eeRuntimeEngine;
 use crate::error::map_client_err;
 use crate::event_bus::ClientEventBus;
@@ -18,7 +18,7 @@ use crate::port::{
     CatalogEvent, ClientCommand, ClientEvent, ClientEventKind, ClientReply, ClientStartConfig,
     ClientStatus, ConnectivityMode, E2eeState, LodyClientPort, WorkspaceRolePolicy,
 };
-use crate::rooms::lody_workspace_routes;
+use crate::rooms::workspace_remote_config;
 use crate::session_sync::{SessionSyncHub, WorkspaceSessionCoordinator};
 use async_trait::async_trait;
 use lody_core::{LodyControlBackend, ServerProfile, StreamsSyncUrl};
@@ -30,7 +30,7 @@ use lody_ports::{
     ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId,
     WorkspaceSecurityMode,
 };
-use loro_repo_client::loro_repo_types::{EncryptionPolicy, RemoteConfig};
+use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
@@ -1483,16 +1483,6 @@ impl LodyClientRuntime {
         Ok(ns)
     }
 
-    fn remote_security_config(
-        workspace_id: &WorkspaceId,
-        security_mode: &WorkspaceSecurityMode,
-    ) -> PortResult<(bool, String, Option<String>)> {
-        let verified =
-            VerifiedNamespaceEncryption::from_security_mode(workspace_id, security_mode)?;
-        let (encrypted, bucket, aad_domain) = verified.remote_security_config();
-        Ok((encrypted, bucket.to_string(), aad_domain))
-    }
-
     async fn configure_workspace_remote(
         &self,
         workspace_id: &WorkspaceId,
@@ -1501,8 +1491,6 @@ impl LodyClientRuntime {
         profile: &ServerProfile,
         configured_sync_url: &StreamsSyncUrl,
     ) -> PortResult<bool> {
-        let (encrypted, bucket, aad_domain) =
-            Self::remote_security_config(workspace_id, security_mode)?;
         let host_token = match self
             .host_bridge
             .current_auth_token(&profile.server_id)
@@ -1573,19 +1561,12 @@ impl LodyClientRuntime {
                 (configured_sync_url.as_str().to_string(), None)
             }
         };
-        ns.configure_remote(RemoteConfig {
-            remote_id: DEFAULT_REMOTE_ID.to_string(),
-            base_url: sync_url,
-            encrypted,
-            bucket: Some(bucket),
-            space: None,
-            snapshot_zstd: true,
-            paused: false,
+        ns.configure_remote(workspace_remote_config(
+            workspace_id,
+            security_mode,
+            sync_url,
             auth_token,
-            routes: lody_workspace_routes(&workspace_id.0),
-            shard_urls: None,
-            aad_domain,
-        })
+        )?)
         .await
         .map_err(map_client_err)?;
         Ok(true)
@@ -2365,35 +2346,33 @@ mod tests {
         }
     }
 
+    /// Domain assumption: encrypted content only ever goes to the encrypted bucket, and a workspace
+    /// whose mode is not known yet does not sync.
     #[test]
-    fn remote_security_config_selects_e2ee_bucket_and_fails_closed_on_unknown() {
+    fn the_workspace_mode_decides_the_bucket() {
         let ws = WorkspaceId("ws-bucket-check".to_string());
         let genesis = "ab".repeat(32);
+        let config = |mode| {
+            crate::rooms::workspace_remote_config(&ws, &mode, "https://streams.test".into(), None)
+        };
 
-        let (plain_enc, plain_bucket, plain_aad) =
-            LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Plaintext)
-                .expect("plaintext config");
-        assert!(!plain_enc);
-        assert_eq!(plain_bucket, "lody");
-        assert_eq!(plain_aad, None);
-
-        let (e2ee_enc, e2ee_bucket, e2ee_aad) = LodyClientRuntime::remote_security_config(
-            &ws,
-            &WorkspaceSecurityMode::Encrypted {
-                genesis_hash: genesis.clone(),
-            },
-        )
-        .expect("encrypted config");
-        assert!(e2ee_enc);
-        assert_eq!(e2ee_bucket, "lody-ec");
+        let plain = config(WorkspaceSecurityMode::Plaintext).expect("plaintext");
+        assert!(!plain.encrypted);
         assert_eq!(
-            e2ee_aad.as_deref(),
-            Some(format!("lody-e2ee:{genesis}")).as_deref()
+            (plain.bucket.as_deref(), plain.aad_domain),
+            (Some("lody"), None)
         );
 
-        let err = LodyClientRuntime::remote_security_config(&ws, &WorkspaceSecurityMode::Unknown)
-            .expect_err("unknown security mode must fail closed");
-        assert_eq!(err.kind, PortErrorKind::Forbidden);
+        let encrypted = config(WorkspaceSecurityMode::Encrypted {
+            genesis_hash: genesis.clone(),
+        })
+        .expect("encrypted");
+        assert!(encrypted.encrypted);
+        assert_eq!(encrypted.bucket.as_deref(), Some("lody-ec"));
+        assert_eq!(encrypted.aad_domain, Some(format!("lody-e2ee:{genesis}")));
+
+        let unknown = config(WorkspaceSecurityMode::Unknown).expect_err("unknown mode");
+        assert_eq!(unknown.kind, PortErrorKind::Forbidden);
     }
 
     #[test]

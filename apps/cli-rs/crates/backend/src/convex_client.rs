@@ -1459,7 +1459,7 @@ mod tests {
         use axum::routing::post;
         use axum::{Json, Router};
         use lody_core::{LodyControlBackend as _, ServerProfile};
-        use lody_ports::{MachineId, RemoteSyncBridge as _, VirtualClock, WorkspaceId};
+        use lody_ports::{MachineId, VirtualClock, WorkspaceId};
         use std::sync::Arc;
         use tokio::net::TcpListener;
 

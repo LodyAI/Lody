@@ -7,11 +7,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 impl CloudCoordinator {
-    pub(super) fn spawn_schedule_registry_sync(
-        self: &Arc<Self>,
-        link: Arc<WorkspaceCloudLink>,
-        gateway_base_url: String,
-    ) {
+    pub(super) fn spawn_schedule_registry_sync(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
         let workspace_id = link.workspace_id.clone();
         self.synced_schedules
             .lock()
@@ -20,8 +16,6 @@ impl CloudCoordinator {
         let room = DataPlaneRoom::FlockDoc {
             flock_doc_id: flock_doc_id.clone(),
         };
-        let stream_url = self.schedule_registry_url_for_workspace(&gateway_base_url, &workspace_id);
-        let entry = self.register_room_entry(&workspace_id, room.clone(), stream_url, true, false);
         let Some(initial_gen) = self.start_remote_room_sync_generation(&link, &workspace_id, &room)
         else {
             return;
@@ -42,7 +36,6 @@ impl CloudCoordinator {
             initial_gen,
         );
         link_spawn.spawn(async move {
-            let mut boot_gen_guard = boot_gen_guard;
             let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
                 0x5352_5245_4749_5354,
                 &[&coord.ctx.machine_id, &workspace_id],
@@ -52,11 +45,8 @@ impl CloudCoordinator {
                 if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
                     return;
                 }
-                match coord
-                    .bootstrap_room_from_remote(&workspace_id, &room, &entry, &link_task)
-                    .await
-                {
-                    Ok(offset) => {
+                match coord.pull_room(&link_task, &room).await {
+                    Ok(()) => {
                         if let Err(err) = coord.ctx.sync_port.mark_remote_room_bootstrapped(
                             &WorkspaceId(workspace_id.clone()),
                             &room,
@@ -72,14 +62,11 @@ impl CloudCoordinator {
                             &WorkspaceId(workspace_id.clone()),
                             &room,
                         );
-                        let handed_gen = boot_gen_guard.disarm();
-                        coord.spawn_crdt_sse_loop_with_sync_gate(
+                        coord.spawn_room_watch(
                             Arc::clone(&link_task),
                             link_task.cancel.clone(),
-                            room.clone(),
-                            entry,
-                            offset,
-                            handed_gen,
+                            room,
+                            Some(boot_gen_guard),
                         );
                         return;
                     }
@@ -139,9 +126,6 @@ impl CloudCoordinator {
         let Some(link) = self.workspace_link_for(workspace_id) else {
             return;
         };
-        let Ok(snap) = link.auth.current() else {
-            return;
-        };
         let sync_port = Arc::clone(&self.ctx.sync_port);
         let ws = WorkspaceId(workspace_id.to_string());
         let sr_room = DataPlaneRoom::FlockDoc {
@@ -187,12 +171,6 @@ impl CloudCoordinator {
             let room = DataPlaneRoom::Doc {
                 doc_id: format!("schedule-{schedule_id}"),
             };
-            let url = self.schedule_doc_url_for_workspace(
-                &snap.gateway_base_url,
-                workspace_id,
-                &schedule_id,
-            );
-            let entry = self.register_room_entry(workspace_id, room.clone(), url, false, false);
             let Some(initial_gen) =
                 self.start_remote_room_sync_generation(&link, workspace_id, &room)
             else {
@@ -212,21 +190,17 @@ impl CloudCoordinator {
                 initial_gen,
             );
             link_spawn.spawn(async move {
-                let mut boot_gen_guard = boot_gen_guard;
                 let mut backoff = StreamBackoff::new(StreamBackoff::seed_for(
                     0x5343_4844_424F_4F54,
                     &[&coord.ctx.machine_id, &ws_owned, &sched_owned],
                 ));
-                let next_offset = loop {
+                loop {
                     if link_task.cancel.is_cancelled() || link_task.auth.is_revoked() {
                         coord.synced_schedules.lock().remove(&key);
                         return;
                     }
-                    match coord
-                        .bootstrap_room_from_remote(&ws_owned, &room, &entry, &link_task)
-                        .await
-                    {
-                        Ok(offset) => break offset,
+                    match coord.pull_room(&link_task, &room).await {
+                        Ok(()) => break,
                         Err(err)
                             if Self::is_transient_session_bootstrap_error(&err)
                                 || (err.kind == PortErrorKind::CapabilityUnavailable
@@ -262,20 +236,17 @@ impl CloudCoordinator {
                             return;
                         }
                     }
-                };
+                }
                 coord
                     .ctx
                     .local_push_sink
                     .notify_room_updated(&ws_owned, room.clone());
                 (coord.ctx.room_changed_notifier)(&WorkspaceId(ws_owned.clone()), &room);
-                let handed_gen = boot_gen_guard.disarm();
-                coord.spawn_crdt_sse_loop_with_sync_gate(
+                coord.spawn_room_watch(
                     Arc::clone(&link_task),
                     link_task.cancel.clone(),
                     room,
-                    entry,
-                    next_offset,
-                    handed_gen,
+                    Some(boot_gen_guard),
                 );
             });
         }

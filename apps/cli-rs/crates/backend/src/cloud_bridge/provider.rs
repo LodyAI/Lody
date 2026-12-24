@@ -401,7 +401,7 @@ impl CloudCoordinator {
                         .ctx
                         .local_push_sink
                         .notify_room_updated(ws, room.clone());
-                    owner.push_room_delta(ws, room).await;
+                    owner.flush_room(ws, room).await;
                 }
             } else {
                 if let Some(object) = response.as_object_mut() {

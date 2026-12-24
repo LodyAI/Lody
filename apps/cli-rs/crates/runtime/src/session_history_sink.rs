@@ -2050,12 +2050,10 @@ fn export_flock_room_bundle(
     match result.payload {
         Some(DataPlaneDelta::FlockJson { bundle }) => Ok(bundle),
         None => Ok(json!({ "entries": {} })),
-        Some(DataPlaneDelta::DocUpdate { .. } | DataPlaneDelta::FlockBinary { .. }) => {
-            Err(PortError::new(
-                PortErrorKind::Internal,
-                "agent config lookup expected a Flock export",
-            ))
-        }
+        Some(DataPlaneDelta::DocUpdate { .. }) => Err(PortError::new(
+            PortErrorKind::Internal,
+            "agent config lookup expected a Flock export",
+        )),
     }
 }
 

@@ -2476,6 +2476,7 @@ dependencies = [
  "lody-agent",
  "lody-app",
  "lody-backend",
+ "lody-client",
  "lody-core",
  "lody-engine",
  "lody-entry",
@@ -2490,6 +2491,7 @@ dependencies = [
  "lody-worktree",
  "loro-e2ee",
  "loro-e2ee-core",
+ "loro-repo-client",
  "loro-repo-engine",
  "parking_lot",
  "reqwest 0.13.5",
@@ -2626,7 +2628,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "zeroize",
- "zstd 0.14.5",
 ]
 
 [[package]]
