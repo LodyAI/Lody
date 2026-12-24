@@ -104,7 +104,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'en'),
         tone: 'calm',
         features: [
-          '2 workspaces',
+          '4 workspaces',
           '200 sessions per workspace',
           'Unlimited turns per session',
           'Up to 3 team members',
@@ -163,7 +163,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: 'Workspace and team',
         rows: [
-          { feature: 'Workspaces', availability: ['2', 'Unlimited', 'Unlimited'] },
+          { feature: 'Workspaces', availability: ['4', 'Unlimited', 'Unlimited'] },
           {
             feature: 'Sessions per workspace',
             availability: ['Up to 200', 'Unlimited', 'Unlimited'],
@@ -313,7 +313,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'zh'),
         tone: 'calm',
         features: [
-          '2 个工作区',
+          '4 个工作区',
           '每个工作区 200 个会话',
           '每个会话不限对话轮次',
           '最多 3 名团队成员',
@@ -372,7 +372,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: '工作区与团队',
         rows: [
-          { feature: '工作区数量', availability: ['2 个', '不限', '不限'] },
+          { feature: '工作区数量', availability: ['4 个', '不限', '不限'] },
           {
             feature: '每个工作区的会话数',
             availability: ['最多 200 个', '不限', '不限'],
@@ -501,7 +501,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'zh-hant'),
         tone: 'calm',
         features: [
-          '2 個工作區',
+          '4 個工作區',
           '每個工作區 200 個工作階段',
           '每個工作階段不限對話輪次',
           '最多 3 位團隊成員',
@@ -560,7 +560,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: '工作區與團隊',
         rows: [
-          { feature: '工作區數量', availability: ['2 個', '無上限', '無上限'] },
+          { feature: '工作區數量', availability: ['4 個', '無上限', '無上限'] },
           {
             feature: '每個工作區的工作階段',
             availability: ['最多 200 個', '無上限', '無上限'],
@@ -693,7 +693,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'ja'),
         tone: 'calm',
         features: [
-          'ワークスペース 2 つまで',
+          'ワークスペース 4 つまで',
           'ワークスペースあたり 200 セッション',
           '1 セッションあたりのターン数無制限',
           'チームメンバー最大 3 名',
@@ -753,7 +753,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: 'ワークスペースとチーム',
         rows: [
-          { feature: 'ワークスペース数', availability: ['2', '無制限', '無制限'] },
+          { feature: 'ワークスペース数', availability: ['4', '無制限', '無制限'] },
           {
             feature: 'ワークスペースあたりのセッション数',
             availability: ['最大 200', '無制限', '無制限'],
@@ -893,7 +893,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'ko'),
         tone: 'calm',
         features: [
-          '워크스페이스 2개',
+          '워크스페이스 4개',
           '워크스페이스당 세션 200개',
           '세션당 무제한 턴',
           '팀 멤버 최대 3명',
@@ -953,7 +953,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: '워크스페이스 및 팀',
         rows: [
-          { feature: '워크스페이스', availability: ['2개', '무제한', '무제한'] },
+          { feature: '워크스페이스', availability: ['4개', '무제한', '무제한'] },
           {
             feature: '워크스페이스당 세션',
             availability: ['최대 200개', '무제한', '무제한'],
@@ -1088,7 +1088,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'es'),
         tone: 'calm',
         features: [
-          '2 espacios de trabajo',
+          '4 espacios de trabajo',
           '200 sesiones por espacio de trabajo',
           'Turnos ilimitados por sesión',
           'Hasta 3 miembros del equipo',
@@ -1148,7 +1148,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: 'Espacio de trabajo y equipo',
         rows: [
-          { feature: 'Espacios de trabajo', availability: ['2', 'Ilimitados', 'Ilimitados'] },
+          { feature: 'Espacios de trabajo', availability: ['4', 'Ilimitados', 'Ilimitados'] },
           {
             feature: 'Sesiones por espacio de trabajo',
             availability: ['Hasta 200', 'Ilimitadas', 'Ilimitadas'],
@@ -1315,7 +1315,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'fr'),
         tone: 'calm',
         features: [
-          '2 espaces de travail',
+          '4 espaces de travail',
           '200 sessions par espace de travail',
           'Tours illimités par session',
           "Jusqu'à 3 membres d'équipe",
@@ -1376,7 +1376,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
       {
         title: 'Espace de travail et équipe',
         rows: [
-          { feature: 'Espaces de travail', availability: ['2', 'Illimités', 'Illimités'] },
+          { feature: 'Espaces de travail', availability: ['4', 'Illimités', 'Illimités'] },
           {
             feature: 'Sessions par espace de travail',
             availability: ["Jusqu'à 200", 'Illimitées', 'Illimitées'],
@@ -1535,7 +1535,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         href: localizeSitePath('/download', 'ru'),
         tone: 'calm',
         features: [
-          '2 рабочих пространства',
+          '4 рабочих пространства',
           '200 сессий на рабочее пространство',
           'Неограниченное число ходов в сессии',
           'До 3 участников команды',
@@ -1598,7 +1598,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         rows: [
           {
             feature: 'Рабочие пространства',
-            availability: ['2', 'Без ограничений', 'Без ограничений'],
+            availability: ['4', 'Без ограничений', 'Без ограничений'],
           },
           {
             feature: 'Сессий на рабочее пространство',

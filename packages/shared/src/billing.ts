@@ -2,7 +2,7 @@ export const BILLING_PLAN_TIERS = ['free', 'plus', 'enterprise'] as const;
 export type BillingPlanTier = (typeof BILLING_PLAN_TIERS)[number];
 export type PaidBillingPlanTier = Exclude<BillingPlanTier, 'free'>;
 
-export const FREE_WORKSPACE_LIMIT = 2;
+export const FREE_WORKSPACE_LIMIT = 4;
 export const FREE_WORKSPACE_MEMBER_LIMIT = 3;
 export const FREE_SESSION_LIMIT_PER_WORKSPACE = 200;
 
