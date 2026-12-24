@@ -3707,6 +3707,7 @@
   "sessions.route.reconnectingDescription": "워크스페이스 연결이 복구되면 이 세션을 불러옵니다.",
   "sessions.route.reconnectingTitle": "다시 연결하는 중…",
   "sessions.scrollToLatest": "최신 메시지로 스크롤",
+  "sessions.scrollToLatestWorking": "최신 메시지로 스크롤 (생성 중)",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
   "sessions.selectIde": "IDE 선택",

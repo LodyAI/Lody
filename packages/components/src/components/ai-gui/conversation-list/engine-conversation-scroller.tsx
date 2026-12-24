@@ -604,6 +604,12 @@ export function EngineConversationScroller({
       }
     };
     const onPointerUp = () => controller.setPointerHeld(false);
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.pointerType !== 'touch' && event.buttons === 0) {
+        controller.setPointerHeld(false);
+      }
+    };
+    const onWindowBlur = () => controller.setPointerHeld(false);
     const onTouchStart = (event: TouchEvent) => {
       dispatchTouch({ type: 'touch-start', touch: singleTouch(event.touches) });
     };
@@ -653,6 +659,9 @@ export function EngineConversationScroller({
     element.addEventListener('touchcancel', onTouchCancel, touchOptions);
     ownerDocument.addEventListener('pointerup', onPointerUp, true);
     ownerDocument.addEventListener('pointercancel', onPointerUp, true);
+    ownerDocument.addEventListener('pointermove', onPointerMove, { passive: true, capture: true });
+    const ownerWindow = ownerDocument.defaultView;
+    ownerWindow?.addEventListener('blur', onWindowBlur);
     ownerDocument.addEventListener('keydown', onKeyDown);
     ownerDocument.addEventListener('focusin', onOutsideInput, true);
     ownerDocument.addEventListener('pointerdown', onOutsideInput, true);
@@ -670,6 +679,8 @@ export function EngineConversationScroller({
       element.removeEventListener('touchcancel', onTouchCancel, touchOptions);
       ownerDocument.removeEventListener('pointerup', onPointerUp, true);
       ownerDocument.removeEventListener('pointercancel', onPointerUp, true);
+      ownerDocument.removeEventListener('pointermove', onPointerMove, true);
+      ownerWindow?.removeEventListener('blur', onWindowBlur);
       ownerDocument.removeEventListener('keydown', onKeyDown);
       ownerDocument.removeEventListener('focusin', onOutsideInput, true);
       ownerDocument.removeEventListener('pointerdown', onOutsideInput, true);

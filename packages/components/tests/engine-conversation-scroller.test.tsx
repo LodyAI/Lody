@@ -1239,6 +1239,50 @@ it.each([
   }
 });
 
+it.each([
+  [
+    'pointerup after scrollend while held',
+    () => document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true })),
+  ],
+  [
+    'pointermove with buttons=0 when pointerup was lost',
+    () => document.dispatchEvent(new MouseEvent('pointermove', { buttons: 0, bubbles: true })),
+  ],
+  [
+    'window blur when pointerup happened outside the window',
+    () => window.dispatchEvent(new Event('blur')),
+  ],
+])('dragging the scrollbar thumb to the bottom rearms follow via %s', async (name, release) => {
+  const { ctx, keys } = await openFollowing(`engine-rearm-pointer-${name}`);
+  try {
+    // Scroll up first to enter read mode.
+    await act(async () =>
+      ctx.viewport().dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true }))
+    );
+    ctx.harness.nativeScrollTo(BOTTOM(40) - 400);
+    await ctx.settle();
+    await act(async () => document.dispatchEvent(new MouseEvent('pointerup', { bubbles: true })));
+    await act(async () => ctx.viewport().dispatchEvent(new Event('scrollend')));
+    expect(ctx.state.current?.isSticky).toBe(false);
+
+    // Drag thumb back down to within 2px of bottom and pause so scrollend fires before release.
+    await act(async () =>
+      ctx.viewport().dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true }))
+    );
+    ctx.harness.nativeScrollTo(BOTTOM(40) - 2);
+    await ctx.settle();
+    await act(async () => ctx.viewport().dispatchEvent(new Event('scrollend')));
+    await act(async () => release());
+    await ctx.settle();
+
+    expect(ctx.state.current?.isSticky).toBe(true);
+    await appendRows(ctx, keys);
+    expect(ctx.harness.scrollTop).toBe(BOTTOM(42));
+  } finally {
+    unmount(ctx);
+  }
+});
+
 function touch(type: string, points: Array<[number, number]>) {
   const contacts = points.map(([clientX, clientY], identifier) => ({
     identifier,

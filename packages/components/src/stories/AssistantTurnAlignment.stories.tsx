@@ -852,14 +852,15 @@ export const DesktopScrollToLatestWorking: Story = {
   ),
   play: async ({ canvasElement }) => {
     const { button, viewport } = await releaseScrollToLatest(canvasElement);
-    await expect(
-      button.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
-    ).not.toBeNull();
+    await expect(button.querySelector('.lucide-arrow-down')).not.toBeNull();
+    await expect(button.querySelector('[data-scroll-to-latest-working-ring]')).not.toBeNull();
+    await expect(button.querySelector('[data-slot="icon-spinner"]')).toBeNull();
     await button.click();
     await expectAtRealBottom(viewport);
     const visibleButton = await leaveScrollToLatestVisible(canvasElement, viewport);
+    await expect(visibleButton.querySelector('.lucide-arrow-down')).not.toBeNull();
     await expect(
-      visibleButton.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
+      visibleButton.querySelector('[data-scroll-to-latest-working-ring]')
     ).not.toBeNull();
   },
 };
@@ -884,10 +885,12 @@ export const DesktopScrollToLatestWaiting: Story = {
   play: async ({ canvasElement }) => {
     const { button, viewport } = await releaseScrollToLatest(canvasElement);
     await expect(button.querySelector('.lucide-arrow-down')).not.toBeNull();
+    await expect(button.querySelector('[data-scroll-to-latest-working-ring]')).toBeNull();
     await button.click();
     await expectAtRealBottom(viewport);
     const visibleButton = await leaveScrollToLatestVisible(canvasElement, viewport);
     await expect(visibleButton.querySelector('.lucide-arrow-down')).not.toBeNull();
+    await expect(visibleButton.querySelector('[data-scroll-to-latest-working-ring]')).toBeNull();
   },
 };
 

@@ -386,7 +386,7 @@ describe('live agent status', () => {
     expect(shimmering()).toEqual([]);
   });
 
-  it('keeps the scroll-to-latest button actionable while output streams', async () => {
+  it('keeps the scroll-to-latest arrow permanently visible with an outer working ring while output streams', async () => {
     await render(
       liveTurn([{ type: 'text', text: 'Still writing.' }]),
       { label: 'Working' },
@@ -394,12 +394,25 @@ describe('live agent status', () => {
     );
     const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
     expect(button).not.toBeNull();
-    expect(
-      button!.querySelector('[data-slot="icon-spinner"][data-spinning="true"]')
-    ).not.toBeNull();
     expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
+    expect(button!.querySelector('[data-scroll-to-latest-working-ring]')).not.toBeNull();
+    expect(button!.querySelector('[data-slot="icon-spinner"]')).toBeNull();
+    expect(button!.getAttribute('aria-label')).toBe('Scroll to latest message (working)');
     await act(async () => button!.click());
     expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+  });
+
+  it('omits the working ring on the scroll-to-latest button while waiting on permission', async () => {
+    await render(
+      liveTurn([{ type: 'text', text: 'May I run this?' }]),
+      { label: 'Waiting for permission', tone: 'warning', shimmer: false },
+      { scrollAway: true }
+    );
+    const button = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(button).not.toBeNull();
+    expect(button!.querySelector('.lucide-arrow-down')).not.toBeNull();
+    expect(button!.querySelector('[data-scroll-to-latest-working-ring]')).toBeNull();
+    expect(button!.getAttribute('aria-label')).toBe('Scroll to latest message');
   });
 
   it('exposes the turn configuration while the reply is still streaming', async () => {

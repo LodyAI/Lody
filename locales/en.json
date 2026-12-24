@@ -3877,6 +3877,7 @@
   "sessions.route.reconnectingDescription": "Waiting for the workspace connection before loading this session.",
   "sessions.route.reconnectingTitle": "Reconnecting…",
   "sessions.scrollToLatest": "Scroll to latest message",
+  "sessions.scrollToLatestWorking": "Scroll to latest message (working)",
   "sessions.searchNoResults": "0 / 0",
   "sessions.searchResultPosition": "{{current}} / {{total}}",
   "sessions.selectIde": "Select IDE",

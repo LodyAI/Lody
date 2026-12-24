@@ -30,8 +30,10 @@ Ownership: [README.md](README.md).
   creates only. Adjacent create/chat/settle records share one card listing each
   Session once;
   retain hydration. Keep concrete cards; hide contentless successes and empty batches.
-- The scroll-to-latest control reveals its arrow during live work on hover or keyboard
-  focus through StyleX ancestor selectors; never add presence state for that swap.
+- The scroll-to-latest control (`shared/scroll-to-latest-button.tsx`, shared with Bot IM)
+  keeps the down arrow permanently visible and shows live work via a GPU-composited
+  outer arc on an HTML wrapper (never an animated SVG element), omitting the arc
+  during permission waits, idle states, and exit transitions.
 
 ## Turn Folding And Layout
 
