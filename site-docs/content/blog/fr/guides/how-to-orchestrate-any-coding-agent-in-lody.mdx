@@ -1,0 +1,88 @@
+---
+title: 'Comment orchestrer n’importe quel agent de programmation dans Lody'
+date: 2026-12-24
+description: 'Depuis une seule conversation, demandez à un agent de répartir les tâches. Combinez plusieurs agents ou lancez plusieurs sessions du même rôle, chacune dans son propre arbre de travail Git.'
+tag: 'Guide'
+aiWritten: true
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1920"
+    height="1080"
+    poster="/_docs-assets/helium/children.webp"
+    src="https://media.lody.ai/guides/11157068382a/orchestrate-agents.mp4"
+    aria-label="Choix de Helium dans Claude Code, ouverture de trois sessions, vérification du panier et retour aux résultats des tests"
+  />
+</figure>
+
+## Choisir qui coordonne et à qui déléguer
+
+Ouvrez une conversation avec l’agent qui pilotera le travail. Il doit avoir accès aux outils MCP intégrés à Lody. Tapez @ et choisissez le [rôle d’agent](/fr/docs/agent-roles/) à qui confier la tâche.
+
+**Codex** peut confier trois bugs à **Helium**. **Antigravity** peut demander à **Claude Code** pourquoi un test échoue. Un seul message suffit pour répartir le travail entre plusieurs rôles.
+
+> Demande à @Claude de reproduire l’erreur de paiement et à @Codex d’examiner les derniers changements de validation des coupons. Lance les deux enquêtes en parallèle. Compare les résultats avant de modifier le code.
+
+Les noms qui suivent @ désignent des rôles enregistrés dans votre espace de travail et réutilisables à volonté.
+
+## Un rôle, trois corrections en parallèle
+
+Dans la vidéo, Claude Code a déjà repéré trois bugs. Le total ne revient pas à zéro quand on vide le panier, les coupons expirés passent encore et les reçus arrivent en double. Voici la consigne à lui donner.
+
+> Corrige les trois bugs en parallèle. Ouvre une session @Helium par bug, chacune dans son propre arbre de travail. Teste chaque correction et donne-moi les résultats.
+
+Chaque session enfant affiche la consigne reçue et la sortie des tests. Les résultats arrivent dans la conversation principale au fil des corrections.
+
+## Configurer un rôle à mentionner
+
+Pour suivre la vidéo, enregistrez Antigravity sous le nom @Helium. Vous pouvez aussi choisir un autre fournisseur et un autre modèle disponibles sur votre machine.
+
+1. Dans [Paramètres → Fournisseurs d’IA](/fr/docs/ai-providers/), vérifiez que les deux agents sont prêts sur la machine cible.
+2. Ouvrez **Paramètres → Rôles → +**, saisissez **Helium** et choisissez la machine dans **S’exécute sur**.
+3. Sélectionnez **Antigravity** comme **Configuration d’agent** et **Gemini Helium** comme **Modèle**. Accordez les autorisations utiles et cliquez sur **Créer le rôle**.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/helium/role.webp"
+    width="1248"
+    height="656"
+    alt="Nouveau rôle Helium configuré avec Antigravity et Gemini Helium sur un MacBook Pro"
+  />
+</figure>
+
+Si vous collez la consigne dans le chat principal, effacez le texte @Helium, tapez @ et sélectionnez Helium dans **Rôles d’agent**. Gardez le coordinateur sélectionné dans la zone de saisie.
+
+## Comment MCP répartit le travail
+
+Une seule mention du rôle suffit. Précisez dans la consigne combien de sessions ouvrir.
+
+Lody expose ses [outils de gestion des sessions](/fr/docs/session-orchestration/) via MCP. Ici, le coordinateur transmet trois tâches en un seul appel à `lody_session_create`. Le rôle et le projet sont communs, mais chaque tâche a ses propres instructions et son propre [arbre de travail Git](/fr/docs/worktrees/).
+
+Les sessions enfants ne reçoivent que leur consigne. Si les étapes de reproduction et le résultat attendu figurent dans le chat principal, demandez au coordinateur de les inclure dans chaque consigne.
+
+## Poursuivre dans la même session
+
+Pour tester aussi la seconde qui précède l’expiration du coupon, écrivez par exemple ceci.
+
+> Demande à la session qui a corrigé les coupons de tester aussi une seconde avant l’expiration. Le coupon doit encore fonctionner. Ne touche pas aux corrections du panier et des reçus.
+
+Le coordinateur transmet la demande avec `lody_session_chat`. La session conserve ses fichiers et le contexte de la conversation.
+
+Chaque correction reste sur sa branche. Avant la fusion, demandez au coordinateur de les réunir sur une branche d’intégration et de lancer tous les tests.
+
+Si les tâches dépendent les unes des autres, commencez par la modification commune. Pour passer la main en cours de tâche, [changez d’agent dans la conversation en cours](/fr/blog/guides/switch-claude-code-codex-antigravity/).
+
+[Essayer dans Lody](/fr/download/)
+
+<footer className="guide-note">
+  Article rédigé par IA. La démonstration utilise des réponses et des correctifs prédéfinis dans un
+  exemple de module de paiement.
+</footer>

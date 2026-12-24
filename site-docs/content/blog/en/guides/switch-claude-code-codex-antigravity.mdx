@@ -1,0 +1,113 @@
+---
+title: Hit Claude Code’s 5‑hour limit? Switch to Codex or Antigravity
+date: 2026-12-24
+description: Claude Code hits its limit mid-fix. Starting a new Codex chat means explaining the bug all over again. In Lody, Codex can take over in the same chat.
+image: /_docs-assets/switch-agents/clawd-5h-limit.jpg
+imageAlt: Claude Code’s pixel mascot with X-shaped eyes beside the message “You hit your 5h limit”.
+tag: Guide
+aiWritten: true
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1796"
+    height="1488"
+    poster="/_docs-assets/switch-agents/conversation.webp"
+    src="https://media.lody.ai/guides/c6a6a3e33b22/switch-agents.mp4"
+    aria-label="Switching from Claude Code to Antigravity and choosing a model and reasoning level in Codex, all in one Lody conversation"
+  />
+  <figcaption>
+    One conversation moving from Claude Code to Antigravity and Codex in Lody Desktop. Scripted
+    replies and sample usage (27s, no audio).
+  </figcaption>
+</figure>
+
+Two builds finished, your phone showed one alert, and Claude Code just figured out why. Then it ran out of quota before making the fix.
+
+## Hit your limit? You have two options
+
+- **Need it fixed now?** Hand the same chat to Codex or Antigravity for the next message. If you started in a terminal, [import that conversation](#how-to-import-a-claude-code-or-codex-conversation) first.
+- **Can it wait?** If Claude’s limit notice offers **Enable automatic recovery**, click it and leave the computer running the session online. Lody retries in the same chat when Claude has quota again.
+
+Open the [usage indicator](/docs/usage-and-quota/) beside the message box to see **5h** and **Weekly** usage and reset times when your provider reports them. **Ctx** tracks the context window. If the five-hour limit resets in 20 minutes and you have weekly quota left, you might prefer to wait.
+
+## Lody is a harness for agent harnesses
+
+An **agent harness** gives a model tools to read files, run commands, and ask for permission. Claude Code, Codex, and Google Antigravity each do that in their own way.
+
+Lody coordinates them in one shared workspace and chat. In the video above, Claude Code finds the cause, Antigravity writes tests in `inbox.test.mjs`, and Codex finishes the fix.
+
+When you send the next message after a [switch](/docs/session/#switch-agent-mid-session), Lody starts a fresh session with the new agent over the [Agent Client Protocol](/docs/acp-feature-support/). The agent opens the same folder, with your uncommitted files intact.
+
+Lody also sends a short excerpt of the chat, prioritizing your original request, recent messages, and file paths. It leaves out private reasoning and raw terminal output.
+
+Older details can drop out of the excerpt. If Claude explained the missing alert earlier in the thread, [find that message](/docs/session/#find-in-session) with **Cmd+F** on Mac or **Ctrl+F** on Windows and Linux. Select the explanation and click **Quote** to include it in your next message.
+
+## How to import a Claude Code or Codex conversation
+
+You can bring a local Claude Code or Codex conversation into Lody from the same computer and folder.
+
+1. Add that folder as a [local project](/docs/local-project/) in Lody Desktop on the same machine.
+2. Open **Settings → Projects**, pick the project, and open the **Conversations** tab.
+3. Choose **Claude Code** or **Codex** if both appear.
+4. Click **Sync** (or **Sync again** later) to [list local conversations](/docs/local-project/#sync-existing-agent-history) for that folder.
+5. Check the conversations you want and click **Import**. The button shows how many you selected.
+6. Open the imported conversation to continue from where you stopped.
+
+## Switch to Codex or Antigravity
+
+The steps are the same whether you imported the chat or started it in Lody.
+
+1. Click the agent icon and model name beside **+** in the message box.
+2. Open **Agent** and pick **Codex** or **Antigravity**. If one is missing, [configure it under Settings → AI Providers](/docs/ai-providers/) on that computer.
+3. Pick a **Model** and **Reasoning** level if available, and check permissions under the shield icon.
+4. Send your next message to make the switch. **Revert** cancels it before you send.
+
+For the missing alert, you could ask Antigravity to write the tests first.
+
+> Write a failing test in `inbox.test.mjs` for two build alerts without IDs. Add a second test to make sure a retry with the same ID still shows up only once.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/switch-agents/agent-menu.png"
+    alt="Lody’s Agent menu with Claude Code selected, Opus 5.6 and X-High shown in the message box, and Antigravity and Codex available."
+  />
+  <figcaption>
+    Use Agent to switch between Claude Code, Antigravity, and Codex. Use Model to change models
+    inside the selected agent.
+  </figcaption>
+</figure>
+
+Now switch to Codex and ask it to fix the bug. It can run both tests straight from the file Antigravity wrote.
+
+Each agent uses its own account, quota, and permissions. Switching resets the prompt cache and leaves earlier messages read-only. You can switch back whenever Claude’s [five‑hour window](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work) resets.
+
+## Try a new model on the task already open
+
+When a new model drops, you can test it on the bug already on your screen without moving your repo or copying the chat.
+
+- Keep going in the same conversation to hand off the next turn.
+- Open a [child tab](/docs/session/#child-chat-tabs) with another agent for a second opinion on the same files without touching the main thread.
+
+If your project has a [Skill](/docs/skills/) for running tests, type `$` in the message box to reuse it. The menu shows compatible Skills available to the selected agent on that computer.
+
+If you like a setup, save it under **Role → New role with settings** and reuse that [role](/docs/agent-roles/) in new conversations.
+
+## Continue from your phone or another machine
+
+On [iOS or Android](/docs/mobile/), tap the agent icon in the message box to switch agents on the same online computer.
+
+To test a Mac fix on a [connected Linux server](/docs/machines/), commit and push from the Mac first. Then open a Linux session, type `@`, pick **Sessions**, and [mention the Mac conversation](/docs/mention/#sessions) so it can fetch the commit and check it out. Uncommitted changes stay on the Mac.
+
+[Try Lody with your existing Claude Code project](/download/)
+
+<footer className="guide-note">
+  Written by AI. The usage limit and demo replies are illustrative examples.
+</footer>

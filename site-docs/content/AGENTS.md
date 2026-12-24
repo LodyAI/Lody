@@ -45,4 +45,7 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   docs page needs both.
 - A docs page with an MDX `## FAQ` / `## 常见问题` section emits FAQPage JSON-LD
   automatically. Do not duplicate that FAQ copy in a second catalog.
-- Blog frontmatter drives the RSS feeds and `llms.txt`; drafts are skipped.
+- Top-level team posts feed RSS. Keep tutorials in the separate Guides tab.
+  Use `blog/<locale>/guides/` for new articles and `(guides)/` to move a published
+  article without changing its URL. Preserve both in the sitemap and English
+  `llms.txt`. Both collections exclude drafts.
