@@ -57,6 +57,9 @@ enum MetaCommand {
         #[serde(rename = "docId")]
         doc_id: String,
         patch: Map<String, Value>,
+        /// Fields to remove. JSON has no `undefined`, so the page names them.
+        #[serde(default)]
+        clear: Vec<String>,
     },
     EnsureDoc {
         #[serde(rename = "docId")]
@@ -97,15 +100,19 @@ enum MetaCommand {
 impl MetaCommand {
     fn validate(&self) -> PortResult<()> {
         match self {
-            Self::UpsertDoc { doc_id, patch } => {
+            Self::UpsertDoc {
+                doc_id,
+                patch,
+                clear,
+            } => {
                 validate_id(doc_id, "docId")?;
-                if patch.len() > MAX_PATCH_FIELDS {
+                if patch.len() + clear.len() > MAX_PATCH_FIELDS {
                     return Err(PortError::new(
                         PortErrorKind::InvalidInput,
                         "meta patch has too many fields",
                     ));
                 }
-                for key in patch.keys() {
+                for key in patch.keys().chain(clear) {
                     if key.len() > MAX_PATCH_KEY_LEN {
                         return Err(PortError::new(
                             PortErrorKind::InvalidInput,
@@ -169,12 +176,16 @@ impl MetaCommand {
                 }
                 Ok(out)
             }
-            Self::UpsertDoc { doc_id, patch } => {
-                let mut out = Vec::with_capacity(1 + patch.len());
+            Self::UpsertDoc {
+                doc_id,
+                patch,
+                clear,
+            } => {
+                let mut out = Vec::with_capacity(1 + patch.len() + clear.len());
                 out.push(FlockReadSelector::Key {
                     key: flock_key(&["e", doc_id])?,
                 });
-                for field in patch.keys() {
+                for field in patch.keys().chain(clear) {
                     out.push(FlockReadSelector::Key {
                         key: flock_key(&["m", doc_id, field])?,
                     });
@@ -224,7 +235,7 @@ impl MetaCommand {
                     key: row.key.clone(),
                 })
                 .collect()),
-            Self::UpsertDoc { doc_id, patch } => {
+            Self::UpsertDoc { doc_id, patch, .. } => {
                 let mut ops = Vec::new();
                 if !known {
                     ops.push(put_bool(&["e", doc_id], true)?);
@@ -241,6 +252,14 @@ impl MetaCommand {
                         });
                     }
                 }
+                let cleared = results.iter().skip(1 + patch.len());
+                ops.extend(
+                    cleared
+                        .filter_map(|rows| live_row(rows))
+                        .map(|row| FlockOp::Delete {
+                            key: row.key.clone(),
+                        }),
+                );
                 Ok(ops)
             }
             Self::EnsureFlock {

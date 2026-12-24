@@ -613,9 +613,11 @@ impl CloudCoordinator {
             return Ok(());
         }
         if let Some(engine) = self.roost.engine_rooms() {
-            return engine
-                .push(&WorkspaceId(workspace_id.to_string()), room)
-                .await;
+            entry.dirty.store(false, Ordering::SeqCst);
+            let ws = WorkspaceId(workspace_id.to_string());
+            let pushed = engine.push(&ws, room).await;
+            entry.dirty.fetch_or(pushed.is_err(), Ordering::SeqCst);
+            return pushed;
         }
         for _ in 0..4 {
             entry.dirty.store(false, Ordering::SeqCst);

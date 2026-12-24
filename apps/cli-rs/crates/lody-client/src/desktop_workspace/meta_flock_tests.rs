@@ -1008,6 +1008,35 @@ async fn meta_two_windows_share_projection_commit_delivers_and_release_stops_eve
 }
 
 #[tokio::test]
+async fn a_cleared_field_is_removed_from_the_session_row() {
+    let h = TestHarness::start("ws-meta-clear").await;
+    let commit = |command: Value| meta::commit_for_test(&h.runtime, &h.ws, command);
+    commit(json!({
+        "kind": "upsert-doc",
+        "docId": "session-1",
+        "patch": { "title": "Kept", "snoozedUntil": 5, "settledAt": 6 }
+    }))
+    .await
+    .unwrap();
+    commit(json!({
+        "kind": "upsert-doc",
+        "docId": "session-1",
+        "patch": { "focusRestoredAt": 7 },
+        "clear": ["snoozedUntil", "settledAt", "neverSet"]
+    }))
+    .await
+    .unwrap();
+
+    let (win, _rx) = h.window();
+    let open = json!({ "workspaceId": "ws-meta-clear", "observationId": OBS_1 });
+    let snapshot = win.execute("open", open).await.unwrap();
+    assert_eq!(
+        snapshot["docs"][0]["meta"],
+        json!({ "title": "Kept", "focusRestoredAt": 7 })
+    );
+}
+
+#[tokio::test]
 async fn meta_snapshot_after_a_restart_is_newer_than_what_an_open_page_already_has() {
     let open = json!({ "workspaceId": "ws-meta-restart", "observationId": OBS_1 });
     let mut before = 0;

@@ -70,6 +70,15 @@ export function encodeBytes(value: unknown): unknown {
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encodeBytes(item)]))
 }
 
+/** JSON has no `undefined`, which means "remove this field" here, so those fields are named. */
+function withClearedFields(input: Input): Input {
+  const command = input.command as { kind: string; patch?: Record<string, unknown> }
+  if (command.kind !== 'upsert-doc') return input
+  const patch = command.patch ?? {}
+  const clear = Object.keys(patch).filter((field) => patch[field] === undefined)
+  return { ...input, command: { ...command, clear } }
+}
+
 export function decodeBytes(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(decodeBytes)
   if (value === null || typeof value !== 'object') return value
@@ -246,7 +255,7 @@ export function createAppServerWorkspace(options: {
       const observation: Observation = { method, input, opened: false }
       if (observationId) observations.set(observationId, observation)
       try {
-        const reply = await call(method, input)
+        const reply = await call(method, method === 'commit' ? withClearedFields(input) : input)
         if (method === 'available' && input.workspaceId) workspaces.add(input.workspaceId)
         observation.opened = true
         if (observationId && observations.get(observationId) !== observation) {

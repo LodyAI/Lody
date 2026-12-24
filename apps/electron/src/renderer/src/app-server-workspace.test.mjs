@@ -63,6 +63,23 @@ void test('document bytes reach the app server and come back unchanged', async (
   assert.deepEqual(events[0].event.updates, [new Uint8Array([0, 1, 255])])
 })
 
+void test('clearing a session field reaches the app server', async () => {
+  const connection = fakeConnection(() => ({ outcome: 'committed', revision: 1 }))
+  const workspace = createAppServerWorkspace({ client: connection.client })
+  connection.ready()
+
+  // Moving a snoozed conversation back to Focus.
+  const patch = { snoozedUntil: undefined, focusRestoredAt: 7 }
+  const command = { kind: 'upsert-doc', docId: 'session-1', patch }
+  await call(workspace, 'commit', { workspaceId: 'ws', command })
+  assert.deepEqual(JSON.parse(JSON.stringify(connection.calls[0].payload.command)), {
+    kind: 'upsert-doc',
+    docId: 'session-1',
+    patch: { focusRestoredAt: 7 },
+    clear: ['snoozedUntil']
+  })
+})
+
 void test('calls made before the app server is reachable wait for it', async () => {
   const connection = fakeConnection(() => true)
   const workspace = createAppServerWorkspace({ client: connection.client })

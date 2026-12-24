@@ -75,6 +75,20 @@ for (const roost of [false, true])
         timeout: 20000
       })
 
+      // Clearing a field, as moving a snoozed conversation back to Focus does.
+      const docId = 'session-' + sessionId
+      const meta = 'nativeWorkspaceMeta.'
+      for (const snoozedUntil of [Date.now() + 3600000, undefined]) {
+        const command = { kind: 'upsert-doc', docId, patch: { snoozedUntil } }
+        await d.invoke(meta + 'commit', { workspaceId, command })
+        const observationId = randomUUID()
+        const { docs } = await d.invoke<{
+          docs: { docId: string; meta: Record<string, unknown> }[]
+        }>(meta + 'open', { workspaceId, observationId })
+        await d.invoke(meta + 'release', { workspaceId, observationId })
+        expect(docs.find((doc) => doc.docId === docId)?.meta.snoozedUntil).toBe(snoozedUntil)
+      }
+
       await bridge(d.page, 'navigate', `/${workspaceSlug}/today`)
       const section = d.page.locator('[data-today-date]').first()
       const note = 'today-' + randomUUID()
