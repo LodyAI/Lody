@@ -16,3 +16,6 @@ lib/views-i18n.generated.ts
 
 # Local review recordings / stills — never commit
 review-assets/
+
+# Guide recordings are hosted on media.lody.ai
+public/_docs-assets/switch-agents/*.mp4
