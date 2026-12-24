@@ -22,8 +22,6 @@ import {
   type SorbetPluginScanOptions,
   type SorbetPluginsConfig,
 } from '@lody/shared/local-machine-rpc';
-import { probeLocalGatewaysFallback } from './sorbet-local-probe-fallback';
-
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 
 export type { SorbetHostSettings, SorbetHostSettingsUpdate };
@@ -398,13 +396,12 @@ export function createSorbetCredentialsHandler(
         const providers = control.providers as typeof control.providers & {
           resetEndpoint?: (id: string, options?: { signal?: AbortSignal }) => Promise<void>;
         };
-        if (typeof providers.resetEndpoint === 'function') {
-          await providers.resetEndpoint(providerId, { signal });
-        } else {
-          // Ephemeral control handle fallback for older @sorbetai/control releases:
-          // deletes the persisted override from provider-endpoints.json before closing.
-          await control.providers.disableEndpoint(providerId, { signal });
+        if (typeof providers.resetEndpoint !== 'function') {
+          throw new Error(
+            'Installed @sorbetai/control does not support providers.resetEndpoint; upgrade Sorbet'
+          );
         }
+        await providers.resetEndpoint(providerId, { signal });
       } finally {
         await control.close();
       }
@@ -417,13 +414,15 @@ export function createSorbetCredentialsHandler(
             signal?: AbortSignal;
           }) => Promise<readonly SorbetLocalGatewayProbeResult[]>;
         };
-        if (typeof providers.probeLocal === 'function') {
-          return [...(await providers.probeLocal({ signal }))];
+        if (typeof providers.probeLocal !== 'function') {
+          throw new Error(
+            'Installed @sorbetai/control does not support providers.probeLocal; upgrade Sorbet'
+          );
         }
+        return [...(await providers.probeLocal({ signal }))];
       } finally {
         await control.close();
       }
-      return probeLocalGatewaysFallback(signal);
     },
     /**
      * Host settings live in the machine's Sorbet data directory, not on any
