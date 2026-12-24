@@ -955,6 +955,8 @@ async fn make_device(
             Arc::new(VirtualClock::new(1_700_000_000_000)),
         )
         .with_at_rest_key_ring(crate::AtRestKeyRing::new())
+        .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+        .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
         .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
         .with_cloud_rpc(cloud),
     );
@@ -962,7 +964,6 @@ async fn make_device(
         .pins
         .load_and_bind(&dir, "selfhost-recovery-test")
         .expect("bind pins");
-    engine.set_detached_keyring(true);
     (dir, engine, dialog, passkey)
 }
 
@@ -1821,13 +1822,14 @@ async fn replacement_propagates_custody_store_read_failure_instead_of_skipping_w
             Arc::new(VirtualClock::new(1_700_000_000_000)),
         )
         .with_at_rest_key_ring(crate::AtRestKeyRing::new())
+        .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+        .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
         .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
         .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
     );
     dev.pins
         .load_and_bind(&dir, "selfhost-recovery-test")
         .expect("bind pins");
-    dev.set_detached_keyring(true);
     let acct_ws = WorkspaceId("__account__".to_string());
     let ws1 = "ws-store-fail-1";
 
