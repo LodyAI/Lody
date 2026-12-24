@@ -75,11 +75,8 @@ function AcceptInvitationSession({ invitationId }: { invitationId: string }) {
   } = useStableSession();
   const isAuthenticated = Boolean(session?.user);
   const invitationsAvailable = usePlatformCapability('multiWorkspace');
-  const [acceptPhase, setAcceptPhase] = useState<'idle' | 'accepting' | 'accepted' | 'failed'>(
-    'idle'
-  );
+  const [previewLocked, setPreviewLocked] = useState(false);
   const [frozenPreview, setFrozenPreview] = useState<InvitationPreview | undefined>(undefined);
-  const previewLocked = acceptPhase !== 'idle';
   const {
     data: livePreview,
     error: previewError,
@@ -197,7 +194,7 @@ function AcceptInvitationSession({ invitationId }: { invitationId: string }) {
    * 接受邀请
    */
   const acceptInvitation = async () => {
-    if (acceptingRef.current || acceptPhase === 'accepted') return;
+    if (acceptingRef.current || status === 'success') return;
     if (!invitation) {
       setStatus('error');
       setFailedAction(null);
@@ -209,7 +206,7 @@ function AcceptInvitationSession({ invitationId }: { invitationId: string }) {
     // server, which would otherwise push `unavailable` over the live query and flash an error.
     acceptingRef.current = true;
     setFrozenPreview((prev) => livePreview ?? prev);
-    setAcceptPhase('accepting');
+    setPreviewLocked(true);
     setLoadError(null);
     setStatus('loading');
     setFailedAction(null);
@@ -220,7 +217,6 @@ function AcceptInvitationSession({ invitationId }: { invitationId: string }) {
       if (!mountedRef.current) return;
 
       if (result.data) {
-        setAcceptPhase('accepted');
         setOrganizationName(invitation.organizationName || 'Unknown organization');
         setStatus('success');
         clearTimeout(redirectTimerRef.current);
@@ -228,7 +224,6 @@ function AcceptInvitationSession({ invitationId }: { invitationId: string }) {
           openAcceptedWorkspace(invitation.organizationSlug);
         }, 1500);
       } else if (result.error) {
-        setAcceptPhase('failed');
         console.error('accept invitation error', result.error);
         if (isRecipientMismatchError(result.error)) {
           setStatus('account_mismatch');
@@ -243,14 +238,12 @@ function AcceptInvitationSession({ invitationId }: { invitationId: string }) {
           );
         }
       } else {
-        setAcceptPhase('failed');
         setStatus('error');
         setFailedAction('accept');
         setErrorMessage(t('invite.error.unknown'));
       }
     } catch (error) {
       if (!mountedRef.current) return;
-      setAcceptPhase('failed');
       console.error('accept invitation exception', error);
       setStatus('error');
       setFailedAction('accept');

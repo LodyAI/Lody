@@ -14,7 +14,14 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { E2eeMemberOffer, E2eeMemberReplies } from '@lody/cloud-api';
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview';
-import type { E2eeWorkspaceRuntime } from '@lody/platform';
+import {
+  createStore,
+  type E2eeWorkspaceRuntime,
+  type PlatformProvider,
+  type WorkspacesState,
+} from '@lody/platform';
+import type { AuthenticatedConvexContextValue } from '../src/hooks/use-authenticated-convex';
+import type { StableSessionValue } from '../src/hooks/useStableSession';
 import { E2eeMemberJoin, E2eeMemberJoinSurface } from '../src/components/pages/e2ee-member-join';
 import { useMemberJoinAttention } from '../src/components/settings/e2ee/security-state';
 import {
@@ -2639,13 +2646,14 @@ describe('encrypted team joining', () => {
       claimMemberJoin: async () => ({ state: 'committed' as const, ready: true }),
     };
 
-    const renderWithPreview = (preview: E2eeMemberReplies['preview']) =>
+    const renderWithState = (preview: E2eeMemberReplies['preview'], alreadyMember = false) =>
       render(
         <E2eeMemberJoin
           offer={emailOffer}
           runtime={runtime}
           accountId="account"
           emailVerified
+          alreadyMember={alreadyMember}
           preview={preview}
           onSignInRequested={() => {}}
           onEmailVerificationRequested={() => {}}
@@ -2654,19 +2662,22 @@ describe('encrypted team joining', () => {
         />
       );
 
-    await renderWithPreview(available);
+    await renderWithState(available);
     await settle();
 
     const acceptBtn = button('e2ee.team.accept');
     expect(acceptBtn).toBeDefined();
     await act(async () => acceptBtn.click());
 
-    // Server consumes the email invite before prepareMemberJoin returns and Convex pushes unavailable.
-    await renderWithPreview({ status: 'unavailable' });
+    // Server consumes the email invite and may also push membership before prepareMemberJoin returns.
+    // Neither unavailable nor alreadyMember may flash or expose Open workspace before claim finishes.
+    await renderWithState({ status: 'unavailable' }, true);
     expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
+    expect(container.textContent).not.toContain('e2ee.team.alreadyMember');
     expect(container.textContent).toContain('e2ee.team.joinTitle');
     expect(container.querySelector('[data-join-step="accept"]')).not.toBeNull();
     expect(button('e2ee.team.accept')?.disabled).toBe(true);
+    expect(button('e2ee.team.openWorkspace')).toBeUndefined();
 
     submitGate.resolve({ requestId: 'c3'.repeat(16), state: 'committed' });
     await settle();
@@ -2680,42 +2691,34 @@ describe('encrypted team joining', () => {
     expect(opened).toEqual([['acme-vault', emailOffer.workspaceId]]);
   });
 
-  it('waits for initial workspace membership before showing inviteExpired on an unavailable preview', async () => {
+  it('waits for initial workspace membership on unavailable preview, preserves previewError, and does not hang without a workspace bridge', async () => {
     const { PlatformContext } = await import('@lody/platform/react');
     const { StableSessionContext } = await import('../src/hooks/useStableSession');
+    const { AuthenticatedConvexContext } = await import('../src/hooks/use-authenticated-convex');
     const { TEST_CLOUD_PLATFORM } = await import('./test-platform');
 
-    const listeners = new Set<() => void>();
-    let workspacesState:
-      | { status: 'loading' }
-      | {
-          status: 'ready';
-          workspaces: Array<{ id: string; name: string; slug: string | null; role: string }>;
-          activeWorkspaceId: string | null;
-        } = { status: 'loading' };
+    const workspacesStore = createStore<WorkspacesState>({ status: 'loading' });
+    let previewData: E2eeMemberReplies['preview'] | undefined = { status: 'unavailable' };
+    let previewError: Error | null = null;
+    const retryPreview = vi.fn();
 
-    const platform = {
+    const platform: PlatformProvider = {
       ...TEST_CLOUD_PLATFORM,
       workspaces: {
         ...TEST_CLOUD_PLATFORM.workspaces,
-        state: {
-          get: () => workspacesState,
-          subscribe: (listener: () => void) => {
-            listeners.add(listener);
-            return () => listeners.delete(listener);
-          },
-        },
+        state: workspacesStore,
       },
       cloudApi: {
         ...TEST_CLOUD_PLATFORM.cloudApi!,
         useQueryState: <Args, Value>(operation: { name: string }, _args: Args | 'skip') => ({
-          data: (operation.name === 'e2eeMembers:preview'
-            ? { status: 'unavailable' }
-            : undefined) as Value | undefined,
-          error: null,
-          retry: () => {},
+          data: (operation.name === 'e2eeMembers:preview' ? previewData : undefined) as
+            | Value
+            | undefined,
+          error: operation.name === 'e2eeMembers:preview' ? previewError : null,
+          retry: retryPreview,
         }),
       },
+      // Partial test stub: E2eeMemberJoinSurface only invokes member-join methods on runtime.
       e2eeWorkspaces: {
         runtime: {
           pendingMemberJoin: async () => null,
@@ -2724,14 +2727,15 @@ describe('encrypted team joining', () => {
           },
           claimMemberJoin: async () => ({ state: 'pending' as const, ready: false }),
         },
-      },
+      } as unknown as PlatformProvider['e2eeWorkspaces'],
     };
 
-    const sessionValue = {
+    const sessionValue: StableSessionValue = {
+      // Partial Better Auth session fixture: omits unrelated timestamp/metadata fields.
       data: {
         user: { id: 'account', email: 'member@synthetic.test', emailVerified: true },
         session: { id: 's1', userId: 'account', token: 'tok' },
-      },
+      } as StableSessionValue['data'],
       rawData: null,
       bootstrapSnapshot: null,
       hasLocalToken: true,
@@ -2741,40 +2745,82 @@ describe('encrypted team joining', () => {
       isRetrying: false,
       error: null,
       confirmedUnauthenticated: false,
-      refetch: vi.fn(),
+      refetch: vi.fn(async () => undefined),
     };
 
-    await render(
-      <PlatformContext.Provider value={platform as never}>
-        <StableSessionContext.Provider value={sessionValue as never}>
-          <E2eeMemberJoinSurface
-            offer={offer}
-            onSignInRequested={() => {}}
-            onEmailVerificationRequested={() => {}}
-            onWorkspaceRequested={() => {}}
-            onHomeRequested={() => {}}
-          />
-        </StableSessionContext.Provider>
-      </PlatformContext.Provider>
-    );
-    await settle();
+    const convexAuth: AuthenticatedConvexContextValue = {
+      isAuthenticated: true,
+      isLoading: false,
+      authSessionId: 's1',
+      confirmedUnauthenticated: false,
+      isRecovering: false,
+      claimAutomaticCommand: () => true,
+      requestAuthRecovery: () => {},
+    };
 
-    // While initial workspaces are still loading, unavailable preview must stay in loading.
+    const renderSurface = (withConvexBridge: boolean) => {
+      const surface = (
+        <PlatformContext.Provider value={platform}>
+          <StableSessionContext.Provider value={sessionValue}>
+            <E2eeMemberJoinSurface
+              offer={offer}
+              onSignInRequested={() => {}}
+              onEmailVerificationRequested={() => {}}
+              onWorkspaceRequested={() => {}}
+              onHomeRequested={() => {}}
+            />
+          </StableSessionContext.Provider>
+        </PlatformContext.Provider>
+      );
+      return render(
+        withConvexBridge ? (
+          <AuthenticatedConvexContext.Provider value={convexAuth}>
+            {surface}
+          </AuthenticatedConvexContext.Provider>
+        ) : (
+          surface
+        )
+      );
+    };
+
+    // 1. Bridged host: unavailable preview stays in loading until workspaces resolves.
+    await renderSurface(true);
+    await settle();
     expect(container.textContent).toContain('e2ee.team.loading');
     expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
 
-    workspacesState = {
-      status: 'ready',
-      workspaces: [{ id: offer.workspaceId, name: 'Team', slug: 'team', role: 'member' }],
-      activeWorkspaceId: offer.workspaceId,
-    };
+    // 2. Preview query error while workspaces is still loading shows error + Retry, not loading.
+    previewData = undefined;
+    previewError = new TypeError('Failed to fetch');
+    await renderSurface(true);
+    await settle();
+    expect(container.textContent).toContain('invite.error.network');
+    expect(container.textContent).not.toContain('e2ee.team.loading');
+    expect(button('common.retry')).toBeDefined();
+
+    // 3. Back to unavailable preview: resolves to alreadyMember once workspaces loads the team.
+    previewData = { status: 'unavailable' };
+    previewError = null;
+    await renderSurface(true);
     await act(async () => {
-      for (const listener of listeners) listener();
+      workspacesStore.set({
+        status: 'ready',
+        workspaces: [{ id: offer.workspaceId, name: 'Team', slug: 'team', role: 'member' }],
+        activeWorkspaceId: offer.workspaceId,
+      });
     });
     await settle();
-
     expect(container.textContent).toContain('e2ee.team.alreadyMember');
     expect(container.textContent).not.toContain('e2ee.team.inviteExpired');
     expect(button('e2ee.team.openWorkspace')).toBeDefined();
+
+    // 4. Standalone cloud host without AuthenticatedConvexProvider does not hang on loading.
+    workspacesStore.set({ status: 'loading' });
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await renderSurface(false);
+    await settle();
+    expect(container.textContent).toContain('e2ee.team.inviteExpired');
+    expect(container.textContent).not.toContain('e2ee.team.loading');
   });
 });

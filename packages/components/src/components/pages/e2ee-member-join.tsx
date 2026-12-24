@@ -22,6 +22,7 @@ import { Spinner } from '@lody/ui/spinner';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
 import { Check } from 'lucide-react';
 import { colors } from '@lody/ui/tokens/colors.stylex';
+import { useOptionalAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
 import { useStableSession } from '@/hooks/useStableSession';
 import { E2eeMemberWaitingArt } from '../e2ee/e2ee-illustrations';
 import { cloudOperations } from '@/lib/cloud-api-operations';
@@ -267,6 +268,7 @@ export function E2eeMemberJoinSurface(
   >
 ) {
   const platform = usePlatform();
+  const hasAuthenticatedConvex = useOptionalAuthenticatedConvex() !== null;
   const runtime = platform.e2eeWorkspaces?.runtime;
   const workspacesStore = platform.workspaces?.state;
   const workspaces = useSyncExternalStore(
@@ -347,7 +349,12 @@ export function E2eeMemberJoinSurface(
     loading: sessionLoading || haltState === 'checking',
     alreadyMember: Boolean(existingWorkspace),
     alreadyMemberSlug: existingWorkspace?.slug ?? null,
-    workspacesLoading: Boolean(workspacesStore && accountId && workspaces.status === 'loading'),
+    workspacesLoading: Boolean(
+      workspacesStore &&
+      accountId &&
+      (platform.kind !== 'cloud' || hasAuthenticatedConvex) &&
+      workspaces.status === 'loading'
+    ),
   };
   if (haltState !== 'clear') {
     return (
@@ -837,7 +844,12 @@ function JoinSession({
     }
   };
   const waitingWorkspaceMembership = Boolean(
-    workspacesLoading && !request && !hasSavedUnsubmitted && !ready && !available && !busy
+    workspacesLoading &&
+    preview?.status === 'unavailable' &&
+    !request &&
+    !hasSavedUnsubmitted &&
+    !ready &&
+    !busy
   );
   let message = 'e2ee.team.joinHelp';
   if (
@@ -851,8 +863,8 @@ function JoinSession({
     message =
       previewFailure === 'e2ee.team.error.network' ? 'invite.error.network' : previewFailure;
   else if (ready) message = 'e2ee.team.ready';
-  else if (alreadyMember && !request && !hasSavedUnsubmitted) message = 'e2ee.team.alreadyMember';
   else if (busy) message = 'e2ee.team.joinHelp';
+  else if (alreadyMember && !request && !hasSavedUnsubmitted) message = 'e2ee.team.alreadyMember';
   else if (!request && !hasSavedUnsubmitted && !available) message = 'e2ee.team.inviteExpired';
   else if (!request && !hasSavedUnsubmitted && !pinMatches) message = 'e2ee.team.pinMismatch';
   else if (webDesktopOnly && !accountId && offerReadyForDesktop)
@@ -1120,7 +1132,9 @@ function JoinSession({
                 native &&
                 !recovering &&
                 !ready &&
-                (!memberAlready || (hasSavedUnsubmitted && error !== 'e2ee.team.alreadyMember')) &&
+                (!memberAlready ||
+                  busy ||
+                  (hasSavedUnsubmitted && error !== 'e2ee.team.alreadyMember')) &&
                 !terminal &&
                 (pinMatches || hasSavedUnsubmitted || busy) &&
                 available?.matchesRecipient !== false &&
@@ -1146,18 +1160,19 @@ function JoinSession({
                   {t('e2ee.team.checkStatus')}
                 </Button>
               )}
-              {!loading && (ready || (memberAlready && !request && !hasSavedUnsubmitted)) && (
-                <Button
-                  onClick={() =>
-                    onWorkspaceRequested(
-                      alreadyMemberSlug ?? displayPreview?.workspaceSlug ?? null,
-                      offer.workspaceId
-                    )
-                  }
-                >
-                  {t('e2ee.team.openWorkspace')}
-                </Button>
-              )}
+              {!loading &&
+                (ready || (memberAlready && !request && !hasSavedUnsubmitted && !busy)) && (
+                  <Button
+                    onClick={() =>
+                      onWorkspaceRequested(
+                        alreadyMemberSlug ?? displayPreview?.workspaceSlug ?? null,
+                        offer.workspaceId
+                      )
+                    }
+                  >
+                    {t('e2ee.team.openWorkspace')}
+                  </Button>
+                )}
               {!loading &&
                 !recovering &&
                 accountId &&
