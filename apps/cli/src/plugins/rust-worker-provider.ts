@@ -56,9 +56,7 @@ export function createWorkflowProviderManager(
     if (!providerId) {
       throw Object.assign(new Error('Workflow provider unavailable'), { code: 'unavailable' });
     }
-    const declared = rows
-      .find((g) => g.acpProviders.has(providerId))
-      ?.acpProviders.get(providerId);
+    const declared = rows.find((g) => g.acpProviders.has(providerId))?.acpProviders.get(providerId);
     if (!declared) {
       throw Object.assign(new Error('Workflow provider unavailable'), { code: 'unavailable' });
     }

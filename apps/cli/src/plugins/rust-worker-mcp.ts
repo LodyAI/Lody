@@ -203,12 +203,7 @@ export function createSessionMcpManager(
         continue;
       }
       const auth = await authorizeWorkflowChild(runtime, callHost, frame, root, 'mcpServers', id);
-      const created: Promise<McpBinding> = spawnWorkflowMcp(
-        runtime,
-        id,
-        undefined,
-        auth?.admitSync
-      )
+      const created: Promise<McpBinding> = spawnWorkflowMcp(runtime, id, undefined, auth?.admitSync)
         .then(async (child) => {
           const bound = child.socketPath
             ? await bindWorkflowHttp(id, child, child.socketPath)
