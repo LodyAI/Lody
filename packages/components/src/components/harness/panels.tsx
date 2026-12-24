@@ -31,6 +31,7 @@ import {
   X,
 } from 'lucide-react';
 import { Input, Select } from '@lody/ui';
+import { Popover } from '@lody/ui/popover';
 
 import {
   describeMcpServer,
@@ -2082,6 +2083,137 @@ function formatCompatibilityFilePath(filePath: string, pluginPath: string): stri
   return parts[parts.length - 1] || filePath;
 }
 
+function PluginCompatibilityBadge({
+  entry,
+  isDegraded,
+  t,
+}: {
+  entry: SorbetScannedPluginEntry;
+  isDegraded: boolean;
+  t: TFunction;
+}) {
+  const compatibility = entry.compatibility;
+  const degradedSurfaces = compatibility?.degradedSurfaces ?? [];
+  const unverifiedReasons = compatibility?.unverifiedReasons ?? [];
+  const badgeLabel = isDegraded
+    ? t('harness.plugins.statusDegraded', 'Degraded')
+    : t('harness.plugins.statusReady', 'Ready');
+
+  return (
+    <Popover.Root>
+      <Popover.Trigger
+        openOnHover
+        delay={150}
+        closeDelay={120}
+        render={
+          <button
+            type="button"
+            onClick={(event) => event.stopPropagation()}
+            {...stylex.props(
+              parts.tag,
+              isDegraded ? parts.tagWarn : parts.tagOk,
+              ps.plugBadgeTrigger,
+              !isDegraded && ps.plugBadgeTriggerNeutral
+            )}
+          />
+        }
+      >
+        {isDegraded ? (
+          <AlertTriangle size={11} strokeWidth={2} absoluteStrokeWidth aria-hidden="true" />
+        ) : (
+          <Info size={11} strokeWidth={1.75} absoluteStrokeWidth aria-hidden="true" />
+        )}
+        {badgeLabel}
+      </Popover.Trigger>
+      <Popover.Content
+        side="bottom"
+        align="start"
+        maxWidth="min(380px, calc(100vw - 24px))"
+        maxHeight={300}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <div {...stylex.props(ps.plugCompatPopover)}>
+          <div {...stylex.props(ps.plugCompatHead)}>
+            <span {...stylex.props(ps.plugCompatTitle)}>
+              {degradedSurfaces.length > 0 ? (
+                <AlertTriangle
+                  size={12}
+                  strokeWidth={2}
+                  absoluteStrokeWidth
+                  aria-hidden="true"
+                  {...stylex.props(ps.plugCompatTitleIcon)}
+                />
+              ) : (
+                <Info
+                  size={12}
+                  strokeWidth={1.75}
+                  absoluteStrokeWidth
+                  aria-hidden="true"
+                  {...stylex.props(ps.plugCompatTitleIconNeutral)}
+                />
+              )}
+              {degradedSurfaces.length > 0
+                ? t('harness.plugins.compatDegradedHeading', '{{count}} degraded Pi surface(s)', {
+                    count: degradedSurfaces.length,
+                  })
+                : t(
+                    'harness.plugins.compatUnverifiedHeading',
+                    'Static check could not verify all calls'
+                  )}
+            </span>
+            {compatibility ? (
+              <span {...stylex.props(ps.plugCompatSource)}>
+                {compatibility.source === 'observed'
+                  ? t('harness.plugins.compatSourceObserved', 'Observed at runtime')
+                  : t('harness.plugins.compatSourceStatic', 'Static preflight')}
+              </span>
+            ) : null}
+          </div>
+
+          {degradedSurfaces.length > 0 ? (
+            <ul {...stylex.props(ps.plugCompatList)}>
+              {degradedSurfaces.map((surface, index) => (
+                <li
+                  key={`${entry.entryId}-${surface.code}-${surface.surface}-${index}`}
+                  {...stylex.props(ps.plugCompatRow)}
+                >
+                  <div {...stylex.props(ps.plugCompatRowHead)}>
+                    <code {...stylex.props(ps.plugCompatSurface)}>{surface.surface}</code>
+                    {surface.filePath ? (
+                      <span {...stylex.props(ps.plugCompatFile)} title={surface.filePath}>
+                        {formatCompatibilityFilePath(surface.filePath, entry.path)}
+                      </span>
+                    ) : null}
+                  </div>
+                  <span {...stylex.props(ps.plugCompatMsg)}>{surface.message}</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+
+          {unverifiedReasons.length > 0 ? (
+            <div
+              {...stylex.props(
+                ps.plugCompatUnverified,
+                degradedSurfaces.length === 0 && ps.plugCompatUnverifiedStandalone
+              )}
+            >
+              {degradedSurfaces.length > 0 ? (
+                <span {...stylex.props(ps.plugCompatUnverifiedLabel)}>
+                  {t('harness.plugins.compatUnverifiedLabel', 'Also unverified')}
+                </span>
+              ) : null}
+              {unverifiedReasons.map((reason, index) => (
+                <span key={`${entry.entryId}-unverified-${index}`}>{reason}</span>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      </Popover.Content>
+    </Popover.Root>
+  );
+}
+
 function ExternalPluginsSection() {
   const { t } = useTranslation();
   const { machine } = useHarnessMachine();
@@ -2322,14 +2454,25 @@ function ExternalPluginsSection() {
                             {t('harness.plugins.statusBlocked', 'Blocked')}
                           </span>
                         ) : isDegraded ? (
-                          <span {...stylex.props(parts.tag, parts.tagWarn)}>
-                            <AlertTriangle size={11} strokeWidth={2} absoluteStrokeWidth />
-                            {t('harness.plugins.statusDegraded', 'Degraded')}
-                          </span>
+                          hasCompatibilityDetails ? (
+                            <PluginCompatibilityBadge entry={entry} isDegraded t={t} />
+                          ) : (
+                            <span {...stylex.props(parts.tag, parts.tagWarn)}>
+                              <AlertTriangle
+                                size={11}
+                                strokeWidth={2}
+                                absoluteStrokeWidth
+                                aria-hidden="true"
+                              />
+                              {t('harness.plugins.statusDegraded', 'Degraded')}
+                            </span>
+                          )
                         ) : warnings.length > 0 ? (
                           <span {...stylex.props(parts.tag, parts.tagWarn)}>
                             {t('harness.plugins.statusWarning', 'Warning')}
                           </span>
+                        ) : hasCompatibilityDetails ? (
+                          <PluginCompatibilityBadge entry={entry} isDegraded={false} t={t} />
                         ) : (
                           <span {...stylex.props(parts.tag, parts.tagOk)}>
                             {t('harness.plugins.statusReady', 'Ready')}
@@ -2358,94 +2501,6 @@ function ExternalPluginsSection() {
                         onChange={(next) => void toggleEntry(entry, next)}
                       />
                     </div>
-                    {hasCompatibilityDetails ? (
-                      <div
-                        {...stylex.props(
-                          ps.plugCompat,
-                          degradedSurfaces.length === 0 && ps.plugCompatNeutral
-                        )}
-                        onClick={(event) => event.stopPropagation()}
-                      >
-                        <div {...stylex.props(ps.plugCompatHead)}>
-                          <span {...stylex.props(ps.plugCompatTitle)}>
-                            {degradedSurfaces.length > 0 ? (
-                              <AlertTriangle
-                                size={12}
-                                strokeWidth={2}
-                                absoluteStrokeWidth
-                                {...stylex.props(ps.plugCompatTitleIcon)}
-                              />
-                            ) : (
-                              <Info
-                                size={12}
-                                strokeWidth={1.75}
-                                absoluteStrokeWidth
-                                {...stylex.props(ps.plugCompatTitleIconNeutral)}
-                              />
-                            )}
-                            {degradedSurfaces.length > 0
-                              ? t(
-                                  'harness.plugins.compatDegradedHeading',
-                                  '{{count}} degraded Pi surface(s)',
-                                  { count: degradedSurfaces.length }
-                                )
-                              : t(
-                                  'harness.plugins.compatUnverifiedHeading',
-                                  'Static check could not verify all calls'
-                                )}
-                          </span>
-                          {compatibility ? (
-                            <span {...stylex.props(ps.plugCompatSource)}>
-                              {compatibility.source === 'observed'
-                                ? t('harness.plugins.compatSourceObserved', 'Observed at runtime')
-                                : t('harness.plugins.compatSourceStatic', 'Static preflight')}
-                            </span>
-                          ) : null}
-                        </div>
-
-                        {degradedSurfaces.length > 0 ? (
-                          <ul {...stylex.props(ps.plugCompatList)}>
-                            {degradedSurfaces.map((surface, index) => (
-                              <li
-                                key={`${entry.entryId}-${surface.code}-${surface.surface}-${index}`}
-                                {...stylex.props(ps.plugCompatRow)}
-                              >
-                                <code {...stylex.props(ps.plugCompatSurface)}>
-                                  {surface.surface}
-                                </code>
-                                <span {...stylex.props(ps.plugCompatMsg)}>{surface.message}</span>
-                                {surface.filePath ? (
-                                  <span
-                                    {...stylex.props(ps.plugCompatFile)}
-                                    title={surface.filePath}
-                                  >
-                                    {formatCompatibilityFilePath(surface.filePath, entry.path)}
-                                  </span>
-                                ) : null}
-                              </li>
-                            ))}
-                          </ul>
-                        ) : null}
-
-                        {unverifiedReasons.length > 0 ? (
-                          <div
-                            {...stylex.props(
-                              ps.plugCompatUnverified,
-                              degradedSurfaces.length === 0 && ps.plugCompatUnverifiedStandalone
-                            )}
-                          >
-                            {degradedSurfaces.length > 0 ? (
-                              <span {...stylex.props(ps.plugCompatUnverifiedLabel)}>
-                                {t('harness.plugins.compatUnverifiedLabel', 'Also unverified')}
-                              </span>
-                            ) : null}
-                            {unverifiedReasons.map((reason, index) => (
-                              <span key={`${entry.entryId}-unverified-${index}`}>{reason}</span>
-                            ))}
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
                     {extraDiagnostics.length > 0 ? (
                       <div
                         {...stylex.props(ps.plugDiags)}

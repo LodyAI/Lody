@@ -2772,21 +2772,31 @@ describe('remote host settings and stale-while-revalidate remounts', () => {
     }
 
     expect(scanParams).toEqual([{ includeCompatibility: true }]);
+    // Keeps the plugin card compact by default and reveals compatibility details
+    // inside the Degraded badge popover without toggling the plugin entry.
     expect(container.textContent).toContain('Degraded');
-    expect(container.textContent).toContain('Observed at runtime');
-    expect(container.textContent).toContain('ctx.ui.setWidget');
-    expect(container.textContent).toContain('Custom TUI widgets are ignored in headless sessions.');
-    expect(container.textContent).toContain(
-      'Dynamic member access could not be checked statically.'
-    );
-    // Duplicate warning diagnostic matching the degraded surface should not render twice.
-    const matches =
-      container.textContent?.match(/Custom TUI widgets are ignored in headless sessions\./g) ?? [];
-    expect(matches).toHaveLength(1);
-    // Native plugin labels use "Lody Agent", never internal "Sorbet" codename.
+    expect(container.textContent).not.toContain('ctx.ui.setWidget');
     expect(container.textContent).toContain('Lody Agent dir');
     expect(container.textContent).toContain('Lody Agent directory plugin');
     expect(container.textContent).not.toMatch(/\bSorbet\b/);
+
+    const degradedTrigger = Array.from(container.querySelectorAll('button')).find(
+      (button) => button.textContent?.trim() === 'Degraded'
+    );
+    expect(degradedTrigger).toBeDefined();
+    await act(async () => {
+      degradedTrigger?.click();
+      await Promise.resolve();
+    });
+
+    const pageText = document.body.textContent ?? '';
+    expect(pageText).toContain('Observed at runtime');
+    expect(pageText).toContain('ctx.ui.setWidget');
+    expect(pageText).toContain('Custom TUI widgets are ignored in headless sessions.');
+    expect(pageText).toContain('Dynamic member access could not be checked statically.');
+    // Duplicate warning diagnostic matching the degraded surface should not render twice.
+    const matches = pageText.match(/Custom TUI widgets are ignored in headless sessions\./g) ?? [];
+    expect(matches).toHaveLength(1);
   });
 
   it('re-reads local store queries after provider sign-in without triggering unfiltered network refresh or a duplicate capability probe', async () => {

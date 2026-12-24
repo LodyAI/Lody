@@ -108,35 +108,54 @@ export const panelStyles = stylex.create({
     whiteSpace: 'nowrap',
     maxWidth: '100%',
   },
-  /** Concentric inner compatibility panel (card 12px outer -> 8px inset), full card width. */
-  plugCompat: {
-    gridColumn: '1 / -1',
-    display: 'grid',
-    gap: '7px',
-    padding: '9px 10px',
-    borderRadius: '8px',
-    borderWidth: '1px',
-    borderStyle: 'solid',
-    borderColor: 'transparent',
-    backgroundColor: `color-mix(in oklab, ${hx.warn} 6%, ${hx.sunken})`,
-    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 24%, ${hx.lineSoft})`,
+  /** Interactive status badge that opens a compatibility popover on hover or tap. */
+  plugBadgeTrigger: {
+    borderWidth: 0,
+    fontFamily: 'inherit',
+    cursor: 'pointer',
+    WebkitTapHighlightColor: 'transparent',
+    transitionProperty: 'box-shadow, filter',
+    transitionDuration: '0.14s',
+    transitionTimingFunction: hx.ease,
+    boxShadow: {
+      default: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 24%, transparent)`,
+      '@media (hover: hover)': {
+        default: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 24%, transparent)`,
+        ':hover': `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 52%, transparent)`,
+      },
+    },
+    ':focus-visible': {
+      outline: `2px solid ${hx.accent}`,
+      outlineOffset: '1px',
+    },
   },
-  plugCompatNeutral: {
-    backgroundColor: hx.sunken,
-    boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
+  plugBadgeTriggerNeutral: {
+    boxShadow: {
+      default: `inset 0 0 0 1px ${hx.lineSoft}`,
+      '@media (hover: hover)': {
+        default: `inset 0 0 0 1px ${hx.lineSoft}`,
+        ':hover': `inset 0 0 0 1px ${hx.line}`,
+      },
+    },
+  },
+  /** Popover body holding Pi compatibility details (scroll contained per better-ui). */
+  plugCompatPopover: {
+    display: 'grid',
+    gap: '8px',
+    overscrollBehavior: 'contain',
   },
   plugCompatHead: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     flexWrap: 'wrap',
-    gap: '6px',
+    gap: '6px 10px',
   },
   plugCompatTitle: {
     display: 'inline-flex',
     alignItems: 'center',
     gap: '6px',
-    fontSize: '11.5px',
+    fontSize: '12px',
     fontWeight: 580,
     color: hx.ink,
   },
@@ -157,25 +176,30 @@ export const panelStyles = stylex.create({
     fontSize: '10.5px',
     fontWeight: 500,
     color: hx.muted,
-    backgroundColor: hx.panel,
+    backgroundColor: hx.sunken,
     boxShadow: `inset 0 0 0 1px ${hx.lineSoft}`,
     whiteSpace: 'nowrap',
   },
   plugCompatList: {
     display: 'grid',
-    gap: '5px',
+    gap: '7px',
     margin: 0,
     padding: 0,
     listStyle: 'none',
   },
   plugCompatRow: {
-    display: 'flex',
-    alignItems: 'baseline',
-    flexWrap: 'wrap',
-    gap: '4px 7px',
+    display: 'grid',
+    gap: '2px',
     fontSize: '11.5px',
     lineHeight: 1.45,
     color: hx.text,
+  },
+  plugCompatRowHead: {
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    flexWrap: 'wrap',
+    gap: '6px',
   },
   plugCompatSurface: {
     display: 'inline-flex',
@@ -187,13 +211,11 @@ export const panelStyles = stylex.create({
     fontWeight: 560,
     color: hx.warn,
     backgroundColor: `color-mix(in oklab, ${hx.warn} 12%, ${hx.panel})`,
-    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 22%, transparent)`,
+    boxShadow: `inset 0 0 0 1px color-mix(in oklab, ${hx.warn} 24%, transparent)`,
     whiteSpace: 'nowrap',
   },
   plugCompatMsg: {
     color: hx.muted,
-    minWidth: 0,
-    flex: '1 1 180px',
   },
   plugCompatFile: {
     fontFamily: 'var(--font-mono, ui-monospace, "SF Mono", Menlo, monospace)',
@@ -204,7 +226,7 @@ export const panelStyles = stylex.create({
   plugCompatUnverified: {
     display: 'grid',
     gap: '3px',
-    paddingTop: '6px',
+    paddingTop: '7px',
     borderTopWidth: '1px',
     borderTopStyle: 'solid',
     borderTopColor: hx.lineSoft,
