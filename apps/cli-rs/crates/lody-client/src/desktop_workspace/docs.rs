@@ -1,7 +1,11 @@
 //! Loro documents: replica documents, Session reads and checked Session patches.
 
 use super::access::SessionAccess;
-use super::{DesktopChannel, DesktopWindow, WireBytes, encode_bytes, params, unsupported};
+use super::flock::encode_uri_component;
+use super::{
+    DesktopChannel, DesktopWindow, WireBytes, encode_bytes, params, unsupported, validate_id,
+    validate_uuid,
+};
 use crate::error::map_client_err;
 use crate::rooms::{
     LEGACY_SESSION_COMMENT_DOC_PREFIX, PREVIEW_COMMENT_DOC_PREFIX, SCHEDULE_DOC_PREFIX,
@@ -23,7 +27,6 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-const MAX_ID_LEN: usize = 512;
 const MAX_DOC_COMMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DOC_COMMIT_UPDATES: usize = 64;
 const MAX_VERSION_PEERS: usize = 4096;
@@ -84,26 +87,9 @@ fn is_native_shared_shortcut_doc_id(doc_id: &str) -> bool {
     }
 }
 
-fn is_native_shortcut_doc_id(doc_id: &str) -> bool {
+pub(super) fn is_native_shortcut_doc_id(doc_id: &str) -> bool {
     is_native_shared_shortcut_doc_id(doc_id)
         || has_prefix(doc_id, LOCAL_SHORTCUT_WORKING_DOC_PREFIX)
-}
-
-fn encode_uri_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let unescaped = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
-            );
-        if unescaped {
-            out.push(*byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
 }
 
 fn is_valid_today_date(value: &str) -> bool {
@@ -220,31 +206,6 @@ fn doc_handle_for(ns: &Namespace, doc_id: &str) -> DocHandle {
 
 fn invalid_input(msg: impl Into<String>) -> PortError {
     PortError::new(PortErrorKind::InvalidInput, msg)
-}
-
-fn validate_id(value: &str, field: &str) -> PortResult<()> {
-    if value.is_empty() || value.len() > MAX_ID_LEN {
-        return Err(invalid_input(format!(
-            "{field} must be between 1 and {MAX_ID_LEN} bytes"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_uuid(value: &str, field: &str) -> PortResult<()> {
-    let b = value.as_bytes();
-    let valid = b.len() == 36
-        && b[8] == b'-'
-        && b[13] == b'-'
-        && b[18] == b'-'
-        && b[23] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
-    if !valid {
-        return Err(invalid_input(format!("{field} must be a UUID")));
-    }
-    Ok(())
 }
 
 fn validate_replica_doc_id(doc_id: &str) -> PortResult<()> {
@@ -630,7 +591,7 @@ fn push_doc_paths_changes(window: &DesktopWindow, observation_id: &str, delta: D
 async fn open_doc(window: &Arc<DesktopWindow>, input: OpenDocParams) -> PortResult<Value> {
     validate_id(&input.workspace_id, "workspaceId")?;
     validate_replica_doc_id(&input.doc_id)?;
-    validate_uuid(&input.observation_id, "observationId")?;
+    validate_uuid(&input.observation_id)?;
     let since = validate_since(input.since)?;
     let has_since = since.is_some();
 
@@ -841,7 +802,7 @@ async fn observe_doc_paths(
 ) -> PortResult<Value> {
     validate_id(&input.workspace_id, "workspaceId")?;
     validate_session_doc_id(&input.doc_id)?;
-    validate_uuid(&input.observation_id, "observationId")?;
+    validate_uuid(&input.observation_id)?;
 
     let ws = WorkspaceId(input.workspace_id);
     window

@@ -15,6 +15,8 @@ mod access;
 mod docs;
 mod flock;
 mod meta;
+#[cfg(test)]
+mod meta_flock_tests;
 mod roost;
 mod search;
 #[cfg(test)]
@@ -127,7 +129,9 @@ impl DesktopWindow {
                 self.release(&input.observation_id);
                 Ok(Value::Null)
             }
-            "available" | "open" | "commit" => meta::execute(self, action, payload).await,
+            "available" | "ownsTodayPages" | "roostSupported" | "open" | "commit" => {
+                meta::execute(self, action, payload).await
+            }
             "openFlockDoc"
             | "commitFlockDoc"
             | "observeFileIndex"
@@ -203,6 +207,10 @@ impl DesktopWindow {
 
     fn is_closed(&self) -> bool {
         self.closed.is_cancelled()
+    }
+
+    fn closed_token(&self) -> CancellationToken {
+        self.closed.clone()
     }
 
     /// Fails unless this workspace is attached. The payload's id is routing input only;
@@ -282,6 +290,37 @@ fn params<T: DeserializeOwned>(payload: Value) -> PortResult<T> {
 
 fn unsupported(action: &str) -> PortError {
     PortError::capability_unavailable(&format!("desktopWorkspace.{action}"))
+}
+
+fn validate_id(id: &str, field: &str) -> PortResult<()> {
+    if id.is_empty() || id.len() > 512 {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            format!("invalid {field}: expected 1..=512 bytes"),
+        ));
+    }
+    Ok(())
+}
+
+/// `observationId` is always a UUID the window made.
+fn validate_uuid(id: &str) -> PortResult<()> {
+    let bytes = id.as_bytes();
+    let valid = bytes.len() == 36
+        && bytes[8] == b'-'
+        && bytes[13] == b'-'
+        && bytes[18] == b'-'
+        && bytes[23] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+    if !valid {
+        return Err(PortError::new(
+            PortErrorKind::InvalidInput,
+            "invalid observationId: expected UUID",
+        ));
+    }
+    Ok(())
 }
 
 /// Encodes bytes for a reply or event.
