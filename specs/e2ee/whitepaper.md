@@ -223,7 +223,7 @@ Losing all eligible devices and recovery material may lose content and Owner acc
 
 ## 7. Remote Machines and Execution Authorization
 
-This section describes the machine service in the Node CLI. Its guarantees do not cover the optional Rust daemon yet.
+This section describes the machine service in the Node CLI. The optional Rust daemon also enforces its 15-minute revocation bound and the backend-outage windows; the other guarantees do not cover that daemon yet.
 
 A machine pairs with the current Org and frontend device through a frontend-generated command and one-time auth key, then presents its own public keys. The frontend shows a location estimated from the connection IP to help identify the intended machine; location does not replace identity verification. The local machine and frontend display matching public-key fingerprints for user confirmation. The command pins genesis by hash, the approving device's deviceId and the latest checkpoint that device verified; the machine joins from that checkpoint (§5.2) and keeps the anchor of a pairing's first command, so a pairing another personal device of the same member finishes is still checked against it. The proposed order verifies a committed device registration before sending a key package encrypted to the machine. The one-time code alone grants no authority. The machine keeps its keys in a local file readable only by its user, and the frontend shows this before approval.
 

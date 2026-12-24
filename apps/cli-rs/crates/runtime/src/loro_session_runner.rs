@@ -83,6 +83,7 @@ mod settlement;
 
 pub(crate) use accessors::resident_agents;
 use pending_evidence::{PendingEvidenceBackoffState, TurnExecOutcome};
+pub(crate) use rpc_turns::OfferAuthority;
 use rpc_turns::{PreStartCanceledMap, RpcPendingTurnMap, TerminalTurnMap};
 pub(crate) use settlement::{LoroTurnSettlement, TurnSettlementHook, take_settled_turn_ids};
 
@@ -841,13 +842,13 @@ impl LoroSessionRunner {
             }
 
             let (next_turn, from_history) = if let Some(turn) = selected_pending {
-                (Some((turn, false)), true)
+                (Some((turn, None)), true)
             } else {
                 match self
                     .take_next_rpc_pending_turn(&workspace_id, &session_id)
                     .await
                 {
-                    Ok(turn) => (turn, false),
+                    Ok(offer) => (offer.map(|offer| (offer.turn.clone(), Some(offer))), false),
                     Err(err) => {
                         lody_telemetry::tracing::warn!(error = %err, "RPC history check failed");
                         break;
@@ -855,7 +856,7 @@ impl LoroSessionRunner {
                 }
             };
 
-            if let Some((turn, rpc_verified_e2ee)) = next_turn {
+            if let Some((turn, offer)) = next_turn {
                 if self.shutdown_token.is_cancelled() {
                     break;
                 }
@@ -876,11 +877,16 @@ impl LoroSessionRunner {
                         &session_id,
                         &meta,
                         turn,
-                        rpc_verified_e2ee,
+                        offer
+                            .as_ref()
+                            .map_or(&OfferAuthority::Unverified, |offer| &offer.authority),
                         &slot,
                     )
                     .await;
                 if exec_outcome == TurnExecOutcome::PendingEvidence {
+                    if let Some(offer) = offer {
+                        self.return_rpc_offer(&workspace_id, &session_id, offer);
+                    }
                     self.schedule_delayed_pending_evidence_recheck(
                         workspace_id.clone(),
                         session_id.clone(),
@@ -1060,18 +1066,11 @@ impl LoroSessionRunner {
         session_id: &str,
         meta: &LoroMetaSessionInfo,
         turn: LoroPendingUserTurn,
-        rpc_verified_e2ee: bool,
+        offered_by: &OfferAuthority,
         slot: &Arc<Mutex<SessionSlot>>,
     ) -> TurnExecOutcome {
         let outcome = self
-            .execute_turn_body(
-                workspace_id,
-                session_id,
-                meta,
-                turn,
-                rpc_verified_e2ee,
-                slot,
-            )
+            .execute_turn_body(workspace_id, session_id, meta, turn, offered_by, slot)
             .await;
         self.reconcile_post_turn_idle_pump(workspace_id, session_id, slot);
         outcome
@@ -1083,7 +1082,7 @@ impl LoroSessionRunner {
         session_id: &str,
         meta: &LoroMetaSessionInfo,
         turn: LoroPendingUserTurn,
-        rpc_verified_e2ee: bool,
+        offered_by: &OfferAuthority,
         slot: &Arc<Mutex<SessionSlot>>,
     ) -> TurnExecOutcome {
         SessionSlot::stop_idle_pump(slot).await;
@@ -1146,21 +1145,35 @@ impl LoroSessionRunner {
             .as_ref()
             .and_then(|entry| entry.get("inputConfig").cloned());
         let turn_verified = if workspace_encrypted {
-            let decision = if rpc_verified_e2ee {
-                crate::machine_input_intent::TurnAuthDecision::Authorized {
-                    requester_user_id: turn
-                        .user_id
-                        .clone()
-                        .unwrap_or_else(|| "local-host".to_string()),
-                    signed_input: None,
+            let gateway = self
+                .e2ee_gateway
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade);
+            let requester_user_id = || {
+                turn.user_id
+                    .clone()
+                    .unwrap_or_else(|| "local-host".to_string())
+            };
+            let decision = match offered_by {
+                OfferAuthority::Local => {
+                    crate::machine_input_intent::TurnAuthDecision::Authorized {
+                        requester_user_id: requester_user_id(),
+                        signed_input: None,
+                    }
                 }
-            } else {
-                match (
-                    raw_turn_entry.as_ref(),
-                    self.e2ee_gateway
-                        .as_ref()
-                        .and_then(std::sync::Weak::upgrade),
-                ) {
+                OfferAuthority::Device(device) => match gateway {
+                    Some(gateway) => {
+                        crate::machine_input_intent::verify_offered_turn(
+                            gateway.as_ref(),
+                            workspace_id,
+                            device,
+                            requester_user_id(),
+                        )
+                        .await
+                    }
+                    None => crate::machine_input_intent::TurnAuthDecision::PendingEvidence,
+                },
+                OfferAuthority::Unverified => match (raw_turn_entry.as_ref(), gateway) {
                     (Some(entry), Some(gateway)) => {
                         crate::machine_input_intent::verify_synced_turn_intent(
                             gateway.as_ref(),
@@ -1181,7 +1194,7 @@ impl LoroSessionRunner {
                     (Some(_), None) => {
                         crate::machine_input_intent::TurnAuthDecision::PendingEvidence
                     }
-                }
+                },
             };
             match decision {
                 crate::machine_input_intent::TurnAuthDecision::Authorized {

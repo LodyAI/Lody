@@ -8,6 +8,7 @@ use lody_core::e2ee::EXECUTION_INTENT_MAX_LEDGER_POSITION;
 pub use lody_core::e2ee::account_id::{
     account_id_from_ledger_user_id, ledger_user_id_from_account_id,
 };
+use lody_core::e2ee::ledger_authority::LedgerAuthority;
 use lody_core::{
     ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MachineSharingReadHeadReply,
     MachineSharingScope, MachineSharingV4,
@@ -53,12 +54,20 @@ pub struct VerifiedLedgerSnapshot {
 }
 
 /// Supplies a fresh verified ledger and safety state for every trust operation.
+#[async_trait]
 pub trait VerifiedLedgerSnapshotSource: Send + Sync {
     /// Reads the current verified snapshot, or `None` when the workspace is not admitted.
     fn read_verified_snapshot(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Option<VerifiedLedgerSnapshot>>;
+
+    /// The record of latest ledger reads that limits how old remote authority may be.
+    fn ledger_authority(&self) -> Arc<LedgerAuthority>;
+
+    /// Reads the latest ledger from the server and records the outcome in
+    /// [`Self::ledger_authority`].
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId);
 }
 
 /// Supplies locally protected secrets only after live ledger trust has been checked.
@@ -512,6 +521,14 @@ impl E2eeWorkspaceTrustPort for LedgerE2eeWorkspaceTrust {
         );
         record.verify(&device.signing_public_key, &subject)?;
         record.encode_base64url()
+    }
+
+    fn ledger_authority(&self) -> Option<Arc<LedgerAuthority>> {
+        Some(self.snapshots.ledger_authority())
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        self.snapshots.read_latest_ledger(workspace_id).await;
     }
 }
 

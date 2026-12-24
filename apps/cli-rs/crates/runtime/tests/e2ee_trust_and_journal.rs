@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use lody_agent::UnavailableSorbetControl;
 use lody_app::RemoteE2eeRpcEnvelope;
+use lody_core::e2ee::ledger_authority::{LatestReadOutcome, LedgerAuthority};
 use lody_core::{
     ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MACHINE_SHARING_V4_DOMAIN,
     MACHINE_SHARING_V4_VERSION, MachineSharingOuterEnvelope, MachineSharingPolicyBody,
@@ -181,9 +182,20 @@ fn trust_fixture() -> TrustFixture {
     }
 }
 
-#[derive(Default)]
 struct MutableSnapshotSource {
     snapshot: RwLock<BTreeMap<WorkspaceId, VerifiedLedgerSnapshot>>,
+    authority: Arc<LedgerAuthority>,
+}
+
+impl Default for MutableSnapshotSource {
+    fn default() -> Self {
+        Self {
+            snapshot: RwLock::default(),
+            authority: Arc::new(LedgerAuthority::new(Arc::new(
+                lody_runtime::SystemClock::new(),
+            ))),
+        }
+    }
 }
 
 impl MutableSnapshotSource {
@@ -205,12 +217,24 @@ impl MutableSnapshotSource {
     }
 }
 
+#[async_trait]
 impl VerifiedLedgerSnapshotSource for MutableSnapshotSource {
     fn read_verified_snapshot(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Option<VerifiedLedgerSnapshot>> {
         Ok(self.snapshot.read().get(workspace_id).cloned())
+    }
+
+    fn ledger_authority(&self) -> Arc<LedgerAuthority> {
+        Arc::clone(&self.authority)
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        let genesis = self.snapshot.read()[workspace_id].ledger.genesis();
+        let read = self.authority.begin_read(workspace_id, genesis);
+        self.authority
+            .finish_read(read, LatestReadOutcome::Confirmed);
     }
 }
 

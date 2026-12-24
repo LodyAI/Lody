@@ -1,4 +1,5 @@
 use super::*;
+use crate::e2ee_sorbet::{DeviceKeys, derive_keys};
 use lody_app::ApplicationService as _;
 use lody_ports::{
     AcpInboundEvent, AcpPromptBlock, DataPlaneDelta, DataPlaneRoom, DataPlaneSyncPort,
@@ -290,6 +291,85 @@ impl AcpLauncherPort for RecordingAcpLauncher {
     }
 }
 
+const TEST_GENESIS: [u8; 32] = [0x47; 32];
+const TEST_LEDGER_HEAD: [u8; 32] = [0x48; 32];
+const TEST_OWNER_MEMBERSHIP: [u8; 16] = [0x49; 16];
+
+/// The keys of the machine the daemon under test runs on.
+fn machine_keys() -> DeviceKeys {
+    derive_keys(0x0B)
+}
+
+fn ledger_device(
+    keys: &DeviceKeys,
+    membership: [u8; 16],
+    is_owner: bool,
+) -> lody_runtime::E2eeLedgerDeviceRecord {
+    lody_runtime::E2eeLedgerDeviceRecord {
+        device_id: keys.device_id,
+        membership_id: hex::encode(membership),
+        user_id: UserId(format!("u-{}", membership[0])),
+        is_owner,
+        is_recovery: false,
+        revoked: false,
+        signing_public_key: keys.signing_pk.clone(),
+    }
+}
+
+/// A verified ledger in which this machine belongs to the only member.
+fn encrypted_trust(
+    ws: &WorkspaceId,
+    clock: Arc<dyn lody_ports::ClockPort>,
+) -> Arc<lody_runtime::InMemoryE2eeWorkspaceTrust> {
+    let trust = Arc::new(lody_runtime::InMemoryE2eeWorkspaceTrust::with_clock(clock));
+    trust.set_workspace_trust(lody_runtime::E2eeWorkspaceTrustState {
+        workspace_id: ws.clone(),
+        genesis: TEST_GENESIS,
+        owner_membership_id: hex::encode(TEST_OWNER_MEMBERSHIP),
+        generation: hex::encode([0x4A; 32]),
+        protocol_profile: loro_e2ee_core::ProtocolProfile::lody_v1(),
+    });
+    trust.insert_ledger_head(ws.clone(), 1, TEST_LEDGER_HEAD);
+    let machine = machine_keys();
+    trust.set_local_machine_device_id(ws.clone(), machine.device_id);
+    trust.upsert_device(
+        ws.clone(),
+        ledger_device(&machine, TEST_OWNER_MEMBERSHIP, true),
+    );
+    trust
+}
+
+/// Signs `content` for this machine. The machine's own turns are the derived kind.
+fn signed_intent(
+    kind: lody_core::IntentKind,
+    ws: &WorkspaceId,
+    machine_id: &str,
+    sid: &str,
+    message_id: &str,
+    content: &str,
+    signer: &DeviceKeys,
+) -> String {
+    use sha2::Digest as _;
+    lody_core::ExecutionIntentSubject {
+        kind,
+        genesis: TEST_GENESIS,
+        workspace_id: ws.0.clone(),
+        target_machine_id: machine_id.to_string(),
+        scope: sid.to_string(),
+        message_id: message_id.to_string(),
+        content_digest: sha2::Sha256::digest(content.as_bytes()).into(),
+        ledger_position: 1,
+        ledger_head: TEST_LEDGER_HEAD,
+    }
+    .sign_record_with_device_seed(
+        &signer.seed,
+        signer.device_id,
+        &loro_e2ee_core::ProtocolProfile::lody_v1(),
+    )
+    .and_then(|record| record.encode_base64url())
+    .expect("sign intent")
+}
+
 struct ConfigurableEngine {
     encrypted_workspaces: BTreeSet<WorkspaceId>,
     genesis_hashes: BTreeMap<WorkspaceId, String>,
@@ -318,7 +398,7 @@ impl EnginePort for ConfigurableEngine {
                     .genesis_hashes
                     .get(ws)
                     .cloned()
-                    .unwrap_or_else(|| "gen_test".to_string()),
+                    .unwrap_or_else(|| hex::encode(TEST_GENESIS)),
             })
         } else {
             Ok(WorkspaceSecurityMode::Plaintext)
@@ -2420,6 +2500,9 @@ mod acp_resume_continuity;
 
 #[path = "session_turn_controls.rs"]
 mod session_turn_controls;
+
+#[path = "encrypted_synced_input.rs"]
+mod encrypted_synced_input;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_custom_acp_launch_config_survives_reopen_through_first_turn_start() {

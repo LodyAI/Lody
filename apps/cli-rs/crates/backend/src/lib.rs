@@ -10,6 +10,7 @@ pub mod control_backend;
 pub mod convex_auth;
 pub mod convex_client;
 pub mod e2ee_backend;
+mod e2ee_ledger_read;
 pub mod e2ee_machine_backend;
 pub mod e2ee_machine_controller;
 pub mod e2ee_mount_fsm;

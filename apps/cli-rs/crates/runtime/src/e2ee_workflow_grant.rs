@@ -5,6 +5,7 @@ use crate::e2ee_gateway::{E2eeRemoteRpcGateway, E2eeWorkspaceTrustPort};
 use crate::plugin_worker::DeclaredWorkflowGrantCheck;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use lody_core::e2ee::ledger_authority::AuthorityAccess;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use loro_e2ee_core::content::{
     ContentError, ContentErrorKind, ContentPurpose, derive_content_key_v1, open_content_v1,
@@ -259,21 +260,19 @@ fn scope_allows(scope: Option<&Value>, expected: &str) -> bool {
     }
 }
 
-/// Verifies every field checked by TypeScript `workflowSessionAuthority`
+/// The stored grant, when it covers every field checked by TypeScript `workflowSessionAuthority`
 /// (`apps/cli/src/lib/lody.ts:484-510`) against the live ledger snapshot.
-pub fn verify_declared_workflow_grant(
+fn matching_grant(
     trust: &dyn E2eeWorkspaceTrustPort,
     check: &DeclaredWorkflowGrantCheck<'_>,
-) -> PortResult<bool> {
-    let verified = match open_and_verify_declared_workflow_grant(
+) -> Option<VerifiedDeclaredWorkflowGrant> {
+    let verified = open_and_verify_declared_workflow_grant(
         trust,
         check.workspace_id,
         check.machine_id,
         check.signature,
-    ) {
-        Ok(v) => v,
-        Err(_) => return Ok(false),
-    };
+    )
+    .ok()?;
     let a = &verified.grant;
     let allows_create = a
         .get("allowed_ops")
@@ -286,12 +285,13 @@ pub fn verify_declared_workflow_grant(
         && a.get("targetDevice").and_then(Value::as_str) == Some(verified.target_device.as_str())
         && scope_allows(a.get("allowed_role_ids"), check.role_id)
         && scope_allows(a.get("allowed_project_ids"), check.project_id);
-    Ok(ok)
+    ok.then_some(verified)
 }
 
-/// Gateway-scoped entrypoint: fails closed unless the workspace security mode is explicitly
-/// `WorkspaceSecurityMode::Encrypted`.
-pub fn verify_declared_workflow_grant_via_gateway(
+/// Whether a stored workflow grant may be used now. Like every plugin request it needs a recent
+/// ledger read and gets no outage window. Fails closed unless the workspace security mode is
+/// explicitly `WorkspaceSecurityMode::Encrypted`.
+pub async fn verify_declared_workflow_grant_via_gateway(
     gateway: &E2eeRemoteRpcGateway,
     check: &DeclaredWorkflowGrantCheck<'_>,
 ) -> PortResult<bool> {
@@ -303,7 +303,22 @@ pub fn verify_declared_workflow_grant_via_gateway(
         return Ok(false);
     }
     let trust = gateway.trust_port();
-    verify_declared_workflow_grant(trust.as_ref(), check)
+    let Some(verified) = matching_grant(trust.as_ref(), check) else {
+        return Ok(false);
+    };
+    let Ok(Some(trust_state)) = trust.workspace_trust(check.workspace_id) else {
+        return Ok(false);
+    };
+    let admitted = gateway
+        .admit_remote_device(
+            check.workspace_id,
+            &hex::encode(trust_state.genesis),
+            &verified.signer_device_id,
+            AuthorityAccess::Fresh,
+        )
+        .await;
+    // The read may have brought in a revocation or a key rotation.
+    Ok(admitted.is_ok() && matching_grant(trust.as_ref(), check).is_some())
 }
 
 #[cfg(test)]

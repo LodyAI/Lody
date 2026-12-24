@@ -2,6 +2,7 @@ use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
 use crate::delivery_runner::advance_workspace_delivery;
+use crate::loro_session_runner::OfferAuthority;
 use crate::pr_poller_runner::PrPollBgRunner;
 use crate::remote_sync_runner::{
     RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
@@ -860,12 +861,15 @@ impl DaemonRuntime {
         enforce_command_policy(caller, &policy_cmd)?;
         self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
         let requester = self.resolve_session_dispatch_requester(caller).await?;
-        let signed_intent_verified = matches!(
-            caller,
-            lody_app::VerifiedPrincipal::LocalHost { .. }
-                | lody_app::VerifiedPrincipal::AgentSession { .. }
-                | lody_app::VerifiedPrincipal::EncryptedMember { .. }
-        );
+        let authority = match caller {
+            VerifiedPrincipal::EncryptedMember {
+                device_pubkey_hex, ..
+            } => OfferAuthority::Device(device_pubkey_hex.clone()),
+            VerifiedPrincipal::LocalHost { .. } | VerifiedPrincipal::AgentSession { .. } => {
+                OfferAuthority::Local
+            }
+            _ => OfferAuthority::Unverified,
+        };
         let verified_user_id =
             resolve_verified_steer_user_id(caller, &requester, turn.user_id.as_deref());
         if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
@@ -887,7 +891,7 @@ impl DaemonRuntime {
                 source: lody_kernel::TurnSourceKind::Human,
                 adapter_id: "default".to_string(),
                 mcp_selection_digest: "default".to_string(),
-                signed_intent_verified,
+                signed_intent_verified: authority != OfferAuthority::Unverified,
                 from_inbox: false,
             };
             return lody_app::SessionSteerRpcOutcome::from_unowned_verdict_result(
@@ -918,7 +922,7 @@ impl DaemonRuntime {
                     &session_id.0,
                     expected_turn_id,
                     normalized_turn,
-                    signed_intent_verified,
+                    &authority,
                 )
                 .await;
         }

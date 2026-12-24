@@ -6,6 +6,7 @@ use crate::e2ee_gateway::{
 use crate::sorbet_bridge::DaemonStoreMirrorSink;
 use crate::workspace::FleetWorkspaceTable;
 use lody_agent::UnavailableSorbetControl;
+use lody_core::e2ee::ledger_authority::{AUTHORITY_TTL_MS, LatestReadOutcome, OUTAGE_RETRY_MS};
 use lody_engine::{LoroEngineHub, RepoEngineClient};
 use lody_ports::{
     ClockPort, DataPlaneSyncPort, EnginePort, MachineId, UserId, VirtualClock, WorkspaceId,
@@ -43,8 +44,12 @@ fn hex_32(raw: &str) -> [u8; 32] {
 }
 
 fn setup_ts_trust() -> Arc<InMemoryE2eeWorkspaceTrust> {
+    setup_ts_trust_at(Arc::new(VirtualClock::new(1_760_000_000_000)))
+}
+
+fn setup_ts_trust_at(clock: Arc<dyn ClockPort>) -> Arc<InMemoryE2eeWorkspaceTrust> {
     let ws = WorkspaceId(TS_WORKSPACE_ID.to_string());
-    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::new());
+    let trust = Arc::new(InMemoryE2eeWorkspaceTrust::with_clock(clock));
     trust.set_workspace_trust(E2eeWorkspaceTrustState {
         workspace_id: ws.clone(),
         genesis: hex_32(TS_GENESIS_HEX),
@@ -87,6 +92,13 @@ fn base_check(ws: &WorkspaceId) -> DeclaredWorkflowGrantCheck<'_> {
     }
 }
 
+fn grant_matches(
+    trust: &InMemoryE2eeWorkspaceTrust,
+    check: &DeclaredWorkflowGrantCheck<'_>,
+) -> bool {
+    matching_grant(trust, check).is_some()
+}
+
 #[test]
 fn verifies_real_ts_prepare_feature_grant_and_fails_closed_on_mismatches_and_revocation() {
     let ws = WorkspaceId(TS_WORKSPACE_ID.to_string());
@@ -94,72 +106,54 @@ fn verifies_real_ts_prepare_feature_grant_and_fails_closed_on_mismatches_and_rev
     let check = base_check(&ws);
 
     assert!(
-        verify_declared_workflow_grant(trust.as_ref(), &check).expect("valid TS grant"),
+        grant_matches(trust.as_ref(), &check),
         "real TS prepareFeature grant must verify"
     );
 
     // Every field mismatch fails closed.
     let wrong_ws = WorkspaceId("other-ws".to_string());
-    assert!(
-        !verify_declared_workflow_grant(
-            trust.as_ref(),
-            &DeclaredWorkflowGrantCheck {
-                workspace_id: &wrong_ws,
-                ..base_check(&ws)
-            }
-        )
-        .unwrap()
-    );
-    assert!(
-        !verify_declared_workflow_grant(
-            trust.as_ref(),
-            &DeclaredWorkflowGrantCheck {
-                machine_id: "other-machine",
-                ..base_check(&ws)
-            }
-        )
-        .unwrap()
-    );
-    assert!(
-        !verify_declared_workflow_grant(
-            trust.as_ref(),
-            &DeclaredWorkflowGrantCheck {
-                plugin_id: "other-plugin",
-                ..base_check(&ws)
-            }
-        )
-        .unwrap()
-    );
-    assert!(
-        !verify_declared_workflow_grant(
-            trust.as_ref(),
-            &DeclaredWorkflowGrantCheck {
-                machine_digest: &"b".repeat(64),
-                ..base_check(&ws)
-            }
-        )
-        .unwrap()
-    );
-    assert!(
-        !verify_declared_workflow_grant(
-            trust.as_ref(),
-            &DeclaredWorkflowGrantCheck {
-                project_id: "proj-other",
-                ..base_check(&ws)
-            }
-        )
-        .unwrap()
-    );
-    assert!(
-        !verify_declared_workflow_grant(
-            trust.as_ref(),
-            &DeclaredWorkflowGrantCheck {
-                role_id: "plugin:demo-workflow:other",
-                ..base_check(&ws)
-            }
-        )
-        .unwrap()
-    );
+    assert!(!grant_matches(
+        trust.as_ref(),
+        &DeclaredWorkflowGrantCheck {
+            workspace_id: &wrong_ws,
+            ..base_check(&ws)
+        }
+    ));
+    assert!(!grant_matches(
+        trust.as_ref(),
+        &DeclaredWorkflowGrantCheck {
+            machine_id: "other-machine",
+            ..base_check(&ws)
+        }
+    ));
+    assert!(!grant_matches(
+        trust.as_ref(),
+        &DeclaredWorkflowGrantCheck {
+            plugin_id: "other-plugin",
+            ..base_check(&ws)
+        }
+    ));
+    assert!(!grant_matches(
+        trust.as_ref(),
+        &DeclaredWorkflowGrantCheck {
+            machine_digest: &"b".repeat(64),
+            ..base_check(&ws)
+        }
+    ));
+    assert!(!grant_matches(
+        trust.as_ref(),
+        &DeclaredWorkflowGrantCheck {
+            project_id: "proj-other",
+            ..base_check(&ws)
+        }
+    ));
+    assert!(!grant_matches(
+        trust.as_ref(),
+        &DeclaredWorkflowGrantCheck {
+            role_id: "plugin:demo-workflow:other",
+            ..base_check(&ws)
+        }
+    ));
 
     // Target device mismatch against this machine's own transport key fails closed.
     trust.set_device_transport_key_hex(
@@ -167,19 +161,19 @@ fn verifies_real_ts_prepare_feature_grant_and_fails_closed_on_mismatches_and_rev
         hex_32(TS_MACHINE_DEVICE_ID_HEX),
         "ff".repeat(32),
     );
-    assert!(!verify_declared_workflow_grant(trust.as_ref(), &check).unwrap());
+    assert!(!grant_matches(trust.as_ref(), &check));
     trust.set_device_transport_key_hex(
         ws.clone(),
         hex_32(TS_MACHINE_DEVICE_ID_HEX),
         TS_MACHINE_TRANSPORT_KEY_HEX.to_string(),
     );
-    assert!(verify_declared_workflow_grant(trust.as_ref(), &check).unwrap());
+    assert!(grant_matches(trust.as_ref(), &check));
 
     // Rotation required fails closed immediately (no positive caching).
     trust.set_rotation_required(ws.clone(), true);
-    assert!(!verify_declared_workflow_grant(trust.as_ref(), &check).unwrap());
+    assert!(!grant_matches(trust.as_ref(), &check));
     trust.set_rotation_required(ws.clone(), false);
-    assert!(verify_declared_workflow_grant(trust.as_ref(), &check).unwrap());
+    assert!(grant_matches(trust.as_ref(), &check));
 
     // Non-owner / non-personal device fails closed.
     trust.upsert_device(
@@ -194,7 +188,7 @@ fn verifies_real_ts_prepare_feature_grant_and_fails_closed_on_mismatches_and_rev
             signing_public_key: hex::decode(TS_SIGNER_PUBKEY_HEX).expect("signer pubkey"),
         },
     );
-    assert!(!verify_declared_workflow_grant(trust.as_ref(), &check).unwrap());
+    assert!(!grant_matches(trust.as_ref(), &check));
 
     // Revoked signer device fails closed immediately.
     trust.upsert_device(
@@ -209,7 +203,7 @@ fn verifies_real_ts_prepare_feature_grant_and_fails_closed_on_mismatches_and_rev
             signing_public_key: hex::decode(TS_SIGNER_PUBKEY_HEX).expect("signer pubkey"),
         },
     );
-    assert!(!verify_declared_workflow_grant(trust.as_ref(), &check).unwrap());
+    assert!(!grant_matches(trust.as_ref(), &check));
 
     // Removed member / membership mismatch fails closed.
     trust.upsert_device(
@@ -224,17 +218,18 @@ fn verifies_real_ts_prepare_feature_grant_and_fails_closed_on_mismatches_and_rev
             signing_public_key: hex::decode(TS_SIGNER_PUBKEY_HEX).expect("signer pubkey"),
         },
     );
-    assert!(!verify_declared_workflow_grant(trust.as_ref(), &check).unwrap());
+    assert!(!grant_matches(trust.as_ref(), &check));
 }
 
-#[test]
-fn gateway_verification_fails_closed_on_unknown_and_plaintext_security_modes() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let ws = WorkspaceId(TS_WORKSPACE_ID.to_string());
+/// A gateway over a new store, whose workspaces are plaintext until configured.
+fn gateway_over_store(
+    dir: &std::path::Path,
+    clock: Arc<dyn ClockPort>,
+    trust: Arc<InMemoryE2eeWorkspaceTrust>,
+) -> (Arc<LoroEngineHub>, E2eeRemoteRpcGateway) {
     let machine = MachineId(TS_MACHINE_ID.to_string());
-    let hub = LoroEngineHub::open_dir(tmp.path(), machine.clone()).expect("open hub");
+    let hub = LoroEngineHub::open_dir(dir, machine.clone()).expect("open hub");
     let engine: Arc<dyn EnginePort> = Arc::new(RepoEngineClient::new(Arc::clone(&hub)));
-    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
     let data_plane = Arc::new(RwLock::new(Some(
         Arc::clone(&hub) as Arc<dyn DataPlaneSyncPort>
     )));
@@ -245,7 +240,6 @@ fn gateway_verification_fails_closed_on_unknown_and_plaintext_security_modes() {
         Arc::clone(&data_plane),
         Arc::new(RwLock::new(None)),
     ));
-    let trust = setup_ts_trust();
     let gateway = E2eeRemoteRpcGateway::new(
         machine,
         clock,
@@ -255,19 +249,84 @@ fn gateway_verification_fails_closed_on_unknown_and_plaintext_security_modes() {
         Arc::new(UnavailableSorbetControl),
         mirror_sink,
     );
+    (hub, gateway)
+}
+
+#[tokio::test]
+async fn gateway_verification_fails_closed_on_unknown_and_plaintext_security_modes() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId(TS_WORKSPACE_ID.to_string());
+    let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let (hub, gateway) =
+        gateway_over_store(tmp.path(), Arc::clone(&clock), setup_ts_trust_at(clock));
     let check = base_check(&ws);
 
     // Plaintext security mode (unconfigured workspace on LoroEngineHub) must fail closed.
-    assert!(!verify_declared_workflow_grant_via_gateway(&gateway, &check).unwrap());
+    assert!(
+        !verify_declared_workflow_grant_via_gateway(&gateway, &check)
+            .await
+            .unwrap()
+    );
 
     // Encrypted security mode with matching trust verifies.
     hub.configure_workspace_e2ee(&ws, hex_32(TS_GENESIS_HEX), hex_32(TS_EPOCH_KEY_HEX), &[])
         .expect("configure e2ee");
-    assert!(verify_declared_workflow_grant_via_gateway(&gateway, &check).unwrap());
+    assert!(
+        verify_declared_workflow_grant_via_gateway(&gateway, &check)
+            .await
+            .unwrap()
+    );
 
     // Missing trust port (empty in-memory trust) fails closed even when security mode is Encrypted.
     gateway.set_trust_port(Arc::new(InMemoryE2eeWorkspaceTrust::new()));
-    assert!(!verify_declared_workflow_grant_via_gateway(&gateway, &check).unwrap());
+    assert!(
+        !verify_declared_workflow_grant_via_gateway(&gateway, &check)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_stored_grant_needs_a_recent_ledger_read_and_has_no_outage_window() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws = WorkspaceId(TS_WORKSPACE_ID.to_string());
+    let clock = Arc::new(VirtualClock::new(1_760_000_000_000));
+    let trust = setup_ts_trust_at(Arc::clone(&clock) as Arc<dyn ClockPort>);
+    let (hub, gateway) = gateway_over_store(
+        tmp.path(),
+        Arc::clone(&clock) as Arc<dyn ClockPort>,
+        Arc::clone(&trust),
+    );
+    hub.configure_workspace_e2ee(&ws, hex_32(TS_GENESIS_HEX), hex_32(TS_EPOCH_KEY_HEX), &[])
+        .expect("configure e2ee");
+    let check = base_check(&ws);
+    assert!(
+        verify_declared_workflow_grant_via_gateway(&gateway, &check)
+            .await
+            .unwrap()
+    );
+
+    trust.set_latest_read_outcome(LatestReadOutcome::Unanswered);
+    clock.advance_ms(AUTHORITY_TTL_MS - 1);
+    assert!(
+        verify_declared_workflow_grant_via_gateway(&gateway, &check)
+            .await
+            .unwrap()
+    );
+    clock.advance_ms(1);
+    assert!(
+        !verify_declared_workflow_grant_via_gateway(&gateway, &check)
+            .await
+            .unwrap()
+    );
+
+    trust.set_latest_read_outcome(LatestReadOutcome::Confirmed);
+    clock.advance_ms(OUTAGE_RETRY_MS);
+    assert!(
+        verify_declared_workflow_grant_via_gateway(&gateway, &check)
+            .await
+            .unwrap()
+    );
 }
 
 struct UnknownModeEngine;
@@ -321,8 +380,8 @@ impl EnginePort for UnknownModeEngine {
     }
 }
 
-#[test]
-fn gateway_verification_fails_closed_on_unknown_security_mode() {
+#[tokio::test]
+async fn gateway_verification_fails_closed_on_unknown_security_mode() {
     let ws = WorkspaceId(TS_WORKSPACE_ID.to_string());
     let machine = MachineId(TS_MACHINE_ID.to_string());
     let clock: Arc<dyn ClockPort> = Arc::new(VirtualClock::new(1_760_000_000_000));
@@ -343,5 +402,9 @@ fn gateway_verification_fails_closed_on_unknown_security_mode() {
         Arc::new(UnavailableSorbetControl),
         mirror_sink,
     );
-    assert!(!verify_declared_workflow_grant_via_gateway(&gateway, &base_check(&ws)).unwrap());
+    assert!(
+        !verify_declared_workflow_grant_via_gateway(&gateway, &base_check(&ws))
+            .await
+            .unwrap()
+    );
 }

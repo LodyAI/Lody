@@ -1273,7 +1273,7 @@ async fn unseal_container_materials(
     })
 }
 
-fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
+pub(super) fn restore_ledger_view_from_cbor(checkpoint_cbor: &[u8]) -> Result<LedgerView, String> {
     let ckpt = LedgerCheckpointPayload::decode(checkpoint_cbor)
         .map_err(|err| format!("decode ledger checkpoint: {err}"))?;
     let expected =

@@ -96,13 +96,58 @@ pub struct DeclaredWorkflowGrantCheck<'a> {
 pub trait EncryptedPluginRootResolver: Send + Sync {
     fn encrypted_plugin_root(&self, workspace_id: &WorkspaceId) -> PortResult<Option<PathBuf>>;
 
-    /// Verifies a signed declared workflow grant for an encrypted workspace.
+    /// Verifies a signed declared workflow grant for an encrypted workspace. May block on a
+    /// latest ledger read, so never call it from an async task.
     /// Defaults to fail-closed (`Ok(false)`).
     fn verify_declared_workflow_grant(
         &self,
         _check: &DeclaredWorkflowGrantCheck<'_>,
     ) -> PortResult<bool> {
         Ok(false)
+    }
+}
+
+fn write_host_rpc_reply(stdin: &Mutex<Option<ChildStdin>>, reply: &Value) {
+    if let Some(stdin) = stdin.lock().as_mut() {
+        drop(writeln!(stdin, "{reply}"));
+        drop(stdin.flush());
+    }
+}
+
+fn workflow_grant_reply(
+    resolver: Option<&dyn EncryptedPluginRootResolver>,
+    req_id: &str,
+    params: &Value,
+) -> Value {
+    let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or("");
+    let error = |message: &str| {
+        json!({
+            "type": "host-rpc-response",
+            "id": req_id,
+            "error": message,
+        })
+    };
+    let Some(resolver) = resolver else {
+        return error("Workflow authorization unavailable");
+    };
+    let workspace_id = WorkspaceId(text("workspaceId").to_owned());
+    match resolver.verify_declared_workflow_grant(&DeclaredWorkflowGrantCheck {
+        workspace_id: &workspace_id,
+        machine_id: text("machineId"),
+        plugin_id: text("pluginId"),
+        installation_id: text("installationId"),
+        machine_digest: text("machineDigest"),
+        project_id: text("projectId"),
+        role_id: text("roleId"),
+        signature: text("signature"),
+    }) {
+        Ok(true) => json!({
+            "type": "host-rpc-response",
+            "id": req_id,
+            "result": { "approved": true },
+        }),
+        Ok(false) => error("Workflow approval mismatch"),
+        Err(err) => error(&err.message),
     }
 }
 
@@ -494,6 +539,19 @@ impl PluginWorkerSupervisor {
                     let req_id = val.get("id").and_then(Value::as_str).unwrap_or("");
                     let method = val.get("method").and_then(Value::as_str).unwrap_or("");
                     let params = val.get("params").unwrap_or(&Value::Null);
+                    if method == "verify-workflow-grant" {
+                        // The check may wait for the network, and this thread also carries
+                        // every other reply of the worker.
+                        let resolver = enc_resolver_reader.read().clone();
+                        let stdin = Arc::clone(&stdin_reader);
+                        let req_id = req_id.to_owned();
+                        let params = params.clone();
+                        std::thread::spawn(move || {
+                            let reply = workflow_grant_reply(resolver.as_deref(), &req_id, &params);
+                            write_host_rpc_reply(&stdin, &reply);
+                        });
+                        continue;
+                    }
                     let reply = if method == "workflow-provider-revoke" {
                         let lease_id = params.get("leaseId").and_then(Value::as_str).unwrap_or("");
                         let workspace_id = params
@@ -512,64 +570,6 @@ impl PluginWorkerSupervisor {
                             "id": req_id,
                             "result": { "revoked": true },
                         })
-                    } else if method == "verify-workflow-grant" {
-                        let resolver = enc_resolver_reader.read().clone();
-                        let ws_id = WorkspaceId(
-                            params
-                                .get("workspaceId")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                        );
-                        let check = DeclaredWorkflowGrantCheck {
-                            workspace_id: &ws_id,
-                            machine_id: params
-                                .get("machineId")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                            plugin_id: params.get("pluginId").and_then(Value::as_str).unwrap_or(""),
-                            installation_id: params
-                                .get("installationId")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                            machine_digest: params
-                                .get("machineDigest")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                            project_id: params
-                                .get("projectId")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                            role_id: params.get("roleId").and_then(Value::as_str).unwrap_or(""),
-                            signature: params
-                                .get("signature")
-                                .and_then(Value::as_str)
-                                .unwrap_or(""),
-                        };
-                        match resolver {
-                            Some(ref r) => match r.verify_declared_workflow_grant(&check) {
-                                Ok(true) => json!({
-                                    "type": "host-rpc-response",
-                                    "id": req_id,
-                                    "result": { "approved": true },
-                                }),
-                                Ok(false) => json!({
-                                    "type": "host-rpc-response",
-                                    "id": req_id,
-                                    "error": "Workflow approval mismatch",
-                                }),
-                                Err(err) => json!({
-                                    "type": "host-rpc-response",
-                                    "id": req_id,
-                                    "error": err.message,
-                                }),
-                            },
-                            None => json!({
-                                "type": "host-rpc-response",
-                                "id": req_id,
-                                "error": "Workflow authorization unavailable",
-                            }),
-                        }
                     } else {
                         match handle_host_rpc_request(dp_reader.as_ref(), method, params) {
                             Ok(result) => json!({
@@ -584,10 +584,7 @@ impl PluginWorkerSupervisor {
                             }),
                         }
                     };
-                    if let Some(stdin) = stdin_reader.lock().as_mut() {
-                        drop(writeln!(stdin, "{reply}"));
-                        drop(stdin.flush());
-                    }
+                    write_host_rpc_reply(&stdin_reader, &reply);
                     continue;
                 }
                 let Some(id) = val.get("id").and_then(Value::as_u64) else {

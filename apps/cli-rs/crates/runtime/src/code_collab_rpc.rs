@@ -1653,6 +1653,11 @@ impl CodeCollabRpcPort for RuntimeCodeCollabRpc {
             };
             state.genesis == *genesis
                 && state.generation == generation
+                && self.runtime.e2ee_gateway().owner_write_still_admitted(
+                    ctx.workspace_id,
+                    *genesis,
+                    &device_id,
+                )
                 && matches!(trust.resolve_device(ctx.workspace_id, &device_id), Ok(Some(device))
                     if device.is_owner && !device.revoked && !device.is_recovery &&
                        device.membership_id == state.owner_membership_id && device.user_id == *account_id)

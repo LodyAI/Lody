@@ -2,6 +2,7 @@
 //! dispatch, prompt `_meta.lody.goalControl` turn queueing, and Session Meta persistence).
 
 use crate::DaemonRuntime;
+use crate::loro_session_runner::OfferAuthority;
 use crate::title_generator::generate_session_title_rpc;
 use lody_agent::session::goal::{
     GoalActionTransport, GoalTransportContext, build_goal_prompt_meta,
@@ -402,7 +403,7 @@ pub(crate) fn control_session_goal_rpc(
         &sid,
         pending_turn,
         None,
-        true,
+        OfferAuthority::Local,
     ) {
         Ok(disp) if disp == "not-owned" => {
             runner.take_goal_prompt_control(&turn_id);
