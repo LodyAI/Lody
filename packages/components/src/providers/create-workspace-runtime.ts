@@ -5792,7 +5792,9 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
    */
   const eagerSyncScope = workspaceId;
   const materializedSessionIds = new Set<SessionId>();
-  eagerSyncWorkerClient = protectedContent
+  // The engine already keeps every Session on disk; a page-side copy would sync it twice.
+  const prefetchesSessions = !protectedContent && !nativeMeta;
+  eagerSyncWorkerClient = !prefetchesSessions
     ? null
     : createEagerSyncWorkerClient({
         content: { mode: deps.content.mode },
@@ -7218,7 +7220,7 @@ export async function createWorkspaceRuntime(deps: RuntimeDeps): Promise<Workspa
   };
 
   startBackgroundSyncCoordinator = () => {
-    if (protectedContent || deps.backgroundWork === false) return;
+    if (!prefetchesSessions || deps.backgroundWork === false) return;
     if (
       backgroundSyncCoordinator ||
       backgroundSyncCoordinatorStartPromise ||
