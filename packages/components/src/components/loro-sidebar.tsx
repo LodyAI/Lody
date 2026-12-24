@@ -77,6 +77,7 @@ import {
   Github,
   GitPullRequest,
   Link2,
+  ListX,
   ListFilter,
   MessageSquareMore,
   Plus,
@@ -589,6 +590,10 @@ export type LoroSidebarWorkspace = {
   memberCount?: number | null;
   /** Listed as end-to-end encrypted: a lock beside the name, explained on hover. */
   encrypted?: boolean;
+  /** Where the workspace lives or why it cannot open, in place of its plan. */
+  note?: string;
+  /** Takes the workspace off the list, from its right-click menu. Its files stay. */
+  onRemove?: () => void;
 };
 
 export type LoroSidebarRepoItemDelta = {
@@ -660,6 +665,10 @@ export interface LoroSidebarProps {
    * affordance.
    */
   workspaceSwitcherEnabled?: boolean;
+  /** Items of the workspace menu below the list, before the cloud ones. */
+  workspaceMenuItems?: ReactNode;
+  /** Off where no cloud workspace is open: hides invite and repository linking. */
+  workspaceCloudActionsEnabled?: boolean;
   connectionUiState?: 'online' | 'loading' | 'offline' | 'reconnecting';
   /** Hover text for the Offline mark, supplied as a leaf so its clock never
    * re-renders the sidebar. */
@@ -1350,6 +1359,8 @@ export const LoroSidebar = memo(function LoroSidebar({
   currentWorkspaceId,
   scrollStateKey,
   workspaceSwitcherEnabled = true,
+  workspaceMenuItems,
+  workspaceCloudActionsEnabled = true,
   connectionUiState,
   offlineDetail,
   workspaceSyncing = false,
@@ -1983,6 +1994,11 @@ export const LoroSidebar = memo(function LoroSidebar({
                                   >
                                     {t('workspace.openInNewWindow')}
                                   </ContextMenu.Item>
+                                  {ws.onRemove ? (
+                                    <ContextMenu.Item icon={ListX} onClick={ws.onRemove}>
+                                      {t('localWorkspace.menu.remove')}
+                                    </ContextMenu.Item>
+                                  ) : null}
                                 </ContextMenu.Content>
                               </ContextMenu.Root>
                             )
@@ -2020,7 +2036,17 @@ export const LoroSidebar = memo(function LoroSidebar({
                           }
                         }}
                         endContent={
-                          ws.id === currentWorkspaceId ? (
+                          ws.note ? (
+                            <span
+                              className={cn(
+                                SIDEBAR_CAPTION_TEXT_CLASS,
+                                stylex.props(shellStyles.switcherMeta).className,
+                                stylex.props(shellStyles.clipped).className
+                              )}
+                            >
+                              {ws.note}
+                            </span>
+                          ) : ws.id === currentWorkspaceId ? (
                             // The checked row is the current workspace — it
                             // carries the richer plan/members line that used to
                             // need a separate header card.
@@ -2075,6 +2101,7 @@ export const LoroSidebar = memo(function LoroSidebar({
 
           {/* Icon boxes match the radio rows' avatars, so both row kinds
               share one leading column and one text column. */}
+          {workspaceMenuItems}
           <Menu.Item
             xstyle={shellStyles.switcherGap}
             icon={Plus}
@@ -2082,20 +2109,24 @@ export const LoroSidebar = memo(function LoroSidebar({
           >
             {mergedLabels.createWorkspace}
           </Menu.Item>
-          <Menu.Item
-            xstyle={shellStyles.switcherGap}
-            icon={Users}
-            onClick={() => onInviteClicked?.()}
-          >
-            {mergedLabels.inviteMembers}
-          </Menu.Item>
-          <Menu.Item
-            xstyle={shellStyles.switcherGap}
-            icon={Link2}
-            onClick={() => onLinkRepoClicked?.()}
-          >
-            {mergedLabels.connectGithubRepo}
-          </Menu.Item>
+          {workspaceCloudActionsEnabled ? (
+            <>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Users}
+                onClick={() => onInviteClicked?.()}
+              >
+                {mergedLabels.inviteMembers}
+              </Menu.Item>
+              <Menu.Item
+                xstyle={shellStyles.switcherGap}
+                icon={Link2}
+                onClick={() => onLinkRepoClicked?.()}
+              >
+                {mergedLabels.connectGithubRepo}
+              </Menu.Item>
+            </>
+          ) : null}
         </Menu.Content>
       </Menu.Root>
     ) : (

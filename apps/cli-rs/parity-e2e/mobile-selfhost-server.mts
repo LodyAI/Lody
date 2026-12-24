@@ -1542,6 +1542,10 @@ export async function startMobileSelfhostServer(
           };
         }
 
+        if (path === 'billing:getWorkspaceCreationAvailability') {
+          return { canCreateFree: true, current: 1, limit: 2, pendingWorkspace: null };
+        }
+
         if (path === 'pushSubscriptions:configuration') {
           return { selfHostedEnabled: false };
         }
@@ -4385,6 +4389,7 @@ export async function startMobileSelfhostServer(
       dataDir: sandbox.dataDir,
       reset: resetServerState,
       getState: getDiagnosticState,
+      uploadedFiles: () => [...files.values()],
       close,
     };
   } catch (err) {

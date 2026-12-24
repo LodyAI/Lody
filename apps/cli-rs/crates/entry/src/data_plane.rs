@@ -1065,6 +1065,22 @@ impl DataPlaneBroadcaster {
         }
     }
 
+    pub(crate) async fn add_workspace(&self, workspace_id: &str, owner_user_id: String) {
+        if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+            cfg.workspace_owners
+                .insert(workspace_id.to_string(), owner_user_id);
+        }
+        self.hub.ensure_workspace_registered(workspace_id).await;
+    }
+
+    pub(crate) fn remove_workspace(&self, workspace_id: &str) {
+        if let Some(cfg) = self.hub.local_machine.lock().as_mut() {
+            cfg.workspace_owners.remove(workspace_id);
+        }
+        self.hub.known_workspaces.lock().remove(workspace_id);
+        self.hub.registered_workspaces.lock().remove(workspace_id);
+    }
+
     #[cfg(test)]
     pub(crate) fn active_connection_count(&self) -> usize {
         self.hub.connections.lock().len()
@@ -1459,45 +1475,15 @@ pub(crate) fn read_cached_remote_workspace_catalog(
     })
 }
 
-pub(crate) fn ensure_local_identity_and_catalog(
+pub(crate) fn ensure_local_catalog(
     data_dir: &Path,
     catalog_path: &Path,
     machine_id: &str,
     default_machine_name: &str,
-    derived_user_id: &str,
+    uid: &str,
     derived_workspace_id: &str,
     now_ms: u64,
-) -> String {
-    let identity_path = data_dir.join("local-identity.json");
-    let uid = fs::read_to_string(&identity_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .and_then(|parsed| {
-            parsed
-                .get("userId")
-                .and_then(Value::as_str)
-                .filter(|s| s.starts_with("local:"))
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_else(|| {
-            let tmp_id = data_dir.join("local-identity.json.tmp");
-            let doc = json!({
-                "userId": derived_user_id,
-                "createdAt": lody_telemetry::format_iso_utc_timestamp(now_ms as i64)
-            });
-            if let Ok(raw_id) = serde_json::to_vec_pretty(&doc)
-                && fs::write(&tmp_id, raw_id).is_ok()
-            {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    fs::set_permissions(&tmp_id, fs::Permissions::from_mode(0o600))
-                        .log_debug_if_err("data_plane.chmod_identity_tmp");
-                }
-                fs::rename(&tmp_id, &identity_path).log_warn_if_err("data_plane.rename_identity");
-            }
-            derived_user_id.to_string()
-        });
+) {
     if !catalog_path.exists() {
         let tmp_catalog = data_dir.join("workspace-catalog.json.tmp");
         let default_catalog = json!({
@@ -1538,7 +1524,6 @@ pub(crate) fn ensure_local_identity_and_catalog(
                 .log_warn_if_err("data_plane.rename_default_catalog");
         }
     }
-    uid
 }
 
 const DATA_PLANE_PAYLOAD_WRAPPER_OVERHEAD_BYTES: usize = 256;

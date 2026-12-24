@@ -376,6 +376,16 @@ impl DaemonRuntime {
         self
     }
 
+    pub fn with_local_workspaces(
+        mut self,
+        workspaces: Arc<dyn lody_ports::LocalWorkspacesPort>,
+    ) -> Self {
+        self.attachments
+            .set_local_workspaces(Arc::clone(&workspaces));
+        self.local_workspaces = Some(workspaces);
+        self
+    }
+
     pub fn with_sorbet_control(self, sorbet: Arc<dyn lody_agent::SorbetControlPort>) -> Self {
         self.e2ee_gateway.set_sorbet_control(sorbet);
         self

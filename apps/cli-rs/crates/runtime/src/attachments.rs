@@ -1,18 +1,19 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use lody_ports::attachments::is_safe_session_file_segment;
 use lody_ports::{
-    ClockPort, IdGeneratorPort, LocalImageSource, PortError, PortErrorKind, PortResult,
-    PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
+    ClockPort, IdGeneratorPort, LocalImageSource, LocalWorkspacesPort, PortError, PortErrorKind,
+    PortResult, PrepareAttachmentRequest, PrepareLocalImageRequest, PreparedAttachmentResult,
     PreparedSessionImage, ResolveLocalAttachmentRequest, ResolveLocalImageRequest,
     ResolvedLocalAttachment, SESSION_FILE_MAX_COUNT, SESSION_FILE_MAX_SIZE_BYTES,
     SESSION_IMAGE_MAX_SIZE_BYTES, SESSION_LOCAL_IMAGE_MAX_SIZE_BYTES, SendLocalFilesRequest,
-    SentLocalFileRecord, SessionAttachmentPort,
+    SentLocalFileRecord, SessionAttachmentPort, WorkspaceId,
 };
 use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const ALLOWED_IMAGE_MIME_TYPES: &[(&str, &str)] = &[
     ("image/png", "png"),
@@ -26,6 +27,7 @@ pub(crate) struct LocalSessionAttachmentStore {
     clock: Arc<dyn ClockPort>,
     ids: Arc<dyn IdGeneratorPort>,
     data_dir: RwLock<PathBuf>,
+    local_workspaces: OnceLock<Arc<dyn LocalWorkspacesPort>>,
 }
 
 impl LocalSessionAttachmentStore {
@@ -40,7 +42,38 @@ impl LocalSessionAttachmentStore {
             clock,
             ids,
             data_dir: RwLock::new(data_dir),
+            local_workspaces: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn set_local_workspaces(&self, workspaces: Arc<dyn LocalWorkspacesPort>) {
+        drop(self.local_workspaces.set(workspaces));
+    }
+
+    fn session_files_dir(&self, workspace_id: &WorkspaceId) -> PathBuf {
+        self.workspace_folder(workspace_id)
+            .unwrap_or_else(|| self.root_dir())
+            .join("session-files")
+    }
+
+    /// Finds an attachment of a folder workspace by its place in the folder. Messages hold the
+    /// path it had when it was added, which is wrong once the folder has moved.
+    fn attachment_in_folder(&self, request: &ResolveLocalAttachmentRequest) -> Option<PathBuf> {
+        let folder = self.workspace_folder(&request.workspace_id)?;
+        let mut names = request.path.iter().rev().map(|name| name.to_str());
+        let (file, dir, session, root) = (
+            names.next()??,
+            names.next()??,
+            names.next()??,
+            names.next()??,
+        );
+        if root != "session-files" || dir != "attachments" || !is_safe_session_file_segment(session)
+        {
+            return None;
+        }
+        let dir = fs::canonicalize(folder.join(root).join(session).join(dir)).ok()?;
+        let path = fs::canonicalize(dir.join(file)).ok()?;
+        (path.starts_with(&dir) && path.is_file()).then_some(path)
     }
 
     pub(crate) fn set_data_dir(&self, data_dir: PathBuf) {
@@ -278,6 +311,10 @@ fn decode_base64_payload(raw: &str) -> PortResult<Vec<u8>> {
 }
 
 impl SessionAttachmentPort for LocalSessionAttachmentStore {
+    fn workspace_folder(&self, workspace_id: &WorkspaceId) -> Option<PathBuf> {
+        self.local_workspaces.get()?.directory(workspace_id)
+    }
+
     fn prepare_local_image(
         &self,
         request: &PrepareLocalImageRequest,
@@ -306,8 +343,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             ));
         }
         let images_dir = self
-            .root_dir()
-            .join("session-files")
+            .session_files_dir(&request.workspace_id)
             .join(&safe_sid)
             .join("images");
         let dest = images_dir.join(format!("{safe_image_id}.{ext}"));
@@ -332,6 +368,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
         if let Some(req_mid) = request.machine_id.as_deref().map(str::trim)
             && !req_mid.is_empty()
             && req_mid != self.machine_id
+            && self.workspace_folder(&request.workspace_id).is_none()
         {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
@@ -360,7 +397,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
             candidate_sids.push(fallback_sid);
         }
 
-        let base_root = self.root_dir().join("session-files");
+        let base_root = self.session_files_dir(&request.workspace_id);
 
         for sid in candidate_sids {
             let images_dir = base_root.join(&sid).join("images");
@@ -405,8 +442,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
         let (_, bytes) = read_regular_file(&request.path, SESSION_FILE_MAX_SIZE_BYTES, true)?;
         let size_bytes = bytes.len() as u64;
         let att_dir = self
-            .root_dir()
-            .join("session-files")
+            .session_files_dir(&request.workspace_id)
             .join(&safe_sid)
             .join("attachments");
         let dest = att_dir.join(format!("{}.data", self.ids.next_uuid()));
@@ -427,6 +463,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
         &self,
         request: &ResolveLocalAttachmentRequest,
     ) -> PortResult<ResolvedLocalAttachment> {
+        let in_folder = self.attachment_in_folder(request);
         let req_mid = request.machine_id.trim();
         if req_mid.is_empty() {
             return Err(PortError::new(
@@ -434,7 +471,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
                 "local attachment missing machineId",
             ));
         }
-        if req_mid != self.machine_id {
+        if in_folder.is_none() && req_mid != self.machine_id {
             return Err(PortError::new(
                 PortErrorKind::Forbidden,
                 "local attachment belongs to another machine",
@@ -463,7 +500,8 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
                 "local attachment missing mimeType",
             ));
         }
-        let (canonical, size_bytes) = stat_regular_file(&request.path, max_bytes, allow_empty)?;
+        let path = in_folder.as_ref().unwrap_or(&request.path);
+        let (canonical, size_bytes) = stat_regular_file(path, max_bytes, allow_empty)?;
         fs::File::open(&canonical).map_err(|e| {
             let kind = match e.kind() {
                 std::io::ErrorKind::NotFound => PortErrorKind::NotFound,
@@ -490,8 +528,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
         }
         let safe_sid = validate_safe_id("sessionId", &request.session_id.0)?;
         let files_dir = self
-            .root_dir()
-            .join("session-files")
+            .session_files_dir(&request.workspace_id)
             .join(&safe_sid)
             .join("files");
 
@@ -528,6 +565,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
 
     fn resolve_local_sent_file(
         &self,
+        workspace_id: &WorkspaceId,
         session_id: &lody_ports::SessionId,
         storage_session_id: Option<&str>,
         file_id: &str,
@@ -544,7 +582,7 @@ impl SessionAttachmentPort for LocalSessionAttachmentStore {
         {
             candidates.push(fallback);
         }
-        let base_root = self.root_dir().join("session-files");
+        let base_root = self.session_files_dir(workspace_id);
         for sid in candidates {
             let files_dir = base_root.join(&sid).join("files");
             let candidate = files_dir.join(&safe_file_id);
@@ -801,10 +839,16 @@ fn materialize_effective_turn_attachments_blocking(
 
                 let mut resolved_bytes: Option<Vec<u8>> = None;
                 if (transport.is_empty() || transport == "local")
-                    && (machine_id.is_empty() || machine_id == deps.machine_id.0)
+                    && (machine_id.is_empty()
+                        || machine_id == deps.machine_id.0
+                        || attachments.workspace_folder(workspace_id).is_some())
                     && !file_id.is_empty()
-                    && let Ok(Some(blob_path)) =
-                        attachments.resolve_local_sent_file(&current_sid, storage_sid, file_id)
+                    && let Ok(Some(blob_path)) = attachments.resolve_local_sent_file(
+                        workspace_id,
+                        &current_sid,
+                        storage_sid,
+                        file_id,
+                    )
                     && let Ok(bytes) = fs::read(&blob_path)
                 {
                     resolved_bytes = Some(bytes);

@@ -13,9 +13,14 @@ import {
   extractIncompatibleE2eeWorkspaces,
   type IncompatibleE2eeWorkspace
 } from '../../shared/rust-e2ee-incompatibility'
-import type { AppServerWindowScope, InitializeResult } from '../../shared/app-server-wire'
+import {
+  LOCAL_WORKSPACES_SCOPE,
+  type AppServerWindowScope,
+  type InitializeResult
+} from '../../shared/app-server-wire'
 import {
   initAppServerCutoverSwitch,
+  localWorkspacesAvailable,
   type AppServerCutoverSwitch
 } from '../app-server-cutover-switch'
 import { desktopInstallationProfile, isLocalPlatform, readLocalPlatformSnapshot } from '../platform'
@@ -693,7 +698,8 @@ export class AppServerRuntime {
       this.onAgentSubsystemStateChanged?.()
 
       const confirmedUserId = this.authService?.getCachedSessionIdentity().userId ?? null
-      if (nextUserId !== null && confirmedUserId === nextUserId) {
+      // Without an account the Agent goes on in the local workspaces.
+      if (confirmedUserId === nextUserId) {
         if (this.getLocalAgentAutoStartEnabled()) {
           await this.runAgentSubsystemToggle(true).catch((error) => {
             this.logWarn(
@@ -702,7 +708,7 @@ export class AppServerRuntime {
             )
           })
         } else {
-          await this.startWorkspaceClientLocked(owner, nextUserId)
+          await this.startWorkspaceClientLocked(owner, nextUserId ?? undefined)
         }
       }
     })
@@ -1596,7 +1602,7 @@ export class AppServerRuntime {
     const userId = identity?.userId ?? null
     return {
       accountId: userId ?? 'unauthenticated',
-      workspaceIds: userId ? ['*'] : [],
+      workspaceIds: userId ? ['*'] : localWorkspacesAvailable() ? [LOCAL_WORKSPACES_SCOPE] : [],
       accountEpoch: this.accountEpoch,
       workspaceEpoch: this.workspaceEpoch
     }

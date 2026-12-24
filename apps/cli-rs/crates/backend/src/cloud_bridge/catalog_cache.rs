@@ -127,7 +127,10 @@ pub(super) fn persist_refreshed_workspace_catalog(
             continue;
         };
         if let Some(obj) = prev.as_object_mut() {
-            if ws_id == "local" || ws_id.starts_with("local:") {
+            if lody_ports::is_local_workspace_id(&ws_id)
+                || ws_id == "local"
+                || ws_id.starts_with("local:")
+            {
                 next_workspaces.push(prev);
                 continue;
             }

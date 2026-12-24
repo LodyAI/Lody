@@ -10,7 +10,10 @@ import {
   type WorkspacesState,
 } from '@lody/platform';
 import { useStoreValue } from '@lody/platform/react';
+import { createCapabilitySet } from '@lody/platform';
+import type { LocalWorkspace, LocalWorkspaceListing } from '@lody/shared/local-workspaces';
 import { isLocalAppPlatform } from '@/lib/app-platform';
+import { localWorkspacesSupported, readLastLocalWorkspace } from '@/lib/app-composition';
 import { getIpcServices } from '@/lib/electron-ipc-client';
 
 /**
@@ -21,6 +24,10 @@ import { getIpcServices } from '@/lib/electron-ipc-client';
  * the CLI publishes one atomic identity/workspace snapshot. Both provider
  * stores transition together so renderer writes and CLI access checks use the
  * same durable synthetic installation identity.
+ *
+ * The cloud desktop on the Rust engine keeps any number of local workspaces next
+ * to cloud ones. There the daemon's list is the source, and each workspace's id
+ * is also its slug.
  */
 
 /** Fallback slug for workspace routes while the implicit workspace has none. */
@@ -33,6 +40,78 @@ let cachedSessionStore: MutableStore<PlatformSessionState> | null = null;
 let cachedWorkspacesStore: MutableStore<WorkspacesState> | null = null;
 let snapshotPollingStarted = false;
 let retrySnapshot: (() => void) | undefined;
+
+const LISTING_POLL_INTERVAL_MS = 1_000;
+
+/** Every local workspace, including those whose folder is missing. `null` until first read. */
+const listingStore = createStore<LocalWorkspaceListing | null>(null);
+let listingTimer: ReturnType<typeof setTimeout> | undefined;
+let listingRead: Promise<void> | undefined;
+let listingStarted = false;
+
+function applyListing(listing: LocalWorkspaceListing): void {
+  if (JSON.stringify(listing) === JSON.stringify(listingStore.get())) return;
+  listingStore.set(listing);
+  if (listing.ownerUserId === null) return;
+  getLocalSessionStore().set({
+    status: 'authenticated',
+    user: { id: listing.ownerUserId, name: 'Local' },
+  });
+  const workspaces = listing.workspaces.map((workspace): WorkspaceSummary => ({
+    id: workspace.workspaceId,
+    name: workspace.name,
+    slug: workspace.workspaceId,
+    role: 'owner',
+  }));
+  const last = readLastLocalWorkspace();
+  getLocalWorkspacesStore().set({
+    status: 'ready',
+    workspaces,
+    activeWorkspaceId: (workspaces.find((item) => item.id === last) ?? workspaces[0])?.id ?? null,
+  });
+}
+
+/** Rereads the daemon's list. Keeps reading while it is empty or a move is running. */
+export function refreshLocalWorkspaces(): Promise<void> {
+  listingRead ??= (async () => {
+    clearTimeout(listingTimer);
+    let again = true;
+    try {
+      const listing = await getIpcServices()?.localWorkspaces.list();
+      if (listing) {
+        applyListing(listing);
+        again =
+          listing.workspaces.length === 0 ||
+          listing.workspaces.some((workspace) => workspace.move?.state === 'copying');
+      }
+    } catch {
+      // The daemon is still starting or restarting.
+    } finally {
+      listingRead = undefined;
+      if (again) {
+        listingTimer = setTimeout(() => void refreshLocalWorkspaces(), LISTING_POLL_INTERVAL_MS);
+      }
+    }
+  })();
+  return listingRead;
+}
+
+function ensureLocalWorkspaceListing(): void {
+  if (listingStarted) return;
+  listingStarted = true;
+  // Another window may have added a workspace, or a folder may have come back.
+  window.addEventListener('focus', () => void refreshLocalWorkspaces());
+  void refreshLocalWorkspaces();
+}
+
+const NO_LISTING_STORE = createStaticStore<LocalWorkspaceListing | null>(null);
+
+/** Local workspaces for lists and settings; `null` where they are unsupported or not read yet. */
+export function useLocalWorkspaceListing(): readonly LocalWorkspace[] | null {
+  const supported = localWorkspacesSupported();
+  if (supported) ensureLocalWorkspaceListing();
+  return useStoreValue(supported ? listingStore : NO_LISTING_STORE)?.workspaces ?? null;
+}
 
 const CLOUD_WORKSPACES_STORE: ReadonlyStore<WorkspacesState> = createStaticStore({
   status: 'loading',
@@ -105,6 +184,10 @@ function getLocalSessionStore(): MutableStore<PlatformSessionState> {
 }
 
 function ensureLocalPlatformSnapshotPolling(): void {
+  if (localWorkspacesSupported()) {
+    ensureLocalWorkspaceListing();
+    return;
+  }
   if (snapshotPollingStarted) return;
   snapshotPollingStarted = true;
   const sessionStore = getLocalSessionStore();
@@ -114,13 +197,13 @@ function ensureLocalPlatformSnapshotPolling(): void {
 
 /** Retry only the snapshot read; concurrent callers share the active read. */
 export function retryLocalPlatformSnapshot(): void {
-  if (isLocalAppPlatform()) retrySnapshot?.();
+  if (localWorkspacesSupported()) void refreshLocalWorkspaces();
+  else if (isLocalAppPlatform()) retrySnapshot?.();
 }
 
 /**
  * The one local `PlatformProvider` instance of this renderer. Only call on the
- * local platform (root route mounts `PlatformContext` behind
- * `isLocalAppPlatform()`); the first call starts the implicit-workspace poll.
+ * local composition; the first call starts reading the local workspaces.
  */
 export function getLocalPlatformProvider(): PlatformProvider {
   if (!cachedProvider) {
@@ -130,32 +213,46 @@ export function getLocalPlatformProvider(): PlatformProvider {
       session: sessionStore,
       workspaces: workspacesStore,
     });
+    if (localWorkspacesSupported()) {
+      cachedProvider = {
+        ...cachedProvider,
+        capabilities: createCapabilitySet(['localWorkspaces']),
+      };
+    }
     ensureLocalPlatformSnapshotPolling();
   }
   return cachedProvider;
 }
 
+const localWorkspacesAvailable = () => isLocalAppPlatform() || localWorkspacesSupported();
+
 /**
- * The implicit local workspace, or null while the CLI has not provisioned it
- * (and always null on the cloud platform, without starting any polling).
- * Usable outside `PlatformContext` — the runtime provider mounts above the
- * route tree that provides the context.
+ * The local workspace a route slug names, or null while the CLI has not provisioned
+ * it (and always null where local workspaces are unavailable, without any polling).
+ * A workspace whose folder is missing or in use is null too, so that nothing opens its
+ * data until the folder is back. Without a slug: the one opened last. The open-source build has a single workspace,
+ * which every slug names. Usable outside `PlatformContext`.
  */
-export function useImplicitLocalWorkspace(): WorkspaceSummary | null {
+export function useLocalWorkspace(slug: string | null): WorkspaceSummary | null {
   const state = useLocalPlatformWorkspacesState();
-  return state.status === 'ready' ? (state.workspaces[0] ?? null) : null;
+  const listing = useLocalWorkspaceListing();
+  if (state.status !== 'ready') return null;
+  if (!localWorkspacesSupported()) return state.workspaces[0] ?? null;
+  const id = slug ?? state.activeWorkspaceId;
+  const isOpen = listing?.some((item) => item.workspaceId === id && item.state === 'open');
+  return isOpen ? (state.workspaces.find((item) => item.id === id) ?? null) : null;
 }
 
 /** Bootstrap state for route-level loading/error handling. */
 export function useLocalPlatformWorkspacesState(): WorkspacesState {
-  if (isLocalAppPlatform()) {
+  const available = localWorkspacesAvailable();
+  if (available) {
     ensureLocalPlatformSnapshotPolling();
   }
-  const store = isLocalAppPlatform() ? getLocalWorkspacesStore() : CLOUD_WORKSPACES_STORE;
-  return useStoreValue(store);
+  return useStoreValue(available ? getLocalWorkspacesStore() : CLOUD_WORKSPACES_STORE);
 }
 
-/** Route slug of the implicit local workspace. */
+/** Route slug of a local workspace. */
 export function getLocalWorkspaceSlug(workspace: WorkspaceSummary): string {
   return workspace.slug ?? LOCAL_WORKSPACE_FALLBACK_SLUG;
 }

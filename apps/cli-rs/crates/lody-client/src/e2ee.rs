@@ -4,7 +4,9 @@ use crate::rooms::{LODY_E2EE_STREAMS_BUCKET_ID, LODY_STREAMS_BUCKET_ID};
 use async_trait::async_trait;
 use lody_core::GenesisHash;
 use lody_mobile_projection::{E2eeStateEvent, E2eeWorkspaceStateKind};
-use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
+use lody_ports::{
+    PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode, is_local_workspace_id,
+};
 use loro_repo_client::NamespaceConfig;
 use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use serde::{Deserialize, Serialize};
@@ -308,10 +310,16 @@ pub trait ClientE2eeEngine: Send + Sync {
     }
 
     /// Returns the effective [`WorkspaceSecurityMode`] for `workspace_id`,
-    /// defaulting to [`WorkspaceSecurityMode::Unknown`] when unpinned.
+    /// defaulting to [`WorkspaceSecurityMode::Unknown`] when unpinned. No server knows a local
+    /// workspace, so nobody could pin one: it is plaintext on this machine.
     fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
-        self.pinned_mode(workspace_id)
-            .unwrap_or(WorkspaceSecurityMode::Unknown)
+        self.pinned_mode(workspace_id).unwrap_or_else(|| {
+            if is_local_workspace_id(&workspace_id.0) {
+                WorkspaceSecurityMode::Plaintext
+            } else {
+                WorkspaceSecurityMode::Unknown
+            }
+        })
     }
 
     /// Asks the backend about a workspace this device has never opened and pins it when it is

@@ -147,6 +147,7 @@ mod web_preview;
 pub mod workspace;
 mod workspace_bundle;
 mod workspace_git_state;
+mod workspace_move_files;
 mod worktree_archive;
 #[cfg(test)]
 #[path = "worktree_archive_tests.rs"]
@@ -280,6 +281,7 @@ pub struct DaemonRuntime {
     attachment_backfill: Arc<attachment_backfill::AttachmentBackfillCoordinator>,
     project_catalog_data_dir: Option<PathBuf>,
     workspace_bundle: Arc<workspace_bundle::LocalWorkspaceBundleService>,
+    local_workspaces: Option<Arc<dyn lody_ports::LocalWorkspacesPort>>,
     data_plane: Option<Arc<dyn DataPlaneSyncPort>>,
     data_plane_slot: Arc<RwLock<Option<Arc<dyn DataPlaneSyncPort>>>>,
     push_sink_slot: Arc<RwLock<Option<Arc<dyn lody_ports::DataPlanePushSink>>>>,
@@ -426,6 +428,7 @@ impl DaemonRuntime {
             attachment_backfill: Arc::new(attachment_backfill::AttachmentBackfillCoordinator::new()),
             project_catalog_data_dir: None,
             workspace_bundle,
+            local_workspaces: None,
             data_plane: None,
             data_plane_slot,
             push_sink_slot,
@@ -803,11 +806,14 @@ impl DaemonRuntime {
         explicit_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<AttachedWorkspaceView> {
         self.maybe_start_wake_resume_monitor();
-        self.maybe_publish_machine_dotlody_path(workspace_id);
         let mode = match explicit_mode {
             Some(m) => m,
             None => self.resolve_workspace_mode(workspace_id)?,
         };
+        // Writing earlier would create a plaintext room in a workspace that turns out encrypted.
+        if mode != WorkspaceSecurityMode::Unknown {
+            self.maybe_publish_machine_dotlody_path(workspace_id);
+        }
         self.ensure_not_shutting_down()?;
         let view = self
             .workspaces
@@ -1017,6 +1023,7 @@ impl DaemonRuntime {
     ) -> PortResult<usize> {
         self.attachment_backfill.disable_workspace(workspace_id);
         self.store_mirror_sink.unregister_workspace(workspace_id);
+        self.deps.diff_store.close_workspace(workspace_id);
         self.e2ee_gateway.invalidate_machine_sharing_cache();
         let disposition = self.workspaces.write().begin_detach(workspace_id);
 

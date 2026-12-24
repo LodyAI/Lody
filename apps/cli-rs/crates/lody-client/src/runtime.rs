@@ -28,7 +28,7 @@ use lody_mobile_projection::{
 };
 use lody_ports::{
     ClockPort, DataPlaneRoom, PortError, PortErrorKind, PortResult, WorkspaceId,
-    WorkspaceSecurityMode,
+    WorkspaceSecurityMode, is_local_workspace_id,
 };
 use loro_repo_client::loro_repo_types::EncryptionPolicy;
 use loro_repo_client::{Namespace, RepoClient};
@@ -1061,6 +1061,9 @@ impl LodyClientRuntime {
     }
 
     fn remote_configured_for(&self, workspace_id: &WorkspaceId) -> bool {
+        if is_local_workspace_id(&workspace_id.0) {
+            return false;
+        }
         let guard = self.state.lock();
         match &*guard {
             RuntimePhase::Running {
@@ -1658,6 +1661,12 @@ impl LodyClientRuntime {
         )
     }
 
+    /// Whether connecting the workspace again could change anything. A local one never has a remote.
+    fn workspace_settled(&self, workspace_id: &WorkspaceId) -> bool {
+        self.workspace_remote_attached(workspace_id)
+            || (is_local_workspace_id(&workspace_id.0) && self.is_workspace_connected(workspace_id))
+    }
+
     /// True once the workspace is open on this device, with or without a reachable remote.
     pub(crate) fn is_workspace_connected(&self, workspace_id: &WorkspaceId) -> bool {
         matches!(
@@ -1674,11 +1683,11 @@ impl LodyClientRuntime {
         workspace_id: &WorkspaceId,
         known_mode: Option<WorkspaceSecurityMode>,
     ) -> PortResult<()> {
-        if self.workspace_remote_attached(workspace_id) {
+        if self.workspace_settled(workspace_id) {
             return Ok(());
         }
         let _connecting = self.connecting.lock().await;
-        if self.workspace_remote_attached(workspace_id) {
+        if self.workspace_settled(workspace_id) {
             return Ok(());
         }
         if known_mode.is_none() {
@@ -1700,7 +1709,11 @@ impl LodyClientRuntime {
         }
         let security_mode = self.enforce_workspace_gate(workspace_id).await?;
         let ns = self.open_namespace(workspace_id).await?;
-        let remote_target = self.state.lock().remote_target();
+        let local = is_local_workspace_id(&workspace_id.0);
+        // Signing in must not give a local workspace a remote.
+        let remote_target = (!local)
+            .then(|| self.state.lock().remote_target())
+            .flatten();
         let mut remote_ready = false;
         if let Some((ref profile, ref sync_url)) = remote_target {
             remote_ready = self
@@ -1731,7 +1744,7 @@ impl LodyClientRuntime {
         let remote_configured = remote_state == WorkspaceRemoteState::Attached;
         self.doc_bridge.set_workspace_remote_degraded(
             workspace_id,
-            remote_state == WorkspaceRemoteState::Degraded,
+            local || remote_state == WorkspaceRemoteState::Degraded,
         );
         let ns = if remote_state != WorkspaceRemoteState::OfflineLocalOnly {
             self.open_namespace(workspace_id).await?

@@ -758,6 +758,12 @@ pub trait DiffStorePort: Send + Sync {
     ) -> PortResult<DiffStoreOldSnapshot> {
         Ok(DiffStoreOldSnapshot::Unavailable)
     }
+    /// Releases the workspace's files. The next use opens them again.
+    fn close_workspace(&self, _workspace_id: &WorkspaceId) {}
+    /// Gives `target` a copy of the diffs of `source`, unless it has diffs of its own.
+    fn copy_workspace_diffs(&self, _source: &WorkspaceId, _target: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
     fn erase_workspace_diffs(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
         Ok(())
     }

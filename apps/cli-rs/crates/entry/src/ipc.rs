@@ -271,6 +271,15 @@ impl ServerState {
     pub(crate) fn current_local_user_id(&self) -> String {
         self.local_user_id.read().clone()
     }
+
+    /// Who the user of this machine is in `workspace_id`: the logged-in account, except in a
+    /// local workspace, which stays with the machine's own identity through login and logout.
+    pub(crate) fn user_id_in(&self, workspace_id: &str) -> String {
+        lody_ports::is_local_workspace_id(workspace_id)
+            .then(|| crate::startup_workspaces::local_identity_user_id(&self.data_dir))
+            .flatten()
+            .unwrap_or_else(|| self.current_local_user_id())
+    }
 }
 
 pub(crate) fn check_token(
@@ -294,8 +303,8 @@ pub(crate) fn check_token(
 mod ipc_helpers;
 use ipc_helpers::*;
 pub(crate) use ipc_helpers::{
-    NdjsonChannelStream, send_ndjson_response_frame, session_control_err, session_control_ok,
-    session_control_port_err, wants_ndjson,
+    NdjsonChannelStream, derive_local_hex_id, send_ndjson_response_frame, session_control_err,
+    session_control_ok, session_control_port_err, wants_ndjson,
 };
 pub use ipc_helpers::{format_history_json, resolve_local_machine_name};
 
@@ -331,7 +340,7 @@ async fn handle_session_control(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(|s| UserId(s.to_string()))
-        .or_else(|| Some(UserId(st.current_local_user_id())));
+        .or_else(|| Some(UserId(st.user_id_in(&workspace_id.0))));
     let caller = VerifiedPrincipal::LocalHost {
         caller_pid: None,
         account_id: user_id,
@@ -1816,6 +1825,14 @@ async fn serve_local_daemon_inner(
     };
 
     let now_ms = service.clock().now_epoch_ms().as_u64();
+    let local_identity = crate::startup_workspaces::ensure_local_identity(
+        data_dir,
+        &format!(
+            "local:{}",
+            derive_local_hex_id("lody/local-user-id/v1", &machine_id)
+        ),
+        now_ms,
+    );
     let default_user_id = if let Some(ref boot) = remote_bootstrap {
         // A device grant says nothing about account membership. Never rewrite the account cache.
         if !bootstrap_failed_offline && paired_workspace.is_none() {
@@ -1829,25 +1846,22 @@ async fn serve_local_daemon_inner(
         }
         boot.user_id.clone()
     } else {
-        let derived_uid = format!(
-            "local:{}",
-            derive_local_hex_id("lody/local-user-id/v1", &machine_id)
-        );
-        let derived_ws = format!(
-            "lw_{}",
-            derive_local_hex_id("lody/local-workspace-id/v1", &machine_id)
-        );
-        crate::data_plane::ensure_local_identity_and_catalog(
+        let derived_ws = crate::workspace_move::default_workspace_id(data_dir, &machine_id);
+        crate::data_plane::ensure_local_catalog(
             data_dir,
             &catalog_path,
             &machine_id,
             &default_machine_name,
-            &derived_uid,
+            &local_identity,
             &derived_ws,
             now_ms,
-        )
+        );
+        local_identity.clone()
     };
 
+    if let Some(workspaces) = service.local_workspaces() {
+        crate::local_workspaces_ipc::sync_catalog(&catalog_path, &workspaces.list(), now_ms);
+    }
     let mut local_machine_cfg = read_local_machine_data_plane_config(
         &catalog_path,
         &machine_id,
@@ -2101,7 +2115,7 @@ async fn serve_local_daemon_inner(
             &service,
             &catalog_path,
             &machine_id,
-            &default_user_id,
+            &local_identity,
         )
         .await;
         for ws in initial_workspaces {
@@ -2119,7 +2133,7 @@ async fn serve_local_daemon_inner(
                 &service,
                 &catalog_path,
                 &machine_id,
-                &default_user_id,
+                &local_identity,
             )
             .await,
         );
@@ -2468,6 +2482,7 @@ async fn serve_local_daemon_inner(
         shutdown: entry_scope.cancel.clone(),
         task_tracker: entry_scope.tracker.clone(),
     });
+    crate::workspace_move::resume(&shared);
 
     let probe_app = Router::new()
         .route("/healthz", get(handle_healthz))
@@ -2593,6 +2608,10 @@ pub(crate) fn build_control_router(shared: Arc<ServerState>) -> Router {
         .route(
             "/workspace-bundle",
             post(crate::controls_ipc::handle_workspace_bundle),
+        )
+        .route(
+            "/local-workspace-control",
+            post(crate::local_workspaces_ipc::handle_local_workspace_control),
         )
         .route(
             "/session-inbox-deliver",

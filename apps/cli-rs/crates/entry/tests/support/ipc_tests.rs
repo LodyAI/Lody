@@ -1085,6 +1085,7 @@ mod moved_tests {
         impl ApplicationService for SwitchAccountRpcService {
             fn resolve_session_tool_account_binding(
                 &self,
+                _workspace_id: &WorkspaceId,
             ) -> PortResult<SessionToolAccountBinding> {
                 Ok(self.binding.lock().clone())
             }

@@ -1793,6 +1793,13 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
     let user_id = entry["userId"].as_str().or(meta.owner_user_id.as_deref());
     let now_ms = sink.clock.now_epoch_ms().as_u64();
     let now_iso = sink.clock.now_iso_utc();
+    // The Node daemon names replies differently.
+    let assistant_id = entries
+        .iter()
+        .rev()
+        .find(|entry| entry["role"] == "assistant" && entry["userTurnId"] == turn_id)
+        .and_then(|entry| entry["id"].as_str())
+        .map_or_else(|| format!("assistant-{turn_id}"), str::to_string);
     let expected_cont = format!("{INTERRUPTED_TURN_CONTINUATION_ID_PREFIX}{turn_id}");
     let superseded = meta
         .latest_user_msg_id
@@ -1827,7 +1834,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
                 .persist_user_turn_outcome(&tid, "canceled", false)
                 .await;
             let end_ok = sink
-                .end_assistant_turn(&tid, &format!("assistant-{tid}"), now_ms, None)
+                .end_assistant_turn(&tid, &assistant_id, now_ms, None)
                 .await;
             let cont_ok = if let Some(cont_id) = continuation_turn_id {
                 sink.append_interrupted_continuation(&tid, &cont_id, user_id, &now_iso)
@@ -1851,7 +1858,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
             let end_ok = sink
                 .end_assistant_turn(
                     &tid,
-                    &format!("assistant-{tid}"),
+                    &assistant_id,
                     now_ms,
                     Some("Session interrupted by daemon restart.".to_string()),
                 )
@@ -1859,7 +1866,7 @@ pub(crate) async fn reconcile_loro_session_startup_processing(
             let notice_ok = sink
                 .record_chat_failed_notice(
                     &tid,
-                    &format!("assistant-{tid}"),
+                    &assistant_id,
                     &notice_id,
                     reason_code,
                     &message,

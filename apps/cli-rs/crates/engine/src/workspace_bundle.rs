@@ -1,4 +1,6 @@
+mod node_data;
 mod roost_import;
+mod workspace_move;
 
 use crate::data_plane::build_flock_import_request;
 use crate::hub::{LoroEngineHub, map_v2_err};
@@ -51,7 +53,7 @@ fn format_key_element(val: &Value) -> String {
     }
 }
 
-fn open_flock_from_bytes(bytes: Option<&[u8]>, peer_id: &str) -> PortResult<Flock> {
+pub(crate) fn open_flock_from_bytes(bytes: Option<&[u8]>, peer_id: &str) -> PortResult<Flock> {
     match bytes {
         Some(raw) if !raw.is_empty() => Flock::strict_from_file(raw.to_vec().into(), peer_id)
             .map_err(|e| {
@@ -689,7 +691,7 @@ impl LoroEngineHub {
         }
     }
 
-    fn export_flock_bytes_or_empty(
+    pub(crate) fn export_flock_bytes_or_empty(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,
@@ -702,7 +704,7 @@ impl LoroEngineHub {
         export_flock_file_bytes(&mut empty)
     }
 
-    fn import_flock_bundle_into_engine(
+    pub(crate) fn import_flock_bundle_into_engine(
         &self,
         workspace_id: &WorkspaceId,
         room: &RoomKey,

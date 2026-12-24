@@ -151,6 +151,13 @@ fn run_with_server(journey: &str) {
     assert!(status.success(), "chat turns journey failed: {status}");
 }
 
+/// Gate 6 of `specs/local-workspaces.zh.md`.
+#[test]
+#[ignore = "requires connected dev-custody lody and LODY_SCRIPTED_ACP_BIN"]
+fn selfhost_e2e_moved_local_workspace() {
+    run_with_server("moved-local-workspace");
+}
+
 #[derive(Default)]
 struct Events {
     seq: Mutex<u64>,
@@ -566,7 +573,7 @@ fn chat_turns_journey() {
         .expect("start client");
 
     let journey = std::env::var("LODY_SELFHOST_CHAT_JOURNEY").unwrap();
-    if matches!(journey.as_str(), "encrypted-roost" | "rust-encrypted-roost") {
+    if journey != "chat" {
         client.set_active(true).expect("active");
         let control = url("convexUrl");
         for (label, text) in ROOST_CANARIES {
@@ -579,17 +586,21 @@ fn chat_turns_journey() {
                 .expect("register canary");
             assert_eq!(registered.status().as_u16(), 201);
         }
-        let (ws, sid) =
-            encrypted_roost(&client, &events, &ready, journey == "rust-encrypted-roost");
+        let (ws, sessions) = if journey == "moved-local-workspace" {
+            moved_local_workspace(&client, &events, &ready)
+        } else {
+            encrypted_roost(&client, &events, &ready, journey == "rust-encrypted-roost")
+        };
         client.stop().expect("stop");
         drop(client);
-        reopen_encrypted_offline(config, &ws, sid);
+        reopen_encrypted_offline(config, &ws, &sessions);
         let sandbox = Path::new(
             ready["daemonControl"]["workdir"]
                 .as_str()
                 .expect("server sandbox"),
         );
-        assert_encrypted_storage(sandbox, &ws, sid);
+        // The last conversation is a Roost one in every journey.
+        assert_encrypted_storage(sandbox, &ws, &sessions.last().expect("session").0);
         let violations: Value = rt.block_on(async {
             http.get(format!("{control}/__audit/violations"))
                 .send()
@@ -1084,7 +1095,11 @@ const ROOST_CANARIES: [(&str, &str); 3] = [("prompt", PROMPT), ("tool", TOOL), (
 
 /// A fresh client and listener must recover the visible session without the
 /// daemon, a network grant, a preload via history.read, or a retained snapshot.
-fn reopen_encrypted_offline(mut config: MobileProductionConfig, ws: &str, sid: &str) {
+fn reopen_encrypted_offline(
+    mut config: MobileProductionConfig,
+    ws: &str,
+    sessions: &[(String, [&str; 2])],
+) {
     config.read_only_offline = true;
     config.control_api_url = "https://127.0.0.1:1".into();
     config.streams_sync_url = Some("https://127.0.0.1:1".into());
@@ -1106,24 +1121,26 @@ fn reopen_encrypted_offline(mut config: MobileProductionConfig, ws: &str, sid: &
     );
     client.set_active(true).expect("active offline");
     attach(&client, &events, ws, 1);
-    let from = events.len();
-    must(
-        &client,
-        "openSession",
-        json!({"workspaceId":ws,"sessionId":sid}),
-    );
-    for expected in [REPLY, "Permission outcome: allow-once"] {
-        events
-            .try_wait(|| {
-                projected_assistant_item(&events, from, sid, |item| {
-                    item.to_string().contains(expected)
+    for (sid, texts) in sessions {
+        let from = events.len();
+        must(
+            &client,
+            "openSession",
+            json!({"workspaceId":ws,"sessionId":sid}),
+        );
+        for expected in texts {
+            events
+                .try_wait(|| {
+                    projected_assistant_item(&events, from, sid, |item| {
+                        item.to_string().contains(expected)
+                    })
                 })
-            })
-            .expect("encrypted assistant item restored offline");
+                .expect("encrypted assistant item restored offline");
+        }
     }
     assert!(client.verify_plaintext_workspace(ws.to_owned()).is_err());
     client.stop().expect("stop offline client");
-    eprintln!("[encrypted-roost] offline openSession restored approval and reply");
+    eprintln!("[encrypted-roost] offline openSession restored the conversations");
 }
 
 /// Check the remote store independently of the client's backend flag and local outbox.
@@ -1179,18 +1196,44 @@ fn assert_encrypted_storage(sandbox: &Path, ws: &str, sid: &str) {
     }
 }
 
-fn encrypted_roost(
+/// Encrypted presence only publishes UUID or legacy 64-hex machine IDs.
+const MACHINE: &str = "91313f65-ef14-4078-a003-6aa565312a77";
+
+/// A daemon in an encrypted workspace that the phone created and approved it for.
+struct PairedDaemon {
+    ws: String,
+    home: tempfile::TempDir,
+    peer: Peer,
+    project: String,
+}
+
+impl PairedDaemon {
+    fn refresh_catalog(&self, client: &MobileLodyClient, events: &Events) {
+        events
+            .try_wait(
+                || match call(client, "requestCatalog", json!({"workspaceId":self.ws})) {
+                    Ok(_) => Some(()),
+                    Err(err) if err.contains("upstream_unavailable") => None,
+                    Err(err) => panic!("encrypted catalog: {err}"),
+                },
+            )
+            .expect("encrypted catalog refresh");
+    }
+}
+
+/// `local_prompt` is sent in a local workspace first, which moves to the encrypted one.
+fn pair_daemon(
     client: &MobileLodyClient,
     events: &Events,
     ready: &Value,
     rust: bool,
-) -> (String, &'static str) {
+    local_prompt: Option<&str>,
+) -> PairedDaemon {
     let created = must(client, "e2eeCreateWorkspace", json!({"name":"Roost Vault"}));
     let ws = created["workspaceId"].as_str().unwrap();
     e2ee(client, ws, "sync_ledger");
     attach(client, events, ws, 1);
-    // Encrypted presence only publishes UUID or legacy 64-hex machine IDs.
-    let mid = "91313f65-ef14-4078-a003-6aa565312a77";
+    let mid = MACHINE;
     let offer = must(
         client,
         "e2eeMachineOffer",
@@ -1223,6 +1266,9 @@ fn encrypted_roost(
             "LODY_PARITY_RUST_BIN",
             std::env::var_os("LODY_PARITY_RUST_BIN").expect("path to connected Rust daemon"),
         );
+    }
+    if let Some(prompt) = local_prompt {
+        child.env("LODY_E2E_LOCAL_PROMPT", prompt);
     }
     let mut peer = Peer(
         child
@@ -1296,6 +1342,22 @@ fn encrypted_roost(
                 .filter(|s| !s.is_empty())
         })
         .expect("paired daemon started");
+    PairedDaemon {
+        ws: ws.to_owned(),
+        home,
+        peer,
+        project,
+    }
+}
+
+fn encrypted_roost(
+    client: &MobileLodyClient,
+    events: &Events,
+    ready: &Value,
+    rust: bool,
+) -> (String, Vec<(String, [&'static str; 2])>) {
+    let paired = pair_daemon(client, events, ready, rust, None);
+    let (ws, mid, project) = (paired.ws.as_str(), MACHINE, paired.project.as_str());
     let cfg = "mobile-roost-agent";
     events
         .try_wait(|| {
@@ -1312,19 +1374,8 @@ fn encrypted_roost(
                 .then_some(())
         })
         .expect("agent registered");
-    let refresh_catalog = || {
-        events
-            .try_wait(
-                || match call(client, "requestCatalog", json!({"workspaceId":ws})) {
-                    Ok(_) => Some(()),
-                    Err(err) if err.contains("upstream_unavailable") => None,
-                    Err(err) => panic!("encrypted catalog: {err}"),
-                },
-            )
-            .expect("encrypted catalog refresh");
-    };
-    refresh_catalog();
-    for needle in [cfg, &project] {
+    paired.refresh_catalog(client, events);
+    for needle in [cfg, project] {
         events
             .try_wait(|| {
                 events.find_since(0, |e| {
@@ -1360,7 +1411,7 @@ fn encrypted_roost(
             "[encrypted-roost] refreshing catalog after {}",
             result["reason"]
         );
-        refresh_catalog();
+        paired.refresh_catalog(client, events);
         result = must(client, "createSession", create.clone());
     }
     assert_eq!(result["state"], "created", "{result}");
@@ -1436,6 +1487,7 @@ fn encrypted_roost(
             "duplicate Loro {field}"
         );
     }
+    let PairedDaemon { home, peer, ws, .. } = paired;
     drop(peer);
     let log = std::fs::read_to_string(home.path().join("events.jsonl")).expect("ACP event log");
     let records: Vec<Value> = log
@@ -1464,5 +1516,62 @@ fn encrypted_roost(
         .map(|e| (e["marker"].as_str(), e["outcome"].as_str()))
         .collect();
     assert_eq!(approvals, [(Some(PROMPT), Some("allow-once"))]);
-    (ws.to_owned(), sid)
+    let shown = [REPLY, "Permission outcome: allow-once"];
+    (ws, vec![(sid.to_owned(), shown)])
+}
+
+/// The phone reads what was written on a machine that never saw the cloud, and goes on there.
+fn moved_local_workspace(
+    client: &MobileLodyClient,
+    events: &Events,
+    ready: &Value,
+) -> (String, Vec<(String, [&'static str; 2])>) {
+    let mut paired = pair_daemon(client, events, ready, true, Some(PROMPT));
+    let moved = events
+        .try_wait(|| {
+            assert!(paired.peer.0.try_wait().unwrap().is_none(), "move failed");
+            std::fs::read_to_string(paired.home.path().join("moved")).ok()
+        })
+        .expect("local workspace moved");
+    let ws = paired.ws.clone();
+    let mut sessions = Vec::new();
+    for sid in moved.lines() {
+        let from = events.len();
+        events
+            .try_wait(|| {
+                paired.refresh_catalog(client, events);
+                call(
+                    client,
+                    "openSession",
+                    json!({"workspaceId":ws,"sessionId":sid}),
+                )
+                .ok()
+            })
+            .expect("moved conversation in the catalog");
+        events
+            .try_wait(|| {
+                projected_assistant_item(events, from, sid, |item| {
+                    item.to_string().contains(PROMPT)
+                })
+            })
+            .expect("moved conversation on the phone");
+
+        let from = events.len();
+        let turn = sid.replacen(&sid[..8], "0f1e2d3c", 1);
+        let sent = must(
+            client,
+            "sendTurn",
+            json!({"workspaceId":ws,"machineId":MACHINE,"sessionId":sid,"id":turn,"text":REPLY}),
+        );
+        assert_ne!(sent["state"], "rejected", "{sent}");
+        events
+            .try_wait(|| {
+                projected_assistant_item(events, from, sid, |item| item.to_string().contains(REPLY))
+            })
+            .expect("the Agent's reply to the phone");
+        eprintln!("[moved-local-workspace] read and continued {sid}");
+        sessions.push((sid.to_owned(), [PROMPT, REPLY]));
+    }
+    drop(paired.peer);
+    (ws, sessions)
 }

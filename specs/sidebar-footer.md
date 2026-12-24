@@ -24,6 +24,8 @@ vertical padding and 12px on each side, so the avatar and the Settings glyph sit
 the same 18px from the edge; every adjacent pair
 of controls is 4px apart, including workspace and Help. Long workspace names truncate without increasing the row height;
 the syncing identity and the static local identity retain the same geometry.
+Above the footer, a local workspace may show one card about using Lody on the phone.
+Closing it is permanent; the workspace menu keeps the same action.
 The workspace control opens its menu upward. The footer has no top rule, and its
 controls share the navigation rows' resting ink, hover fill and selected fill with
 the header's icon buttons; Archive marks the current page while open.

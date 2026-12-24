@@ -368,8 +368,12 @@ fn roost_edited(window: &DesktopWindow, ws: &WorkspaceId, sid: &SessionId) {
 }
 
 /// A person sends messages only under their own name.
-async fn require_own_user_turn(window: &DesktopWindow, turn: &Value) -> PortResult<()> {
-    let user_id = window.current_user_id().await;
+async fn require_own_user_turn(
+    window: &DesktopWindow,
+    ws: &WorkspaceId,
+    turn: &Value,
+) -> PortResult<()> {
+    let user_id = window.acting_user_id(ws).await;
     if user_id.is_some() && turn.get("userId").and_then(Value::as_str) == user_id.as_deref() {
         return Ok(());
     }
@@ -1320,9 +1324,9 @@ async fn handle_accept_user_turn(
             "Native Roost direct write requires a valid user turn",
         ));
     };
-    require_own_user_turn(window, entry).await?;
-
     let ws = WorkspaceId(input.workspace_id);
+    require_own_user_turn(window, &ws, entry).await?;
+
     let sid = SessionId(input.session_id);
     let (ns, roost, encrypted) = open_roost(window, &ws, &sid).await?;
     let runtime = window.runtime();
@@ -1960,7 +1964,7 @@ async fn handle_apply_history_action(
                 ));
             }
             if turn.get("role").and_then(Value::as_str) == Some("user") {
-                require_own_user_turn(window, &turn).await?;
+                require_own_user_turn(window, &ws, &turn).await?;
             }
             let (owner_b64, _) = load_roost_writer_identity(runtime).await?;
             let envelope = build_lody_message_envelope(&turn_id, "primary", &turn);

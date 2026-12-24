@@ -10,7 +10,7 @@ import { useEffect, useState } from 'react';
 import { useStableSession } from '@/hooks/useStableSession';
 import { getAppCurrentPathWithSearch } from '@/lib/app-location';
 import { BlockingWaitPlaceholder } from '@/components/blocking-wait-placeholder';
-import { isLocalAppPlatform } from '@/lib/app-platform';
+import { readLastLocalWorkspace, useIsLocalComposition } from '@/lib/app-composition';
 import {
   getLocalWorkspaceSlug,
   useLocalPlatformWorkspacesState,
@@ -28,12 +28,12 @@ export type HomeDestination = {
 };
 
 export function HomeRoute({ destination }: { destination?: HomeDestination } = {}) {
+  const isLocal = useIsLocalComposition();
   // The spare stays natively hidden on `/` while RuntimeProvider prepares the
   // local workspace. Target UI mounts only after the window is claimed.
   if (isWarmWindow() || isTodayWindow()) return null;
-  // Local (open-source) platform: no login route exists. Land straight on the
-  // single implicit workspace once the CLI has provisioned it.
-  if (isLocalAppPlatform()) {
+  // No account is needed: land on the local workspace once the CLI has provisioned it.
+  if (isLocal) {
     return <LocalHomeRoute />;
   }
   return <CloudHomeRoute destination={destination} />;
@@ -42,8 +42,13 @@ export function HomeRoute({ destination }: { destination?: HomeDestination } = {
 function LocalHomeRoute() {
   const { t } = useTranslation();
   const workspacesState = useLocalPlatformWorkspacesState();
+  const last = readLastLocalWorkspace();
   const workspace =
-    workspacesState.status === 'ready' ? (workspacesState.workspaces[0] ?? null) : null;
+    workspacesState.status === 'ready'
+      ? (workspacesState.workspaces.find((item) => item.id === last) ??
+        workspacesState.workspaces[0] ??
+        null)
+      : null;
 
   if (workspacesState.status === 'error') {
     return (

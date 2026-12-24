@@ -14,6 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[path = "roost_cas.rs"]
 mod roost_cas;
+#[path = "roost_copy.rs"]
+mod roost_copy;
 #[path = "roost_index.rs"]
 mod roost_index;
 #[path = "roost_repair.rs"]
@@ -27,6 +29,7 @@ pub(in crate::session_loro) use roost_cas::{
     retry_roost_locked_write, roost_promote_pending_apply_user_turn_locked,
     roost_update_entry_by_id_locked,
 };
+pub(crate) use roost_copy::roost_copy_history;
 pub(in crate::session_loro) use roost_repair::repair_roost_user_turn_status_if_matches;
 #[cfg(test)]
 pub(in crate::session_loro) use roost_repair::{

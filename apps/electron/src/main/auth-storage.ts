@@ -131,6 +131,10 @@ export function makeOfflineAuthIdentityCache(store: OfflineAuthIdentityStore) {
         ? record.userId
         : null
     },
+    /** Whether someone signed in on this computer and has not signed out. */
+    exists(): boolean {
+      return store.get(OFFLINE_IDENTITY_KEY) != null
+    },
     clear(): void {
       store.delete(OFFLINE_IDENTITY_KEY)
     }
