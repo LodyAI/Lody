@@ -40,6 +40,9 @@ use lody_core::{
     WellKnownDiscoveryDoc,
 };
 use lody_engine::LoroEngineHub;
+use lody_engine::e2ee_keyring::{
+    HubKeyringAdapter, HubKeyringSigner, HubKeyringState, KeyringOwner,
+};
 use lody_engine::hub::{AtRestKey, AtRestKeyProvider};
 use lody_env::HostEnv;
 use lody_ports::{
@@ -51,7 +54,10 @@ use lody_ports::{
 };
 use lody_runtime::{DaemonRuntime, E2eeWorkspaceTrustPort};
 use lody_sqlite::{LocalMachineIdentityStore, MachineIdentityConfig};
-use loro_e2ee::{E2eeBackend, E2eeStore, LedgerVerifier, SqliteE2eeStore};
+use loro_e2ee::{
+    E2eeBackend, E2eeStore, KeyringError, KeyringSync, LedgerVerifier, NamespaceKeyringState,
+    NamespaceWiper, RuntimeError, SqliteE2eeStore,
+};
 #[cfg(test)]
 use loro_repo_client::loro_repo_types::{ClientEnvelope, KeyringSecretEnvelope, ServerMessage};
 #[cfg(test)]
@@ -60,7 +66,7 @@ use loro_repo_client::{ClientOptions, RepoClient};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -248,6 +254,9 @@ pub struct DaemonSubsystemConfig {
     pub backend: Option<Arc<dyn BackendPort>>,
     #[cfg(feature = "connected")]
     pub convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
+    /// Set when the workspace client shares this daemon's engine and carries its room sync.
+    #[cfg(feature = "connected")]
+    pub engine_rooms: Option<Arc<dyn lody_backend::EngineRoomSync>>,
     /// Pre-acquired storage lease owned by the outer `lody-app-server` process so
     /// `LocalDaemonSubsystemFactory` never re-acquires `storage.lock`.
     /// Declared after `in_memory_hub` so the hub (`loro/files.lock`) drops before the lease.
@@ -282,6 +291,8 @@ impl DaemonSubsystemConfig {
             backend: None,
             #[cfg(feature = "connected")]
             convex_control: None,
+            #[cfg(feature = "connected")]
+            engine_rooms: None,
             preacquired_storage_lease: None,
         }
     }
@@ -560,6 +571,7 @@ pub(crate) async fn resolve_embedded_remote_sync(
                 crate::remote_automation_wiring::configure_embedded_bridge(
                     &bridge,
                     remote_automation,
+                    config.engine_rooms.as_ref(),
                 );
                 let disk_token = lody_backend::load_server_bearer_token(&config.data_dir, profile);
                 attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, disk_token).await;
@@ -570,7 +582,11 @@ pub(crate) async fn resolve_embedded_remote_sync(
             &config.data_dir,
             ca_from_env.clone(),
         ) {
-            crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
+            crate::remote_automation_wiring::configure_embedded_bridge(
+                &bridge,
+                remote_automation,
+                config.engine_rooms.as_ref(),
+            );
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, None).await;
             return Some((bridge as Arc<dyn lody_ports::RemoteSyncBridge>, None));
         }
@@ -736,7 +752,11 @@ pub(crate) async fn resolve_embedded_remote_sync(
         Some(reloader),
     ) {
         Ok(bridge) => {
-            crate::remote_automation_wiring::configure_embedded_bridge(&bridge, remote_automation);
+            crate::remote_automation_wiring::configure_embedded_bridge(
+                &bridge,
+                remote_automation,
+                config.engine_rooms.as_ref(),
+            );
             attach_e2ee_controller_to_bridge(&bridge, e2ee_controller, cli_token).await;
             Some((
                 bridge as Arc<dyn lody_ports::RemoteSyncBridge>,
@@ -777,6 +797,8 @@ struct EmbeddedDeferredRemoteSyncResolver {
     #[cfg(feature = "connected")]
     convex_control: Option<Arc<lody_backend::ConvexControlBackend>>,
     #[cfg(feature = "connected")]
+    engine_rooms: Option<Arc<dyn lody_backend::EngineRoomSync>>,
+    #[cfg(feature = "connected")]
     remote_automation: Option<Arc<crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring>>,
 }
 
@@ -802,6 +824,8 @@ impl lody_entry::DeferredRemoteSyncResolver for EmbeddedDeferredRemoteSyncResolv
                 backend: None,
                 #[cfg(feature = "connected")]
                 convex_control: self.convex_control.clone(),
+                #[cfg(feature = "connected")]
+                engine_rooms: self.engine_rooms.clone(),
                 server_profile: self.server_profile.clone(),
                 host_bridge: self.host_bridge.clone(),
                 desktop_host_managed: self.desktop_host_managed,
@@ -1023,6 +1047,8 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                             e2ee_controller: wired_e2ee.as_ref().map(|b| Arc::clone(&b.controller)),
                             #[cfg(feature = "connected")]
                             convex_control: self.config.convex_control.clone(),
+                            #[cfg(feature = "connected")]
+                            engine_rooms: self.config.engine_rooms.clone(),
                             #[cfg(feature = "connected")]
                             remote_automation: remote_automation.clone(),
                         });
@@ -2140,6 +2166,75 @@ impl AppServerAssemblyConfig {
     }
 }
 
+/// Bridges the desktop personal device's E2EE runtime onto the shared [`LoroEngineHub`]
+/// keyring under [`KeyringOwner::Personal`], side by side with the local machine daemon.
+struct PersonalHubKeyringSync {
+    adapter: HubKeyringAdapter,
+}
+
+impl PersonalHubKeyringSync {
+    fn new(hub: Arc<LoroEngineHub>) -> Self {
+        Self {
+            adapter: HubKeyringAdapter::for_owner(hub, KeyringOwner::Personal),
+        }
+    }
+
+    fn provide_private_keys(&self, engine: &Arc<LoroE2eeRuntimeEngine>) {
+        let keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(engine) as _;
+        self.adapter
+            .hub()
+            .set_private_room_keys(KeyringOwner::Personal, &keys);
+    }
+}
+
+#[async_trait]
+impl KeyringSync for PersonalHubKeyringSync {
+    async fn apply(
+        &self,
+        namespace: &str,
+        state: &NamespaceKeyringState,
+    ) -> Result<(), KeyringError> {
+        let hub_state = HubKeyringState {
+            genesis: state.genesis,
+            content_version: state.content_version,
+            admitted_writers: BTreeSet::new(),
+            admitted_devices: state.admitted_devices.clone(),
+            epoch_keys: state
+                .epoch_keys
+                .iter()
+                .map(|(ep, key)| (u32::from(*ep), **key))
+                .collect(),
+            seal_epoch: state.seal_epoch.map(u32::from),
+            local_signer: state.local_signer.as_ref().map(|s| HubKeyringSigner {
+                writer: s.writer.clone(),
+                device_id: s.device_id,
+                signing_key: s.p384_private_key.to_vec(),
+            }),
+            sealing_held: state.sealing_held,
+            receiving_held: state.receiving_held,
+        };
+        self.adapter
+            .apply_state(&WorkspaceId(namespace.to_string()), &hub_state)
+            .map_err(|err| KeyringError::Protocol(err.to_string()))
+    }
+
+    async fn clear(&self, namespace: &str) -> Result<(), KeyringError> {
+        self.adapter
+            .clear_namespace(&WorkspaceId(namespace.to_string()))
+            .map_err(|err| KeyringError::Transport(err.to_string()))
+    }
+}
+
+#[async_trait]
+impl NamespaceWiper for PersonalHubKeyringSync {
+    async fn drop_namespace(&self, namespace: &str) -> Result<(), RuntimeError> {
+        self.adapter
+            .drop_namespace_async(&WorkspaceId(namespace.to_string()))
+            .await
+            .map_err(|err| RuntimeError::Keyring(KeyringError::Transport(err.to_string())))
+    }
+}
+
 /// Builds a [`LodyClientRuntime`] wired to [`LoroE2eeRuntimeEngine`] and [`RemoteDesktopHostBridge`].
 ///
 /// Uses [`LodyClientRuntime::with_e2ee_runtime`] when no custom `blind_backend`/`verifier`
@@ -2161,6 +2256,7 @@ pub fn build_client_runtime_with_e2ee(
         e2ee_blind_backend,
         e2ee_verifier,
         at_rest_keys: None,
+        personal_keyring: None,
         clock,
     })
     .0
@@ -2174,6 +2270,7 @@ struct LocalClientRuntimeConfig {
     e2ee_blind_backend: Option<Arc<dyn E2eeBackend>>,
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
+    personal_keyring: Option<Arc<PersonalHubKeyringSync>>,
     clock: Arc<dyn ClockPort>,
 }
 
@@ -2196,7 +2293,16 @@ fn build_local_client_runtime(
     if let Some(ring) = cfg.at_rest_keys {
         engine = engine.with_at_rest_key_ring(ring);
     }
+    let personal_keyring = cfg.personal_keyring;
+    if let Some(keyring) = &personal_keyring {
+        engine = engine
+            .with_keyring_sync(Arc::clone(keyring) as Arc<dyn KeyringSync>)
+            .with_wiper(Arc::clone(keyring) as Arc<dyn NamespaceWiper>);
+    }
     let engine = Arc::new(engine);
+    if let Some(keyring) = personal_keyring {
+        keyring.provide_private_keys(&engine);
+    }
     let runtime = Arc::new(LodyClientRuntime::new(
         cfg.repo_client,
         cfg.control_backend,
@@ -2258,6 +2364,7 @@ struct ConnectedClientRuntimeConfig {
     e2ee_store: Arc<dyn E2eeStore>,
     e2ee_verifier: Option<Arc<dyn LedgerVerifier>>,
     at_rest_keys: Option<Arc<AtRestKeyRing>>,
+    personal_keyring: Option<Arc<PersonalHubKeyringSync>>,
     profile: ServerProfile,
     bearer_token: Option<String>,
     clock: Arc<dyn ClockPort>,
@@ -2275,6 +2382,7 @@ fn build_connected_client_runtime(
         e2ee_store,
         e2ee_verifier,
         at_rest_keys,
+        personal_keyring,
         profile,
         bearer_token,
         clock,
@@ -2342,11 +2450,19 @@ fn build_connected_client_runtime(
         if let Some(ref ring) = at_rest_keys {
             engine = engine.with_at_rest_key_ring(Arc::clone(ring));
         }
+        if let Some(ref keyring) = personal_keyring {
+            engine = engine
+                .with_keyring_sync(Arc::clone(keyring) as Arc<dyn KeyringSync>)
+                .with_wiper(Arc::clone(keyring) as Arc<dyn NamespaceWiper>);
+        }
         if let Some(rpc) = cloud_rpc {
             engine = engine.with_cloud_rpc(rpc);
         }
         engine
     });
+    if let Some(keyring) = &personal_keyring {
+        keyring.provide_private_keys(&engine);
+    }
     let engine_dyn: Arc<dyn ClientE2eeEngine> = Arc::clone(&engine) as Arc<dyn ClientE2eeEngine>;
     let runtime = Arc::new(LodyClientRuntime::new(
         repo_client,
@@ -2493,44 +2609,51 @@ pub async fn build_assembled_server_state(
     );
     // Unlock supplies legacy decryption keys before the owned hub opens a namespace.
     let at_rest_keys = AtRestKeyRing::new();
-    let (repo_client, owned_in_process_repo_client, owned_engine_hub) = match config.repo_client {
-        Some(client) => (client, None, None),
-        None => {
-            let (engine_hub, owned_hub) = match &daemon_config.in_memory_hub {
-                Some(hub) => (Arc::clone(hub), None),
-                None => {
-                    let identity_store = LocalMachineIdentityStore::new(MachineIdentityConfig {
-                        data_dir: config.data_dir.clone(),
-                        is_default_data_dir: host_ctx.is_default_data_dir,
-                        namespace: host_ctx.host_env.platform.namespace().to_string(),
-                        user_identity: host_ctx.host_env.user_identity.clone(),
-                        state_anchor_dir: host_ctx.host_env.state_anchor_dir.clone(),
-                        platform: HostEnv::os_platform_tag(),
-                    })
-                    .with_clock(Arc::clone(&config.clock));
-                    let machine_id = identity_store.get_or_create_machine_id()?;
-                    // One-time full VACUUM (NONE -> INCREMENTAL) must run before opening
-                    // LoroEngineHub because loro-repo-storage uses a 5 s busy_timeout and
-                    // does not retry SQLITE_BUSY on commits.
-                    lody_runtime::sqlite_repo_maintenance::run_pre_open_sqlite_vacuum(
-                        &config.data_dir,
-                        &lody_runtime::sqlite_repo_maintenance::DEFAULT_SQLITE_MAINTENANCE_POLICY,
-                    );
-                    let hub = LoroEngineHub::open_dir_with_migration_provider(
-                        &config.data_dir,
-                        machine_id,
-                        migration_provider(Arc::clone(&at_rest_keys)),
-                    )?;
-                    daemon_config.in_memory_hub = Some(Arc::clone(&hub));
-                    (Arc::clone(&hub), Some(hub))
-                }
-            };
-            let client = engine_hub
-                .engine()
-                .connect_in_process(ClientOptions::default());
-            (Arc::clone(&client), Some(client), owned_hub)
-        }
-    };
+    let (repo_client, owned_in_process_repo_client, owned_engine_hub, shared_engine_hub) =
+        match config.repo_client {
+            Some(client) => (client, None, None, daemon_config.in_memory_hub.clone()),
+            None => {
+                let (engine_hub, owned_hub) = match &daemon_config.in_memory_hub {
+                    Some(hub) => (Arc::clone(hub), None),
+                    None => {
+                        let identity_store =
+                            LocalMachineIdentityStore::new(MachineIdentityConfig {
+                                data_dir: config.data_dir.clone(),
+                                is_default_data_dir: host_ctx.is_default_data_dir,
+                                namespace: host_ctx.host_env.platform.namespace().to_string(),
+                                user_identity: host_ctx.host_env.user_identity.clone(),
+                                state_anchor_dir: host_ctx.host_env.state_anchor_dir.clone(),
+                                platform: HostEnv::os_platform_tag(),
+                            })
+                            .with_clock(Arc::clone(&config.clock));
+                        let machine_id = identity_store.get_or_create_machine_id()?;
+                        // One-time full VACUUM (NONE -> INCREMENTAL) must run before opening
+                        // LoroEngineHub because loro-repo-storage uses a 5 s busy_timeout and
+                        // does not retry SQLITE_BUSY on commits.
+                        lody_runtime::sqlite_repo_maintenance::run_pre_open_sqlite_vacuum(
+                            &config.data_dir,
+                            &lody_runtime::sqlite_repo_maintenance::DEFAULT_SQLITE_MAINTENANCE_POLICY,
+                        );
+                        let hub = LoroEngineHub::open_dir_with_migration_provider(
+                            &config.data_dir,
+                            machine_id,
+                            migration_provider(Arc::clone(&at_rest_keys)),
+                        )?;
+                        daemon_config.in_memory_hub = Some(Arc::clone(&hub));
+                        (Arc::clone(&hub), Some(hub))
+                    }
+                };
+                let client = engine_hub
+                    .engine()
+                    .connect_in_process(ClientOptions::default());
+                (
+                    Arc::clone(&client),
+                    Some(client),
+                    owned_hub,
+                    Some(engine_hub),
+                )
+            }
+        };
     #[cfg(feature = "connected")]
     let resolved_bearer_token = config.bearer_token.clone().or_else(|| {
         if config.desktop_host_managed {
@@ -2652,6 +2775,7 @@ pub async fn build_assembled_server_state(
     let today_repo_client = Arc::clone(&repo_client);
     // Only a hub opened here reads the ring; injected clients and hubs keep their own keys.
     let at_rest_keys = owned_engine_hub.as_ref().map(|_| at_rest_keys);
+    let personal_keyring = shared_engine_hub.map(|hub| Arc::new(PersonalHubKeyringSync::new(hub)));
     #[cfg(feature = "connected")]
     let (client_runtime, e2ee_engine) = if let Some(cloud_profile) = connected_e2ee_profile {
         build_connected_client_runtime(
@@ -2662,6 +2786,7 @@ pub async fn build_assembled_server_state(
                 e2ee_store,
                 e2ee_verifier: config.e2ee_verifier,
                 at_rest_keys,
+                personal_keyring,
                 profile: cloud_profile,
                 bearer_token: resolved_bearer_token,
                 clock: Arc::clone(&config.clock),
@@ -2677,6 +2802,7 @@ pub async fn build_assembled_server_state(
             e2ee_blind_backend: config.e2ee_blind_backend,
             e2ee_verifier: config.e2ee_verifier,
             at_rest_keys,
+            personal_keyring,
             clock: Arc::clone(&config.clock),
         })
     };
@@ -2689,8 +2815,19 @@ pub async fn build_assembled_server_state(
         e2ee_blind_backend: config.e2ee_blind_backend,
         e2ee_verifier: config.e2ee_verifier,
         at_rest_keys,
+        personal_keyring,
         clock: Arc::clone(&config.clock),
     });
+    #[cfg(feature = "connected")]
+    if config.desktop_host_managed
+        && let Some(hub) = daemon_config.in_memory_hub.clone()
+    {
+        daemon_config.engine_rooms = Some(Arc::new(crate::engine_rooms::SharedEngineRooms(
+            lody_client::room_sync::EngineRooms::new(&client_runtime, move |ws| {
+                hub.workspace_security_mode(ws)
+            }),
+        )));
+    }
     let client_port: Arc<dyn LodyClientPort> = Arc::new(AssembledLodyClientPort::with_repo_client(
         client_runtime,
         today_repo_client,
@@ -2705,7 +2842,6 @@ pub async fn build_assembled_server_state(
     let daemon_factory: Arc<dyn DaemonSubsystemFactory> =
         Arc::new(LocalDaemonSubsystemFactory::new(daemon_config));
     let agent_subsystem = Arc::new(AgentSubsystemController::with_factory(daemon_factory));
-    e2ee_engine.set_detached_keyring(config.desktop_host_managed);
     e2ee_engine.set_local_agent_control(Some(Arc::new(AgentSubsystemLocalE2eeControl {
         agent_subsystem: Arc::downgrade(&agent_subsystem),
     })));

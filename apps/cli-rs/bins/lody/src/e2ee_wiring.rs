@@ -23,7 +23,9 @@ use lody_core::e2ee::rpc_secret::{
 };
 use lody_core::{MachineSharingReadHeadReply, MachineSharingScope, MachineSharingV4};
 use lody_engine::LoroEngineHub;
-use lody_engine::e2ee_keyring::{HubKeyringAdapter, HubKeyringSigner, HubKeyringState};
+use lody_engine::e2ee_keyring::{
+    HubKeyringAdapter, HubKeyringSigner, HubKeyringState, KeyringOwner,
+};
 use lody_env::HostEnv;
 use lody_ports::{
     BackendNetworkPolicy, CANONICAL_LODY_CLOUD_ORIGIN, ClockPort, MachineId, PortError,
@@ -290,6 +292,8 @@ impl WiredE2eeBundle {
         engine_hub: Arc<LoroEngineHub>,
         cloud_bridge: Option<&Arc<CloudSyncBridge>>,
     ) -> PortResult<Vec<String>> {
+        let private_keys: Arc<dyn lody_ports::PrivateRoomKeys> = Arc::clone(&self.controller) as _;
+        engine_hub.set_private_room_keys(KeyringOwner::Machine, &private_keys);
         self.keyring_bridge.attach_hub(engine_hub);
         self.keyring_bridge.attach_runtime(runtime.clone());
         let service = Arc::new(runtime.clone()) as Arc<dyn ApplicationService>;
@@ -549,7 +553,7 @@ impl HubKeyringBridgeAdapter {
     }
 
     pub fn attach_hub(&self, hub: Arc<LoroEngineHub>) {
-        let keyring = HubKeyringAdapter::new(Arc::clone(&hub));
+        let keyring = HubKeyringAdapter::for_owner(Arc::clone(&hub), KeyringOwner::Machine);
         if self.adapter.set((hub, keyring)).is_err() {
             lody_telemetry::tracing::debug!("HubKeyringBridgeAdapter hub already attached");
         }

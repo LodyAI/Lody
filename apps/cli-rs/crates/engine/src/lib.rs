@@ -3,6 +3,7 @@
 
 mod agent_store;
 pub mod at_rest;
+mod content_protector;
 pub mod data_plane;
 pub mod e2ee_keyring;
 mod execution_approval_store;

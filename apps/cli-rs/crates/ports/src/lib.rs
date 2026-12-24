@@ -19,6 +19,7 @@ pub mod machine_monitor;
 pub mod monitor_lease;
 pub mod notifications;
 pub mod operations;
+pub mod private_rooms;
 pub mod project_group;
 pub mod project_history;
 pub mod session_fork;
@@ -188,10 +189,10 @@ pub use execution::{
     WorktreePort, encode_managed_profile_legacy_guards, strip_managed_profile_legacy_guards,
 };
 pub use identity::{
-    AnchorSyncStatus, CapabilitySet, LocalProjectId, MAX_MACHINE_ID_LENGTH, MachineId,
-    MachineIdentityPort, MachineIdentityRestoreOutcome, PlatformCapability, ProfileId, SessionId,
-    StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId, WorkspaceSecurityMode,
-    parse_machine_id,
+    AnchorSyncStatus, CapabilitySet, LocalProjectId, MACHINE_WRITER_ID, MAX_MACHINE_ID_LENGTH,
+    MachineId, MachineIdentityPort, MachineIdentityRestoreOutcome, PlatformCapability, ProfileId,
+    SessionId, StaticMachineIdentity, TurnId, UserId, VerifiedPrincipal, WorkspaceId,
+    WorkspaceSecurityMode, parse_machine_id,
 };
 pub use local_workspaces::{
     LocalWorkspace, LocalWorkspaceState, LocalWorkspacesPort, WorkspaceMove, WorkspaceMovePort,
@@ -220,6 +221,7 @@ pub use operations::{
     SettledOperationNotice, StoredOperationRecord, build_operation_completion_value,
     extract_frozen_source_turn_id, format_iso_millis, operation_retry_identity_matches,
 };
+pub use private_rooms::{PrivateFrame, PrivateFrameError, PrivateRoomKeys};
 pub use project_group::{
     LocalWorktreeBaseNotice, ProjectGroupCheckout, ProjectGroupLocalRoot, ProjectGroupMemberState,
     ProjectGroupSource, ProjectGroupSubmoduleTarget, ProjectGroupWorktree,

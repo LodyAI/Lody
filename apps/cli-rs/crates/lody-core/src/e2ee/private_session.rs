@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 #[path = "private_delivery.rs"]
 mod delivery;
+#[path = "private_frame.rs"]
+mod frame;
 #[path = "private_policy.rs"]
 mod policy;
 pub use delivery::Personal;

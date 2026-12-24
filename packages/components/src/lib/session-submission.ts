@@ -140,7 +140,13 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
   } = ports;
 
   const prepareCreate = async (payload: SessionToCreate): Promise<CreateSessionResult> => {
-    const wanted = payload.historyBackend ?? defaultHistoryBackend;
+    // Private grants cover only the separate Roost history. The Loro room
+    // carries owner/machine control data and cannot be shared with a reader.
+    const requested =
+      runtime!.contentMode === 'e2ee' && payload.sessionId?.startsWith('ps1_')
+        ? 'roost'
+        : payload.historyBackend;
+    const wanted = requested ?? defaultHistoryBackend;
     const machine =
       wanted === 'roost'
         ? ((await runtime!.repo.getDocMeta(getMachineRoomId(payload.machineId)))?.meta as
@@ -152,11 +158,11 @@ export function createSessionSubmission(ports: SessionSubmissionPorts) {
       wanted === 'roost' &&
       !machineSupportsE2eeRoostStreams(machine)
         ? (() => {
-            if (payload.historyBackend === 'roost') requireEncryptedRoostStreamsOwner(machine);
+            if (requested === 'roost') requireEncryptedRoostStreamsOwner(machine);
             return 'loro' as const;
           })()
         : resolveNewSessionHistoryBackend(machine, {
-            requested: payload.historyBackend,
+            requested,
             preferred: defaultHistoryBackend,
           });
     const result = buildSessionCreateResult({ ...payload, historyBackend: backend }, backend);

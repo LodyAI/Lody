@@ -1,41 +1,12 @@
 import { formatE2eeDeviceLabel } from '@lody/shared/e2ee-device-notes'
 import {
-  isNativePreviewCommentDocId,
-  isNativeSessionDocId
-} from '@lody/shared/native-workspace-meta-ipc'
-import {
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
-  METHOD_CLIENT_UNSUBSCRIBE_EVENTS,
-  METHOD_DOC_BRIDGE_CLOSE,
-  METHOD_DOC_BRIDGE_OPEN,
-  METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES
+  METHOD_CLIENT_UNSUBSCRIBE_EVENTS
 } from '../../shared/app-server-wire'
-import type {
-  AppServerCutoverModule,
-  AppServerCutoverModuleMap
-} from '../../main/app-server-cutover-switch'
-import {
-  AppServerBridgeClient,
-  type BridgeBinaryEvent,
-  type BridgeNotificationEvent
-} from './app-server-bridge-client'
-
-export interface RendererDocOpenResult {
-  readonly snapshot?: Uint8Array
-  readonly update?: Uint8Array
-  close(options?: { readonly notifyServer?: boolean }): Promise<void>
-}
-
-export interface RendererExternalDocBridgePort {
-  owns(docId: string): boolean
-  open(
-    docId: string,
-    onUpdate: (update: Uint8Array) => void,
-    known?: { readonly version: Record<string, number> }
-  ): Promise<RendererDocOpenResult>
-  commit(docId: string, updates: readonly Uint8Array[]): Promise<void>
-}
+import { AppServerBridgeClient, type BridgeNotificationEvent } from './app-server-bridge-client'
+import { createAppServerTerminalAndFilesBridge } from './app-server-terminal-files'
+import { createAppServerWorkspace, WORKSPACE_CHANNEL_PREFIX } from './app-server-workspace'
 
 export type AppServerClientCommand =
   | { readonly domain: 'auth'; readonly action: string; readonly payload?: unknown }
@@ -102,13 +73,6 @@ export type AppServerClientCommand =
       readonly payload: unknown
     }
 
-export interface AppServerCutoverRoutingState {
-  readonly enabled: boolean
-  readonly modules: AppServerCutoverModuleMap
-}
-
-export const NATIVE_DOC_IPC_CHANNEL = 'nativeWorkspaceMeta.doc' as const
-
 export interface RendererIpcFallback {
   readonly privateSessions?: boolean
   readonly nativeWorkspaceMeta?: boolean
@@ -122,34 +86,16 @@ export interface RendererIpcFallback {
 export interface AppServerDocBridgeAdapterOptions {
   readonly client: AppServerBridgeClient
   readonly isModeActive?: () => boolean
-  readonly fallback?: {
-    openDoc?: (
-      params: { workspaceId?: string; docId: string; since?: Record<string, number> },
-      onUpdate: (update: Uint8Array) => void
-    ) => Promise<RendererDocOpenResult>
-    applyLocalUpdate?: (
-      params: { workspaceId: string; docId: string },
-      updates: readonly Uint8Array[]
-    ) => Promise<void>
-    requestRpc?: <TResult = unknown>(method: string, params?: unknown) => Promise<TResult>
-  }
 }
 
 function toUint8ArrayView(bytes: ArrayBufferView): Uint8Array {
   return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
 }
 
-/**
- * Thin Renderer adapter over `AppServerBridgeClient` connecting lightweight
- * `LoroDoc` instances (`Today`, `Schedule`, `PreviewComment`, `Prompt Shortcuts`)
- * and RPC client commands directly over Mojo `MessagePort` using raw
- * `Uint8Array` views (zero Main-thread data-plane hops, zero `ArrayBuffer`
- * transfer lists, zero loopback TCP/WebSocket).
- */
+/** Typed `client/execute` commands and server events over this window's connection. */
 export class AppServerDocBridgeAdapter {
   private readonly client: AppServerBridgeClient
   private readonly isModeActive: () => boolean
-  private readonly fallback: AppServerDocBridgeAdapterOptions['fallback']
   private readonly eventListeners = new Set<(event: BridgeNotificationEvent) => void>()
   private stopNotifications: (() => void) | null = null
   private stopReadyResubscribe: (() => void) | null = null
@@ -157,147 +103,10 @@ export class AppServerDocBridgeAdapter {
   constructor(options: AppServerDocBridgeAdapterOptions) {
     this.client = options.client
     this.isModeActive = options.isModeActive ?? (() => this.client.isConnected)
-    this.fallback = options.fallback
   }
 
   get isBridgeActive(): boolean {
     return this.isModeActive() && this.client.isConnected
-  }
-
-  async openDoc(
-    params: { workspaceId?: string; docId: string; since?: Record<string, number> },
-    onUpdate: (update: Uint8Array) => void
-  ): Promise<RendererDocOpenResult> {
-    if (!this.isBridgeActive) {
-      if (this.fallback?.openDoc) {
-        return await this.fallback.openDoc(params, onUpdate)
-      }
-      throw new Error('app_server_doc_bridge_inactive')
-    }
-
-    let initialBytes: Uint8Array | undefined
-    const stopBinary = this.client.onBinary((event: BridgeBinaryEvent) => {
-      const streamKey = event.header?.streamKey
-      if (streamKey && streamKey !== params.docId) return
-      if (
-        params.workspaceId &&
-        event.header?.workspaceId &&
-        event.header.workspaceId !== params.workspaceId
-      ) {
-        return
-      }
-      if (event.kind === 'doc_open_snapshot' && initialBytes === undefined) {
-        initialBytes = toUint8ArrayView(event.payload)
-        return
-      }
-      if (event.kind === 'doc_remote_update' || event.kind === 'doc_open_snapshot') {
-        onUpdate(toUint8ArrayView(event.payload))
-      }
-    })
-
-    try {
-      await this.client.request(METHOD_DOC_BRIDGE_OPEN, {
-        docId: params.docId,
-        ...(params.workspaceId ? { workspaceId: params.workspaceId } : {}),
-        ...(params.since ? { since: params.since } : {})
-      })
-      await this.client.request(METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, {
-        docId: params.docId,
-        ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
-      })
-    } catch (error) {
-      stopBinary()
-      throw error
-    }
-
-    let closed = false
-    const close = async (closeOptions?: { readonly notifyServer?: boolean }): Promise<void> => {
-      stopBinary()
-      if (closed) return
-      closed = true
-      if (closeOptions?.notifyServer !== false && this.client.isConnected) {
-        await this.client
-          .request(METHOD_DOC_BRIDGE_CLOSE, {
-            docId: params.docId,
-            ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
-          })
-          .catch(() => {})
-      }
-    }
-
-    if (!initialBytes || initialBytes.byteLength === 0) {
-      return { close }
-    }
-    return params.since ? { update: initialBytes, close } : { snapshot: initialBytes, close }
-  }
-
-  async applyLocalUpdate(
-    params: { workspaceId: string; docId: string },
-    updates: Uint8Array | readonly Uint8Array[]
-  ): Promise<void> {
-    const workspaceId = typeof params?.workspaceId === 'string' ? params.workspaceId.trim() : ''
-    if (workspaceId.length === 0) {
-      throw new Error('doc_bridge_missing_workspace_id')
-    }
-    const docId = typeof params?.docId === 'string' ? params.docId.trim() : ''
-    if (docId.length === 0) {
-      throw new Error('doc_bridge_missing_doc_id')
-    }
-    const list = updates instanceof Uint8Array ? [updates] : updates
-    if (!this.isBridgeActive) {
-      if (this.fallback?.applyLocalUpdate) {
-        await this.fallback.applyLocalUpdate({ workspaceId, docId }, list)
-        return
-      }
-      throw new Error('app_server_doc_bridge_inactive')
-    }
-
-    for (const update of list) {
-      const view = toUint8ArrayView(update)
-      const receipt = await this.client.sendBinaryWithAck<unknown>('doc_local_update', view, {
-        streamKey: docId,
-        workspaceId
-      })
-      if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
-        throw new Error('doc_bridge_missing_receipt')
-      }
-      const record = receipt as Record<string, unknown>
-      if (record.ok === false || record.committed === false) {
-        const reason =
-          typeof record.reason === 'string'
-            ? record.reason
-            : typeof record.error === 'string'
-              ? record.error
-              : 'doc_bridge_commit_rejected'
-        throw new Error(reason)
-      }
-      if (typeof record.appliedBytes !== 'number') {
-        throw new Error('doc_bridge_missing_receipt')
-      }
-      if (record.appliedBytes !== view.byteLength) {
-        throw new Error(
-          `doc_bridge_commit_bytes_mismatch: expected ${view.byteLength}, got ${record.appliedBytes}`
-        )
-      }
-    }
-  }
-
-  async subscribeUpdates(params: { workspaceId?: string; docId: string }): Promise<unknown> {
-    if (!this.isBridgeActive) {
-      throw new Error('app_server_doc_bridge_inactive')
-    }
-    return await this.client.request(METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES, {
-      docId: params.docId,
-      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
-    })
-  }
-
-  async closeDoc(params: { workspaceId?: string; docId: string }): Promise<void> {
-    if (!this.isBridgeActive) return
-    await this.client.request(METHOD_DOC_BRIDGE_CLOSE, {
-      docId: params.docId,
-      ...(params.workspaceId ? { workspaceId: params.workspaceId } : {})
-    })
   }
 
   async executeCommand<TResult = unknown>(
@@ -305,9 +114,6 @@ export class AppServerDocBridgeAdapter {
     options?: { readonly timeoutMs?: number }
   ): Promise<TResult> {
     if (!this.isBridgeActive) {
-      if (this.fallback?.requestRpc) {
-        return await this.fallback.requestRpc<TResult>(METHOD_CLIENT_EXECUTE, { command })
-      }
       throw new Error('app_server_doc_bridge_inactive')
     }
     return await this.client.request<TResult>(
@@ -315,16 +121,6 @@ export class AppServerDocBridgeAdapter {
       { command },
       options?.timeoutMs
     )
-  }
-
-  async requestRpc<TResult = unknown>(method: string, params?: unknown): Promise<TResult> {
-    if (!this.isBridgeActive) {
-      if (this.fallback?.requestRpc) {
-        return await this.fallback.requestRpc<TResult>(method, params)
-      }
-      throw new Error('app_server_doc_bridge_inactive')
-    }
-    return await this.client.request<TResult>(method, params)
   }
 
   subscribeEvents(listener: (event: BridgeNotificationEvent) => void): () => void {
@@ -358,45 +154,7 @@ export class AppServerDocBridgeAdapter {
       }
     }
   }
-
-  onFenceUpdated(listener: () => void): () => void {
-    return this.client.onFenceUpdated(() => {
-      listener()
-    })
-  }
-
-  onReady(listener: () => void): () => void {
-    return this.client.onReady(() => {
-      listener()
-    })
-  }
-
-  createExternalDocBridgePort(
-    workspaceId: string,
-    owns: (docId: string) => boolean
-  ): RendererExternalDocBridgePort {
-    return {
-      owns,
-      open: async (docId, onUpdate, known) =>
-        await this.openDoc(
-          { workspaceId, docId, ...(known ? { since: { ...known.version } } : {}) },
-          onUpdate
-        ),
-      commit: async (docId, updates) => {
-        await this.applyLocalUpdate({ workspaceId, docId }, updates)
-      }
-    }
-  }
 }
-
-const TODAY_BRIDGE_METHODS = new Set([
-  'ownsTodayPages',
-  'openDoc',
-  'commitDoc',
-  'needsLegacyDoc',
-  'importLegacyDoc',
-  'syncShortcutRoom'
-])
 
 const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'prepareCreation',
@@ -645,24 +403,8 @@ function translateE2eePushNotification(event: BridgeNotificationEvent): {
   return null
 }
 
-/**
- * Maps an Electron IPC invoke channel to its D4-A cutover module (`Step 1`
- * `workspaceMeta`, `Step 2` `roostSessions` / `todayBridge`, `Step 3`
- * `e2eeRuntime`), leaving local-only custody methods on Electron Main.
- */
-export function resolveCutoverModuleForIpcChannel(channel: string): AppServerCutoverModule | null {
-  if (channel.startsWith('nativeWorkspaceMeta.')) {
-    const method = channel.slice('nativeWorkspaceMeta.'.length)
-    if (method.startsWith('roost')) return 'roostSessions'
-    if (TODAY_BRIDGE_METHODS.has(method)) return 'todayBridge'
-    return 'workspaceMeta'
-  }
-  if (channel.startsWith('e2ee.')) {
-    const method = channel.slice('e2ee.'.length)
-    return E2EE_BRIDGE_ALLOWED_METHODS.has(method) ? 'e2eeRuntime' : null
-  }
-  return null
-}
+const isBridgedE2eeChannel = (channel: string): boolean =>
+  channel.startsWith('e2ee.') && E2EE_BRIDGE_ALLOWED_METHODS.has(channel.slice('e2ee.'.length))
 
 function extractWorkspaceIdArg(arg: unknown): string | undefined {
   if (typeof arg === 'string') {
@@ -680,13 +422,6 @@ function extractWorkspaceIdArg(arg: unknown): string | undefined {
   return undefined
 }
 
-/**
- * Module-gated Renderer router: sends enabled Step 1–3 channels that have a
- * compatible `lody-app-server` wire handler over the Mojo `MessagePort`
- * (`AppServerBridgeClient`), and keeps channels lacking a Rust handler on
- * Electron Main IPC fallback so unknown `ClientCommandDto` domains or missing
- * required fields are never emitted.
- */
 const DESKTOP_PLATFORM_OS_LABELS: Readonly<Record<string, string>> = {
   darwin: 'macOS',
   win32: 'Windows',
@@ -714,308 +449,21 @@ function defaultDesktopDeviceLabel(): string | undefined {
   })
 }
 
-export interface AppServerWorkspaceStatusData {
-  readonly workspaceId: string
-  readonly attached?: boolean
-  readonly attachedWorkspaces?: readonly string[]
-  readonly activeWorkspace?: string | null
-  readonly securityMode?: {
-    readonly mode?: string
-    readonly genesis_hash?: string
-  }
-}
-
-interface ActiveDocSession {
-  readonly observationId: string
-  readonly workspaceId: string
-  readonly docId: string
-  close: (options?: { readonly notifyServer?: boolean }) => Promise<void>
-  fenced: boolean
-  recoveryPromise: Promise<boolean> | null
-}
-
-function hasVerifiedWorkspaceSecurityMode(data: AppServerWorkspaceStatusData): boolean {
-  const mode = data.securityMode?.mode
-  return mode === 'plaintext' || mode === 'encrypted'
-}
-
 /**
- * Session and preview-comment docs require per-session visibility and edit
- * authorization (`authorizeNativeSessionAccess` in Main IPC), which Rust
- * `ExternalDocBridgePort` does not enforce yet. Keep them on Main IPC.
+ * What the page reaches through `window.ipc` in Rust mode: workspace data and encryption go
+ * straight to `lody-app-server`; what only the desktop shell can do stays on Electron Main.
  */
-function requiresMainSessionDocAuth(docId: string): boolean {
-  return isNativeSessionDocId(docId) || isNativePreviewCommentDocId(docId)
-}
-
-/**
- * Resolves whether `workspaceId` is attached in `lody-app-server`, preferring
- * per-workspace attachment fields (`attached` / `attachedWorkspaces`) so
- * concurrent windows on different workspaces never contend over a single global
- * `activeWorkspace`, while keeping fallback compatibility with legacy replies.
- */
-export function isAppServerWorkspaceAttached(
-  data: AppServerWorkspaceStatusData,
-  workspaceId: string
-): boolean {
-  if (typeof data.attached === 'boolean') {
-    return data.attached
-  }
-  if (Array.isArray(data.attachedWorkspaces)) {
-    return data.attachedWorkspaces.includes(workspaceId)
-  }
-  return data.activeWorkspace === workspaceId
-}
-
 export function createAppServerIpcRouter(options: {
+  readonly client: AppServerBridgeClient
   readonly docBridge: AppServerDocBridgeAdapter
   readonly fallbackIpc: RendererIpcFallback
-  readonly getCutoverState: () => AppServerCutoverRoutingState
 }): RendererIpcFallback {
-  const attachedAppServerWorkspaces = new Set<string>()
-  const inFlightWorkspaceAttach = new Map<
-    string,
-    { readonly generation: number; readonly promise: Promise<boolean> }
-  >()
-  const inFlightWorkspaceReverify = new Map<
-    string,
-    { readonly generation: number; readonly promise: Promise<boolean> }
-  >()
-  const activeDocSessions = new Map<string, ActiveDocSession>()
-  const docChannelListeners = new Set<(payload: unknown) => void>()
+  /** How each encrypted workspace was last opened, to open it again on a new connection. */
+  const openedE2ee = new Map<string, unknown>()
   const e2eeAccessLostListeners = new Set<(payload: unknown) => void>()
   const e2eeSealingHeldListeners = new Set<(payload: unknown) => void>()
   const e2eeRecoveryProgressListeners = new Set<(payload: unknown) => void>()
   let stopE2eeEventSubscription: (() => void) | null = null
-  let fenceGeneration = 0
-  let readyGeneration = 0
-
-  const emitDocChannelEvent = (payload: unknown): void => {
-    for (const listener of [...docChannelListeners]) {
-      listener(payload)
-    }
-  }
-
-  const getActiveDocSessions = (workspaceId: string, docId: string): ActiveDocSession[] => {
-    const matched: ActiveDocSession[] = []
-    for (const session of activeDocSessions.values()) {
-      if (session.workspaceId === workspaceId && session.docId === docId) {
-        matched.push(session)
-      }
-    }
-    return matched
-  }
-
-  const hasActiveDocSession = (workspaceId: string, docId: string): boolean =>
-    getActiveDocSessions(workspaceId, docId).length > 0
-
-  const attachWorkspaceOnce = (workspaceId: string, startGen: number): Promise<boolean> => {
-    if (fenceGeneration !== startGen || !options.docBridge.isBridgeActive) {
-      return Promise.resolve(false)
-    }
-    const existing = inFlightWorkspaceAttach.get(workspaceId)
-    if (existing && existing.generation === startGen) {
-      return existing.promise
-    }
-    const promise = options.docBridge
-      .executeCommand<{ reply?: { data?: AppServerWorkspaceStatusData } }>({
-        domain: 'workspace',
-        action: 'attach',
-        workspace_id: workspaceId
-      })
-      .then((res) => {
-        const data = res?.reply?.data
-        const ok =
-          fenceGeneration === startGen &&
-          Boolean(data) &&
-          data!.workspaceId === workspaceId &&
-          isAppServerWorkspaceAttached(data!, workspaceId)
-        if (ok) {
-          attachedAppServerWorkspaces.add(workspaceId)
-        } else if (fenceGeneration === startGen) {
-          attachedAppServerWorkspaces.delete(workspaceId)
-        }
-        return ok
-      })
-      .catch(() => {
-        if (fenceGeneration === startGen) {
-          attachedAppServerWorkspaces.delete(workspaceId)
-        }
-        return false
-      })
-      .finally(() => {
-        const current = inFlightWorkspaceAttach.get(workspaceId)
-        if (current?.promise === promise) {
-          inFlightWorkspaceAttach.delete(workspaceId)
-        }
-      })
-    inFlightWorkspaceAttach.set(workspaceId, { generation: startGen, promise })
-    return promise
-  }
-
-  const reverifyWorkspaceAttached = (workspaceId: string): Promise<boolean> => {
-    if (attachedAppServerWorkspaces.has(workspaceId) && options.docBridge.isBridgeActive) {
-      return Promise.resolve(true)
-    }
-    const cutover = options.getCutoverState()
-    if (
-      !cutover.enabled ||
-      !cutover.modules.workspaceMeta ||
-      !cutover.modules.todayBridge ||
-      !options.docBridge.isBridgeActive ||
-      !options.fallbackIpc.nativeWorkspaceMeta
-    ) {
-      return Promise.resolve(false)
-    }
-    const startGen = fenceGeneration
-    const existing = inFlightWorkspaceReverify.get(workspaceId)
-    if (existing && existing.generation === startGen) {
-      return existing.promise
-    }
-    const promise = (async () => {
-      try {
-        const available = await options.fallbackIpc.invoke('nativeWorkspaceMeta.available', {
-          workspaceId
-        })
-        if (available !== true || fenceGeneration !== startGen) {
-          if (fenceGeneration === startGen) {
-            attachedAppServerWorkspaces.delete(workspaceId)
-          }
-          return false
-        }
-        const { reply } = await options.docBridge.executeCommand<{
-          reply: { data: AppServerWorkspaceStatusData }
-        }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
-        if (reply.data.workspaceId !== workspaceId || fenceGeneration !== startGen) {
-          return false
-        }
-        if (isAppServerWorkspaceAttached(reply.data, workspaceId)) {
-          attachedAppServerWorkspaces.add(workspaceId)
-          return true
-        }
-        if (reply.data.attached === false && hasVerifiedWorkspaceSecurityMode(reply.data)) {
-          return await attachWorkspaceOnce(workspaceId, startGen)
-        }
-        attachedAppServerWorkspaces.delete(workspaceId)
-        return false
-      } catch {
-        if (fenceGeneration === startGen) {
-          attachedAppServerWorkspaces.delete(workspaceId)
-        }
-        return false
-      }
-    })().finally(() => {
-      const current = inFlightWorkspaceReverify.get(workspaceId)
-      if (current?.promise === promise) {
-        inFlightWorkspaceReverify.delete(workspaceId)
-      }
-    })
-    inFlightWorkspaceReverify.set(workspaceId, { generation: startGen, promise })
-    return promise
-  }
-
-  const recoverSession = (session: ActiveDocSession): Promise<boolean> => {
-    if (!session.fenced) {
-      return Promise.resolve(true)
-    }
-    if (session.recoveryPromise) {
-      return session.recoveryPromise
-    }
-    if (!options.docBridge.isBridgeActive) {
-      return Promise.resolve(false)
-    }
-    const startGen = fenceGeneration
-    const promise = (async () => {
-      const attached = await reverifyWorkspaceAttached(session.workspaceId)
-      if (
-        !attached ||
-        activeDocSessions.get(session.observationId) !== session ||
-        !session.fenced ||
-        fenceGeneration !== startGen
-      ) {
-        return false
-      }
-      const queuedUpdates: Uint8Array[] = []
-      let snapshotEmitted = false
-      try {
-        const handle = await options.docBridge.openDoc(
-          { workspaceId: session.workspaceId, docId: session.docId },
-          (update) => {
-            if (
-              activeDocSessions.get(session.observationId) !== session ||
-              fenceGeneration !== startGen
-            ) {
-              return
-            }
-            if (!snapshotEmitted) {
-              queuedUpdates.push(update)
-              return
-            }
-            emitDocChannelEvent({
-              observationId: session.observationId,
-              event: { kind: 'changes', updates: [update] }
-            })
-          }
-        )
-        const stillOwned = activeDocSessions.get(session.observationId) === session
-        if (!stillOwned || fenceGeneration !== startGen) {
-          await handle.close({ notifyServer: !stillOwned })
-          return false
-        }
-        session.close = (closeOptions) => handle.close(closeOptions)
-        session.fenced = false
-        const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
-        if (initialFile.byteLength > 0) {
-          emitDocChannelEvent({
-            observationId: session.observationId,
-            event: { kind: 'snapshot', file: initialFile }
-          })
-        }
-        snapshotEmitted = true
-        if (queuedUpdates.length > 0) {
-          emitDocChannelEvent({
-            observationId: session.observationId,
-            event: { kind: 'changes', updates: queuedUpdates.splice(0, queuedUpdates.length) }
-          })
-        }
-        return true
-      } catch {
-        // Leave session fenced so later commits or ready events retry recovery
-        // instead of silently switching to Main IPC or dropping remote updates forever.
-        return false
-      }
-    })().finally(() => {
-      if (session.recoveryPromise === promise) {
-        session.recoveryPromise = null
-      }
-    })
-    session.recoveryPromise = promise
-    return promise
-  }
-
-  const recoverFencedSessions = async (): Promise<void> => {
-    const fencedSessions = [...activeDocSessions.values()].filter((session) => session.fenced)
-    if (fencedSessions.length === 0 || !options.docBridge.isBridgeActive) return
-    await Promise.all(fencedSessions.map((session) => recoverSession(session)))
-  }
-
-  options.docBridge.onFenceUpdated?.(() => {
-    fenceGeneration += 1
-    attachedAppServerWorkspaces.clear()
-    inFlightWorkspaceAttach.clear()
-    inFlightWorkspaceReverify.clear()
-    for (const session of activeDocSessions.values()) {
-      session.fenced = true
-      session.recoveryPromise = null
-      void session.close({ notifyServer: false })
-    }
-  })
-
-  options.docBridge.onReady?.(() => {
-    readyGeneration += 1
-    void recoverFencedSessions()
-  })
-
   const ensureE2eeEventBridge = (): void => {
     if (stopE2eeEventSubscription) return
     stopE2eeEventSubscription = options.docBridge.subscribeEvents((event) => {
@@ -1060,204 +508,35 @@ export function createAppServerIpcRouter(options: {
     }
   }
 
+  const workspace = createAppServerWorkspace({
+    client: options.client,
+    beforeReopen: async (workspaceId) => {
+      const input = openedE2ee.get(workspaceId)
+      if (input) await executeE2ee('desktop_open', workspaceId, input)
+    }
+  })
+
+  const terminalAndFiles = createAppServerTerminalAndFilesBridge({
+    client: options.client,
+    whenConnected: workspace.whenConnected
+  })
+
   return {
-    get privateSessions(): boolean {
-      const state = options.getCutoverState()
-      return state.enabled && state.modules.e2eeRuntime && options.docBridge.isBridgeActive
-    },
-    get nativeWorkspaceMeta(): boolean {
-      // Metadata, Flock, Roost, and Today helpers still rely on Electron Main's
-      // native IPC. Report unavailable unless Main exposes native workspace meta.
-      return Boolean(options.fallbackIpc.nativeWorkspaceMeta)
-    },
+    // Private chats need the Rust host, which this router always talks to.
+    privateSessions: true,
+    nativeWorkspaceMeta: true,
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
-      if (channel === 'nativeWorkspaceMeta.release') {
-        const input = (args[0] ?? {}) as { observationId?: string }
-        const session = input.observationId ? activeDocSessions.get(input.observationId) : undefined
-        if (session && input.observationId) {
-          activeDocSessions.delete(input.observationId)
-          await session.close({
-            notifyServer: !session.fenced && options.docBridge.isBridgeActive
-          })
-          return
-        }
+      if (channel.startsWith(WORKSPACE_CHANNEL_PREFIX)) {
+        return await workspace.invoke(channel, args[0])
       }
+      const terminalOrFiles = terminalAndFiles.handleInvoke(channel, args)
+      if (terminalOrFiles) return await terminalOrFiles
 
-      const cutover = options.getCutoverState()
-      const mod = resolveCutoverModuleForIpcChannel(channel)
-      if (!cutover.enabled || !mod || !cutover.modules[mod] || !options.docBridge.isBridgeActive) {
-        if (channel === 'nativeWorkspaceMeta.commitDoc') {
-          const input = (args[0] ?? {}) as { workspaceId?: string; docId?: string }
-          const workspaceId = extractWorkspaceIdArg(input)
-          const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-          if (workspaceId && docId && hasActiveDocSession(workspaceId, docId)) {
-            throw new Error('app_server_workspace_fenced')
-          }
-        }
+      if (!isBridgedE2eeChannel(channel)) {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
+      await workspace.whenConnected()
 
-      if (channel === 'nativeWorkspaceMeta.available') {
-        if (!options.fallbackIpc.nativeWorkspaceMeta) {
-          return false
-        }
-        const workspaceId = extractWorkspaceIdArg(args[0])
-        if (!workspaceId) {
-          return await options.fallbackIpc.invoke(channel, ...args)
-        }
-        const startGen = fenceGeneration
-        const { reply } = await options.docBridge.executeCommand<{
-          reply: { data: AppServerWorkspaceStatusData }
-        }>({ domain: 'workspace', action: 'status', workspace_id: workspaceId })
-        if (reply.data.workspaceId !== workspaceId) {
-          throw new Error('app_server_workspace_mismatch')
-        }
-        const available = await options.fallbackIpc.invoke(channel, ...args)
-        if (available !== true) {
-          if (fenceGeneration === startGen) {
-            attachedAppServerWorkspaces.delete(workspaceId)
-          }
-          return available
-        }
-        if (fenceGeneration !== startGen) {
-          return available
-        }
-        if (isAppServerWorkspaceAttached(reply.data, workspaceId)) {
-          attachedAppServerWorkspaces.add(workspaceId)
-        } else if (reply.data.attached === false && hasVerifiedWorkspaceSecurityMode(reply.data)) {
-          await attachWorkspaceOnce(workspaceId, startGen)
-        } else {
-          attachedAppServerWorkspaces.delete(workspaceId)
-        }
-        return available
-      }
-
-      if (channel === 'nativeWorkspaceMeta.openDoc') {
-        const input = (args[0] ?? {}) as {
-          workspaceId?: string
-          docId?: string
-          observationId?: string
-          since?: Record<string, number>
-        }
-        const workspaceId = extractWorkspaceIdArg(input)
-        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-        if (
-          !workspaceId ||
-          !docId ||
-          requiresMainSessionDocAuth(docId) ||
-          !attachedAppServerWorkspaces.has(workspaceId)
-        ) {
-          return await options.fallbackIpc.invoke(channel, ...args)
-        }
-        const openFenceGen = fenceGeneration
-        const openReadyGen = readyGeneration
-        const queuedUpdates: Uint8Array[] = []
-        let snapshotEmitted = false
-        const handle = await options.docBridge.openDoc(
-          {
-            workspaceId,
-            docId,
-            since: input.since
-          },
-          (update) => {
-            if (!input.observationId) return
-            if (!snapshotEmitted) {
-              queuedUpdates.push(update)
-              return
-            }
-            emitDocChannelEvent({
-              observationId: input.observationId,
-              event: { kind: 'changes', updates: [update] }
-            })
-          }
-        )
-        const fencedMidFlight = fenceGeneration !== openFenceGen
-        if (fencedMidFlight) {
-          await handle.close({ notifyServer: false })
-        }
-        let session: ActiveDocSession | null = null
-        const close = async (closeOptions?: { readonly notifyServer?: boolean }): Promise<void> => {
-          if (
-            input.observationId &&
-            session &&
-            activeDocSessions.get(input.observationId) === session
-          ) {
-            activeDocSessions.delete(input.observationId)
-          }
-          if (session) {
-            await session.close(closeOptions)
-            return
-          }
-          await handle.close(closeOptions)
-        }
-        if (input.observationId) {
-          session = {
-            observationId: input.observationId,
-            workspaceId,
-            docId,
-            close: (closeOptions) => handle.close(closeOptions),
-            fenced: fencedMidFlight,
-            recoveryPromise: null
-          }
-          activeDocSessions.set(input.observationId, session)
-          const initialFile = handle.snapshot ?? handle.update ?? new Uint8Array(0)
-          emitDocChannelEvent({
-            observationId: input.observationId,
-            event: { kind: 'snapshot', file: initialFile }
-          })
-          snapshotEmitted = true
-          if (queuedUpdates.length > 0) {
-            emitDocChannelEvent({
-              observationId: input.observationId,
-              event: { kind: 'changes', updates: queuedUpdates.splice(0, queuedUpdates.length) }
-            })
-          }
-          if (fencedMidFlight && readyGeneration > openReadyGen) {
-            void recoverFencedSessions()
-          }
-        }
-        return { ...handle, close }
-      }
-
-      if (channel === 'nativeWorkspaceMeta.commitDoc') {
-        const input = (args[0] ?? {}) as {
-          workspaceId?: string
-          docId?: string
-          updates?: readonly Uint8Array[]
-        }
-        const workspaceId = extractWorkspaceIdArg(input)
-        const docId = typeof input.docId === 'string' && input.docId.trim() ? input.docId : ''
-        if (!workspaceId || !docId || !input.updates || requiresMainSessionDocAuth(docId)) {
-          return await options.fallbackIpc.invoke(channel, ...args)
-        }
-        const docSessions = getActiveDocSessions(workspaceId, docId)
-        if (!attachedAppServerWorkspaces.has(workspaceId)) {
-          if (docSessions.length > 0) {
-            const reattached = await reverifyWorkspaceAttached(workspaceId)
-            if (!reattached) {
-              throw new Error('app_server_workspace_fenced')
-            }
-          } else {
-            return await options.fallbackIpc.invoke(channel, ...args)
-          }
-        }
-        const fencedDocSessions = docSessions.filter((session) => session.fenced)
-        if (fencedDocSessions.length > 0) {
-          await Promise.all(fencedDocSessions.map((session) => recoverSession(session)))
-          if (!attachedAppServerWorkspaces.has(workspaceId)) {
-            throw new Error('app_server_workspace_fenced')
-          }
-        }
-        await options.docBridge.applyLocalUpdate({ workspaceId, docId }, input.updates)
-        return { ok: true }
-      }
-
-      if (channel === 'nativeWorkspaceMeta.release') {
-        return await options.fallbackIpc.invoke(channel, ...args)
-      }
-
-      // Desktop E2EE custody & lifecycle channels routed to `lody-app-server`
-      // when `e2eeRuntime` cutover is active (`E2EE-PR 1`).
       if (channel === 'e2ee.prepareCreation') {
         const input = (args[0] ?? {}) as Record<string, unknown>
         return await executeE2ee('desktop_prepare_creation', E2EE_ACCOUNT_WORKSPACE_SENTINEL, input)
@@ -1274,16 +553,20 @@ export function createAppServerIpcRouter(options: {
       if (channel === 'e2ee.open') {
         const workspaceId = extractWorkspaceIdArg(args[0])
         if (!workspaceId) throw new Error('e2ee_invalid-input')
-        return await executeE2ee('desktop_open', workspaceId, {
+        const input = {
           ...(args[1] !== undefined ? { observed: args[1] } : {}),
           ...(typeof args[2] === 'string' ? { expectedAccountId: args[2] } : {}),
           ...(typeof args[3] === 'string' ? { readerOwner: args[3] } : {})
-        })
+        }
+        const opened = await executeE2ee('desktop_open', workspaceId, input)
+        openedE2ee.set(workspaceId, input)
+        return opened
       }
 
       if (channel === 'e2ee.close') {
         const workspaceId = extractWorkspaceIdArg(args[0])
         if (!workspaceId) throw new Error('e2ee_invalid-input')
+        openedE2ee.delete(workspaceId)
         await executeE2ee('desktop_close', workspaceId, {
           ...(typeof args[1] === 'string' ? { expectedAccountId: args[1] } : {}),
           ...(typeof args[2] === 'string' ? { readerOwner: args[2] } : {})
@@ -1874,47 +1157,35 @@ export function createAppServerIpcRouter(options: {
         throw new Error('e2ee_iroh_unavailable')
       }
 
-      // All remaining `nativeWorkspaceMeta.*` observation/Flock/Roost/Today helper
-      // channels stay on Electron Main IPC fallback, as do `e2ee.account` and the legacy
-      // `e2ee.*` channels the UI no longer calls.
+      // `e2ee.account` and everything only the desktop shell can do.
       return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {
-      if (channel === NATIVE_DOC_IPC_CHANNEL) {
-        docChannelListeners.add(listener)
-        const stopFallback = options.fallbackIpc.on(channel, listener)
-        return () => {
-          docChannelListeners.delete(listener)
-          stopFallback()
-        }
-      }
+      if (channel.startsWith(WORKSPACE_CHANNEL_PREFIX)) return workspace.on(channel, listener)
+      const stopTerminal = terminalAndFiles.handleOn(channel, listener)
+      if (stopTerminal) return stopTerminal
       if (channel === E2EE_RECOVERY_PROGRESS_CHANNEL) {
-        const cutover = options.getCutoverState()
-        if (cutover.enabled && cutover.modules.e2eeRuntime) {
-          e2eeRecoveryProgressListeners.add(listener)
-          return () => {
-            e2eeRecoveryProgressListeners.delete(listener)
-          }
+        e2eeRecoveryProgressListeners.add(listener)
+        return () => {
+          e2eeRecoveryProgressListeners.delete(listener)
         }
       }
       if (channel === E2EE_ACCESS_LOST_CHANNEL || channel === E2EE_SEALING_HELD_CHANNEL) {
-        const cutover = options.getCutoverState()
-        if (cutover.enabled && cutover.modules.e2eeRuntime) {
-          const targetSet =
-            channel === E2EE_ACCESS_LOST_CHANNEL
-              ? e2eeAccessLostListeners
-              : e2eeSealingHeldListeners
-          targetSet.add(listener)
-          ensureE2eeEventBridge()
-          return () => {
-            targetSet.delete(listener)
-            releaseE2eeEventBridgeIfUnused()
-          }
+        const targetSet =
+          channel === E2EE_ACCESS_LOST_CHANNEL ? e2eeAccessLostListeners : e2eeSealingHeldListeners
+        targetSet.add(listener)
+        ensureE2eeEventBridge()
+        return () => {
+          targetSet.delete(listener)
+          releaseE2eeEventBridgeIfUnused()
         }
       }
       return options.fallbackIpc.on(channel, listener)
     },
-    send: (channel, payload) => options.fallbackIpc.send(channel, payload),
+    send: (channel, payload) => {
+      if (terminalAndFiles.handleSend(channel, payload)) return
+      options.fallbackIpc.send(channel, payload)
+    },
     ...(options.fallbackIpc.acquireBridgePort
       ? { acquireBridgePort: (nonce: string) => options.fallbackIpc.acquireBridgePort!(nonce) }
       : {}),
@@ -1952,53 +1223,35 @@ export async function initRendererAppServerBridge(
   if (activeRendererBridge) return activeRendererBridge
   if (!ipc || typeof ipc.acquireBridgePort !== 'function') return null
 
-  let cutover: AppServerCutoverRoutingState | null = null
-  try {
-    const raw = await ipc.invoke('app.getAppServerCutoverSwitch')
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      typeof (raw as { enabled?: unknown }).enabled === 'boolean'
-    ) {
-      cutover = raw as AppServerCutoverRoutingState
-    }
-  } catch {
-    return null
-  }
-
-  if (!cutover?.enabled) {
-    return null
-  }
+  // Main decides once per launch, so the answer holds for the life of this page.
+  const cutover = (await ipc.invoke('app.getAppServerCutoverSwitch').catch(() => null)) as {
+    enabled?: unknown
+  } | null
+  if (cutover?.enabled !== true) return null
 
   const client = new AppServerBridgeClient()
-  try {
-    await client.connect((nonce) => ipc.acquireBridgePort!(nonce))
-  } catch {
-    client.close('connect_failed')
-    return null
+  // Rust mode never falls back to the page's own stores: they are a different copy of the data.
+  // Until the app server answers, calls wait for the connection.
+  const connect = async (): Promise<void> => {
+    while (!client.isClosed) {
+      try {
+        return await client.connect((nonce) => ipc.acquireBridgePort!(nonce))
+      } catch (error) {
+        console.warn('[Lody] Rust engine is not reachable yet, trying again', error)
+      }
+    }
   }
+  void connect()
   const stopReissue = client.enablePortReissue(ipc.subscribeBridgePortReissue)
-
-  let currentState: AppServerCutoverRoutingState = cutover
-  client.onFenceUpdated(() => {
-    void ipc
-      .invoke('app.getAppServerCutoverSwitch')
-      .then((next) => {
-        if (next && typeof next === 'object') {
-          currentState = next as AppServerCutoverRoutingState
-        }
-      })
-      .catch(() => {})
-  })
 
   const docBridge = new AppServerDocBridgeAdapter({
     client,
-    isModeActive: () => currentState.enabled && client.isConnected
+    isModeActive: () => client.isConnected
   })
   const router = createAppServerIpcRouter({
+    client,
     docBridge,
-    fallbackIpc: ipc,
-    getCutoverState: () => currentState
+    fallbackIpc: ipc
   })
 
   const session: RendererAppServerSession = {

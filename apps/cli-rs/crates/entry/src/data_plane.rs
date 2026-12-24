@@ -1813,12 +1813,13 @@ async fn handle_client_line(
         && let Some(workspace_id) = msg.get("workspaceId").and_then(Value::as_str)
         && !workspace_id.is_empty()
     {
-        let force_presence_push = msg_type == "join"
-            && msg
-                .get("room")
-                .and_then(|r| r.get("scope"))
-                .and_then(Value::as_str)
-                == Some("meta");
+        let force_presence_push = msg_type == "subscribe"
+            || (msg_type == "join"
+                && msg
+                    .get("room")
+                    .and_then(|r| r.get("scope"))
+                    .and_then(Value::as_str)
+                    == Some("meta"));
         hub.ensure_workspace_registered(workspace_id).await;
         hub.register_presence_receiver(conn_id, workspace_id, tx, force_presence_push);
     }
@@ -2505,6 +2506,8 @@ async fn handle_client_line(
                 hub.detach(conn_id, workspace_id, peer_id);
             }
         }
+        // The window was registered above; it joins no room.
+        "subscribe" => {}
         "machine-monitor" => {
             if let (Some(workspace_id), Some(data_b64)) = (
                 msg.get("workspaceId").and_then(Value::as_str),

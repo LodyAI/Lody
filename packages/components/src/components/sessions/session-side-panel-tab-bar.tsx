@@ -241,7 +241,8 @@ const styles = stylex.create({
     minWidth: 0,
     alignItems: 'center',
     gap: space[1],
-    paddingInline: '8px',
+    paddingInlineStart: '4px',
+    paddingInlineEnd: '8px',
   },
   viewport: {
     minWidth: 0,
@@ -264,11 +265,13 @@ const styles = stylex.create({
   tabList: {
     position: 'relative',
     display: 'flex',
+    boxSizing: 'border-box',
     width: 'max-content',
     minWidth: '100%',
     height: '40px',
     alignItems: 'center',
     gap: space[1],
+    paddingInline: '4px',
   },
   tab: {
     position: 'relative',

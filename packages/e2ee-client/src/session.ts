@@ -2132,11 +2132,7 @@ export const openPersonalSession = Effect.fnUntraced(function* (
           )
         ),
       privateDirectory: () =>
-        run(
-          directory.pipe(
-            Effect.map(({ member, heads }) => ({ member, sessions: [...heads.keys()] }))
-          )
-        ),
+        run(directory.pipe(Effect.map(({ member, sessions }) => ({ member, sessions })))),
       privateSharing: (session: string) => run(bounded(privateAccess((k) => k.describe(session)))),
       setPrivateSharing: (session: string, expected: string, audience: readonly string[]) =>
         run(

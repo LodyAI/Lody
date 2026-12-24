@@ -524,6 +524,9 @@ export const NativeRoostRespondPermissionSchema = RoostSessionTarget.extend({
   outcome: BoundedRoostRecord,
   turnId: z.string().min(1).max(256).optional(),
 }).strict();
+export const NativeRoostApplyHistoryActionSchema = RoostSessionTarget.extend({
+  action: BoundedRoostRecord,
+}).strict();
 export const NativeRoostSyncSchema = RoostSessionTarget.extend({
   pullOnly: z.boolean().optional(),
   timeoutMs: z.number().int().positive().max(60_000).optional(),

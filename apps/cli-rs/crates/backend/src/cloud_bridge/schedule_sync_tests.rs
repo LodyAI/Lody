@@ -798,3 +798,58 @@ async fn chunked_push_partial_failure_preserves_version_watermark_until_all_chun
     h.root_cancel.cancel();
     srv_task.abort();
 }
+
+/// Fails its first push, like a workspace whose remote is not reachable yet.
+struct EngineRoomsFailingOnce(std::sync::atomic::AtomicBool);
+
+#[async_trait::async_trait]
+impl crate::EngineRoomSync for EngineRoomsFailingOnce {
+    async fn pull(&self, _: &WorkspaceId, _: &DataPlaneRoom) -> PortResult<()> {
+        Ok(())
+    }
+
+    async fn push(&self, _: &WorkspaceId, _: &DataPlaneRoom) -> PortResult<()> {
+        if self.0.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        Err(lody_ports::PortError::retryable(
+            "remote not reachable",
+            None,
+        ))
+    }
+
+    async fn watch(
+        &self,
+        _: &WorkspaceId,
+        _: &DataPlaneRoom,
+        _: &(dyn Fn() + Send + Sync),
+    ) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_room_pushed_through_the_engine_is_retried_until_it_succeeds_and_no_longer() {
+    let origin = "http://127.0.0.1:1".to_string();
+    let h = setup_coordinator(&origin);
+    h.coord
+        .roost
+        .set_engine_rooms(Some(Arc::new(EngineRoomsFailingOnce(Default::default()))));
+    let link = h
+        .coord
+        .get_or_create_workspace_link("ws_engine", synth_snap(1, &origin));
+    let meta_url = h.coord.meta_url_for_workspace(&origin, "ws_engine");
+    let entry =
+        h.coord
+            .register_room_entry("ws_engine", DataPlaneRoom::Meta, meta_url, true, false);
+    entry.dirty.store(true, Ordering::SeqCst);
+
+    let push = || {
+        h.coord
+            .push_room_delta_locked("ws_engine", &DataPlaneRoom::Meta, &entry, &link)
+    };
+    push().await.expect_err("first push fails");
+    assert!(entry.dirty.load(Ordering::SeqCst), "still has to be sent");
+    push().await.expect("second push succeeds");
+    assert!(!entry.dirty.load(Ordering::SeqCst), "nothing left to retry");
+}

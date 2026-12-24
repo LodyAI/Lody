@@ -329,6 +329,18 @@ export function SessionHistoryView({
     [closedConversations]
   );
   const headerSession = activeSession ?? resolvedParentSession;
+  // A newer cut may be unavailable after unsharing. Describe what is visible
+  // without inferring revocation from a failed sync or changing its retry state.
+  const showingRetainedHistory =
+    sessionId.startsWith('ps1_') &&
+    ready &&
+    !!history?.turnCount &&
+    !requiresMachine &&
+    !historyOpenFailed &&
+    historySync?.source === 'streams' &&
+    historySync.phase === 'retrying' &&
+    historySync.httpStatus === undefined &&
+    !historySync.newerVersionPending;
 
   const workspaceArchived = resolvedParentSession.isArchived === true;
   const allClosed =
@@ -566,7 +578,7 @@ export function SessionHistoryView({
         branch={nativeApp || Boolean(onBack) ? null : infoBarBranch}
         pr={infoBarPr}
         onOpenPr={latestPr?.url ? () => void openExternalUrl(latestPr.url) : undefined}
-        historySync={historySync}
+        historySync={showingRetainedHistory ? undefined : historySync}
         protectFromEdgeBackZone={nativeApp}
       />
       <footer
@@ -585,7 +597,12 @@ export function SessionHistoryView({
             <div {...stylex.props(styles.readonlyComposerBody)}>
               <Eye {...stylex.props(styles.readonlyComposerIcon)} aria-hidden="true" />
               <p role="status" {...stylex.props(styles.readonlyComposerText)}>
-                {t('sessions.access.readonlyComposer', 'This conversation is read-only')}
+                {showingRetainedHistory
+                  ? t(
+                      'sessions.access.retainedHistory',
+                      'This conversation is read-only. Only previously synced messages are shown.'
+                    )
+                  : t('sessions.access.readonlyComposer', 'This conversation is read-only')}
               </p>
             </div>
             {onReference ? (

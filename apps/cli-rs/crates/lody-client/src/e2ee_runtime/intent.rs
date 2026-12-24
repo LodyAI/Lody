@@ -130,6 +130,7 @@ impl<'a> LogoutFenceGuard<'a> {
     pub(super) fn enter(engine: &'a LoroE2eeRuntimeEngine) -> Self {
         engine.logout_in_progress.fetch_add(1, Ordering::SeqCst);
         engine.logout_gen.fetch_add(1, Ordering::SeqCst);
+        engine.private_rings.lock().clear();
         Self { engine }
     }
 

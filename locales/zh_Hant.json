@@ -7886,6 +7886,7 @@
   "sessions.access.opening": "正在開啟對話",
   "sessions.access.readFailed": "無法確認此對話是否已與你共享。請檢查網路連線後重試。",
   "sessions.access.readonly": "唯讀",
+  "sessions.access.retainedHistory": "此對話為唯讀，僅顯示已同步的訊息。",
   "sessions.access.readonlyComposer": "此對話為唯讀",
   "sessions.access.readonlyMachine": "唯讀 · 執行於 {{machine}}",
   "sessions.access.reference": "在新的工作階段中引用",

@@ -560,6 +560,7 @@ async fn connected_runtime_derives_per_workspace_credentials_syncs_envelopes_and
             e2ee_store,
             e2ee_verifier: None,
             at_rest_keys: None,
+            personal_keyring: None,
             profile: profile.clone(),
             bearer_token: Some("bearer-connected-multi".to_string()),
             clock: Arc::clone(&clock) as Arc<dyn ClockPort>,

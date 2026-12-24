@@ -21,6 +21,8 @@ export interface PrivateKeyPorts {
   directory?(
     after: string
   ): Effect.Effect<{ heads: { session: string; request: string }[]; next: string | null }, unknown>;
+  /** Discovery hints only. Each read still requires a verified grant. */
+  retainedSessions?(): Effect.Effect<string[], unknown>;
   localState?(session: string, next?: PrivateState): Effect.Effect<PrivateState | null, unknown>;
   policy?(session: string): Effect.Effect<PrivateState | null, unknown>;
   change?(session: string, policy: P.Policy): Effect.Effect<boolean, unknown>;
@@ -428,7 +430,12 @@ export function privateSessions(ports: PrivateKeyPorts) {
         cursor = page.next;
       }
     }
-    return { member: me.member, heads };
+    // Removing a reader stops future updates, but their previous history is
+    // still discoverable on this installation. Never invent a remote head.
+    const retained = ports.retainedSessions
+      ? yield* ports.retainedSessions().pipe(Effect.orElseSucceed(() => []))
+      : [];
+    return { member: me.member, heads, sessions: [...new Set([...heads.keys(), ...retained])] };
   });
   // Restore only targets selected locally. Directory entries are never authority
   // to send a branch to a machine.

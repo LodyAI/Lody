@@ -9,14 +9,6 @@ type RustEngineView = Awaited<
   ReturnType<NonNullable<ReturnType<typeof getIpcServices>>['app']['getAppServerCutoverSwitch']>
 >;
 
-/** One switch moves the whole engine, so it always turns on every cutover module. */
-const ALL_CUTOVER_MODULES = {
-  workspaceMeta: true,
-  roostSessions: true,
-  todayBridge: true,
-  e2eeRuntime: true,
-};
-
 /**
  * Desktop only: runs Lody on the Rust `lody-app-server`, with the local agent daemon
  * inside it. Main reports the setting available only on Nightly/Canary builds for
@@ -52,7 +44,7 @@ export function RustEngineSettingRow() {
       : t('settings.rustEngine.restartNote', 'Changes apply after Lody restarts.');
   const helper = `${t(
     'settings.rustEngine.helper',
-    'Runs the local agent and encrypted (E2EE) workspace keys on the experimental Rust engine, while the session list, chat content, and Today still use the current implementation. Plaintext cloud workspaces carry over automatically; local-only workspaces do not. Existing encrypted workspaces open after pairing this computer again or restoring from recovery.'
+    'Runs the local agent, sessions, chats, Today, sync, and encryption on the experimental Rust engine. It keeps its own copy of your data: cloud workspaces download again, local-only workspaces do not carry over, and encrypted workspaces open after pairing this computer again or restoring from recovery. Changes that have not been uploaded stay with the engine that made them.'
   )} ${status}`;
 
   return (
@@ -71,9 +63,7 @@ export function RustEngineSettingRow() {
         disabled={locked}
         aria-label={label}
         onCheckedChange={(enabled) => {
-          void getIpcServices()
-            ?.app.setAppServerCutoverEnabled({ enabled, modules: ALL_CUTOVER_MODULES })
-            .then(setView);
+          void getIpcServices()?.app.setAppServerCutoverEnabled(enabled).then(setView);
         }}
       />
     </CompactRow>
