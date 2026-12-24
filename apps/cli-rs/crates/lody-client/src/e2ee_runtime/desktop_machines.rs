@@ -126,7 +126,7 @@ impl SharedMachine {
             "needsResign": self.opened.as_ref().is_some_and(|opened| opened.signer_revoked),
             "removed": self.removed,
         });
-        if !self.owned && !(shared_with_team && self.can_use_shared) {
+        if !(self.owned || shared_with_team && self.can_use_shared) {
             view["deniedReason"] = json!("e2ee_machine_not_shared");
         }
         view
@@ -135,7 +135,7 @@ impl SharedMachine {
     fn to_desktop_sharing(&self) -> DesktopEncryptedMachineSharing {
         let policy = self.opened.as_ref().map(|opened| &opened.policy);
         let shared_with_team = policy.is_some_and(|p| p.shared_with_team);
-        let denied_reason = (!self.owned && !(shared_with_team && self.can_use_shared))
+        let denied_reason = (!(self.owned || shared_with_team && self.can_use_shared))
             .then(|| "e2ee_machine_not_shared".to_string());
         let sessions = policy
             .map(|p| {

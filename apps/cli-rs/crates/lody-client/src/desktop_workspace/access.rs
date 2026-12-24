@@ -568,9 +568,7 @@ impl DesktopWindow {
             return Some(entry.visibility.clone());
         }
 
-        let Some(port) = self.runtime.control_backend().workspace_visibility() else {
-            return None;
-        };
+        let port = self.runtime.control_backend().workspace_visibility()?;
         match port.fetch_workspace_visibility(workspace_id).await {
             Ok(facts) => {
                 let visibility =
