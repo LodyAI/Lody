@@ -93,7 +93,6 @@ struct TrackedSession {
     pending_since_ms: Option<u64>,
     last_publish_ms: Option<u64>,
     is_working: bool,
-    billable_turn_count: Option<usize>,
     steer_receipts: HashMap<String, SteerReceipt>,
     rpc_delivered_turns: HashSet<String>,
     uncertain_inputs: HashSet<String>,
@@ -187,7 +186,6 @@ impl TrackedSession {
             pending_since_ms: None,
             last_publish_ms: None,
             is_working: false,
-            billable_turn_count: None,
             steer_receipts: HashMap::new(),
             rpc_delivered_turns: HashSet::new(),
             uncertain_inputs: HashSet::new(),
@@ -917,7 +915,6 @@ impl WorkspaceSessionCoordinator {
         );
 
         st.is_working = output.is_working;
-        st.billable_turn_count = output.envelope.billable_turn_count;
         if st.history_anchor_id.is_none() {
             st.history_anchor_id = output.history_anchor_id.clone();
         }
@@ -1165,7 +1162,6 @@ impl WorkspaceSessionCoordinator {
             st.suppressed_turn_ids.clear();
             st.authoritative_primary_by_business_id.clear();
             st.roost_total_billable_user_turns = None;
-            st.billable_turn_count = None;
             st.last_known_user_mcp_server_ids = None;
             st.last_applied_roost_watermark = None;
             st.presence_entries.clear();
@@ -2868,20 +2864,6 @@ impl WorkspaceSessionCoordinator {
         if let Some(st) = store.sessions.get_mut(session_id) {
             st.uncertain_inputs.remove(input_id);
         }
-    }
-
-    pub(crate) fn billable_turn_count(&self, session_id: &SessionId) -> Option<usize> {
-        let remote = self.remote_configured.load(Ordering::Acquire);
-        self.store
-            .lock()
-            .sessions
-            .get(session_id)
-            .filter(|st| {
-                !st.e2ee_halted
-                    && (!remote || st.roost_sync_state.phase == "ready")
-                    && (st.synced || st.doc_value.is_some() || !st.roost_turns.is_empty())
-            })
-            .and_then(|st| st.billable_turn_count)
     }
 
     #[cfg(test)]

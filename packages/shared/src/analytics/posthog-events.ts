@@ -3,11 +3,7 @@ const nativePlatforms = new Set(['ios', 'android'] as const);
 
 export type TelemetryPlatform = 'web' | 'electron' | 'mobile' | 'cli';
 export type TelemetryNativePlatform = 'ios' | 'android';
-export type TelemetryPaywallKind =
-  | 'free_session_limit'
-  | 'free_turn_warning'
-  | 'free_turn_limit'
-  | 'checkout_pending';
+export type TelemetryPaywallKind = 'free_session_limit' | 'checkout_pending';
 export type TelemetryBillingEntrySource = 'paywall' | 'settings' | 'referral';
 
 export function isTelemetryPlatform(value: unknown): value is TelemetryPlatform {

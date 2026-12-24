@@ -39,7 +39,7 @@ use lody_core::{
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_projection::{
-    CheckTurnQuotaResult, EditSessionResult, QuotaReason, SendTurnResult,
+    CheckTurnQuotaResult, EditSessionResult, SendTurnResult,
 };
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
@@ -558,25 +558,7 @@ fn real_http_503_fails_closed_on_cold_roost_consumers_and_guest_reads_succeed_on
             "cold sendTurn(guide=true) under HTTP 503 must return NotSent, got {send_res:?}"
         );
 
-        // 3. Cold free-tier `checkTurnQuota` MUST fail closed with `Unavailable`, NOT fail-open with count 0!
-        let quota_err = runtime
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold free-tier checkTurnQuota under HTTP 503 must fail closed");
-        assert_eq!(quota_err.kind, PortErrorKind::Unavailable);
-
-        // 4. Cold `conversationMarkdown` MUST fail closed with `Unavailable`, NOT return empty markdown!
+        // 3. Cold `conversationMarkdown` MUST fail closed with `Unavailable`, NOT return empty markdown!
         let md_err = runtime
             .runtime_call(
                 Some(&ws),
@@ -614,18 +596,15 @@ fn real_http_503_fails_closed_on_cold_roost_consumers_and_guest_reads_succeed_on
         let drop_err = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
-            .expect_err("cold checkTurnQuota under network drop must fail closed");
+            .expect_err("cold conversationMarkdown under network drop must fail closed");
         assert_eq!(drop_err.kind, PortErrorKind::Unavailable);
 
         // 6. Recover HTTP 200, seed a Roost turn, and verify Guest (`read_only`) CAN read `conversationMarkdown`!
@@ -812,8 +791,9 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
             .await
             .expect("peer pushes 30th turn");
 
-        // Client Engine A calls `checkTurnQuota` a 2nd time on the STILL-UNOPENED cold session:
-        // strict pull MUST fetch turn #30 (defeating `cold_pulled`!) and reject at the 30-turn cap!
+        // Client Engine A calls `checkTurnQuota` a 2nd time on the 30-turn free session:
+        // free-tier sessions have no 30-turn cap, so both `checkTurnQuota` and `sendTurn` pass
+        // the quota check while `checkoutPending: true` is still blocked.
         let quota2_val = runtime
             .runtime_call(
                 Some(&ws),
@@ -832,16 +812,30 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
         let quota2: CheckTurnQuotaResult =
             serde_json::from_value(quota2_val).expect("decode quota2");
         assert!(
-            matches!(
-                quota2,
-                CheckTurnQuotaResult::NotSent {
-                    reason: QuotaReason::FreeSessionTurnLimitReached
-                }
-            ),
-            "2nd cold checkTurnQuota must pull peer's 30th turn and hit 30-turn limit, got {quota2:?}"
+            matches!(quota2, CheckTurnQuotaResult::Allowed),
+            "at 30 turns free-tier quota must allow, got {quota2:?}"
         );
 
-        // `sendTurn` with free-tier entitlement must also be blocked at 30 turns.
+        let md_after_peer = runtime
+            .runtime_call(
+                Some(&ws),
+                "conversationMarkdown",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "incompleteNotice": ""
+                }),
+            )
+            .await
+            .expect("2nd cold conversationMarkdown pulls peer's 30th turn");
+        assert!(
+            md_after_peer["markdown"]
+                .as_str()
+                .is_some_and(|s| s.contains("turn 30 from peer")),
+            "strict cold pull must fetch peer's 30th turn, got {md_after_peer}"
+        );
+
+        // `sendTurn` with free-tier entitlement at 30 turns must NOT be rejected by a 30-turn cap.
         let send_val = runtime
             .runtime_call(
                 Some(&ws),
@@ -849,8 +843,8 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid.0,
-                    "id": "u-31-blocked",
-                    "text": "31st turn should be blocked",
+                    "id": "u-31-allowed",
+                    "text": "31st turn should be allowed on free plan",
                     "billingEntitlement": {
                         "effectivePlanTier": "free",
                         "checkoutPending": false
@@ -858,11 +852,36 @@ fn real_http_two_engine_post_first_pull_remote_append_defeats_cold_pulled_cache(
                 }),
             )
             .await
-            .expect("sendTurn returns NotSent");
+            .expect("sendTurn at 30 turns");
         let send_res: SendTurnResult = serde_json::from_value(send_val).expect("decode send");
         assert!(
-            matches!(send_res, SendTurnResult::NotSent { ref reason, .. } if reason == "free_session_turn_limit_reached"),
-            "sendTurn must enforce pulled 30-turn cap, got {send_res:?}"
+            !matches!(send_res, SendTurnResult::NotSent { ref reason, .. } if reason == "free_session_turn_limit_reached"),
+            "sendTurn must not enforce removed 30-turn cap, got {send_res:?}"
+        );
+
+        // `checkoutPending: true` MUST still block `sendTurn` with `workspace_payment_required`.
+        let pending_val = runtime
+            .runtime_call(
+                Some(&ws),
+                "sendTurn",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid.0,
+                    "id": "u-32-checkout-pending",
+                    "text": "blocked by checkout pending",
+                    "billingEntitlement": {
+                        "effectivePlanTier": "free",
+                        "checkoutPending": true
+                    }
+                }),
+            )
+            .await
+            .expect("sendTurn with checkoutPending returns NotSent");
+        let pending_res: SendTurnResult =
+            serde_json::from_value(pending_val).expect("decode pending send");
+        assert!(
+            matches!(pending_res, SendTurnResult::NotSent { ref reason, .. } if reason == "workspace_payment_required"),
+            "checkoutPending must still reject sendTurn, got {pending_res:?}"
         );
 
         drop(runtime.stop().await);
@@ -1635,43 +1654,6 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
             .expect_err("cold non-Roost Loro editSession under HTTP 403 must fail closed");
         assert_eq!(edit_loro_err.kind, PortErrorKind::Forbidden);
 
-        // 4a. Roost `checkTurnQuota` MUST fail closed with `Forbidden` (NOT `Unavailable` or `Allowed`).
-        let quota_roost_err = runtime
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_roost.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("Roost checkTurnQuota under HTTP 403 must fail closed with Forbidden");
-        assert_eq!(quota_roost_err.kind, PortErrorKind::Forbidden);
-
-        // 4b. Cold non-Roost Loro `checkTurnQuota` MUST fail closed with `Forbidden`
-        //     (NOT swallow into `Ok(Allowed)` via `Err(_) => None`!).
-        let quota_loro_err = runtime
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_loro.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold non-Roost Loro checkTurnQuota under HTTP 403 must fail closed with Forbidden");
-        assert_eq!(quota_loro_err.kind, PortErrorKind::Forbidden);
-
         // 5. `retryPendingInput` MUST fail closed with `Forbidden` (NOT fall through to local SQLite
         //    and return `Settled` for the cached `u-edit-403` turn!).
         let retry_err = runtime
@@ -1718,14 +1700,11 @@ fn real_http_403_fails_closed_with_forbidden_across_roost_and_loro_consumers() {
         let guest_503_err = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_roost.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
@@ -2330,8 +2309,9 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
             .expect("peer A push all rooms to SimStreamsCloud");
 
         // --- P1-3(a): Cold Client B (ZERO local `:meta` seeding, NO prior `set_active`) ---
-        // Both `checkTurnQuota` and `inspectProposal` MUST pull `:meta` strictly on miss,
-        // detect `historyBackend == "roost"`, and pull `{ws}:sh:{sid}`!
+        // Free-tier `checkTurnQuota` allows immediately without a 30-turn cap, while
+        // `inspectProposal` MUST pull `:meta` strictly on miss, detect `historyBackend == "roost"`,
+        // and pull `{ws}:sh:{sid}`!
         let quota_b_val = rt_b
             .runtime_call(
                 Some(&ws),
@@ -2350,14 +2330,8 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
         let quota_b: CheckTurnQuotaResult =
             serde_json::from_value(quota_b_val).expect("decode quota_b");
         assert!(
-            matches!(
-                quota_b,
-                CheckTurnQuotaResult::NotSent {
-                    reason: QuotaReason::FreeSessionTurnLimitReached,
-                    ..
-                }
-            ),
-            "cold client B must pull :meta on miss, detect Roost, and hit free-tier limit: {quota_b:?}"
+            matches!(quota_b, CheckTurnQuotaResult::Allowed),
+            "free-tier checkTurnQuota has no 30-turn limit: {quota_b:?}"
         );
 
         let inspect_b = rt_b
@@ -2381,26 +2355,10 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
         assert_eq!(inspect_b["currentTitle"], json!("Daily Standup"));
 
         // --- P1-3(b): Cold Client C under `%3Ameta` HTTP 503 then HTTP 403 ---
-        // Both `checkTurnQuota` and `inspectProposal` MUST fail closed (NOT NotFound -> Loro)!
+        // `inspectProposal` MUST fail closed (NOT NotFound -> Loro)!
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Retryable))
             .await;
-        let q503 = rt_c
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold client C checkTurnQuota must fail closed on :meta 503");
-        assert_eq!(q503.kind, PortErrorKind::Unavailable);
         let i503 = rt_c
             .runtime_call(
                 Some(&ws),
@@ -2419,22 +2377,6 @@ fn p1_3_cold_meta_check_turn_quota_inspect_proposal_and_p1_6_cold_catalog_sync()
         cloud
             .set_sticky_fault(SimOp::Any, "%3Ameta", Some(SimFault::Forbidden))
             .await;
-        let q403 = rt_c
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
-                }),
-            )
-            .await
-            .expect_err("cold client C checkTurnQuota must fail closed on :meta 403");
-        assert_eq!(q403.kind, PortErrorKind::Forbidden);
         let i403 = rt_c
             .runtime_call(
                 Some(&ws),
