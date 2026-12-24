@@ -426,20 +426,21 @@ impl MobileLodyClient {
         &self,
         attachment_token: Option<String>,
     ) -> Result<TodayAssetCache, MobileClientError> {
-        let origin = self
+        let base = self
             .production_plan
-            .as_ref()
-            .map(|plan| plan.profile.server_origin.trim_end_matches('/').to_string());
-        let transport = match (origin, self.host_bridge_adapter()?) {
-            (Some(base), Some(host)) => Some(Arc::new(MobileTodayAssetHttp {
+            .profile
+            .server_origin
+            .trim_end_matches('/')
+            .to_string();
+        let transport = self.host_bridge_adapter()?.map(|host| {
+            Arc::new(MobileTodayAssetHttp {
                 http: reqwest::Client::new(),
                 base,
                 server_id: self.server_id.clone(),
                 host,
                 attachment_token,
-            }) as Arc<dyn TodayAssetTransport>),
-            _ => None,
-        };
+            }) as Arc<dyn TodayAssetTransport>
+        });
         Ok(TodayAssetCache::new(self.base_data_dir.clone(), transport))
     }
 }
