@@ -536,11 +536,7 @@ export function createAppServerIpcRouter(options: {
       if (terminalOrFiles) return await terminalOrFiles
 
       const cutover = options.getCutoverState()
-      if (
-        !cutover.enabled ||
-        !cutover.modules.e2eeRuntime ||
-        !isBridgedE2eeChannel(channel)
-      ) {
+      if (!cutover.enabled || !cutover.modules.e2eeRuntime || !isBridgedE2eeChannel(channel)) {
         return await options.fallbackIpc.invoke(channel, ...args)
       }
       await workspace.whenConnected()

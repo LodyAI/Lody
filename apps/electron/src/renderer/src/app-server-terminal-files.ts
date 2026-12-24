@@ -1,4 +1,4 @@
-import type { AppServerBridgeClient } from './app-server-bridge-client'
+import { BridgePortClosedError, type AppServerBridgeClient } from './app-server-bridge-client'
 
 const METHOD_TERMINAL_LIST = 'terminal/list'
 const METHOD_TERMINAL_OPEN = 'terminal/open'
@@ -33,6 +33,8 @@ const TERMINAL_SEND_TO_METHOD: Readonly<Record<string, string>> = {
   'terminal.close': METHOD_TERMINAL_CLOSE,
   'terminal.closeSession': METHOD_TERMINAL_CLOSE_SESSION
 }
+
+type TerminalSize = { cols: number; rows: number }
 
 type LocalProjectControlReply =
   | { readonly ok: true; readonly type: string; readonly result: unknown }
@@ -72,32 +74,73 @@ export interface AppServerTerminalAndFilesBridge {
   handleSend(channel: string, payload: unknown): boolean
 }
 
+/**
+ * Terminals, project file reads and the local agent's data channel over this window's own
+ * connection. A new connection starts empty, so what the page had attached is attached again.
+ */
 export function createAppServerTerminalAndFilesBridge(options: {
-  readonly client: AppServerBridgeClient
-  readonly isActive: () => boolean
+  readonly client: Pick<AppServerBridgeClient, 'request' | 'notify' | 'onReady' | 'onNotification'>
+  readonly whenConnected: () => Promise<void>
 }): AppServerTerminalAndFilesBridge {
-  const sendProjectRead = (request: Record<string, unknown>): Promise<LocalProjectControlReply> =>
-    options.client.request<LocalProjectControlReply>(METHOD_LOCAL_PROJECT_READ, { request })
+  const { client } = options
+  const terminals = new Map<string, TerminalSize>()
+  const terminalListeners = new Set<(payload: unknown) => void>()
+  let wantsLocalData = false
+
+  const request = async <T = unknown>(
+    method: string,
+    params: unknown,
+    timeoutMs?: number
+  ): Promise<T> => {
+    await options.whenConnected()
+    return await client.request<T>(method, params, timeoutMs)
+  }
+
+  const notify = (method: string, params: unknown): void => {
+    try {
+      client.notify(method, params)
+    } catch (error) {
+      if (!(error instanceof BridgePortClosedError)) throw error
+    }
+  }
+
+  const sendProjectRead = (payload: Record<string, unknown>): Promise<LocalProjectControlReply> =>
+    request(METHOD_LOCAL_PROJECT_READ, { request: payload }, PROJECT_READ_TIMEOUT_MS)
+
+  client.onReady(() => {
+    if (wantsLocalData) notify(METHOD_LORO_SUBSCRIBE, {})
+    for (const [terminalId, size] of terminals) {
+      // The agent replays the whole screen on attach, so clear what is there first.
+      for (const listener of [...terminalListeners]) {
+        listener({ type: 'data', terminalId, data: '\u001bc', replay: true })
+      }
+      notify(METHOD_TERMINAL_ATTACH, { terminalId, ...size })
+    }
+  })
+  client.onNotification(({ method, params }) => {
+    if (method !== METHOD_TERMINAL_EVENT) return
+    const event = params as { type?: string; terminalId?: string }
+    if (event.type === 'exit' && event.terminalId) terminals.delete(event.terminalId)
+    for (const listener of [...terminalListeners]) listener(params)
+  })
 
   return {
     handleInvoke(channel: string, args: readonly unknown[]): Promise<unknown> | undefined {
-      if (!options.isActive()) return undefined
-
       if (channel === 'terminal.list') {
         const sessionId = args[0]
         if (typeof sessionId !== 'string' || !sessionId.trim()) {
           return Promise.reject(new Error('invalid_session_id'))
         }
-        return options.client.request(METHOD_TERMINAL_LIST, { sessionId })
+        return request(METHOD_TERMINAL_LIST, { sessionId })
       }
 
       if (channel === 'terminal.open') {
         const payload = args[0]
-        return options.client.request(METHOD_TERMINAL_OPEN, payload)
+        return request(METHOD_TERMINAL_OPEN, payload)
       }
 
       if (channel === 'loro.isConnected') {
-        return options.client.request(METHOD_LORO_IS_CONNECTED, {})
+        return request(METHOD_LORO_IS_CONNECTED, {})
       }
 
       if (channel === 'localProjects.control') {
@@ -244,23 +287,19 @@ export function createAppServerTerminalAndFilesBridge(options: {
     },
 
     handleOn(channel: string, listener: (payload: unknown) => void): (() => void) | undefined {
-      if (!options.isActive()) return undefined
       if (channel === 'terminal.event') {
-        return options.client.onNotification((event) => {
-          if (event.method === METHOD_TERMINAL_EVENT) {
-            listener(event.params)
-          }
-        })
+        terminalListeners.add(listener)
+        return () => void terminalListeners.delete(listener)
       }
       if (channel === 'loro.event') {
-        return options.client.onNotification((event) => {
+        return client.onNotification((event) => {
           if (event.method === METHOD_LORO_EVENT) {
             listener(event.params)
           }
         })
       }
       if (channel === 'loro.status') {
-        return options.client.onNotification((event) => {
+        return client.onNotification((event) => {
           if (event.method === METHOD_LORO_STATUS) {
             listener(event.params)
           }
@@ -270,18 +309,24 @@ export function createAppServerTerminalAndFilesBridge(options: {
     },
 
     handleSend(channel: string, payload: unknown): boolean {
-      if (!options.isActive()) return false
       if (channel === 'loro.subscribe') {
-        options.client.notify(METHOD_LORO_SUBSCRIBE, {})
+        wantsLocalData = true
+        notify(METHOD_LORO_SUBSCRIBE, {})
         return true
       }
       if (channel === 'loro.send') {
-        options.client.notify(METHOD_LORO_SEND, payload)
+        notify(METHOD_LORO_SEND, payload)
         return true
       }
       const method = TERMINAL_SEND_TO_METHOD[channel]
       if (!method) return false
-      options.client.notify(method, payload)
+      const { terminalId, cols, rows } = payload as { terminalId: string } & TerminalSize
+      if (method === METHOD_TERMINAL_ATTACH) terminals.set(terminalId, { cols, rows })
+      if (method === METHOD_TERMINAL_RESIZE && terminals.has(terminalId)) {
+        terminals.set(terminalId, { cols, rows })
+      }
+      if (method === METHOD_TERMINAL_CLOSE) terminals.delete(terminalId)
+      notify(method, payload)
       return true
     }
   }

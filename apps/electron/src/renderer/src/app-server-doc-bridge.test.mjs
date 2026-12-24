@@ -49,6 +49,9 @@ function createMockRendererPortPair() {
   return { port1, port2, transferLists }
 }
 
+const announceReady = (port) =>
+  port.postMessage({ type: 'ready', connectionEpoch: 1, accountEpoch: 0, workspaceEpoch: 0 })
+
 void test('initRendererAppServerBridge stays idle when cutover switch is disabled', async () => {
   let acquireCalled = false
   const session = await initRendererAppServerBridge({
@@ -81,6 +84,7 @@ void test('e2eeRuntime cutover routes desktop E2EE lifecycle, iroh unavailable, 
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
 
   const rustCommands = []
   const fallbackCalls = []
@@ -421,6 +425,7 @@ void test('e2ee.resetIdentity attaches expectedAccountId from auth.getLoginState
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
 
   const seenCommands = []
   port2.on('message', (ev) => {
@@ -475,6 +480,7 @@ void test('E2EE-PR 2: renderer router routes content crypto, signed RPC, and loc
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
 
   const seenCommands = []
   const fallbackInvocations = []
@@ -792,6 +798,7 @@ void test('e2eeRuntime routes account pairing and device management channels to 
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
 
   const seenCommands = []
   const fallbackInvocations = []
@@ -1124,6 +1131,7 @@ void test('e2eeRuntime routes member management channels to lody-app-server with
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
   const seen = []
   const fallbackInvocations = []
   let joinError = null
@@ -1246,6 +1254,7 @@ void test('e2eeRuntime routes machine sharing and remote pairing to lody-app-ser
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
   const seen = []
   const fallbackInvocations = []
   port2.on('message', ({ data }) => {
@@ -1338,6 +1347,7 @@ void test('E2EE recovery: renderer router routes all 19 recovery channels throug
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
 
   const seenCommands = []
   const fallbackInvocations = []
@@ -1545,6 +1555,7 @@ void test('human-paced recovery actions survive past 30s renderer timeout while 
   const { port1, port2 } = createMockRendererPortPair()
   const client = new AppServerBridgeClient()
   client.attachPort(port1)
+  announceReady(port2)
 
   const pending = new Map()
   port2.on('message', ({ data: msg }) => {
@@ -1580,7 +1591,7 @@ void test('human-paced recovery actions survive past 30s renderer timeout while 
     const statusPromise = router.invoke('e2ee.status', 'ws-1')
     const passkeyAvailPromise = router.invoke('e2ee.recoveryPasskeyAvailable')
 
-    await Promise.resolve()
+    await new Promise((resolve) => setImmediate(resolve))
     assert.ok(pending.has('desktop_create_recovery_vault'))
     assert.ok(pending.has('desktop_restore_from_recovery_file'))
     assert.ok(pending.has('desktop_add_recovery_passkey'))

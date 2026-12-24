@@ -2110,14 +2110,13 @@ void test('terminal and read-only project files bypass Main over per-window Mess
   )
   await Promise.all([ready1, ready2])
 
-  let rustModeEnabled = true
   const bridge1 = createAppServerTerminalAndFilesBridge({
     client: client1,
-    isActive: () => rustModeEnabled && client1.isConnected
+    whenConnected: async () => {}
   })
   const bridge2 = createAppServerTerminalAndFilesBridge({
     client: client2,
-    isActive: () => rustModeEnabled && client2.isConnected
+    whenConnected: async () => {}
   })
 
   const events1 = []
@@ -2243,16 +2242,6 @@ void test('terminal and read-only project files bypass Main over per-window Mess
     terminalId: 'term-2',
     data: 'echo:still-alive\n'
   })
-
-  // With Rust mode OFF, every terminal and local project call falls back to Main IPC.
-  rustModeEnabled = false
-  assert.equal(bridge2.handleInvoke('terminal.list', ['sess-2']), undefined)
-  assert.equal(bridge2.handleInvoke('localProjects.listDir', ['ws-1', 'proj-1', '']), undefined)
-  assert.equal(
-    bridge2.handleOn('terminal.event', () => {}),
-    undefined
-  )
-  assert.equal(bridge2.handleSend('terminal.input', { terminalId: 'term-2', data: 'x' }), false)
 })
 
 void test('per-window Loro data plane authenticates over MessagePort, isolates windows, closes on reload, honors enable/wake, redials after daemon restart, and falls back when Rust mode is off', async (t) => {
@@ -2378,14 +2367,13 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
   )
   await Promise.all([ready1, ready2])
 
-  let rustModeEnabled = true
   const bridge1 = createAppServerTerminalAndFilesBridge({
     client: client1,
-    isActive: () => rustModeEnabled && client1.isConnected
+    whenConnected: async () => {}
   })
   const bridge2 = createAppServerTerminalAndFilesBridge({
     client: client2,
-    isActive: () => rustModeEnabled && client2.isConnected
+    whenConnected: async () => {}
   })
 
   const status1 = []
@@ -2462,18 +2450,4 @@ void test('per-window Loro data plane authenticates over MessagePort, isolates w
   parentPort.deliver({ type: 'bridge:data-plane-control', wake: true })
   await waitUntil(() => status2.at(-1) === true && dpServer2.sockets.size === 1)
   assert.equal(await bridge2.handleInvoke('loro.isConnected', []), true)
-
-  // With Rust mode OFF, loro.* falls back to Main IPC.
-  rustModeEnabled = false
-  assert.equal(bridge2.handleInvoke('loro.isConnected', []), undefined)
-  assert.equal(
-    bridge2.handleOn('loro.event', () => {}),
-    undefined
-  )
-  assert.equal(
-    bridge2.handleOn('loro.status', () => {}),
-    undefined
-  )
-  assert.equal(bridge2.handleSend('loro.subscribe', null), false)
-  assert.equal(bridge2.handleSend('loro.send', { type: 'ping' }), false)
 })
