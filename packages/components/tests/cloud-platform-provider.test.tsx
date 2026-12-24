@@ -173,6 +173,7 @@ function refetch(workspaceName: string) {
     organizations: [{ id: 'workspace-a', name: 'A', slug: 'a' }],
     activeOrganization: { id: 'workspace-a' },
     role: 'owner',
+    organizationsError: null,
     error: null,
     activateOrganization: async () => {},
     refetchActiveOrganization: async () => {},
@@ -491,6 +492,33 @@ describe('CloudPlatformProvider', () => {
     expect(seen.at(-1)!.identity.session.get()).toMatchObject({ status: 'authenticated' });
     expect(seen.at(-1)!.workspaces.state.get()).toEqual({ status: 'loading' });
     expect(postHogPrivacy.isAllowed()).toBe(false);
+  });
+
+  it('publishes workspacesStore error only from organizationsError, not active-org or mutation errors', async () => {
+    refetch('A');
+    fixture.organization = {
+      ...fixture.organization,
+      organizationsError: null,
+      error: new Error('Failed to switch organization'),
+    };
+    await render();
+    expect(seen.at(-1)!.workspaces.state.get()).toEqual({
+      status: 'ready',
+      workspaces: [{ id: 'workspace-a', name: 'A', slug: 'a', role: 'owner' }],
+      activeWorkspaceId: 'workspace-a',
+    });
+
+    fixture.organization = {
+      ...fixture.organization,
+      organizations: undefined,
+      organizationsError: new Error('Failed to load organizations'),
+      error: new Error('Failed to load organizations'),
+    };
+    await render();
+    expect(seen.at(-1)!.workspaces.state.get()).toEqual({
+      status: 'error',
+      message: 'Failed to load organizations',
+    });
   });
 
   it.each(['owner', 'admin'])(
