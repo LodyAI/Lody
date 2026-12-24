@@ -1,6 +1,7 @@
 import { preloadArticle } from '@site/components/article-content';
 import { articleBreadcrumbs } from '@site/lib/json-ld';
 import { brandTitle, pageHead, type SiteHead } from '@site/lib/metadata';
+import { absolutePageUrl, SITE_URL } from '@site/lib/site-url.mjs';
 import { lazyRouteComponent } from '@tanstack/react-router';
 import {
   buildLocaleAlternates,
@@ -24,6 +25,30 @@ const docsLabels: Record<SiteLocale, string> = {
 
 export function docsHead(locale: SiteLocale, data: DocsRouteData): SiteHead {
   const enPath = switchSiteLocalePath(data.path, 'en');
+  const docsIndexPath = localizeSitePath('/docs', locale);
+  const pageUrl = absolutePageUrl(data.path);
+  const breadcrumbs = data.slug?.length
+    ? articleBreadcrumbs(docsLabels[locale], docsIndexPath, data.title, data.path)
+    : articleBreadcrumbs('Lody', localizeSitePath('/', locale), docsLabels[locale], docsIndexPath);
+  const techArticle = {
+    '@context': 'https://schema.org',
+    '@type': 'TechArticle',
+    headline: data.title,
+    ...(data.description ? { description: data.description } : {}),
+    url: pageUrl,
+    mainEntityOfPage: pageUrl,
+    inLanguage: localeCode(locale),
+    author: {
+      '@type': 'Organization',
+      name: 'Lody',
+      url: SITE_URL,
+    },
+    publisher: {
+      '@type': 'Organization',
+      name: 'Lody',
+      url: SITE_URL,
+    },
+  };
 
   return pageHead({
     title: brandTitle(data.searchTitle ?? data.title),
@@ -31,19 +56,7 @@ export function docsHead(locale: SiteLocale, data: DocsRouteData): SiteHead {
     path: data.path,
     locale: localeCode(locale),
     alternates: buildLocaleAlternates(enPath),
-    jsonLd: [
-      ...(data.slug?.length
-        ? [
-            articleBreadcrumbs(
-              docsLabels[locale],
-              localizeSitePath('/docs', locale),
-              data.title,
-              data.path
-            ),
-          ]
-        : []),
-      ...(data.faqJsonLd ? [data.faqJsonLd] : []),
-    ],
+    jsonLd: [breadcrumbs, techArticle, ...(data.faqJsonLd ? [data.faqJsonLd] : [])],
   });
 }
 
