@@ -21,9 +21,9 @@ use crate::error::map_client_err;
 use crate::rooms::{DEFAULT_REMOTE_ID, json_from_wire_value, session_doc_id, session_roost_id};
 use crate::roost_index_client::{
     ensure_client_roost_index_caught_up, load_suppressed_turn_ids,
-    read_perm_turn_ids_for_assistants, read_state_turn_ids_for_primaries,
     resolve_authoritative_primary_turn_ids,
 };
+use crate::roost_turns::{RoostPrimary, linked_turn_ids};
 
 /// Upper bound on raw `RoostQuery::Headers` pages fetched per visible page request so
 /// streams dominated by auxiliary turns cannot loop unboundedly.
@@ -731,8 +731,7 @@ pub(crate) async fn read_visible_roost_page(
     let mut visible_business_ids: HashSet<String> = seed_business_ids.clone();
     let mut authoritative_by_biz: HashMap<String, String> = HashMap::new();
     let mut eliminated_biz: HashSet<String> = HashSet::new();
-    let mut kept_primary_turn_ids: Vec<String> = Vec::new();
-    let mut kept_assistant_biz_ids: Vec<String> = Vec::new();
+    let mut kept_primaries: Vec<RoostPrimary> = Vec::new();
     let mut suppressed_turn_ids: HashSet<String> = HashSet::new();
     let mut index_ready = false;
     let mut resolve_opts = RoostProjectionOptions {
@@ -912,10 +911,10 @@ pub(crate) async fn read_visible_roost_page(
                         .or_else(|| turn.content.get("role"))
                         .and_then(Value::as_str)
                         == Some("assistant");
-                    kept_primary_turn_ids.push(tid.clone());
-                    if is_assistant && let Some(ref biz) = business_id {
-                        kept_assistant_biz_ids.push(biz.clone());
-                    }
+                    kept_primaries.push(
+                        RoostPrimary::new(tid.clone(), business_id.clone())
+                            .with_permissions(is_assistant),
+                    );
                     collected.push(turn);
                     let newly_counted = match business_id {
                         Some(biz) => visible_business_ids.insert(biz),
@@ -953,49 +952,18 @@ pub(crate) async fn read_visible_roost_page(
     // Hydrate cross-page `state:*` (`lody_mc_st_v1`) and `permission_response` (`lody_mc_perm_v1`)
     // turns referenced by kept primaries so state patches and permission decisions written on
     // newer/older pages are never lost across page boundaries (`REQ-E2EE-22`).
-    if index_ready && (!kept_primary_turn_ids.is_empty() || !kept_assistant_biz_ids.is_empty()) {
-        let mut missing_aux: Vec<String> = Vec::new();
-        let mut missing_aux_seen: HashSet<String> = HashSet::new();
-
-        if !kept_primary_turn_ids.is_empty() {
-            let state_map =
-                read_state_turn_ids_for_primaries(&roost, &kept_primary_turn_ids).await?;
-            for state_ids in state_map.into_values() {
-                for st_id in state_ids {
-                    let lower = st_id.to_ascii_lowercase();
-                    if !seen_turn_ids.contains(&lower)
-                        && !suppressed_turn_ids.contains(&lower)
-                        && missing_aux_seen.insert(lower.clone())
-                    {
-                        missing_aux.push(lower);
-                    }
-                }
-            }
-        }
-        if !kept_assistant_biz_ids.is_empty() {
-            let perm_map =
-                read_perm_turn_ids_for_assistants(&roost, &kept_assistant_biz_ids).await?;
-            for perm_ids in perm_map.into_values() {
-                for pm_id in perm_ids {
-                    let lower = pm_id.to_ascii_lowercase();
-                    if !seen_turn_ids.contains(&lower)
-                        && !suppressed_turn_ids.contains(&lower)
-                        && missing_aux_seen.insert(lower.clone())
-                    {
-                        missing_aux.push(lower);
-                    }
-                }
-            }
-        }
-        if !missing_aux.is_empty() {
-            let hydrated =
-                fetch_roost_turns_batch(&roost, missing_aux, ReadMode::LocalOnly).await?;
-            for (tid, turn) in hydrated {
-                if seen_turn_ids.insert(tid) {
-                    collected.push(turn);
-                }
-            }
-        }
+    if index_ready {
+        let missing: Vec<String> = linked_turn_ids(&roost, &kept_primaries, &suppressed_turn_ids)
+            .await?
+            .into_iter()
+            .flat_map(|linked| linked.visible)
+            .filter(|tid| !seen_turn_ids.contains(tid))
+            .collect();
+        collected.extend(
+            fetch_roost_turns_batch(&roost, missing, ReadMode::LocalOnly)
+                .await?
+                .into_values(),
+        );
     }
 
     // Order strictly by Roost 16-byte TurnId chronological order (ascending lowercase hex)
