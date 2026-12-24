@@ -1,5 +1,8 @@
+import fs from 'node:fs'
+import http from 'node:http'
 import net from 'node:net'
 import { randomUUID } from 'node:crypto'
+import { StringDecoder } from 'node:string_decoder'
 import { nodeProcessLive } from '@lody/shared/node/process'
 import {
   APP_PROTOCOL_VERSION,
@@ -86,6 +89,8 @@ export type MainToBridgeMessage =
       endpoint: string
       uiToken: string
       clientInstanceId?: string
+      daemonRunFilePath?: string
+      fallbackTerminalSocketPath?: string
       accountEpoch: number
       workspaceEpoch: number
     }
@@ -225,6 +230,32 @@ export class PortBackpressureController {
   }
 }
 
+export const METHOD_TERMINAL_LIST = 'terminal/list' as const
+export const METHOD_TERMINAL_OPEN = 'terminal/open' as const
+export const METHOD_TERMINAL_ATTACH = 'terminal/attach' as const
+export const METHOD_TERMINAL_INPUT = 'terminal/input' as const
+export const METHOD_TERMINAL_RESIZE = 'terminal/resize' as const
+export const METHOD_TERMINAL_CLOSE = 'terminal/close' as const
+export const METHOD_TERMINAL_CLOSE_SESSION = 'terminal/close-session' as const
+export const METHOD_TERMINAL_EVENT = 'terminal/event' as const
+export const METHOD_LOCAL_PROJECT_READ = 'local-project/read' as const
+
+export const ALLOWED_READ_ONLY_PROJECT_CONTROL_TYPES = new Set<string>([
+  'local-project/git-state',
+  'local-project/list-branches',
+  'local-project/list-files',
+  'local-project/list-dir',
+  'local-project/read-file',
+  'local-project/search-files',
+  'worktree/list-files',
+  'worktree/read-file'
+])
+
+const TERMINAL_REQUEST_TIMEOUT_MS = 10_000
+const LOCAL_PROJECT_READ_TIMEOUT_MS = 30_000
+const LOCAL_PROJECT_LIST_TIMEOUT_MS = 60_000
+const LOCAL_IPC_MAX_BODY_BYTES = 16 * 1024 * 1024
+
 const ALLOWED_UI_METHODS = new Set<string>([
   METHOD_CLIENT_EXECUTE,
   METHOD_CLIENT_SUBSCRIBE_EVENTS,
@@ -232,7 +263,15 @@ const ALLOWED_UI_METHODS = new Set<string>([
   METHOD_DOC_BRIDGE_OPEN,
   METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE,
   METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES,
-  METHOD_DOC_BRIDGE_CLOSE
+  METHOD_DOC_BRIDGE_CLOSE,
+  METHOD_TERMINAL_LIST,
+  METHOD_TERMINAL_OPEN,
+  METHOD_TERMINAL_ATTACH,
+  METHOD_TERMINAL_INPUT,
+  METHOD_TERMINAL_RESIZE,
+  METHOD_TERMINAL_CLOSE,
+  METHOD_TERMINAL_CLOSE_SESSION,
+  METHOD_LOCAL_PROJECT_READ
 ])
 
 const FORBIDDEN_E2EE_ACTIONS = [
@@ -380,6 +419,69 @@ export function authorizeUiClientRpc(
     if (typeof params.workspaceId === 'string') {
       workspaceId = params.workspaceId
     }
+  } else if (normalized === METHOD_LOCAL_PROJECT_READ) {
+    if (!isPlainObject(params) || !isPlainObject(params.request)) {
+      return { ok: false, message: 'local-project/read requires a request object' }
+    }
+    const reqType = params.request.type
+    if (typeof reqType !== 'string' || !ALLOWED_READ_ONLY_PROJECT_CONTROL_TYPES.has(reqType)) {
+      return {
+        ok: false,
+        message: `UiClient is forbidden from local-project control action '${String(reqType)}'`
+      }
+    }
+    if (typeof params.request.workspaceId === 'string') {
+      workspaceId = params.request.workspaceId
+    }
+  } else if (normalized === METHOD_TERMINAL_LIST || normalized === METHOD_TERMINAL_CLOSE_SESSION) {
+    if (
+      !isPlainObject(params) ||
+      typeof params.sessionId !== 'string' ||
+      params.sessionId.trim().length === 0
+    ) {
+      return { ok: false, message: `${normalized} requires a non-empty sessionId` }
+    }
+  } else if (normalized === METHOD_TERMINAL_OPEN) {
+    if (
+      !isPlainObject(params) ||
+      typeof params.sessionId !== 'string' ||
+      params.sessionId.trim().length === 0 ||
+      typeof params.cols !== 'number' ||
+      typeof params.rows !== 'number' ||
+      params.cols <= 0 ||
+      params.rows <= 0
+    ) {
+      return { ok: false, message: 'terminal/open requires sessionId, cols, and rows' }
+    }
+  } else if (normalized === METHOD_TERMINAL_ATTACH || normalized === METHOD_TERMINAL_RESIZE) {
+    if (
+      !isPlainObject(params) ||
+      typeof params.terminalId !== 'string' ||
+      params.terminalId.trim().length === 0 ||
+      typeof params.cols !== 'number' ||
+      typeof params.rows !== 'number' ||
+      params.cols <= 0 ||
+      params.rows <= 0
+    ) {
+      return { ok: false, message: `${normalized} requires terminalId, cols, and rows` }
+    }
+  } else if (normalized === METHOD_TERMINAL_INPUT) {
+    if (
+      !isPlainObject(params) ||
+      typeof params.terminalId !== 'string' ||
+      params.terminalId.trim().length === 0 ||
+      typeof params.data !== 'string'
+    ) {
+      return { ok: false, message: 'terminal/input requires terminalId and data' }
+    }
+  } else if (normalized === METHOD_TERMINAL_CLOSE) {
+    if (
+      !isPlainObject(params) ||
+      typeof params.terminalId !== 'string' ||
+      params.terminalId.trim().length === 0
+    ) {
+      return { ok: false, message: 'terminal/close requires a non-empty terminalId' }
+    }
   }
 
   if (!isWorkspaceAuthorizedForScope(scope, workspaceId)) {
@@ -414,6 +516,87 @@ interface BridgeConfig {
   ipcPath: string
   uiToken: string
   clientInstanceId?: string
+  daemonRunFilePath?: string
+  fallbackTerminalSocketPath?: string
+}
+
+interface DaemonRunInfo {
+  socketPath?: string
+  controlSocketPath?: string
+  terminalSocketPath?: string
+  token?: string
+}
+
+function readDaemonRunInfo(runFilePath: string | undefined): DaemonRunInfo | null {
+  if (!runFilePath) return null
+  try {
+    const raw = JSON.parse(fs.readFileSync(runFilePath, 'utf8'))
+    if (!isPlainObject(raw)) return null
+    return {
+      ...(typeof raw.socketPath === 'string' ? { socketPath: raw.socketPath } : {}),
+      ...(typeof raw.controlSocketPath === 'string'
+        ? { controlSocketPath: raw.controlSocketPath }
+        : {}),
+      ...(typeof raw.terminalSocketPath === 'string'
+        ? { terminalSocketPath: raw.terminalSocketPath }
+        : {}),
+      ...(typeof raw.token === 'string' ? { token: raw.token } : {})
+    }
+  } catch {
+    return null
+  }
+}
+
+function httpJsonOverUds(options: {
+  socketPath: string
+  method: 'GET' | 'POST'
+  path: string
+  headers: Record<string, string>
+  body?: string
+  timeoutMs: number
+}): Promise<{ status: number; payload: unknown }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        socketPath: options.socketPath,
+        method: options.method,
+        path: options.path,
+        headers: options.headers
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        let total = 0
+        res.on('data', (chunk: Buffer) => {
+          total += chunk.byteLength
+          if (total > LOCAL_IPC_MAX_BODY_BYTES) {
+            req.destroy(new Error('local_ipc_response_too_large'))
+            return
+          }
+          chunks.push(chunk)
+        })
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          let payload: unknown = null
+          try {
+            payload = text ? JSON.parse(text) : null
+          } catch {
+            reject(new Error(`invalid_json_response:${res.statusCode ?? 0}`))
+            return
+          }
+          resolve({ status: res.statusCode ?? 0, payload })
+        })
+        res.on('error', reject)
+      }
+    )
+    req.setTimeout(options.timeoutMs, () => {
+      req.destroy(new Error(`local_ipc_timeout:${options.timeoutMs}ms`))
+    })
+    req.on('error', reject)
+    if (options.body !== undefined) {
+      req.write(options.body)
+    }
+    req.end()
+  })
 }
 
 interface PendingBridgeRpc {
@@ -424,8 +607,19 @@ interface PendingBridgeRpc {
   workspaceEpoch: number
 }
 
+interface PendingTerminalRpc {
+  originalId: RequestId
+  method: typeof METHOD_TERMINAL_LIST | typeof METHOD_TERMINAL_OPEN
+  timeout: ReturnType<typeof setTimeout>
+  accountEpoch: number
+  workspaceEpoch: number
+}
+
 interface WindowBridgeContext {
   createSocket: (ipcPath: string) => BridgeSocket
+  createTerminalSocket: (ipcPath: string) => BridgeSocket
+  resolveTerminalSocketPath: () => string | null
+  executeLocalProjectRead: (request: Record<string, unknown>) => Promise<unknown>
   getAccountEpoch: () => number
   getWorkspaceEpoch: () => number
   isShuttingDown: () => boolean
@@ -451,8 +645,17 @@ class WindowBridgeConnection {
   private readonly inboundCredit: CreditChannel<never>
   private readonly pendingRpcs = new Map<string, PendingBridgeRpc>()
   private readonly subscribedDocs = new Set<string>()
+  private readonly pendingTerminalRpcs = new Map<string, PendingTerminalRpc>()
+  private readonly attachedTerminalIds = new Set<string>()
+  private readonly pendingTerminalWrites: string[] = []
 
   private socket: BridgeSocket | null = null
+  private terminalSocket: BridgeSocket | null = null
+  private terminalConnected = false
+  private terminalConnecting = false
+  private terminalBuffer = ''
+  private terminalDecoder = new StringDecoder('utf8')
+  private terminalReqSeq = 0
   private decoder = new WireFrameStreamDecoder()
   private reassembler = new WireFrameReassembler()
   private seqAck = new WireSeqAckWindow()
@@ -1008,6 +1211,9 @@ class WindowBridgeConnection {
           creditEpoch: item.connectionEpoch
         })
       }
+      if (this.terminalSocket && this.outboundCredit.available > 0) {
+        this.terminalSocket.resume()
+      }
       return
     }
 
@@ -1043,6 +1249,87 @@ class WindowBridgeConnection {
             error: { code: -32004, message: 'Access fence invalidated' }
           })
         }
+        return
+      }
+
+      if (
+        msg.type === 'rpc-request' &&
+        (msg.method === METHOD_TERMINAL_LIST ||
+          msg.method === METHOD_TERMINAL_OPEN ||
+          msg.method === METHOD_LOCAL_PROJECT_READ)
+      ) {
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        if (!authz.ok) {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: msg.id,
+            error: { code: -32002, message: authz.message }
+          })
+          return
+        }
+        if (msg.method === METHOD_LOCAL_PROJECT_READ) {
+          const reqObj = (msg.params as { request: Record<string, unknown> }).request
+          const reqAccountEpoch = currentAccountEpoch
+          const reqWorkspaceEpoch = currentWorkspaceEpoch
+          void this.ctx
+            .executeLocalProjectRead(reqObj)
+            .then((result) => {
+              if (
+                this.closed ||
+                this.ctx.getAccountEpoch() !== reqAccountEpoch ||
+                this.ctx.getWorkspaceEpoch() !== reqWorkspaceEpoch ||
+                this.scope.accountEpoch !== reqAccountEpoch ||
+                this.scope.workspaceEpoch !== reqWorkspaceEpoch
+              ) {
+                return
+              }
+              this.postToWindowWithBackpressure({
+                type: 'rpc-response',
+                id: msg.id,
+                result
+              })
+            })
+            .catch((err) => {
+              if (this.closed) return
+              this.postToWindowWithBackpressure({
+                type: 'rpc-response',
+                id: msg.id,
+                error: {
+                  code: -32005,
+                  message: err instanceof Error ? err.message : String(err)
+                }
+              })
+            })
+          return
+        }
+        this.handleTerminalRequest(
+          msg.id,
+          msg.method,
+          msg.params as Record<string, unknown>,
+          currentAccountEpoch,
+          currentWorkspaceEpoch
+        )
+        return
+      }
+
+      if (
+        msg.type === 'rpc-notification' &&
+        (msg.method === METHOD_TERMINAL_ATTACH ||
+          msg.method === METHOD_TERMINAL_INPUT ||
+          msg.method === METHOD_TERMINAL_RESIZE ||
+          msg.method === METHOD_TERMINAL_CLOSE ||
+          msg.method === METHOD_TERMINAL_CLOSE_SESSION)
+      ) {
+        const authz = authorizeUiClientRpc(msg.method, msg.params, this.scope)
+        if (!authz.ok) {
+          this.postToWindowWithBackpressure({
+            type: 'error',
+            code: 'forbidden',
+            message: authz.message
+          })
+          return
+        }
+        this.handleTerminalNotification(msg.method, msg.params as Record<string, unknown>)
         return
       }
 
@@ -1271,6 +1558,316 @@ class WindowBridgeConnection {
     }
   }
 
+  private teardownTerminal(reason: string): void {
+    const sock = this.terminalSocket
+    this.terminalSocket = null
+    this.terminalConnected = false
+    this.terminalConnecting = false
+    this.terminalBuffer = ''
+    this.terminalDecoder = new StringDecoder('utf8')
+    this.pendingTerminalWrites.length = 0
+    this.attachedTerminalIds.clear()
+    if (sock) {
+      try {
+        sock.destroy()
+      } catch {}
+    }
+    this.rejectPendingTerminalRpcs(reason)
+  }
+
+  private rejectPendingTerminalRpcs(reason: string): void {
+    for (const [reqId, pending] of this.pendingTerminalRpcs.entries()) {
+      this.pendingTerminalRpcs.delete(reqId)
+      clearTimeout(pending.timeout)
+      if (!this.closed) {
+        this.postToWindowWithBackpressure({
+          type: 'rpc-response',
+          id: pending.originalId,
+          error: { code: -32005, message: reason }
+        })
+      }
+    }
+  }
+
+  private ensureTerminalSocket(): boolean {
+    if (this.closed || this.ctx.isShuttingDown()) return false
+    if (this.terminalSocket) return true
+    const sockPath = this.ctx.resolveTerminalSocketPath()
+    if (!sockPath) return false
+
+    const conn = this.ctx.createTerminalSocket(sockPath)
+    this.terminalSocket = conn
+    this.terminalConnected = false
+    this.terminalConnecting = true
+    this.terminalBuffer = ''
+    this.terminalDecoder = new StringDecoder('utf8')
+
+    conn.once('connect', () => {
+      if (this.terminalSocket !== conn || this.closed) return
+      this.terminalConnected = true
+      this.terminalConnecting = false
+      while (this.pendingTerminalWrites.length > 0 && this.terminalSocket === conn) {
+        const line = this.pendingTerminalWrites.shift()!
+        conn.write(encodeWireText(line))
+      }
+    })
+
+    conn.on('data', (chunk) => {
+      if (this.terminalSocket !== conn || this.closed) return
+      this.handleTerminalData(this.terminalDecoder.write(Buffer.from(chunk)))
+    })
+
+    conn.on('error', (err) => {
+      if (this.terminalSocket !== conn) return
+      const msg = err instanceof Error ? err.message : String(err)
+      const reason = msg.startsWith('daemon_unavailable:') ? msg : `daemon_unavailable:${msg}`
+      this.terminalSocket = null
+      this.terminalConnected = false
+      this.terminalConnecting = false
+      this.pendingTerminalWrites.length = 0
+      this.rejectPendingTerminalRpcs(reason)
+      if (!this.closed) {
+        this.postToWindowWithBackpressure({
+          type: 'rpc-notification',
+          method: METHOD_TERMINAL_EVENT,
+          params: { type: 'error', code: 'daemon_unavailable', message: msg }
+        })
+      }
+    })
+
+    conn.on('close', () => {
+      if (this.terminalSocket !== conn) return
+      this.terminalSocket = null
+      this.terminalConnected = false
+      this.terminalConnecting = false
+      this.pendingTerminalWrites.length = 0
+      this.rejectPendingTerminalRpcs('terminal_socket_closed')
+    })
+
+    return true
+  }
+
+  private writeTerminalMessage(message: Record<string, unknown>): boolean {
+    if (!this.ensureTerminalSocket()) return false
+    const line = `${JSON.stringify(message)}\n`
+    if (this.terminalConnected && this.terminalSocket && !this.terminalConnecting) {
+      this.terminalSocket.write(encodeWireText(line))
+    } else {
+      this.pendingTerminalWrites.push(line)
+    }
+    return true
+  }
+
+  private handleTerminalRequest(
+    originalId: RequestId,
+    method: typeof METHOD_TERMINAL_LIST | typeof METHOD_TERMINAL_OPEN,
+    params: Record<string, unknown>,
+    accountEpoch: number,
+    workspaceEpoch: number
+  ): void {
+    const requestId = `t${this.windowId}:${++this.terminalReqSeq}`
+    const wireMsg =
+      method === METHOD_TERMINAL_LIST
+        ? { type: 'list', sessionId: params.sessionId, requestId }
+        : {
+            type: 'open',
+            sessionId: params.sessionId,
+            cols: params.cols,
+            rows: params.rows,
+            requestId
+          }
+
+    const timeout = setTimeout(() => {
+      const pending = this.pendingTerminalRpcs.get(requestId)
+      if (!pending) return
+      this.pendingTerminalRpcs.delete(requestId)
+      if (!this.closed) {
+        this.postToWindowWithBackpressure({
+          type: 'rpc-response',
+          id: pending.originalId,
+          error: { code: -32003, message: 'terminal_request_timeout' }
+        })
+      }
+    }, TERMINAL_REQUEST_TIMEOUT_MS)
+
+    this.pendingTerminalRpcs.set(requestId, {
+      originalId,
+      method,
+      timeout,
+      accountEpoch,
+      workspaceEpoch
+    })
+
+    if (!this.writeTerminalMessage(wireMsg)) {
+      this.pendingTerminalRpcs.delete(requestId)
+      clearTimeout(timeout)
+      this.postToWindowWithBackpressure({
+        type: 'rpc-response',
+        id: originalId,
+        error: { code: -32005, message: 'daemon_unavailable:terminal_socket_unavailable' }
+      })
+    }
+  }
+
+  private handleTerminalNotification(
+    method:
+      | typeof METHOD_TERMINAL_ATTACH
+      | typeof METHOD_TERMINAL_INPUT
+      | typeof METHOD_TERMINAL_RESIZE
+      | typeof METHOD_TERMINAL_CLOSE
+      | typeof METHOD_TERMINAL_CLOSE_SESSION,
+    params: Record<string, unknown>
+  ): void {
+    let wireMsg: Record<string, unknown>
+    if (method === METHOD_TERMINAL_ATTACH) {
+      this.attachedTerminalIds.add(params.terminalId as string)
+      wireMsg = {
+        type: 'attach',
+        terminalId: params.terminalId,
+        cols: params.cols,
+        rows: params.rows
+      }
+    } else if (method === METHOD_TERMINAL_INPUT) {
+      wireMsg = { type: 'input', terminalId: params.terminalId, data: params.data }
+    } else if (method === METHOD_TERMINAL_RESIZE) {
+      wireMsg = {
+        type: 'resize',
+        terminalId: params.terminalId,
+        cols: params.cols,
+        rows: params.rows
+      }
+    } else if (method === METHOD_TERMINAL_CLOSE) {
+      wireMsg = { type: 'close', terminalId: params.terminalId }
+    } else {
+      wireMsg = { type: 'close_session', sessionId: params.sessionId }
+    }
+
+    if (!this.writeTerminalMessage(wireMsg)) {
+      this.postToWindowWithBackpressure({
+        type: 'rpc-notification',
+        method: METHOD_TERMINAL_EVENT,
+        params: {
+          type: 'error',
+          ...(typeof params.terminalId === 'string' ? { terminalId: params.terminalId } : {}),
+          code: 'daemon_unavailable',
+          message: 'terminal_socket_unavailable'
+        }
+      })
+    }
+  }
+
+  private handleTerminalData(chunk: string): void {
+    this.terminalBuffer += chunk
+    let newlineIndex = this.terminalBuffer.indexOf('\n')
+    while (newlineIndex >= 0) {
+      const line = this.terminalBuffer.slice(0, newlineIndex).trim()
+      this.terminalBuffer = this.terminalBuffer.slice(newlineIndex + 1)
+      if (line) {
+        let event: unknown
+        try {
+          event = JSON.parse(line)
+        } catch {
+          this.teardownTerminal('invalid_terminal_server_event')
+          return
+        }
+        if (!isPlainObject(event) || typeof event.type !== 'string') {
+          this.teardownTerminal('invalid_terminal_server_event')
+          return
+        }
+        this.handleTerminalEvent(event)
+      }
+      newlineIndex = this.terminalBuffer.indexOf('\n')
+    }
+  }
+
+  private handleTerminalEvent(event: Record<string, unknown>): void {
+    const currentAccountEpoch = this.ctx.getAccountEpoch()
+    const currentWorkspaceEpoch = this.ctx.getWorkspaceEpoch()
+    const reqId = typeof event.requestId === 'string' ? event.requestId : null
+
+    if (
+      reqId &&
+      (event.type === 'terminals' || event.type === 'opened' || event.type === 'error')
+    ) {
+      const pending = this.pendingTerminalRpcs.get(reqId)
+      if (pending) {
+        this.pendingTerminalRpcs.delete(reqId)
+        clearTimeout(pending.timeout)
+        if (
+          pending.accountEpoch !== currentAccountEpoch ||
+          pending.workspaceEpoch !== currentWorkspaceEpoch ||
+          this.scope.accountEpoch !== currentAccountEpoch ||
+          this.scope.workspaceEpoch !== currentWorkspaceEpoch
+        ) {
+          return
+        }
+        if (event.type === 'error') {
+          const code = typeof event.code === 'string' ? event.code : 'terminal_error'
+          const message = typeof event.message === 'string' ? event.message : 'Terminal error'
+          const prefix = `${code}:`
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: pending.originalId,
+            error: {
+              code: -32005,
+              message: message.startsWith(prefix) ? message : `${prefix}${message}`
+            }
+          })
+          return
+        }
+        if (pending.method === METHOD_TERMINAL_LIST && event.type === 'terminals') {
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: pending.originalId,
+            result: event.terminals
+          })
+          return
+        }
+        if (pending.method === METHOD_TERMINAL_OPEN && event.type === 'opened') {
+          const terminalId = event.terminalId as string
+          this.attachedTerminalIds.add(terminalId)
+          this.postToWindowWithBackpressure({
+            type: 'rpc-response',
+            id: pending.originalId,
+            result: {
+              terminalId,
+              ...(typeof event.cwd === 'string' && event.cwd ? { cwd: event.cwd } : {})
+            }
+          })
+          return
+        }
+        this.postToWindowWithBackpressure({
+          type: 'rpc-response',
+          id: pending.originalId,
+          error: { code: -32603, message: `unexpected_terminal_response:${event.type}` }
+        })
+        return
+      }
+    }
+
+    if (
+      this.scope.accountEpoch !== currentAccountEpoch ||
+      this.scope.workspaceEpoch !== currentWorkspaceEpoch
+    ) {
+      return
+    }
+    const terminalId = typeof event.terminalId === 'string' ? event.terminalId : null
+    if (terminalId && !this.attachedTerminalIds.has(terminalId)) {
+      return
+    }
+    this.postToWindowWithBackpressure({
+      type: 'rpc-notification',
+      method: METHOD_TERMINAL_EVENT,
+      params: event
+    })
+    if (this.terminalSocket && this.outboundCredit.available <= 0) {
+      this.terminalSocket.pause()
+    }
+    if (event.type === 'exit' && terminalId) {
+      this.attachedTerminalIds.delete(terminalId)
+    }
+  }
+
   applyAccessFence(accountEpoch: number, workspaceEpoch: number, reason?: string): void {
     if (this.closed) return
     for (const [bridgeId, pending] of this.pendingRpcs.entries()) {
@@ -1278,6 +1875,7 @@ class WindowBridgeConnection {
         this.pendingRpcs.delete(bridgeId)
       }
     }
+    this.teardownTerminal('access_fence_invalidated')
     this.subscribedDocs.clear()
     this.subscribedEvents = false
     this.postToWindowWithBackpressure({
@@ -1305,6 +1903,7 @@ class WindowBridgeConnection {
     this.outboundCredit.close()
     this.inboundCredit.close()
     this.pendingRpcs.clear()
+    this.teardownTerminal(closeReason)
 
     const sock = this.socket
     this.socket = null
@@ -1368,6 +1967,8 @@ class WindowBridgeConnection {
 export interface AppServerBridgeRuntimeOptions {
   parentPort: BridgeParentPort
   createSocket?: (ipcPath: string) => BridgeSocket
+  createTerminalSocket?: (ipcPath: string) => BridgeSocket
+  executeLocalProjectRead?: (request: Record<string, unknown>) => Promise<unknown>
   probePid?: (pid: number) => void
   parentPid?: number
   watchdogIntervalMs?: number
@@ -1386,6 +1987,8 @@ export function startAppServerBridgeRuntime(
   const { parentPort } = options
   const createSocket =
     options.createSocket ?? ((ipcPath: string) => net.createConnection({ path: ipcPath }))
+  const createTerminalSocket =
+    options.createTerminalSocket ?? ((ipcPath: string) => net.createConnection({ path: ipcPath }))
   const probePid = options.probePid ?? ((pid: number) => nodeProcessLive.kill(pid, 0))
   const exit = options.exit ?? ((code: number) => process.exit(code))
   const watchdogIntervalMs = options.watchdogIntervalMs ?? BRIDGE_PARENT_WATCHDOG_INTERVAL_MS
@@ -1396,11 +1999,122 @@ export function startAppServerBridgeRuntime(
   const windows = new Map<number, WindowBridgeConnection>()
 
   let bridgeConfig: BridgeConfig | null = null
+  let cachedMachineId: { token: string; machineId: string } | null = null
   let currentAccountEpoch = 0
   let currentWorkspaceEpoch = 0
   let serverShutdownReported = false
   let shuttingDown = false
   let watchdogTimer: ReturnType<typeof setInterval> | null = null
+
+  const resolveTerminalSocketPath = (): string | null => {
+    const runInfo = readDaemonRunInfo(bridgeConfig?.daemonRunFilePath)
+    const published = runInfo?.terminalSocketPath?.trim()
+    if (published) return published
+    const fallback = bridgeConfig?.fallbackTerminalSocketPath?.trim()
+    return fallback || null
+  }
+
+  const probeMachineId = async (runInfo: DaemonRunInfo): Promise<string | null> => {
+    if (!runInfo.socketPath || !runInfo.token) return null
+    if (cachedMachineId && cachedMachineId.token === runInfo.token) {
+      return cachedMachineId.machineId
+    }
+    try {
+      const res = await httpJsonOverUds({
+        socketPath: runInfo.socketPath,
+        method: 'GET',
+        path: '/healthz',
+        headers: { 'x-lody-local-token': runInfo.token },
+        timeoutMs: 2_000
+      })
+      if (
+        res.status >= 200 &&
+        res.status < 300 &&
+        isPlainObject(res.payload) &&
+        res.payload.ok === true &&
+        typeof res.payload.machineId === 'string' &&
+        res.payload.machineId.length > 0
+      ) {
+        cachedMachineId = { token: runInfo.token, machineId: res.payload.machineId }
+        return res.payload.machineId
+      }
+    } catch {}
+    return null
+  }
+
+  const defaultExecuteLocalProjectRead = async (
+    request: Record<string, unknown>
+  ): Promise<unknown> => {
+    const reqType = String(request.type ?? '')
+    const runInfo = readDaemonRunInfo(bridgeConfig?.daemonRunFilePath)
+    if (!runInfo?.controlSocketPath || !runInfo.token) {
+      return {
+        ok: false,
+        type: reqType,
+        error: 'daemon_unavailable',
+        message: 'The local agent is not running yet. Try again in a moment.'
+      }
+    }
+    const timeoutMs =
+      reqType === 'local-project/list-files' ||
+      reqType === 'local-project/search-files' ||
+      reqType === 'worktree/list-files'
+        ? LOCAL_PROJECT_LIST_TIMEOUT_MS
+        : LOCAL_PROJECT_READ_TIMEOUT_MS
+
+    const sendOnce = async (machineId: string): Promise<unknown> => {
+      const body = JSON.stringify({ ...request, machineId })
+      const res = await httpJsonOverUds({
+        socketPath: runInfo.controlSocketPath!,
+        method: 'POST',
+        path: '/project-control',
+        headers: {
+          'content-type': 'application/json',
+          'content-length': String(Buffer.byteLength(body, 'utf8')),
+          'x-lody-local-control': '1',
+          'x-lody-local-token': runInfo.token!
+        },
+        body,
+        timeoutMs
+      })
+      return res.payload
+    }
+
+    const explicitMachineId =
+      typeof request.machineId === 'string' && request.machineId.trim().length > 0
+        ? request.machineId.trim()
+        : null
+    const machineId = explicitMachineId ?? (await probeMachineId(runInfo))
+    if (!machineId) {
+      return {
+        ok: false,
+        type: reqType,
+        error: 'daemon_unavailable',
+        message: 'The local agent is not running yet. Try again in a moment.'
+      }
+    }
+
+    try {
+      const first = await sendOnce(machineId)
+      if (isPlainObject(first) && first.ok === false && first.error === 'machine_mismatch') {
+        cachedMachineId = null
+        const refreshed = await probeMachineId(runInfo)
+        if (refreshed && refreshed !== machineId) {
+          return await sendOnce(refreshed)
+        }
+      }
+      return first
+    } catch (error) {
+      return {
+        ok: false,
+        type: reqType,
+        error: 'daemon_unavailable',
+        message: error instanceof Error ? error.message : String(error)
+      }
+    }
+  }
+
+  const executeLocalProjectRead = options.executeLocalProjectRead ?? defaultExecuteLocalProjectRead
 
   const cleanupWindowEntry = (
     windowId: number,
@@ -1437,6 +2151,9 @@ export function startAppServerBridgeRuntime(
 
   const windowContext: WindowBridgeContext = {
     createSocket,
+    createTerminalSocket,
+    resolveTerminalSocketPath,
+    executeLocalProjectRead,
     getAccountEpoch: () => currentAccountEpoch,
     getWorkspaceEpoch: () => currentWorkspaceEpoch,
     isShuttingDown: () => shuttingDown,
@@ -1485,8 +2202,13 @@ export function startAppServerBridgeRuntime(
     bridgeConfig = {
       ipcPath,
       uiToken: cfg.uiToken,
-      ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {})
+      ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
+      ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
+      ...(cfg.fallbackTerminalSocketPath
+        ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
+        : {})
     }
+    cachedMachineId = null
     for (const entry of windows.values()) {
       if (entry.isDisconnected) {
         entry.connect(bridgeConfig)

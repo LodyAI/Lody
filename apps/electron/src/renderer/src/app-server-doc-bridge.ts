@@ -20,6 +20,7 @@ import {
   type BridgeBinaryEvent,
   type BridgeNotificationEvent
 } from './app-server-bridge-client'
+import { createAppServerTerminalAndFilesBridge } from './app-server-terminal-files'
 
 export interface RendererDocOpenResult {
   readonly snapshot?: Uint8Array
@@ -161,6 +162,10 @@ export class AppServerDocBridgeAdapter {
 
   get isBridgeActive(): boolean {
     return this.isModeActive() && this.client.isConnected
+  }
+
+  get bridgeClient(): AppServerBridgeClient {
+    return this.client
   }
 
   async openDoc(
@@ -1058,6 +1063,11 @@ export function createAppServerIpcRouter(options: {
     }
   }
 
+  const terminalAndFiles = createAppServerTerminalAndFilesBridge({
+    client: options.docBridge.bridgeClient,
+    isActive: () => options.getCutoverState().enabled && options.docBridge.isBridgeActive
+  })
+
   return {
     get nativeWorkspaceMeta(): boolean {
       // Metadata, Flock, Roost, and Today helpers still rely on Electron Main's
@@ -1065,6 +1075,10 @@ export function createAppServerIpcRouter(options: {
       return Boolean(options.fallbackIpc.nativeWorkspaceMeta)
     },
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
+      const terminalOrFileResult = terminalAndFiles.handleInvoke(channel, args)
+      if (terminalOrFileResult !== undefined) {
+        return await terminalOrFileResult
+      }
       if (channel === 'nativeWorkspaceMeta.release') {
         const input = (args[0] ?? {}) as { observationId?: string }
         const session = input.observationId ? activeDocSessions.get(input.observationId) : undefined
@@ -1868,6 +1882,8 @@ export function createAppServerIpcRouter(options: {
       return await options.fallbackIpc.invoke(channel, ...args)
     },
     on: (channel, listener) => {
+      const stopTerminal = terminalAndFiles.handleOn(channel, listener)
+      if (stopTerminal) return stopTerminal
       if (channel === NATIVE_DOC_IPC_CHANNEL) {
         docChannelListeners.add(listener)
         const stopFallback = options.fallbackIpc.on(channel, listener)
@@ -1902,7 +1918,10 @@ export function createAppServerIpcRouter(options: {
       }
       return options.fallbackIpc.on(channel, listener)
     },
-    send: (channel, payload) => options.fallbackIpc.send(channel, payload),
+    send: (channel, payload) => {
+      if (terminalAndFiles.handleSend(channel, payload)) return
+      options.fallbackIpc.send(channel, payload)
+    },
     ...(options.fallbackIpc.acquireBridgePort
       ? { acquireBridgePort: (nonce: string) => options.fallbackIpc.acquireBridgePort!(nonce) }
       : {}),

@@ -300,6 +300,8 @@ export interface AppServerBridgeConfig {
   accountEpoch: number
   workspaceEpoch: number
   clientInstanceId?: string
+  daemonRunFilePath?: string
+  fallbackTerminalSocketPath?: string
 }
 
 export interface AppServerBridgeManagerOptions {
@@ -977,6 +979,10 @@ export class AppServerBridgeManager {
           endpoint: cfg.endpoint,
           uiToken: cfg.uiToken,
           ...(cfg.clientInstanceId ? { clientInstanceId: cfg.clientInstanceId } : {}),
+          ...(cfg.daemonRunFilePath ? { daemonRunFilePath: cfg.daemonRunFilePath } : {}),
+          ...(cfg.fallbackTerminalSocketPath
+            ? { fallbackTerminalSocketPath: cfg.fallbackTerminalSocketPath }
+            : {}),
           accountEpoch: this.currentAccountEpoch,
           workspaceEpoch: this.currentWorkspaceEpoch
         })

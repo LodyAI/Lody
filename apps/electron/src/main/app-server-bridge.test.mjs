@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import http from 'node:http'
 import net from 'node:net'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -46,6 +47,7 @@ import {
   BridgePortClosedError,
   BufferedEmitter
 } from '../renderer/src/app-server-bridge-client.ts'
+import { createAppServerTerminalAndFilesBridge } from '../renderer/src/app-server-terminal-files.ts'
 
 class MockPortPair {
   constructor() {
@@ -1906,4 +1908,352 @@ void test('authorizeUiClientRpc permits zero-key desktop signing and recovery pa
       `expected UiClient to forbid action '${forbiddenAction}'`
     )
   }
+})
+
+void test('terminal and read-only project files bypass Main over per-window MessagePort sockets, isolate windows, release on reload, and fall back when Rust mode is off', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'lody-term-files-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const appServer = makeFakeUdsServer()
+  await appServer.start()
+  t.after(() => appServer.close())
+
+  // Real UDS NDJSON terminal server
+  const terminalSockPath = join(dir, 'term.sock')
+  const terminalSockets = new Set()
+  const terminalClosedSockets = []
+  const receivedTerminalMessages = []
+  let nextTermId = 1
+
+  const terminalServer = net.createServer((sock) => {
+    terminalSockets.add(sock)
+    let buf = ''
+    sock.on('data', (chunk) => {
+      buf += chunk.toString('utf8')
+      let nl = buf.indexOf('\n')
+      while (nl >= 0) {
+        const line = buf.slice(0, nl).trim()
+        buf = buf.slice(nl + 1)
+        if (line) {
+          const msg = JSON.parse(line)
+          receivedTerminalMessages.push({ sock, msg })
+          if (msg.type === 'list') {
+            sock.write(
+              `${JSON.stringify({
+                type: 'terminals',
+                requestId: msg.requestId,
+                terminals: [{ terminalId: 'term-existing', sessionId: msg.sessionId, title: 'zsh' }]
+              })}\n`
+            )
+          } else if (msg.type === 'open') {
+            const termId = `term-${nextTermId++}`
+            sock.write(
+              `${JSON.stringify({
+                type: 'opened',
+                requestId: msg.requestId,
+                terminalId: termId,
+                cwd: '/tmp/repo'
+              })}\n`
+            )
+          } else if (msg.type === 'input') {
+            sock.write(
+              `${JSON.stringify({
+                type: 'data',
+                terminalId: msg.terminalId,
+                data: `echo:${msg.data}`
+              })}\n`
+            )
+          }
+        }
+        nl = buf.indexOf('\n')
+      }
+    })
+    sock.on('close', () => {
+      terminalSockets.delete(sock)
+      terminalClosedSockets.push(sock)
+    })
+  })
+  await new Promise((resolve) => terminalServer.listen(terminalSockPath, resolve))
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        for (const s of terminalSockets) s.destroy()
+        terminalServer.close(() => resolve())
+      })
+  )
+
+  // Real UDS probe + control HTTP servers
+  const probeSockPath = join(dir, 'probe.sock')
+  const controlSockPath = join(dir, 'control.sock')
+  const daemonToken = 'a'.repeat(64)
+  const receivedControlRequests = []
+
+  const probeServer = http.createServer((req, res) => {
+    assert.equal(req.headers['x-lody-local-token'], daemonToken)
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        ok: true,
+        machineId: 'mach-local-1',
+        pid: process.pid,
+        cliVersion: '1.0.0',
+        homeDir: dir
+      })
+    )
+  })
+  await new Promise((resolve) => probeServer.listen(probeSockPath, resolve))
+  t.after(() => new Promise((resolve) => probeServer.close(() => resolve())))
+
+  const controlServer = http.createServer((req, res) => {
+    assert.equal(req.url, '/project-control')
+    assert.equal(req.headers['x-lody-local-control'], '1')
+    assert.equal(req.headers['x-lody-local-token'], daemonToken)
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      receivedControlRequests.push(body)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (body.type === 'local-project/list-dir') {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            type: 'local-project/list-dir',
+            result: { entries: [{ name: 'README.md', kind: 'file' }] }
+          })
+        )
+      } else if (body.type === 'local-project/read-file') {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            type: 'local-project/read-file',
+            result: { content: 'hello from daemon', truncated: false }
+          })
+        )
+      } else if (body.type === 'worktree/list-files') {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            type: 'worktree/list-files',
+            result: { files: ['src/index.ts'] }
+          })
+        )
+      } else if (body.type === 'local-project/search-files') {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            type: 'local-project/search-files',
+            result: { files: ['src/app.ts'] }
+          })
+        )
+      } else {
+        res.end(JSON.stringify({ ok: false, type: body.type, error: 'unsupported' }))
+      }
+    })
+  })
+  await new Promise((resolve) => controlServer.listen(controlSockPath, resolve))
+  t.after(() => new Promise((resolve) => controlServer.close(() => resolve())))
+
+  const daemonRunFilePath = join(dir, 'daemon.json')
+  writeFileSync(
+    daemonRunFilePath,
+    JSON.stringify({
+      socketPath: probeSockPath,
+      controlSocketPath: controlSockPath,
+      terminalSocketPath: terminalSockPath,
+      token: daemonToken
+    })
+  )
+
+  const parentPort = new MockParentPort()
+  const runtime = startAppServerBridgeRuntime({ parentPort })
+  t.after(() => runtime.shutdown('test_cleanup'))
+
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ipc-ready')
+  parentPort.deliver({
+    type: 'bridge:configure',
+    endpoint: appServer.sockPath,
+    uiToken: 'ui-tok-tf',
+    daemonRunFilePath,
+    accountEpoch: 1,
+    workspaceEpoch: 1
+  })
+  await parentPort.waitForMessage((m) => m.type === 'bridge:ready')
+
+  const pair1 = new MockPortPair()
+  const pair2 = new MockPortPair()
+  const client1 = new AppServerBridgeClient()
+  const client2 = new AppServerBridgeClient()
+  t.after(() => {
+    client1.close('test_done')
+    client2.close('test_done')
+  })
+  client1.attachPort(pair1.port1)
+  client2.attachPort(pair2.port1)
+  const ready1 = new Promise((resolve) => client1.onReady(resolve))
+  const ready2 = new Promise((resolve) => client2.onReady(resolve))
+
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 701,
+      portLeaseId: 'lease-701',
+      scope: { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair1.port2]
+  )
+  parentPort.deliver(
+    {
+      type: 'attach-window',
+      windowId: 702,
+      portLeaseId: 'lease-702',
+      scope: { accountId: 'acc-1', workspaceIds: ['*'], accountEpoch: 1, workspaceEpoch: 1 }
+    },
+    [pair2.port2]
+  )
+  await Promise.all([ready1, ready2])
+
+  let rustModeEnabled = true
+  const bridge1 = createAppServerTerminalAndFilesBridge({
+    client: client1,
+    isActive: () => rustModeEnabled && client1.isConnected
+  })
+  const bridge2 = createAppServerTerminalAndFilesBridge({
+    client: client2,
+    isActive: () => rustModeEnabled && client2.isConnected
+  })
+
+  const events1 = []
+  const events2 = []
+  const stop1 = bridge1.handleOn('terminal.event', (ev) => events1.push(ev))
+  const stop2 = bridge2.handleOn('terminal.event', (ev) => events2.push(ev))
+  assert.ok(stop1 && stop2)
+  t.after(() => {
+    stop1()
+    stop2()
+  })
+
+  // Open and attach a terminal in each window — each gets its own terminal socket.
+  const open1 = await bridge1.handleInvoke('terminal.open', [
+    { sessionId: 'sess-1', cols: 80, rows: 24 }
+  ])
+  const open2 = await bridge2.handleInvoke('terminal.open', [
+    { sessionId: 'sess-2', cols: 80, rows: 24 }
+  ])
+  assert.equal(open1.terminalId, 'term-1')
+  assert.equal(open2.terminalId, 'term-2')
+  assert.equal(terminalSockets.size, 2)
+
+  assert.equal(
+    bridge1.handleSend('terminal.attach', { terminalId: 'term-1', cols: 80, rows: 24 }),
+    true
+  )
+  assert.equal(
+    bridge2.handleSend('terminal.attach', { terminalId: 'term-2', cols: 80, rows: 24 }),
+    true
+  )
+
+  // Input sent over MessagePort arrives and echoes ONLY to the owning window.
+  assert.equal(bridge1.handleSend('terminal.input', { terminalId: 'term-1', data: 'ls\n' }), true)
+  assert.equal(bridge2.handleSend('terminal.input', { terminalId: 'term-2', data: 'pwd\n' }), true)
+
+  const waitUntil = async (pred) => {
+    const deadline = Date.now() + 2000
+    while (!pred() && Date.now() < deadline) {
+      await new Promise((r) => setImmediate(r))
+    }
+  }
+  await waitUntil(() => events1.length >= 1 && events2.length >= 1)
+  assert.deepEqual(events1, [{ type: 'data', terminalId: 'term-1', data: 'echo:ls\n' }])
+  assert.deepEqual(events2, [{ type: 'data', terminalId: 'term-2', data: 'echo:pwd\n' }])
+
+  // Unsolicited event for term-2 written on window 1's socket is filtered out,
+  // while a subsequent event for term-1 on the same stream arrives in order.
+  const sock1 = receivedTerminalMessages.find((m) => m.msg.sessionId === 'sess-1').sock
+  sock1.write(`${JSON.stringify({ type: 'data', terminalId: 'term-2', data: 'leak' })}\n`)
+  sock1.write(`${JSON.stringify({ type: 'data', terminalId: 'term-1', data: 'ok-after-leak' })}\n`)
+  await waitUntil(() => events1.length >= 2)
+  assert.deepEqual(events1[1], { type: 'data', terminalId: 'term-1', data: 'ok-after-leak' })
+
+  // Read-only project file reads flow directly to daemon control socket with machineId from probe.
+  const dirRes = await bridge1.handleInvoke('localProjects.listDir', ['ws-1', 'proj-1', ''])
+  assert.deepEqual(dirRes, { entries: [{ name: 'README.md', kind: 'file' }] })
+  const fileRes = await bridge1.handleInvoke('localProjects.readFile', [
+    'ws-1',
+    'proj-1',
+    'README.md'
+  ])
+  assert.deepEqual(fileRes, { content: 'hello from daemon', truncated: false })
+  const wtRes = await bridge1.handleInvoke('localProjects.listSessionWorktreeFiles', [
+    'org/repo',
+    'sess-1'
+  ])
+  assert.deepEqual(wtRes, { files: ['src/index.ts'] })
+  const searchRes = await bridge1.handleInvoke('localProjects.control', [
+    {
+      type: 'local-project/search-files',
+      workspaceId: 'ws-1',
+      localProjectId: 'proj-1',
+      query: 'app'
+    }
+  ])
+  assert.deepEqual(searchRes, {
+    ok: true,
+    type: 'local-project/search-files',
+    result: { files: ['src/app.ts'] }
+  })
+  assert.equal(receivedControlRequests.length, 4)
+  assert.ok(receivedControlRequests.every((r) => r.machineId === 'mach-local-1'))
+
+  // Mutating project actions and clipboard stay on Main fallback, and direct bridge calls are forbidden.
+  assert.equal(
+    bridge1.handleInvoke('localProjects.checkoutBranch', ['ws-1', 'proj-1', 'main']),
+    undefined
+  )
+  assert.equal(
+    bridge1.handleInvoke('localProjects.control', [
+      { type: 'local-project/checkout-branch', workspaceId: 'ws-1', localProjectId: 'proj-1' }
+    ]),
+    undefined
+  )
+  assert.equal(bridge1.handleInvoke('terminal.readClipboardText', []), undefined)
+  await assert.rejects(
+    client1.request('local-project/read', {
+      request: {
+        type: 'local-project/checkout-branch',
+        workspaceId: 'ws-1',
+        localProjectId: 'proj-1',
+        branchName: 'main'
+      }
+    }),
+    (err) => err.code === -32002
+  )
+
+  // Reloading window 1 releases ONLY window 1's terminal socket; window 2 keeps working.
+  parentPort.deliver({
+    type: 'detach-window',
+    windowId: 701,
+    portLeaseId: 'lease-701',
+    reason: 'did-navigate'
+  })
+  await waitUntil(() => terminalClosedSockets.length === 1)
+  assert.equal(terminalSockets.size, 1)
+
+  bridge2.handleSend('terminal.input', { terminalId: 'term-2', data: 'still-alive\n' })
+  await waitUntil(() => events2.length >= 2)
+  assert.deepEqual(events2[1], {
+    type: 'data',
+    terminalId: 'term-2',
+    data: 'echo:still-alive\n'
+  })
+
+  // With Rust mode OFF, every terminal and local project call falls back to Main IPC.
+  rustModeEnabled = false
+  assert.equal(bridge2.handleInvoke('terminal.list', ['sess-2']), undefined)
+  assert.equal(bridge2.handleInvoke('localProjects.listDir', ['ws-1', 'proj-1', '']), undefined)
+  assert.equal(
+    bridge2.handleOn('terminal.event', () => {}),
+    undefined
+  )
+  assert.equal(bridge2.handleSend('terminal.input', { terminalId: 'term-2', data: 'x' }), false)
 })

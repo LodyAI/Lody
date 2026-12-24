@@ -90,7 +90,10 @@ import { PublicBrowserService } from './services/public-browser-service'
 import { desktopInstallationProfile, isLocalPlatform } from './platform'
 import { mainPlatformKind } from './platform'
 import { getLocalDaemonRunFilePath, readLocalDaemonRunFile } from '@lody/shared/node/local-ipc'
-import { resolveLocalTerminalSocketPath } from '@lody/shared/node/local-terminal'
+import {
+  getLocalTerminalSocketPath,
+  resolveLocalTerminalSocketPath
+} from '@lody/shared/node/local-terminal'
 import {
   getInitialDesktopPath,
   markOnboardingCompleted,
@@ -328,6 +331,8 @@ export function startApplication(
             controlApiOrigin: trustedAuthUrl
           }),
       getLocalAgentAutoStartEnabled: () => cliService.getCliAutoStartEnabled(),
+      daemonRunFilePath: getLocalDaemonRunFilePath(mainPlatformKind),
+      fallbackTerminalSocketPath: getLocalTerminalSocketPath(mainPlatformKind),
       resolveUserProcessEnv,
       spawnEnvOverrides: isLocalPlatform()
         ? { LODY_PLATFORM: mainPlatformKind }
