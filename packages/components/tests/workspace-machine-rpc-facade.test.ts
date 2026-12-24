@@ -2257,7 +2257,7 @@ describe('local MCP discovery routing', () => {
         getPlaneForMachine: () => 'cloud',
         resolvePlaneForMachine: async () => 'cloud',
       },
-      getStreamClient: () => {
+      getMachineRpcClient: async () => {
         throw new Error('Unexpected stream RPC before capability check');
       },
     });
