@@ -17,9 +17,9 @@ mod flock;
 mod meta;
 mod roost;
 mod search;
-mod visibility;
 #[cfg(test)]
 mod test_support;
+mod visibility;
 
 use crate::runtime::LodyClientRuntime;
 use base64::Engine as _;
@@ -114,13 +114,9 @@ impl DesktopWindow {
         sink: DesktopEventSink,
         test_access: Arc<test_support::TestAccess>,
     ) -> Self {
-        Self {
-            runtime,
-            sink,
-            closed: CancellationToken::new(),
-            observations: Mutex::new(HashMap::new()),
-            test_access: Some(test_access),
-        }
+        let mut window = Self::new(runtime, sink);
+        window.test_access = Some(test_access);
+        window
     }
 
     /// Runs one contract method for this window.
