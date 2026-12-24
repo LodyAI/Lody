@@ -855,12 +855,12 @@ function AuthenticatedCloudWorkspaceBridge({
   );
 
   useEffect(() => {
-    if (organization.error) {
+    if (organization.organizationsError) {
       workspacesStore.set({
         status: 'error',
         message:
-          organization.error instanceof Error
-            ? organization.error.message
+          organization.organizationsError instanceof Error
+            ? organization.organizationsError.message
             : 'Failed to load workspaces',
       });
       return;
@@ -881,8 +881,8 @@ function AuthenticatedCloudWorkspaceBridge({
     });
   }, [
     organization.activeOrganization?.id,
-    organization.error,
     organization.organizations,
+    organization.organizationsError,
     organization.role,
     workspacesStore,
   ]);

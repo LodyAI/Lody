@@ -16,7 +16,9 @@ Root `AGENTS.md` and `site-docs/AGENTS.md` also apply.
   `(getting-started)/`, `(core-concepts)/`, `(guides)/`, `(workspace-tools)/`, and `(reference)/`.
   Keep all locale trees and every folder's `meta.json` in sync. Parenthesized group names are intentional:
   they provide physical/sidebar hierarchy without changing established docs URLs. Retired/consolidated slugs
-  must be added to `RETIRED_DOC_SLUG_REDIRECTS` in `site-docs/scripts/finalize-prerender-html.mjs`.
+  must be added to `RETIRED_DOC_SLUG_REDIRECTS` in `site-docs/scripts/finalize-prerender-html.mjs`, except slugs
+  that collide with web-app routes (for example `/docs/today`, which matches `/:workspaceName/today` and therefore
+  uses `today-notes` without a `/docs/today` redirect).
 - `content/docs/{en,zh,zh-hant,ja,ko,es,fr,ru}/compare/` is crawler-only SEO: real `/docs/compare/…`
   URLs, omitted from the root and Features `meta.json` `pages` arrays so the
   folder does not appear in the docs sidebar. Do not add `compare` to those
