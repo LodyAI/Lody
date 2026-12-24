@@ -339,7 +339,9 @@ export async function assertLegacyRoostMigrationReady(options: {
   if (!isEncrypted || !isCloudSynced) return;
   if (nativeWriterState(client, workspaceId) === 'bound') return;
 
-  const discovered = discoverLegacyRoostStreamIds(roostDbPath, workspaceId);
+  const discovered = discoverLegacyRoostStreamIds(roostDbPath, workspaceId).filter(
+    (id) => !id.startsWith(`${workspaceId}:sh:ps1_`)
+  );
   if (discovered.length === 0) return;
 
   const routableUnpublished: string[] = [];
@@ -397,7 +399,9 @@ export async function importLegacyRoostStreams(options: {
   readonly source: string;
 }): Promise<number> {
   const { client, workspaceId, roostDbPath, isCloudSynced, isEncrypted, source } = options;
-  const discovered = discoverLegacyRoostStreamIds(roostDbPath, workspaceId);
+  const discovered = discoverLegacyRoostStreamIds(roostDbPath, workspaceId).filter(
+    (id) => !isEncrypted || !id.startsWith(`${workspaceId}:sh:ps1_`)
+  );
   if (discovered.length === 0) return 0;
 
   const unpublished: string[] = [];
@@ -543,16 +547,21 @@ export async function importLegacyRoostStreams(options: {
  *
  * Read-only against the native engine: never creates rooms or mutates markers.
  */
-export async function exportNativeRoostStreamsToLegacy(options: {
-  readonly client: NativeRoostRepoClient;
-  readonly workspaceId: string;
-  readonly legacyRepo: LoroRepo;
-  readonly roostDbPath: string;
-}): Promise<number> {
-  const { client, workspaceId, legacyRepo, roostDbPath } = options;
+export async function exportNativeRoostStreamsToLegacy(
+  options: {
+    readonly client: NativeRoostRepoClient;
+    readonly workspaceId: string;
+    readonly roostDbPath: string;
+  } & (
+    | { readonly legacyRepo: LoroRepo; readonly privateOnly?: false }
+    | { readonly privateOnly: true }
+  )
+): Promise<number> {
+  const { client, workspaceId, roostDbPath } = options;
   const queue: string[] = [];
   const seen = new Set<string>();
   const enqueue = (streamId: string) => {
+    if (options.privateOnly && !streamId.startsWith(workspaceId + ':sh:ps1_')) return;
     if (!seen.has(streamId)) {
       seen.add(streamId);
       queue.push(streamId);
@@ -562,7 +571,7 @@ export async function exportNativeRoostStreamsToLegacy(options: {
   for (const streamId of await listNativeRoostStreamIds(client, workspaceId)) {
     enqueue(streamId);
   }
-  for (const row of await legacyRepo.listDoc()) {
+  for (const row of options.privateOnly ? [] : await options.legacyRepo.listDoc()) {
     if (row.deleted || !isSessionDocRoomId(row.docId)) continue;
     const meta = row.meta as Partial<SessionMeta> | undefined;
     if (meta?.historyBackend !== 'roost') continue;

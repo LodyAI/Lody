@@ -452,7 +452,7 @@ impl lody_backend::InMemoryCredentialReloader for DesktopHostCredentialReloader 
             Err(err) => return Err(err),
         };
         if let Some(ref ctrl) = self.e2ee_controller {
-            ctrl.set_auth_token(Some(creds.token.clone()));
+            // A CLI API key is an action argument, never a Convex bearer JWT.
             ctrl.set_cli_token(Some(creds.token.clone()));
         }
         sync_control_backend_credentials(self.convex_control.as_ref(), Some(creds.clone()));
@@ -499,7 +499,7 @@ async fn attach_e2ee_controller_to_bridge(
         return;
     };
     if let Some(tok) = cli_token {
-        ctrl.set_auth_token(Some(tok.clone()));
+        // Keep the machine device grant separate from personal Convex authentication.
         ctrl.set_cli_token(Some(tok));
     }
     bridge.set_e2ee_provider(Some(
