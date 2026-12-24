@@ -38,9 +38,7 @@ use lody_core::{
     AuthAndAccessPort, BackendCapabilities, BackendNetworkPolicy, LodyControlBackend, ServerId,
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
-use lody_mobile_projection::{
-    CheckTurnQuotaResult, EditSessionResult, SendTurnResult,
-};
+use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult, SendTurnResult};
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
     SessionId, StreamsSyncToken, UserId, VirtualClock, WorkspaceId, WorkspaceSecurityMode,
