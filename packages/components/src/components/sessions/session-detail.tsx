@@ -397,6 +397,7 @@ import {
 } from '@/lib/session-workspace-path';
 import { GitLabIcon } from '@/lib/git-host-presentation';
 import { getSessionProjectAnalytics } from '@/lib/session-repo';
+import { closePersistedSessionTab } from '@/lib/session-tab-close';
 import {
   EMPTY_SESSION_TAB_ID,
   getSessionTabFallback,
@@ -3438,17 +3439,19 @@ const SessionDetail = ({
         is_active_tab: tabSessionId === activeTabSessionId,
       });
       try {
-        // A tab that never had a message is exact-deleted instead of marked
-        // closed — isTabClosed would leave an invisible durable doc. Judge
-        // emptiness from getDocMeta directly: the meta scan cache can still
-        // be cold here, and exact deletion must bypass discovery.
+        // An unused tab is exact-deleted instead of marked closed. Judge that
+        // from getDocMeta directly: the meta scan cache can still be cold
+        // here, and exact deletion must bypass discovery.
         const tabEntry = runtime
           ? await runtime.repo.getDocMeta(getSessionRoomId(tabSessionId))
           : undefined;
         if (isLoroRepoDocDeleted(tabEntry)) throw new Error('Session was deleted');
         const tabMeta = tabEntry?.meta as SessionMeta | undefined;
-        if (tabMeta && !tabMeta.lastMessageAt) {
-          await deleteSessions([tabSessionId]);
+        const outcome = await closePersistedSessionTab(tabMeta, {
+          deleteSession: () => deleteSessions([tabSessionId]),
+          markClosed: () => setSessionTabClosed(tabSessionId, true),
+        });
+        if (outcome === 'deleted') {
           captureSessionDetailEvent('session/tab_deleted_empty', {
             tab_session_id: tabSessionId,
           });
@@ -3460,7 +3463,6 @@ const SessionDetail = ({
             navigateToSessionTab(sessionId);
           }
         } else {
-          await setSessionTabClosed(tabSessionId, true);
           // The shared-close effect chooses the neighbour once hydration
           // finishes. Do not commit a fallback from this handler's partial
           // metadata snapshot.
