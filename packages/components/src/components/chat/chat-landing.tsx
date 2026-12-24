@@ -4442,7 +4442,7 @@ function WorkspaceChatLanding({
               ? {}
               : {
                   action: {
-                    label: t('sessions.freeTurnLimitUpgrade'),
+                    label: t('billing.upgradeTitle'),
                     onClick: () => {
                       capturePaywallUpgradeClicked(postHog, 'free_session_limit');
                       openSettings('billing');
@@ -8029,7 +8029,7 @@ function WorkspaceChatLanding({
       message={t(hidesBillingUi ? 'chat.sessionLimitNoticeMobile' : 'chat.sessionLimitNotice', {
         limit: FREE_SESSION_LIMIT_PER_WORKSPACE,
       })}
-      actionLabel={hidesBillingUi ? undefined : t('sessions.freeTurnLimitUpgrade')}
+      actionLabel={hidesBillingUi ? undefined : t('billing.upgradeTitle')}
       onUpgrade={() => {
         capturePaywallUpgradeClicked(postHog, 'free_session_limit');
         openSettings('billing');

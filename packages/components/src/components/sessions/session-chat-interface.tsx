@@ -9,7 +9,7 @@ import { clientPluginEvents } from '../../plugins/client-events';
 import { eventRefs, pluginInteractionOutcome } from '../../plugins/session-events';
 import { useSessionOwnerAccess } from '@/hooks/use-session-owner-access';
 import { useFireOncePerKey } from '@/hooks/use-fire-once';
-import { capturePaywallShown, capturePaywallUpgradeClicked } from '@/lib/billing-funnel-analytics';
+import { capturePaywallShown } from '@/lib/billing-funnel-analytics';
 import { MessageQuoteAction } from '../ai-gui/message-quote-action';
 import { reportMcpDefaultsBlocked } from '../chat/mcp-defaults-recovery';
 import { usePlaintextCopy } from '@/hooks/use-plaintext-copy';
@@ -205,12 +205,9 @@ import type {
 } from '@lody/shared';
 import {
   buildConversationMarkdown,
-  countPendingQueuedUserTurns,
   collectConversationMessages,
   type ConversationMessage,
-  evaluateBillingQuota,
-  FREE_SESSION_TURN_LIMIT,
-  FREE_SESSION_TURN_WARNING_REMAINING,
+  evaluateSessionTurnQuota,
   getAcpCapabilityCacheKey,
   getDeviceTimeZone,
   getMachineFlockLocalProjects,
@@ -585,7 +582,6 @@ import {
   useTurn,
 } from '@/hooks/use-conversation-view';
 import {
-  countUserTurns,
   isLatestAssistantForkBlockedByAgentSwitch,
   resolveLastAssistantTurnIds,
   resolveActiveAssistantTurnIdFromIndex,
@@ -4420,83 +4416,29 @@ export const SessionChatInterface = memo(
         t,
       ]
     );
-    const billableSessionTurnCount = useMemo(
-      () =>
-        (conversationView ? countUserTurns(conversationView) : 0) +
-        countPendingQueuedUserTurns(messageQueue),
-      // eslint-disable-next-line react-hooks/exhaustive-deps
-      [conversationVersion, conversationView, messageQueue]
-    );
     const fireTurnPaywallShownOnce = useFireOncePerKey();
-    const handleOpenBillingSettings = useCallback(() => {
-      capturePaywallUpgradeClicked(
-        postHog,
-        billableSessionTurnCount >= FREE_SESSION_TURN_LIMIT
-          ? 'free_turn_limit'
-          : 'free_turn_warning'
-      );
-      openSettings('billing');
-    }, [billableSessionTurnCount, openSettings, postHog]);
-    const freeSessionTurnNotice = useMemo(() => {
-      if (billingEntitlement?.effectivePlanTier !== 'free') {
-        return null;
-      }
-      const remaining = FREE_SESSION_TURN_LIMIT - billableSessionTurnCount;
-      if (remaining > FREE_SESSION_TURN_WARNING_REMAINING) {
-        return null;
-      }
-      return {
-        current: billableSessionTurnCount,
-        limit: FREE_SESSION_TURN_LIMIT,
-        onUpgrade: hidesBillingUi ? undefined : handleOpenBillingSettings,
-      };
-    }, [
-      billableSessionTurnCount,
-      billingEntitlement?.effectivePlanTier,
-      handleOpenBillingSettings,
-      hidesBillingUi,
-    ]);
-    const activeTurnWallKind = freeSessionTurnNotice
-      ? freeSessionTurnNotice.current >= freeSessionTurnNotice.limit
-        ? 'free_turn_limit'
-        : 'free_turn_warning'
-      : null;
-    useEffect(() => {
-      if (!postHog || !activeTurnWallKind) return;
-      if (!fireTurnPaywallShownOnce(`${session.id}:${activeTurnWallKind}`)) return;
-      capturePaywallShown(postHog, activeTurnWallKind, !hidesBillingUi);
-    }, [activeTurnWallKind, fireTurnPaywallShownOnce, hidesBillingUi, postHog, session.id]);
-    const showTurnBlockToast = useCallback(
-      (kind: 'turn_limit' | 'checkout_pending', current: number, limit: number) => {
-        if (kind === 'checkout_pending') {
-          toast.error(
-            t(
-              hidesBillingUi
-                ? 'sessions.workspaceUnavailableMobileTitle'
-                : 'sessions.workspaceCheckoutPendingTitle'
-            ),
-            {
-              description: t(
-                hidesBillingUi
-                  ? 'sessions.workspaceUnavailableMobileDescription'
-                  : 'sessions.workspaceCheckoutPendingDescription'
-              ),
-            }
-          );
-          return;
+    const showCheckoutPendingToast = useCallback(() => {
+      toast.error(
+        t(
+          hidesBillingUi
+            ? 'sessions.workspaceUnavailableMobileTitle'
+            : 'sessions.workspaceCheckoutPendingTitle'
+        ),
+        {
+          description: t(
+            hidesBillingUi
+              ? 'sessions.workspaceUnavailableMobileDescription'
+              : 'sessions.workspaceCheckoutPendingDescription'
+          ),
         }
-        toast.error(t('sessions.freeTurnLimitReachedTitle'), {
-          description: t('sessions.freeTurnLimitReachedDescription', { current, limit }),
-        });
-      },
-      [hidesBillingUi, t]
-    );
+      );
+    }, [hidesBillingUi, t]);
 
     /**
      * Synchronous, local-only send gate. Per the send hot-path invariant the
      * local history write is the accept boundary, so this must never await
-     * the network. The reactive entitlement query selects the plan while the
-     * Flock document supplies the current turn count.
+     * the network. Free workspaces have no per-session turn limit; only
+     * workspaces with a pending checkout are blocked from sending.
      */
     const guardNewBillableTurn = useCallback((): boolean => {
       if (!workspaceId) {
@@ -4508,13 +4450,11 @@ export const SessionChatInterface = memo(
         });
         return false;
       }
-      const admission = evaluateBillingQuota({
+      const admission = evaluateSessionTurnQuota({
         effectivePlanTier: billingEntitlement?.effectivePlanTier,
         checkoutPending: billingEntitlement?.checkoutPending,
-        current: billableSessionTurnCount,
-        limit: FREE_SESSION_TURN_LIMIT,
       });
-      if (!admission.allowed && admission.reason === 'checkout_pending') {
+      if (!admission.allowed) {
         if (postHog && fireTurnPaywallShownOnce(`${session.id}:checkout_pending`)) {
           capturePaywallShown(postHog, 'checkout_pending', false);
         }
@@ -4522,33 +4462,18 @@ export const SessionChatInterface = memo(
           reason: 'workspace_payment_required',
           entrypoint: 'session_chat',
         });
-        showTurnBlockToast('checkout_pending', 0, 0);
-        return false;
-      }
-      if (!admission.allowed) {
-        if (postHog && fireTurnPaywallShownOnce(`${session.id}:free_turn_limit`)) {
-          capturePaywallShown(postHog, 'free_turn_limit', !hidesBillingUi);
-        }
-        captureSessionEvent('session/input_blocked', {
-          reason: 'free_session_turn_limit_reached',
-          entrypoint: 'session_chat',
-          current_turn_count: admission.current,
-          turn_limit: admission.limit,
-        });
-        showTurnBlockToast('turn_limit', admission.current, admission.limit);
+        showCheckoutPendingToast();
         return false;
       }
       return true;
     }, [
-      billableSessionTurnCount,
       billingEntitlement?.checkoutPending,
       billingEntitlement?.effectivePlanTier,
       captureSessionEvent,
       fireTurnPaywallShownOnce,
-      hidesBillingUi,
       postHog,
       session.id,
-      showTurnBlockToast,
+      showCheckoutPendingToast,
       t,
       workspaceId,
     ]);
@@ -9723,7 +9648,6 @@ export const SessionChatInterface = memo(
                               queuedEdit ? queuedEditSelector.availableCommands : availableCommands
                             }
                             commandsEnabled={isVisible}
-                            freeTurnLimitNotice={freeSessionTurnNotice}
                             mcp={mcpSelection.menu}
                             mcpSelectionReady={mcpSelection.ready}
                             mcpAttention={mcpSelection.attention}

@@ -3342,7 +3342,7 @@ const SessionDetail = ({
                 ? {}
                 : {
                     action: {
-                      label: t('sessions.freeTurnLimitUpgrade'),
+                      label: t('billing.upgradeTitle'),
                       onClick: () => {
                         capturePaywallUpgradeClicked(postHog, 'free_session_limit');
                         openSettings('billing');

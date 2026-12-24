@@ -359,25 +359,6 @@ const styles = stylex.create({
     textUnderlineOffset: '2px',
     cursor: 'pointer',
   },
-  freeTurnNotice: {
-    flexWrap: 'wrap',
-    alignItems: 'center',
-    columnGap: 'calc(var(--spacing) * 1.5)',
-    rowGap: 'calc(var(--spacing) * 1)',
-    marginBottom: 'calc(var(--spacing) * 2)',
-    paddingBlock: 'calc(var(--spacing) * 2)',
-    paddingInline: 'calc(var(--spacing) * 3)',
-    borderColor:
-      'color-mix(in oklab, var(--color-amber-500, oklch(76.9% 0.188 70.08)) 30%, transparent)',
-    borderRadius: 'var(--radius-lg)',
-    fontSize: '0.75rem',
-    fontWeight: 500,
-    lineHeight: '1rem',
-    boxShadow: '0 1px 2px 0 rgb(0 0 0 / 0.05)',
-  },
-  freeTurnUpgrade: {
-    fontWeight: 600,
-  },
   stopGlyph: {
     borderRadius: '3px',
     backgroundColor: 'currentColor',
@@ -938,11 +919,6 @@ export interface SessionChatInputAreaProps {
   availableCommands?: AcpCommandSummary[];
   /** False while this retained composer is hidden behind another session tab. */
   commandsEnabled?: boolean;
-  freeTurnLimitNotice?: {
-    current: number;
-    limit: number;
-    onUpgrade?: () => void;
-  } | null;
   /** Per-turn MCP selection, rendered inside the composer's "+" menu. */
   mcp?: AttachmentAddMenuMcp;
   /**
@@ -1104,7 +1080,6 @@ export const SessionChatInputArea = memo(
       commandsEnabled = true,
       hideTopSpacer = false,
       firstTurnPromptPrefix,
-      freeTurnLimitNotice,
       mcp,
       onModeChange,
       onModelChange,
@@ -2635,16 +2610,6 @@ export const SessionChatInputArea = memo(
         // An edit saves through the host; scheduling and busy routing do not apply.
         const editing = queueEditRef.current !== null;
         const scheduledAt = editing ? null : scheduled.at;
-        if (freeTurnLimitNotice && freeTurnLimitNotice.current >= freeTurnLimitNotice.limit) {
-          capturePostHogEvent(postHog, 'session/input_blocked', {
-            reason: 'free_session_turn_limit_reached',
-            entrypoint: 'session_chat',
-            project_kind: sessionProjectKind,
-            workspace_id: workspaceId ?? null,
-            session_id: session.id,
-          });
-          return;
-        }
         if (isArchived) {
           capturePostHogEvent(postHog, 'session/input_blocked', {
             reason: 'session_archived',
@@ -3043,7 +3008,6 @@ export const SessionChatInputArea = memo(
         clearInput,
         clearPendingImages,
         clearPendingFiles,
-        freeTurnLimitNotice,
         isArchived,
         durableAgentRoleReady,
         mcp,
@@ -3146,8 +3110,7 @@ export const SessionChatInputArea = memo(
       isArchived ||
       isExternalHistoryRefreshing ||
       durableAgentRoleReady === false ||
-      mcpSelectionReady === false ||
-      Boolean(freeTurnLimitNotice && freeTurnLimitNotice.current >= freeTurnLimitNotice.limit);
+      mcpSelectionReady === false;
     const attachmentAddEnabled = !isArchived;
     const mentionSource = useSessionMentionSource({
       session,
@@ -3517,25 +3480,6 @@ export const SessionChatInputArea = memo(
           <span {...stylex.props(styles.externalSyncLabel)}>{externalHistorySyncLabel}</span>
         </div>
       ) : null;
-    const freeTurnLimitNoticeNode = freeTurnLimitNotice ? (
-      <div {...stylex.props(styles.amberBannerSurface, styles.freeTurnNotice)}>
-        <span>
-          {t('sessions.freeTurnLimitNotice', {
-            current: numberFormatter.format(freeTurnLimitNotice.current),
-            limit: numberFormatter.format(freeTurnLimitNotice.limit),
-          })}
-        </span>
-        {freeTurnLimitNotice.onUpgrade ? (
-          <button
-            type="button"
-            {...stylex.props(styles.amberBannerLink, styles.freeTurnUpgrade)}
-            onClick={freeTurnLimitNotice.onUpgrade}
-          >
-            {t('sessions.freeTurnLimitUpgrade')}
-          </button>
-        ) : null}
-      </div>
-    ) : null;
     /* Keep desktop actions compact while preserving the mobile touch target. */
     const primaryActionNode = queueEdit ? (
       <span {...stylex.props(styles.queueEditActions)}>
@@ -3993,7 +3937,6 @@ export const SessionChatInputArea = memo(
         <ConversationColumn>
           {hideTopSpacer ? null : <div aria-hidden="true" {...stylex.props(styles.topSpacer)} />}
           {externalHistorySyncNode}
-          {freeTurnLimitNoticeNode}
           {attachmentAddEnabled ? (
             <input
               ref={attachmentInputRef}
