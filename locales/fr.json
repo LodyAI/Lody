@@ -9657,6 +9657,7 @@
   "prs.empty.resetFilters": "Réinitialiser les filtres",
   "prs.toast.archivedSessions": "{{count}} conversation(s) liée(s) archivée(s)",
   "prs.toast.archiveFailed": "Échec de l’archivage des conversations",
+  "sidebar.repo.newChat": "Nouvelle discussion",
   "sidebar.repo.viewPullRequests": "Voir les Pull Requests",
   "prs.row.openLinkedSession": "Ouvrir la conversation",
   "commands.palette.recentSessions": "Discussions récentes",

@@ -9657,6 +9657,7 @@
   "prs.empty.resetFilters": "重設篩選",
   "prs.toast.archivedSessions": "已封存 {{count}} 個關聯對話",
   "prs.toast.archiveFailed": "封存對話失敗",
+  "sidebar.repo.newChat": "新增對話",
   "sidebar.repo.viewPullRequests": "檢視拉取請求",
   "prs.row.openLinkedSession": "開啟關聯對話",
   "commands.palette.recentSessions": "最近對話",

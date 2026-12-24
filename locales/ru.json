@@ -9803,6 +9803,7 @@
   "prs.empty.resetFilters": "Сбросить фильтры",
   "prs.toast.archivedSessions": "Архивировано связанных диалогов: {{count}}",
   "prs.toast.archiveFailed": "Не удалось архивировать диалоги",
+  "sidebar.repo.newChat": "Новый чат",
   "sidebar.repo.viewPullRequests": "Открыть Pull Requests",
   "prs.row.openLinkedSession": "Открыть диалог",
   "commands.palette.recentSessions": "Недавние чаты",
