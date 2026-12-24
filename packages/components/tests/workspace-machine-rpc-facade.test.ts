@@ -2247,6 +2247,44 @@ describe('local MCP discovery routing', () => {
       config: { entries: { 'pi:user:helper': { enabled: true } } },
     });
   });
+
+  it('requires sorbetProviders v3 for sorbet/providers-update on ordinary remote workspaces', async () => {
+    let caps: Record<string, number> = { sorbetRemoteRpc: 1, sorbetProviders: 2 };
+    const facade = createWorkspaceMachineRpcFacade({
+      workspaceId,
+      getMachineProtocolCapabilities: async () => caps,
+      targetRouter: {
+        getPlaneForMachine: () => 'cloud',
+        resolvePlaneForMachine: async () => 'cloud',
+      },
+      getStreamClient: () => {
+        throw new Error('Unexpected stream RPC before capability check');
+      },
+    });
+
+    await expect(
+      facade.requestLocalSorbetProviders(remoteMachineId, {
+        method: 'sorbet/providers-update',
+        params: {
+          configId: 'cfg-1' as never,
+          providerId: 'gateway',
+          provider: {
+            name: 'Gateway',
+            protocol: 'openai-completions',
+            baseUrl: 'https://example.test/v1',
+          },
+        },
+      })
+    ).rejects.toThrow('Sorbet custom providers are unsupported on this machine.');
+
+    caps = { sorbetRemoteRpc: 1 };
+    await expect(
+      facade.requestLocalSorbetProviders(remoteMachineId, {
+        method: 'sorbet/providers-list',
+        params: { configId: 'cfg-1' as never },
+      })
+    ).rejects.toThrow('Sorbet custom providers are unsupported on this machine.');
+  });
   it.each(['sorbet/credentials-list', 'sorbet/credentials-logout'] as const)(
     'routes remote %s only through encrypted feature RPC',
     async (method) => {

@@ -2551,6 +2551,11 @@ export class AgentClient {
     }
 
     const transport = this.transport;
+    if (this.options.agentType === 'sorbet' && transport.agentInfo) {
+      this.logger.info(
+        `[AgentClient] Sorbet ACP service initialized: ${transport.agentInfo.name}@${transport.agentInfo.version ?? 'unknown'}`
+      );
+    }
     captureAcpProtocolInitCompleted({
       ...startupAnalyticsProps,
       initDurationMs,
