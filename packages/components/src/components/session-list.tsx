@@ -117,6 +117,7 @@ import {
   SessionRowOpenedByMenuItems,
   SessionRowParentMenuItems,
   SidebarListSkeleton,
+  SidebarShowMoreButton,
   buildFoldedChildrenActivityMap,
   buildSessionRowOpenedByTreeSlot,
   SIDEBAR_HOVER_ACTION_CLASS,
@@ -516,47 +517,12 @@ const rowStyles = stylex.create({
   },
   /** The group's trailing slot. */
   groupAction: { marginRight: themeSpace[2], flexShrink: 0 },
-  /** The small square that stands in for the toggle list's chevron. */
-  toggleBox: {
-    display: 'flex',
-    height: themeSpace[4],
-    width: themeSpace[4],
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
   /** A row's own hairline edge: a transparent border that a focus ring can
       replace without moving anything. */
   rowBorder: {
     borderWidth: '1px',
     borderStyle: 'solid',
     borderColor: 'transparent',
-  },
-  /** The row that shows the rest of a group. */
-  showMore: {
-    display: 'flex',
-    height: '26px',
-    userSelect: 'none',
-    alignItems: 'center',
-    gap: themeSpace[2],
-    borderRadius: themeRadius.md,
-    paddingInline: themeSpace[2],
-    textAlign: 'left',
-    transitionProperty:
-      'color, background-color, border-color, text-decoration-color, fill, stroke',
-    transitionDuration: '150ms',
-    transitionTimingFunction: 'cubic-bezier(0.4, 0, 0.2, 1)',
-    backgroundColor: { default: 'transparent', ':hover': themeColors.sidebarHover },
-    color: {
-      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
-      ':hover': themeColors.sidebarHoverForeground,
-    },
-    // The Tailwind `focus-visible:ring-2 focus-visible:ring-sidebar-ring/40`
-    // this row used to carry declared a full box-shadow in the utilities
-    // layer, which erased the app's global inset focus ring, and the app
-    // forces Tailwind's own ring transparent — so the row showed NO focus
-    // indicator of its own. Keep that: no resting shadow, and no focus
-    // shadow.
-    boxShadow: { default: null, ':focus-visible': 'none' },
   },
   smallGlyph: { width: themeSpace[3.5], height: themeSpace[3.5] },
   /** The drag handle's own box. */
@@ -1728,9 +1694,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
       >
         {/* On a two-line row the leading and end slots sit in a box one title line
             tall, so they stay on the title line; otherwise the box disappears. */}
-        <div
-          className={showMetaLine ? lineBoxClassName : stylex.props(rowStyles.contents).className}
-        >
+        <div className={lineBoxClassName}>
           <SessionRowLeadingSlot openedByTree={openedByTreeSlot} />
         </div>
         <div {...stylex.props(showMetaLine ? rowStyles.metaColumn : rowStyles.contents)}>
@@ -1738,6 +1702,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
             className={cn(
               // Body role: conversation titles match prose in every organize mode.
               stylex.props(rowStyles.titleRow).className,
+              SIDEBAR_ROW_LINE_CLASS,
               SIDEBAR_ROW_TEXT_CLASS,
               stylex.props(sidebarSurface.title, showSelectedState && sidebarSurface.titleSelected)
                 .className
@@ -1763,9 +1728,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
           ) : null}
         </div>
         {/* Keep PR at the right edge. Line totals stay in the hover card. */}
-        <div
-          className={showMetaLine ? lineBoxClassName : stylex.props(rowStyles.contents).className}
-        >
+        <div className={lineBoxClassName}>
           <NativePluginRow
             kind="trailing"
             sessionId={session.sessionId}
@@ -2845,36 +2808,24 @@ const SessionGroupSection = memo(function SessionGroupSection({
             );
           })()}
           {canRevealRows && hasMoreRows && (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-more:${group.key}`}
               data-scope-item="row"
               data-sidebar-show-more={group.key}
-              className={cn(
-                // Same height as a conversation row (3px padding + 1px borders + 18px line).
-                SIDEBAR_CAPTION_TEXT_CLASS,
-                stylex.props(rowStyles.showMore).className
-              )}
-              aria-label={showMoreLabel}
+              label={showMoreLabel}
+              isMobile={isMobile}
               onClick={() => onShowMore?.(group.key)}
-            >
-              <span {...stylex.props(rowStyles.toggleBox)} aria-hidden="true" />
-              <span>{showMoreLabel}</span>
-            </button>
+            />
           )}
           {canRevealRows && revealedRows > 0 && (
-            <button
-              type="button"
+            <SidebarShowMoreButton
               data-id={`show-less:${group.key}`}
               data-scope-item="row"
               data-sidebar-show-less={group.key}
-              className={cn(SIDEBAR_CAPTION_TEXT_CLASS, stylex.props(rowStyles.showMore).className)}
-              aria-label={showLessLabel}
+              label={showLessLabel}
+              isMobile={isMobile}
               onClick={() => onShowLess?.(group.key)}
-            >
-              <span {...stylex.props(rowStyles.toggleBox)} aria-hidden="true" />
-              <span>{showLessLabel}</span>
-            </button>
+            />
           )}
         </div>
       )}

@@ -9,6 +9,7 @@ import {
   useLayoutEffect,
   useMemo,
   useState,
+  type ComponentPropsWithoutRef,
   type CSSProperties,
   type ReactElement,
   type ReactEventHandler,
@@ -71,7 +72,7 @@ import { getGitHubOwnerAvatarUrl } from '@/lib/github-avatar';
 import { useStableNow } from '@/hooks/use-stable-now';
 import { formatCompactRelativeTime, type RelativeTimeValue } from '@/lib/format-relative-time';
 import { SidebarShortcutPill, useSidebarRowShortcut } from './sidebar-shortcut-pill';
-import { sidebarSurface } from './sidebar-surface';
+import { SIDEBAR_ROW_LINE_CLASS, sidebarSurface } from './sidebar-surface';
 import { cn } from '@lody/views/lib/cn';
 import { withClassName } from '@/lib/stylex';
 import { themeColors } from '../style/theme-colors.stylex';
@@ -501,6 +502,42 @@ const rowParts = stylex.create({
   },
   skeletonLine: { height: themeSpace[3], minWidth: 0 },
   skeletonTail: { marginLeft: 'auto', height: themeSpace[3], width: themeSpace[8], flexShrink: 0 },
+  showMoreButton: {
+    display: 'flex',
+    width: '100%',
+    userSelect: 'none',
+    alignItems: 'center',
+    textAlign: 'left',
+    cursor: 'pointer',
+    borderWidth: '1px',
+    borderStyle: 'solid',
+    borderColor: 'transparent',
+    color: {
+      default: 'hsl(var(--sidebar-foreground-muted) / 0.8)',
+      '@media (hover: hover)': { ':hover': themeColors.sidebarHoverForeground },
+    },
+    backgroundColor: {
+      default: 'transparent',
+      '@media (hover: hover)': { ':hover': sidebar.hoverFill },
+    },
+    transitionProperty:
+      'color, background-color, border-color, outline-color, text-decoration-color, fill, stroke',
+    transitionDuration: themeDuration[150],
+    transitionTimingFunction: themeEasing['in-out'],
+    boxShadow: { default: null, ':focus-visible': 'none' },
+  },
+  showMoreGapDesktop: { gap: themeSpace[2] },
+  showMoreGapMobile: { gap: themeSpace[1.5] },
+  showMoreSpacer: {
+    width: themeSpace[3.5],
+    flexShrink: 0,
+  },
+  showMoreLabel: {
+    minWidth: 0,
+    overflow: 'hidden',
+    textOverflow: 'ellipsis',
+    whiteSpace: 'nowrap',
+  },
 });
 
 /**
@@ -2265,5 +2302,49 @@ export function SidebarListSkeleton({
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * Tail disclosure row ("Show more" / "Show less") shared by desktop sidebar
+ * session lists so it keeps the exact height (`8px + text.subheadlineLeading`)
+ * and title column alignment of a one-line session row across font-size tiers.
+ */
+export function SidebarShowMoreButton({
+  label,
+  isMobile = false,
+  onClick,
+  ...props
+}: Omit<
+  ComponentPropsWithoutRef<'button'>,
+  'type' | 'children' | 'className' | 'aria-label' | 'onClick'
+> & {
+  [key: `data-${string}`]: string | undefined;
+  label: string;
+  isMobile?: boolean;
+  onClick?: () => void;
+}) {
+  return (
+    <button
+      {...props}
+      type="button"
+      aria-label={label}
+      onClick={onClick}
+      className={cn(
+        SIDEBAR_CAPTION_TEXT_CLASS,
+        stylex.props(
+          sidebarSurface.row,
+          sidebarSurface.snug,
+          rowParts.showMoreButton,
+          isMobile ? rowParts.showMoreGapMobile : rowParts.showMoreGapDesktop
+        ).className
+      )}
+    >
+      <span
+        className={cn(stylex.props(rowParts.showMoreSpacer).className, SIDEBAR_ROW_LINE_CLASS)}
+        aria-hidden="true"
+      />
+      <span {...stylex.props(rowParts.showMoreLabel)}>{label}</span>
+    </button>
   );
 }
