@@ -130,7 +130,11 @@ export function useOpenSettings() {
           void router.navigate({ to: '/$workspaceName/settings/agent-roles', params });
           return;
         case 'lody-agent':
-          void router.navigate({ to: '/$workspaceName/settings/lody-agent', params });
+          void router.navigate({
+            to: '/$workspaceName/settings/lody-agent',
+            params,
+            search: { machine: machineId },
+          });
           return;
         case 'memory':
           void router.navigate({ to: '/$workspaceName/settings/memory', params });

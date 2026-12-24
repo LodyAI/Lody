@@ -27,7 +27,10 @@ export const panelStyles = stylex.create({
 
   plugs: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
+    gridTemplateColumns: {
+      default: 'repeat(auto-fit, minmax(250px, 1fr))',
+      '@media (max-width: 600px)': 'minmax(0, 1fr)',
+    },
     gap: '8px',
   },
   plugList: {
@@ -37,8 +40,14 @@ export const panelStyles = stylex.create({
   plug: {
     display: 'flex',
     justifyContent: 'space-between',
-    gap: '12px',
-    padding: '12px 14px',
+    gap: {
+      default: '12px',
+      '@media (max-width: 600px)': '10px',
+    },
+    padding: {
+      default: '12px 14px',
+      '@media (max-width: 600px)': '11px 12px',
+    },
     borderRadius: '12px',
     borderWidth: '1px',
     borderStyle: 'solid',
@@ -252,7 +261,10 @@ export const panelStyles = stylex.create({
 
   auto: {
     display: 'grid',
-    gridTemplateColumns: 'repeat(auto-fit, minmax(195px, 1fr))',
+    gridTemplateColumns: {
+      default: 'repeat(auto-fit, minmax(195px, 1fr))',
+      '@media (max-width: 600px)': 'minmax(0, 1fr)',
+    },
     gap: '10px',
   },
   autoCard: {
@@ -343,13 +355,30 @@ export const panelStyles = stylex.create({
   summary: { display: 'grid', borderRadius: '12px', boxShadow: `0 0 0 1px ${hx.line}` },
   summaryRow: {
     display: 'grid',
-    gridTemplateColumns: '100px 1fr auto',
+    gridTemplateColumns: {
+      default: '100px 1fr auto',
+      '@media (max-width: 600px)': '1fr auto',
+    },
     alignItems: 'center',
-    gap: '12px',
-    padding: '11px 14px',
+    columnGap: '12px',
+    rowGap: {
+      default: '0px',
+      '@media (max-width: 600px)': '4px',
+    },
+    padding: {
+      default: '11px 14px',
+      '@media (max-width: 600px)': '10px 12px',
+    },
   },
   summaryRowRuled: { borderTopWidth: '1px', borderTopStyle: 'solid', borderTopColor: hx.lineSoft },
-  summaryTerm: { fontSize: '12px', color: hx.faint },
+  summaryTerm: {
+    fontSize: '12px',
+    color: hx.faint,
+    gridColumn: {
+      default: 'auto',
+      '@media (max-width: 600px)': '1 / -1',
+    },
+  },
   summaryValue: { color: hx.ink, fontWeight: 500 },
 
   checks: {
