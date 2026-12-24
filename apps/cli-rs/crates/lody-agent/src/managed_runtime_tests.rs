@@ -674,3 +674,35 @@ fn install_cancellable_aborts_immediately_when_cancelled_and_preserves_existing(
         "existing installation must remain intact after cancelled update"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn detect_node_version_for_env_uses_login_shell_path_when_system_path_lacks_node() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let empty_sys_bin = temp.path().join("sys-bin");
+    let shell_bin = temp.path().join("shell-bin");
+    fs::create_dir_all(&empty_sys_bin).unwrap();
+    fs::create_dir_all(&shell_bin).unwrap();
+
+    let fake_node = shell_bin.join("node");
+    fs::write(&fake_node, "#!/bin/sh\necho v22.19.0\n").unwrap();
+    let mut perms = fs::metadata(&fake_node).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_node, perms).unwrap();
+
+    let mut base_env = BTreeMap::new();
+    base_env.insert("PATH".to_string(), empty_sys_bin.display().to_string());
+
+    // System PATH without node returns None (and does not poison later calls).
+    assert_eq!(detect_node_version_for_env(&base_env, None), None);
+
+    // Login-shell PATH with a new enough node resolves its version.
+    let mut shell_env = BTreeMap::new();
+    shell_env.insert("PATH".to_string(), shell_bin.display().to_string());
+    assert_eq!(
+        detect_node_version_for_env(&base_env, Some(&shell_env)),
+        Some("22.19.0".to_string())
+    );
+}

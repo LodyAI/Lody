@@ -19,7 +19,7 @@ pub mod sorbet_control;
 mod subagent_events;
 mod v2_subagents;
 
-pub use managed_runtime::pi_extensions_supported;
+pub use managed_runtime::{detect_node_version_for_env, pi_extensions_supported};
 pub use protocol::{ProtocolVersionCache, RpcId};
 pub use protocol_fsm::{AcpProtocolMachine, AcpProtocolPhase, AcpSessionOpenMethod};
 pub use quirks::{OpenPreference, ProviderId};

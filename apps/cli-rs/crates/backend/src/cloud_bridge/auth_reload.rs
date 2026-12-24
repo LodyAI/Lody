@@ -21,10 +21,13 @@ pub type ReadDaemonUpdateStatusHook =
 pub type RecordUpgradePhaseHook =
     Arc<dyn Fn(&str, &str, &str, Option<String>) -> Result<(), String> + Send + Sync>;
 
+pub type WorkspaceOnlineHook = Arc<dyn Fn(lody_ports::WorkspaceId) + Send + Sync>;
+
 pub(super) struct RemoteLifecycleState {
     pub launch_mode: String,
     pub on_restart: Option<RemoteRestartHook>,
     pub on_auth_revoked: Option<AuthRevokedHook>,
+    pub on_workspace_online: Option<WorkspaceOnlineHook>,
     pub pending_restart: Arc<AtomicBool>,
     pub automation: super::automation_rpc::RemoteAutomationState,
     pub prepare_upgrade: Option<PrepareManagedUpgradeHook>,
@@ -42,6 +45,7 @@ impl Default for RemoteLifecycleState {
             launch_mode: "unknown".to_string(),
             on_restart: None,
             on_auth_revoked: None,
+            on_workspace_online: None,
             pending_restart: Arc::new(AtomicBool::new(false)),
             automation: super::automation_rpc::RemoteAutomationState::default(),
             prepare_upgrade: None,
@@ -255,6 +259,10 @@ impl CloudSessionRuntime {
         let guard = self.remote_lifecycle.read();
         let hook = guard.automation.hook.clone()?;
         Some((hook, guard.automation.runtime_nonce.clone()))
+    }
+
+    pub(super) fn workspace_online_hook(&self) -> Option<WorkspaceOnlineHook> {
+        self.remote_lifecycle.read().on_workspace_online.clone()
     }
 
     pub(super) fn automation_request_consumed(&self, request_id: &str, now_ms: u64) -> bool {

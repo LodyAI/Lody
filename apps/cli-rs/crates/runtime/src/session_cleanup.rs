@@ -102,7 +102,11 @@ impl LoroSessionRunner {
         let host_instance = self.host_instance.read().clone();
         close_session_local_resources(
             &*self.deps.pty,
-            || self.close_session_preview(workspace_id, session_id),
+            || {
+                self.close_session_preview(workspace_id, session_id);
+                self.release_session_plugin_mcp(workspace_id, session_id);
+                self.release_workflow_provider_lease(workspace_id, session_id);
+            },
             host_instance.as_deref(),
             workspace_id,
             &SessionId(session_id.to_string()),

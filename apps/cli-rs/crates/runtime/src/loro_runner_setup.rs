@@ -86,6 +86,148 @@ impl DaemonRuntime {
             };
             worker.close_session_with_ctx(&ctx, ws, sid, reason, runtime_base_url);
         }));
+        let plugin_worker = Arc::downgrade(&self.plugin_worker);
+        let plugin_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
+        let plugin_dp = Arc::clone(&dp_for_hook);
+        let plugin_e2ee = Arc::downgrade(&self.e2ee_gateway);
+        let plugin_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
+        let plugin_machine_id = self.deps.machine_id.0.clone();
+        let plugin_deps_for_interaction = Arc::clone(&self.deps);
+        runner.set_interaction_resolved_callback(Arc::new(
+            move |ws, sid, turn_id, req_id, options, selected_opt, cancelled| {
+                let Some(worker) = plugin_worker.upgrade() else {
+                    return;
+                };
+                let ctx = plugin_ctx.clone();
+                let dp = Arc::clone(&plugin_dp);
+                let e2ee = plugin_e2ee.upgrade();
+                let enc_roots = Arc::clone(&plugin_enc_roots);
+                let machine_id = plugin_machine_id.clone();
+                let daemon_account_id = plugin_deps_for_interaction
+                    .backend
+                    .as_ref()
+                    .and_then(|b| b.control_plane().cached_authenticated_user_id())
+                    .map(|u| u.0);
+                let ws_owned = ws.clone();
+                let sid_owned = sid.to_string();
+                let turn_owned = turn_id.map(ToOwned::to_owned);
+                let req_owned = req_id.to_string();
+                let opts_owned = options.to_vec();
+                let sel_owned = selected_opt.map(ToOwned::to_owned);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || {
+                        crate::plugin_session_events::dispatch_interaction_resolved_event(
+                            &worker,
+                            &ctx,
+                            &dp,
+                            e2ee.as_ref(),
+                            &enc_roots,
+                            &ws_owned,
+                            &machine_id,
+                            daemon_account_id.as_deref(),
+                            &sid_owned,
+                            turn_owned.as_deref(),
+                            &req_owned,
+                            &opts_owned,
+                            sel_owned.as_deref(),
+                            cancelled,
+                        );
+                    }));
+                }
+            },
+        ));
+        let mcp_plugin_worker = Arc::downgrade(&self.plugin_worker);
+        let mcp_plugin_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
+        let mcp_plugin_e2ee = Arc::downgrade(&self.e2ee_gateway);
+        let mcp_plugin_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
+        let mcp_plugin_worker_rel = Arc::downgrade(&self.plugin_worker);
+        let mcp_plugin_ctx_rel = mcp_plugin_ctx.clone();
+        let mcp_plugin_mid_rel = self.deps.machine_id.0.clone();
+        runner.set_plugin_mcp_callbacks(
+            Arc::new(move |req| {
+                let (Some(worker), Some(e2ee)) =
+                    (mcp_plugin_worker.upgrade(), mcp_plugin_e2ee.upgrade())
+                else {
+                    return Ok(Vec::new());
+                };
+                crate::plugin_mcp::resolve_plugin_mcp_for_runner_turn(
+                    &worker,
+                    &mcp_plugin_ctx,
+                    &e2ee,
+                    &mcp_plugin_enc_roots,
+                    &req,
+                )
+            }),
+            Arc::new(move |ws, sid, turn_only| {
+                let Some(worker) = mcp_plugin_worker_rel.upgrade() else {
+                    return;
+                };
+                let ctx = mcp_plugin_ctx_rel.clone();
+                let ws_owned = ws.clone();
+                let mid = mcp_plugin_mid_rel.clone();
+                let sid_owned = sid.to_owned();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || {
+                        worker.release_session_mcp_mounts(
+                            &ctx, &ws_owned, &mid, &sid_owned, turn_only,
+                        );
+                    }));
+                } else {
+                    worker.release_session_mcp_mounts(&ctx, &ws_owned, &mid, &sid_owned, turn_only);
+                }
+            }),
+        );
+        let wp_worker = Arc::downgrade(&self.plugin_worker);
+        let wp_ctx = crate::plugin_worker::PluginLaunchContext::from_runtime(self);
+        let wp_e2ee = Arc::clone(&self.e2ee_gateway);
+        let wp_enc_roots = Arc::clone(&self.encrypted_plugin_root_resolver);
+        let wp_worker_rel = Arc::downgrade(&self.plugin_worker);
+        let wp_ctx_rel = wp_ctx.clone();
+        runner.set_workflow_provider_callbacks(
+            Arc::new(move |req| {
+                let Some(worker) = wp_worker.upgrade() else {
+                    return Err(lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::Unavailable,
+                        "Workflow provider unavailable",
+                    ));
+                };
+                crate::plugin_workflow_provider::resolve_workflow_provider_for_runner_turn(
+                    &worker,
+                    &wp_ctx,
+                    &wp_e2ee,
+                    &wp_enc_roots,
+                    &req,
+                )
+            }),
+            Arc::new(move |lease_id| {
+                let Some(worker) = wp_worker_rel.upgrade() else {
+                    return;
+                };
+                let ctx = wp_ctx_rel.clone();
+                let lid = lease_id.to_owned();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    drop(handle.spawn_blocking(move || {
+                        worker.release_workflow_provider(&ctx, &lid);
+                    }));
+                } else {
+                    worker.release_workflow_provider(&ctx, &lid);
+                }
+            }),
+        );
+        let runner_for_revoke = runner.clone();
+        let mut revoke_tokio_handle = None;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            revoke_tokio_handle = Some(handle);
+        }
+        self.plugin_worker
+            .set_workflow_provider_revoke_hook(Arc::new(move |lease_id, ws_id, sid| {
+                runner_for_revoke.revoke_workflow_provider_lease(
+                    lease_id,
+                    &lody_ports::WorkspaceId(ws_id.to_owned()),
+                    sid,
+                    revoke_tokio_handle.as_ref(),
+                );
+            }));
         let mcp_settlement_hook = crate::mcp_session_orchestration::build_turn_settlement_hook(
             Arc::clone(&self.deps),
             dp_for_hook,
@@ -99,20 +241,47 @@ impl DaemonRuntime {
             crate::title_generator::AutoTitleContext::from_runtime(self, dp_for_auto_title);
         let backfill_for_settlement = Arc::downgrade(&self.attachment_backfill);
         let plugin_worker_weak = Arc::downgrade(&self.plugin_worker);
-        let plugin_deps = Arc::clone(&self.deps);
         let wake_for_settlement = Arc::clone(&wake);
+        let plugin_ctx_for_settlement =
+            crate::plugin_worker::PluginLaunchContext::from_runtime(self);
+        let plugin_e2ee_for_settlement = Arc::downgrade(&self.e2ee_gateway);
+        let plugin_enc_roots_for_settlement = Arc::clone(&self.encrypted_plugin_root_resolver);
+        let plugin_machine_id_for_settlement = self.deps.machine_id.0.clone();
+        let plugin_deps = Arc::clone(&self.deps);
         runner.set_turn_settlement_hook(Arc::new(move |settlement| {
             if let Some(worker) = plugin_worker_weak.upgrade()
-                && let Some(backend) = plugin_deps.backend.as_ref()
-                && let Ok(Some(uid)) = backend.control_plane().authenticated_user_id()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
-                crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
-                    &worker,
-                    &dp_for_plugin,
-                    &plugin_deps.machine_id.0,
-                    &uid.0,
-                    &settlement,
-                );
+                let ctx = plugin_ctx_for_settlement.clone();
+                let dp = Arc::clone(&dp_for_plugin);
+                let e2ee = plugin_e2ee_for_settlement.upgrade();
+                let enc_roots = Arc::clone(&plugin_enc_roots_for_settlement);
+                let machine_id = plugin_machine_id_for_settlement.clone();
+                let daemon_account_id = plugin_deps
+                    .backend
+                    .as_ref()
+                    .and_then(|b| b.control_plane().cached_authenticated_user_id())
+                    .map(|u| u.0);
+                let settlement_owned = settlement.clone();
+                drop(handle.spawn_blocking(move || {
+                    worker.release_session_mcp_mounts(
+                        &ctx,
+                        &settlement_owned.workspace_id,
+                        &machine_id,
+                        &settlement_owned.session_id,
+                        true,
+                    );
+                    crate::conversation_parity::maybe_emit_turn_completed_from_settlement(
+                        &worker,
+                        &ctx,
+                        &dp,
+                        e2ee.as_ref(),
+                        &enc_roots,
+                        &machine_id,
+                        daemon_account_id.as_deref(),
+                        &settlement_owned,
+                    );
+                }));
             }
             crate::automation_compact::on_turn_settled(
                 &plugin_deps,

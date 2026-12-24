@@ -573,17 +573,56 @@ fn node_version_at_least(current: &str, required: &str) -> bool {
 }
 
 fn detect_host_node_version() -> Option<String> {
+    if let Some(shell_env) = crate::login_shell_env::get_cached_login_shell_env()
+        && let Some(ver) = detect_node_version_for_env(&BTreeMap::new(), Some(&shell_env))
+    {
+        return Some(ver);
+    }
     let output = Command::new("node").arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let normalized = text.trim_start_matches('v').to_string();
-    if parse_semver_triple(&normalized).is_some() {
-        Some(normalized)
-    } else {
-        None
+    parse_semver_triple(&normalized).map(|_| normalized)
+}
+
+/// Resolves the host Node version using the same merged `base_env` + login-shell `PATH`
+/// pipeline that managed Pi launches use. Never caches a failed lookup.
+pub fn detect_node_version_for_env(
+    base_env: &BTreeMap<String, String>,
+    login_shell_env: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
+    if crate::node_runtime::EMBEDDED {
+        return Some(crate::node_runtime::VERSION.to_string());
     }
+    let merged = crate::launch::env_pipeline::merge_login_shell_env(
+        base_env,
+        login_shell_env,
+        None,
+        None,
+        None,
+    );
+    let path_val = merged
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_str())?;
+    let bin_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let node_bin = std::env::split_paths(path_val)
+        .map(|dir| dir.join(bin_name))
+        .find(|p| p.is_file())?;
+    let output = Command::new(node_bin)
+        .arg("--version")
+        .env_clear()
+        .envs(&merged)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let normalized = text.trim_start_matches('v').to_string();
+    parse_semver_triple(&normalized).map(|_| normalized)
 }
 
 fn map_runtime_name(agent_type: &str) -> Option<&'static str> {

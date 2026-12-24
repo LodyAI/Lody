@@ -3,6 +3,7 @@ import test from 'node:test'
 import { EventEmitter } from 'node:events'
 import {
   METHOD_CLIENT_EXECUTE,
+  METHOD_CLIENT_SUBSCRIBE_EVENTS,
   METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE,
   METHOD_DOC_BRIDGE_CLOSE,
   METHOD_DOC_BRIDGE_OPEN,
@@ -3743,6 +3744,106 @@ void test('human-paced recovery actions survive past 30s renderer timeout while 
     assert.deepEqual(await addPasskeyPromise, { outcome: 'added', passkeys: 2 })
     assert.deepEqual(await replacePromise, { outcome: 'Committed' })
   } finally {
+    client.close('test_done')
+  }
+})
+
+void test('E2EE push listeners subscribed before bridge ready receive events and re-subscribe after port reissue', async () => {
+  const client = new AppServerBridgeClient()
+  const docBridge = new AppServerDocBridgeAdapter({ client })
+  const fallbackOnCalls = []
+  const router = createAppServerIpcRouter({
+    docBridge,
+    getCutoverState: () => ({
+      enabled: true,
+      modules: { workspaceMeta: true, roostSessions: true, todayBridge: true, e2eeRuntime: true }
+    }),
+    fallbackIpc: {
+      async invoke() {
+        return null
+      },
+      on(channel) {
+        fallbackOnCalls.push(channel)
+        return () => {}
+      },
+      send() {}
+    }
+  })
+
+  // Subscribe BEFORE any port is attached (bridge is inactive).
+  const accessLost = []
+  const stop = router.on('e2ee.accessLost', (payload) => accessLost.push(payload))
+  assert.deepEqual(
+    fallbackOnCalls,
+    [],
+    'e2ee.accessLost must not fall back to Main IPC while e2eeRuntime cutover is enabled'
+  )
+
+  const attachAndCollectSubscribes = (connectionEpoch) => {
+    const { port1, port2 } = createMockRendererPortPair()
+    const subscribes = []
+    port2.on('message', (ev) => {
+      const msg = ev.data
+      if (msg.type === 'rpc-request') {
+        if (msg.method === METHOD_CLIENT_SUBSCRIBE_EVENTS) subscribes.push(msg)
+        port2.postMessage({ type: 'rpc-response', id: msg.id, result: { ok: true } })
+      }
+    })
+    client.attachPort(port1)
+    port2.postMessage({
+      type: 'ready',
+      connectionEpoch,
+      accountEpoch: 1,
+      workspaceEpoch: 1
+    })
+    return { port2, subscribes }
+  }
+
+  try {
+    // 1. Initial port attach -> must issue client/subscribe_events and deliver event.
+    const first = attachAndCollectSubscribes(1)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(first.subscribes.length, 1, 'initial ready must send client/subscribe_events')
+    first.port2.postMessage({
+      type: 'rpc-notification',
+      method: 'client/event',
+      params: {
+        seq: 1,
+        timestampMs: 1000,
+        kind: { category: 'e2ee', kind: 'pin_rejected', workspace_id: 'ws-1', reason: 'revoked:1' }
+      }
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(accessLost.length, 1)
+    assert.equal(accessLost[0].workspaceId, 'ws-1')
+
+    // 2. Port reissue / reconnect -> must re-issue client/subscribe_events and keep delivering.
+    const second = attachAndCollectSubscribes(2)
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(
+      second.subscribes.length,
+      1,
+      'reconnect ready must re-send client/subscribe_events'
+    )
+    second.port2.postMessage({
+      type: 'rpc-notification',
+      method: 'client/event',
+      params: {
+        seq: 2,
+        timestampMs: 1001,
+        kind: {
+          category: 'e2ee',
+          kind: 'pin_rejected',
+          workspace_id: 'ws-2',
+          reason: 'pending_wipe:1'
+        }
+      }
+    })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(accessLost.length, 2)
+    assert.equal(accessLost[1].workspaceId, 'ws-2')
+  } finally {
+    stop()
     client.close('test_done')
   }
 })

@@ -32,6 +32,7 @@ pub(crate) mod delivery_runner;
 mod delivery_runner_tests;
 pub(crate) mod e2ee_acp_interaction;
 pub mod e2ee_gateway;
+pub mod e2ee_workflow_grant;
 mod finalize_runner;
 pub mod gh_shim;
 pub mod git_credential_broker;
@@ -78,13 +79,16 @@ mod native_session_archive;
 #[cfg(test)]
 mod native_session_archive_tests;
 mod notifications;
+mod plugin_mcp;
+mod plugin_session_events;
 mod plugin_worker;
+mod plugin_workflow_provider;
 mod session_inbox_deliver;
 #[cfg(test)]
 mod session_inbox_deliver_tests;
 pub mod sqlite_repo_maintenance;
 pub(crate) mod subagent_batcher;
-pub use plugin_worker::EncryptedPluginRootResolver;
+pub use plugin_worker::{DeclaredWorkflowGrantCheck, EncryptedPluginRootResolver};
 pub mod pr_poller_runner;
 mod project_group;
 mod project_ops;
@@ -111,6 +115,7 @@ mod session_goal;
 mod session_history_sink;
 mod session_usage;
 pub mod sorbet_bridge;
+mod sorbet_retire;
 mod sorbet_rpc;
 mod startup_supervisors;
 pub mod system_effects;
@@ -2376,6 +2381,14 @@ impl DaemonRuntime {
         }
     }
 
+    pub fn flush_workspace_usage(&self, workspace_id: &WorkspaceId) {
+        if let Some(ref runner) = self.loro_runner {
+            runner
+                .usage
+                .flush_workspace_pending(self.deps.backend.as_ref(), workspace_id);
+        }
+    }
+
     pub async fn shutdown(&self) {
         self.shutdown_with_budget(self.settling_timeout.max(self.cancel_drain_timeout))
             .await;
@@ -2406,6 +2419,24 @@ impl DaemonRuntime {
         let root_scope = self.root_scope.lock().take();
         if let Some(scope) = root_scope {
             scope.shutdown(budget).await;
+        }
+        let sorbet_dir = self
+            .project_catalog_data_dir
+            .as_ref()
+            .map(|dir| dir.join("sorbet"))
+            .or_else(|| {
+                lody_env::HostEnv::from_process()
+                    .ok()
+                    .map(|host| host.data_dir.join("sorbet"))
+            });
+        if let Some(sorbet_dir) = sorbet_dir {
+            let retire_budget = budget.min(crate::sorbet_retire::SORBET_SERVICE_RETIRE_BUDGET);
+            let retired =
+                crate::sorbet_retire::retire_sorbet_acp_service(&sorbet_dir, retire_budget).await;
+            lody_telemetry::tracing::debug!(
+                retired,
+                "sorbet ACP service retire completed during daemon shutdown"
+            );
         }
         self.tonbo_hold.stop_bounded(budget).await;
     }
@@ -2654,7 +2685,7 @@ impl DaemonRuntime {
                 root_path,
                 skill_dirs,
                 known_fingerprint,
-                ..
+                include_display_names,
             } => {
                 let resolved_root = self.resolve_project_root_for_query(
                     &workspace_id,
@@ -2665,6 +2696,7 @@ impl DaemonRuntime {
                     &resolved_root,
                     &skill_dirs,
                     known_fingerprint.as_deref(),
+                    include_display_names,
                 )?;
                 Ok(AppResponse::ProjectSkillsListed(listing))
             }
@@ -2673,12 +2705,14 @@ impl DaemonRuntime {
                 known_fingerprint,
                 data_dir,
                 magpie_gateway_url,
+                include_display_names,
             } => {
                 let listing = self.deps.worktree.list_global_skills(
                     &home_dir,
                     known_fingerprint.as_deref(),
                     data_dir.as_deref(),
                     magpie_gateway_url.as_deref(),
+                    include_display_names,
                 )?;
                 Ok(AppResponse::ProjectSkillsListed(listing))
             }

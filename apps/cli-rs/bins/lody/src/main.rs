@@ -1326,6 +1326,7 @@ fn main() -> ExitCode {
             }
             let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
                 .build()
             {
                 Ok(rt) => rt,
@@ -1413,6 +1414,12 @@ fn main() -> ExitCode {
                             cancel.cancel();
                         })));
                     }
+                    let usage_rt = Arc::downgrade(&runtime);
+                    bridge.set_workspace_online_hook(Some(Arc::new(move |ws| {
+                        if let Some(rt) = usage_rt.upgrade() {
+                            rt.flush_workspace_usage(&ws);
+                        }
+                    })));
                     if host_env.local_supervisor_identity().is_some()
                         && lody_backend::current_rust_daemon_platform().is_some()
                     {
@@ -1564,6 +1571,7 @@ fn main() -> ExitCode {
                         bridge.set_remote_lifecycle("daemon", None);
                         bridge.set_remote_automation_hook(None);
                         bridge.set_auth_revoked_hook(None);
+                        bridge.set_workspace_online_hook(None);
                         bridge.set_remote_upgrade_hook(None, None);
                         bridge.set_remote_upgrade_status_hooks(None, None);
                         drop(bridge);

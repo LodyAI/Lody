@@ -21,8 +21,8 @@ use lody_ports::{
     CloudScheduleAlarmUpsertResult, CloudScheduleRequesterCheck, ControlPlanePort, EntitlementPort,
     EntitlementStatus, IceServerConfig, IrohRelaySet, MachineAccessCheck, MachineAccessDecision,
     MachineId, PlatformCapability, PortError, PortErrorKind, PortResult, PullRequestAssociation,
-    ScmProviderKind, ScmRepoCredential, SessionId, SessionUsageReport, StreamsSyncToken,
-    UsageReportingPort, UserId, WorkspaceId,
+    ScmProviderKind, ScmProviderPort, ScmRepoCredential, SessionId, SessionUsageReport,
+    StreamsSyncToken, UsageReportingPort, UserId, WorkspaceId,
 };
 use parking_lot::RwLock;
 use serde::Serialize;
@@ -1166,11 +1166,37 @@ impl ScmControlPort for ConvexControlBackend {
 
     async fn associate_pull_request(
         &self,
-        _association: &PullRequestAssociation,
+        association: &PullRequestAssociation,
     ) -> PortResult<bool> {
-        Err(PortError::capability_unavailable(
-            "scm.associate_pull_request",
-        ))
+        if !self.profile.supports(PlatformCapability::ScmIntegration) {
+            return Err(PortError::capability_unavailable("scm_integration"));
+        }
+        let token = self.require_token()?;
+        let res = tokio::time::timeout(
+            Duration::from_secs(10),
+            self.current_convex().call_convex(
+                "action",
+                "github:associatePullRequestForCli",
+                json!({
+                    "workspaceId": association.workspace_id.0,
+                    "sessionId": association.session_id.0,
+                    "repoFullName": association.repo_full_name,
+                    "prNumber": association.pr_number,
+                    "prUrl": association.pr_url,
+                    "branch": association.branch,
+                    "status": association.status,
+                    "cliToken": token,
+                }),
+            ),
+        )
+        .await
+        .map_err(|_| {
+            PortError::new(
+                PortErrorKind::Unavailable,
+                "associatePullRequestForCli timed out",
+            )
+        })?;
+        res.map(|_| true)
     }
 }
 
@@ -1889,6 +1915,42 @@ impl UsageReportingPort for ControlBackendPortAdapter {
     }
 }
 
+impl ScmProviderPort for ControlBackendPortAdapter {
+    fn provider_kind(&self) -> &ScmProviderKind {
+        self.control
+            .scm()
+            .map(ScmControlPort::provider_kind)
+            .unwrap_or(&ScmProviderKind::GitHubCloud)
+    }
+
+    fn issue_repo_write_token(
+        &self,
+        workspace_id: &WorkspaceId,
+        repo_full_name: &str,
+        requester: &UserId,
+        machine_id: &MachineId,
+    ) -> PortResult<ScmRepoCredential> {
+        let scm = self
+            .control
+            .scm()
+            .ok_or_else(|| PortError::capability_unavailable("scm_integration"))?;
+        Self::run_sync(scm.issue_repo_write_token(
+            workspace_id,
+            repo_full_name,
+            requester,
+            machine_id,
+        ))
+    }
+
+    fn associate_pull_request(&self, association: &PullRequestAssociation) -> PortResult<bool> {
+        let scm = self
+            .control
+            .scm()
+            .ok_or_else(|| PortError::capability_unavailable("scm_integration"))?;
+        Self::run_sync(scm.associate_pull_request(association))
+    }
+}
+
 impl BackendPort for ControlBackendPortAdapter {
     fn authorize_github_checkout(
         &self,
@@ -1954,6 +2016,10 @@ impl BackendPort for ControlBackendPortAdapter {
 
     fn control_plane(&self) -> &dyn ControlPlanePort {
         self
+    }
+
+    fn scm_provider(&self) -> Option<&dyn ScmProviderPort> {
+        self.control.scm().map(|_| self as &dyn ScmProviderPort)
     }
 
     fn entitlement(&self) -> Option<&dyn EntitlementPort> {

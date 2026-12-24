@@ -714,8 +714,9 @@ impl WorktreePort for GitWorktreeManager {
         root: &Path,
         skill_dirs: &[String],
         known_fingerprint: Option<&str>,
+        include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
-        list_project_skills(root, skill_dirs, known_fingerprint)
+        list_project_skills(root, skill_dirs, known_fingerprint, include_display_names)
     }
 
     fn list_global_skills(
@@ -724,8 +725,15 @@ impl WorktreePort for GitWorktreeManager {
         known_fingerprint: Option<&str>,
         data_dir: Option<&Path>,
         magpie_gateway_url: Option<&str>,
+        include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
-        list_global_skills(home_dir, known_fingerprint, data_dir, magpie_gateway_url)
+        list_global_skills(
+            home_dir,
+            known_fingerprint,
+            data_dir,
+            magpie_gateway_url,
+            include_display_names,
+        )
     }
 
     fn resolve_session_worktree_path(

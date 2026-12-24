@@ -1162,6 +1162,8 @@ pub struct ProjectSkillEntry {
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -1461,6 +1463,7 @@ pub trait WorktreePort: Send + Sync {
         _root: &Path,
         _skill_dirs: &[String],
         _known_fingerprint: Option<&str>,
+        _include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),
@@ -1474,6 +1477,7 @@ pub trait WorktreePort: Send + Sync {
         _known_fingerprint: Option<&str>,
         _data_dir: Option<&Path>,
         _magpie_gateway_url: Option<&str>,
+        _include_display_names: bool,
     ) -> PortResult<ProjectSkillsListing> {
         Ok(ProjectSkillsListing {
             groups: Vec::new(),

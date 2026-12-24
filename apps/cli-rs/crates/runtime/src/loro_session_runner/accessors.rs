@@ -354,6 +354,7 @@ impl LoroSessionRunner {
                         let now_ms = self.deps.clock.now_epoch_ms().as_u64();
                         let resolve_req_id = request_id.clone();
                         let resolve_tcid = perm_meta.tool_call_id.clone();
+                        let resolve_opt = selected_option_id.clone();
                         if forward_loro_permission_reply(
                             &sink,
                             &perm_meta,
@@ -373,9 +374,20 @@ impl LoroSessionRunner {
                             self.notifications.spawn_permission_resolved(
                                 ws.clone(),
                                 session_id.to_string(),
-                                resolve_req_id,
+                                resolve_req_id.clone(),
                                 resolve_tcid,
                             );
+                            if let Some(cb) = self.interaction_resolved.read().clone() {
+                                cb(
+                                    &ws,
+                                    session_id,
+                                    active_tid.as_deref(),
+                                    &resolve_req_id,
+                                    &perm_meta.options,
+                                    resolve_opt.as_deref(),
+                                    cancelled,
+                                );
+                            }
                             forwarded = true;
                         }
                     }
@@ -990,6 +1002,110 @@ impl LoroSessionRunner {
         *self.preview_cleanup.write() = Some(cb);
     }
 
+    pub(crate) fn set_interaction_resolved_callback(&self, cb: super::InteractionResolvedCallback) {
+        *self.interaction_resolved.write() = Some(cb);
+    }
+
+    pub(crate) fn set_plugin_mcp_callbacks(
+        &self,
+        resolve: super::PluginMcpResolveCallback,
+        release: super::PluginMcpReleaseCallback,
+    ) {
+        *self.plugin_mcp_resolve.write() = Some(resolve);
+        *self.plugin_mcp_release.write() = Some(release);
+    }
+
+    pub(crate) fn release_session_plugin_mcp(&self, workspace_id: &WorkspaceId, session_id: &str) {
+        if let Some(cb) = self.plugin_mcp_release.read().clone() {
+            cb(workspace_id, session_id, false);
+        }
+    }
+
+    pub(crate) fn set_workflow_provider_callbacks(
+        &self,
+        acquire: super::WorkflowProviderAcquireCallback,
+        release: super::WorkflowProviderReleaseCallback,
+    ) {
+        *self.workflow_provider_acquire.write() = Some(acquire);
+        *self.workflow_provider_release.write() = Some(release);
+    }
+
+    pub(crate) fn record_workflow_provider_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        lease_id: String,
+    ) {
+        let prev = self
+            .workflow_provider_leases
+            .lock()
+            .insert((workspace_id.0.clone(), session_id.to_owned()), lease_id);
+        if let Some(old_lease) = prev
+            && let Some(cb) = self.workflow_provider_release.read().clone()
+        {
+            cb(&old_lease);
+        }
+    }
+
+    pub(crate) fn release_workflow_provider_lease(
+        &self,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+    ) {
+        let lease = self
+            .workflow_provider_leases
+            .lock()
+            .remove(&(workspace_id.0.clone(), session_id.to_owned()));
+        if let Some(lease_id) = lease
+            && let Some(cb) = self.workflow_provider_release.read().clone()
+        {
+            cb(&lease_id);
+        }
+    }
+
+    /// Terminates the session's active ACP agent process when the plugin worker revokes
+    /// its workflow provider lease (e.g. plugin disabled, reloaded, or uninstalled).
+    pub(crate) fn revoke_workflow_provider_lease(
+        &self,
+        lease_id: &str,
+        workspace_id: &WorkspaceId,
+        session_id: &str,
+        tokio_handle: Option<&tokio::runtime::Handle>,
+    ) {
+        let matched = {
+            let mut leases = self.workflow_provider_leases.lock();
+            let key = (workspace_id.0.clone(), session_id.to_owned());
+            match leases.get(&key) {
+                Some(current) if lease_id.is_empty() || current == lease_id => {
+                    leases.remove(&key);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !matched {
+            return;
+        }
+        let runner = self.clone();
+        let ws = workspace_id.clone();
+        let sid = session_id.to_owned();
+        let handle = tokio_handle
+            .cloned()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        if let Some(handle) = handle {
+            drop(handle.spawn(async move {
+                runner.close_session_all_resources(&ws, &sid, false).await;
+            }));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn invoke_settlement_hook_for_test(&self, settlement: super::LoroTurnSettlement) {
+        if let Some(hook) = self.settlement_hook.read().clone() {
+            hook(settlement);
+        }
+    }
+
     pub(crate) fn set_host_instance(&self, host_instance: String) {
         *self.host_instance.write() = Some(host_instance);
     }
@@ -1106,6 +1222,9 @@ impl LoroSessionRunner {
             )
             .await,
         );
+        self.usage
+            .flush_all_pending_bounded(self.deps.backend.as_ref(), Duration::from_secs(2))
+            .await;
         let bg_tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut map = self.background_tasks.lock();
             std::mem::take(&mut *map).into_values().collect()

@@ -56,6 +56,26 @@ async fn mock_convex_rpc(
         .unwrap_or("");
 
     let value = match path {
+        "github:associatePullRequestForCli" => {
+            if tok != st.expected_token {
+                return Json(json!({
+                    "status": "error",
+                    "errorMessage": "Unauthorized: invalid token"
+                }));
+            }
+            let repo = args
+                .get("repoFullName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if repo == "unlinked/repo" {
+                return Json(json!({
+                    "status": "error",
+                    "errorCode": "NOT_FOUND",
+                    "errorMessage": "repository_not_linked"
+                }));
+            }
+            json!({ "ok": true })
+        }
         "deviceAuth:listMyWorkspacesForCliToken" => {
             if tok == st.expected_token {
                 json!({
@@ -458,7 +478,7 @@ async fn convex_control_backend_adapts_supported_ports_and_gates_missing_capabil
         .kind,
         PortErrorKind::NotFound
     );
-    assert_eq!(
+    assert!(
         scm.associate_pull_request(&PullRequestAssociation {
             workspace_id: WorkspaceId("ws_1".to_string()),
             session_id: SessionId("sess_1".to_string()),
@@ -469,9 +489,20 @@ async fn convex_control_backend_adapts_supported_ports_and_gates_missing_capabil
             status: "open".to_string(),
         })
         .await
-        .unwrap_err()
-        .kind,
-        PortErrorKind::CapabilityUnavailable
+        .expect("associate pull request")
+    );
+    assert!(
+        scm.associate_pull_request(&PullRequestAssociation {
+            workspace_id: WorkspaceId("ws_1".to_string()),
+            session_id: SessionId("sess_1".to_string()),
+            repo_full_name: "unlinked/repo".to_string(),
+            pr_number: 2,
+            pr_url: "https://example.test/pr/2".to_string(),
+            branch: "feat/x".to_string(),
+            status: "open".to_string(),
+        })
+        .await
+        .is_err()
     );
 
     // PreviewTunnelPort

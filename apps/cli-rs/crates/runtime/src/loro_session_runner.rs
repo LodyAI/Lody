@@ -92,6 +92,23 @@ pub(crate) type PreviewCleanupCallback = Arc<
         + Send
         + Sync,
 >;
+pub(crate) type InteractionResolvedCallback =
+    Arc<dyn Fn(&WorkspaceId, &str, Option<&str>, &str, &[Value], Option<&str>, bool) + Send + Sync>;
+pub(crate) type PluginMcpResolveCallback = Arc<
+    dyn Fn(crate::plugin_mcp::PluginMcpTurnBindingRequest) -> PortResult<Vec<McpServerMount>>
+        + Send
+        + Sync,
+>;
+pub(crate) type PluginMcpReleaseCallback = Arc<dyn Fn(&WorkspaceId, &str, bool) + Send + Sync>;
+pub(crate) type WorkflowProviderAcquireCallback = Arc<
+    dyn Fn(
+            crate::plugin_workflow_provider::WorkflowProviderAcquireRequest,
+        ) -> PortResult<crate::plugin_workflow_provider::WorkflowProviderLease>
+        + Send
+        + Sync,
+>;
+pub(crate) type WorkflowProviderReleaseCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 pub(crate) struct LoroSessionRunner {
     pub(crate) deps: Arc<DaemonDependencies>,
@@ -102,6 +119,12 @@ pub(crate) struct LoroSessionRunner {
     settlement_hook: Arc<RwLock<Option<TurnSettlementHook>>>,
     supervisor_wake: Arc<RwLock<Option<SupervisorWakeCallback>>>,
     preview_cleanup: Arc<RwLock<Option<PreviewCleanupCallback>>>,
+    interaction_resolved: Arc<RwLock<Option<InteractionResolvedCallback>>>,
+    plugin_mcp_resolve: Arc<RwLock<Option<PluginMcpResolveCallback>>>,
+    plugin_mcp_release: Arc<RwLock<Option<PluginMcpReleaseCallback>>>,
+    workflow_provider_acquire: Arc<RwLock<Option<WorkflowProviderAcquireCallback>>>,
+    workflow_provider_release: Arc<RwLock<Option<WorkflowProviderReleaseCallback>>>,
+    workflow_provider_leases: Arc<Mutex<BTreeMap<(String, String), String>>>,
     pub(crate) host_instance: Arc<RwLock<Option<String>>>,
     pub(crate) lifecycle_tracker: Arc<Mutex<crate::session_cleanup::SessionLifecycleTracker>>,
     mcp_endpoint: Arc<RwLock<Option<McpHttpEndpointConfig>>>,
@@ -195,6 +218,12 @@ impl LoroSessionRunner {
             settlement_hook: Arc::new(RwLock::new(None)),
             supervisor_wake: Arc::new(RwLock::new(None)),
             preview_cleanup: Arc::new(RwLock::new(None)),
+            interaction_resolved: Arc::new(RwLock::new(None)),
+            plugin_mcp_resolve: Arc::new(RwLock::new(None)),
+            plugin_mcp_release: Arc::new(RwLock::new(None)),
+            workflow_provider_acquire: Arc::new(RwLock::new(None)),
+            workflow_provider_release: Arc::new(RwLock::new(None)),
+            workflow_provider_leases: Arc::new(Mutex::new(BTreeMap::new())),
             host_instance: Arc::new(RwLock::new(None)),
             lifecycle_tracker: Arc::new(Mutex::new(
                 crate::session_cleanup::SessionLifecycleTracker::default(),
@@ -1212,6 +1241,12 @@ impl LoroSessionRunner {
         } else {
             false
         };
+        let workflow_provider_acquire = self.workflow_provider_acquire.read().clone();
+        let agent_role_id_for_provider = meta_fields.as_ref().and_then(|m| {
+            m.get("agentRoleId")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        });
         let prepared = match prepare_loro_turn_start(
             &self.deps,
             &self.data_plane,
@@ -1226,6 +1261,8 @@ impl LoroSessionRunner {
             &sink,
             slot,
             &self.shutdown_token,
+            workflow_provider_acquire.as_ref(),
+            agent_role_id_for_provider.as_deref(),
         )
         .await
         {
@@ -1242,6 +1279,9 @@ impl LoroSessionRunner {
                 return TurnExecOutcome::Completed;
             }
         };
+        if let Some(lease_id) = prepared.workflow_provider_lease_id {
+            self.record_workflow_provider_lease(workspace_id, session_id, lease_id);
+        }
         let (mut cfg, cwd, fingerprint) = (prepared.cfg, prepared.cwd, prepared.fingerprint);
         let (managed_profile, gitlab_config_entries) =
             (prepared.managed_profile, prepared.gitlab_config_entries);
@@ -1303,7 +1343,7 @@ impl LoroSessionRunner {
 
         let mcp_turn_context =
             self.build_mcp_turn_context(workspace_encrypted, meta, &turn, turn_verified);
-        let external_mcp = resolve_external_mcp_for_turn_with_leases(
+        let mut external_mcp = resolve_external_mcp_for_turn_with_leases(
             Some(Arc::clone(&self.data_plane)),
             workspace_id,
             &SessionId(session_id.to_owned()),
@@ -1311,6 +1351,72 @@ impl LoroSessionRunner {
             mcp_turn_context,
         )
         .await;
+        let resolve_plugin_mcp = self.plugin_mcp_resolve.read().clone();
+        if let Some(resolve_plugin_mcp) = resolve_plugin_mcp {
+            let daemon_account_id = self
+                .deps
+                .backend
+                .as_ref()
+                .and_then(|b| b.control_plane().cached_authenticated_user_id())
+                .map(|u| u.0);
+            let plugin_req = crate::plugin_mcp::PluginMcpTurnBindingRequest {
+                workspace_id: workspace_id.clone(),
+                machine_id: self.deps.machine_id.0.clone(),
+                session_id: session_id.to_owned(),
+                daemon_account_id,
+                requester_user_id: turn
+                    .user_id
+                    .clone()
+                    .unwrap_or_else(|| "local-host".to_string()),
+                project_id: meta_fields.as_ref().and_then(|m| {
+                    let proj = m.get("project")?;
+                    if proj.get("kind").and_then(Value::as_str) == Some("local") {
+                        proj.get("localProjectId")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    } else {
+                        None
+                    }
+                }),
+                agent_role_id: meta_fields
+                    .as_ref()
+                    .and_then(|m| m.get("agentRoleId").and_then(Value::as_str))
+                    .map(ToOwned::to_owned),
+                mcp_server_ids: turn.mcp_server_ids.clone(),
+                turn_id: assistant_id.clone(),
+                source_turn_id: turn_id.clone(),
+                is_child_session: meta_fields
+                    .as_ref()
+                    .and_then(|m| m.get("parentSessionId").and_then(Value::as_str))
+                    .is_some(),
+            };
+            let plugin_mounts = tokio::task::spawn_blocking(move || resolve_plugin_mcp(plugin_req))
+                .await
+                .map_err(|err| {
+                    lody_ports::PortError::new(
+                        lody_ports::PortErrorKind::Internal,
+                        format!("Plugin MCP binding task failed: {err}"),
+                    )
+                })
+                .and_then(|r| r);
+            match plugin_mounts {
+                Ok(mounts) => external_mcp.mounts.extend(mounts),
+                Err(err) => {
+                    self.finish_simple_failure(
+                        workspace_id,
+                        session_id,
+                        &turn_id,
+                        &assistant_id,
+                        &err.message,
+                        slot,
+                        &sink,
+                    )
+                    .await;
+                    roost_steer::clear_slot_active_assistant_id(slot);
+                    return TurnExecOutcome::Completed;
+                }
+            }
+        }
         let mut mcp_selection_digest = external_mcp_digest(&external_mcp.mounts);
         if let Err(err) = crate::memory_providers::apply_turn_memory_binding(
             raw_turn_input_cfg.as_ref(),

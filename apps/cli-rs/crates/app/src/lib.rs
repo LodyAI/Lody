@@ -619,12 +619,14 @@ pub enum AppQuery {
         root_path: Option<PathBuf>,
         skill_dirs: Vec<String>,
         known_fingerprint: Option<String>,
+        include_display_names: bool,
     },
     ListGlobalSkills {
         home_dir: PathBuf,
         known_fingerprint: Option<String>,
         data_dir: Option<PathBuf>,
         magpie_gateway_url: Option<String>,
+        include_display_names: bool,
     },
     ListWorktreeFiles {
         workspace_id: WorkspaceId,
@@ -1282,6 +1284,13 @@ pub fn enforce_query_policy(caller: &VerifiedPrincipal, query: &AppQuery) -> Por
     Ok(())
 }
 
+/// Host-verified workflow grant context for encrypted `plugin/catalog` and `plugin/control` RPCs.
+#[derive(Debug, Clone, Default)]
+pub struct EncryptedPluginWorkflowContext {
+    pub target_device: Option<String>,
+    pub grant_signature: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteE2eeRpcEnvelope {
@@ -1684,6 +1693,11 @@ pub trait ApplicationService: Send + Sync {
         json!({ "enabled": false, "workspaces": [] })
     }
 
+    /// Returns the last disk-full storage write failure (`SQLITE_FULL` / `ENOSPC`), if any.
+    fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        None
+    }
+
     /// Returns whether `workspace_id` is currently managed as an encrypted workspace.
     fn is_workspace_encrypted(&self, _workspace_id: &str) -> bool {
         false
@@ -1888,12 +1902,14 @@ pub trait ApplicationService: Send + Sync {
     }
 
     /// Dispatches an encrypted-workspace `plugin/*` machine RPC through the lazy plugin worker.
+    #[allow(clippy::too_many_arguments)]
     fn plugin_machine_rpc_encrypted(
         &self,
         _caller: &VerifiedPrincipal,
         _workspace_id: &WorkspaceId,
         _machine_owner: bool,
         _scope_grant: Option<Value>,
+        _workflow_ctx: Option<&EncryptedPluginWorkflowContext>,
         _method: &str,
         _params: &Value,
     ) -> PortResult<Value> {

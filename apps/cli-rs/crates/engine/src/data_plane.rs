@@ -103,7 +103,21 @@ impl LoroEngineHub {
 
         let mut active = self.active_v3_contexts.lock();
         active.retain(|_, value| value.strong_count() > 0);
-        let protocol_caps = e2ee_capabilities(snapshot, remote_control);
+        let mut protocol_caps = e2ee_capabilities(snapshot, remote_control);
+        let node_ver = self.host_node_version.read().clone();
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut protocol_caps,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            node_ver.as_deref(),
+        );
+        if self
+            .preview_control_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            protocol_caps["previewControl"] = json!(2);
+            protocol_caps["previewStopProcess"] = json!(1);
+        }
         let ops = vec![
             FlockOp::Put {
                 key: flock_key(&["m", &machine_room_id, "codeCollabV3E2eeContext"]),
@@ -399,7 +413,7 @@ fn default_machine_protocol_capabilities() -> Value {
         "localProjectCreateDirectory": 1,
         "localProjectRemoval": 1,
         "localProjectFileSearch": 1,
-        "localProjectSkillsFingerprint": 1,
+        "localProjectSkillsFingerprint": 2,
         "localFileResources": 1,
         "localAttachmentDownload": 1,
         "fileDownload": 1,
@@ -451,15 +465,6 @@ fn default_machine_protocol_capabilities() -> Value {
     caps["managedRuntimeUpdates"] = json!(1);
     caps["agentAccountProfiles"] = json!(1);
     caps["codexAuthProfiles"] = json!(1);
-    if serde_json::from_str::<Value>(include_str!(
-        "../../../../cli/src/agent/pi-runtime-manifest.json"
-    ))
-    .ok()
-    .and_then(|v| v["piExtensionsProtocolVersion"].as_u64())
-        == Some(1)
-    {
-        caps["piExtensions"] = json!(1);
-    }
     caps
 }
 
@@ -1420,6 +1425,10 @@ impl DataPlaneSyncPort for LoroEngineHub {
         ))
     }
 
+    fn storage_write_failure(&self) -> Option<lody_ports::StorageWriteFailureSnapshot> {
+        LoroEngineHub::storage_write_failure(self)
+    }
+
     fn register_local_machine(
         &self,
         workspace_id: &WorkspaceId,
@@ -1457,6 +1466,23 @@ impl DataPlaneSyncPort for LoroEngineHub {
             None if encrypted => encrypted_machine_protocol_capabilities(),
             None => default_machine_protocol_capabilities(),
         };
+        let node_ver = self.host_node_version.read().clone();
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut protocol_capabilities,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            node_ver.as_deref(),
+        );
+        self.registered_machines
+            .write()
+            .insert((workspace_id.clone(), registration.machine_id.clone()));
+        if self
+            .preview_control_enabled
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            protocol_capabilities["previewControl"] = json!(2);
+            protocol_capabilities["previewStopProcess"] = json!(1);
+        }
         if !encrypted
             && self
                 .managed_daemon_updates
@@ -2827,9 +2853,43 @@ mod tests {
         assert_eq!(caps["providerRateLimitsRefresh"], 1);
         assert_eq!(caps["projectRepositoryMembers"], 1);
         assert_eq!(caps["bugReportClientLog"], 1);
-        assert_eq!(caps["piExtensions"], 1);
         assert_eq!(caps["localProjectHistoryProvider"], 1);
         assert_eq!(caps["multiRepoProject"], 1);
+
+        let mut supported = json!({});
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut supported,
+            "macos",
+            "aarch64",
+            Some("22.19.0"),
+        );
+        assert_eq!(supported["builtinPi"], 1);
+        assert_eq!(supported["piExtensions"], 1);
+
+        let mut old_node = json!({});
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut old_node,
+            "macos",
+            "aarch64",
+            Some("22.18.9"),
+        );
+        assert_eq!(old_node.get("builtinPi"), None);
+        assert_eq!(old_node.get("piExtensions"), None);
+
+        let mut missing_node = json!({});
+        crate::hub::apply_builtin_pi_capabilities(&mut missing_node, "linux", "x86_64", None);
+        assert_eq!(missing_node.get("builtinPi"), None);
+        assert_eq!(missing_node.get("piExtensions"), None);
+
+        let mut unsupported_arch = json!({});
+        crate::hub::apply_builtin_pi_capabilities(
+            &mut unsupported_arch,
+            "linux",
+            "riscv64",
+            Some("24.0.0"),
+        );
+        assert_eq!(unsupported_arch.get("builtinPi"), None);
+        assert_eq!(unsupported_arch.get("piExtensions"), None);
     }
 
     #[test]

@@ -862,7 +862,7 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
         cfg.storage_lease_mode = self.config.storage_lease_mode;
         cfg.use_storage_lease = self.config.use_storage_lease;
         cfg.preacquired_storage_lease = self.config.preacquired_storage_lease.clone();
-        cfg.default_cwd = Some(self.config.data_dir.clone());
+        cfg.default_cwd = None;
         cfg.enable_mcp_stdio_mount = false;
         cfg.launch_mode = Some("electron".to_string());
 
@@ -995,11 +995,19 @@ impl DaemonSubsystemFactory for LocalDaemonSubsystemFactory {
                 .is_none_or(|env| !env.mcp_http_disabled);
             let service = Arc::clone(&runtime) as Arc<dyn ApplicationService>;
             #[cfg(feature = "connected")]
-            let remote_automation = Some(Arc::new(
-                crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring::new(
-                    Arc::downgrade(&service),
-                ),
-            ));
+            let remote_automation = {
+                let usage_rt = Arc::downgrade(&runtime);
+                Some(Arc::new(
+                    crate::remote_automation_wiring::EmbeddedRemoteAutomationWiring::new(
+                        Arc::downgrade(&service),
+                    )
+                    .with_workspace_online_hook(Arc::new(move |ws| {
+                        if let Some(rt) = usage_rt.upgrade() {
+                            rt.flush_workspace_usage(&ws);
+                        }
+                    })),
+                ))
+            };
             let data_plane = Some(Arc::clone(&engine_hub) as Arc<dyn lody_app::DataPlaneSyncPort>);
             let (remote_sync, deferred_remote_sync) = match self.config.remote_sync.clone() {
                 Some(bridge) => (Some(bridge), None),
@@ -2423,7 +2431,7 @@ pub async fn build_assembled_server_state(
         preacquired_storage_lease: daemon_config.preacquired_storage_lease.clone(),
         clock: Arc::clone(&config.clock),
         ids: Arc::clone(&config.ids),
-        default_cwd: Some(config.data_dir.clone()),
+        default_cwd: None,
         enable_mcp_stdio_mount: false,
         launch_mode: Some("electron".to_string()),
     })?;
