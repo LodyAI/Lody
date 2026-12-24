@@ -1,4 +1,4 @@
-use super::LoroSessionRunner;
+use super::{LoroSessionRunner, OfferAuthority};
 use crate::kernel_action_exec::execute_or_classify_loro_action;
 use crate::kernel_action_exec::{LoroActionStep, SessionSlot};
 use lody_app::SessionSteerRpcOutcome;
@@ -197,7 +197,7 @@ impl LoroSessionRunner {
         session_id: &str,
         expected_turn_id: Option<&str>,
         turn: LoroPendingUserTurn,
-        signed_intent_verified: bool,
+        authority: &OfferAuthority,
     ) -> PortResult<SessionSteerRpcOutcome> {
         let (resolved_ws, meta) = self
             .resolve_steer_workspace_and_meta(workspace_id, session_id)
@@ -218,7 +218,7 @@ impl LoroSessionRunner {
                 source: TurnSourceKind::Human,
                 adapter_id: "default".to_string(),
                 mcp_selection_digest: "default".to_string(),
-                signed_intent_verified,
+                signed_intent_verified: *authority != OfferAuthority::Unverified,
                 from_inbox: false,
             };
             return SessionSteerRpcOutcome::from_unowned_verdict_result(
@@ -249,6 +249,7 @@ impl LoroSessionRunner {
                     expected_turn_id,
                     &turn,
                     "no-active-turn",
+                    authority,
                 )
                 .await
             }
@@ -271,6 +272,7 @@ impl LoroSessionRunner {
                     expected_turn_id,
                     &turn,
                     disposition,
+                    authority,
                 )
                 .await
             }
@@ -302,6 +304,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "stale-turn",
+                            authority,
                         )
                         .await;
                 }
@@ -323,6 +326,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            authority,
                         )
                         .await;
                 }
@@ -334,6 +338,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            authority,
                         )
                         .await;
                 }
@@ -360,7 +365,7 @@ impl LoroSessionRunner {
                     source: TurnSourceKind::Human,
                     adapter_id: "default".to_string(),
                     mcp_selection_digest: "default".to_string(),
-                    signed_intent_verified,
+                    signed_intent_verified: *authority != OfferAuthority::Unverified,
                     from_inbox: false,
                 };
                 match self
@@ -384,6 +389,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            authority,
                         )
                         .await
                     }
@@ -404,6 +410,7 @@ impl LoroSessionRunner {
                             expected_turn_id,
                             &turn,
                             "no-active-turn",
+                            authority,
                         )
                         .await
                     }
@@ -418,6 +425,7 @@ impl LoroSessionRunner {
                                 expected_turn_id,
                                 &turn,
                                 "no-active-turn",
+                                authority,
                             )
                             .await
                         } else {
@@ -509,6 +517,7 @@ impl LoroSessionRunner {
                         None,
                         turn,
                         "no-active-turn",
+                        &OfferAuthority::Unverified,
                     )
                     .await?;
                 if outcome.disposition == "promotion-failed" {
@@ -765,6 +774,7 @@ impl LoroSessionRunner {
         expected_turn_id: Option<&str>,
         turn: &LoroPendingUserTurn,
         reject_disposition: &'static str,
+        authority: &OfferAuthority,
     ) -> PortResult<SessionSteerRpcOutcome> {
         let (fields, entries) = self
             .read_roost_steer_meta_and_entries(workspace_id, session_id)
@@ -910,7 +920,13 @@ impl LoroSessionRunner {
                     ));
                 }
                 if !turn.prompt.trim().is_empty() || !turn.input_blocks.is_empty() {
-                    drop(self.offer_rpc_turn(workspace_id, session_id, turn.clone())?);
+                    drop(self.offer_rpc_turn_with_verification(
+                        workspace_id,
+                        session_id,
+                        turn.clone(),
+                        None,
+                        authority.clone(),
+                    )?);
                 } else {
                     self.schedule_session_drain(workspace_id.clone(), session_id.to_string());
                 }

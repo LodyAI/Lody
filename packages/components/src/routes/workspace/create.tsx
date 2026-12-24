@@ -1,10 +1,5 @@
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
-import {
-  clearReferral,
-  readReferral,
-  attachStoredReferral,
-  REFERRAL_ERROR_KEYS,
-} from '@/lib/referral-attribution';
+import { REFERRAL_ERROR_KEYS } from '@/lib/referral-attribution';
 import { ConvexError } from 'convex/values';
 import { createFileRoute, Navigate, useNavigate } from '@tanstack/react-router';
 import { useCallback, useState, useEffect, useRef } from 'react';
@@ -38,10 +33,11 @@ import {
 import { isE2eeActionTimeoutError } from '../../providers/cloud-e2ee-workspaces';
 import { isLocalStorageFailure, localStorageFailureKey } from '../../lib/e2ee-actionable-failure';
 import { cloudOperations } from '@/lib/cloud-api-operations';
-import { useCloudMutation, useCloudQuery } from '@lody/platform/react';
+import { useCloudQuery } from '@lody/platform/react';
 import { useTranslation } from 'react-i18next';
 import { usePostHog } from '@/lib/posthog-context';
 import { CreateWorkspacePage } from '@/components/pages/create-workspace-page';
+import { useCheckoutReferralOffer } from '@/components/settings/use-checkout-referral-offer';
 import { useOrganization } from '../../hooks/useOrganization';
 import { useWorkspaceSlugField } from '../../hooks/useWorkspaceSlugField';
 import {
@@ -227,7 +223,6 @@ function CreateWorkspaceAuthed({
     cloudOperations.billing.getMyNewWorkspacePricing,
     promoRefreshKey > 0 ? { policyRefreshKey: promoRefreshKey } : {}
   );
-  const [referralCode, setReferralCode] = useState(() => readReferral());
   const createPaidWorkspaceCheckout = useCloudAction(
     cloudOperations.billing.createPaidWorkspaceCheckout
   );
@@ -345,15 +340,8 @@ function CreateWorkspaceAuthed({
     : slugErrorType === 'unavailable'
       ? null
       : slugErrorType;
-  const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
-  const attachLead = useCloudMutation(cloudOperations.referrals.attachLead);
   // Preview account leads from other devices even without a browser referral code.
-  const [policyRefreshKey, refreshPolicy] = useState(0);
-  const referralOffer = useCloudQuery(
-    cloudOperations.referrals.getCheckoutOffer,
-    paidRequired ? { policyRefreshKey, ...(referralCode ? { code: referralCode } : {}) } : 'skip'
-  );
-  useReferralPolicyRefresh(referralOffer?.policy?.nextChangeAt, refreshPolicy);
+  const referral = useCheckoutReferralOffer({ enabled: paidRequired });
   useReferralPolicyRefresh(
     Math.min(
       newWorkspacePricing?.promo?.nextChangeAt ?? Infinity,
@@ -701,14 +689,14 @@ function CreateWorkspaceAuthed({
         return;
       }
       if (paidRequired) {
-        await attachStoredReferral(attachLead);
+        const checkoutReferralCode = await referral.prepareCheckout(true);
         const isDesktop = isElectronRenderer();
         const billingUrl = `${window.location.origin}/${workspaceSlug}/settings/billing`;
         const result = await createPaidWorkspaceCheckout({
           name: workspaceName.trim(),
           slug: workspaceSlug,
           interval: billingInterval,
-          ...(referralCode && referralOffer?.sendCode ? { referralCode } : {}),
+          ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
           ...(isDesktop
             ? { returnTarget: 'desktop' as const }
             : { successUrl: billingUrl, cancelUrl: billingUrl }),
@@ -853,19 +841,7 @@ function CreateWorkspaceAuthed({
       }
       billingInterval={billingInterval}
       pricing={newWorkspacePricing}
-      referralOffer={
-        referralOffer?.discount
-          ? {
-              policy: referralOffer.policy,
-              onRemove: () => {
-                clearReferral();
-                // Also decline the link remembered on the account.
-                void dismissLead({}).catch(() => {});
-                setReferralCode(undefined);
-              },
-            }
-          : null
-      }
+      referralOffer={referral.offer}
       slugChecking={effectiveSlugChecking}
       slugAvailable={effectiveSlugAvailable}
       slugErrorType={effectiveSlugErrorType}

@@ -449,12 +449,8 @@ describe('shared Streams kernel after a failed response-body release', () => {
 it('applies the shared session and turn quotas on a paired machine from its device credential', async () => {
   const { createCloudE2eeMachinePort } = await import('../src/lib/cloud-cli-port');
   const { CloudE2eeDeviceRevoked } = await import('../src/lib/cloud-e2ee-errors');
-  const {
-    evaluateSessionCreateQuota,
-    evaluateBillingQuota,
-    isBillingQuotaExempt,
-    FREE_SESSION_TURN_LIMIT,
-  } = await import('@lody/shared');
+  const { evaluateSessionCreateQuota, evaluateSessionTurnQuota, isBillingQuotaExempt } =
+    await import('@lody/shared');
   type Client = NonNullable<Parameters<typeof createCloudE2eeMachinePort>[0]['client']>;
   vi.stubEnv('LODY_PLATFORM', 'cloud');
   const workspaceId = 'synthetic-workspace',
@@ -493,10 +489,11 @@ it('applies the shared session and turn quotas on a paired machine from its devi
       allowed: false,
       reason: 'limit_reached',
     });
-    const turns = (current: number) =>
-      evaluateBillingQuota({ ...free, current, limit: FREE_SESSION_TURN_LIMIT });
-    expect(turns(29).allowed).toBe(true);
-    expect(turns(30)).toMatchObject({ allowed: false, reason: 'limit_reached' });
+    expect(evaluateSessionTurnQuota(free).allowed).toBe(true);
+    expect(evaluateSessionTurnQuota({ ...free, checkoutPending: true })).toMatchObject({
+      allowed: false,
+      reason: 'checkout_pending',
+    });
     answer = { valid: true, effectivePlanTier: 'plus', checkoutPending: false };
     expect(isBillingQuotaExempt(await billing.getWorkspaceEntitlement(workspaceId))).toBe(true);
     // A revoked device credential gets no plan.

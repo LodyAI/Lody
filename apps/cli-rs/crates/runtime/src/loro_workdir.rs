@@ -2,7 +2,12 @@ use crate::DaemonDependencies;
 use crate::kernel_action_exec::SessionSlot;
 use crate::session_history_sink::{
     LoroHistorySink, SessionHistorySink, build_loro_adapter_fingerprint,
-    finish_loro_simple_failure, resolve_loro_turn_config_for_start,
+    fail_loro_agent_config_resolution, finish_loro_simple_failure,
+    resolve_loro_turn_config_with_profile,
+};
+use crate::worktree_setup::{
+    ProjectGroupSetupPlan, SessionWorktree, SetupOutcome, fail_worktree_setup,
+    set_up_project_group_worktrees, set_up_session_worktree,
 };
 use lody_ports::{
     AgentConfigRecord, ClockPort, DataPlaneSyncPort, ErrorCode, LocalProjectId,
@@ -26,6 +31,8 @@ pub(crate) struct ResolvedLoroWorkdir {
     pub persist_branch_name: Option<String>,
     pub persist_base_branch: Option<String>,
     pub gitlab_config_entries: Vec<(String, String)>,
+    pub session_worktree: Option<SessionWorktree>,
+    pub project_group_setup: Option<ProjectGroupSetupPlan>,
 }
 
 fn sanitize_safe_id_segment(raw: &str, label: &str) -> PortResult<String> {
@@ -118,7 +125,11 @@ async fn resolve_local_project_root_for_meta(
     Ok(None)
 }
 
-fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedLoroWorkdir {
+fn resolved_lease(
+    meta: &LoroMetaSessionInfo,
+    lease: WorktreeLease,
+    existed: bool,
+) -> ResolvedLoroWorkdir {
     let persist_is_worktree = !meta.is_worktree;
     let persist_branch_name = meta
         .branch_name
@@ -130,6 +141,11 @@ fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedL
         .then(|| lease.base_branch.clone())
         .flatten();
     let cwd = lease.worktree_path.clone();
+    let session_worktree = Some(SessionWorktree {
+        owner: meta.clone(),
+        branch: lease.branch_name.clone(),
+        existed,
+    });
     ResolvedLoroWorkdir {
         cwd,
         worktree_lease: Some(lease),
@@ -137,6 +153,8 @@ fn resolved_lease(meta: &LoroMetaSessionInfo, lease: WorktreeLease) -> ResolvedL
         persist_branch_name,
         persist_base_branch,
         gitlab_config_entries: Vec::new(),
+        session_worktree,
+        project_group_setup: None,
     }
 }
 
@@ -169,6 +187,18 @@ pub(crate) async fn authorize_github_checkout(
     .map_err(|_| {
         PortError::with_code(ErrorCode::WorkdirUnavailable, "GitHub catalog task failed")
     })?
+}
+
+pub(crate) fn github_checkout_environment(
+    credential: &lody_ports::backend::GithubReadCredential,
+) -> BTreeMap<String, String> {
+    use base64::Engine as _;
+    let value = base64::engine::general_purpose::STANDARD
+        .encode(format!("x-access-token:{}", credential.token));
+    lody_env::github_checkout_env(
+        &credential.repository.to_ascii_lowercase(),
+        format!("Authorization: Basic {value}"),
+    )
 }
 
 /// Admission is checked on the execution machine before the first fetch.
@@ -219,12 +249,8 @@ pub(crate) async fn prepare_github_worktree_with_fork(
     let repo_owned = repo.to_ascii_lowercase();
     tokio::task::spawn_blocking(move || {
         if let Some(c) = credential {
-            use base64::Engine as _;
-            let value = base64::engine::general_purpose::STANDARD
-                .encode(format!("x-access-token:{}", c.token));
             let repository = c.repository.to_ascii_lowercase();
-            let environment =
-                lody_env::github_checkout_env(&repository, format!("Authorization: Basic {value}"));
+            let environment = github_checkout_environment(&c);
             let checkout = lody_ports::execution::GithubCheckout {
                 repository,
                 environment,
@@ -382,6 +408,28 @@ async fn resolve_loro_session_workdir_inner(
         return Ok(resolved);
     }
 
+    if let Some(group) = crate::project_group::resolve_project_group_workdir(
+        deps,
+        data_plane,
+        workspace_id,
+        meta,
+        create_worktree_if_missing,
+    )
+    .await?
+    {
+        // The group records its own branches and bases per member.
+        return Ok(ResolvedLoroWorkdir {
+            cwd: group.cwd,
+            worktree_lease: None,
+            persist_is_worktree: false,
+            persist_branch_name: None,
+            persist_base_branch: None,
+            gitlab_config_entries: Vec::new(),
+            session_worktree: None,
+            project_group_setup: group.setup,
+        });
+    }
+
     let wants_worktree = meta.use_worktree || meta.is_worktree;
     let sid = SessionId(meta.session_id.clone());
     if let Some(project_root) =
@@ -404,6 +452,8 @@ async fn resolve_loro_session_workdir_inner(
                 persist_branch_name: None,
                 persist_base_branch: None,
                 gitlab_config_entries: Vec::new(),
+                session_worktree: None,
+                project_group_setup: None,
             });
         }
         for ts_key in ts_local_repo_keys(&project_root) {
@@ -417,6 +467,12 @@ async fn resolve_loro_session_workdir_inner(
                     persist_branch_name: None,
                     persist_base_branch: None,
                     gitlab_config_entries: Vec::new(),
+                    session_worktree: Some(SessionWorktree {
+                        owner: meta.clone(),
+                        branch: meta.branch_name.clone().unwrap_or_default(),
+                        existed: true,
+                    }),
+                    project_group_setup: None,
                 });
             }
         }
@@ -459,6 +515,8 @@ async fn resolve_loro_session_workdir_inner(
                     persist_branch_name: None,
                     persist_base_branch: None,
                     gitlab_config_entries: Vec::new(),
+                    session_worktree: None,
+                    project_group_setup: None,
                 });
             }
             return Err(PortError::with_code(
@@ -469,6 +527,10 @@ async fn resolve_loro_session_workdir_inner(
                 ),
             ));
         }
+        let existed = deps
+            .worktree
+            .resolve_session_worktree_path(&pid_for_wt.0, &sid)
+            .is_ok_and(|path| path.is_dir());
         let wt_port = Arc::clone(&deps.worktree);
         let requested_base = meta
             .project_branch
@@ -496,7 +558,15 @@ async fn resolve_loro_session_workdir_inner(
         })?
         .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
 
-        return Ok(resolved_lease(meta, lease));
+        for ts_key in ts_local_repo_keys(&project_root) {
+            if let Ok(ts_wt) = deps.worktree.resolve_session_worktree_path(&ts_key, &sid) {
+                deps.worktree
+                    .adopt_held_local_files(&lease.worktree_path, &ts_wt)
+                    .log_debug_if_err("loro_workdir.adopt_ts_held_local_files");
+            }
+        }
+
+        return Ok(resolved_lease(meta, lease, existed));
     }
 
     if let Some(repo) = &meta.repo_full_name {
@@ -506,7 +576,8 @@ async fn resolve_loro_session_workdir_inner(
             .resolve_session_worktree_path(&repo_key, &sid)
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.to_string()))?;
         if create_worktree_if_missing {
-            let credential = if wt.is_dir() {
+            let existed = wt.is_dir();
+            let credential = if existed {
                 None
             } else {
                 authorize_github_checkout(deps, workspace_id, meta, repo).await?
@@ -523,7 +594,7 @@ async fn resolve_loro_session_workdir_inner(
             )
             .await
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
-            return Ok(resolved_lease(meta, lease));
+            return Ok(resolved_lease(meta, lease, existed));
         }
         if wt.is_dir() {
             return Ok(ResolvedLoroWorkdir {
@@ -533,6 +604,8 @@ async fn resolve_loro_session_workdir_inner(
                 persist_branch_name: None,
                 persist_base_branch: None,
                 gitlab_config_entries: Vec::new(),
+                session_worktree: None,
+                project_group_setup: None,
             });
         }
         return Err(PortError::with_code(
@@ -597,7 +670,7 @@ async fn resolve_loro_session_workdir_inner(
                 PortError::with_code(ErrorCode::WorkdirUnavailable, "GitLab worktree task failed")
             })?
             .map_err(|err| PortError::with_code(ErrorCode::WorkdirUnavailable, err.message()))?;
-            let mut out = resolved_lease(meta, lease);
+            let mut out = resolved_lease(meta, lease, true);
             out.gitlab_config_entries = transport.config_entries;
             return Ok(out);
         }
@@ -609,6 +682,8 @@ async fn resolve_loro_session_workdir_inner(
                 persist_branch_name: None,
                 persist_base_branch: None,
                 gitlab_config_entries: transport.config_entries,
+                session_worktree: None,
+                project_group_setup: None,
             });
         }
         return Err(PortError::with_code(
@@ -658,6 +733,8 @@ async fn resolve_loro_session_workdir_inner(
             persist_branch_name: None,
             persist_base_branch: None,
             gitlab_config_entries: Vec::new(),
+            session_worktree: None,
+            project_group_setup: None,
         });
     }
 
@@ -677,6 +754,8 @@ async fn resolve_loro_session_workdir_inner(
         persist_branch_name: None,
         persist_base_branch: None,
         gitlab_config_entries: Vec::new(),
+        session_worktree: None,
+        project_group_setup: None,
     })
 }
 
@@ -706,6 +785,7 @@ pub(crate) async fn fail_loro_workdir_resolution(
         &format!("workdir-resolution-failed-{turn_id}"),
         "workdir_resolution_failed",
         &message,
+        None,
     )
     .await;
     finish_loro_simple_failure(sink, clock, turn_id, assistant_id, &message).await;
@@ -735,6 +815,7 @@ pub(crate) async fn prepare_loro_session_workdir_for_start(
         assistant_id,
         sink,
         slot,
+        &CancellationToken::new(),
     )
     .await
     .map(|(cwd, _)| cwd)
@@ -752,6 +833,7 @@ async fn prepare_loro_session_workdir_for_start_result(
     assistant_id: &str,
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
+    shutdown: &CancellationToken,
 ) -> Result<(PathBuf, Vec<(String, String)>), String> {
     let resolved =
         match resolve_loro_session_workdir(deps, data_plane, data_dir, workspace_id, meta, true)
@@ -817,11 +899,74 @@ async fn prepare_loro_session_workdir_for_start_result(
     if archived_during_prepare {
         return Err("Session archived while preparing working directory".to_string());
     }
+    if let Some(worktree) = &resolved.session_worktree {
+        let cancel = arm_setup_cancel(slot, shutdown);
+        let outcome = set_up_session_worktree(
+            deps,
+            data_dir,
+            meta,
+            worktree,
+            &resolved.cwd,
+            turn_id,
+            sink,
+            &cancel,
+        )
+        .await;
+        match outcome {
+            SetupOutcome::Ready | SetupOutcome::Cancelled => {}
+            SetupOutcome::Failed(message) => {
+                return Err(
+                    fail_worktree_setup(sink, deps, slot, turn_id, assistant_id, &message).await,
+                );
+            }
+        }
+    } else if let Some(plan) = &resolved.project_group_setup {
+        let cancel = arm_setup_cancel(slot, shutdown);
+        let outcome = set_up_project_group_worktrees(
+            deps,
+            data_dir,
+            meta,
+            plan,
+            &resolved.cwd,
+            turn_id,
+            sink,
+            &cancel,
+        )
+        .await;
+        match outcome {
+            SetupOutcome::Ready | SetupOutcome::Cancelled => {}
+            SetupOutcome::Failed(message) => {
+                return Err(
+                    fail_worktree_setup(sink, deps, slot, turn_id, assistant_id, &message).await,
+                );
+            }
+        }
+    }
     Ok((resolved.cwd, resolved.gitlab_config_entries))
+}
+
+/// The token a stop, an archive or a shutdown cancels while the turn has no Agent yet. The caller
+/// settles a stopped turn from the slot itself.
+fn arm_setup_cancel(
+    slot: &Arc<Mutex<SessionSlot>>,
+    shutdown: &CancellationToken,
+) -> CancellationToken {
+    let cancel = shutdown.child_token();
+    let mut guard = slot.lock();
+    guard.turn_cancel = cancel.clone();
+    if guard.pre_submit_canceled_turn_id.is_some()
+        || guard.ownership_lost
+        || guard.state.is_archived()
+    {
+        cancel.cancel();
+    }
+    cancel
 }
 
 pub(crate) struct PreparedLoroTurnStart {
     pub cfg: AgentConfigRecord,
+    pub managed_profile: Option<crate::managed_profile::ResolvedManagedProfile>,
+    pub workflow_provider_lease_id: Option<String>,
     pub cwd: PathBuf,
     pub fingerprint: String,
     pub gitlab_config_entries: Vec<(String, String)>,
@@ -841,22 +986,117 @@ pub(crate) async fn prepare_loro_turn_start(
     is_roost: bool,
     sink: &LoroHistorySink,
     slot: &Arc<Mutex<SessionSlot>>,
+    shutdown: &CancellationToken,
+    workflow_provider_acquire: Option<&crate::loro_session_runner::WorkflowProviderAcquireCallback>,
+    agent_role_id: Option<&str>,
 ) -> Result<PreparedLoroTurnStart, String> {
     if matches!(turn.status.as_str(), "pending" | "") {
         sink.mark_turn_seen(turn_id).await;
     }
-    let cfg = resolve_loro_turn_config_for_start(
-        data_plane,
-        &deps.machine_id.0,
-        workspace_id,
-        meta,
-        turn,
-        sink,
-        &deps.clock,
-        slot,
-    )
-    .await
-    .ok_or_else(|| "Failed to prepare agent config or working directory".to_string())?;
+    let explicit_config_id =
+        crate::session_history_sink::resolve_explicit_turn_agent_config_id(turn, meta);
+    let is_plugin_provider = crate::plugin_workflow_provider::is_plugin_workflow_provider_request(
+        explicit_config_id.as_deref(),
+        agent_role_id,
+    );
+    let (cfg, managed_profile, workflow_provider_lease_id) = if is_plugin_provider {
+        let Some(acquire_cb) = workflow_provider_acquire.cloned() else {
+            let err = PortError::new(
+                lody_ports::PortErrorKind::Unavailable,
+                "Workflow provider unavailable",
+            );
+            fail_loro_agent_config_resolution(sink, &deps.clock, slot, turn_id, assistant_id, &err)
+                .await;
+            return Err("Workflow provider unavailable".to_string());
+        };
+        let requested_cli_type = turn
+            .cli_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&meta.cli_type)
+            .to_string();
+        let requested_agent_type = turn
+            .agent_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&meta.agent_type)
+            .to_string();
+        let daemon_account_id = deps
+            .backend
+            .as_ref()
+            .and_then(|b| b.control_plane().cached_authenticated_user_id())
+            .map(|u| u.0);
+        let req = crate::plugin_workflow_provider::WorkflowProviderAcquireRequest {
+            workspace_id: workspace_id.clone(),
+            machine_id: deps.machine_id.0.clone(),
+            session_id: meta.session_id.clone(),
+            daemon_account_id,
+            requester_user_id: turn
+                .user_id
+                .clone()
+                .unwrap_or_else(|| "local-host".to_string()),
+            project_id: if meta.project_kind.as_deref() == Some("local") {
+                meta.local_project_id.clone()
+            } else {
+                None
+            },
+            agent_role_id: agent_role_id.map(ToOwned::to_owned),
+            agent_config_id: explicit_config_id,
+            cli_type: requested_cli_type,
+            agent_type: requested_agent_type,
+        };
+        let lease_res = tokio::task::spawn_blocking(move || acquire_cb(req))
+            .await
+            .map_err(|err| {
+                PortError::new(
+                    lody_ports::PortErrorKind::Internal,
+                    format!("Workflow provider task failed: {err}"),
+                )
+            })
+            .and_then(|r| r);
+        match lease_res {
+            Ok(lease) => (lease.config, None, Some(lease.lease_id)),
+            Err(error) => {
+                fail_loro_agent_config_resolution(
+                    sink,
+                    &deps.clock,
+                    slot,
+                    turn_id,
+                    assistant_id,
+                    &error,
+                )
+                .await;
+                return Err(error.message);
+            }
+        }
+    } else {
+        match resolve_loro_turn_config_with_profile(
+            data_plane,
+            data_dir,
+            &deps.machine_id.0,
+            workspace_id,
+            meta,
+            turn,
+        )
+        .await
+        {
+            Ok((cfg, profile)) => (cfg, profile, None),
+            Err(error) => {
+                fail_loro_agent_config_resolution(
+                    sink,
+                    &deps.clock,
+                    slot,
+                    turn_id,
+                    assistant_id,
+                    &error,
+                )
+                .await;
+                return Err("Failed to prepare agent config or working directory".to_string());
+            }
+        }
+    };
     let (cwd, gitlab_config_entries) = prepare_loro_session_workdir_for_start_result(
         deps,
         data_plane,
@@ -867,9 +1107,14 @@ pub(crate) async fn prepare_loro_turn_start(
         assistant_id,
         sink,
         slot,
+        shutdown,
     )
     .await?;
-    let fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);
+    let mut fingerprint = build_loro_adapter_fingerprint(&cfg, &cwd);
+    if let Some(ref p) = managed_profile {
+        fingerprint.push_str("#acct=");
+        fingerprint.push_str(p.profile_id());
+    }
     {
         let mut guard = slot.lock();
         guard.turn_cancel = CancellationToken::new();
@@ -883,10 +1128,27 @@ pub(crate) async fn prepare_loro_turn_start(
             || meta.is_worktree
             || meta.repo_full_name.is_some()
             || meta.gitlab_base_url.is_some();
-        guard.sync_warm_for_turn(&cwd, turn.user_id.as_deref());
+        guard.sync_warm_for_turn(
+            &cwd,
+            turn.user_id.as_deref(),
+            meta.owner_user_id.as_deref().or(turn.user_id.as_deref()),
+            &meta.session_id,
+            &deps.machine_id.0,
+        );
     }
+    crate::turn_file_diff::start_baseline_capture_for_turn_start(
+        deps,
+        data_plane,
+        data_dir,
+        workspace_id,
+        meta,
+        &cwd,
+        slot,
+    );
     Ok(PreparedLoroTurnStart {
         cfg,
+        managed_profile,
+        workflow_provider_lease_id,
         cwd,
         fingerprint,
         gitlab_config_entries,
@@ -947,7 +1209,7 @@ pub(crate) fn collect_terminal_candidate_workspaces(
     ordered
 }
 
-pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
+pub(crate) async fn resolve_loro_terminal_target_from_data_plane(
     deps: &Arc<DaemonDependencies>,
     data_plane: &Arc<dyn DataPlaneSyncPort>,
     data_dir: Option<&Path>,
@@ -955,7 +1217,7 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
     session_id: &SessionId,
     is_loro_archived: impl Fn(&WorkspaceId) -> bool,
     is_runtime_archived: impl Fn(&WorkspaceId) -> bool,
-) -> Option<PortResult<PathBuf>> {
+) -> Option<PortResult<(WorkspaceId, LoroMetaSessionInfo, PathBuf)>> {
     let dp = Arc::clone(data_plane);
     let candidate_vec = candidates.to_vec();
     let sid = session_id.0.clone();
@@ -992,7 +1254,7 @@ pub(crate) async fn resolve_loro_terminal_cwd_from_data_plane(
         )));
     }
     let res = resolve_loro_session_workdir(deps, data_plane, data_dir, &ws, &meta, false).await;
-    Some(res.map(|resolved| resolved.cwd))
+    Some(res.map(|resolved| (ws, meta, resolved.cwd)))
 }
 
 pub(crate) async fn resolve_engine_terminal_cwd(

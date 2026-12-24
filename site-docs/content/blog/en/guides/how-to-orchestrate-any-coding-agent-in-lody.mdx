@@ -1,0 +1,87 @@
+---
+title: How to orchestrate any coding agent in Lody
+date: 2026-12-24
+description: Let one coding agent coordinate others from a single chat. Mix different agents or spin up parallel copies of the same one, each in its own worktree.
+tag: Guide
+aiWritten: true
+---
+
+import { playGuideWhenVisible } from '@site/components/guide-video';
+
+<figure className="guide-media">
+  <video
+    ref={playGuideWhenVisible}
+    controls
+    muted
+    playsInline
+    preload="none"
+    width="1920"
+    height="1080"
+    poster="/_docs-assets/helium/children.webp"
+    src="https://media.lody.ai/guides/11157068382a/orchestrate-agents.mp4"
+    aria-label="Selecting Helium in Claude Code, opening three child sessions, checking the cart fix, and returning to the test results in Lody"
+  />
+</figure>
+
+## Pick a coordinator and mention workers
+
+Open a chat with the agent you want to lead. It needs access to Lody's built-in MCP tools. In your prompt, type `@` and pick an [Agent Role](/docs/agent-roles/) to delegate work to.
+
+You can mix agents—for instance, have **Codex** hand three bugs to **Helium**, or let **Antigravity** ask **Claude Code** to investigate a failing test. You can also split a single message across roles:
+
+> Ask @Claude to reproduce the checkout failure and @Codex to trace the recent changes to coupon validation. Run both investigations in parallel. Compare their findings before editing anything.
+
+Names after `@` are reusable roles saved in your workspace.
+
+## One role, three parallel fixes
+
+In the video above, Claude Code already found three bugs: a stale cart total, an expired coupon that still applies, and duplicate receipt emails. Sending this prompt runs all three fixes at once:
+
+> Fix all three in parallel. Start one @Helium session per bug, each in its own worktree. Test each fix and report back.
+
+Each child session shows the exact brief it received and its test output. Results come back to the parent chat as the workers finish.
+
+## Set up a role to call
+
+To match the video, save Antigravity as `@Helium` (or pick any provider and model installed on your machine):
+
+1. In [Settings → AI Providers](/docs/ai-providers/), make sure both the coordinator and worker agents are ready on the target computer.
+2. Go to **Settings → Roles → +**, name the role **Helium**, and choose the computer under **Runs on**.
+3. Set **Agent config** to **Antigravity**, **Model** to **Gemini Helium**, and permissions to whatever the worker needs. Click **Create role**.
+
+<figure className="guide-media">
+  <img
+    src="/_docs-assets/helium/role.webp"
+    width="1248"
+    height="656"
+    alt="New Agent Role named Helium with Antigravity and Gemini Helium selected on a MacBook Pro"
+  />
+</figure>
+
+If you paste the prompt above into your coordinator's chat, replace the plain text `@Helium` with the picker result from **Agent Roles**, while keeping the coordinator selected.
+
+## Under the hood: MCP
+
+Mention the role once—your prompt controls how many sessions start.
+
+Lody exposes [session orchestration tools](/docs/session-orchestration/) over MCP. Here, the coordinator calls `lody_session_create` once with three tasks. All three share a role and project, each with its own instructions and [Git worktree](/docs/worktrees/).
+
+Because workers only see the brief they're handed, tell the coordinator to include reproduction steps and expected behavior whenever that context lives in the parent chat.
+
+## Follow up without starting over
+
+To ask an existing worker for another pass—for example, checking one second before coupon expiry—send:
+
+> Ask the existing coupon session to test one second before expiry, too. The coupon should still work. Leave the cart and receipt fixes alone.
+
+The coordinator forwards this with `lody_session_chat`, keeping the worker's files and context intact.
+
+Each fix stays on its own branch. Before merging, ask the coordinator to combine them on an integration branch and run the full test suite.
+
+When tasks depend on each other, finish the shared change first. If you just want a different agent to pick up the same unfinished task, [switch agents in the current chat](/blog/guides/switch-claude-code-codex-antigravity/).
+
+[Try this in Lody](/download/)
+
+<footer className="guide-note">
+  Written by AI. The demo uses scripted replies and patches in a sample checkout project.
+</footer>

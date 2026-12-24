@@ -1,12 +1,8 @@
 import { BillingIntervalDialog, type IntervalResult } from './billing-interval-dialog';
 import { useReferralPolicyRefresh } from '@/hooks/use-referral-policy-refresh';
-import {
-  readReferral,
-  clearReferral,
-  attachStoredReferral,
-  REFERRAL_ERROR_KEYS,
-} from '@/lib/referral-attribution';
+import { REFERRAL_ERROR_KEYS } from '@/lib/referral-attribution';
 import { ReferralSettings } from './referral-settings';
+import { useCheckoutReferralOffer } from './use-checkout-referral-offer';
 import type { BillingInvoiceDetail } from '@lody/cloud-api';
 import { BillingInvoiceDetails } from './billing-invoice-details';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -22,7 +18,7 @@ import { toast } from '@/lib/toast';
 import { currentWorkspaceIdAtom, currentWorkspaceSlugAtom } from '@/atoms';
 import { sessionMetaCountAtom } from '@/atoms/doc-meta';
 import { useAuthenticatedConvex } from '@/hooks/use-authenticated-convex';
-import { useCloudMutation, useCloudQuery, useCloudQueryState } from '@lody/platform/react';
+import { useCloudQuery, useCloudQueryState } from '@lody/platform/react';
 import { Button } from '@lody/ui/button';
 import { isElectronRenderer } from '@/lib/electron';
 import { useAppCapability } from '@/lib/app-platform';
@@ -130,13 +126,21 @@ function CloudBillingSettings() {
     [authSessionId, workspaceId]
   );
   const cachedOverview = workspaceId ? (persistedOverview ?? OPTIMISTIC_BILLING_OVERVIEW) : null;
-  const [referralCode, setReferralCode] = useState(() => readReferral());
   const [resolvedOverview, setResolvedOverview] = useState<{
     scope: string;
     value: BillingOverviewData | null;
   } | null>(null);
   const overviewResolved = overviewScope !== null && resolvedOverview?.scope === overviewScope;
   const overview = overviewResolved ? resolvedOverview.value : cachedOverview;
+  const referral = useCheckoutReferralOffer({
+    enabled: Boolean(
+      workspaceId &&
+        overview?.referralRewardsSupported &&
+        overview.canManageBilling &&
+        overview.effectivePlanTier === 'free'
+    ),
+    workspaceId: workspaceId ?? undefined,
+  });
   // The optimistic fallback reports no permission; only a server-confirmed
   // overview (live or persisted from an earlier confirmed one) may be shown as
   // "you cannot manage billing".
@@ -156,9 +160,9 @@ function CloudBillingSettings() {
       workspace_id: workspaceId,
       can_manage_billing: overview.canManageBilling,
       current_tier: overview.effectivePlanTier,
-      entry_source: consumeBillingEntrySource(Boolean(referralCode)),
+      entry_source: consumeBillingEntrySource(referral.hasHint),
     });
-  }, [canManageBillingKnown, overview, overviewScope, postHog, referralCode, workspaceId]);
+  }, [canManageBillingKnown, overview, overviewScope, postHog, referral.hasHint, workspaceId]);
 
   useEffect(() => {
     if (!workspaceId || !authSessionId || !overviewScope || fetchedOverview === undefined) return;
@@ -520,25 +524,6 @@ function CloudBillingSettings() {
   const handlePaymentMethod = () => openBillingPortal('payment_method_update');
   const handleBillingDetails = () => openBillingPortal('billing_details');
 
-  // Ask the server before promising the newcomer discount: a stored link is only a hint.
-  const [policyRefreshKey, refreshPolicy] = useState(0);
-  const referralOffer = useCloudQuery(
-    cloudOperations.referrals.getCheckoutOffer,
-    workspaceId &&
-      overview?.referralRewardsSupported &&
-      overview.canManageBilling &&
-      overview.effectivePlanTier === 'free'
-      ? { workspaceId, policyRefreshKey, ...(referralCode ? { code: referralCode } : {}) }
-      : 'skip'
-  );
-
-  useReferralPolicyRefresh(
-    Math.min(
-      referralOffer?.policy?.nextChangeAt ?? Infinity,
-      referralOffer?.retained?.expiresAt ?? Infinity
-    ),
-    refreshPolicy
-  );
   useReferralPolicyRefresh(
     Math.min(
       overview?.pricing.promo?.nextChangeAt ?? Infinity,
@@ -549,8 +534,6 @@ function CloudBillingSettings() {
   );
 
   // Credit pays toward the first subscription; members never see the Checkout.
-  const dismissLead = useCloudMutation(cloudOperations.referrals.dismissLead);
-  const attachLead = useCloudMutation(cloudOperations.referrals.attachLead);
   const referralWallet = useCloudQuery(
     cloudOperations.referrals.getOverview,
     workspaceId &&
@@ -566,12 +549,14 @@ function CloudBillingSettings() {
     setPendingAction('checkout');
     trackBilling('billing/checkout_started', { billing_interval: interval, source: 'upgrade' });
     try {
-      if (overview?.referralRewardsSupported) await attachStoredReferral(attachLead);
+      const checkoutReferralCode = await referral.prepareCheckout(
+        Boolean(overview?.referralRewardsSupported)
+      );
       const result = await createCheckoutSession({
         ...(exchangeCampaign ? { exchangeCampaign } : {}),
         workspaceId,
         interval,
-        ...(referralCode && referralOffer?.sendCode ? { referralCode } : {}),
+        ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
         ...(isDesktop
           ? { returnTarget: 'desktop' as const }
           : returnUrl
@@ -834,7 +819,19 @@ function CloudBillingSettings() {
       } else if (result.status === 'workspace_already_plus') {
         toast.info(t('billing.redeemWorkspaceAlreadyPlus'));
       } else if (result.status === 'subscription_not_eligible') {
-        toast.error(t('billing.redeemSubscriptionNotEligible'));
+        const notEligibleKeys = {
+          yearly_early_bird: 'billing.redeemConflictYearlyEarlyBird',
+          founder_offer: 'billing.redeemConflictFounder',
+          monthly_discount_active: 'billing.redeemConflictMonthlyActive',
+          gift_subscription: 'billing.redeemConflictGift',
+          existing_discount: 'billing.redeemConflictExistingDiscount',
+        } as const;
+        toast.error(
+          t(
+            (result.reason && notEligibleKeys[result.reason]) ||
+              'billing.redeemSubscriptionNotEligible'
+          )
+        );
       } else if (result.status === 'checkout_in_progress') {
         toast.error(t('billing.redeemCheckoutInProgress'));
       } else if (result.status === 'redemption_in_progress') {
@@ -930,23 +927,7 @@ function CloudBillingSettings() {
           if (overviewScope) setSelectedInvoice({ scope: overviewScope, invoice });
         }}
         onCancelExternalCheckout={() => setExternalCheckoutPending(false)}
-        referralOffer={
-          referralOffer?.discount
-            ? {
-                policy: referralOffer.policy,
-                retained: referralOffer.retained,
-                // A workspace already bound to a referral keeps it; only a stored link can be dropped.
-                onRemove: referralOffer.bound
-                  ? undefined
-                  : () => {
-                      clearReferral();
-                      // Also decline the link remembered on the account.
-                      void dismissLead({}).catch(() => {});
-                      setReferralCode(undefined);
-                    },
-              }
-            : null
-        }
+        referralOffer={referral.offer}
         referralCreditCents={referralWallet?.available ?? 0}
         referral={
           workspaceId && overview?.referralRewardsSupported ? (

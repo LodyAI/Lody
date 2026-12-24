@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use lody_agent::UnavailableSorbetControl;
 use lody_app::RemoteE2eeRpcEnvelope;
+use lody_core::e2ee::ledger_authority::{LatestReadOutcome, LedgerAuthority};
 use lody_core::{
     ExecutionIntentSubject, ExecutionIntentV2, IntentKind, MACHINE_SHARING_V4_DOMAIN,
     MACHINE_SHARING_V4_VERSION, MachineSharingOuterEnvelope, MachineSharingPolicyBody,
@@ -181,9 +182,20 @@ fn trust_fixture() -> TrustFixture {
     }
 }
 
-#[derive(Default)]
 struct MutableSnapshotSource {
     snapshot: RwLock<BTreeMap<WorkspaceId, VerifiedLedgerSnapshot>>,
+    authority: Arc<LedgerAuthority>,
+}
+
+impl Default for MutableSnapshotSource {
+    fn default() -> Self {
+        Self {
+            snapshot: RwLock::default(),
+            authority: Arc::new(LedgerAuthority::new(Arc::new(
+                lody_runtime::SystemClock::new(),
+            ))),
+        }
+    }
 }
 
 impl MutableSnapshotSource {
@@ -205,12 +217,24 @@ impl MutableSnapshotSource {
     }
 }
 
+#[async_trait]
 impl VerifiedLedgerSnapshotSource for MutableSnapshotSource {
     fn read_verified_snapshot(
         &self,
         workspace_id: &WorkspaceId,
     ) -> PortResult<Option<VerifiedLedgerSnapshot>> {
         Ok(self.snapshot.read().get(workspace_id).cloned())
+    }
+
+    fn ledger_authority(&self) -> Arc<LedgerAuthority> {
+        Arc::clone(&self.authority)
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        let genesis = self.snapshot.read()[workspace_id].ledger.genesis();
+        let read = self.authority.begin_read(workspace_id, genesis);
+        self.authority
+            .finish_read(read, LatestReadOutcome::Confirmed);
     }
 }
 
@@ -323,6 +347,72 @@ fn make_trust(
         )),
         snapshots,
     )
+}
+
+/// Same workspace, but the member admitted the local machine, so it is the member's machine.
+fn member_machine_fixture() -> TrustFixture {
+    let mut fixture = trust_fixture();
+    let owner_user = lody_runtime::e2ee_gateway::ledger_user_id_from_account_id("teamacct1")
+        .expect("owner account id");
+    let member_user = lody_runtime::e2ee_gateway::ledger_user_id_from_account_id("memberacct")
+        .expect("member account id");
+    let mut builder = LedgerBuilder::new(&fixture.owner, owner_user, fixture.owner_membership_id);
+    builder.append(
+        &fixture.owner,
+        Operation::AdmitMember {
+            membership_id: [0x33; 16],
+            request: MemberAdmission {
+                request_id: [0x44; 16],
+                user_id: member_user,
+                key_bundle: fixture.member.key_set.bundle.clone(),
+                expires_at: None,
+                possession_digest: [0xA4; 32],
+            },
+        },
+    );
+    builder.append(
+        &fixture.member,
+        Operation::AdmitDevice {
+            kind: DeviceKind::Machine,
+            key_bundle: fixture.machine.key_set.bundle.clone(),
+            possession_digest: [0xA2; 32],
+            machine_id: Some(fixture.machine_id.0.clone()),
+            replaces: None,
+        },
+    );
+    fixture.ledger = builder.view();
+    fixture
+}
+
+#[tokio::test]
+async fn the_machine_belongs_to_the_member_who_admitted_it() {
+    let fixture = member_machine_fixture();
+    let (trust, _snapshots) = make_trust(&fixture);
+    let state = trust
+        .workspace_trust(&fixture.workspace_id)
+        .expect("read trust")
+        .expect("admitted workspace");
+    assert_eq!(state.owner_membership_id, hex::encode([0x33; 16]));
+
+    let resolve = |keys: &DeviceKeys| {
+        trust
+            .resolve_device(&fixture.workspace_id, &keys.key_set.device_id)
+            .expect("resolve device")
+            .expect("device exists")
+    };
+    assert!(resolve(&fixture.member).is_owner);
+    assert!(!resolve(&fixture.owner).is_owner);
+
+    let gateway = build_gateway(&fixture, trust.clone());
+    let own = gateway
+        .authorize_request_async(&member_session_read(&fixture, "machine-owner"))
+        .await
+        .expect("the member controls their own machine without a sharing policy");
+    assert!(own.caller_is_owner);
+    gateway
+        .authorize_request_async(&session_read(&fixture, &fixture.owner, "workspace-owner"))
+        .await
+        .expect_err("the workspace Owner needs a sharing policy like any other member");
 }
 
 #[tokio::test]
@@ -445,6 +535,11 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
     let fixture = trust_fixture();
     let (trust, snapshots) = make_trust(&fixture);
     let authority = MachineExecutionIntentAuthority::new(Arc::clone(&trust));
+    let input_config = json!({
+        "prompt": "resume deployment",
+        "agentConfigId": "codex",
+        "mcpServerIds": ["docs-mcp"],
+    });
     let request = MachineSignTurnRequest {
         workspace_id: fixture.workspace_id.clone(),
         session_id: lody_ports::SessionId("session-intent".into()),
@@ -452,6 +547,9 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
         turn_id: lody_ports::TurnId("turn-intent".into()),
         prompt_text: "resume deployment".into(),
         adapter_id: "codex".into(),
+        input_config: Some(input_config.clone()),
+        derived_from: None,
+        schedule_run: None,
     };
     let signed = authority
         .sign_machine_turn_intent(&request)
@@ -459,6 +557,11 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
     let record =
         ExecutionIntentV2::decode_base64url(&signed.signature_hex).expect("decode v2 record");
     assert_eq!(record.kind, IntentKind::MachineDerived);
+    let canon = lody_core::turn_execution_content(&input_config, None, None).expect("canon");
+    let expected_digest: [u8; 32] = {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(canon.as_bytes()).into()
+    };
     let subject = ExecutionIntentSubject {
         kind: IntentKind::MachineDerived,
         genesis: fixture.ledger.genesis(),
@@ -466,11 +569,7 @@ fn machine_execution_intents_sign_p384_records_at_the_live_ledger_tip() {
         target_machine_id: fixture.machine_id.0.clone(),
         scope: request.session_id.0.clone(),
         message_id: request.turn_id.0.clone(),
-        content_digest: canonical_intent_digest(&json!({
-            "adapterId": request.adapter_id,
-            "promptText": request.prompt_text,
-        }))
-        .expect("intent digest"),
+        content_digest: expected_digest,
         ledger_position: fixture.ledger.position(),
         ledger_head: fixture.ledger.head(),
     };
@@ -760,13 +859,21 @@ fn sharing_reply(
 }
 
 fn member_session_read(fixture: &TrustFixture, request_id: &str) -> RemoteE2eeRpcEnvelope {
+    session_read(fixture, &fixture.member, request_id)
+}
+
+fn session_read(
+    fixture: &TrustFixture,
+    requester: &DeviceKeys,
+    request_id: &str,
+) -> RemoteE2eeRpcEnvelope {
     RemoteE2eeRpcEnvelope {
         workspace_id: fixture.workspace_id.clone(),
         machine_id: fixture.machine_id.clone(),
         request_id: request_id.into(),
         method: "session/live-status".into(),
         params: json!({ "sessionId": "session-shared" }),
-        requester_device_id_hex: hex::encode(fixture.member.key_set.device_id),
+        requester_device_id_hex: hex::encode(requester.key_set.device_id),
         e2ee_intent: None,
     }
 }
@@ -1624,4 +1731,86 @@ async fn shared_member_plugin_scope_authorization_matches_ts_policy() {
             .expect_err("member with nothing shared must be refused");
         assert_eq!(err.kind, PortErrorKind::Forbidden);
     }
+}
+
+#[test]
+fn ledger_trust_allows_unknown_ahead_or_before_anchor_positions_and_refuses_conflicts() {
+    let fixture = trust_fixture();
+    let (trust, snapshots) = make_trust(&fixture);
+
+    // 1. Exact known position matches.
+    assert!(
+        trust
+            .verify_ledger_position(
+                &fixture.workspace_id,
+                fixture.ledger.position(),
+                &fixture.ledger.head(),
+            )
+            .expect("match")
+    );
+
+    // 2. Position ahead of our local tip (Unknown/Behind) must proceed, not be refused.
+    let ahead_pos = fixture.ledger.position() + 1;
+    assert!(
+        trust
+            .verify_ledger_position(&fixture.workspace_id, ahead_pos, &[0xAB; 32])
+            .expect("ahead position must not be refused as conflict")
+    );
+
+    // 3. Conflicting head at a known position must be refused.
+    let mut bad_head = fixture.ledger.head();
+    bad_head[0] ^= 0xFF;
+    assert!(
+        !trust
+            .verify_ledger_position(&fixture.workspace_id, fixture.ledger.position(), &bad_head)
+            .expect("conflict must return false")
+    );
+
+    // 4. Position before a checkpoint anchor (Unknown/BeforeAnchor) must proceed.
+    let retained = fixture
+        .ledger
+        .export_retained_state(None)
+        .expect("export retained");
+    let decoded = loro_e2ee_core::protocol::ledger::state_v7::decode_retained_state_v7(
+        &retained.bytes,
+        &loro_e2ee_core::protocol::ledger::state_v7::RetainedStateExpectation {
+            genesis: fixture.ledger.genesis(),
+            position: fixture.ledger.position(),
+            head: fixture.ledger.head(),
+            state_digest: Some(retained.state_digest),
+            supported_capabilities: None,
+        },
+        None,
+        &ProtocolProfile::lody_v1(),
+    )
+    .expect("decode retained");
+    let anchored = LedgerView::from_snapshot_tables(
+        decoded.tables,
+        loro_e2ee_core::protocol::ledger::state_v7::RetainedVerificationSource::CheckpointJoin {
+            anchor_position: fixture.ledger.position(),
+            anchor_head: fixture.ledger.head(),
+            anchor_state_digest: retained.state_digest,
+        },
+        fixture.ledger.position(),
+        vec![fixture.ledger.head()],
+        decoded.epoch_publications,
+        &ProtocolProfile::lody_v1(),
+    )
+    .expect("anchored view");
+    assert!(
+        anchored.position() >= 2,
+        "fixture ledger must have at least 2 records after genesis"
+    );
+    snapshots.set(
+        fixture.workspace_id.clone(),
+        VerifiedLedgerSnapshot {
+            ledger: anchored,
+            lifecycle: VerifiedWorkspaceLifecycle::Ready,
+        },
+    );
+    assert!(
+        trust
+            .verify_ledger_position(&fixture.workspace_id, 1, &[0xCD; 32])
+            .expect("position before checkpoint anchor must not be refused")
+    );
 }

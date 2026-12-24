@@ -9,6 +9,8 @@
 //! accepts only a sealed [`VerifiedPinProof`] constructed after ledger
 //! verification, `e2eeWorkspaces:describe` validation, or verified creation/join.
 
+use crate::e2ee::ClientE2eeEngine as _;
+use crate::e2ee_endpoints::E2eeConvexEndpoint;
 use lody_core::GenesisHash;
 use lody_ports::{PortError, PortErrorKind, PortResult, WorkspaceId, WorkspaceSecurityMode};
 use parking_lot::RwLock;
@@ -146,6 +148,28 @@ impl VerifiedPinProof {
     /// Returns the verified [`WorkspaceSecurityMode`].
     pub fn mode(&self) -> &WorkspaceSecurityMode {
         &self.mode
+    }
+}
+
+impl super::LoroE2eeRuntimeEngine {
+    pub(super) async fn resolve_unknown_mode_impl(
+        &self,
+        workspace_id: &WorkspaceId,
+    ) -> PortResult<()> {
+        if self.workspace_security_mode(workspace_id) != WorkspaceSecurityMode::Unknown {
+            return Ok(());
+        }
+        let reply = self
+            .require_cloud_rpc()?
+            .call_e2ee_endpoint(E2eeConvexEndpoint::E2eeWorkspacesDescribe {
+                workspace_id: workspace_id.0.clone(),
+            })
+            .await?;
+        self.commit_verified_pin(VerifiedPinProof::from_backend_workspace_describe(
+            workspace_id.clone(),
+            &WorkspaceSecurityMode::Plaintext,
+            &reply,
+        )?)
     }
 }
 

@@ -194,8 +194,29 @@ installation store, so the AAD and vectors in this Spec don't describe them:
   same `0x01 || nonce || ciphertext || tag` framing with a platform-specific AAD.
 - **Android, default WebView runtime:** it does not open encrypted workspaces.
 
-Erasing this device's identity after confirmed removal or device revocation is
-implemented on [desktop](desktop-custody.md). Do not assume it on other clients.
+### After confirmed removal or revocation
+
+[Desktop](desktop-custody.md#confirmed-membership-removal), Web, the Capacitor app and
+the Node CLI delete this device's keys for a workspace once its member removal or
+device revocation is confirmed. The standalone iOS and Android apps are not covered here.
+
+Only two things confirm it: a signed removal in this device's own verified ledger, or the
+service's exact typed refusal of this device's own credential under the same account.
+Being offline, a timeout, an expired login, a refusal with any other code, an unknown
+error or a device merely missing from a ledger view never deletes a key.
+
+- **Web and Capacitor** delete the installation's KEK, which makes its wrapped identity,
+  credential and epoch keys unreadable. The transaction that stops routing the workspace
+  records the exact installation first. Deletion follows once its users drain, and a
+  failed or interrupted one resumes at the next start of the same account. Encrypted
+  wrappers, receipts and trust pins stay, so pairing again or recovery installs a new
+  identity. A replacement whose verified ledger holds the old identity's removal also
+  deletes that identity's KEK.
+- **Node CLI**, after member removal, erases the workspace's custody and runtime. After
+  device revocation it deletes that identity's epoch keys and runtime journals at once.
+  Its device key file and credential stay until a new pairing is active, then go too.
+
+Other accounts, workspaces and installations keep their keys.
 
 
 ## Pairing start and approver (owner approved 2026-11-01)

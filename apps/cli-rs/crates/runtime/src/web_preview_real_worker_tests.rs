@@ -3,6 +3,7 @@ use crate::DaemonDependencies;
 use crate::tonbo_hold::test_support::{FakeClockAndTimers, FakeUnixHoldServer};
 use crate::tonbo_hold::{TonboHoldManager, TonboHoldOptions, TonboHoldSleep};
 use lody_app::AppCommand;
+use lody_core::e2ee::ledger_authority::{LatestReadOutcome, LedgerAuthority};
 use lody_engine::{
     EngineScheduleRepo, FlockProjectStore, LoroEngineHub, RepoEngineClient, RoostHistoryStore,
 };
@@ -1527,8 +1528,10 @@ struct E2eePreviewTrustFixture {
     machine_device: E2eeTestDevice,
     head_reply: parking_lot::RwLock<lody_core::MachineSharingReadHeadReply>,
     revoked_devices: Mutex<HashSet<[u8; 32]>>,
+    authority: Arc<LedgerAuthority>,
 }
 
+#[async_trait::async_trait]
 impl crate::e2ee_gateway::VerifiedLedgerSnapshotSource for E2eePreviewTrustFixture {
     fn read_verified_snapshot(
         &self,
@@ -1538,6 +1541,17 @@ impl crate::e2ee_gateway::VerifiedLedgerSnapshotSource for E2eePreviewTrustFixtu
             ledger: self.ledger.clone(),
             lifecycle: crate::e2ee_gateway::VerifiedWorkspaceLifecycle::Ready,
         }))
+    }
+
+    fn ledger_authority(&self) -> Arc<LedgerAuthority> {
+        Arc::clone(&self.authority)
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        let genesis = self.ledger.genesis();
+        let read = self.authority.begin_read(workspace_id, genesis);
+        self.authority
+            .finish_read(read, LatestReadOutcome::Confirmed);
     }
 }
 
@@ -1610,6 +1624,14 @@ struct RevocableE2eeTrust {
 
 #[async_trait::async_trait]
 impl crate::e2ee_gateway::E2eeWorkspaceTrustPort for RevocableE2eeTrust {
+    fn ledger_authority(&self) -> Option<Arc<LedgerAuthority>> {
+        self.inner.ledger_authority()
+    }
+
+    async fn read_latest_ledger(&self, workspace_id: &WorkspaceId) {
+        self.inner.read_latest_ledger(workspace_id).await;
+    }
+
     fn workspace_trust(
         &self,
         workspace_id: &WorkspaceId,
@@ -1977,6 +1999,7 @@ async fn real_worker_e2ee_preview_create_status_revoke_cross_member_and_no_plain
         machine_device: machine_dev.clone(),
         head_reply: parking_lot::RwLock::new(sharing_head),
         revoked_devices: Mutex::new(HashSet::from([carol_recovery_dev.key_set.device_id])),
+        authority: Arc::new(LedgerAuthority::new(Arc::new(crate::SystemClock::new()))),
     });
     let base_trust = Arc::new(LedgerE2eeWorkspaceTrust::new(
         machine.clone(),
@@ -3303,6 +3326,138 @@ fn ios_simulator_plaintext_remote_requires_proof_and_encrypted_remote_works_with
     // 3. Encrypted remote without proof (already authorized by E2EE gateway) succeeds.
     let encrypted_ok = runtime
         .ios_simulator_control(
+            &caller,
+            &ws,
+            json!({
+                "sessionId": "sess-1",
+                "command": { "action": "list" },
+            }),
+            DevicePreviewCallerPath::EncryptedRemote,
+        )
+        .expect("encrypted remote list");
+    assert_eq!(encrypted_ok["success"], true);
+    assert_eq!(encrypted_ok["devices"].as_array().map(Vec::len), Some(1));
+    assert_eq!(host_ops.list_calls.load(AtomicOrdering::SeqCst), 1);
+}
+
+#[test]
+fn android_emulator_plaintext_remote_requires_proof_and_encrypted_remote_works_without_proof() {
+    use crate::app_service::mcp_simulator_runtime::android_emulator::scrcpy::AndroidQuality;
+    use crate::app_service::mcp_simulator_runtime::android_emulator::{
+        AndroidDeviceInfo, AndroidEmulatorHostOps, AndroidEmulatorManager, AndroidOpenedCapture,
+    };
+    use crate::app_service::mcp_simulator_runtime::device_preview::tunnel::{
+        DeviceTunnelHandle, DeviceTunnelOpener,
+    };
+    use crate::app_service::mcp_simulator_runtime::set_android_manager_for_test;
+    use lody_app::{ApplicationService as _, DevicePreviewCallerPath};
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingAndroidHostOps {
+        list_calls: AtomicUsize,
+        boot_calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl AndroidEmulatorHostOps for CountingAndroidHostOps {
+        async fn list_devices(&self) -> PortResult<Vec<AndroidDeviceInfo>> {
+            self.list_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(vec![AndroidDeviceInfo {
+                id: "Pixel_8_Test".to_string(),
+                name: "Pixel_8_Test".to_string(),
+                runtime: "Android".to_string(),
+                device_type: "Android Emulator".to_string(),
+                state: "Booted".to_string(),
+                available: true,
+                unavailable_reason: None,
+            }])
+        }
+        async fn boot_device(&self, _avd_id: &str) -> PortResult<()> {
+            self.boot_calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(())
+        }
+        async fn shutdown_device(&self, _avd_id: &str) -> PortResult<()> {
+            Ok(())
+        }
+        async fn ensure_scrcpy(
+            &self,
+            _data_dir: &Path,
+            _runtime_base_url: &str,
+        ) -> PortResult<PathBuf> {
+            Ok(PathBuf::from("/fake/scrcpy-server"))
+        }
+        async fn open_capture(
+            &self,
+            _jar: &Path,
+            _avd_id: &str,
+            _quality: AndroidQuality,
+        ) -> PortResult<AndroidOpenedCapture> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+    }
+    struct NoopTunnelOpener;
+    #[async_trait::async_trait]
+    impl DeviceTunnelOpener for NoopTunnelOpener {
+        async fn open_tunnel(
+            &self,
+            _session_id: &str,
+            _port: u16,
+            _path: &str,
+            _runtime_base_url: &str,
+            _on_closed: Box<dyn FnOnce() + Send>,
+        ) -> PortResult<Arc<dyn DeviceTunnelHandle>> {
+            Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("data dir");
+    let runtime = build_device_preview_runtime(
+        dir.path(),
+        &data_dir,
+        "http://127.0.0.1:0".to_string(),
+        PathBuf::from("node"),
+        PathBuf::from("unused.mjs"),
+        BTreeMap::new(),
+    );
+    let host_ops = Arc::new(CountingAndroidHostOps {
+        list_calls: AtomicUsize::new(0),
+        boot_calls: AtomicUsize::new(0),
+    });
+    let mgr = Arc::new(AndroidEmulatorManager::new(
+        data_dir,
+        "http://127.0.0.1:0".to_string(),
+        Arc::clone(&host_ops) as Arc<dyn AndroidEmulatorHostOps>,
+        Arc::new(crate::SystemClock::new()),
+        Arc::new(NoopTunnelOpener),
+    ));
+    set_android_manager_for_test(&runtime, mgr);
+
+    let ws = WorkspaceId("ws-auth-and".to_string());
+    let caller = VerifiedPrincipal::ConnectedMember {
+        profile_id: ProfileId("cloud".to_string()),
+        user_id: UserId("user-1".to_string()),
+    };
+
+    let no_proof = runtime
+        .android_emulator_control(
+            &caller,
+            &ws,
+            json!({
+                "sessionId": "sess-1",
+                "requestedByUserId": "user-1",
+                "command": { "action": "start", "id": "Pixel_8_Test" },
+            }),
+            DevicePreviewCallerPath::PlaintextRemote,
+        )
+        .expect("plaintext remote denied response");
+    assert_eq!(no_proof["success"], false);
+    assert_eq!(no_proof["error"], "denied");
+    assert_eq!(host_ops.list_calls.load(AtomicOrdering::SeqCst), 0);
+    assert_eq!(host_ops.boot_calls.load(AtomicOrdering::SeqCst), 0);
+
+    let encrypted_ok = runtime
+        .android_emulator_control(
             &caller,
             &ws,
             json!({

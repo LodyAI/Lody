@@ -555,9 +555,9 @@ describe('useSessionAgentSwitch hook', () => {
         sessionRuntimeConfig: runtimeConfig,
         sessionRuntimeAvailableCommands: commands,
         isEmptyConversation: false,
-        isChildSession: false,
+        allowEmptyAgentSelection: false,
         hasRuntime: true,
-        onUpdateEmptyChildAgent: () => {},
+        onUpdateEmptyAgent: () => {},
       });
       return null;
     }
@@ -677,5 +677,133 @@ describe('useSessionAgentSwitch hook', () => {
       cliType: 'builtin',
       agentType: 'codex',
     });
+  });
+
+  it('unlocks agent switching on empty Bot/reset conversations and locks archived empty sessions', async () => {
+    const machineId = 'machine-bot-1' as MachineId;
+    const sorbetId = 'cfg-sorbet' as AgentConfigId;
+    const piId = 'cfg-pi' as AgentConfigId;
+    const sorbetConfig: AgentConfigMeta = {
+      id: sorbetId,
+      name: 'Lody Agent',
+      machineId,
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      createdAt: '2026-10-01T00:00:00Z',
+    };
+    const piConfig: AgentConfigMeta = {
+      id: piId,
+      name: 'Pi',
+      machineId,
+      cliType: 'builtin',
+      agentType: 'pi',
+      createdAt: '2026-10-01T00:00:00Z',
+    };
+    const machineMeta: MachineMeta = {
+      id: machineId,
+      name: 'Dev Mac',
+      cliVersion: '0.124.0',
+      os: 'darwin',
+      sessions: [],
+      protocolCapabilities: CURRENT_MACHINE_PROTOCOL_CAPABILITIES,
+    };
+
+    const store = createStore();
+    store.set(machineMetaCacheAtom, { [getMachineRoomId(machineId)]: machineMeta });
+    store.set(agentConfigMetaCacheAtom, {
+      [getAgentConfigRoomId(sorbetId)]: sorbetConfig,
+      [getAgentConfigRoomId(piId)]: piConfig,
+    });
+
+    type HookResult = ReturnType<typeof useSessionAgentSwitch>;
+    let latest!: HookResult;
+    const updatedConfigs: AgentConfigMeta[] = [];
+    let currentSession: Pick<
+      SessionMeta,
+      'id' | 'machineId' | 'agentConfigId' | 'cliType' | 'agentType' | 'acpSessionId' | 'isArchived'
+    > = {
+      id: 'bot-fresh-1' as SessionId,
+      machineId,
+      agentConfigId: sorbetId,
+      cliType: 'builtin',
+      agentType: 'sorbet',
+    };
+    let allowEmptyAgentSelection = true;
+
+    function Consumer() {
+      latest = useSessionAgentSwitch({
+        session: currentSession,
+        mq: [],
+        hasPendingConfig: false,
+        conversationConfig: {},
+        sessionRuntimeConfig: null,
+        isEmptyConversation: true,
+        allowEmptyAgentSelection,
+        hasRuntime: true,
+        onUpdateEmptyAgent: (config) => {
+          updatedConfigs.push(config);
+        },
+      });
+      return null;
+    }
+
+    const renderConsumer = async () => {
+      await act(async () => {
+        root.render(createElement(Provider, { store }, createElement(Consumer)));
+      });
+    };
+
+    await renderConsumer();
+
+    const emptyMode = latest.resolveComposerAgent().mode;
+    expect(emptyMode.kind).toBe('unlocked');
+    if (emptyMode.kind !== 'unlocked') throw new Error('expected unlocked mode');
+    expect(emptyMode.onSelectAgent).toBeTypeOf('function');
+    expect(
+      resolveRunConfigAgentLock({
+        agentLockMode: emptyMode.kind,
+        hasChangeHandler: emptyMode.onSelectAgent != null,
+        optionCount: 2,
+      })
+    ).toEqual({ agentLocked: false, presetLocked: false });
+
+    // Re-selecting the current agent on an empty conversation is a no-op.
+    await act(async () => {
+      emptyMode.onSelectAgent?.({
+        agentId: sorbetId,
+        cliType: 'builtin',
+        agentType: 'sorbet',
+      });
+    });
+    expect(updatedConfigs).toEqual([]);
+
+    // Selecting a different agent updates the empty session metadata directly without staging a handover.
+    await act(async () => {
+      emptyMode.onSelectAgent?.({
+        agentId: piId,
+        cliType: 'builtin',
+        agentType: 'pi',
+      });
+    });
+    expect(updatedConfigs).toHaveLength(1);
+    expect(updatedConfigs[0]).toMatchObject({
+      id: piId,
+      machineId,
+      cliType: 'builtin',
+      agentType: 'pi',
+    });
+    expect(latest.isSwitchingAgent).toBe(false);
+
+    // Archived empty sessions stay locked even when allowEmptyAgentSelection is true.
+    currentSession = { ...currentSession, isArchived: true };
+    await renderConsumer();
+    expect(latest.resolveComposerAgent().mode).toEqual({ kind: 'locked' });
+
+    // Non-Bot root sessions with allowEmptyAgentSelection=false stay read-only when empty.
+    currentSession = { ...currentSession, isArchived: false };
+    allowEmptyAgentSelection = false;
+    await renderConsumer();
+    const disabledEmptyMode = latest.resolveComposerAgent().mode;
+    expect(disabledEmptyMode).toEqual({ kind: 'unlocked', onSelectAgent: undefined });
   });
 });

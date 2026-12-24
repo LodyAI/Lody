@@ -1,5 +1,13 @@
 import {
+  hasPendingUserTurnActivation,
+  isBotBackgroundContextSession,
+  isBotSession,
+  isSessionOwnedByBotWorkItems,
   makeLodyError,
+  normalizeBotWorkItemsMap,
+  readMessageAuthor,
+  readSessionBotId,
+  resolveEffectiveWorkItemId,
   type LodyOperationCompletion,
   type LodyOperationItemResult,
   type MachineId,
@@ -157,7 +165,209 @@ export class CoordinatorWorkflow {
       } else {
         yield* this.activity.cancel('progress');
       }
+      yield* this.reconcileDirectChildCompletions().pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterrupts(cause)
+            ? Effect.failCause(cause)
+            : this.ports.warn(
+                `[orchestration] Direct child completion scan failed: ${String(Cause.squash(cause))}`,
+                cause
+              )
+        )
+      );
       yield* this.ports.wakeInbox;
+    }.bind(this)
+  );
+  reconcileDirectChildCompletions = Effect.fnUntraced(
+    function* (this: CoordinatorWorkflow): Effect.fn.Return<void, unknown> {
+      if (!this.started || !this.ports.listSessionMetas) return;
+      const allMetas = yield* this.ports.listSessionMetas;
+      const coordinators = allMetas.filter(
+        (meta) =>
+          isBotSession(meta) &&
+          !isBotBackgroundContextSession(meta) &&
+          !meta.isArchived &&
+          !meta.collaborationStopped &&
+          meta.machineId === this.options.machineId &&
+          Boolean(meta.userId)
+      );
+      if (coordinators.length === 0) return;
+
+      for (const coordinator of coordinators) {
+        if (!this.started) return;
+        const rawWorkItems = this.ports.readBotWorkItems
+          ? yield* this.ports
+              .readBotWorkItems(coordinator.id)
+              .pipe(Effect.orElseSucceed(() => undefined))
+          : undefined;
+        const workItems = normalizeBotWorkItemsMap(rawWorkItems);
+        const coordinatorBotId = readSessionBotId(coordinator);
+        const children = allMetas.filter(
+          (meta) =>
+            meta.userId === coordinator.userId &&
+            !meta.isArchived &&
+            isSessionOwnedByBotWorkItems(meta, coordinator.id, workItems, coordinatorBotId)
+        );
+        if (children.length === 0) continue;
+        const watermarks = yield* this.operations.readBotChildWatermarks(coordinator.id);
+        for (const child of children) {
+          if (!this.started) return;
+          yield* this.reconcileSingleDirectChild(coordinator, child, workItems, watermarks).pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterrupts(cause)
+                ? Effect.failCause(cause)
+                : this.ports.warn(
+                    `[orchestration] Direct child completion check failed (${child.id}): ${String(Cause.squash(cause))}`,
+                    cause
+                  )
+            )
+          );
+        }
+      }
+    }.bind(this)
+  );
+  private reconcileSingleDirectChild = Effect.fnUntraced(
+    function* (
+      this: CoordinatorWorkflow,
+      coordinator: SessionMeta,
+      child: SessionMeta,
+      workItems: ReturnType<typeof normalizeBotWorkItemsMap>,
+      watermarks: ReadonlyMap<string, string>
+    ): Effect.fn.Return<void, unknown> {
+      const userId = coordinator.userId;
+      if (!userId) return;
+      const recordDirectCompletion = (
+        settledTurnId: string,
+        extra?: Pick<
+          Parameters<CoordinatorWorkflow['operations']['recordBotDirectChildCompletion']>[0],
+          'sourceTurnId' | 'inputConfig' | 'createdAt' | 'completedAt' | 'completion'
+        >
+      ) =>
+        this.operations.recordBotDirectChildCompletion({
+          workspaceId: this.options.workspaceId,
+          coordinatorSessionId: coordinator.id,
+          userId,
+          targetSessionId: child.id,
+          settledTurnId,
+          ...extra,
+        });
+      const prior = watermarks.get(child.id);
+      const inFlight = Boolean(child.processingUserMsgId) || hasPendingUserTurnActivation(child);
+      if (prior === undefined) {
+        yield* recordDirectCompletion(child.lastHandledUserMsgId ?? '');
+        return;
+      }
+      if (inFlight || !child.lastHandledUserMsgId || child.lastHandledUserMsgId === prior) {
+        return;
+      }
+      const settledTurnId = child.lastHandledUserMsgId;
+      const opStatus = yield* this.operations.inspectBotTarget(
+        coordinator.id,
+        child.id,
+        settledTurnId
+      );
+      if (opStatus.active) return;
+      if (opStatus.covered) {
+        yield* recordDirectCompletion(settledTurnId);
+        return;
+      }
+      if (child.machineId && child.machineId !== this.options.machineId) {
+        yield* this.ports
+          .confirmReadable(
+            child.id,
+            `coordinator.direct-child:${child.id}:${settledTurnId}`,
+            child.machineId
+          )
+          .pipe(
+            Effect.timeoutOrElse({
+              duration: TARGET_CATCH_UP_TIMEOUT_MS,
+              orElse: () => Effect.void,
+            })
+          );
+      }
+      const backend = yield* this.ports.session(child.id);
+      yield* this.subscribeTarget(child.id, backend);
+      const targetOutput = yield* backend.readTurnOutput(settledTurnId);
+      const userTurn = targetOutput.find(
+        (entry) => entry.id === settledTurnId && entry.role === 'user'
+      );
+      if (!userTurn) return;
+      const author = readMessageAuthor(userTurn.author);
+      const localCancel = yield* this.operations.inputCancellationReason(
+        this.options.workspaceId,
+        child.id,
+        settledTurnId
+      );
+      if (
+        (author?.kind === 'agent' && author.sessionId === coordinator.id) ||
+        userTurn.status === 'canceled' ||
+        localCancel === 'user_stop'
+      ) {
+        yield* recordDirectCompletion(settledTurnId);
+        return;
+      }
+      const workItemTitle = workItems[resolveEffectiveWorkItemId(child)]?.title?.trim();
+      const label = workItemTitle || child.title?.trim() || undefined;
+      const sourceTurnId =
+        opStatus.sourceTurnId ?? coordinator.lastHandledUserMsgId ?? coordinator.latestUserMsgId;
+      const nowIso = new Date(this.now()).toISOString();
+      const createdAt = userTurn.timestamp || nowIso;
+      const recordDirectResult = (itemResult: LodyOperationItemResult) =>
+        recordDirectCompletion(settledTurnId, {
+          ...(sourceTurnId ? { sourceTurnId } : {}),
+          ...(opStatus.inputConfig ? { inputConfig: opStatus.inputConfig } : {}),
+          createdAt,
+          completedAt: nowIso,
+          completion: { type: 'result', value: { items: [itemResult] } },
+        });
+
+      if (userTurn.status === 'failed') {
+        const failedAssistant = targetOutput.find(
+          (entry) => entry.role === 'assistant' && entry.userTurnId === settledTurnId
+        );
+        yield* recordDirectResult({
+          status: 'failed',
+          ...(label ? { label } : {}),
+          target: { sessionId: child.id, userTurnId: settledTurnId },
+          error: targetFailureError(targetOutput, failedAssistant?.id, this.now()),
+        });
+        return;
+      }
+
+      const assistant = targetOutput.find(
+        (entry) =>
+          entry.role === 'assistant' &&
+          entry.userTurnId === settledTurnId &&
+          isTerminalAssistantEntry(entry)
+      );
+      if (!assistant) return;
+      const handoff = yield* this.followSteerHandoff(backend, child, assistant);
+      if (handoff._tag === 'Running') return;
+      if (handoff._tag === 'Cancelled') {
+        yield* recordDirectCompletion(settledTurnId);
+        return;
+      }
+      if (handoff._tag === 'Failed') {
+        yield* recordDirectResult({
+          status: 'failed',
+          ...(label ? { label } : {}),
+          target: { sessionId: child.id, userTurnId: settledTurnId },
+          error: targetFailureError(targetOutput, assistant.id, this.now()),
+        });
+        return;
+      }
+
+      const output = assistantOutputPreview(handoff.assistant, {
+        sessionId: child.id,
+        turnId: handoff.assistant.id,
+      });
+      yield* recordDirectResult({
+        status: 'succeeded',
+        ...(label ? { label } : {}),
+        target: { sessionId: child.id, userTurnId: settledTurnId },
+        assistantTurnId: handoff.assistant.id,
+        ...(output ? { output } : {}),
+      });
     }.bind(this)
   );
   projectInboxReceipts = Effect.fnUntraced(

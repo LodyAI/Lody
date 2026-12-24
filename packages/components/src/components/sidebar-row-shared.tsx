@@ -1382,7 +1382,17 @@ function useSidebarRowIdle(sessionId?: string): boolean {
 }
 
 /** The low-emphasis idle mark: a faint moon left of the row's resting content. */
-export function SessionRowIdleMark() {
+export function SessionRowIdleMark({
+  atEnd = false,
+}: {
+  /**
+   * The glyph is the cluster's last mark (no resting metrics after it). It then
+   * takes the PR icon's centred 20px column, so its centre lines up with the PR
+   * icons, worktree glyphs, and status marks of the rows around it instead of
+   * sitting flush right.
+   */
+  atEnd?: boolean;
+} = {}) {
   const { t } = useTranslation();
   return (
     <span
@@ -1390,7 +1400,7 @@ export function SessionRowIdleMark() {
       role="img"
       aria-label={t('sidebar.status.idle', 'Idle')}
       title={t('sidebar.status.idleHint', 'Quiet for 7 days')}
-      {...stylex.props(rowParts.statusMark)}
+      {...stylex.props(atEnd ? rowParts.prAnchor : rowParts.statusMark)}
     >
       <Moon {...stylex.props(rowParts.idleGlyph)} aria-hidden="true" />
     </span>
@@ -1509,7 +1519,7 @@ export function SidebarRowEndSlot({
         {restIcon}
       </span>
     ) : idle ? (
-      <SessionRowIdleMark />
+      <SessionRowIdleMark atEnd />
     ) : (
       restIcon
     );

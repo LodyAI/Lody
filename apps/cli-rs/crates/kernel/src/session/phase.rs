@@ -126,7 +126,7 @@ impl SessionState {
         };
         match self.native_activity {
             NativeSessionActivity::Running | NativeSessionActivity::Background => true,
-            NativeSessionActivity::Idle => false,
+            NativeSessionActivity::Idle | NativeSessionActivity::RequiresAction => false,
             NativeSessionActivity::Unsupported => retained_turn
                 .as_ref()
                 .and_then(|r| r.late_activity_until_ms)
@@ -139,6 +139,16 @@ impl SessionState {
             self.phase,
             SessionPhase::Idle { .. } | SessionPhase::Archived
         ) || self.has_live_out_of_turn_work(now_ms)
+            || matches!(
+                (&self.phase, self.native_activity),
+                (
+                    SessionPhase::Idle {
+                        warm_agent: Some(_),
+                        ..
+                    },
+                    NativeSessionActivity::RequiresAction
+                )
+            )
     }
 
     pub fn is_busy(&self) -> bool {
@@ -208,13 +218,22 @@ impl SessionState {
 
     pub fn live_snapshot(&self) -> SessionLiveSnapshot {
         match &self.phase {
-            SessionPhase::Idle { .. } | SessionPhase::Archived => {
+            SessionPhase::Idle { warm_agent, .. } => {
                 if self.has_live_out_of_turn_work(self.last_observed_clock_ms) {
                     SessionLiveSnapshot {
                         state: "running",
                         turn_started_at: None,
                         last_output_at: self.last_output_at_ms,
                         current_action: Some("running".to_string()),
+                    }
+                } else if warm_agent.is_some()
+                    && self.native_activity == NativeSessionActivity::RequiresAction
+                {
+                    SessionLiveSnapshot {
+                        state: "waiting",
+                        turn_started_at: None,
+                        last_output_at: self.last_output_at_ms,
+                        current_action: Some("waiting_permission".to_string()),
                     }
                 } else {
                     SessionLiveSnapshot {
@@ -225,6 +244,12 @@ impl SessionState {
                     }
                 }
             }
+            SessionPhase::Archived => SessionLiveSnapshot {
+                state: "idle",
+                turn_started_at: None,
+                last_output_at: self.last_output_at_ms,
+                current_action: None,
+            },
             SessionPhase::Preparing { started_at_ms, .. } => SessionLiveSnapshot {
                 state: "initializing",
                 turn_started_at: Some(*started_at_ms),
@@ -805,7 +830,9 @@ fn build_finalization_ctx(
     let has_native_background_work = matches!(outcome, TurnOutcome::Completed)
         && matches!(
             state.native_activity,
-            NativeSessionActivity::Running | NativeSessionActivity::Background
+            NativeSessionActivity::Running
+                | NativeSessionActivity::RequiresAction
+                | NativeSessionActivity::Background
         );
     FinalizationContext {
         has_visible_output,
@@ -1244,6 +1271,14 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                                 reason: PresencePublishReason::NativeWorkRunning,
                             });
                         }
+                        NativeSessionActivity::RequiresAction => {
+                            if let Some(r) = retained_turn {
+                                r.late_activity_until_ms = None;
+                            }
+                            actions.push(KernelAction::PublishRunningPresence {
+                                reason: PresencePublishReason::WaitingPermission,
+                            });
+                        }
                         NativeSessionActivity::Idle => {
                             if let Some(r) = retained_turn {
                                 r.late_activity_until_ms = None;
@@ -1271,7 +1306,9 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
             {
                 let was_running_native = matches!(
                     state.native_activity,
-                    NativeSessionActivity::Running | NativeSessionActivity::Background
+                    NativeSessionActivity::Running
+                        | NativeSessionActivity::RequiresAction
+                        | NativeSessionActivity::Background
                 );
                 state.native_activity = NativeSessionActivity::Unsupported;
                 *warm_agent = None;
@@ -1898,6 +1935,18 @@ fn apply_event(state: &mut SessionState, event: KernelEvent) -> Vec<KernelAction
                 if state.has_live_out_of_turn_work(state.last_observed_clock_ms) {
                     actions.push(KernelAction::PublishRunningPresence {
                         reason: PresencePublishReason::NativeWorkRunning,
+                    });
+                } else if matches!(state.native_activity, NativeSessionActivity::RequiresAction)
+                    && matches!(
+                        state.phase,
+                        SessionPhase::Idle {
+                            warm_agent: Some(_),
+                            ..
+                        }
+                    )
+                {
+                    actions.push(KernelAction::PublishRunningPresence {
+                        reason: PresencePublishReason::WaitingPermission,
                     });
                 } else {
                     actions.push(KernelAction::ClearRunningPresence);

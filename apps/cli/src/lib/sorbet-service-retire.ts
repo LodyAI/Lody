@@ -32,6 +32,8 @@ type AcpServiceRegistration = {
   token: string;
 };
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost', '[::1]']);
+
 function parseRegistration(raw: string): AcpServiceRegistration | undefined {
   let parsed: unknown;
   try {
@@ -43,6 +45,7 @@ function parseRegistration(raw: string): AcpServiceRegistration | undefined {
   const record = parsed as Record<string, unknown>;
   if (
     typeof record.host !== 'string' ||
+    !LOOPBACK_HOSTS.has(record.host.trim().toLowerCase()) ||
     typeof record.port !== 'number' ||
     !Number.isInteger(record.port) ||
     record.port < 1 ||
@@ -52,7 +55,12 @@ function parseRegistration(raw: string): AcpServiceRegistration | undefined {
   ) {
     return undefined;
   }
-  return { host: record.host, port: record.port, token: record.token };
+  const normalizedHost = record.host.trim();
+  return {
+    host: normalizedHost === '[::1]' ? '::1' : normalizedHost,
+    port: record.port,
+    token: record.token,
+  };
 }
 
 /**

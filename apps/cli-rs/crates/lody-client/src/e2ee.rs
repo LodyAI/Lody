@@ -231,6 +231,40 @@ pub struct ListedDeviceEntry {
     pub approved_at: Option<u64>,
 }
 
+/// Verified desktop E2EE workspace access state from the local verified ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopEncryptedWorkspaceState {
+    /// Hex-encoded membership ID of this device in the verified ledger.
+    pub membership_id: Option<String>,
+    /// Whether this device's verified ledger role may write content (active non-Guest).
+    pub may_write: bool,
+    /// Whether the workspace is halted for a protocol upgrade (`e2ee_upgrade_required`).
+    pub upgrade_required: bool,
+    /// Verified ledger tip hex; changes whenever the ledger advances.
+    pub ledger_head_hex: Option<String>,
+}
+
+/// One session read grant in a verified machine sharing policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopEncryptedSessionGrant {
+    pub session_id: String,
+    /// `None` = team audience, `Some(user_id)` = specific member audience.
+    pub member_user_id: Option<String>,
+}
+
+/// Verified sharing policy for one machine in an encrypted workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopEncryptedMachineSharing {
+    pub machine_id: String,
+    pub owner_membership_id: String,
+    pub shared_with_team: bool,
+    pub projects: Vec<String>,
+    pub sessions: Vec<DesktopEncryptedSessionGrant>,
+    pub denied_reason: Option<String>,
+    pub removed: bool,
+    pub unavailable: bool,
+}
+
 /// Cloud RPC transport port for user-authenticated E2EE Convex endpoints.
 #[async_trait]
 pub trait E2eeCloudRpcPort: Send + Sync {
@@ -278,6 +312,12 @@ pub trait ClientE2eeEngine: Send + Sync {
     fn workspace_security_mode(&self, workspace_id: &WorkspaceId) -> WorkspaceSecurityMode {
         self.pinned_mode(workspace_id)
             .unwrap_or(WorkspaceSecurityMode::Unknown)
+    }
+
+    /// Asks the backend about a workspace this device has never opened and pins it when it is
+    /// plaintext. An encrypted workspace is refused until its keys are set up here.
+    async fn resolve_unknown_mode(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
     }
 
     /// Pins or verifies a transition to `next_mode` for `workspace_id`, rejecting downgrades.
@@ -418,6 +458,24 @@ pub trait ClientE2eeEngine: Send + Sync {
     ) -> PortResult<bool> {
         Err(PortError::capability_unavailable("e2ee_engine"))
     }
+
+    /// Reads the desktop's verified ledger membership, write role, upgrade-halt flag, and
+    /// ledger head without issuing a network ledger sync.
+    async fn desktop_encrypted_workspace_state(
+        &self,
+        _workspace_id: &WorkspaceId,
+    ) -> PortResult<DesktopEncryptedWorkspaceState> {
+        Err(PortError::capability_unavailable("e2ee_desktop_access"))
+    }
+
+    /// Reads the verified sharing policy for `machine_id` without syncing the ledger on every call.
+    async fn desktop_read_machine_sharing_cached(
+        &self,
+        _workspace_id: &WorkspaceId,
+        _machine_id: &str,
+    ) -> PortResult<DesktopEncryptedMachineSharing> {
+        Err(PortError::capability_unavailable("e2ee_desktop_access"))
+    }
 }
 
 /// Plaintext-only stub implementation of [`ClientE2eeEngine`] for Phase 1
@@ -429,7 +487,7 @@ pub trait ClientE2eeEngine: Send + Sync {
 #[derive(Default)]
 pub struct PlaintextStubE2eeEngine {
     pins: RwLock<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    roost_writer_seed_b64: std::sync::Mutex<Option<String>>,
+    roost_owner_b64: std::sync::Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for PlaintextStubE2eeEngine {
@@ -437,9 +495,9 @@ impl std::fmt::Debug for PlaintextStubE2eeEngine {
         f.debug_struct("PlaintextStubE2eeEngine")
             .field("pins", &self.pins)
             .field(
-                "roost_writer_seed_b64",
+                "roost_owner_b64",
                 &self
-                    .roost_writer_seed_b64
+                    .roost_owner_b64
                     .lock()
                     .ok()
                     .and_then(|g| g.as_ref().map(|_| "<redacted>")),
@@ -593,14 +651,14 @@ impl ClientE2eeEngine for PlaintextStubE2eeEngine {
                     )
                 })
             }
-            crate::e2ee_runtime::ROOST_WRITER_SEED => {
+            crate::e2ee_runtime::ROOST_WRITER_OWNER => {
                 use base64::Engine as _;
                 use base64::engine::general_purpose::STANDARD;
 
-                let mut guard = self.roost_writer_seed_b64.lock().map_err(|_| {
-                    PortError::new(PortErrorKind::Internal, "roost writer seed lock poisoned")
+                let mut guard = self.roost_owner_b64.lock().map_err(|_| {
+                    PortError::new(PortErrorKind::Internal, "roost owner lock poisoned")
                 })?;
-                let seed_b64 = match guard.as_ref() {
+                let owner_b64 = match guard.as_ref() {
                     Some(existing) => existing.clone(),
                     None => {
                         let raw = crate::util::random_bytes::<32>()?;
@@ -609,7 +667,7 @@ impl ClientE2eeEngine for PlaintextStubE2eeEngine {
                         encoded
                     }
                 };
-                Ok(serde_json::json!({ "seedB64": seed_b64 }))
+                Ok(serde_json::json!({ "ownerB64": owner_b64 }))
             }
             _ => Err(PortError::capability_unavailable("e2ee_engine")),
         }

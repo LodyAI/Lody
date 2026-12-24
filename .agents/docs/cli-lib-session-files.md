@@ -87,6 +87,12 @@ transfers, not to the `local_attachment` path flow.
 `session-file-blob-store.ts` under `~/.lody/session-files/<ws>/<sess>/<fileId>` and are
 persisted as `transport:'local'`.
 
+Bot channel media (`bot-channel-media-store.ts`, exposed via `MessageHandler.getBotChannelMediaStore`)
+bridges `BotChannelMediaStore` (`storeInbound` / `readOutbound`) over the same local blob store,
+backfill queue, and encrypted attachment transfer paths, keeping all staging and E2EE decryption
+files inside `0o700` `try/finally` temp directories and enforcing pre-/post-read byte budgets with
+`ConnectorMediaError`.
+
 ## Dispatch
 
 `materializeSessionFileAttachments` copies or downloads the bytes to
@@ -125,6 +131,10 @@ Agent-to-human ACP `image`, `resource` and `resource_link` output is materialize
 injected image/file capability, then append `image_group` / `file` history blocks. A
 `resource_link file://...` accepts any readable regular non-symlink file, omitting
 `sourcePath` when the path lies outside the session roots.
+Images inside tool results are saved in the same flush by `acp-tool-images.ts`:
+uploaded in cloud workspaces, stored on the host in local-only workspaces, and replaced
+in the tool block by a session image reference or a not-saved marker
+([decision](../notes/implemented/bug-fix/2026-10-11-drop-tool-images-from-history.md#revision-show-saved-tool-images)).
 
 ## CLI and MCP input
 

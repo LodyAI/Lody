@@ -4,6 +4,7 @@ import {
   isLoroRepoDocDeleted,
   type MachineId,
   type MachineMeta,
+  type MemoryBinding,
   type WorkspaceId,
   type SessionId,
   type SessionActiveInvocationContextResult,
@@ -28,6 +29,12 @@ export interface SessionCommandHost {
   }): Promise<SessionWithdrawInputResponse>;
   /** The running turn an Agent chat may steer; undefined unless it runs on this daemon. */
   readActiveTurnId(sessionId: SessionId): string | undefined;
+  /** The open assistant history entry owned by this daemon's active turn, if any. */
+  readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
+  resolveUserDisplayName?(userId: string): Promise<string | undefined>;
+  botTriggers?: import('@/automations/connectors/service').BotTriggerService;
+  memoryRepos?: import('@/memory').MemoryRepoService;
+  readSessionMemoryBinding?: (sessionId: SessionId) => MemoryBinding | undefined;
   /** Defer settling until the active turn finishes writing `lastMessageAt`, if one is running. */
   markTurnSettleOnCompletion?(sessionId: SessionId): void;
   steerSession(input: {
@@ -103,6 +110,11 @@ export interface DaemonWorkspace {
   machineId: MachineId;
   manager: LoroDocumentManager;
   readInvocation(sessionId: SessionId): SessionActiveInvocationContextResult;
+  readActiveAssistantTurnId?(sessionId: SessionId): string | undefined;
+  resolveUserDisplayName?(userId: string): Promise<string | undefined>;
+  botTriggers?: import('@/automations/connectors/service').BotTriggerService;
+  memoryRepos?: import('@/memory').MemoryRepoService;
+  readSessionMemoryBinding?: (sessionId: SessionId) => MemoryBinding | undefined;
   readAccess?(): DaemonWorkspaceAccess;
   host?: DaemonLocalSessionHost;
   wakeOperations?(): void;
@@ -286,6 +298,26 @@ export const getDaemonWorkspace = (): DaemonWorkspace | undefined => {
     manager: environment.manager,
     readInvocation: (sessionId) => environment.host.readInvocation(sessionId),
     host: environment.host,
+    ...(environment.host.readActiveAssistantTurnId
+      ? {
+          readActiveAssistantTurnId: (sessionId: SessionId) =>
+            environment.host.readActiveAssistantTurnId?.(sessionId),
+        }
+      : {}),
+    ...(environment.host.resolveUserDisplayName
+      ? {
+          resolveUserDisplayName: (userId: string) =>
+            environment.host.resolveUserDisplayName?.(userId) ?? Promise.resolve(undefined),
+        }
+      : {}),
+    ...(environment.host.botTriggers ? { botTriggers: environment.host.botTriggers } : {}),
+    ...(environment.host.memoryRepos ? { memoryRepos: environment.host.memoryRepos } : {}),
+    ...(environment.host.readSessionMemoryBinding
+      ? {
+          readSessionMemoryBinding: (sessionId: SessionId) =>
+            environment.host.readSessionMemoryBinding?.(sessionId),
+        }
+      : {}),
   };
 };
 

@@ -345,6 +345,7 @@ struct SharedRecoveryCloud {
     sim: Arc<SimControlCloud>,
     workspace_geneses: SyncMutex<BTreeMap<String, [u8; 32]>>,
     workspace_names: SyncMutex<BTreeMap<String, String>>,
+    plaintext_workspaces: SyncMutex<Vec<String>>,
     mailbox: SyncMutex<BTreeMap<String, Vec<(String, String)>>>,
     current_vault_id: SyncMutex<Option<String>>,
     replacing_vault_id: SyncMutex<Option<String>>,
@@ -631,6 +632,11 @@ impl E2eeCloudRpcPort for SharedRecoveryCloud {
                     })
                     .collect();
                 Ok(Value::Array(list))
+            }
+            E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id }
+                if self.plaintext_workspaces.lock().contains(&workspace_id) =>
+            {
+                Ok(json!({ "workspaceId": workspace_id, "contentMode": "plaintext" }))
             }
             E2eeConvexEndpoint::E2eeWorkspacesDescribe { workspace_id } => {
                 let gid = self.gid_for(&workspace_id)?;
@@ -955,6 +961,8 @@ async fn make_device(
             Arc::new(VirtualClock::new(1_700_000_000_000)),
         )
         .with_at_rest_key_ring(crate::AtRestKeyRing::new())
+        .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+        .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
         .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
         .with_cloud_rpc(cloud),
     );
@@ -962,7 +970,6 @@ async fn make_device(
         .pins
         .load_and_bind(&dir, "selfhost-recovery-test")
         .expect("bind pins");
-    engine.set_detached_keyring(true);
     (dir, engine, dialog, passkey)
 }
 
@@ -1821,13 +1828,14 @@ async fn replacement_propagates_custody_store_read_failure_instead_of_skipping_w
             Arc::new(VirtualClock::new(1_700_000_000_000)),
         )
         .with_at_rest_key_ring(crate::AtRestKeyRing::new())
+        .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+        .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
         .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
         .with_cloud_rpc(Arc::clone(&cloud) as Arc<dyn E2eeCloudRpcPort>),
     );
     dev.pins
         .load_and_bind(&dir, "selfhost-recovery-test")
         .expect("bind pins");
-    dev.set_detached_keyring(true);
     let acct_ws = WorkspaceId("__account__".to_string());
     let ws1 = "ws-store-fail-1";
 
@@ -1939,4 +1947,52 @@ async fn passkey_label_allows_up_to_64_unicode_characters_within_core_byte_limit
     assert_eq!(err.message, "e2ee_recovery_invalid-input");
 
     drop(std::fs::remove_dir_all(&dir));
+}
+
+/// Domain assumption: with the local Agent off, a window may be the first to open a workspace. A
+/// plaintext one opens once the backend says so, and offline afterwards; an encrypted one never
+/// opens as plaintext.
+#[tokio::test]
+async fn a_workspace_new_to_this_device_opens_only_when_the_backend_says_it_is_plaintext() {
+    let account = "2w8hg7s65mt3pgj9a1bnwsbcedx48wr";
+    let cloud = Arc::new(SharedRecoveryCloud::default());
+    let (dir, device, _dialog, _passkey) =
+        make_device("mode-lookup", account, Arc::clone(&cloud)).await;
+    let plain = WorkspaceId("ws-plain".to_string());
+    let secret = WorkspaceId("ws-secret".to_string());
+    cloud.plaintext_workspaces.lock().push(plain.0.clone());
+    cloud
+        .workspace_geneses
+        .lock()
+        .insert(secret.0.clone(), [7; 32]);
+
+    cloud.fail_next_cloud_rpc.store(true, Ordering::SeqCst);
+    device
+        .resolve_unknown_mode(&plain)
+        .await
+        .expect_err("unreachable backend proves nothing");
+    assert_eq!(device.pinned_mode(&plain), None);
+
+    device
+        .resolve_unknown_mode(&plain)
+        .await
+        .expect("plaintext workspace");
+    assert_eq!(
+        device.pinned_mode(&plain),
+        Some(WorkspaceSecurityMode::Plaintext)
+    );
+    cloud.fail_next_cloud_rpc.store(true, Ordering::SeqCst);
+    device
+        .resolve_unknown_mode(&plain)
+        .await
+        .expect("a known workspace needs no backend");
+    cloud.fail_next_cloud_rpc.store(false, Ordering::SeqCst);
+
+    let refused = device
+        .resolve_unknown_mode(&secret)
+        .await
+        .expect_err("encrypted workspace");
+    assert_eq!(refused.kind, PortErrorKind::Forbidden);
+    assert_eq!(device.pinned_mode(&secret), None);
+    drop(std::fs::remove_dir_all(dir));
 }

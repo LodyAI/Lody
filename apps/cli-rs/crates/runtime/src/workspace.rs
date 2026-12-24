@@ -2,7 +2,8 @@ use crate::DaemonRuntime;
 use crate::actor::SessionHandle;
 use crate::automation_runner::{ManagedRunRegistry, tick_workspace_automations};
 use crate::delivery_runner::advance_workspace_delivery;
-use crate::pr_poller_runner::{collect_workspace_pr_poll_targets, poll_github_targets};
+use crate::loro_session_runner::OfferAuthority;
+use crate::pr_poller_runner::PrPollBgRunner;
 use crate::remote_sync_runner::{
     RemoteSyncWakeReason, WorkspaceRemoteSyncState, tick_workspace_remote_sync_at,
 };
@@ -11,8 +12,7 @@ use crate::session_chat_data_plane::SessionStorageKind;
 use crate::task_scope::{TaskScope, TaskSpawner};
 use futures_util::future::join_all;
 use lody_app::{
-    AppCommand, ApplicationService, AttachedWorkspaceView, VerifiedPrincipal,
-    enforce_command_policy,
+    ApplicationService, AttachedWorkspaceView, VerifiedPrincipal, enforce_command_policy,
 };
 use lody_kernel::next_supervisor_wake_deadline_ms;
 use lody_ports::{
@@ -282,6 +282,15 @@ impl WorkspaceMount {
         }
     }
 
+    pub fn session_handles(&self) -> Vec<SessionHandle> {
+        match &self.state {
+            MountState::Active { sessions, .. } => {
+                sessions.iter().map(|(_, handle)| handle.clone()).collect()
+            }
+            MountState::Detaching { .. } => Vec::new(),
+        }
+    }
+
     pub fn insert_session(&mut self, session_id: SessionId, handle: SessionHandle) {
         if let MountState::Active { sessions, .. } = &mut self.state {
             sessions.insert(session_id, handle);
@@ -479,6 +488,27 @@ impl FleetWorkspaceTable {
         out
     }
 
+    pub(crate) fn is_revoked(&self, workspace_id: &WorkspaceId) -> bool {
+        self.get(workspace_id)
+            .and_then(WorkspaceMount::remote_sync_state)
+            .is_some_and(|s| s.lock().revoked)
+    }
+
+    pub(crate) fn has_pending_initial_sync(&self) -> bool {
+        self.mounts.values().any(|m| {
+            if m.is_draining() {
+                return false;
+            }
+            if matches!(m.security_mode, WorkspaceSecurityMode::Unknown) {
+                return true;
+            }
+            m.remote_sync_state().is_some_and(|s| {
+                let g = s.lock();
+                !g.revoked && g.last_health.is_none()
+            })
+        })
+    }
+
     pub fn all_sessions(&self) -> Vec<(SessionId, SessionHandle)> {
         let mut out = Vec::new();
         for mount in self.mounts.values() {
@@ -542,6 +572,7 @@ pub(crate) fn spawn_workspace_supervisor(
             let mut startup_reconciled = false;
             let mut startup_loro_notified = false;
             let mut remote_trigger = RemoteSyncWakeReason::Timer;
+            let pr_bg = PrPollBgRunner::default();
             loop {
                 if cancel.is_cancelled() {
                     break;
@@ -581,7 +612,7 @@ pub(crate) fn spawn_workspace_supervisor(
                 if cancel.is_cancelled() {
                     break;
                 }
-                let auto_next = tick_workspace_automations(
+                let auto_next = match tick_workspace_automations(
                     &rt_clone,
                     &ws_clone,
                     &supervisor_spawner,
@@ -592,20 +623,26 @@ pub(crate) fn spawn_workspace_supervisor(
                     now_ms,
                 )
                 .await
-                .ok()
-                .flatten();
+                {
+                    Ok(next) => next,
+                    Err(err) if err.kind == PortErrorKind::Unavailable => None,
+                    Err(err) => {
+                        Err::<(), _>(err).log_warn_if_err("workspace.tick_automations");
+                        None
+                    }
+                };
                 if cancel.is_cancelled() {
                     break;
                 }
-                let pr_targets = collect_workspace_pr_poll_targets(&rt_clone, &ws_clone).await;
-                let pr_next = if pr_targets.is_empty() {
-                    None
-                } else {
-                    poll_github_targets(&rt_clone, &pr_targets, now_ms)
-                        .await
-                        .ok()
-                        .and_then(|s| s.next_due_at_ms)
-                };
+                let pr_next = pr_bg
+                    .maybe_start(
+                        &rt_clone,
+                        &ws_clone,
+                        &supervisor_spawner,
+                        &wake_notify,
+                        now_ms,
+                    )
+                    .await;
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -739,6 +776,7 @@ impl DaemonRuntime {
         turn_id: lody_ports::TurnId,
         prompt: String,
     ) -> PortResult<lody_app::AppResponse> {
+        self.ensure_connected_member_plaintext_workspace(caller, &workspace_id)?;
         let requester = self.resolve_session_dispatch_requester(caller).await?;
         let signed_intent_verified = matches!(
             caller,
@@ -772,25 +810,6 @@ impl DaemonRuntime {
             session_id,
             verdict,
         })
-    }
-
-    pub(crate) fn enforce_command_policy_for_workspace(
-        &self,
-        caller: &VerifiedPrincipal,
-        cmd: &AppCommand,
-    ) -> PortResult<()> {
-        let entitlement = match (
-            cmd.is_new_remote_dispatch(caller),
-            &self.deps.backend,
-            cmd.target_workspace(),
-        ) {
-            (true, Some(backend), Some(ws_id)) => match backend.entitlement() {
-                Some(entitlement_port) => Some(entitlement_port.workspace_entitlement(ws_id)?),
-                None => None,
-            },
-            _ => None,
-        };
-        enforce_command_policy(caller, cmd, entitlement.as_ref())
     }
 
     pub(crate) fn steer_session_rpc_sync(
@@ -839,14 +858,18 @@ impl DaemonRuntime {
             turn_id: lody_ports::TurnId(turn.turn_id.clone()),
             prompt: turn.prompt.clone(),
         };
-        self.enforce_command_policy_for_workspace(caller, &policy_cmd)?;
+        enforce_command_policy(caller, &policy_cmd)?;
+        self.ensure_connected_member_plaintext_workspace(caller, workspace_id)?;
         let requester = self.resolve_session_dispatch_requester(caller).await?;
-        let signed_intent_verified = matches!(
-            caller,
-            lody_app::VerifiedPrincipal::LocalHost { .. }
-                | lody_app::VerifiedPrincipal::AgentSession { .. }
-                | lody_app::VerifiedPrincipal::EncryptedMember { .. }
-        );
+        let authority = match caller {
+            VerifiedPrincipal::EncryptedMember {
+                device_pubkey_hex, ..
+            } => OfferAuthority::Device(device_pubkey_hex.clone()),
+            VerifiedPrincipal::LocalHost { .. } | VerifiedPrincipal::AgentSession { .. } => {
+                OfferAuthority::Local
+            }
+            _ => OfferAuthority::Unverified,
+        };
         let verified_user_id =
             resolve_verified_steer_user_id(caller, &requester, turn.user_id.as_deref());
         if matches!(caller, VerifiedPrincipal::ConnectedMember { .. })
@@ -868,7 +891,7 @@ impl DaemonRuntime {
                 source: lody_kernel::TurnSourceKind::Human,
                 adapter_id: "default".to_string(),
                 mcp_selection_digest: "default".to_string(),
-                signed_intent_verified,
+                signed_intent_verified: authority != OfferAuthority::Unverified,
                 from_inbox: false,
             };
             return lody_app::SessionSteerRpcOutcome::from_unowned_verdict_result(
@@ -887,7 +910,8 @@ impl DaemonRuntime {
                     turn_id: lody_ports::TurnId(turn.turn_id.clone()),
                     prompt: turn.prompt.clone(),
                 };
-                self.enforce_command_policy_for_workspace(caller, &resolved_cmd)?;
+                enforce_command_policy(caller, &resolved_cmd)?;
+                self.ensure_connected_member_plaintext_workspace(caller, &resolved_ws)?;
                 target_ws = resolved_ws;
             }
             let mut normalized_turn = turn;
@@ -898,7 +922,7 @@ impl DaemonRuntime {
                     &session_id.0,
                     expected_turn_id,
                     normalized_turn,
-                    signed_intent_verified,
+                    &authority,
                 )
                 .await;
         }
@@ -1422,10 +1446,49 @@ impl DaemonRuntime {
                     ));
                 }
                 if &meta.owner_user_id != principal_uid {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "AUTOMATION_PERMISSION_DENIED",
-                    ));
+                    let local_project_id = self
+                        .data_plane
+                        .as_ref()
+                        .and_then(|dp| {
+                            dp.read_session_meta_entry(workspace_id, &session_id.0)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|info| info.local_project_id)
+                        .map(|pid| pid.trim().to_string())
+                        .filter(|pid| !pid.is_empty())
+                        .map(lody_ports::LocalProjectId);
+                    let decision = match self.deps.backend.as_ref() {
+                        Some(backend) => backend.control_plane().verify_machine_access(
+                            &lody_ports::MachineAccessCheck {
+                                workspace_id: workspace_id.clone(),
+                                requester_user_id: principal_uid.clone(),
+                                machine_id: Some(self.deps.machine_id.clone()),
+                                local_project_id,
+                            },
+                        ),
+                        None => {
+                            return Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "AUTOMATION_PERMISSION_UNCONFIRMED",
+                            ));
+                        }
+                    };
+                    match decision {
+                        Ok(lody_ports::MachineAccessDecision::Allowed) => {}
+                        Ok(lody_ports::MachineAccessDecision::Denied { .. }) => {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "AUTOMATION_PERMISSION_DENIED",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(PortError::new(
+                                PortErrorKind::Unavailable,
+                                "AUTOMATION_PERMISSION_UNCONFIRMED",
+                            ));
+                        }
+                    }
                 }
                 Ok(())
             }
@@ -1493,17 +1556,20 @@ impl DaemonRuntime {
             && let Some(receipt) = self.deps.automation_store.get_receipt(scope, inv_id)?
             && let Some(obj) = val.as_object_mut()
         {
-            obj.insert(
-                "continuation".to_string(),
-                json!({
-                    "id": receipt.id,
-                    "state": receipt.state,
-                    "reason": receipt.reason,
-                    "turnId": receipt.turn_id,
-                    "attempts": receipt.attempts,
-                    "retryAt": receipt.retry_at,
-                }),
-            );
+            let mut cont = serde_json::Map::new();
+            cont.insert("id".to_string(), json!(receipt.id));
+            cont.insert("state".to_string(), json!(receipt.state));
+            if let Some(reason) = &receipt.reason {
+                cont.insert("reason".to_string(), json!(reason));
+            }
+            if let Some(turn_id) = &receipt.turn_id {
+                cont.insert("turnId".to_string(), json!(turn_id));
+            }
+            cont.insert("attempts".to_string(), json!(receipt.attempts));
+            if let Some(retry_at) = receipt.retry_at {
+                cont.insert("retryAt".to_string(), json!(retry_at));
+            }
+            obj.insert("continuation".to_string(), Value::Object(cont));
         }
         Ok(val)
     }
@@ -2516,5 +2582,242 @@ mod tests {
                 .shutdown_with_budget(Duration::from_millis(250))
                 .await;
         });
+    }
+
+    #[tokio::test]
+    async fn verify_owned_automation_session_distinguishes_denied_and_unconfirmed() {
+        use lody_ports::{
+            AuthMethodDescriptor, BackendPort, BackendProfile, CapabilitySet, ControlPlanePort,
+            MachineAccessCheck, MachineAccessDecision, MachineId, ProfileId, StreamsSyncToken,
+            WellKnownDiscoveryDocument,
+        };
+
+        struct MetaEngine(SessionMetaSnapshot);
+        impl lody_ports::EnginePort for MetaEngine {
+            fn is_connected(&self) -> bool {
+                true
+            }
+            fn read_workspace_security_mode(
+                &self,
+                _: &WorkspaceId,
+            ) -> PortResult<WorkspaceSecurityMode> {
+                Ok(WorkspaceSecurityMode::Plaintext)
+            }
+            fn read_session_meta(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<SessionMetaSnapshot>> {
+                Ok(Some(self.0.clone()))
+            }
+            fn upsert_session_meta(&self, _: &SessionMetaSnapshot) -> PortResult<()> {
+                Ok(())
+            }
+            fn promote_next_queued_draft(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+            ) -> PortResult<Option<lody_ports::QueuedDraftItem>> {
+                Ok(None)
+            }
+            fn set_message_queue_paused(
+                &self,
+                _: &WorkspaceId,
+                _: &SessionId,
+                _: bool,
+            ) -> PortResult<()> {
+                Ok(())
+            }
+            fn install_workspace_epoch_keys(
+                &self,
+                _: &WorkspaceId,
+                _: &[lody_ports::EpochKeyMaterial],
+            ) -> PortResult<()> {
+                Ok(())
+            }
+        }
+
+        enum DecisionMode {
+            Allowed,
+            Denied,
+            Err,
+        }
+        struct DecisionControlPlane(DecisionMode);
+        impl ControlPlanePort for DecisionControlPlane {
+            fn verify_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                match self.0 {
+                    DecisionMode::Allowed => Ok(MachineAccessDecision::Allowed),
+                    DecisionMode::Denied => Ok(MachineAccessDecision::Denied {
+                        reason: "not shared".to_string(),
+                    }),
+                    DecisionMode::Err => Err(PortError::new(
+                        PortErrorKind::Unavailable,
+                        "backend unreachable",
+                    )),
+                }
+            }
+            fn verify_delegated_machine_access(
+                &self,
+                _: &MachineAccessCheck,
+            ) -> PortResult<MachineAccessDecision> {
+                self.verify_machine_access(&MachineAccessCheck {
+                    workspace_id: WorkspaceId("ws_1".to_string()),
+                    requester_user_id: UserId("u_other".to_string()),
+                    machine_id: None,
+                    local_project_id: None,
+                })
+            }
+            fn register_machine(&self, _: &WorkspaceId, _: &MachineId) -> PortResult<()> {
+                Ok(())
+            }
+            fn mint_streams_sync_token(&self, _: &WorkspaceId) -> PortResult<StreamsSyncToken> {
+                Err(PortError::new(PortErrorKind::Unavailable, "unused"))
+            }
+            fn verify_session_history_read(
+                &self,
+                _: &WorkspaceId,
+                _: &MachineId,
+                _: &SessionId,
+                _: &str,
+            ) -> PortResult<bool> {
+                Ok(true)
+            }
+            fn has_authenticated_session(&self) -> Option<bool> {
+                Some(true)
+            }
+            fn authenticated_user_id(&self) -> PortResult<Option<UserId>> {
+                Ok(Some(UserId("u_owner".to_string())))
+            }
+        }
+
+        struct DecisionBackend {
+            profile: BackendProfile,
+            cp: DecisionControlPlane,
+        }
+        impl BackendPort for DecisionBackend {
+            fn profile(&self) -> &BackendProfile {
+                &self.profile
+            }
+            fn control_plane(&self) -> &dyn ControlPlanePort {
+                &self.cp
+            }
+        }
+
+        let make_rt = |mode: Option<DecisionMode>| {
+            let ws = WorkspaceId("ws_1".to_string());
+            let sid = SessionId("sess_1".to_string());
+            let mid = MachineId("m_1".to_string());
+            let meta = SessionMetaSnapshot {
+                workspace_id: ws,
+                session_id: sid.clone(),
+                root_session_id: sid,
+                owner_user_id: UserId("u_owner".to_string()),
+                owner_machine_id: mid.clone(),
+                deleted: false,
+                local_project_id: None,
+                base_branch: None,
+                title: None,
+                status: SessionRunStatus::Idle,
+                queue_paused: false,
+                queued_count: 0,
+                agent_config_id: None,
+                agent_config_fingerprint: None,
+                latest_user_msg_id: None,
+                last_handled_user_msg_id: None,
+                linked_pull_requests: Vec::new(),
+            };
+            let backend = mode.map(|m| {
+                Arc::new(DecisionBackend {
+                    profile: BackendProfile {
+                        profile_id: ProfileId("prof-auto".to_string()),
+                        server_origin: "https://example.invalid".to_string(),
+                        discovery: WellKnownDiscoveryDocument {
+                            schema_version: 1,
+                            instance_id: "inst-auto".to_string(),
+                            control_api_url: "https://example.invalid/api".to_string(),
+                            auth_issuer_url: "https://example.invalid/auth".to_string(),
+                            site_origin: None,
+                            auth_methods: vec![AuthMethodDescriptor::PersonalAccessToken],
+                            streams_sync_url: None,
+                            blob_service_url: None,
+                            artifact_mirror_url: None,
+                            preview_tunnel_url: None,
+                            iroh_relays: None,
+                            capabilities: CapabilitySet::default(),
+                        },
+                        network: Default::default(),
+                    },
+                    cp: DecisionControlPlane(m),
+                }) as Arc<dyn BackendPort>
+            });
+            let deps = crate::DaemonDependencies {
+                machine_id: mid.clone(),
+                identity: Arc::new(lody_ports::StaticMachineIdentity(mid)),
+                default_cwd: std::path::PathBuf::from("."),
+                shell_command: ("/bin/sh".to_string(), Vec::new()),
+                agent_env_builder: Arc::new(|_| BTreeMap::new()),
+                terminal_env_builder: Arc::new(|_| BTreeMap::new()),
+                storage_lease_mode: lody_ports::StorageLeaseMode::OnlineHost,
+                storage_lease: None,
+                engine: Arc::new(MetaEngine(meta)),
+                history: Arc::new(TestStubHistory),
+                inbox: GatedInboxStore::new(None, None).0,
+                projects: Arc::new(TestStubProjects),
+                schedule_repo: Arc::new(lody_ports::UnavailableScheduleRepo),
+                schedule_ledger: Arc::new(lody_ports::UnavailableScheduleLedger),
+                automation_store: Arc::new(lody_ports::UnavailableAutomationStore),
+                automation_sandbox: Arc::new(lody_ports::UnavailableAutomationSandbox),
+                pr_poller_store: Arc::new(lody_ports::UnavailablePrPollerStore),
+                github_poller: Arc::new(lody_ports::UnavailableGithubPollerClient),
+                diff_store: Arc::new(TestStubDiff),
+                artifacts: Arc::new(TestStubArtifacts(
+                    lody_ports::ManagedArtifactSource::Disabled,
+                )),
+                acp: Arc::new(InstantCompleteAcpLauncher),
+                pty: Arc::new(lody_ports::UnavailablePtyPort),
+                worktree: Arc::new(TestStubWorktree),
+                backend,
+                clock: Arc::new(lody_ports::VirtualClock::new(1_000)),
+                ids: Arc::new(lody_ports::SequentialIdGenerator::new(1)),
+            };
+            crate::DaemonRuntime::with_settling_timeout(deps, Duration::from_millis(200))
+        };
+
+        let ws = WorkspaceId("ws_1".to_string());
+        let sid = SessionId("sess_1".to_string());
+        let other = UserId("u_other".to_string());
+
+        assert!(
+            make_rt(Some(DecisionMode::Allowed))
+                .verify_owned_automation_session(&ws, &sid, &other)
+                .await
+                .is_ok()
+        );
+        let denied = make_rt(Some(DecisionMode::Denied))
+            .verify_owned_automation_session(&ws, &sid, &other)
+            .await
+            .unwrap_err();
+        assert_eq!(denied.message, "AUTOMATION_PERMISSION_DENIED");
+        assert_eq!(denied.kind, PortErrorKind::Forbidden);
+
+        let err_unconfirmed = make_rt(Some(DecisionMode::Err))
+            .verify_owned_automation_session(&ws, &sid, &other)
+            .await
+            .unwrap_err();
+        assert_eq!(err_unconfirmed.message, "AUTOMATION_PERMISSION_UNCONFIRMED");
+        assert_eq!(err_unconfirmed.kind, PortErrorKind::Unavailable);
+
+        let missing_unconfirmed = make_rt(None)
+            .verify_owned_automation_session(&ws, &sid, &other)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            missing_unconfirmed.message,
+            "AUTOMATION_PERMISSION_UNCONFIRMED"
+        );
+        assert_eq!(missing_unconfirmed.kind, PortErrorKind::Unavailable);
     }
 }

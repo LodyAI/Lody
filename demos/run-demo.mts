@@ -217,12 +217,13 @@ function assertSessionHistoryWriteOk(
 
 function computePresetHash(scenario: DemoScenario): string {
   const hash = createHash('sha256');
-  hash.update('lody-demo-preset-v3\0');
+  hash.update('lody-demo-preset-v4\0');
   hash.update(formatLocalDate(0));
   hash.update('\0');
   hash.update(JSON.stringify(scenario));
   hash.update('\0');
   hash.update(readFileSync(MOCK_ACP_SCRIPT));
+  hash.update(readFileSync(join(__dirname, 'agent-options.mjs')));
   return hash.digest('hex').slice(0, 12);
 }
 
@@ -407,7 +408,7 @@ async function waitForDaemonReady(
                     timeoutMs: 5_000,
                   }
                 );
-                if (probeAgents.status === 200) {
+                if (probeAgents.status === 200 && (probeAgents.data as { ok?: boolean })?.ok) {
                   return {
                     runFile,
                     machineId,
@@ -763,21 +764,14 @@ async function seedPresetIntoCache(
     const controlSocket = runFile.controlSocketPath!;
     const token = runFile.token!;
 
-    const runCli = async (cliArgs: string[]) => {
-      const result = await runCommandAsync(process.execPath, [BUNDLED_CLI_ENTRY, ...cliArgs], {
-        cwd: REPO_ROOT,
-        env: cliEnv,
-        capture: true,
-      });
-      return result.stdout.trim();
-    };
-
     // 1. Register fake repos as local projects via the daemon's local control socket
     for (const repo of scenario.repos) {
       const info = reposById[repo.id];
       const projectRes = await udsJsonRequest(controlSocket, token, 'POST', '/project-control', {
         type: 'local-project/add',
         machineId,
+        // An explicit target waits for this workspace's in-flight runtime start.
+        workspace: workspaceId,
         rootPath: info.rootPath,
       });
       if (projectRes.status !== 200) {
@@ -833,9 +827,28 @@ async function seedPresetIntoCache(
         },
         timeoutMs: 30_000,
       });
-      if (rpcRes.status !== 200) {
+      if (rpcRes.status !== 200 || !(rpcRes.data as { ok?: boolean })?.ok) {
         throw new Error(
           `Failed to register demo agent "${agent.id}": ${JSON.stringify(rpcRes.data)}`
+        );
+      }
+      // The composer reads the machine catalog before the first turn. Seed
+      // every agent, including those without a live session in this preset.
+      const refreshed = await udsJsonRequest(controlSocket, token, 'POST', '/session-control', {
+        type: 'machine/acp-capabilities-refresh',
+        machineId,
+        workspaceId,
+        configId: agent.id,
+      });
+      const body = refreshed.data as {
+        responses?: Array<{ type: string; success?: boolean; error?: string }>;
+      };
+      const refresh = body?.responses?.find(
+        (r) => r.type === 'machine/acp-capabilities-refresh_response'
+      );
+      if (refreshed.status !== 200 || !refresh?.success) {
+        throw new Error(
+          `Failed to probe demo agent "${agent.name}": ${refresh?.error ?? refreshed.status}`
         );
       }
       console.log(`[demo:seed] Registered agent "${agent.name}"`);
@@ -1312,7 +1325,7 @@ async function main(): Promise<void> {
   if (!args.skipBuild) {
     await runCommandAsync(process.execPath, [join(ELECTRON_DIR, 'scripts', 'build-e2e-fast.mjs')], {
       cwd: ELECTRON_DIR,
-      env: { ...process.env, VITE_LODY_PLATFORM: 'local' },
+      env: { ...process.env, VITE_LODY_PLATFORM: 'local', LODY_DEMO_AGENT_ICONS: '1' },
     });
   }
   if (!existsSync(MAIN_ENTRY) || !existsSync(BUNDLED_CLI_ENTRY)) {

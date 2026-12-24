@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { decode } from '@ipld/dag-cbor';
 import { Effect, Result } from 'effect';
 import { describe, expect, it } from 'vitest';
@@ -6,6 +8,7 @@ import { deriveDeviceKeySet } from '../../src/internal/crypto/device-keys';
 import {
   decodeRecord,
   hashRecordBody,
+  hashRecordBytes,
   type DecodedRecord,
 } from '../../src/internal/ledger/records';
 import {
@@ -17,7 +20,9 @@ import {
   checkpointDigestOfView,
   internalViewState,
   ledgerStateDigest,
+  extendLedger,
   verifyLedger,
+  type LedgerView,
 } from '../../src/internal/ledger/replay';
 import { tablesOf } from '../../src/internal/ledger/snapshot-codec';
 import { encodeSnapshotV7 } from '../../src/internal/ledger/state-v7';
@@ -33,6 +38,7 @@ import {
   selfServiceRetryAt,
 } from '../../src/host/quota';
 import vector from '../ledger-v2-vector.json';
+import rejections from '../ledger-rejections-v1-vector.json';
 
 const fromHex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 const toHex = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex');
@@ -220,5 +226,51 @@ describe('ledger v2 independent vector', () => {
     const now = (daily - 1) * 1_800_000 + 60_000;
     expect(selfServiceRetryAt(spread, now, size)).toBe(spread[0]!.issuedAt + 86_400_000);
     expect(selfServiceRetryAt([], 0, SELF_SERVICE_QUOTA.hourlyBytes + 1)).toBe(Infinity);
+  });
+});
+
+describe('single-violation ledger vectors (ledger-rejections-v1-vector.json)', () => {
+  type Extension = { base: number; setup: number[]; recordHex: string };
+  const views = new Map<number, LedgerView>();
+  const baseView = (length: number) => {
+    if (!views.has(length)) views.set(length, Result.getOrThrow(verifyPrefix(length)));
+    return views.get(length)!;
+  };
+  /** Appends one record; a record without a hash is given a placeholder head it never reaches. */
+  const append = (view: LedgerView, record: Uint8Array) => {
+    const head = Result.getOrElse(
+      Result.try(() => hashRecordBytes(record)),
+      () => genesis
+    );
+    return extendLedger(view, [record], {
+      head: Result.getOrThrow(Bytes.recordHash(head.toBytes())),
+      length: view.length + 1,
+    });
+  };
+  const verify = (v: Extension) => {
+    const record = fromHex(v.recordHex);
+    if (v.base === 0) return verifyPrefix(1, { at: 0, record });
+    const parent = v.setup.reduce(
+      (view, index) => Result.getOrThrow(append(view, fromHex(rejections.setupRecords[index]!))),
+      baseView(v.base)
+    );
+    return append(parent, record);
+  };
+
+  it('extends exactly the frozen ledger vector', () => {
+    const frozen = readFileSync(new URL('../ledger-v2-vector.json', import.meta.url));
+    expect(createHash('sha256').update(frozen).digest('hex')).toBe(rejections.ledgerVectorSha256);
+  });
+
+  it.each(rejections.controls)('accepts control $name', (v) => {
+    Result.getOrThrow(verify(v));
+  });
+
+  it.each(rejections.cases)('rejects $name', (v) => {
+    const result = verify(v);
+    expect(Result.isFailure(result) ? result.failure.code : 'accepted', v.rule).toBe(
+      v.expectedError
+    );
+    expect(Result.isFailure(result) && result.failure.position).toBe(v.base + v.setup.length);
   });
 });

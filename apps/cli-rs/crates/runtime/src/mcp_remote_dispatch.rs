@@ -1030,14 +1030,6 @@ impl DaemonRuntime {
                         ));
                     }
                 };
-                if branch.is_some() && !use_worktree {
-                    return Err(err_struct(
-                        "INVALID_INPUT",
-                        "workContext.branch requires workContext.worktree=true",
-                        false,
-                    ));
-                }
-
                 // Remote local projects exist exclusively in the target machine's synced Flock;
                 // never fall back to the caller's own SQLite project store.
                 let _proj = verify_remote_local_project_ownership(
@@ -1055,9 +1047,9 @@ impl DaemonRuntime {
                 ]);
                 if use_worktree {
                     proj_map.insert("useWorktree".to_string(), json!(true));
-                    if let Some(ref b) = branch {
-                        proj_map.insert("branch".to_string(), json!(b));
-                    }
+                }
+                if let Some(ref b) = branch {
+                    proj_map.insert("branch".to_string(), json!(b));
                 }
                 (Some(Value::Object(proj_map)), Some(pid.to_string()))
             }
@@ -1068,10 +1060,23 @@ impl DaemonRuntime {
                 ),
                 None,
             ),
+            Some("gitlab") => {
+                let caps = remote_machine_capabilities(data_plane, workspace_id, target_machine_id);
+                crate::mcp_session_orchestration::check_remote_gitlab_capability(
+                    caps.as_ref(),
+                    target_machine_id,
+                )?;
+                (
+                    Some(crate::mcp_session_orchestration::resolve_gitlab_project(
+                        wc_obj,
+                    )?),
+                    None,
+                )
+            }
             _ => {
                 return Err(err_struct(
                     "INVALID_INPUT",
-                    "workContext.kind must be 'chat', 'local' or 'github'",
+                    "workContext.kind must be 'chat', 'local', 'github' or 'gitlab'",
                     false,
                 ));
             }
@@ -2685,10 +2690,14 @@ impl DaemonRuntime {
     }
 
     pub(crate) fn attach_remote_sync_handle(&self, handle: Arc<dyn RemoteSyncHandle>) {
-        *self.remote_sync_handle.write() = Some(handle);
+        *self.remote_sync_handle.write() = Some(Arc::clone(&handle));
+        if let Some(runner) = &self.loro_runner {
+            runner.set_remote_sync(handle);
+        }
         crate::remote_sync_runner::reconcile_cloud_catalog_mounts(self);
         self.remote_retry_state.bump_reconnect_epoch();
         self.request_all_workspaces_remote_reconnect();
+        self.enable_attachment_backfill_for_mounted_workspaces();
         if let Ok(active) = self.deps.inbox.list_active_operations()
             && !active.is_empty()
             && let Ok(rt) = tokio::runtime::Handle::try_current()
@@ -2780,209 +2789,18 @@ impl DaemonRuntime {
                     self.wake_workspace_supervisor(workspace_id);
                 }
             }
-            DataPlaneRoom::FlockDoc { .. } => {}
+            DataPlaneRoom::FlockDoc { flock_doc_id } => {
+                if flock_doc_id == &format!("{}:mf:{}", workspace_id.0, self.deps.machine_id.0) {
+                    crate::machine_agent_config::resume_pending_provider_setups(self, workspace_id);
+                }
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn retry_coordinator_watch_retains_prior_signals_without_busy_waiting() {
-        let coord = RemoteRetryCoordinator::default();
-        let mut r1 = coord.reconnect_tx.subscribe();
-        let mut r2 = coord.reconnect_tx.subscribe();
-        let mut d1 = coord.deadline_tx.subscribe();
-        let mut d2 = coord.deadline_tx.subscribe();
-
-        // Emit before awaiting changed(): both subscribers must receive the wakeup (zero signal loss).
-        coord.bump_reconnect_epoch();
-        coord.bump_deadline_epoch();
-        assert!(r1.changed().await.is_ok());
-        assert!(r2.changed().await.is_ok());
-        assert!(d1.changed().await.is_ok());
-        assert!(d2.changed().await.is_ok());
-
-        // Observing watch state prior to reading clears pending edge cleanly without busy-waiting.
-        coord.bump_reconnect_epoch();
-        coord.bump_deadline_epoch();
-        drop(r1.borrow_and_update());
-        drop(d1.borrow_and_update());
-        let idle_r1 = tokio::select! {
-            biased;
-            _ = r1.changed() => panic!("seen reconnect epoch must not busy-wait"),
-            () = tokio::task::yield_now() => true,
-        };
-        assert!(idle_r1);
-
-        let idle_d1 = tokio::select! {
-            biased;
-            _ = d1.changed() => panic!("seen deadline epoch must not busy-wait"),
-            () = tokio::task::yield_now() => true,
-        };
-        assert!(idle_d1);
-
-        // Unobserved subscriber r2 still wakes immediately on the earlier bump.
-        assert!(r2.changed().await.is_ok());
-        assert!(d2.changed().await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn subscribe_and_register_inflight_receives_concurrent_meta_bump() {
-        let coord = Arc::new(RemoteRetryCoordinator::default());
-        let key = ("sess-req-1".to_string(), "op-1".to_string());
-
-        let Some(mut rx) = coord.subscribe_and_register_inflight(key.clone()) else {
-            panic!("first registration should subscribe and succeed");
-        };
-        assert!(
-            coord.subscribe_and_register_inflight(key.clone()).is_none(),
-            "duplicate inflight registration must be rejected"
-        );
-
-        let inflight = coord.snapshot_inflight_and_bump_reconnect();
-        assert!(inflight.contains(&key));
-        assert!(
-            rx.changed().await.is_ok(),
-            "subscriber registered before Meta snapshot must observe bump"
-        );
-
-        let guard = InflightRetryGuard {
-            state: Arc::clone(&coord),
-            key: key.clone(),
-        };
-        drop(guard);
-        assert!(coord.subscribe_and_register_inflight(key).is_some());
-    }
-
-    struct NoopSink;
-
-    impl DataPlanePushSink for NoopSink {
-        fn notify_room_updated(&self, _: &str, _: DataPlaneRoom) {}
-        fn push_session_presence(&self, _: &str, _: &str, _: Option<Value>) {}
-    }
-
-    #[test]
-    fn deadline_reaper_guard_disarm_and_drop_preserve_newer_owner() {
-        let coord = Arc::new(RemoteRetryCoordinator::default());
-        let watch_key = ("sess-req-1".to_string(), "op-1".to_string());
-        let watch = HeldRemoteWatch {
-            workspace_id: WorkspaceId("ws-test".to_string()),
-            target_sid: "sess-target-1".to_string(),
-            is_roost: false,
-            sink: std::sync::Weak::<NoopSink>::new(),
-            generation: HeldWatchGeneration::Unsupported,
-        };
-
-        assert!(coord.try_acquire_deadline_reaper(false).is_none());
-        coord
-            .held_session_watches
-            .lock()
-            .insert(watch_key.clone(), watch);
-        assert!(coord.try_acquire_deadline_reaper(true).is_none());
-
-        let Some((token1, _rx1)) = coord.try_acquire_deadline_reaper(false) else {
-            panic!("first reaper acquisition should succeed");
-        };
-        assert!(coord.try_acquire_deadline_reaper(false).is_none());
-
-        let mut guard1 = DeadlineReaperGuard {
-            state: Arc::clone(&coord),
-            token: token1,
-            armed: true,
-        };
-
-        // Normal empty-exit path disarms under lock before another reaper can acquire ownership.
-        {
-            let mut reaper = coord.deadline_reaper_state.lock();
-            guard1.disarm_locked(&mut reaper);
-            assert!(reaper.active_token.is_none());
-        }
-
-        // Simulate a new reaper acquiring ownership BEFORE the old guard finishes dropping.
-        let Some((token2, _rx2)) = coord.try_acquire_deadline_reaper(false) else {
-            panic!("new reaper acquisition after disarm should succeed");
-        };
-        assert_ne!(token1, token2);
-
-        drop(guard1);
-        assert_eq!(
-            coord.deadline_reaper_state.lock().active_token,
-            Some(token2),
-            "disarmed old guard drop must not clear newer reaper ownership"
-        );
-
-        // Even an armed stale guard with an older token cannot clobber the active owner.
-        let stale_armed = DeadlineReaperGuard {
-            state: Arc::clone(&coord),
-            token: token1,
-            armed: true,
-        };
-        drop(stale_armed);
-        assert_eq!(
-            coord.deadline_reaper_state.lock().active_token,
-            Some(token2),
-            "stale token guard drop must not clear newer reaper ownership"
-        );
-
-        // Cancel / abnormal exit path drops armed owning guard and releases active_token.
-        let guard2 = DeadlineReaperGuard {
-            state: Arc::clone(&coord),
-            token: token2,
-            armed: true,
-        };
-        drop(guard2);
-        assert!(coord.deadline_reaper_state.lock().active_token.is_none());
-        coord.held_session_watches.lock().remove(&watch_key);
-    }
-
-    #[test]
-    fn remote_session_is_busy_matches_ts_active_assistant_contract() {
-        let now_ms = 1_770_000_010_000i64;
-
-        // 1. User-only pending or processing entries with no assistant entry -> idle (dispatched).
-        assert!(!remote_session_is_busy(&[
-            json!({ "role": "user", "id": "u1", "status": "pending" }),
-        ]));
-        assert!(!remote_session_is_busy(&[
-            json!({ "role": "user", "id": "u1", "status": "processing" }),
-        ]));
-
-        // 2. Latest assistant finished === true OR numeric endedAt -> idle (dispatched).
-        assert!(!remote_session_is_busy(&[
-            json!({ "role": "user", "id": "u1", "status": "handled" }),
-            json!({ "role": "assistant", "id": "a1", "finished": true }),
-        ]));
-        assert!(!remote_session_is_busy(&[
-            json!({ "role": "user", "id": "u1", "status": "handled" }),
-            json!({ "role": "assistant", "id": "a1", "endedAt": now_ms - 1_000 }),
-        ]));
-
-        // 3. Status strings like `failed`/`completed` without `finished: true` or numeric `endedAt`
-        //    are still treated as unfinished per TS `resolveActiveAssistantTurnId` -> busy (queued).
-        assert!(remote_session_is_busy(&[
-            json!({ "role": "assistant", "id": "a1", "status": "failed" }),
-        ]));
-        assert!(remote_session_is_busy(&[
-            json!({ "role": "assistant", "id": "a1", "status": "completed" }),
-        ]));
-
-        // 4. Explicit unfinished assistant entry -> busy (queued).
-        assert!(remote_session_is_busy(&[
-            json!({ "role": "user", "id": "u1", "status": "handled" }),
-            json!({ "role": "assistant", "id": "a1", "finished": false }),
-        ]));
-
-        // 5. Earlier unfinished assistant followed by newer terminal assistant -> idle (dispatched).
-        assert!(!remote_session_is_busy(&[
-            json!({ "role": "assistant", "id": "a0", "finished": false }),
-            json!({ "role": "user", "id": "u1", "status": "handled" }),
-            json!({ "role": "assistant", "id": "a1", "endedAt": now_ms }),
-        ]));
-    }
-}
+#[path = "mcp_remote_dispatch_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "mcp_remote_dispatch_expiry_tests.rs"]

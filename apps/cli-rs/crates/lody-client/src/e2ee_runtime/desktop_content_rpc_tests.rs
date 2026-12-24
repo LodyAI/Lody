@@ -166,6 +166,8 @@ impl ClientHostBridge for Pr2TestHostBridge {
 
 #[derive(Default)]
 struct Pr2CloudRpcStub {
+    private_calls: SyncMutex<Vec<Value>>,
+    private_state: SyncMutex<Value>,
     token_requests: SyncMutex<Vec<String>>,
     appended_records: SyncMutex<Vec<Value>>,
     mailbox_puts: SyncMutex<Vec<Value>>,
@@ -175,6 +177,21 @@ struct Pr2CloudRpcStub {
 impl E2eeCloudRpcPort for Pr2CloudRpcStub {
     async fn call_e2ee_endpoint(&self, endpoint: E2eeConvexEndpoint) -> PortResult<Value> {
         match endpoint {
+            E2eeConvexEndpoint::PrivateRead { .. } => Ok(Value::Null),
+            E2eeConvexEndpoint::PrivatePut { args, .. } => {
+                self.private_calls.lock().push(args.clone());
+                Ok(json!({"current":args["version"],"status":"stored"}))
+            }
+            E2eeConvexEndpoint::PrivatePolicy { .. } => Ok(self.private_state.lock().clone()),
+            E2eeConvexEndpoint::PrivateDirectory { .. } => Ok(json!({"heads": [], "next": null})),
+            E2eeConvexEndpoint::PrivateChange { args, .. } => {
+                *self.private_state.lock() = json!({"policy":args["policy"],"grant":null});
+                Ok(json!(true))
+            }
+            E2eeConvexEndpoint::PrivateRelease { args, .. } => {
+                self.private_calls.lock().push(args);
+                Ok(json!(true))
+            }
             E2eeConvexEndpoint::E2eeContentStreamsToken {
                 workspace_id,
                 credential,
@@ -587,85 +604,11 @@ async fn e2ee_pr2_signed_rpc_dispatch_feature_and_intents() {
     let genesis: [u8; 32] = hex::decode(&genesis_hex).unwrap().try_into().unwrap();
     let machine_id = "machine-pr2-1";
 
-    // Admit a synthetic machine device directly into the verified ledger via desktop_ingest_ledger_records
-    let machine_secrets = NodeDeviceSecrets {
-        transport_seed: [0x11; 32],
-        encryption_seed: [0x22; 32],
-        signature_seed: [0x33; 32],
-    };
+    let (machine_secrets, admit_hash) =
+        admit_test_machine(&engine, &ws, &genesis_hex, machine_id).await;
     let profile = ProtocolProfile::LODY_V1;
     let machine_ident = machine_secrets.derive_identity(&profile).unwrap();
-    let machine_kb = KeyBundle::from_parts(
-        &machine_ident.control_public_key,
-        &machine_ident.signing_public_key,
-        &machine_ident.encryption_public_key,
-        &machine_ident.transport_public_key,
-    )
-    .unwrap();
     let custody = engine.unseal_workspace_custody(&ws).await.unwrap();
-    let (head, len) = custody.checkpoint.unwrap();
-    let ev_fields = DeviceEvidenceFields {
-        genesis,
-        kind: DeviceKind::Machine,
-        target_membership_id: custody.member_id,
-        machine_id: Some(machine_id.to_string()),
-        key_bundle: machine_kb.clone(),
-    };
-    let (_ev_bytes, ev_digest) = sign_device_evidence_with_rnd(
-        &machine_secrets.signature_seed,
-        &ev_fields,
-        &[0x44; 32],
-        &profile,
-    )
-    .unwrap();
-    let (caps_rec, caps_hash) = sign_ordinary_record_with_rng(
-        &custody.signature_seed(),
-        &custody.device_id,
-        &head,
-        &Operation::DeclareCapabilities {
-            capabilities: vec![1, 2],
-        },
-        &mut loro_e2ee::clock::OsCryptoRng,
-        &profile,
-    )
-    .unwrap();
-    let op = Operation::AdmitDevice {
-        kind: DeviceKind::Machine,
-        key_bundle: machine_kb,
-        possession_digest: ev_digest,
-        machine_id: Some(machine_id.to_string()),
-        replaces: None,
-    };
-    let (admit_rec, admit_hash) = sign_ordinary_record_with_rng(
-        &custody.signature_seed(),
-        &custody.device_id,
-        &caps_hash,
-        &op,
-        &mut loro_e2ee::clock::OsCryptoRng,
-        &profile,
-    )
-    .unwrap();
-    engine
-        .execute_e2ee_command(
-            &ws,
-            "desktop_ingest_ledger_records",
-            json!({
-                "page": {
-                    "workspaceId": ws.0,
-                    "genesisHash": genesis_hex,
-                    "startIndex": len,
-                    "recordsHex": [hex::encode(&caps_rec), hex::encode(&admit_rec)],
-                    "checkpoint": {
-                        "length": len + 2,
-                        "headHash": hex::encode(admit_hash),
-                    },
-                    "position": format!("p1:{}:{}:{}", ws.0, len + 2, hex::encode(admit_hash)),
-                }
-            }),
-        )
-        .await
-        .expect("ingest machine admission record");
-
     // 1. prepareDispatch -> verify original reuse -> machine seals ACK -> acceptDispatchResponse
     let dispatch_input = json!({
         "sessionId": "sess-pr2-1",
@@ -2176,4 +2119,268 @@ async fn e2ee_pr2_local_agent_admit_retries_after_head_advance_and_post_admit_dr
 
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
+}
+
+async fn admit_test_machine(
+    engine: &LoroE2eeRuntimeEngine,
+    ws: &WorkspaceId,
+    genesis_hex: &str,
+    machine_id: &str,
+) -> (NodeDeviceSecrets, [u8; 32]) {
+    let genesis: [u8; 32] = hex::decode(genesis_hex).unwrap().try_into().unwrap();
+    // Admit a synthetic machine device directly into the verified ledger via desktop_ingest_ledger_records
+    let machine_secrets = NodeDeviceSecrets {
+        transport_seed: [0x11; 32],
+        encryption_seed: [0x22; 32],
+        signature_seed: [0x33; 32],
+    };
+    let profile = ProtocolProfile::LODY_V1;
+    let machine_ident = machine_secrets.derive_identity(&profile).unwrap();
+    let machine_kb = KeyBundle::from_parts(
+        &machine_ident.control_public_key,
+        &machine_ident.signing_public_key,
+        &machine_ident.encryption_public_key,
+        &machine_ident.transport_public_key,
+    )
+    .unwrap();
+    let custody = engine.unseal_workspace_custody(ws).await.unwrap();
+    let (head, len) = custody.checkpoint.unwrap();
+    let ev_fields = DeviceEvidenceFields {
+        genesis,
+        kind: DeviceKind::Machine,
+        target_membership_id: custody.member_id,
+        machine_id: Some(machine_id.to_string()),
+        key_bundle: machine_kb.clone(),
+    };
+    let (_ev_bytes, ev_digest) = sign_device_evidence_with_rnd(
+        &machine_secrets.signature_seed,
+        &ev_fields,
+        &[0x44; 32],
+        &profile,
+    )
+    .unwrap();
+    let (caps_rec, caps_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &head,
+        &Operation::DeclareCapabilities {
+            capabilities: vec![1, 2],
+        },
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &profile,
+    )
+    .unwrap();
+    let op = Operation::AdmitDevice {
+        kind: DeviceKind::Machine,
+        key_bundle: machine_kb,
+        possession_digest: ev_digest,
+        machine_id: Some(machine_id.to_string()),
+        replaces: None,
+    };
+    let (admit_rec, admit_hash) = sign_ordinary_record_with_rng(
+        &custody.signature_seed(),
+        &custody.device_id,
+        &caps_hash,
+        &op,
+        &mut loro_e2ee::clock::OsCryptoRng,
+        &profile,
+    )
+    .unwrap();
+    engine
+        .execute_e2ee_command(
+            ws,
+            "desktop_ingest_ledger_records",
+            json!({
+                "page": {
+                    "workspaceId": ws.0,
+                    "genesisHash": genesis_hex,
+                    "startIndex": len,
+                    "recordsHex": [hex::encode(&caps_rec), hex::encode(&admit_rec)],
+                    "checkpoint": {
+                        "length": len + 2,
+                        "headHash": hex::encode(admit_hash),
+                    },
+                    "position": format!("p1:{}:{}:{}", ws.0, len + 2, hex::encode(admit_hash)),
+                }
+            }),
+        )
+        .await
+        .expect("ingest machine admission record");
+
+    (machine_secrets, admit_hash)
+}
+#[tokio::test]
+async fn private_desktop_and_machine_share_history_but_not_controls_and_rotate_without_rewriting() {
+    use lody_core::e2ee::private_session::{FrameScope, MachineBranch, PairScope, Personal};
+    use lody_ports::{PrivateFrame, PrivateFrameError, PrivateRoomKeys};
+    use loro_e2ee_core::content::open_content_v1;
+    let dir = make_temp_dir("private");
+    let ws = WorkspaceId("ws-private".to_string());
+    let (engine, cloud, genesis, srv) =
+        setup_pr2_engine_with_workspace(&dir, "2w8hg7s65mt3pgj9a1bnwsbcedx48wr", &ws).await;
+    let (machine, _) = admit_test_machine(&engine, &ws, &genesis, "m-1").await;
+    let c = engine.unseal_workspace_custody(&ws).await.unwrap();
+    let view = engine
+        .load_verified_ledger_view_for_desktop(&ws, c.scope.group_id)
+        .await
+        .unwrap();
+    let exec = async |op: &str, cmd: Value| {
+        let ClientReply::Json { data, .. } =
+            engine.execute_e2ee_command(&ws, op, cmd).await.unwrap()
+        else {
+            panic!("no response")
+        };
+        data
+    };
+    let id = exec("desktop_private", json!({"op":"prepare","machineId":"m-1"}))
+        .await
+        .as_str()
+        .unwrap()
+        .to_string();
+    let scope = PairScope::parse(c.scope.group_id, &id).unwrap();
+    for _ in 0..2 {
+        exec("desktop_private", json!({"op":"deliver","session":id})).await;
+    }
+    let packet = cloud.private_calls.lock()[1].clone();
+    assert_eq!(cloud.private_calls.lock().len(), 2);
+    let branch = MachineBranch::receive(
+        &view,
+        scope,
+        &c.device_id,
+        &scope.machine,
+        &machine.encryption_seed,
+        &hex::decode(packet["frameHex"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    let initial = branch.history(&id, None).unwrap();
+    let w = c.open_epoch_by_number(0).unwrap().unwrap();
+    let ctx = json!({"protocol":"loro-streams-crdt-payload-protection","version":2,"kind":"update_batch"});
+    let roost = json!({"kind":"roost","streamId":format!("{}:sh:{id}",ws.0)});
+    let control = json!({"kind":"doc","docId":format!("session-{id}")});
+    let seal = async |room: &Value| {
+        exec("desktop_seal",json!({"room":room,"epoch":0,"plaintextB64":B64_STD.encode(b"private"),"context":ctx,"additionalDataB64":""})).await
+    };
+    let open = async |room: &Value, data: &Value| {
+        exec("desktop_open_content",json!({"room":room,"context":ctx,"headerB64":data["headerB64"],"sealedB64":data["sealedB64"],"additionalDataB64":""})).await
+    };
+    let resource = format!("roost:{}:sh:{id}", ws.0);
+    let inner = |data: &Value, resource: &str, purpose| {
+        let wire = B64_STD.decode(data["sealedB64"].as_str().unwrap()).unwrap();
+        open_content_v1(
+            &wire,
+            &scope.genesis,
+            resource,
+            purpose,
+            None,
+            &[],
+            |_, dev| {
+                Ok(view
+                    .historical_device_signing_key(dev)
+                    .unwrap()
+                    .try_into()
+                    .unwrap())
+            },
+            |n| derive_content_key_v1(&w, &scope.genesis, n, resource, purpose),
+        )
+        .unwrap()
+        .0
+    };
+    let frame = FrameScope {
+        genesis: &scope.genesis,
+        epoch: 0,
+        resource: &resource,
+        purpose: ContentPurpose::RoostUpdate,
+    };
+    let old = seal(&roost).await;
+    let original = inner(&old, &resource, frame.purpose);
+    assert_eq!(&*initial.open(frame, &w, &original).unwrap(), b"private");
+    let queue = seal(&control).await;
+    let doc = format!("doc:session-{id}");
+    // The shared engine borrows the same keys once they are loaded.
+    let shared_frame = |resource| PrivateFrame {
+        workspace_id: &ws,
+        session_id: &id,
+        resource,
+        snapshot: false,
+        genesis: &scope.genesis,
+        epoch: 0,
+        epoch_key: &w,
+    };
+    let keys: &dyn PrivateRoomKeys = &*engine;
+    assert_eq!(
+        keys.seal(&shared_frame(&resource), b"private"),
+        Err(PrivateFrameError::MissingKey)
+    );
+    keys.load(&ws, &id).await.unwrap();
+    let from_window = keys.seal(&shared_frame(&resource), b"private").unwrap();
+    assert_eq!(&*initial.open(frame, &w, &from_window).unwrap(), b"private");
+    let doc_frame = FrameScope {
+        resource: &doc,
+        purpose: ContentPurpose::DocUpdate,
+        ..frame
+    };
+    let queued = inner(&queue, &doc, doc_frame.purpose);
+    assert!(initial.open(doc_frame, &w, &queued).is_err());
+    let shared = exec(
+        "desktop_private",
+        json!({"op":"save","session":id,"expected":"0".repeat(32),"audience":["workspace"]}),
+    )
+    .await;
+    let publication = cloud.private_calls.lock()[2].clone();
+    // The server lists nothing, as for a reader whose access ended. Synced history stays listed.
+    let listed = exec("desktop_private", json!({"op":"directory"})).await;
+    assert_eq!(listed["sessions"], json!([id]));
+    let reader = Personal {
+        view: &view,
+        device: &c.device_id,
+        encryption: &c.secrets.encryption_seed,
+        signature: &c.secrets.signature_seed,
+    };
+    let grant = reader
+        .read_publication(
+            &id,
+            [0; 16],
+            &hex::decode(publication["frames"][0].as_str().unwrap()).unwrap(),
+            |_| Some(w.clone()),
+        )
+        .unwrap();
+    let reader_ring = lody_core::e2ee::private_session::Keyring::new(grant, 0);
+    assert_eq!(
+        &*reader_ring.open(frame, &w, &original).unwrap(),
+        b"private"
+    );
+    exec(
+        "desktop_private",
+        json!({"op":"save","session":id,"expected":shared,"audience":[]}),
+    )
+    .await;
+    let policy = serde_json::from_value(cloud.private_state.lock()["policy"].clone()).unwrap();
+    let rotated = branch.history(&id, Some(&policy)).unwrap();
+    let next = seal(&roost).await;
+    let later = inner(&next, &resource, frame.purpose);
+    assert!(reader_ring.open(frame, &w, &later).is_err());
+    let unshared = keys.seal(&shared_frame(&resource), b"private").unwrap();
+    assert!(reader_ring.open(frame, &w, &unshared).is_err());
+    assert_eq!(&*rotated.open(frame, &w, &unshared).unwrap(), b"private");
+    let author = c.device_id;
+    assert_eq!(
+        keys.open(&shared_frame(&resource), &author, &unshared)
+            .unwrap(),
+        b"private"
+    );
+    let queued_frame = keys.seal(&shared_frame(&doc), b"private").unwrap();
+    assert!(rotated.open(doc_frame, &w, &queued_frame).is_err());
+    assert_eq!(&*rotated.open(frame, &w, &later).unwrap(), b"private");
+    for data in [&old, &next] {
+        assert_eq!(
+            open(&roost, data).await["plaintextB64"],
+            B64_STD.encode(b"private")
+        );
+    }
+    assert_eq!(
+        open(&control, &queue).await["plaintextB64"],
+        B64_STD.encode(b"private")
+    );
+    srv.abort();
+    drop(std::fs::remove_dir_all(dir));
 }

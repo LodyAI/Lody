@@ -98,6 +98,41 @@ fn read_machine_presence_from_states(
     RemoteMachinePresence::Offline
 }
 
+fn has_fresh_desktop_foreground_presence(
+    map: &std::collections::BTreeMap<String, WorkspacePresenceState>,
+    user_id: &str,
+    now_ms: i128,
+) -> bool {
+    for state in map.values() {
+        if !state.synced {
+            continue;
+        }
+        for val in state.store.get_all_states().values() {
+            let LoroValue::Map(fields) = val else {
+                continue;
+            };
+            let is_desktop = matches!(
+                fields.get("kind"),
+                Some(LoroValue::String(k)) if k.as_str() == "desktop-foreground"
+            );
+            let matches_user = matches!(
+                fields.get("userId"),
+                Some(LoroValue::String(uid)) if uid.as_str() == user_id
+            );
+            if !is_desktop || !matches_user {
+                continue;
+            }
+            let Some(updated_at) = fields.get("updatedAt").and_then(loro_value_as_i128) else {
+                continue;
+            };
+            if now_ms - updated_at < LODY_PRESENCE_TTL_MS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl CloudCoordinator {
     pub(super) fn handle_presence_sse_event(&self, workspace_id: &str, ev: &SseEvent) {
         let mut map = self.presence_states.lock();
@@ -129,6 +164,12 @@ impl CloudCoordinator {
             machine_id,
             now_ms,
         )
+    }
+
+    pub(super) fn is_recipient_desktop_open(&self, user_id: &str) -> bool {
+        let now_ms = i128::from(self.ctx.clock.now_epoch_ms().as_u64());
+        let map = self.presence_states.lock();
+        has_fresh_desktop_foreground_presence(&map, user_id, now_ms)
     }
 
     pub(super) async fn wait_for_workspace_link(
@@ -231,7 +272,7 @@ impl CloudCoordinator {
         }
     }
 
-    fn today_doc_url(&self, base: &str, ws: &str, doc_id: &str) -> PortResult<String> {
+    pub(super) fn today_doc_url(&self, base: &str, ws: &str, doc_id: &str) -> PortResult<String> {
         let (member, date) = doc_id
             .strip_prefix("today-")
             .and_then(|key| key.split_at_checked(key.len().checked_sub(10)?))
@@ -487,6 +528,10 @@ impl RemoteSyncHandle for super::CloudSyncHandle {
             .read_machine_presence(workspace_id, machine_id)
     }
 
+    fn is_recipient_desktop_open(&self, user_id: &str) -> bool {
+        self.coordinator.is_recipient_desktop_open(user_id)
+    }
+
     fn proxy_remote_machine_rpc(
         &self,
         input: lody_ports::RemoteMachineRpcProxyInput,
@@ -737,3 +782,40 @@ impl CloudCoordinator {
 #[cfg(test)]
 #[path = "remote_dispatch_tests.rs"]
 mod tests;
+
+impl CloudCoordinator {
+    /// An idle owner can have an empty local queue even after a phone has
+    /// uploaded a new draft. Pull the control document once for each unseen
+    /// marker. Only the normal dispatch path can promote a validated draft.
+    pub(super) fn owner_sync_demand(
+        sync: &dyn lody_ports::DataPlaneSyncPort,
+        ws: &WorkspaceId,
+        link: &WorkspaceCloudLink,
+        info: lody_ports::LoroMetaSessionInfo,
+    ) -> Option<(String, bool, Option<u64>)> {
+        if info.is_deleted || info.is_archived {
+            return None;
+        }
+        let roost = info.history_backend.as_deref() == Some("roost");
+        if Self::session_needs_owner_sync(sync, ws, &info) {
+            return Some((info.session_id, roost, None));
+        }
+        let stamp = info.message_queue_updated_at?;
+        if !roost || link.queue_bootstraps.read().get(&info.session_id) == Some(&stamp) {
+            return None;
+        }
+        Some((info.session_id, roost, Some(stamp)))
+    }
+}
+
+impl super::SessionWatcherState {
+    pub(super) fn retain_transient(&self, now: u64, retain_ms: u64, follow: bool) {
+        if follow {
+            self.sse_after_boot.store(true, Ordering::SeqCst);
+        }
+        let deadline = now.saturating_add(retain_ms.max(1));
+        let mut until = self.transient_until_mono_ms.lock();
+        *until = Some(until.map_or(deadline, |prev| prev.max(deadline)));
+        self.transient_wake.notify_one();
+    }
+}

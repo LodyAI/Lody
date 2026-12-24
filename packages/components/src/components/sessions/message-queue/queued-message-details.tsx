@@ -9,9 +9,21 @@ import {
 } from '@/lib/scroll-edge-fade';
 import { File as FileIcon, Pencil } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { readMessageAuthor, type MessageQueueItem, type SessionId, type SessionInputBlock } from '@lody/shared';
+import { useAtomValue } from 'jotai';
+import {
+  getSessionRoomId,
+  readMessageAuthor,
+  type MessageQueueItem,
+  type SessionId,
+  type SessionInputBlock,
+} from '@lody/shared';
+import { sessionMetaAtomFamily } from '@/atoms/doc-meta';
+import { useBotProfileForSession } from '@/hooks/use-workspace-bots-catalog';
 import { MessageTextWithChips } from '@/components/mentions/message-text-chips';
-import { formatExternalAuthorOrigin } from '@/components/ai-gui/message-author-identity';
+import {
+  BotAuthorAvatar,
+  formatExternalAuthorOrigin,
+} from '@/components/ai-gui/message-author-identity';
 import { Button } from '@lody/ui/button';
 import { colors } from '@lody/ui/tokens/colors.stylex';
 import { radius, space, text } from '@lody/ui/tokens/scales.stylex';
@@ -168,6 +180,12 @@ export function QueuedMessageDetails({
   const queuedAt = useQueuedTime(item.timestamp);
   const yes = t('sessions.messageQueue.details.on', 'On');
   const author = readMessageAuthor(item.author);
+  const agentSourceSessionId =
+    author?.kind === 'agent' && author.sessionId ? (author.sessionId as SessionId) : null;
+  const agentSourceMeta = useAtomValue(
+    sessionMetaAtomFamily(agentSourceSessionId ? getSessionRoomId(agentSourceSessionId) : '')
+  );
+  const botProfile = useBotProfileForSession(agentSourceMeta, agentSourceSessionId);
   const rows: { term: string; value: ReactNode }[] = [];
   if (author?.kind === 'external') {
     rows.push({
@@ -175,6 +193,16 @@ export function QueuedMessageDetails({
       value: (
         <span {...stylex.props(styles.value)}>
           {formatExternalAuthorOrigin(t, author).sourceWithArtifact}
+        </span>
+      ),
+    });
+  } else if (author?.kind === 'agent' && botProfile) {
+    rows.push({
+      term: t('sessions.messageQueue.details.sender', 'From'),
+      value: (
+        <span {...stylex.props(styles.sender)}>
+          <BotAuthorAvatar avatarUrl={botProfile.avatarUrl} size="small" />
+          <span {...stylex.props(styles.value)}>{botProfile.name}</span>
         </span>
       ),
     });

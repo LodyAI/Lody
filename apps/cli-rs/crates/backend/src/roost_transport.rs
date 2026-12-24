@@ -1,3 +1,4 @@
+use crate::cloud_bridge::EngineRoomSync;
 use crate::cloud_link::{
     E2eeStreamsPayloadKind, E2eeStreamsTarget, E2eeWorkspaceAccessProvider, StreamBackoff,
     WorkspaceCloudLink, WorkspaceStreamMode, WorkspaceTokenRefresher,
@@ -116,14 +117,19 @@ fn header_str<'a>(headers: &'a reqwest::header::HeaderMap, name: &str) -> Option
     headers.get(name)?.to_str().ok()
 }
 
-/// Index key matching upstream `lody_streams_explicit_cursor_v1` in `loro-repo-engine`.
+/// Plaintext-bucket key of the durable inbound offset; see [`roost_inbound_offset_key_in_bucket`].
 pub fn roost_inbound_offset_key(stream_id: &str) -> [u8; 16] {
     roost_inbound_offset_key_in_bucket(ROOST_HISTORY_BUCKET_ID, stream_id)
 }
 
-/// Bucket-scoped inbound offset index key (`"lody"` vs `"lody-ec"`).
+/// Bucket-scoped inbound offset index key (`"lody"` vs `"lody-ec"`), for Roost wire v2 readers.
+///
+/// Daemons that read only wire v1 keep theirs under `lody-streams-explicit-v1`. They skip v2
+/// frames yet advance past them, so their offset does not prove that the history arrived. A key
+/// of our own downloads each stream once more from its start, and after a downgrade continues
+/// from the offset we reached ourselves. Change it with every wire version older daemons skip.
 pub fn roost_inbound_offset_key_in_bucket(bucket_id: &str, stream_id: &str) -> [u8; 16] {
-    cursor_digest_key_in_bucket("lody-streams-explicit-v1", bucket_id, stream_id)
+    cursor_digest_key_in_bucket("lody-streams-explicit-v2", bucket_id, stream_id)
 }
 
 /// Index key storing the latest acknowledged local Roost event cursor pushed to cloud.
@@ -168,6 +174,7 @@ pub struct RoostReadSyncTarget<'a> {
 }
 
 struct RoostSseState {
+    bucket_id: &'static str,
     cancel: CancellationToken,
     owner_pending: AtomicBool,
     local_observers: AtomicUsize,
@@ -321,9 +328,18 @@ struct PromotedRoostWatcher {
     state: Arc<RoostSseState>,
 }
 
+fn sync_scope<'a>(ws: &'a WorkspaceId, bucket: &str) -> PortResult<lody_ports::RoostSyncScope<'a>> {
+    use lody_ports::RoostSyncScope;
+    match bucket {
+        LORO_STREAMS_E2EE_BUCKET_ID => Ok(RoostSyncScope::Encrypted(ws)),
+        ROOST_HISTORY_BUCKET_ID => Ok(RoostSyncScope::Plaintext(ws)),
+        _ => Err(PortError::capability_unavailable("unknown Roost bucket")),
+    }
+}
+
 struct RoostSessionEntry {
     stream_id: String,
-    bucket_id: RwLock<&'static str>,
+    bucket_id: &'static str,
     stream_url: Mutex<String>,
     dirty: AtomicBool,
     push_queued: AtomicBool,
@@ -334,12 +350,21 @@ struct RoostSessionEntry {
 }
 
 impl RoostSessionEntry {
+    fn check_bucket(&self, bucket: &str) -> PortResult<()> {
+        if self.bucket_id != bucket {
+            return Err(PortError::capability_unavailable(
+                "Roost workspace mode changed",
+            ));
+        }
+        Ok(())
+    }
+
     fn inbound_offset_key(&self) -> [u8; 16] {
-        roost_inbound_offset_key_in_bucket(*self.bucket_id.read(), &self.stream_id)
+        roost_inbound_offset_key_in_bucket(self.bucket_id, &self.stream_id)
     }
 
     fn outbound_cursor_key(&self) -> [u8; 16] {
-        roost_outbound_cursor_key_in_bucket(*self.bucket_id.read(), &self.stream_id)
+        roost_outbound_cursor_key_in_bucket(self.bucket_id, &self.stream_id)
     }
 }
 
@@ -370,6 +395,13 @@ enum CatchupHttpPage {
 
 /// Coordinates `{workspace_id}:sh:{session_id}` Loro Streams transport across plaintext (`lody`)
 /// and E2EE (`lody-ec`) buckets independently from control-doc (`:s:`) synchronization.
+fn room_of(workspace_id: &str, session_id: &str) -> (WorkspaceId, DataPlaneRoom) {
+    let room = DataPlaneRoom::RoostStream {
+        session_id: session_id.to_string(),
+    };
+    (WorkspaceId(workspace_id.to_string()), room)
+}
+
 pub struct RoostTransportCoordinator {
     sync_port: Arc<dyn DataPlaneSyncPort>,
     clock: Arc<dyn ClockPort>,
@@ -379,6 +411,7 @@ pub struct RoostTransportCoordinator {
     catchup_http: reqwest::Client,
     refresher: RwLock<Arc<dyn WorkspaceTokenRefresher>>,
     e2ee_provider: RwLock<Option<Arc<dyn E2eeWorkspaceAccessProvider>>>,
+    engine_rooms: RwLock<Option<Arc<dyn EngineRoomSync>>>,
     machine_id: String,
     sessions: Mutex<BTreeMap<(String, String), Arc<RoostSessionEntry>>>,
     sse_watchers: Mutex<RoostWatcherPool>,
@@ -445,6 +478,7 @@ impl RoostTransportCoordinator {
             catchup_http,
             refresher: RwLock::new(refresher),
             e2ee_provider: RwLock::new(None),
+            engine_rooms: RwLock::new(None),
             machine_id,
             sessions: Mutex::new(BTreeMap::new()),
             sse_watchers: Mutex::new(RoostWatcherPool::default()),
@@ -462,12 +496,87 @@ impl RoostTransportCoordinator {
         self
     }
 
+    pub fn set_engine_rooms(&self, engine: Option<Arc<dyn EngineRoomSync>>) {
+        *self.engine_rooms.write() = engine;
+    }
+
+    pub(crate) fn engine_rooms(&self) -> Option<Arc<dyn EngineRoomSync>> {
+        self.engine_rooms.read().clone()
+    }
+
     pub fn set_token_refresher(&self, refresher: Arc<dyn WorkspaceTokenRefresher>) {
         *self.refresher.write() = refresher;
     }
 
-    pub fn set_e2ee_provider(&self, provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>) {
-        *self.e2ee_provider.write() = provider;
+    pub fn set_e2ee_provider(
+        self: &Arc<Self>,
+        provider: Option<Arc<dyn E2eeWorkspaceAccessProvider>>,
+    ) {
+        let old_provider = {
+            let mut guard = self.e2ee_provider.write();
+            std::mem::replace(&mut *guard, provider)
+        };
+        let mut encrypted_keys: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut encrypted_workspaces: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut sessions = self.sessions.lock();
+            sessions.retain(|(ws, sid), entry| {
+                if entry.bucket_id == LORO_STREAMS_E2EE_BUCKET_ID {
+                    encrypted_keys.insert((ws.clone(), sid.clone()));
+                    encrypted_workspaces.insert(ws.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let (removed, to_spawn) = {
+            let mut pool = self.sse_watchers.lock();
+            pool.purge_stale();
+            let keys: Vec<(String, String)> = pool
+                .watchers
+                .iter()
+                .filter(|(key, state)| {
+                    state.bucket_id == LORO_STREAMS_E2EE_BUCKET_ID
+                        || encrypted_keys.contains(*key)
+                        || old_provider.as_ref().is_some_and(|p| {
+                            p.workspace_stream_mode(&key.0) == WorkspaceStreamMode::Encrypted
+                        })
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                encrypted_workspaces.insert(key.0.clone());
+                if let Some(state) = pool.watchers.remove(&key) {
+                    out.push(state);
+                }
+            }
+            pool.deferred.retain(|(ws, sid), _| {
+                let is_enc = encrypted_keys.contains(&(ws.clone(), sid.clone()))
+                    || encrypted_workspaces.contains(ws)
+                    || old_provider.as_ref().is_some_and(|p| {
+                        p.workspace_stream_mode(ws) == WorkspaceStreamMode::Encrypted
+                    });
+                if is_enc {
+                    encrypted_workspaces.insert(ws.clone());
+                }
+                !is_enc
+            });
+            let pool_ref = &mut *pool;
+            let deferred = &pool_ref.deferred;
+            pool_ref.deferred_order.retain(|k| deferred.contains_key(k));
+            let now_mono = self.clock.now_monotonic_ms().as_u64();
+            let to_spawn = self.promote_deferred_locked(&mut pool, now_mono);
+            (out, to_spawn)
+        };
+        self.finish_pool_side_effects(removed, "roost e2ee provider changed", to_spawn);
+        if !encrypted_workspaces.is_empty() {
+            let mut offline = self.pending_offline_sessions.lock();
+            for ws in &encrypted_workspaces {
+                offline.remove(ws);
+            }
+        }
     }
 
     pub(crate) fn current_token_refresher(&self) -> Arc<dyn WorkspaceTokenRefresher> {
@@ -517,6 +626,16 @@ impl RoostTransportCoordinator {
     }
 
     pub fn remove_workspace(self: &Arc<Self>, workspace_id: &str) {
+        self.teardown_workspace_internal(workspace_id, false);
+    }
+
+    /// Detaches remote Roost streams for `workspace_id` during a control-plane outage while
+    /// preserving any dirty/queued sessions in `pending_offline_sessions` so they flush on re-attach.
+    pub fn detach_workspace_for_outage(self: &Arc<Self>, workspace_id: &str) {
+        self.teardown_workspace_internal(workspace_id, true);
+    }
+
+    fn teardown_workspace_internal(self: &Arc<Self>, workspace_id: &str, preserve_dirty: bool) {
         let (removed, to_spawn) = {
             let mut pool = self.sse_watchers.lock();
             pool.purge_stale();
@@ -538,9 +657,38 @@ impl RoostTransportCoordinator {
             let to_spawn = self.promote_deferred_locked(&mut pool, now_mono);
             (out, to_spawn)
         };
-        self.finish_pool_side_effects(removed, "roost workspace removed", to_spawn);
-        self.sessions.lock().retain(|(ws, _), _| ws != workspace_id);
-        self.pending_offline_sessions.lock().remove(workspace_id);
+        let reason = if preserve_dirty {
+            "roost workspace detached for outage"
+        } else {
+            "roost workspace removed"
+        };
+        self.finish_pool_side_effects(removed, reason, to_spawn);
+        let dirty_sessions: Vec<String> = {
+            let mut sessions = self.sessions.lock();
+            let dirty = if preserve_dirty {
+                sessions
+                    .iter()
+                    .filter(|((ws, _), entry)| {
+                        ws == workspace_id
+                            && (entry.dirty.load(Ordering::SeqCst)
+                                || entry.push_queued.load(Ordering::SeqCst)
+                                || entry.lock.try_lock().is_err())
+                    })
+                    .map(|((_, sid), _)| sid.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            sessions.retain(|(ws, _), _| ws != workspace_id);
+            dirty
+        };
+        if preserve_dirty {
+            for sid in dirty_sessions {
+                self.queue_offline_session(workspace_id, &sid);
+            }
+        } else {
+            self.pending_offline_sessions.lock().remove(workspace_id);
+        }
     }
 
     fn queue_offline_session(&self, workspace_id: &str, session_id: &str) {
@@ -551,7 +699,7 @@ impl RoostTransportCoordinator {
             .insert(session_id.to_string());
     }
 
-    fn take_offline_sessions(&self, workspace_id: &str) -> Vec<String> {
+    pub(crate) fn take_offline_sessions(&self, workspace_id: &str) -> Vec<String> {
         self.pending_offline_sessions
             .lock()
             .remove(workspace_id)
@@ -640,14 +788,15 @@ impl RoostTransportCoordinator {
         let url = durable_stream_url_in_bucket(gateway_base_url, bucket_id, &stream_id)?;
         let key = (workspace_id.to_string(), session_id.to_string());
         let mut guard = self.sessions.lock();
-        if let Some(existing) = guard.get(&key) {
-            *existing.bucket_id.write() = bucket_id;
+        if let Some(existing) = guard.get(&key)
+            && existing.bucket_id == bucket_id
+        {
             *existing.stream_url.lock() = url;
             return Ok(Arc::clone(existing));
         }
         let entry = Arc::new(RoostSessionEntry {
             stream_id,
-            bucket_id: RwLock::new(bucket_id),
+            bucket_id,
             stream_url: Mutex::new(url),
             dirty: AtomicBool::new(false),
             push_queued: AtomicBool::new(false),
@@ -674,7 +823,7 @@ impl RoostTransportCoordinator {
         &self,
         workspace_id: &str,
         session_id: &str,
-        bucket_id: &str,
+        bucket_id: &'static str,
         stream_id: &str,
     ) -> PortResult<String> {
         let sync_port = Arc::clone(&self.sync_port);
@@ -682,7 +831,12 @@ impl RoostTransportCoordinator {
         let sid = session_id.to_string();
         let key = roost_inbound_offset_key_in_bucket(bucket_id, stream_id);
         let bytes = tokio::task::spawn_blocking(move || {
-            sync_port.roost_read_sync_index(&ws, &sid, ROOST_INBOUND_OFFSET_INDEX_TABLE, &key)
+            sync_port.roost_read_sync_index(
+                sync_scope(&ws, bucket_id)?,
+                &sid,
+                ROOST_INBOUND_OFFSET_INDEX_TABLE,
+                &key,
+            )
         })
         .await
         .map_err(|err| {
@@ -706,6 +860,7 @@ impl RoostTransportCoordinator {
 
     async fn persist_index_value(
         &self,
+        bucket_id: &'static str,
         workspace_id: &str,
         session_id: &str,
         table: &str,
@@ -718,12 +873,17 @@ impl RoostTransportCoordinator {
         let table_owned = table.to_string();
         tokio::task::spawn_blocking(move || {
             for _attempt in 0..MAX_CAS_RETRIES {
-                let current = sync_port.roost_read_sync_index(&ws, &sid, &table_owned, &key)?;
+                let current = sync_port.roost_read_sync_index(
+                    sync_scope(&ws, bucket_id)?,
+                    &sid,
+                    &table_owned,
+                    &key,
+                )?;
                 if current.as_deref() == Some(new_value.as_slice()) {
                     return Ok(());
                 }
                 if sync_port.roost_cas_sync_index(
-                    &ws,
+                    sync_scope(&ws, bucket_id)?,
                     &sid,
                     &table_owned,
                     &key,
@@ -746,7 +906,7 @@ impl RoostTransportCoordinator {
         &self,
         workspace_id: &str,
         session_id: &str,
-        bucket_id: &str,
+        bucket_id: &'static str,
         stream_id: &str,
     ) -> PortResult<u64> {
         let sync_port = Arc::clone(&self.sync_port);
@@ -754,7 +914,12 @@ impl RoostTransportCoordinator {
         let sid = session_id.to_string();
         let key = roost_outbound_cursor_key_in_bucket(bucket_id, stream_id);
         let bytes = tokio::task::spawn_blocking(move || {
-            sync_port.roost_read_sync_index(&ws, &sid, ROOST_OUTBOUND_CURSOR_INDEX_TABLE, &key)
+            sync_port.roost_read_sync_index(
+                sync_scope(&ws, bucket_id)?,
+                &sid,
+                ROOST_OUTBOUND_CURSOR_INDEX_TABLE,
+                &key,
+            )
         })
         .await
         .map_err(|err| {
@@ -777,6 +942,25 @@ impl RoostTransportCoordinator {
         })
     }
 
+    async fn watch_through_engine(
+        &self,
+        engine: &dyn EngineRoomSync,
+        link: &WorkspaceCloudLink,
+        session_id: &str,
+        mut backoff: StreamBackoff,
+    ) {
+        let (ws, room) = room_of(&link.workspace_id, session_id);
+        while !link.auth.is_revoked() && self.resolve_roost_pull_bucket(&ws.0).await.is_ok() {
+            let started = self.clock.now_monotonic_ms().as_u64();
+            let on_change = || self.emit_session_changed(&ws.0, session_id);
+            let ended = engine.watch(&ws, &room, &on_change).await;
+            let now = self.clock.now_monotonic_ms().as_u64();
+            let retry_after = ended.as_ref().err().and_then(PortError::retry_after_ms);
+            let established = ended.is_ok().then_some(started);
+            tokio::time::sleep(backoff.on_connection_closed(established, now, retry_after)).await;
+        }
+    }
+
     fn emit_session_changed(&self, workspace_id: &str, session_id: &str) {
         let room = DataPlaneRoom::RoostStream {
             session_id: session_id.to_string(),
@@ -788,17 +972,18 @@ impl RoostTransportCoordinator {
 
     async fn import_frames_and_notify(
         &self,
+        bucket_id: &'static str,
         workspace_id: &str,
         session_id: &str,
         frames: Vec<Vec<u8>>,
     ) -> PortResult<RoostImportFramesOutcome> {
-        let frames = if !frames.is_empty()
-            && self.resolve_workspace_mode(workspace_id) == WorkspaceStreamMode::Encrypted
-        {
+        let frames = if !frames.is_empty() && bucket_id == LORO_STREAMS_E2EE_BUCKET_ID {
             let provider = self.e2ee_provider.read().clone().ok_or_else(|| {
                 PortError::capability_unavailable("e2ee provider unavailable for roost open")
             })?;
-            if !provider.allows_remote_pulls(workspace_id)? {
+            if provider.workspace_stream_mode(workspace_id) != WorkspaceStreamMode::Encrypted
+                || !provider.allows_remote_pulls(workspace_id)?
+            {
                 return Err(PortError::capability_unavailable(
                     "e2ee roost remote pulls held due to workspace mount state",
                 ));
@@ -806,15 +991,34 @@ impl RoostTransportCoordinator {
             let target = E2eeStreamsTarget::Roost {
                 session_id: session_id.to_string(),
             };
+            provider
+                .prepare_streams_target(workspace_id, &target)
+                .await?;
             let mut plain = Vec::with_capacity(frames.len());
+            let mut retried = false;
             for wire in &frames {
-                plain.extend(provider.open_streams_payload(
-                    workspace_id,
-                    &target,
-                    E2eeStreamsPayloadKind::UpdateBatch,
-                    None,
-                    wire,
-                )?);
+                let open = || {
+                    provider.open_streams_payload(
+                        workspace_id,
+                        &target,
+                        E2eeStreamsPayloadKind::UpdateBatch,
+                        None,
+                        wire,
+                    )
+                };
+                let items = match open() {
+                    Err(e)
+                        if !retried
+                            && session_id.starts_with("ps1_")
+                            && e.disposition().is_retryable() =>
+                    {
+                        retried = true;
+                        provider.refresh_private_history(workspace_id).await?;
+                        open()?
+                    }
+                    result => result?,
+                };
+                plain.extend(items);
             }
             plain
         } else {
@@ -824,7 +1028,7 @@ impl RoostTransportCoordinator {
         let ws = WorkspaceId(workspace_id.to_string());
         let sid = session_id.to_string();
         let outcome = tokio::task::spawn_blocking(move || {
-            sync_port.roost_import_remote_frames(&ws, &sid, &frames)
+            sync_port.roost_import_remote_frames(sync_scope(&ws, bucket_id)?, &sid, &frames)
         })
         .await
         .map_err(|err| {
@@ -1012,16 +1216,34 @@ impl RoostTransportCoordinator {
         entry: &RoostSessionEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<CatchupOutcome> {
-        let bucket_id = self.resolve_roost_pull_bucket(workspace_id).await?;
-        if *entry.bucket_id.read() != bucket_id {
-            let mut url_guard = entry.stream_url.lock();
-            if let Some(base) = url_guard.split("/ds/").next()
-                && let Ok(updated) = durable_stream_url_in_bucket(base, bucket_id, &entry.stream_id)
-            {
-                *entry.bucket_id.write() = bucket_id;
-                *url_guard = updated;
-            }
+        if self
+            .sync_port
+            .is_meta_doc_deleted(
+                &WorkspaceId(workspace_id.to_string()),
+                &format!("session-{session_id}"),
+            )
+            .unwrap_or(false)
+        {
+            return Ok(CatchupOutcome {
+                offset: entry
+                    .resume_after_hole_offset
+                    .lock()
+                    .clone()
+                    .unwrap_or_default(),
+                hole_exhausted: false,
+            });
         }
+        if let Some(engine) = self.engine_rooms() {
+            let (ws, room) = room_of(workspace_id, session_id);
+            engine.pull(&ws, &room).await?;
+            self.emit_session_changed(workspace_id, session_id);
+            return Ok(CatchupOutcome {
+                offset: String::new(),
+                hole_exhausted: false,
+            });
+        }
+        let bucket_id = self.resolve_roost_pull_bucket(workspace_id).await?;
+        entry.check_bucket(bucket_id)?;
         let stream_url = entry.stream_url.lock().clone();
         let mut durable_offset = self
             .read_inbound_offset(workspace_id, session_id, bucket_id, &entry.stream_id)
@@ -1053,6 +1275,7 @@ impl RoostTransportCoordinator {
                     *entry.resume_after_hole_offset.lock() = None;
                     if durable_offset != "-1" {
                         self.persist_index_value(
+                            entry.bucket_id,
                             workspace_id,
                             session_id,
                             ROOST_INBOUND_OFFSET_INDEX_TABLE,
@@ -1081,6 +1304,7 @@ impl RoostTransportCoordinator {
                     checked_pending_deps = false;
                     had_pending_dependencies = false;
                     self.persist_index_value(
+                        entry.bucket_id,
                         workspace_id,
                         session_id,
                         ROOST_INBOUND_OFFSET_INDEX_TABLE,
@@ -1096,7 +1320,12 @@ impl RoostTransportCoordinator {
                 } => {
                     if !items.is_empty() {
                         let outcome = self
-                            .import_frames_and_notify(workspace_id, session_id, items)
+                            .import_frames_and_notify(
+                                entry.bucket_id,
+                                workspace_id,
+                                session_id,
+                                items,
+                            )
                             .await?;
                         checked_pending_deps = true;
                         had_pending_dependencies = outcome.has_pending_dependencies;
@@ -1110,6 +1339,7 @@ impl RoostTransportCoordinator {
                             *entry.resume_after_hole_offset.lock() = Some(offset.clone());
                         } else {
                             self.persist_index_value(
+                                entry.bucket_id,
                                 workspace_id,
                                 session_id,
                                 ROOST_INBOUND_OFFSET_INDEX_TABLE,
@@ -1123,7 +1353,12 @@ impl RoostTransportCoordinator {
                     if up_to_date || !offset_changed {
                         if !checked_pending_deps {
                             let probe = self
-                                .import_frames_and_notify(workspace_id, session_id, Vec::new())
+                                .import_frames_and_notify(
+                                    entry.bucket_id,
+                                    workspace_id,
+                                    session_id,
+                                    Vec::new(),
+                                )
                                 .await?;
                             had_pending_dependencies = probe.has_pending_dependencies;
                         }
@@ -1132,6 +1367,7 @@ impl RoostTransportCoordinator {
                             *entry.resume_after_hole_offset.lock() = None;
                             if offset != durable_offset {
                                 self.persist_index_value(
+                                    entry.bucket_id,
                                     workspace_id,
                                     session_id,
                                     ROOST_INBOUND_OFFSET_INDEX_TABLE,
@@ -1195,6 +1431,11 @@ impl RoostTransportCoordinator {
         entry: &RoostSessionEntry,
         link: &WorkspaceCloudLink,
     ) -> PortResult<()> {
+        if let Some(engine) = self.engine_rooms() {
+            entry.dirty.store(false, Ordering::SeqCst);
+            let (ws, room) = room_of(workspace_id, session_id);
+            return engine.push(&ws, &room).await;
+        }
         let bucket_id = match self.resolve_roost_push_bucket(workspace_id).await {
             Ok(bucket) => bucket,
             Err(err) => {
@@ -1205,6 +1446,7 @@ impl RoostTransportCoordinator {
                 return Err(err);
             }
         };
+        entry.check_bucket(bucket_id)?;
         entry.dirty.store(false, Ordering::SeqCst);
         let stream_url = entry.stream_url.lock().clone();
         let mut cursor = self
@@ -1221,7 +1463,7 @@ impl RoostTransportCoordinator {
             let sid = session_id.to_string();
             let batch_res = tokio::task::spawn_blocking(move || {
                 sync_port.roost_export_local_frames(
-                    &ws,
+                    sync_scope(&ws, bucket_id)?,
                     &sid,
                     cursor,
                     ROOST_OUTBOUND_BATCH_MAX_BYTES,
@@ -1239,27 +1481,29 @@ impl RoostTransportCoordinator {
                 }
             };
             if !batch.frames.is_empty() {
-                let outbound_frames = if self.resolve_workspace_mode(workspace_id)
-                    == WorkspaceStreamMode::Encrypted
-                {
+                let outbound_frames = if bucket_id == LORO_STREAMS_E2EE_BUCKET_ID {
                     let provider = self.e2ee_provider.read().clone().ok_or_else(|| {
                         PortError::capability_unavailable(
                             "e2ee provider unavailable for roost seal",
                         )
                     })?;
-                    if !provider.allows_remote_writes(workspace_id)? {
+                    if provider.workspace_stream_mode(workspace_id)
+                        != WorkspaceStreamMode::Encrypted
+                        || !provider.allows_remote_writes(workspace_id)?
+                    {
                         entry.dirty.store(true, Ordering::SeqCst);
                         return Err(PortError::capability_unavailable(
                             "e2ee roost writes held due to workspace mount state",
                         ));
                     }
-                    match provider.seal_streams_payload(
-                        workspace_id,
-                        &E2eeStreamsTarget::Roost {
-                            session_id: session_id.to_string(),
-                        },
-                        &batch.frames,
-                    ) {
+                    let target = E2eeStreamsTarget::Roost {
+                        session_id: session_id.to_owned(),
+                    };
+                    if let Err(err) = provider.prepare_streams_target(workspace_id, &target).await {
+                        entry.dirty.store(true, Ordering::SeqCst);
+                        return Err(err);
+                    }
+                    match provider.seal_streams_payload(workspace_id, &target, &batch.frames) {
                         Ok(sealed) => vec![sealed],
                         Err(err) => {
                             entry.dirty.store(true, Ordering::SeqCst);
@@ -1280,6 +1524,7 @@ impl RoostTransportCoordinator {
             if batch.next_cursor > cursor {
                 if let Err(err) = self
                     .persist_index_value(
+                        entry.bucket_id,
                         workspace_id,
                         session_id,
                         ROOST_OUTBOUND_CURSOR_INDEX_TABLE,
@@ -1406,6 +1651,10 @@ impl RoostTransportCoordinator {
             if link.cancel.is_cancelled() || link.auth.is_revoked() {
                 return;
             }
+            if queued && self.engine_rooms().is_some() {
+                // The engine uploads its own commits.
+                return;
+            }
             self.push_session_locked(workspace_id, session_id, entry, link)
                 .await
         };
@@ -1477,9 +1726,11 @@ impl RoostTransportCoordinator {
             return;
         };
         if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            self.queue_offline_session(workspace_id, session_id);
             return;
         }
         let Ok(snap) = link.auth.current() else {
+            self.queue_offline_session(workspace_id, session_id);
             return;
         };
         let Ok(entry) =
@@ -1625,9 +1876,62 @@ impl RoostTransportCoordinator {
     pub fn flush_offline_workspace(self: &Arc<Self>, link: Arc<WorkspaceCloudLink>) {
         let ws = link.workspace_id.clone();
         let sessions = self.take_offline_sessions(&ws);
+        let already_flushed: BTreeSet<String> = sessions.iter().cloned().collect();
         for sid in sessions {
             self.notify_session_dirty(&ws, &sid, Some(Arc::clone(&link)));
         }
+        if link.cancel.is_cancelled() || link.auth.is_revoked() {
+            return;
+        }
+        let coord = Arc::clone(self);
+        let sync_port = Arc::clone(&self.sync_port);
+        let link_task = Arc::clone(&link);
+        link.spawn(async move {
+            let Ok(bucket_id) = coord.resolve_roost_push_bucket(&ws).await else {
+                return;
+            };
+            let ws_for_scan = ws.clone();
+            let dirty_sids = tokio::task::spawn_blocking(move || {
+                let ws_id = WorkspaceId(ws_for_scan.clone());
+                let Ok(metas) = sync_port.list_workspace_session_meta_fields(&ws_id) else {
+                    return Vec::new();
+                };
+                let Ok(scope) = sync_scope(&ws_id, bucket_id) else {
+                    return Vec::new();
+                };
+                let mut dirty = Vec::new();
+                for (sid, fields) in metas {
+                    if already_flushed.contains(&sid) {
+                        continue;
+                    }
+                    if fields.get("historyBackend").and_then(Value::as_str) != Some("roost") {
+                        continue;
+                    }
+                    let Ok(stream_id) = roost_history_stream_id(&ws_for_scan, &sid) else {
+                        continue;
+                    };
+                    let key = roost_outbound_cursor_key_in_bucket(bucket_id, &stream_id);
+                    let cursor = sync_port
+                        .roost_read_sync_index(scope, &sid, ROOST_OUTBOUND_CURSOR_INDEX_TABLE, &key)
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| String::from_utf8(raw).ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if let Ok(batch) = sync_port.roost_export_local_frames(scope, &sid, cursor, 1)
+                        && !batch.frames.is_empty()
+                    {
+                        dirty.push(sid);
+                    }
+                }
+                dirty
+            })
+            .await
+            .unwrap_or_default();
+            for sid in dirty_sids {
+                coord.notify_session_dirty(&ws, &sid, Some(Arc::clone(&link_task)));
+            }
+        });
     }
 
     fn signal_boot(state: &RoostSseState, res: PortResult<()>) {
@@ -1666,6 +1970,7 @@ impl RoostTransportCoordinator {
     }
 
     fn create_sse_state(
+        bucket_id: &'static str,
         link: &WorkspaceCloudLink,
         now_mono: u64,
         owner_pending: bool,
@@ -1675,6 +1980,7 @@ impl RoostTransportCoordinator {
     ) -> Arc<RoostSseState> {
         let idle_until = transient_retain_ms.map(|ms| now_mono.saturating_add(ms));
         Arc::new(RoostSseState {
+            bucket_id,
             cancel: link.cancel.child_token(),
             owner_pending: AtomicBool::new(owner_pending),
             local_observers: AtomicUsize::new(local_observers),
@@ -1739,6 +2045,7 @@ impl RoostTransportCoordinator {
                 continue;
             };
             let created = Self::create_sse_state(
+                entry.bucket_id,
                 &def.link,
                 now_mono,
                 def.owner_pending,
@@ -1928,6 +2235,16 @@ impl RoostTransportCoordinator {
             return None;
         }
         let workspace_id = link.workspace_id.clone();
+        if self
+            .sync_port
+            .is_meta_doc_deleted(
+                &WorkspaceId(workspace_id.clone()),
+                &format!("session-{session_id}"),
+            )
+            .unwrap_or(false)
+        {
+            return None;
+        }
         let entry = match self.get_or_register_entry(&workspace_id, &session_id, gateway_base_url) {
             Ok(e) => e,
             Err(err) => {
@@ -1996,6 +2313,7 @@ impl RoostTransportCoordinator {
                     RoostSessionDemand::TransientRead { retain_ms } if retain_ms == 0
                 );
                 let created = Self::create_sse_state(
+                    entry.bucket_id,
                     &link,
                     now_mono,
                     matches!(demand, RoostSessionDemand::OwnerPending(true)),
@@ -2206,6 +2524,15 @@ impl RoostTransportCoordinator {
                 &[&coord.machine_id, &ws, &session_id],
             ));
 
+            if let Some(engine) = coord.engine_rooms() {
+                tokio::select! {
+                    () = state.cancel.cancelled() => {}
+                    () = link.cancel.cancelled() => {}
+                    () = coord.watch_through_engine(&*engine, &link, &session_id, backoff) => {}
+                }
+                return;
+            }
+
             loop {
                 if state.cancel.is_cancelled()
                     || link.cancel.is_cancelled()
@@ -2213,7 +2540,7 @@ impl RoostTransportCoordinator {
                 {
                     return;
                 }
-                if coord.resolve_roost_pull_bucket(&ws).await.is_err() {
+                if coord.resolve_roost_pull_bucket(&ws).await.and_then(|bucket| entry.check_bucket(bucket)).is_err() {
                     return;
                 }
                 let refresher = coord.current_token_refresher();
@@ -2309,7 +2636,7 @@ impl RoostTransportCoordinator {
                                                     let _guard = entry_cb.lock.lock().await;
                                                     coord_cb
                                                         .persist_index_value(
-                                                            &ws_cb,
+                                                            entry_cb.bucket_id, &ws_cb,
                                                             &sid_cb,
                                                             ROOST_INBOUND_OFFSET_INDEX_TABLE,
                                                             entry_cb.inbound_offset_key(),
@@ -2338,7 +2665,7 @@ impl RoostTransportCoordinator {
                                     let import_res = {
                                         let _guard = entry_cb.lock.lock().await;
                                         coord_cb
-                                            .import_frames_and_notify(&ws_cb, &sid_cb, items)
+                                            .import_frames_and_notify(entry_cb.bucket_id, &ws_cb, &sid_cb, items)
                                             .await
                                     };
                                     match import_res {
@@ -2373,7 +2700,7 @@ impl RoostTransportCoordinator {
                                                             let _guard = entry_cb.lock.lock().await;
                                                             coord_cb
                                                                 .persist_index_value(
-                                                                    &ws_cb,
+                                                                    entry_cb.bucket_id, &ws_cb,
                                                                     &sid_cb,
                                                                     ROOST_INBOUND_OFFSET_INDEX_TABLE,
                                                                     entry_cb.inbound_offset_key(),
@@ -2422,7 +2749,7 @@ impl RoostTransportCoordinator {
                             } => {
                                 if !changed {
                                     state_watch = None;
-                                } else if coord.resolve_roost_pull_bucket(&ws).await.is_err() {
+                                } else if coord.resolve_roost_pull_bucket(&ws).await.and_then(|bucket| entry.check_bucket(bucket)).is_err() {
                                     sse_cancel.cancel();
                                 }
                             }
@@ -2430,7 +2757,7 @@ impl RoostTransportCoordinator {
                     }
                 };
 
-                if coord.resolve_roost_pull_bucket(&ws).await.is_err() {
+                if coord.resolve_roost_pull_bucket(&ws).await.and_then(|bucket| entry.check_bucket(bucket)).is_err() {
                     return;
                 }
 
@@ -2450,7 +2777,7 @@ impl RoostTransportCoordinator {
                             let _guard = entry.lock.lock().await;
                             coord
                                 .persist_index_value(
-                                    &ws,
+                                    entry.bucket_id, &ws,
                                     &session_id,
                                     ROOST_INBOUND_OFFSET_INDEX_TABLE,
                                     entry.inbound_offset_key(),
@@ -2583,369 +2910,5 @@ impl RoostTransportCoordinator {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::CloudEnvConfig;
-    use crate::cloud_config::CloudSessionConfig;
-    use crate::cloud_link::{SecretString, TokenSnapshot};
-    use lody_ports::{DataPlaneDelta, DataPlaneSyncResult, RoostExportFramesBatch, VirtualClock};
-    use serde_json::json;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
-    use tokio::sync::watch;
-
-    struct NoopPushSink;
-    impl DataPlanePushSink for NoopPushSink {
-        fn notify_room_updated(&self, _ws: &str, _room: DataPlaneRoom) {}
-        fn push_session_presence(&self, _ws: &str, _session_id: &str, _presence: Option<Value>) {}
-    }
-
-    type TestIndexMap = Mutex<BTreeMap<(String, String, Vec<u8>), Vec<u8>>>;
-
-    struct FailingOffsetSyncPort {
-        indexes: TestIndexMap,
-        fail_remaining: AtomicU32,
-        failed_writes_tx: watch::Sender<u32>,
-        persisted_v2_tx: watch::Sender<bool>,
-    }
-
-    impl DataPlaneSyncPort for FailingOffsetSyncPort {
-        fn roost_is_plaintext_sync_allowed(&self, _ws: &WorkspaceId) -> PortResult<bool> {
-            Ok(true)
-        }
-
-        fn export_room_delta(
-            &self,
-            _ws: &WorkspaceId,
-            _room: &DataPlaneRoom,
-            _have_version: Option<&str>,
-        ) -> PortResult<DataPlaneSyncResult> {
-            Ok(DataPlaneSyncResult {
-                server_version: None,
-                payload: None,
-            })
-        }
-
-        fn import_room_delta(
-            &self,
-            _ws: &WorkspaceId,
-            _room: &DataPlaneRoom,
-            _payload: DataPlaneDelta,
-        ) -> PortResult<Option<String>> {
-            Ok(None)
-        }
-
-        fn roost_export_local_frames(
-            &self,
-            _ws: &WorkspaceId,
-            _sid: &str,
-            after_cursor: u64,
-            _max_bytes: usize,
-        ) -> PortResult<RoostExportFramesBatch> {
-            Ok(RoostExportFramesBatch {
-                frames: Vec::new(),
-                next_cursor: after_cursor,
-                has_more: false,
-            })
-        }
-
-        fn roost_import_remote_frames(
-            &self,
-            _ws: &WorkspaceId,
-            _sid: &str,
-            _frames: &[Vec<u8>],
-        ) -> PortResult<RoostImportFramesOutcome> {
-            Ok(RoostImportFramesOutcome {
-                changed: false,
-                remote_changes_applied: false,
-                has_pending_dependencies: false,
-                latest_cursor: 0,
-            })
-        }
-
-        fn roost_read_sync_index(
-            &self,
-            _ws: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-        ) -> PortResult<Option<Vec<u8>>> {
-            Ok(self
-                .indexes
-                .lock()
-                .get(&(sid.to_string(), table.to_string(), key.to_vec()))
-                .cloned())
-        }
-
-        fn roost_cas_sync_index(
-            &self,
-            _ws: &WorkspaceId,
-            sid: &str,
-            table: &str,
-            key: &[u8],
-            expected: Option<&[u8]>,
-            new_value: &[u8],
-        ) -> PortResult<bool> {
-            if new_value == b"00000000000000000002" {
-                let prev = self.fail_remaining.load(Ordering::SeqCst);
-                if prev > 0
-                    && self
-                        .fail_remaining
-                        .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                {
-                    self.failed_writes_tx.send_modify(|n| *n += 1);
-                    return Err(PortError::retryable(
-                        "injected offset persistence failure",
-                        None,
-                    ));
-                }
-            }
-            let mut g = self.indexes.lock();
-            let k = (sid.to_string(), table.to_string(), key.to_vec());
-            if g.get(&k).map(Vec::as_slice) != expected {
-                return Ok(false);
-            }
-            g.insert(k, new_value.to_vec());
-            if new_value == b"00000000000000000002" {
-                self.persisted_v2_tx.send_replace(true);
-            }
-            Ok(true)
-        }
-    }
-
-    async fn advance_virtual(dur: Duration) {
-        tokio::time::pause();
-        tokio::time::advance(dur).await;
-        tokio::time::resume();
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn sse_control_offset_persist_failure_sets_failure_flag_and_preserves_unconfirmed_offset()
-    {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-
-        let sse_offsets = Arc::new(Mutex::new(Vec::<String>::new()));
-        let (sse_conn_tx, mut sse_conn_rx) = watch::channel(0u32);
-        let (sse_closed_tx, mut sse_closed_rx) = watch::channel(0u32);
-        let (send_control_tx, send_control_rx) = watch::channel(0u32);
-        let (failed_writes_tx, mut failed_writes_rx) = watch::channel(0u32);
-        let (persisted_v2_tx, mut persisted_v2_rx) = watch::channel(false);
-
-        let server = {
-            let sse_offsets = Arc::clone(&sse_offsets);
-            tokio::spawn(async move {
-                loop {
-                    let Ok((mut sock, _)) = listener.accept().await else {
-                        break;
-                    };
-                    let sse_offsets = Arc::clone(&sse_offsets);
-                    let sse_conn_tx = sse_conn_tx.clone();
-                    let sse_closed_tx = sse_closed_tx.clone();
-                    let mut send_control_rx = send_control_rx.clone();
-                    tokio::spawn(async move {
-                        let mut buf = vec![0u8; 4096];
-                        let n = sock.read(&mut buf).await.unwrap_or(0);
-                        if n == 0 {
-                            return;
-                        }
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req.lines().next().unwrap_or("");
-                        let path_and_query = first_line.split_whitespace().nth(1).unwrap_or("");
-                        if path_and_query.contains("live=sse") {
-                            let req_offset = path_and_query
-                                .split("offset=")
-                                .nth(1)
-                                .unwrap_or("")
-                                .split('&')
-                                .next()
-                                .unwrap_or("")
-                                .to_string();
-                            sse_offsets.lock().push(req_offset);
-                            let mut conn_num = 0u32;
-                            sse_conn_tx.send_modify(|n| {
-                                *n += 1;
-                                conn_num = *n;
-                            });
-                            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-                            if sock.write_all(head.as_bytes()).await.is_err() {
-                                return;
-                            }
-                            drop(send_control_rx.wait_for(|v| *v >= conn_num).await);
-                            let ev = "event: control\ndata: {\"streamNextOffset\":\"00000000000000000002\"}\n\n";
-                            drop(sock.write_all(ev.as_bytes()).await);
-                            let mut sink = [0u8; 16];
-                            drop(sock.read(&mut sink).await);
-                            sse_closed_tx.send_modify(|n| *n += 1);
-                        } else {
-                            let head = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nStream-Next-Offset: 00000000000000000001\r\nStream-Up-To-Date: true\r\nConnection: close\r\n\r\n";
-                            drop(sock.write_all(head.as_bytes()).await);
-                            drop(sock.shutdown().await);
-                        }
-                    });
-                }
-            })
-        };
-
-        let temp = tempfile::tempdir().unwrap();
-        std::fs::write(
-            temp.path().join("credentials.json"),
-            json!({ "token": "cli_tok", "user": { "id": "u_persist" } }).to_string(),
-        )
-        .unwrap();
-        let env = CloudEnvConfig {
-            is_cloud_platform: true,
-            auth_url: Some(origin.clone()),
-            auth_site_url: Some(origin.clone()),
-            server_url: Some(origin.clone()),
-            loro_streams_ws_enabled: false,
-            https_proxy: None,
-            no_proxy: Vec::new(),
-        };
-        let cfg = CloudSessionConfig::resolve(&env, temp.path()).unwrap();
-        let convex = Arc::new(ConvexAsyncClient::new(cfg).unwrap());
-        let network = BackendNetworkPolicy::default();
-        let streams_http = StreamsHttpClient::new(&network).unwrap();
-        let sync_port = Arc::new(FailingOffsetSyncPort {
-            indexes: Mutex::new(BTreeMap::new()),
-            fail_remaining: AtomicU32::new(3),
-            failed_writes_tx,
-            persisted_v2_tx,
-        });
-        let virtual_clock = Arc::new(VirtualClock::new(1_760_000_000_000));
-        let coord = Arc::new(
-            RoostTransportCoordinator::with_limits(
-                Arc::clone(&sync_port) as Arc<dyn DataPlaneSyncPort>,
-                Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
-                Arc::new(|_, _| {}),
-                Arc::new(NoopPushSink),
-                streams_http,
-                &network,
-                convex,
-                "m_persist".to_string(),
-                30_000,
-                ROOST_MAX_RESIDENT_ROOMS,
-                ROOST_MAX_CONCURRENT_JOINS,
-            )
-            .unwrap(),
-        );
-
-        let root_cancel = CancellationToken::new();
-        let gw = format!("{origin}/gw");
-        let link = WorkspaceCloudLink::new(
-            "ws_persist",
-            TokenSnapshot {
-                token: SecretString::new("tok_persist"),
-                gateway_base_url: gw.clone(),
-                generation: 1,
-                exp_ms: 1_760_003_600_000,
-            },
-            Arc::clone(&virtual_clock) as Arc<dyn ClockPort>,
-            &root_cancel,
-        );
-
-        let _ = coord.request_session_sync_inner(
-            Arc::clone(&link),
-            &gw,
-            "s_persist".to_string(),
-            RoostSessionDemand::RetainObserver,
-        );
-
-        // Compute the expected deterministic backoff delays when `est = None` (import_failed = true)
-        // across three consecutive persist failures even though each stream stayed open 35s (>30s).
-        let mut expected_backoff = StreamBackoff::new(StreamBackoff::seed_for(
-            0x524F_4F53_5453_5345,
-            &["m_persist", "ws_persist", "s_persist"],
-        ));
-        let mut expected_delays = Vec::new();
-        for i in 1..=3u64 {
-            expected_delays.push(expected_backoff.on_connection_closed(None, i * 35_000, None));
-        }
-        assert!(
-            expected_delays
-                .iter()
-                .any(|d| *d > Duration::from_millis(1_000)),
-            "expected escalated failure backoff > 1s across 3 attempts, got {expected_delays:?}"
-        );
-
-        let stream_id = roost_history_stream_id("ws_persist", "s_persist").unwrap();
-        let offset_key = roost_inbound_offset_key(&stream_id);
-
-        for attempt in 1..=3u32 {
-            let _ = sse_conn_rx.wait_for(|v| *v >= attempt).await.unwrap();
-            assert_eq!(
-                sse_offsets.lock().last().map(String::as_str),
-                Some("00000000000000000001"),
-                "SSE attempt {attempt} must reconnect from confirmed offset 1 without skipping"
-            );
-            // Advance virtual clock beyond STREAM_STABLE_CONNECTION_MS (30s) before failing persist.
-            virtual_clock.advance_ms(35_000);
-            send_control_tx.send_replace(attempt);
-            let _ = failed_writes_rx.wait_for(|v| *v >= attempt).await.unwrap();
-            let _ = sse_closed_rx.wait_for(|v| *v >= attempt).await.unwrap();
-            // Let the SSE watcher enter its backoff sleep after dropping the response stream.
-            for _ in 0..8 {
-                tokio::task::yield_now().await;
-            }
-
-            // Durable offset must remain at confirmed offset 1.
-            let stored = sync_port
-                .roost_read_sync_index(
-                    &WorkspaceId("ws_persist".to_string()),
-                    "s_persist",
-                    ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                    &offset_key,
-                )
-                .unwrap();
-            assert_eq!(stored.as_deref(), Some(b"00000000000000000001".as_slice()));
-
-            let expected_delay = expected_delays[(attempt - 1) as usize];
-            if expected_delay > Duration::from_millis(1_000) {
-                // If `import_failed` had NOT been set, `est = Some(...)` after 35s would have
-                // reset `attempt = 0` and reconnected within <= 1s. Advancing 1.05s must NOT
-                // trigger reconnect yet when backoff escalated above 1s.
-                advance_virtual(Duration::from_millis(1_050)).await;
-                for _ in 0..8 {
-                    tokio::task::yield_now().await;
-                }
-                assert_eq!(
-                    *sse_conn_rx.borrow(),
-                    attempt,
-                    "backoff must not reset as healthy connection after persist_index_value failure"
-                );
-            }
-            // Advance past the full failure backoff so the next reconnect proceeds cleanly.
-            advance_virtual(expected_delay + Duration::from_millis(50)).await;
-        }
-
-        // Attempt 4: storage has recovered; SSE still replays from offset 1 and now commits offset 2.
-        let _ = sse_conn_rx.wait_for(|v| *v >= 4).await.unwrap();
-        assert_eq!(
-            sse_offsets.lock().as_slice(),
-            [
-                "00000000000000000001",
-                "00000000000000000001",
-                "00000000000000000001",
-                "00000000000000000001",
-            ]
-        );
-        send_control_tx.send_replace(4);
-        let _ = persisted_v2_rx.wait_for(|v| *v).await.unwrap();
-        let final_stored = sync_port
-            .roost_read_sync_index(
-                &WorkspaceId("ws_persist".to_string()),
-                "s_persist",
-                ROOST_INBOUND_OFFSET_INDEX_TABLE,
-                &offset_key,
-            )
-            .unwrap();
-        assert_eq!(
-            final_stored.as_deref(),
-            Some(b"00000000000000000002".as_slice())
-        );
-
-        root_cancel.cancel();
-        server.abort();
-    }
-}
+#[path = "roost_transport_tests.rs"]
+mod tests;

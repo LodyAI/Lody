@@ -254,21 +254,27 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
     data: session,
     isPending: sessionPending,
     isRetrying: sessionRetrying,
+    isOptimistic: sessionOptimistic,
     error: sessionError,
   } = useStableSession();
   const user = session?.user ?? null;
   const {
     data: rawOrdinaryOrganizations,
     isPending: ordinaryOrganizationsPending,
+    isRefetching: ordinaryOrganizationsRefetching,
     error: rawOrganizationsError,
     refetch: refetchOrganizations,
   } = authClient.useListOrganizations();
   const {
     data: rawListedActiveOrganization,
-    isPending: activeOrganizationIsPending,
+    isPending: activeOrganizationIsPendingRaw,
+    isRefetching: activeOrganizationIsRefetching,
     refetch: refetchActiveOrganization,
     error: rawActiveOrganizationQueryError,
   } = authClient.useActiveOrganization();
+  const activeOrganizationIsPending =
+    activeOrganizationIsPendingRaw ||
+    (rawListedActiveOrganization == null && Boolean(activeOrganizationIsRefetching));
 
   const decodedOrdinaryOrganizations = useMemo(() => {
     if (rawOrdinaryOrganizations === undefined || rawOrdinaryOrganizations === null) {
@@ -391,6 +397,11 @@ function useCloudOrganizationState(options?: UseOrganizationOptions) {
     directoryNeeded && encryptedWorkspaces === undefined ? encryptedDirectory.error : null;
   const organizationsPending =
     ordinaryOrganizationsPending ||
+    (organizationsRaw == null &&
+      (Boolean(ordinaryOrganizationsRefetching) ||
+        sessionPending ||
+        sessionRetrying ||
+        (sessionOptimistic && !sessionError))) ||
     (directoryNeeded && encryptedWorkspaces === undefined && !directoryError);
   const selectedEncryptedId =
     selectedEncryptedWorkspace?.accountId === user?.id ? selectedEncryptedWorkspace?.id : null;

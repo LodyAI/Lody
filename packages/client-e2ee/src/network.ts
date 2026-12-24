@@ -1,3 +1,4 @@
+import { sharingState } from './private-key-store';
 import { RemoteMachineStatusV2Schema } from '@lody/shared/e2ee-remote-pairing';
 import type { RemoteMachineRelay } from '@lody/e2ee-client/remote-machine';
 import { SeatInvitePreviewSchema } from '@lody/cloud-api/seat-invite-preview';
@@ -50,6 +51,7 @@ import {
   type PersonalExchange,
   type PersonalExchangeResponse,
   type PersonalHostRemote,
+  type PrivateKeyPorts,
 } from '@lody/e2ee-client';
 import {
   SnapshotReadError,
@@ -399,6 +401,66 @@ export function makePersonalCloudNetwork(
   const boundRequest = <A>(work: () => Promise<unknown>, schema: z.ZodType<A>) =>
     request(work, schema, true);
   const access = (credential: string) => ({ workspaceId: scope.workspaceId, credential });
+  const privateVersion = z.string().regex(/^[0-9a-f]{32}$/);
+  const privateKeys = (
+    credential: string
+  ): Required<
+    Pick<PrivateKeyPorts, 'read' | 'put' | 'directory' | 'policy' | 'change' | 'release'>
+  > => ({
+    directory: (after) =>
+      boundRequest(
+        () => client.query(api.e2eePrivateKeys.directory, { ...access(credential), after }),
+        z.strictObject({
+          heads: z
+            .array(z.strictObject({ session: z.string().length(122), request: privateVersion }))
+            .max(64),
+          next: z.string().length(122).nullable(),
+        })
+      ),
+    policy: (session) =>
+      boundRequest(
+        () => client.query(api.e2eePrivateKeys.policy, { ...access(credential), session }),
+        sharingState.nullable()
+      ),
+    change: (session, policy) =>
+      boundRequest(
+        () =>
+          client.mutation(api.e2eePrivateKeys.change, { ...access(credential), session, policy }),
+        z.boolean()
+      ),
+    release: (session, request, recipient, frames) =>
+      boundRequest(
+        () =>
+          client.mutation(api.e2eePrivateKeys.release, {
+            ...access(credential),
+            session,
+            request,
+            recipient,
+            frames,
+          }),
+        z.boolean()
+      ),
+    read: (membershipId) =>
+      boundRequest(
+        () => client.query(api.e2eePrivateKeys.read, { ...access(credential), membershipId }),
+        z
+          .strictObject({
+            version: privateVersion,
+            delivery: z
+              .strictObject({ sender: hash, frameHex: bytes(1393).length(2786) })
+              .nullable(),
+          })
+          .nullable()
+      ),
+    put: (input) =>
+      boundRequest(
+        () => client.mutation(api.e2eePrivateKeys.put, { ...access(credential), ...input }),
+        z.strictObject({
+          status: z.enum(['stored', 'replayed', 'conflict']),
+          current: privateVersion.nullable(),
+        })
+      ),
+  });
   /** One position-paged history page: a first page sends `fromIndex` or `after`, a
    * continuation only the previous page's `cursor`. */
   const history = (
@@ -1498,6 +1560,7 @@ export function makePersonalCloudNetwork(
         : Effect.fail(failure()),
   };
   return Object.freeze({
+    privateKeys,
     remoteMachine,
     remote: { ...remote, history: (credential: Uint8Array) => allHistory(hex(credential)) },
     ledger,

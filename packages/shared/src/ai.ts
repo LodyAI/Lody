@@ -2,6 +2,8 @@ import { decodeSessionFilePath } from './project-path';
 import type { AgentRoleProposalMeta } from './agent-role-proposal';
 import type { LodyRateLimitsCapability } from 'acp-extension-core';
 import type { MemoryBinding } from './memory-provider';
+import type { BotReplyRef } from './bot-threads';
+import type { BotActionResolution, BotProactiveCardSpec } from './bot-actions';
 import type { AcpModelControls } from './acp-model-capabilities';
 import {
   AvailableCommand,
@@ -507,6 +509,11 @@ export type AcpCapabilityCacheEntry = {
   sessionFork?: boolean;
   /** Runtime advertised Core sessionTitle v1 (automatic, tagged title updates). */
   sessionTitle?: boolean;
+  /**
+   * True only when the runtime advertised standard ACP `sessionCapabilities.systemPrompt`,
+   * which a coordinator conversation requires. Absent means unknown or unsupported.
+   */
+  systemPrompt?: boolean;
   rateLimits?: LodyRateLimitsCapability;
   /** True only when the runtime advertised Lody's acknowledged steering extension. */
   acknowledgedSteer?: boolean;
@@ -1548,6 +1555,8 @@ export type SystemNoticeName =
   | 'agent_role_proposal'
   | 'session_fork_origin'
   | 'agent_switched'
+  | 'bot_trigger_receipt'
+  | 'bot_collab_request'
   | 'session_settled';
 
 /**
@@ -1789,6 +1798,48 @@ export type ScheduleEditProposalMeta = {
 };
 
 /**
+ * Compact main-chat receipt emitted when a Bot's isolated background trigger
+ * context settles a run. Routine outcomes render as a quiet 1-line collapsible
+ * strip; runs needing human input surface their decision card inline.
+ */
+export type BotTriggerReceiptMeta = {
+  readonly receiptId: string;
+  readonly triggerId: string;
+  readonly pluginId: import('./bot-connectors').ConnectorPluginId;
+  readonly triggerTitle: string;
+  readonly workItemId: string;
+  readonly contextSessionId: SessionId;
+  readonly contextTurnId?: string;
+  readonly outcome: 'completed' | 'needs_decision' | 'failed';
+  readonly eventCount: number;
+  readonly summary: string;
+  readonly detailMarkdown?: string;
+  readonly card?: import('./bot-actions').BotProactiveCardSpec;
+  readonly actionResolutions?: Record<string, BotActionResolution>;
+  readonly externalRefs?: import('./bot-work-items').BotExternalRef[];
+  readonly deliveryError?: string;
+  readonly createdAt: number;
+};
+
+export type BotCollabRequestNoticeMeta = {
+  readonly requestId: string;
+  readonly kind?: import('./bot-requests').BotCollabRequestKind;
+  readonly toBotId: import('./ids').BotId;
+  readonly toBotName: string;
+  readonly toOwnerUserId: string;
+  readonly toOwnerName?: string;
+  readonly direction?: 'outgoing' | 'incoming';
+  readonly fromUserId?: string;
+  readonly fromUserName?: string;
+  readonly prompt: string;
+  readonly status?: import('./bot-requests').BotCollabRequestStatus;
+  readonly replyText?: string;
+  readonly rejectionReason?: string;
+  readonly error?: string;
+  readonly createdAt: number;
+};
+
+/**
  * System notice metadata by notice name
  */
 export type SystemNoticeMeta = {
@@ -1802,6 +1853,8 @@ export type SystemNoticeMeta = {
   agent_role_proposal: AgentRoleProposalMeta;
   session_fork_origin: SessionForkOriginMeta;
   agent_switched: AgentSwitchedMeta;
+  bot_trigger_receipt: BotTriggerReceiptMeta;
+  bot_collab_request: BotCollabRequestNoticeMeta;
   session_settled: SessionSettledMeta;
 };
 
@@ -2181,7 +2234,30 @@ export type MessageContent =
     } & CommentReferencePayload)
   | ({
       type: 'visual_annotation_reference';
-    } & VisualAnnotationReferencePayload);
+    } & VisualAnnotationReferencePayload)
+  | {
+      type: 'bot_message';
+      id: string;
+      body: string;
+      images?: SessionImagePayload[];
+      files?: SessionFilePayload[];
+      replyTo?: BotReplyRef;
+      linkedSessionIds?: SessionId[];
+      card?: BotProactiveCardSpec;
+      actionResolutions?: Record<string, BotActionResolution>;
+      createdAt?: number;
+    }
+  | {
+      type: 'bot_status';
+      status: string;
+      updatedAt?: number;
+    }
+  | {
+      type: 'bot_reaction';
+      emoji: string;
+      targetTurnId?: string;
+      createdAt?: number;
+    };
 
 export type TerminalExitStatus = {
   exitCode?: number | null;
@@ -2265,6 +2341,8 @@ export type ACPTurnConfig = {
   agentRoleRevision?: number;
   agentRoleSnapshot?: import('./message-author').AgentRoleSnapshot;
   issuePRMentions?: IssuePRMention[];
+  /** Coordinator bubble/message reply reference chosen in the composer. */
+  replyTo?: BotReplyRef;
   // continue to chat
   resume?: ACPSessionId;
   /** Lody-originated execution-chain depth. Human input omits this or uses zero. */

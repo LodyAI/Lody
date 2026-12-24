@@ -113,7 +113,7 @@ impl CloudCoordinator {
         }
     }
 
-    pub(super) fn seal_outbound_room_delta(
+    pub(super) async fn seal_outbound_room_delta(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
@@ -131,10 +131,13 @@ impl CloudCoordinator {
             ));
         }
         let target = Self::e2ee_target_for_room(room)?;
+        provider
+            .prepare_streams_target(workspace_id, &target)
+            .await?;
         provider.seal_streams_payload(workspace_id, &target, &[raw])
     }
 
-    pub(super) fn open_inbound_room_bootstrap(
+    pub(super) async fn open_inbound_room_bootstrap(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
@@ -154,6 +157,9 @@ impl CloudCoordinator {
             ));
         }
         let target = Self::e2ee_target_for_room(room)?;
+        provider
+            .prepare_streams_target(workspace_id, &target)
+            .await?;
         let opened_snapshot = match snapshot {
             Some(wire) => {
                 let mut parts = provider.open_streams_payload(
@@ -180,7 +186,7 @@ impl CloudCoordinator {
         Ok((opened_snapshot, opened_items))
     }
 
-    pub(super) fn open_inbound_room_items(
+    pub(super) async fn open_inbound_room_items(
         &self,
         workspace_id: &str,
         room: &DataPlaneRoom,
@@ -198,6 +204,9 @@ impl CloudCoordinator {
             ));
         }
         let target = Self::e2ee_target_for_room(room)?;
+        provider
+            .prepare_streams_target(workspace_id, &target)
+            .await?;
         let mut opened_items = Vec::with_capacity(items.len());
         for wire in items {
             opened_items.extend(provider.open_streams_payload(
@@ -306,6 +315,12 @@ impl CloudCoordinator {
     ) {
         use base64::Engine as _;
         use lody_telemetry::ResultObserveExt as _;
+        if status
+            .as_ref()
+            .is_some_and(super::sync_bridge::is_working_session_presence_status)
+        {
+            self.notify_working_presence_heartbeat();
+        }
         let mode = self.workspace_stream_mode(workspace_id);
         if mode == WorkspaceStreamMode::Encrypted && !is_minimal_uuid_session_id(session_id) {
             return;

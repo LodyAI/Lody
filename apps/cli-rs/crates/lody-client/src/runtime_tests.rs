@@ -2137,3 +2137,154 @@ async fn failed_attach_does_not_report_placeholder_as_attached_and_doc_bridge_en
     srv.abort();
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[tokio::test]
+async fn doc_bridge_counts_openers_so_closing_one_window_keeps_doc_open_for_other() {
+    use base64::Engine as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "lody-client-doc-bridge-openers-{}",
+        std::process::id()
+    ));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let (client_io, server_io) = duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server_io);
+        let mut len_buf = [0u8; 4];
+        let mut tx = 0u64;
+        while reader.read_exact(&mut len_buf).await.is_ok() {
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let Ok(env) = decode_json_body::<ClientEnvelope>(&body) else {
+                continue;
+            };
+            tx += 1;
+            let data = match env.request {
+                ClientRequest::LoroExportRaw { .. } => RpcResult::RawBytes {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    bytes_b64: base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3]),
+                },
+                ClientRequest::DocSubscribeUpdates { .. } => RpcResult::Subscribed {
+                    sub_id: tx,
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(0),
+                    snapshot: loro_repo_client::loro_repo_types::WireValue::default(),
+                },
+                _ => RpcResult::Ack {
+                    tx_id: TxId(tx),
+                    room_tx_id: TxId(1),
+                    receiving_held: false,
+                },
+            };
+            let reply = ServerMessage::Ok {
+                req_id: env.req_id,
+                data,
+            };
+            if let Ok(encoded) = encode_length_prefixed(&reply) {
+                drop(writer.write_all(&encoded).await);
+            }
+        }
+    });
+
+    let repo_client = RepoClient::new(
+        Box::new(FramedStreamTransport::new(client_io)),
+        ClientOptions::default(),
+    );
+    let e2ee = Arc::new(ReentrancyCheckedE2eeEngine::new());
+    let ws = WorkspaceId("ws-shared-doc".to_string());
+    e2ee.modes
+        .write()
+        .insert(ws.clone(), WorkspaceSecurityMode::Plaintext);
+
+    let profile = test_profile();
+    let runtime = LodyClientRuntime::new(
+        repo_client,
+        Arc::new(TestBackend {
+            profile: profile.clone(),
+        }),
+        Arc::new(TestBridge),
+        e2ee,
+        Arc::new(VirtualClock::new(1_760_000_000_000)),
+    );
+    runtime
+        .start(ClientStartConfig {
+            server_profile: profile,
+            base_data_dir: dir.clone(),
+            initial_workspace_id: None,
+            read_only_offline: true,
+        })
+        .await
+        .expect("start offline runtime");
+    drop(runtime.attach_workspace(&ws, None).await.expect("attach"));
+
+    let scoped = format!("ws::{}::today-shared", ws.0);
+    // Two connections open and subscribe to the same document.
+    let _snap1 = runtime
+        .doc_bridge()
+        .open_doc(&scoped)
+        .await
+        .expect("opener 1 open");
+    let _rx1 = runtime
+        .doc_bridge()
+        .subscribe_updates(&scoped)
+        .await
+        .expect("opener 1 subscribe");
+
+    let snap2 = runtime
+        .doc_bridge()
+        .open_doc(&scoped)
+        .await
+        .expect("opener 2 open");
+    assert_eq!(snap2, vec![1u8, 2, 3]);
+    let mut rx2 = runtime
+        .doc_bridge()
+        .subscribe_updates(&scoped)
+        .await
+        .expect("opener 2 subscribe");
+
+    // Closing opener 1 must NOT close the document or drop opener 2's receiver.
+    runtime
+        .doc_bridge()
+        .close_doc(&scoped)
+        .await
+        .expect("opener 1 close");
+    assert!(
+        runtime.lody_doc_bridge().last_tx_id(&scoped).is_some(),
+        "doc entry must remain open while second opener holds it"
+    );
+    assert!(
+        matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "second opener's update receiver must stay open"
+    );
+
+    // Closing opener 2 drops the last reference and closes the document and forwarder.
+    runtime
+        .doc_bridge()
+        .close_doc(&scoped)
+        .await
+        .expect("opener 2 close");
+    assert!(
+        runtime.lody_doc_bridge().last_tx_id(&scoped).is_none(),
+        "doc entry must be removed after last opener closes"
+    );
+    assert!(
+        matches!(
+            rx2.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        "update receiver must close after last opener closes"
+    );
+
+    drop(runtime.stop().await);
+    srv.abort();
+    drop(std::fs::remove_dir_all(&dir));
+}

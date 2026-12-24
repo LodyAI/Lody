@@ -173,3 +173,13 @@ The mobile chat rows still keep status on their leading node; their geometry (48
 indent, a selection checkbox in the same slot, a chevron that has to sit outside the row
 button and lift above the edge-back swipe zone) is different enough that the change is a
 separate one to make.
+
+## Proposed: projects as the sidebar unit
+
+The sidebar's main session tree still uses the conversation as its unit, while the
+Bot workspace model has since been implemented alongside it (Primary and Specialist Bot
+sidebar entries, Bot views, and task boards; see
+[Bot UI rules](../../packages/components/src/components/bot/AGENTS.md) and the
+[Bot workspace collaboration draft](../../specs/bot-workspace-collaboration.md)).
+The earlier proposal to list projects instead is recorded in the
+[project mode note](../notes/proposed/feature/2026-11-11-project-coordinator-mode.md).

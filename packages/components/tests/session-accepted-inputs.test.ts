@@ -41,7 +41,13 @@ import { createSessionInputStorage } from '../src/lib/session-input-storage';
 import { createSessionSendResources } from '../src/lib/session-send-resources';
 import { initI18n } from '../src/i18n';
 import type { PendingSessionSend } from '../src/lib/session-pending-sends';
-import type { SessionHistory, SessionId, SessionInputBlock, SessionMeta } from '@lody/shared';
+import type {
+  AgentConfigId,
+  SessionHistory,
+  SessionId,
+  SessionInputBlock,
+  SessionMeta,
+} from '@lody/shared';
 import type { SessionInputAcceptanceResult, SessionTurn } from '@lody/shared/session-data';
 
 const cleanup: (() => Promise<void>)[] = [];
@@ -347,6 +353,42 @@ async function workspaceHarness(options: {
 }
 
 describe('locally accepted Roost input', () => {
+  it('keeps private history shareable without enabling Roost for ordinary chats', async () => {
+    const fixture = await workspaceHarness({
+      newSession: true,
+      accept: async () => {
+        throw new Error('no turn');
+      },
+    });
+    const { runtime } = fixture.makeRuntime(encryptedDispatchSigner());
+    const { createSession } = createSessionSubmission({
+      runtime: { ...runtime, ensureDocStream: async () => {} },
+      assertSessionCreateAllowed: () => {},
+      recordWorkspaceActivity: () => {},
+      publishSessionMeta: () => {},
+      readSessionMeta: () => undefined,
+      recordChat: () => {},
+      onRpcDelivered: () => {},
+    });
+    const payload = {
+      machineId: fixture.input.targetMachineId!,
+      userId: 'source-user',
+      agentConfigId: 'agent' as AgentConfigId,
+      cliType: 'builtin',
+      agentType: 'codex',
+      env: {},
+    } as const;
+    for (const [id, backend] of [
+      ['ps1_private', 'roost'],
+      ['ordinary', 'loro'],
+    ] as const) {
+      const { sessionId } = await createSession({ ...payload, sessionId: id as SessionId });
+      expect(
+        (await fixture.repo.getDocMeta(getSessionRoomId(sessionId)))?.meta?.historyBackend
+      ).toBe(backend);
+    }
+  });
+
   it('uploads encrypted file bytes before the Roost owner receives the signed manifest', async () => {
     const fixture = await workspaceHarness({
       accept: async (entry, owner) => {

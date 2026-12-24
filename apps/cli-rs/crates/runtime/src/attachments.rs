@@ -47,7 +47,7 @@ impl LocalSessionAttachmentStore {
         *self.data_dir.write() = data_dir;
     }
 
-    fn root_dir(&self) -> PathBuf {
+    pub(crate) fn root_dir(&self) -> PathBuf {
         self.data_dir.read().clone()
     }
 }

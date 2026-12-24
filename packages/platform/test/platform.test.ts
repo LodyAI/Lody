@@ -193,6 +193,7 @@ describe('createLocalCloudPort', () => {
     expect(port.prAssociation).toBeNull();
     expect(port.attachmentUpload).toBeNull();
     expect(port.remotePreview).toBeNull();
+    expect(port.memoryStorage).toBeNull();
     expect(port.runtimeArtifacts.baseUrl).toBe(DEFAULT_RUNTIME_ARTIFACTS_BASE_URL);
 
     await expect(

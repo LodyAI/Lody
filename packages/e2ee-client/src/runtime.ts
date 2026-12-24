@@ -1351,6 +1351,13 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
     ...joinRuntime,
     ...(host.capabilities.rpc
       ? ({
+          privateRole: (id, session) => run(withSession(id, (s) => s.privateRole(session))),
+          privateDirectory: (id) => run(withSession(id, (s) => s.privateDirectory())),
+          privateSharing: (id, session) => run(withSession(id, (s) => s.privateSharing(session))),
+          setPrivateSharing: (id, session, expected, audience) =>
+            run(withSession(id, (s) => s.setPrivateSharing(session, expected, audience))),
+          preparePrivateConversation: (id, machine) =>
+            run(withSession(id, (session) => session.preparePrivateConversation(machine))),
           prepareDispatch: (id, target, input) =>
             run(withSession(id, (session) => session.prepareDispatch(target, input))),
           acceptDispatchResponse: (id, target, input, frame) =>
@@ -1361,6 +1368,11 @@ export const makePersonalWorkspaceRuntime = Effect.fnUntraced(function* <E>(
             run(withSession(id, (session) => session.acceptFeatureResponse(input, frame))),
         } satisfies Pick<
           E2eeWorkspaceRuntime,
+          | 'privateRole'
+          | 'privateDirectory'
+          | 'privateSharing'
+          | 'setPrivateSharing'
+          | 'preparePrivateConversation'
           | 'prepareDispatch'
           | 'acceptDispatchResponse'
           | 'prepareFeatureRpc'

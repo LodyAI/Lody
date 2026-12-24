@@ -120,6 +120,7 @@ export function createLocalCloudPort(options: LocalCloudPortOptions): CloudPort 
     prAssociation: null,
     attachmentUpload: null,
     remotePreview: null,
+    memoryStorage: null,
     runtimeArtifacts: createLocalRuntimeArtifactsPort(options.runtimeArtifactsBaseUrl),
     dispose: () => Promise.resolve(),
   };

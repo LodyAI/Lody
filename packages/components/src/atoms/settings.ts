@@ -15,6 +15,29 @@ export const prRemoteImagesEnabledAtom = atomWithStorage<boolean>(
   { getOnInit: true }
 );
 
+export const PR_LINK_OPEN_DESTINATION_VALUES = ['built-in', 'browser'] as const;
+export type PrLinkOpenDestination = (typeof PR_LINK_OPEN_DESTINATION_VALUES)[number];
+
+export function normalizePrLinkOpenDestination(value: unknown): PrLinkOpenDestination {
+  return value === 'browser' ? 'browser' : 'built-in';
+}
+
+const prLinkOpenDestinationStorageAtom = atomWithStorage<unknown>(
+  'lody-pr-link-open-destination',
+  'built-in',
+  undefined,
+  { getOnInit: true }
+);
+
+/** Where pull request / merge request links open by default on this device. */
+export const prLinkOpenDestinationAtom = atom(
+  (get): PrLinkOpenDestination =>
+    normalizePrLinkOpenDestination(get(prLinkOpenDestinationStorageAtom)),
+  (_get, set, nextValue: PrLinkOpenDestination) => {
+    set(prLinkOpenDestinationStorageAtom, normalizePrLinkOpenDestination(nextValue));
+  }
+);
+
 export const languageAtom = atomWithStorage<SupportedLanguage>('lody-language', 'en');
 
 export const DEFAULT_CONVERSATION_FONT_SIZE = 14;
@@ -432,6 +455,24 @@ export const lodyAgentFeatureEnabledAtom = atom(
   (get) => get(developerModeEnabledAtom) && get(lodyAgentBetaEnabledAtom)
 );
 
+export const BOT_MODE_BETA_STORAGE_KEY = 'lody-bot-mode-beta-enabled';
+
+/**
+ * Developer-only opt-in for Bot mode (Bots, connectors, Bot Memory, `@Bot`
+ * mentions, and the floating Inbox island). Defaults to off and requires
+ * Developer mode + this switch together, matching every other hidden beta.
+ */
+export const botModeBetaEnabledAtom = atomWithStorage<boolean>(
+  BOT_MODE_BETA_STORAGE_KEY,
+  false,
+  undefined,
+  { getOnInit: true }
+);
+
+export const botModeFeatureEnabledAtom = atom(
+  (get) => get(developerModeEnabledAtom) && get(botModeBetaEnabledAtom)
+);
+
 /**
  * The Lody Agent Spotlight modal is strictly an opt-in Beta announcement.
  * Requiring both the feature gate and the explicit Beta opt-in guarantees that
@@ -450,7 +491,6 @@ export const lodyAgentSpotlightSeenAtom = atomWithStorage<boolean>(
   undefined,
   { getOnInit: true }
 );
-
 export const internalExtensionsBetaEnabledAtom = atomWithStorage<boolean>(
   'lody-internal-extensions-beta-enabled',
   false,

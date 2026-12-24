@@ -13,6 +13,7 @@ import {
   SidebarSectionReadItem,
   type MarkSectionRead,
 } from './sidebar-section-menu';
+import { SessionRowPinSectionSubmenu, type SidebarPinSectionMenu } from './pin-section-menu';
 import { themeDuration, themeEasing, themeRadius, themeSpace } from '../style/theme-scale.stylex';
 import {
   closestCenter,
@@ -653,6 +654,8 @@ export type SessionListRow = {
   /** Auto delivery stopped for this conversation's PR and needs the person. */
   deliveryStalled?: boolean;
   isPinned?: boolean;
+  snoozedUntil?: number;
+  settledAt?: number;
   isWorktree?: boolean;
   externalHistoryProvider?: LocalProjectHistoryProvider | null;
   owner?: SessionListRowOwner | null;
@@ -744,6 +747,8 @@ export type SessionListProps = {
   ) => void | Promise<void>;
   /** Toggle pin state for a session. Receives the next desired state (true = pin, false = unpin). */
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
+  /** Pin-section submenu entries for moving a session into a pin section. */
+  pinSectionMenu?: SidebarPinSectionMenu;
   /**
    * Copy a shareable URL for the session. The parent owns URL construction so the
    * sidebar component can stay agnostic about workspace slugs and origins.
@@ -938,7 +943,7 @@ export function buildGroups(
   chatsLabel: string = 'Chats',
   projectGroups: readonly SessionListProjectGroupState[] = []
 ): SessionRowGroup[] {
-  const sessionsByRepo = new Map<string, SessionListRow[]>();
+  const sessionsByRepoLower = new Map<string, SessionListRow[]>();
   const onlyChats: SessionListRow[] = [];
   const sessionsByProjectGroup = new Map<string, SessionListRow[]>();
   const removedProjectGroupNames = new Map<string, string>();
@@ -957,16 +962,14 @@ export function buildGroups(
       onlyChats.push(session);
       continue;
     }
-    const list = sessionsByRepo.get(repoFullName);
+    const lower = repoFullName.toLowerCase();
+    const list = sessionsByRepoLower.get(lower);
     if (list) list.push(session);
-    else sessionsByRepo.set(repoFullName, [session]);
+    else sessionsByRepoLower.set(lower, [session]);
   }
 
   const ordered: SessionRowGroup[] = [];
 
-  // Defined groups come first and stay listed while empty: the header is where
-  // a conversation in the group starts. A deleted group keeps its
-  // conversations under the name their snapshot recorded.
   for (const group of projectGroups) {
     removedProjectGroupNames.delete(group.projectId);
     ordered.push({
@@ -1007,23 +1010,31 @@ export function buildGroups(
     });
   }
 
-  const seen = new Set<string>();
+  const seenLower = new Set<string>();
   for (const repo of repos) {
     const repoName = repo.repoFullName.trim();
     if (!repoName) continue;
-    seen.add(repoName);
-    const repoSessions = sessionsByRepo.get(repoName);
+    const lower = repoName.toLowerCase();
+    if (seenLower.has(lower)) continue;
+    seenLower.add(lower);
+    const repoSessions = sessionsByRepoLower.get(lower);
     if (!repoSessions || repoSessions.length === 0) continue;
-    ordered.push(buildRepoGroup(repoName, repoSessions, repo.collapsed));
+    const sortedSessions = sortSessionRowsByLatestMessage(repoSessions);
+    const displayRepoName = normalizeRepoFullName(sortedSessions[0]?.repoFullName) || repoName;
+    ordered.push(buildRepoGroup(displayRepoName, repoSessions, repo.collapsed));
   }
 
-  const remainingRepos = [...sessionsByRepo.keys()]
-    .filter((repoFullName) => !seen.has(repoFullName))
-    .sort((a, b) => a.localeCompare(b));
-  for (const repoFullName of remainingRepos) {
-    const repoSessions = sessionsByRepo.get(repoFullName);
-    if (!repoSessions || repoSessions.length === 0) continue;
-    ordered.push(buildRepoGroup(repoFullName, repoSessions, false));
+  const remainingEntries = [...sessionsByRepoLower.entries()]
+    .filter(([lower]) => !seenLower.has(lower))
+    .map(([, repoSessions]) => {
+      const sortedSessions = sortSessionRowsByLatestMessage(repoSessions);
+      const displayRepoName = normalizeRepoFullName(sortedSessions[0]?.repoFullName) ?? '';
+      return { displayRepoName, repoSessions };
+    })
+    .filter((entry) => entry.displayRepoName.length > 0)
+    .sort((a, b) => a.displayRepoName.localeCompare(b.displayRepoName));
+  for (const { displayRepoName, repoSessions } of remainingEntries) {
+    ordered.push(buildRepoGroup(displayRepoName, repoSessions, false));
   }
 
   return ordered;
@@ -1141,6 +1152,7 @@ type SessionGroupSectionProps = {
     parentConversationId: string | null
   ) => void | Promise<void>;
   onTogglePinSession?: (sessionId: string, nextPinned: boolean) => void;
+  pinSectionMenu?: SidebarPinSectionMenu;
   onCopySessionUrl?: (sessionId: string) => void;
   onShareSessionWithTeam?: (sessionId: string) => void;
   onNew?: (repoFullName?: string) => void;
@@ -1195,6 +1207,7 @@ type SessionGroupRowProps = Pick<
   | 'onRenameSession'
   | 'onSetSessionParentConversation'
   | 'onTogglePinSession'
+  | 'pinSectionMenu'
   | 'onCopySessionUrl'
   | 'onShareSessionWithTeam'
   | 'onOpenPullRequest'
@@ -1288,6 +1301,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onOpenPullRequest,
@@ -1438,10 +1452,14 @@ const SessionGroupRow = memo(function SessionGroupRow({
       : baseOpenedByTreeSlot;
   const openedByOpener = openedByTreeSlot?.kind === 'opener' ? openedByTreeSlot : null;
   const canToggleOpenedSessions = openedByOpener !== null;
+  const canMoveToSection =
+    Boolean(pinSectionMenu) &&
+    (!readOnly || (session.snoozedUntil == null && session.settledAt == null));
   const hasStandardMenuActions = Boolean(
     canRename ||
     canSetParent ||
     onTogglePinSession ||
+    canMoveToSection ||
     canArchive ||
     canMarkUnread ||
     onCopySessionUrl ||
@@ -1556,7 +1574,10 @@ const SessionGroupRow = memo(function SessionGroupRow({
         }
       }}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        // A mouse drag belongs to the row: dragging a conversation into a
+        // composer mentions it. Mouse users read long titles by hovering or
+        // with the wheel; touch and pen have no row drag, so they slide it.
+        if (event.button !== 0 || event.pointerType === 'mouse') return;
         const rowElement = event.currentTarget;
         const clip = rowElement.querySelector<HTMLElement>('[data-sidebar-title-clip]');
         const title = rowElement.querySelector<HTMLElement>('[data-sidebar-session-title]');
@@ -1842,6 +1863,13 @@ const SessionGroupRow = memo(function SessionGroupRow({
             {session.isPinned ? contextMenuLabels.unpin : contextMenuLabels.pin}
           </ContextMenu.Item>
         ) : null}
+        {canMoveToSection && pinSectionMenu ? (
+          <SessionRowPinSectionSubmenu
+            itemId={session.sessionId}
+            menu={pinSectionMenu}
+            currentSectionId={session.isPinned ? pinSectionMenu.currentSectionId : undefined}
+          />
+        ) : null}
         {canMarkUnread ? (
           <ContextMenu.Item
             icon={MailOpen}
@@ -1885,7 +1913,12 @@ const SessionGroupRow = memo(function SessionGroupRow({
             }
           />
         ) : null}
-        {(openedByOpener || onTogglePinSession || canMarkUnread || canRename || canSetParent) &&
+        {(openedByOpener ||
+          onTogglePinSession ||
+          canMoveToSection ||
+          canMarkUnread ||
+          canRename ||
+          canSetParent) &&
         (onCopySessionUrl || session.branchName || shareMenuState) ? (
           <ContextMenu.Separator />
         ) : null}
@@ -1936,6 +1969,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         ) : null}
         {(openedByOpener ||
           onTogglePinSession ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -1979,6 +2013,7 @@ const SessionGroupRow = memo(function SessionGroupRow({
         <SessionWindowMenuItem sessionId={session.sessionId} />
         {(openedByOpener ||
           onTogglePinSession ||
+          canMoveToSection ||
           canMarkUnread ||
           canRename ||
           canSetParent ||
@@ -2313,6 +2348,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onNew,
@@ -2753,6 +2789,7 @@ const SessionGroupSection = memo(function SessionGroupSection({
                 onRenameSession={onRenameSession}
                 onSetSessionParentConversation={onSetSessionParentConversation}
                 onTogglePinSession={onTogglePinSession}
+                pinSectionMenu={pinSectionMenu}
                 onCopySessionUrl={onCopySessionUrl}
                 onShareSessionWithTeam={onShareSessionWithTeam}
                 onOpenPullRequest={onOpenPullRequest}
@@ -2985,6 +3022,7 @@ export const SessionList = memo(function SessionList({
   onRenameSession,
   onSetSessionParentConversation,
   onTogglePinSession,
+  pinSectionMenu,
   onCopySessionUrl,
   onShareSessionWithTeam,
   onNew,
@@ -3052,7 +3090,7 @@ export const SessionList = memo(function SessionList({
     for (const repo of repos) {
       const repoFullName = repo.repoFullName.trim();
       if (!repoFullName) continue;
-      map.set(repoFullName, { repoFullName, collapsed: repo.collapsed });
+      map.set(repoFullName.toLowerCase(), { repoFullName, collapsed: repo.collapsed });
     }
     return map;
   }, [repos]);
@@ -3133,8 +3171,10 @@ export const SessionList = memo(function SessionList({
 
     const nextRepoFullNames = arrayMove(repoIds, fromIndex, toIndex);
     const nextRepos: SessionListRepoState[] = nextRepoFullNames.map((repoFullName) => {
-      const existing = repoStateByFullName.get(repoFullName);
-      return existing ?? { repoFullName, collapsed: false };
+      const existing = repoStateByFullName.get(repoFullName.toLowerCase());
+      return existing
+        ? { repoFullName, collapsed: existing.collapsed }
+        : { repoFullName, collapsed: false };
     });
 
     onMoveRepo?.({ activeRepoFullName, overRepoFullName, fromIndex, toIndex, nextRepos });
@@ -3187,6 +3227,7 @@ export const SessionList = memo(function SessionList({
                     onRenameSession={onRenameSession}
                     onSetSessionParentConversation={onSetSessionParentConversation}
                     onTogglePinSession={onTogglePinSession}
+                    pinSectionMenu={pinSectionMenu}
                     onCopySessionUrl={onCopySessionUrl}
                     onShareSessionWithTeam={onShareSessionWithTeam}
                     onNew={onNew}
@@ -3235,6 +3276,7 @@ export const SessionList = memo(function SessionList({
                   onRenameSession={onRenameSession}
                   onSetSessionParentConversation={onSetSessionParentConversation}
                   onTogglePinSession={onTogglePinSession}
+                  pinSectionMenu={pinSectionMenu}
                   onCopySessionUrl={onCopySessionUrl}
                   onShareSessionWithTeam={onShareSessionWithTeam}
                   onNew={onNew}

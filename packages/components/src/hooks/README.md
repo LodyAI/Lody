@@ -43,19 +43,31 @@ omit workspace IDs and raw error names; detailed local diagnostics remain local.
 
 ## Electron state snapshots
 
-`use-electron-updater-state.ts` and `use-electron-cli-daemon.ts` subscribe before
-requesting their initial IPC snapshot. The snapshot seeds a subscription only
-until its first push: a late initial response cannot replace live update progress
-or daemon readiness. Cleanup retires that subscription's response and listener;
-a later mount starts its own initial read. The main process remains the state
-owner; renderer observation neither restarts a process nor retries an update.
+`use-electron-updater-state.ts` owns one ref-counted external room projected
+through `lib/external-snapshot.ts`'s `useExternalSnapshot`, so the sidebar
+banner, sidebar footer button, and About settings share a single IPC
+subscription, `isInstalling` state, single-flight `quitAndInstall`, and
+rejection-safe `checkForUpdates`. On `0 → 1` consumers it subscribes before
+requesting the initial snapshot; the snapshot seeds state only until the first
+live push, and `1 → 0` teardown bumps the room generation so late responses or
+settlements cannot mutate a later session. Once `quitAndInstall` resolves
+`{ ok: true }`, a subsequent `updater.state` push leaving `downloaded`,
+changing `downloadedVersion`, or reporting a new error clears `isInstalling`
+(covering asynchronous Sparkle errors and superseded checks).
+`use-electron-cli-daemon.ts` follows the same subscribe-before-seed ordering
+per mount. The main process remains the state owner; renderer observation
+neither restarts a process nor retries an update.
 
-## Explicit plaintext copies
+## Local plaintext copies
 
-`use-plaintext-copy.tsx` borrows the existing runtime admission and mode atom for
-transcript and PNG exports. Each encrypted export asks again before capture. Its
-one in-memory choice binds the account, routed workspace, runtime, genesis and
-selected source; guards recheck before output after asynchronous reads/capture.
+`use-plaintext-copy.ts` borrows the existing runtime admission and mode atom for
+transcript, PNG and workflow exports. They go to the clipboard or a file the user
+picks, no server receives them, and the content is already readable on screen, so
+they run without a confirmation in every workspace mode, like the per-message copy
+button and the image viewer. Only publication to a server asks
+([decision](../../../../.agents/notes/implemented/feature/2026-10-28-e2ee-share-plaintext-consent.md)).
+Each export binds the account, routed workspace, runtime, genesis and selected
+source; guards recheck before output after asynchronous reads/capture.
 The final output also re-enters the captured runtime's admission gate, preserving
 C1 even when retirement precedes publication of the replacement UI state.
 Export reads verify that the selected history is the view owned by the captured
@@ -66,9 +78,9 @@ Local exports reuse the retained E2EE account selector during uncertain offline
 authentication. Confirmed logout or a different live account still rejects the
 copy. This local identity never authorizes static publication or another cloud API.
 Cancellation or scope changes retire only that export, retain selection and never
-clear drafts. Ordinary/local exports retain their existing flow. PNG output uses
-the existing Blob, Electron or native byte-save path; native staging cleanup and
-OS cancellation stay with that adapter, with no new key or file-path bridge.
+clear drafts. PNG output uses the existing Blob, Electron or native byte-save path;
+native staging cleanup and OS cancellation stay with that adapter, with no new key
+or file-path bridge.
 Native PNG export stages an isolated cache file and distinguishes OS handoff from
 cancellation; it never falls back to a browser download
 ([native sharing decision](../../../../.agents/notes/implemented/bug-fix/2026-10-07-native-share-image-save.md)).

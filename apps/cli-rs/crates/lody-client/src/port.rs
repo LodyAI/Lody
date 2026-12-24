@@ -1,3 +1,4 @@
+use crate::desktop_workspace::{DesktopEventSink, DesktopWindow};
 use crate::doc_bridge::ExternalDocBridgePort;
 use crate::e2ee::ClientE2eeEngine;
 use async_trait::async_trait;
@@ -9,6 +10,7 @@ use lody_ports::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 /// Orthogonal network connectivity policy (`R02`).
@@ -255,6 +257,11 @@ pub enum ClientEventKind {
 /// Primary L2 client port consumed by desktop (`lody-app-server`) and mobile (`lody-mobile-uniffi`) shells.
 #[async_trait]
 pub trait LodyClientPort: Send + Sync {
+    /// Opens one desktop window's workspace surface, or `None` on hosts without it.
+    fn open_desktop_window(&self, _sink: DesktopEventSink) -> Option<Arc<DesktopWindow>> {
+        None
+    }
+
     /// Initializes storage, control-plane bridge, and background sync loops.
     async fn start(&self, config: ClientStartConfig) -> PortResult<()>;
 

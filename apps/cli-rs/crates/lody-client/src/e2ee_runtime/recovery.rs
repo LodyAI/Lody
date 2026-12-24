@@ -2936,14 +2936,8 @@ async fn seal_and_install_custody_and_unlock(
         id != ws
             || !matches!(slot, WorkspaceE2eeSlot::Encrypted(slot) if slot.revoked_reason.is_some())
     });
-    // The active keyring: a desktop host has no mobile keyring to answer the unlock.
-    let rt = super::lifecycle::resolve_runtime_for_command_with_keyring(
-        engine,
-        ws,
-        Some(scope.group_id),
-        true,
-    )
-    .await?;
+    let rt =
+        super::lifecycle::resolve_runtime_for_command(engine, ws, Some(scope.group_id)).await?;
     Box::pin(rt.unlock())
         .await
         .map_err(|e| engine.handle_runtime_err(ws, e))?;

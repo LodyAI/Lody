@@ -14,6 +14,7 @@ hex.workspace = true
 lody-ports.workspace = true
 lody-telemetry.workspace = true
 loro.workspace = true
+ed25519-dalek.workspace = true
 loro-json-patch.workspace = true
 loro-repo-engine.workspace = true
 loro-repo-types.workspace = true
@@ -23,6 +24,7 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 url.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 rusqlite.workspace = true

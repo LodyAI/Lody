@@ -36,6 +36,9 @@ export const TODAY_MOBILE = {
   chromeIconInset: 26,
 } as const;
 
+/** Numeric fold overhang in px (matches `todayOutline.foldOverhang`). */
+export const TODAY_FOLD_OVERHANG_PX = 17;
+
 /** Today outline geometry shared by the rows and the surface around them. */
 export const todayOutline = stylex.defineConsts({
   /**

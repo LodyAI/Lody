@@ -41,6 +41,7 @@ pub struct DaemonE2eeBusinessRpcExecutor {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    acp_interactions: Arc<crate::e2ee_acp_interaction::E2eeAcpInteractionStore>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
 }
@@ -50,6 +51,10 @@ struct DispatchContext {
     code_collab: Option<Arc<dyn CodeCollabRpcPort>>,
     local_project_control: Option<Arc<dyn E2eeLocalProjectControlPort>>,
     agent_config_exchanges: Arc<ext::AgentConfigExchangeStore>,
+    acp_interactions: Arc<crate::e2ee_acp_interaction::E2eeAcpInteractionStore>,
+    envelope_request_id: Option<String>,
+    requester_transport_key_hex: Option<String>,
+    workflow_grant_signature: Option<String>,
     trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
     machine_id: MachineId,
     data_dir: Option<PathBuf>,
@@ -68,6 +73,9 @@ impl DaemonE2eeBusinessRpcExecutor {
             code_collab,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
             machine_id,
             data_dir,
         }
@@ -107,6 +115,9 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
             CodeCollabAccess::Member,
             None,
             None,
+            None,
+            None,
+            None,
             workspace_id,
             method,
             params,
@@ -138,8 +149,11 @@ impl E2eeBusinessRpcExecutor for DaemonE2eeBusinessRpcExecutor {
         self.execute_inner(
             &authorized.principal,
             access,
+            Some(&authorized.request_id),
+            Some(&authorized.requester_transport_key_hex),
+            authorized.workflow_grant_signature.as_deref(),
             authorized.plugin_scope_grant.clone(),
-            authorized.trust_port().cloned(),
+            Some(Arc::clone(authorized.trust_port())),
             workspace_id,
             method,
             params,
@@ -154,6 +168,9 @@ impl DaemonE2eeBusinessRpcExecutor {
         &self,
         principal: &VerifiedPrincipal,
         access: CodeCollabAccess,
+        envelope_request_id: Option<&str>,
+        requester_transport_key_hex: Option<&str>,
+        workflow_grant_signature: Option<&str>,
         plugin_scope_grant: Option<Value>,
         trust: Option<Arc<dyn E2eeWorkspaceTrustPort>>,
         workspace_id: &WorkspaceId,
@@ -164,6 +181,10 @@ impl DaemonE2eeBusinessRpcExecutor {
         let code_collab = self.code_collab.as_ref().map(Arc::clone);
         let local_project_control = self.local_project_control.as_ref().map(Arc::clone);
         let agent_config_exchanges = Arc::clone(&self.agent_config_exchanges);
+        let acp_interactions = Arc::clone(&self.acp_interactions);
+        let envelope_request_id = envelope_request_id.map(str::to_string);
+        let requester_transport_key_hex = requester_transport_key_hex.map(str::to_string);
+        let workflow_grant_signature = workflow_grant_signature.map(str::to_string);
         let machine_id = self.machine_id.clone();
         let data_dir = self.data_dir.clone();
         let principal = principal.clone();
@@ -177,6 +198,10 @@ impl DaemonE2eeBusinessRpcExecutor {
                     code_collab,
                     local_project_control,
                     agent_config_exchanges,
+                    acp_interactions,
+                    envelope_request_id,
+                    requester_transport_key_hex,
+                    workflow_grant_signature,
                     trust,
                     machine_id,
                     data_dir,
@@ -295,6 +320,16 @@ fn dispatch(
             params.clone(),
             lody_app::DevicePreviewCallerPath::EncryptedRemote,
         ),
+        "machine/automation-control" | "session/automation-control" => Err(PortError::new(
+            PortErrorKind::CapabilityUnavailable,
+            "e2ee_feature_unavailable",
+        )),
+        "android-emulator/control" => context.service.android_emulator_control(
+            principal,
+            workspace_id,
+            params.clone(),
+            lody_app::DevicePreviewCallerPath::EncryptedRemote,
+        ),
         "project/probe-local-member" => {
             let local_project_id = params
                 .get("localProjectId")
@@ -391,9 +426,55 @@ fn dispatch(
             &context.machine_id,
             params,
         ),
+        "machine/provider-rate-limits-refresh" => {
+            let config_id = params
+                .get("configId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid_input("missing params.configId"))?;
+            let success =
+                context
+                    .service
+                    .refresh_provider_rate_limits(principal, workspace_id, config_id)?;
+            Ok(json!({
+                "type": "machine/provider-rate-limits-refresh_response",
+                "machineId": context.machine_id.0,
+                "configId": config_id,
+                "success": success,
+            }))
+        }
+        "machine/acp-interaction" => {
+            let (Some(envelope_request_id), Some(requester_transport_key_hex)) = (
+                context.envelope_request_id.as_deref(),
+                context.requester_transport_key_hex.as_deref(),
+            ) else {
+                return Err(PortError::new(
+                    PortErrorKind::Forbidden,
+                    "e2ee_acp_invalid_context",
+                ));
+            };
+            context.acp_interactions.handle(
+                &context.service,
+                principal,
+                workspace_id,
+                &context.machine_id,
+                envelope_request_id,
+                requester_transport_key_hex,
+                params,
+            )
+        }
         "machine/git-host-control" => {
             if matches!(access, CodeCollabAccess::Member)
-                && params.get("action").and_then(Value::as_str) == Some("list-github-prs")
+                && matches!(
+                    params.get("action").and_then(Value::as_str),
+                    Some(
+                        "list-github-prs"
+                            | "github-pr-get-details"
+                            | "github-pr-get-changes"
+                            | "github-pr-get-file-content"
+                    )
+                )
             {
                 return Ok(json!({
                     "type": "machine/git-host-control",
@@ -430,6 +511,16 @@ fn dispatch(
                 access,
                 CodeCollabAccess::Owner | CodeCollabAccess::Save { .. }
             );
+            let mut workflow_ctx = lody_app::EncryptedPluginWorkflowContext::default();
+            if is_owner
+                && matches!(method, "plugin/catalog" | "plugin/control")
+                && let Some(trust) = context.trust.as_deref()
+                && let Ok(Some(local_dev_id)) = trust.local_machine_device_id(workspace_id)
+                && let Ok(Some(transport_key)) =
+                    trust.resolve_device_transport_key_hex(workspace_id, &local_dev_id)
+            {
+                workflow_ctx.target_device = Some(transport_key);
+            }
             if method == "plugin/control" {
                 let has_owner_session = params.get("ownerSessionId").is_some_and(|v| !v.is_null());
                 if !is_owner || has_owner_session {
@@ -439,10 +530,58 @@ fn dispatch(
                     ));
                 }
                 if params.get("action").and_then(Value::as_str) == Some("manage-workflow-grant") {
-                    return Err(PortError::new(
-                        PortErrorKind::Forbidden,
-                        "Signed owner grant required",
-                    ));
+                    let Some(trust) = context.trust.as_deref() else {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Signed owner grant required",
+                        ));
+                    };
+                    let Some(sig) = context.workflow_grant_signature.as_deref() else {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Signed owner grant required",
+                        ));
+                    };
+                    let verified =
+                        crate::e2ee_workflow_grant::open_and_verify_declared_workflow_grant(
+                            trust,
+                            workspace_id,
+                            &context.machine_id.0,
+                            sig,
+                        )?;
+                    if params.get("grant") != Some(&verified.grant) {
+                        return Err(PortError::new(
+                            PortErrorKind::Forbidden,
+                            "Workflow approval forbidden",
+                        ));
+                    }
+                    if verified.grant.get("action").and_then(Value::as_str) == Some("grant")
+                        && let Some(project_ids) = verified
+                            .grant
+                            .get("allowed_project_ids")
+                            .and_then(Value::as_array)
+                    {
+                        let existing: std::collections::BTreeSet<String> = match context
+                            .service
+                            .query(principal, AppQuery::ListProjects {})?
+                        {
+                            AppResponse::ProjectsListed { projects } => {
+                                projects.into_iter().map(|p| p.project_id.0).collect()
+                            }
+                            _ => std::collections::BTreeSet::new(),
+                        };
+                        let all_exist = project_ids
+                            .iter()
+                            .all(|id| id.as_str().is_some_and(|s| existing.contains(s)));
+                        if !all_exist {
+                            return Err(PortError::new(
+                                PortErrorKind::Forbidden,
+                                "Workflow approval forbidden",
+                            ));
+                        }
+                    }
+                    workflow_ctx.target_device = Some(verified.target_device);
+                    workflow_ctx.grant_signature = Some(sig.to_string());
                 }
             } else if params.get("scope").and_then(Value::as_str) == Some("machine") && !is_owner {
                 return Err(PortError::new(
@@ -455,6 +594,7 @@ fn dispatch(
                 workspace_id,
                 is_owner,
                 plugin_scope_grant,
+                Some(&workflow_ctx),
                 method,
                 params,
             )
@@ -468,12 +608,41 @@ fn dispatch(
         | "code-collab/open-current-diff"
         | "code-collab/open-all-changes-diff"
         | "code-collab/open-turn-diff" => {
+            if method == "file/preview"
+                && params.get("resolveMarkdownLink").and_then(Value::as_bool) == Some(true)
+            {
+                let path = params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                return Ok(crate::code_collab_rpc::encrypted_markdown_link_error(path));
+            }
             let sid = session_id(
                 params
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or_default(),
             )?;
+            let rewritten_params = if method == "file/download-chunk"
+                && let Some(raw_attachment) = params.get("attachment").filter(|v| !v.is_null())
+            {
+                let Some(attachment) =
+                    crate::code_collab_rpc::parse_local_attachment(raw_attachment)
+                else {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                };
+                if attachment.machine_id != context.machine_id.0 {
+                    return Ok(json!({ "status": "error", "code": "invalid_path" }));
+                }
+                let mut cloned = params.clone();
+                if let Some(obj) = cloned.as_object_mut() {
+                    obj.remove("attachment");
+                    obj.insert("path".to_string(), Value::String(attachment.path));
+                }
+                Some(cloned)
+            } else {
+                None
+            };
             let scoped_caller =
                 scoped_code_collab_principal(principal, workspace_id, &context.machine_id, &sid)?;
             context.service.code_collab_extended_rpc(
@@ -481,7 +650,7 @@ fn dispatch(
                 workspace_id,
                 None,
                 method,
-                params,
+                rewritten_params.as_ref().unwrap_or(params),
             )
         }
         method if method.starts_with("code-collab/") => {
@@ -699,6 +868,8 @@ struct SessionDispatchTurnParams {
     timestamp: String,
     input_config: Value,
     #[serde(default)]
+    input_origin: Option<String>,
+    #[serde(default)]
     #[allow(dead_code)]
     e2ee_intent: Option<Value>,
 }
@@ -762,7 +933,7 @@ fn build_pending_user_turn(
     })
 }
 
-fn session_dispatch_turn(
+pub(crate) fn session_dispatch_turn(
     service: &dyn ApplicationService,
     principal: &VerifiedPrincipal,
     workspace_id: &WorkspaceId,
@@ -773,8 +944,21 @@ fn session_dispatch_turn(
     let user_turn_id = require_non_empty(params.user_turn_id, "userTurnId")?;
     require_non_empty(params.user_id, "userId")?;
     require_non_empty(params.timestamp, "timestamp")?;
+    if let Some(origin) = params.input_origin.as_deref()
+        && !matches!(origin, "human" | "agent")
+    {
+        return Err(invalid_input(
+            "params.inputOrigin must be 'human' or 'agent'",
+        ));
+    }
     let turn = build_pending_user_turn(principal, &user_turn_id, &params.input_config)?;
-    let disposition = service.dispatch_session_turn(principal, workspace_id, &session_id, turn)?;
+    let disposition = service.dispatch_session_turn_with_origin(
+        principal,
+        workspace_id,
+        &session_id,
+        turn,
+        params.input_origin.as_deref(),
+    )?;
     let accepted = matches!(
         disposition.as_str(),
         "accepted" | "duplicate" | "already-terminal"
@@ -1616,6 +1800,12 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
+            workflow_grant_signature: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
@@ -1684,6 +1874,12 @@ mod tests {
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
+            workflow_grant_signature: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,
@@ -1732,12 +1928,70 @@ mod tests {
     }
 
     #[test]
+    fn encrypted_automation_control_is_refused_with_e2ee_feature_unavailable() {
+        let principal = VerifiedPrincipal::EncryptedMember {
+            profile_id: ProfileId::local_default(),
+            account_id: UserId("u_1".to_string()),
+            execution_user_id: UserId("u_1".to_string()),
+            device_pubkey_hex: "ab".repeat(32),
+        };
+        let ws = WorkspaceId("ws_1".to_string());
+        let ctx = DispatchContext {
+            service: Arc::new(MemoryOnlyService),
+            code_collab: None,
+            local_project_control: None,
+            agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            trust: None,
+            machine_id: MachineId("m_1".to_string()),
+            data_dir: None,
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
+            workflow_grant_signature: None,
+        };
+        for method in ["machine/automation-control", "session/automation-control"] {
+            let err = dispatch(
+                DispatchContext {
+                    service: Arc::clone(&ctx.service),
+                    code_collab: None,
+                    local_project_control: None,
+                    agent_config_exchanges: Arc::clone(&ctx.agent_config_exchanges),
+                    acp_interactions: Arc::clone(&ctx.acp_interactions),
+                    trust: None,
+                    machine_id: ctx.machine_id.clone(),
+                    data_dir: None,
+                    envelope_request_id: None,
+                    requester_transport_key_hex: None,
+                    workflow_grant_signature: None,
+                },
+                &principal,
+                CodeCollabAccess::Owner,
+                None,
+                &ws,
+                method,
+                &json!({}),
+            )
+            .expect_err("encrypted automation control must be refused");
+            assert_eq!(err.kind, PortErrorKind::CapabilityUnavailable);
+            assert_eq!(err.message(), "e2ee_feature_unavailable");
+        }
+    }
+
+    #[test]
     fn encrypted_plugin_control_requires_owner_and_refuses_workflow_grant() {
         let ctx = || DispatchContext {
             service: Arc::new(PiOnlyService),
             code_collab: None,
             local_project_control: None,
             agent_config_exchanges: Arc::new(ext::AgentConfigExchangeStore::default()),
+            acp_interactions: Arc::new(
+                crate::e2ee_acp_interaction::E2eeAcpInteractionStore::default(),
+            ),
+            envelope_request_id: None,
+            requester_transport_key_hex: None,
+            workflow_grant_signature: None,
             trust: None,
             machine_id: MachineId("m_1".to_string()),
             data_dir: None,

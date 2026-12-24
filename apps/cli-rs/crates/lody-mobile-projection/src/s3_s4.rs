@@ -15,8 +15,6 @@ use crate::session_items::{MessageReference, split_message_quotes, trimmed_non_e
 
 /// Free-plan workspace session cap (`FREE_SESSION_LIMIT_PER_WORKSPACE`).
 pub const FREE_SESSION_LIMIT_PER_WORKSPACE: usize = 200;
-/// Free-plan per-session user turn cap (`FREE_SESSION_TURN_LIMIT`).
-pub const FREE_SESSION_TURN_LIMIT: usize = 30;
 const MAX_MESSAGE_BYTES_CHARS: usize = 32_000;
 const MAX_TOTAL_ATTACHMENTS: usize = 16;
 const MAX_IMAGE_ATTACHMENTS: usize = 8;
@@ -114,7 +112,6 @@ pub struct BillingEntitlement {
 pub enum QuotaReason {
     WorkspacePaymentRequired,
     FreeSessionLimitReached,
-    FreeSessionTurnLimitReached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,7 +342,6 @@ pub struct CreateTabParams {
 pub enum CreateSessionRejectReason {
     WorkspacePaymentRequired,
     FreeSessionLimitReached,
-    FreeSessionTurnLimitReached,
     MetadataNotReady,
     MachineNotReady,
     ConnectionSwitched,
@@ -451,10 +447,6 @@ pub struct RespondPermissionParams {
     pub cancelled: Option<bool>,
     #[serde(default)]
     pub outcome: Option<Value>,
-    #[serde(default)]
-    pub writer_seed_b64: Option<String>,
-    #[serde(default)]
-    pub owner_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -930,15 +922,10 @@ pub fn check_session_quota_reason(
 
 pub fn check_turn_quota_reason(
     entitlement: Option<&BillingEntitlement>,
-    current_turn_count: Option<usize>,
+    _current_turn_count: Option<usize>,
 ) -> Option<QuotaReason> {
     if entitlement.is_some_and(|e| e.checkout_pending) {
         return Some(QuotaReason::WorkspacePaymentRequired);
-    }
-    let tier = entitlement.map(|e| e.effective_plan_tier.as_str());
-    let count = current_turn_count?;
-    if tier == Some("free") && count >= FREE_SESSION_TURN_LIMIT {
-        return Some(QuotaReason::FreeSessionTurnLimitReached);
     }
     None
 }
@@ -1963,10 +1950,8 @@ mod tests {
             checkout_pending: false,
         };
         assert_eq!(check_turn_quota_reason(Some(&free), Some(29)), None);
-        assert_eq!(
-            check_turn_quota_reason(Some(&free), Some(30)),
-            Some(QuotaReason::FreeSessionTurnLimitReached)
-        );
+        assert_eq!(check_turn_quota_reason(Some(&free), Some(30)), None);
+        assert_eq!(check_turn_quota_reason(Some(&free), Some(31)), None);
         assert_eq!(
             check_session_quota_reason(Some(&free), Some(200)),
             Some(QuotaReason::FreeSessionLimitReached)

@@ -27,10 +27,10 @@ flowchart LR
   end
 
   subgraph Bridge["Electron utilityProcess: app-server-bridge"]
-    Mux["Per-Window MessagePortMain Registry + Access-Epoch Fence"]
+    Mux["Per-Window Connection Registry + Access-Epoch Fence"]
     AuthZ["UiClient Method / Workspace Authorization & Schema Validator"]
-    Flow["Bidirectional Byte-Credit Backpressure Controller"]
-    Conn["UDS (0600) / Windows Named Pipe Client"]
+    Flow["Per-Window Bidirectional Byte-Credit Backpressure Controller"]
+    Conn["Per-Window UDS (0600) / Windows Named Pipe Connections"]
   end
 
   subgraph UI["Sandboxed Electron Renderer (sandbox: true, contextIsolation: true)"]
@@ -57,7 +57,7 @@ flowchart LR
 | Process | Owns | Never Touches |
 | :--- | :--- | :--- |
 | **Electron Main** | Spawning/handoff/shutdown of `lody-app-server` and `app-server-bridge`; `DesktopHost` control (`daemon/start`, `daemon/stop`, `host/auth-token`); one-time `senderFrame` validation and `MessageChannelMain` creation; pushing account-change and access-loss invalidations to `app-server-bridge`. | High-frequency workspace/session/Roost/Today data frames, CRDT snapshots, binary serialization, or per-chunk stream routing. |
-| **`app-server-bridge` (`utilityProcess`)** | Persistent UDS/Named Pipe connection(s) to `lody-app-server`; per-window `MessagePortMain` registry; schema validation of untrusted Renderer frames; `authorizeUiClientRpc` and `(accountEpoch, workspaceEpoch)` fencing; bidirectional byte-credit backpressure. | OS window management, Electron `safeStorage`/cookies directly, or trusting Renderer-supplied workspace/account claims without Main-pushed scope bindings. |
+| **`app-server-bridge` (`utilityProcess`)** | One UDS/Named Pipe connection, handshake, credit state, request table, and subscription state per window to `lody-app-server`; per-window `MessagePortMain` registry; schema validation of untrusted Renderer frames; `authorizeUiClientRpc` and `(accountEpoch, workspaceEpoch)` fencing; per-window bidirectional byte-credit backpressure. | OS window management, Electron `safeStorage`/cookies directly, or trusting Renderer-supplied workspace/account claims without Main-pushed scope bindings. |
 | **Renderer + Preload** | UI rendering; lightweight local `LoroDoc` instances for rich editors (`Today`, `Schedule`, `PreviewComment`, `Prompt Shortcuts`) via `ExternalDocBridgePort`; opaque `MessagePort` handle. | Socket paths, `app-server.json`, bearer tokens, raw `ipcRenderer`, or arbitrary filesystem/socket APIs. |
 
 ---
@@ -83,7 +83,7 @@ Before calling `utilityProcess.fork()`:
 ### 3.3 Two-Stage Readiness Barrier
 Mirror VS Code `SharedProcess` (`sharedProcess.ts`):
 1. **Stage 1 (`ipcReady`)**: Main awaits `child.once('message', msg => msg.type === 'bridge:ipc-ready')` before delivering auth/endpoint config and brokering ports.
-2. **Stage 2 (`initDone`)**: `app-server-bridge` connects and completes the handshake with `lody-app-server`, then sends `bridge:ready`. Pending window port acquisitions queue cleanly behind this barrier with a bounded timeout.
+2. **Stage 2 (`initDone`)**: `app-server-bridge` validates and stores the endpoint, reusable UI token, and initial access epochs from `bridge:configure`, then sends `bridge:ready`. Pending window port acquisitions queue cleanly behind this barrier with a bounded timeout. Each attached window then opens its own UDS/Named Pipe connection to `lody-app-server`, completes its `initialize`/`initialized` handshake, and receives `ready` on its `MessagePort`.
 
 ### 3.4 Crash / OOM Detection & Sliding-Window Circuit Breaker
 Never rely solely on `child.on('exit', code)` — Electron only passes an integer exit code with no crash/OOM reason.
@@ -95,7 +95,7 @@ Never rely solely on `child.on('exit', code)` — Electron only passes an intege
    - On the 3rd crash within 5 minutes — or on fatal errors (`launch-failed`, `integrity-failure`, protocol version mismatch, `ENOSPC`, `EMFILE`) — stop auto-restarting and report through `onRecoveryRequired`. `application.ts` supplies no handler today, so the event is only logged and open windows show no banner.
 
 ### 3.5 Graceful Shutdown, Zombie Guard & Orphan Prevention
-1. **Graceful shutdown**: On app quit (`desktop-shutdown.ts`), send `{ type: 'bridge:shutdown' }` over `parentPort` so `app-server-bridge` closes all `MessagePortMain` handles and flushes/closes its UDS/Named Pipe connection cleanly.
+1. **Graceful shutdown**: On app quit (`desktop-shutdown.ts`), send `{ type: 'bridge:shutdown' }` over `parentPort` so `app-server-bridge` closes all `MessagePortMain` handles and flushes/closes each window's UDS/Named Pipe connection cleanly.
 2. **Bounded force-kill (`waitForExit`)**: Race `exit` against a `6000 ms` deadline (well inside Electron Main's 15s quit budget); if still alive, call `child.kill()`.
 3. **Post-exit zombie safeguard (`microsoft/vscode#194477`, 2023-09-29)**: Electron can emit `'exit'` while the OS process remains wedged at 100% CPU. Schedule a `1000 ms` probe via `process.kill(pid, 0)`; if it does not throw `ESRCH`, send `process.kill(pid)`.
 4. **Child-side parent-PID watchdog (`bootstrap-fork.ts`)**: Inside `app-server-bridge`, run a 5-second interval checking `process.kill(parentPid, 0)` and calling `process.exit(0)` if Electron Main died via `SIGKILL`/segfault.
@@ -137,7 +137,7 @@ sequenceDiagram
 5. **Attach listeners before `port.start()` (`electron/electron#38121`, 2023-04-25)**: `MessagePortMain` buffers incoming messages silently until `port.start()` is called. Attach `'message'` and `'close'` first, route incoming messages through a `BufferedEmitter` (microtask-ordered drain) if downstream consumers attach asynchronously, and **drop empty frames (`data.byteLength === 0`)** emitted during port teardown (`common/ipc.mp.ts`).
 6. **Teardown on BOTH reload and close (`microsoft/vscode#291346`, 2026-01-28)**:
    - Main hooks `webContents.on('did-navigate', ...)`, `webContents.on('render-process-gone', ...)`, and `webContents.on('destroyed', ...)` to notify `app-server-bridge` to `.close()` the old window port immediately.
-   - Inside `app-server-bridge`, `port2.on('close', ...)` cancels all in-flight RPCs for that window, unsubscribes all `lody-app-server` event and document subscriptions owned by that port, and clears all pending send/credit queues.
+   - Inside `app-server-bridge`, `port2.on('close', ...)` cancels all in-flight RPCs for that window, sends cleanup `doc-bridge/close` and `client/unsubscribe-events` plus a wire `close` frame, closes only that window's UDS/Named Pipe connection so `lody-app-server` frees its subscriptions and `DesktopWindow`, and clears that window's send/credit queues without affecting other windows.
    - Inside Renderer, teardown rejects every pending RPC promise with a cancellation error and sets `port.onmessage = null; port.close()`.
 
 ---
@@ -157,14 +157,14 @@ sequenceDiagram
 - **Parameters**: `WINDOW_BYTES = 1 MiB` per direction per window port; `REPLENISH_THRESHOLD = 256 KiB`; single frame/chunk ceiling `64 KiB` (larger binary payloads are sliced before crossing the port so Renderer structured-clone never blocks a 16 ms animation frame).
 - **Inbound (`lody-app-server` → `net.Socket` → `app-server-bridge` → `MessagePortMain` → Renderer)**:
   1. `app-server-bridge` tracks each window's outbound credit (init `1 MiB`); each forwarded message spends its byte cost.
-  2. When credit runs out, messages wait in a bounded per-window queue (`4 MiB` / `1024` messages). The shared socket is not paused, so one slow window cannot stall the others. On overflow the bridge drops that window's subscriptions and pending RPCs and sends it a `resubscribe_required` error.
+  2. When credit runs out, messages wait in a bounded per-window queue (`4 MiB` / `1024` messages). Each window owns its own socket and queue, so one slow window cannot stall the others. On overflow the bridge drops that window's subscriptions and pending RPCs and sends it a `resubscribe_required` error.
   3. When Renderer finishes processing `>= 256 KiB`, it posts `{ type: 'credit', bytes }` back; `app-server-bridge` replenishes the credit and drains the queue.
 - **Outbound (Renderer → `MessagePortMain` → `app-server-bridge` → `net.Socket` → `lody-app-server`)**:
   1. Renderer tracks `sendCredit` (init `1 MiB`) and pauses local producers when `<= 0`.
   2. On receiving a frame from `port2`, `app-server-bridge` calls `const ok = socket.write(buf)` and accumulates `ungrantedBytes += buf.byteLength`.
   3. If `ok === true` and `ungrantedBytes >= 256 KiB`, immediately reply `{ type: 'credit', bytes: ungrantedBytes }`.
-  4. If `ok === false` (`socket.writableNeedDrain === true`), withhold credit and register a **single guarded `socket.once('drain', ...)`** listener (`waitingForDrain = true`) to flush credit only once the socket drains.
-- **Teardown guarantee**: On `socket` `close`/`error` or `port2` `close`, immediately abort both credit state machines so neither peer hangs waiting for credits.
+  4. If `ok === false` (`socket.writableNeedDrain === true`), withhold credit and register a **single guarded `socket.once('drain', ...)`** listener (`waitingForDrain = true`) on that window's socket to flush credit only once its socket drains.
+- **Teardown guarantee**: On a window's `socket` `close`/`error` or `port2` `close`, immediately abort that window's credit state machines and pending RPCs without dropping other windows; a server shutdown (`close` wire frame) still reports to every window, and reconnecting works per window.
 
 ---
 
@@ -210,7 +210,21 @@ Applies to `lody-app-server` (Rust server) and `app-server-bridge` (Node client)
 
 ---
 
-## 8. Primary References
+## 8. Workspace Data for the Renderer (`desktopWorkspace`)
+
+Status: being built behind the Nightly/Canary Rust engine switch. Until the switch takes over the UI data path, the renderer still uses its JS repository.
+
+The renderer keeps the `nativeWorkspaceMeta.*` contract (`packages/shared/src/native-workspace-meta-ipc.ts`). `app-server-doc-bridge.ts` sends each method over the bridge as `client/execute` with `Extended { namespace: "desktopWorkspace", action }`; Rust serves it in `crates/lody-client/src/desktop_workspace/`. Bytes travel as `{ "$bytes": "<base64>" }`. Loro replica documents such as Today keep using `doc-bridge/*`.
+
+- **One connection per window.** Each connection owns one `DesktopWindow`. Its pushes (`desktop-workspace/event`) go only to that connection, and closing the connection ends its observations. The shared engine stays open.
+- **One store and one sync.** The daemon and the UI share one `LoroEngineHub`. `LodyClientRuntime::attach_workspace` is the only place that configures a workspace remote on the desktop. The daemon watches the engine for changes that must wake an Agent; it does not run a second room transport, which would upload downloaded content again.
+- **Access is decided in Rust.** `desktop_workspace/access.rs` answers from control-plane facts or the verified ledger. Results that span Sessions (the catalog, search, pushes) are filtered there. The workspace id in a payload is routing input, not authority. Missing facts deny.
+- **Two encrypted writers.** The personal device and the machine each seal with their own signer, so encrypted workspaces work while the local Agent is off.
+- **Paths come from the engine.** A workspace database may live outside `<data_dir>/loro/namespaces/`, and several local workspaces may exist next to cloud ones.
+
+---
+
+## 9. Primary References
 
 - Microsoft VS Code (`main`):
   - `src/vs/platform/utilityProcess/electron-main/utilityProcess.ts` & `utilityProcessWorkerMainService.ts`

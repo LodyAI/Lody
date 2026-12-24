@@ -1,5 +1,10 @@
 import { isToolTitleTruncatedForHistory, type MessageContent } from '@lody/shared';
-import { normalizeWorktreePath } from '@/lib/worktree-path';
+import {
+  formatToolCommand,
+  stripCommandBackticks,
+  stripInlineMarkdownBackticks,
+} from '@/components/ai-gui/tool-call-command';
+import { normalizeWorktreePath, normalizeWorktreePathsInText } from '@/lib/worktree-path';
 
 type ToolCallContent = Extract<MessageContent, { type: 'tool_call' }>;
 export type PermissionRequest = NonNullable<ToolCallContent['permissionRequest']>;
@@ -100,10 +105,7 @@ export const resolvePermissionSubject = (toolCall: ToolCallContent): PermissionS
 
   const commandBlock = toolCall.content?.find((block) => block.type === 'terminal_command');
   if (commandBlock && commandBlock.type === 'terminal_command') {
-    const command = [commandBlock.command, ...(commandBlock.args ?? [])]
-      .map((part) => normalizeWorktreePath(String(part ?? '')))
-      .filter(Boolean)
-      .join(' ');
+    const command = formatToolCommand(commandBlock);
     if (command) {
       return {
         type: 'command',
@@ -126,11 +128,11 @@ export const resolvePermissionSubject = (toolCall: ToolCallContent): PermissionS
     return questionKind === 'command'
       ? {
           type: 'command',
-          command: normalizeWorktreePath(title),
+          command: stripCommandBackticks(normalizeWorktreePathsInText(title)),
           cwd: null,
           truncated: isToolTitleTruncatedForHistory(toolCall.title ?? ''),
         }
-      : { type: 'text', text: normalizeWorktreePath(title) };
+      : { type: 'text', text: stripInlineMarkdownBackticks(normalizeWorktreePathsInText(title)) };
   }
   return null;
 };

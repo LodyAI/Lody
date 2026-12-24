@@ -373,6 +373,12 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
     } else {
         None
     };
+    let cached_login_shell_env = req
+        .login_shell_env
+        .is_none()
+        .then(crate::login_shell_env::get_cached_login_shell_env)
+        .flatten();
+    let effective_login_shell_env = req.login_shell_env.or(cached_login_shell_env.as_ref());
     let mut env = env_pipeline::apply_env_pipeline(&env_pipeline::EnvPipelineInput {
         cli_type: &req.config.cli_type,
         agent_type: &req.config.agent_type,
@@ -381,7 +387,7 @@ pub fn resolve(req: &LaunchRequest<'_>) -> Result<ResolvedLaunch, AcpFailure> {
         data_dir: &data_dir,
         host_env: req.base_env,
         user_explicit_env: &req.config.env,
-        login_shell_env: req.login_shell_env,
+        login_shell_env: effective_login_shell_env,
         launch_env: &launch_env,
         gh_shim_session_bin_root: req.gh_shim_session_bin_root,
         dsh_node_resolver: req.dsh_node_resolver,
@@ -1210,6 +1216,7 @@ mod tests {
                         AcpFailure::ProcessSpawn {
                             command: "npx".to_string(),
                             detail: "EAI_AGAIN registry unavailable".to_string(),
+                            os_errno: None,
                         },
                         "npm ERR! network EAI_AGAIN".to_string(),
                     ))

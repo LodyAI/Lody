@@ -579,6 +579,20 @@ server.serve_forever()
             let repo_path = "group/sub/app";
             let clock = Arc::new(VirtualClock::new(1_700_000_000_000));
 
+            // Git runs with only this base environment: a `git` wrapper on `PATH` or inherited
+            // `GIT_*` settings (an agent session has both) change how a rejected token is reported.
+            let path_env = "/usr/local/bin:/usr/bin:/bin";
+            let home = tmp.path().join("home");
+            let checkout_env = |entries: &[(String, String)]| {
+                lody_env::gitlab_checkout_env_from(
+                    BTreeMap::from([
+                        ("PATH".to_string(), path_env.to_string()),
+                        ("HOME".to_string(), home.to_string_lossy().into_owned()),
+                    ]),
+                    entries,
+                )
+            };
+
             // Wrong token must fail with Forbidden and never leak the token.
             let bad_dir = tmp.path().join("bad-data");
             fs::create_dir_all(&bad_dir).unwrap();
@@ -599,7 +613,7 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: bad_transport.repo_id,
                         clone_url: bad_transport.clone_url,
-                        environment: lody_env::gitlab_checkout_env(&bad_transport.config_entries),
+                        environment: checkout_env(&bad_transport.config_entries),
                         local_fork_source: None,
                     },
                     &SessionId("bad-sid".into()),
@@ -623,7 +637,7 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        environment: checkout_env(&transport.config_entries),
                         local_fork_source: None,
                     },
                     &parent_sid,
@@ -656,7 +670,7 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        environment: checkout_env(&transport.config_entries),
                         local_fork_source: None,
                     },
                     &SessionId("fresh-gl-2".into()),
@@ -670,11 +684,10 @@ server.serve_forever()
             );
 
             // Agent subprocess fetch/push with GIT_CONFIG_* overlay appended onto existing count.
-            let path_env = lody_env::env_var_trimmed("PATH").unwrap_or_default();
             let unauth = Command::new("git")
                 .current_dir(&parent_lease.worktree_path)
                 .env_clear()
-                .env("PATH", &path_env)
+                .env("PATH", path_env)
                 .env("GIT_TERMINAL_PROMPT", "0")
                 .args(["fetch", "origin"])
                 .output()
@@ -697,7 +710,7 @@ server.serve_forever()
                 let out = Command::new("git")
                     .current_dir(&parent_lease.worktree_path)
                     .env_clear()
-                    .env("PATH", &path_env)
+                    .env("PATH", path_env)
                     .envs(&agent_env)
                     .args(&args)
                     .output()
@@ -741,7 +754,7 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        environment: checkout_env(&transport.config_entries),
                         local_fork_source: Some(parent_lease.branch_name.clone()),
                     },
                     &SessionId("child-gl-1".into()),
@@ -762,7 +775,7 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        environment: checkout_env(&transport.config_entries),
                         local_fork_source: None,
                     },
                     &parent_sid,
@@ -778,7 +791,7 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: transport.repo_id.clone(),
                         clone_url: transport.clone_url.clone(),
-                        environment: lody_env::gitlab_checkout_env(&transport.config_entries),
+                        environment: checkout_env(&transport.config_entries),
                         local_fork_source: None,
                     },
                     &parent_sid,
@@ -814,9 +827,7 @@ server.serve_forever()
                     GitLabCheckout {
                         repo_id: insecure_transport.repo_id,
                         clone_url: insecure_transport.clone_url,
-                        environment: lody_env::gitlab_checkout_env(
-                            &insecure_transport.config_entries,
-                        ),
+                        environment: checkout_env(&insecure_transport.config_entries),
                         local_fork_source: None,
                     },
                     &SessionId("insecure-sid".into()),

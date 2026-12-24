@@ -668,6 +668,8 @@ fn build_device_engine_at(
             clock,
         )
         .with_at_rest_key_ring(crate::AtRestKeyRing::new())
+        .with_keyring_sync(Arc::new(loro_e2ee::DirectKeyringSync::new()))
+        .with_wiper(Arc::new(loro_e2ee::NoopNamespaceWiper))
         .with_blind_backend(Arc::clone(&cloud) as Arc<dyn E2eeBackend>)
         .with_cloud_rpc(cloud),
     );
@@ -676,7 +678,6 @@ fn build_device_engine_at(
         .load_and_bind(dir, ServerId::official_cloud().as_str())
         .expect("bind pins");
     engine.set_legacy_ts_data_dir(dir);
-    engine.set_detached_keyring(true);
     (engine, backend, server_task)
 }
 

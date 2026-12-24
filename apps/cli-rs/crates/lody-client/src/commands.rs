@@ -448,6 +448,7 @@ const ADMITTED_E2EE_ACTIONS: &[&str] = &[
     "desktop_ledger_view",
     "desktop_reset_identity",
     "desktop_content_streams_token",
+    "desktop_private",
     "desktop_seal",
     "desktop_open_content",
     "desktop_prepare_dispatch",
@@ -1447,7 +1448,7 @@ async fn execute_history(
             }))
         }
         "append_turn" | "create_turn" => {
-            let writer_seed_b64 = require_str(&payload, "writerSeedB64")?.to_string();
+            let owner_b64 = require_str(&payload, "ownerB64")?.to_string();
             let content = payload.get("content").ok_or_else(|| {
                 PortError::new(PortErrorKind::InvalidInput, "payload.content is required")
             })?;
@@ -1469,7 +1470,7 @@ async fn execute_history(
                 .write_batch(
                     vec![write],
                     RoostWriteBatchOpts {
-                        writer_seed_b64,
+                        owner_b64,
                         ..RoostWriteBatchOpts::default()
                     },
                 )
@@ -1490,7 +1491,7 @@ async fn execute_history(
             }))
         }
         "seal_turn" => {
-            let writer_seed_b64 = require_str(&payload, "writerSeedB64")?.to_string();
+            let owner_b64 = require_str(&payload, "ownerB64")?.to_string();
             let turn_id_hex = require_str(&payload, "turnIdHex")?.to_string();
             let expected_next_seq = payload
                 .get("expectedNextSeq")
@@ -1508,7 +1509,7 @@ async fn execute_history(
                         expected_next_seq,
                     }],
                     RoostWriteBatchOpts {
-                        writer_seed_b64,
+                        owner_b64,
                         ..RoostWriteBatchOpts::default()
                     },
                 )

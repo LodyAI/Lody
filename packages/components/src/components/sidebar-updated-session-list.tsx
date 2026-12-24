@@ -39,6 +39,8 @@ import {
   pinnedChildRowDndId,
   pinnedRowDndId,
 } from './pinned-rows-dnd';
+import { SessionRowPinSectionSubmenu, type SidebarPinSectionMenu } from './pin-section-menu';
+export type { SidebarPinSectionMenu } from './pin-section-menu';
 import {
   beginPinnedDropSettle,
   flyPinnedDropSettle,
@@ -56,8 +58,6 @@ import {
   CheckCircle2,
   Folders,
   Folder,
-  FolderInput,
-  FolderPlus,
   GitBranch,
   GitPullRequest,
   Link2,
@@ -279,16 +279,6 @@ export type SidebarUpdatedGrouping = 'recency' | 'status' | 'manual' | 'settled'
 
 /** The shared layout's tiers the sidebar renders (`buildStatusViewLayout`). */
 export type SidebarStatusTiers = Pick<StatusViewLayout, 'focus' | 'later' | 'settled'>;
-
-/** Row menu entries for moving a pinned conversation between pin sections. */
-export type SidebarPinSectionMenu = {
-  /** Sections in display order; `null` is the default section. */
-  sections: readonly { id: string | null; name: string }[];
-  currentSectionId: string | null;
-  onMove: (itemId: string, sectionId: string | null) => void;
-  onCreate: (itemId: string) => void;
-  labels: { moveToSection: string; newSection: string };
-};
 
 export type SidebarUpdatedSessionListLabels = {
   /** Header of the single flat list section. */
@@ -980,6 +970,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                       onMarkItemUnread={onMarkItemUnread}
                       onRenameItem={onRenameItem}
                       onTogglePinItem={onTogglePinItem}
+                      pinSectionMenu={pinSectionMenu}
                       onSnoozeItem={onSnoozeItem}
                       onSettleItem={onSettleItem}
                       onMoveItemToFocus={onMoveItemToFocus}
@@ -1139,7 +1130,7 @@ export const SidebarUpdatedSessionList = memo(function SidebarUpdatedSessionList
                             onOpenPullRequest={onOpenPullRequest}
                             onBeginRename={beginRename}
                             foldedChildrenActivity={foldedChildrenActivity}
-                            pinSectionMenu={node.item.isPinned ? pinSectionMenu : undefined}
+                            pinSectionMenu={pinSectionMenu}
                             nativeDrag={!pinDrag}
                             openedByTree={treeSlot}
                             contextMenuLabels={contextMenuLabels}
@@ -1531,6 +1522,8 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
   // Reverse leg of the opened-by relationship. Available even when the row is
   // NOT nested (opener archived or filtered
   // out), which is exactly when the tree cannot show the link.
+  const canMoveToSection =
+    Boolean(pinSectionMenu) && (!readOnly || (item.snoozedUntil == null && item.settledAt == null));
   const openerSessionId = normalizeSessionRowId(item.openedBySessionId);
   const currentParentId = resolveSidebarRowParentId(item);
   const openerRootSessionId = resolveSidebarRowOpenerRootId(item);
@@ -1552,7 +1545,7 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
       canGoToOpener ||
       (showPr && Boolean(onOpenPullRequest)) ||
       Boolean(openedByOpener) ||
-      Boolean(pinSectionMenu));
+      canMoveToSection);
   const handlePrOpen =
     onOpenPullRequest && prUrl
       ? () =>
@@ -1875,7 +1868,8 @@ const UpdatedItemRow = memo(function UpdatedItemRow({
           openedByOpener={openedByOpener}
           canTogglePin={canTogglePin}
           isDefaultPin={Boolean(item.isPinned) && !inNamedSection}
-          pinSectionMenu={pinSectionMenu}
+          pinSectionMenu={canMoveToSection ? pinSectionMenu : undefined}
+          pinSectionCurrentId={item.isPinned ? pinSectionMenu?.currentSectionId : undefined}
           canSnooze={canSnooze}
           canSettle={canSettle}
           canMoveToFocus={canMoveToFocus}
@@ -1965,6 +1959,7 @@ function UpdatedItemRowMenuItems({
   canTogglePin,
   isDefaultPin,
   pinSectionMenu,
+  pinSectionCurrentId,
   canSnooze,
   canSettle,
   canMoveToFocus,
@@ -2001,6 +1996,7 @@ function UpdatedItemRowMenuItems({
   canTogglePin: boolean;
   isDefaultPin: boolean;
   pinSectionMenu?: SidebarPinSectionMenu;
+  pinSectionCurrentId?: string | null;
   canSnooze: boolean;
   canSettle: boolean;
   canMoveToFocus: boolean;
@@ -2051,26 +2047,11 @@ function UpdatedItemRowMenuItems({
         </ContextMenu.Item>
       ) : null}
       {pinSectionMenu ? (
-        <ContextMenu.Submenu>
-          <ContextMenu.SubmenuTrigger icon={FolderInput}>
-            {pinSectionMenu.labels.moveToSection}
-          </ContextMenu.SubmenuTrigger>
-          <ContextMenu.SubmenuContent xstyle={themeStyles.glyph3}>
-            {pinSectionMenu.sections.map((section) => (
-              <ContextMenu.Item
-                key={section.id ?? DEFAULT_PIN_SECTION_KEY}
-                disabled={section.id === pinSectionMenu.currentSectionId}
-                onClick={() => pinSectionMenu.onMove(item.id, section.id)}
-              >
-                {section.name}
-              </ContextMenu.Item>
-            ))}
-            <ContextMenu.Separator />
-            <ContextMenu.Item icon={FolderPlus} onClick={() => pinSectionMenu.onCreate(item.id)}>
-              {pinSectionMenu.labels.newSection}
-            </ContextMenu.Item>
-          </ContextMenu.SubmenuContent>
-        </ContextMenu.Submenu>
+        <SessionRowPinSectionSubmenu
+          itemId={item.id}
+          menu={pinSectionMenu}
+          currentSectionId={pinSectionCurrentId}
+        />
       ) : null}
       {canSnooze ? (
         <ContextMenu.Submenu>
@@ -2162,6 +2143,7 @@ function UpdatedItemRowMenuItems({
       ) : null}
       {(openedByOpener ||
         canTogglePin ||
+        pinSectionMenu ||
         canSnooze ||
         canSettle ||
         canMoveToFocus ||
@@ -2218,6 +2200,7 @@ function UpdatedItemRowMenuItems({
       ) : null}
       {(openedByOpener ||
         canTogglePin ||
+        pinSectionMenu ||
         canSnooze ||
         canSettle ||
         canMoveToFocus ||
@@ -2251,6 +2234,7 @@ function UpdatedItemRowMenuItems({
       <SessionWindowMenuItem sessionId={item.id} />
       {(openedByOpener ||
         canTogglePin ||
+        pinSectionMenu ||
         canSnooze ||
         canSettle ||
         canMoveToFocus ||
@@ -2832,7 +2816,6 @@ const themeStyles = stylex.create({
   },
   glyph: { height: themeSpace[3], width: themeSpace[3], flexShrink: 0 },
   glyph2: { height: themeSpace[3.5], width: themeSpace[3.5] },
-  glyph3: { minWidth: '180px' },
   glyph4: { minWidth: '200px' },
   row3: {
     display: 'flex',

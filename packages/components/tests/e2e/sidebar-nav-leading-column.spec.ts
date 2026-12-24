@@ -232,25 +232,43 @@ test('nav icons sit on the sidebar leading column', async ({ page }) => {
   }
 });
 
-/* A row's last trailing mark — PR icon, a worktree glyph with no PR after it, or a
-   status mark — centres on one column, so a column of rows reads as a straight edge. */
+/* A row's last trailing mark — PR icon, a worktree glyph or idle mark with no
+   PR after it, or a status mark — centres on one column, so a column of rows
+   reads as a straight edge. */
 test('session rows centre their last trailing mark on one column', async ({ page }) => {
-  await page.goto('/iframe.html?id=sidebar-row-end-slot--trailing-column&viewMode=story');
-  const slots = page.locator('[data-session-row-end-slot]');
-  await expect(slots).toHaveCount(4);
-  const centres = await slots.evaluateAll((nodes) =>
-    nodes.map((slot) => {
-      const marks = Array.from(slot.querySelectorAll('svg, [data-session-row-indicator]')).filter(
-        (mark) => mark.getBoundingClientRect().width > 0 && !mark.parentElement?.closest('svg')
-      );
-      const last = marks.reduce((a, b) =>
-        b.getBoundingClientRect().right > a.getBoundingClientRect().right ? b : a
-      );
-      const box = last.getBoundingClientRect();
-      return box.left + box.width / 2;
-    })
-  );
-  for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
+  const measureCentres = async (story: string, expectedSlots: number, expectedIdle: number) => {
+    await page.goto(`/iframe.html?id=${story}&viewMode=story`);
+    await expect(page.locator('[data-session-idle]')).toHaveCount(expectedIdle, { timeout: 30_000 });
+    const slots = page.locator('[data-session-row-end-slot]');
+    await expect(slots).toHaveCount(expectedSlots);
+    const centres = await slots.evaluateAll((nodes) => {
+      const isVisibleInSlot = (el: Element, root: Element) => {
+        let cur: Element | null = el;
+        while (cur && cur !== root) {
+          if (parseFloat(getComputedStyle(cur).opacity) === 0) return false;
+          cur = cur.parentElement;
+        }
+        return true;
+      };
+      return nodes.map((slot) => {
+        const marks = Array.from(slot.querySelectorAll('svg, [data-session-row-indicator]')).filter(
+          (mark) =>
+            mark.getBoundingClientRect().width > 0 &&
+            !mark.parentElement?.closest('svg') &&
+            isVisibleInSlot(mark, slot)
+        );
+        const last = marks.reduce((a, b) =>
+          b.getBoundingClientRect().right > a.getBoundingClientRect().right ? b : a
+        );
+        const box = last.getBoundingClientRect();
+        return box.left + box.width / 2;
+      });
+    });
+    for (const centre of centres) expect(Math.abs(centre - centres[0]!)).toBeLessThanOrEqual(0.5);
+  };
+
+  await measureCentres('sidebar-row-end-slot--trailing-column', 6, 2);
+  await measureCentres('sidebar-row-end-slot--section-rows', 8, 3);
 });
 
 test('numbered Control pills fit between the truncated session title and the row edge', async ({
@@ -676,4 +694,47 @@ test('sidebar overlay scrollbar stays above custom pin sections and sticky heade
   await expect(page.getByText('Cluster health review', { exact: true })).toHaveCount(0);
   await lodyOpsButton.click();
   await expect(page.getByText('Cluster health review', { exact: true })).toBeVisible();
+});
+
+test('sidebar footer replaces Help with a blue update-ready button and shows Chinese hover tooltip', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 900, height: 520 });
+  await page.goto(
+    '/iframe.html?id=components-sidebarfooter--update-ready&viewMode=story&globals=locale:zh_CN'
+  );
+
+  const updateButton = page.locator('[data-sidebar-update-ready]');
+  await expect(updateButton).toBeVisible();
+  await expect(updateButton).toHaveAttribute('aria-label', '重启并更新');
+  await expect(page.locator('[data-sidebar-footer] button[aria-label]')).toHaveCount(3);
+  await expect(page.locator('[data-sidebar-footer] button[aria-label="帮助"]')).toHaveCount(0);
+
+  const settingsButton = page.locator('[data-sidebar-footer] button[aria-label="设置"]');
+  const updateBox = await updateButton.boundingBox();
+  const settingsBox = await settingsButton.boundingBox();
+  expect(updateBox).not.toBeNull();
+  expect(settingsBox).not.toBeNull();
+  expect(updateBox!.width).toBe(28);
+  expect(updateBox!.height).toBe(28);
+  expect(
+    Math.abs(updateBox!.y + updateBox!.height / 2 - (settingsBox!.y + settingsBox!.height / 2))
+  ).toBeLessThan(0.5);
+
+  const backgroundColor = await updateButton.evaluate((el) => getComputedStyle(el).backgroundColor);
+  const channels = backgroundColor.match(/[\d.]+/g)?.map(Number) ?? [];
+  expect(channels.length).toBeGreaterThanOrEqual(3);
+  expect(channels[2]!).toBeGreaterThan(channels[0]! + 60);
+  expect(channels[2]!).toBeGreaterThan(channels[1]! + 40);
+
+  await updateButton.hover();
+  await expect(page.getByText('重启并更新', { exact: true })).toBeVisible();
+
+  await page.goto(
+    '/iframe.html?id=components-sidebarfooter--update-ready-restarting&viewMode=story&globals=locale:zh_CN'
+  );
+  const restartingButton = page.locator('[data-sidebar-update-ready]');
+  await expect(restartingButton).toBeDisabled();
+  await expect(restartingButton).toHaveAttribute('aria-busy', 'true');
+  await expect(restartingButton.locator('[data-slot="spinner"]')).toBeVisible();
 });

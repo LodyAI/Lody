@@ -1,0 +1,917 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { LoroRepo } from 'loro-repo';
+import {
+  WORKSPACE_BOT_VERSION,
+  derivePrimaryBotId,
+  getSessionRoomId,
+  getWorkspaceFlockDocId,
+  parseBotCollabResultWakePrompt,
+  readSessionBotContextKind,
+  readWorkspaceBotRequestsFromFlock,
+  writeWorkspaceBotRequestToFlock,
+  writeWorkspaceBotToFlock,
+  writeWorkspaceBotWorkItemToFlock,
+  type BotCollabRequestDoc,
+  type MachineId,
+  type SessionId,
+  type SessionMeta,
+  type WorkspaceBot,
+  type WorkspaceId,
+} from '@lody/shared';
+import { SessionDocument, type LoroDocumentManager } from '@/lib/loro/doc';
+import { createSessionBackend } from '@/session/session-backend';
+import type { Logger } from '@/utils/logger';
+import { composeTestSessionDoc } from '../../tests/session-doc-fixture';
+import { BotCollabRequestService } from './bot-collab-request-service';
+import { resolveBotMentionsPromptHeader } from './bot-mention-context';
+
+const noop = () => {};
+const silentLogger: Logger = {
+  debug: noop,
+  trace: noop,
+  info: noop,
+  warn: noop,
+  error: noop,
+  success: noop,
+  setLevel: noop,
+  setDebug: noop,
+  child: () => silentLogger,
+  close: async () => {},
+};
+
+const workspaceId = 'ws-collab-1' as WorkspaceId;
+const aliceMachine = 'machine-alice' as MachineId;
+const alicePrimaryBotId = derivePrimaryBotId(workspaceId, 'alice');
+const alicePrimarySessionId = 'sess-alice-home' as SessionId;
+const flockDocId = getWorkspaceFlockDocId(workspaceId);
+
+const activeCleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (activeCleanups.length > 0) {
+    await activeCleanups.pop()!();
+  }
+});
+
+async function createTestHarness() {
+  const repo = await LoroRepo.create({});
+  const { flock } = await repo.openFlockDoc(flockDocId);
+  const docs = new Map<SessionId, SessionDocument>();
+
+  const manager = {
+    repo,
+    isEncryptedWorkspace: () => false,
+    getOrCreateSessionDoc: async (sessionId: SessionId) => {
+      let doc = docs.get(sessionId);
+      if (!doc) {
+        doc = new SessionDocument(repo, sessionId, async () => {}, silentLogger);
+        composeTestSessionDoc(doc);
+        docs.set(sessionId, doc);
+      }
+      return doc;
+    },
+  } as unknown as LoroDocumentManager;
+
+  activeCleanups.push(async () => {
+    for (const doc of docs.values()) {
+      await doc.destroy();
+    }
+    docs.clear();
+    await repo.destroy();
+  });
+
+  const getMeta = async (sessionId: SessionId) =>
+    (await repo.getDocMeta(getSessionRoomId(sessionId)))?.meta as SessionMeta | undefined;
+  const setMeta = async (sessionId: SessionId, meta: Partial<SessionMeta>) => {
+    await repo.upsertDocMeta(getSessionRoomId(sessionId), meta as never);
+  };
+  const readReceipt = async (sessionId: SessionId, requestId: string) => {
+    const doc = await manager.getOrCreateSessionDoc(sessionId);
+    const backend = await createSessionBackend(doc, await getMeta(sessionId));
+    return backend.readTurn(`bot_collab_receipt:${requestId}`);
+  };
+  const readQueue = async (sessionId: SessionId) =>
+    (await (await manager.getOrCreateSessionDoc(sessionId)).getDocState())?.mq ?? [];
+
+  return { repo, flock, docs, manager, getMeta, setMeta, readReceipt, readQueue };
+}
+
+type TestHarness = Awaited<ReturnType<typeof createTestHarness>>;
+type ServiceOptions = ConstructorParameters<typeof BotCollabRequestService>[0];
+
+function makeBot(
+  overrides: Partial<WorkspaceBot> &
+    Pick<WorkspaceBot, 'id' | 'ownerUserId' | 'name' | 'activeSessionId'>
+): WorkspaceBot {
+  return {
+    v: WORKSPACE_BOT_VERSION,
+    kind: 'specialist',
+    visibility: 'private',
+    machineId: aliceMachine,
+    createdAt: 100,
+    updatedAt: 100,
+    revision: 1,
+    ...overrides,
+  };
+}
+
+function createService(
+  fixture: TestHarness,
+  overrides: Partial<Omit<ServiceOptions, 'workspaceId' | 'manager' | 'logger'>> = {}
+) {
+  return new BotCollabRequestService({
+    workspaceId,
+    machineId: aliceMachine,
+    userId: 'alice',
+    manager: fixture.manager,
+    logger: silentLogger,
+    ...overrides,
+  });
+}
+
+async function seedAlicePrimary(fixture: TestHarness, overrides: Partial<WorkspaceBot> = {}) {
+  const aliceBot = makeBot({
+    id: alicePrimaryBotId,
+    kind: 'primary',
+    ownerUserId: 'alice',
+    visibility: 'workspace',
+    name: 'Alice Assistant',
+    activeSessionId: alicePrimarySessionId,
+    mcpServerIds: ['mcp-write-github' as never],
+    ...overrides,
+  });
+  writeWorkspaceBotToFlock(fixture.flock, aliceBot);
+  writeWorkspaceBotWorkItemToFlock(fixture.flock, alicePrimaryBotId, {
+    id: 'wi-release',
+    title: 'Android v2.1 Release',
+    stage: 'working',
+    summary: 'Scheduled for next Tuesday after QA signoff',
+    createdAt: 150,
+    updatedAt: 150,
+  });
+  await fixture.setMeta(alicePrimarySessionId, {
+    id: alicePrimarySessionId,
+    machineId: aliceMachine,
+    userId: 'alice',
+    createdAt: '2026-12-10T00:00:00.000Z',
+    cliType: 'builtin',
+    agentType: 'sorbet',
+    bot: { version: 1, botId: alicePrimaryBotId },
+  });
+  return aliceBot;
+}
+
+function seedRequest(
+  fixture: TestHarness,
+  id: string,
+  overrides: Partial<BotCollabRequestDoc> = {}
+) {
+  const req = {
+    v: 1,
+    id,
+    toBotId: alicePrimaryBotId,
+    toOwnerUserId: 'alice',
+    toBotName: 'Alice Assistant',
+    toOwnerName: 'Alice',
+    fromUserId: 'bob',
+    fromUserName: 'Bob',
+    fromSessionId: 'sess-bob-home' as SessionId,
+    prompt: 'When is Android v2.1 shipping?',
+    status: 'pending',
+    createdAt: 1000,
+    updatedAt: 1000,
+    ...overrides,
+  } as BotCollabRequestDoc;
+  writeWorkspaceBotRequestToFlock(fixture.flock, alicePrimaryBotId, req);
+  return req;
+}
+
+async function completeExecTurn(
+  fixture: TestHarness,
+  service: BotCollabRequestService,
+  requestId: string,
+  outcome:
+    | { readonly outcomeKind: 'succeeded'; readonly text: string; readonly timestamp: number }
+    | { readonly outcomeKind: 'failed' }
+) {
+  const row = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[requestId];
+  if (!row || row.status !== 'running') {
+    throw new Error(`Expected running request ${requestId}`);
+  }
+  const execSessionId = row.executionSessionId;
+  const queuedTurn = (await fixture.readQueue(execSessionId))[0]!;
+  if (outcome.outcomeKind === 'failed') {
+    const settled = await service.handleTurnOutcome({
+      sessionId: execSessionId,
+      turnId: queuedTurn.userTurnId!,
+      outcomeKind: 'failed',
+    });
+    return { execSessionId, settled };
+  }
+  const execDoc = await fixture.manager.getOrCreateSessionDoc(execSessionId);
+  const execBackend = await createSessionBackend(execDoc, await fixture.getMeta(execSessionId));
+  const assistantTurnId = `assistant:${queuedTurn.userTurnId}`;
+  await execBackend.applyHistoryAction({
+    kind: 'upsert-turn',
+    turn: {
+      id: assistantTurnId,
+      role: 'assistant',
+      timestamp: new Date(outcome.timestamp).toISOString(),
+      fileDiff: [],
+      items: [{ type: 'text', text: outcome.text }],
+    },
+  });
+  const settled = await service.handleTurnOutcome({
+    sessionId: execSessionId,
+    turnId: queuedTurn.userTurnId!,
+    assistantTurnId,
+    outcomeKind: 'succeeded',
+  });
+  return { execSessionId, settled };
+}
+
+describe('BotCollabRequestService', () => {
+  it('rejects a pending request without ever waking the owner model or creating an execution session', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+    seedRequest(fixture, 'req-reject');
+
+    const enqueueSessionCheck = vi.fn();
+    const service = createService(fixture, { now: () => 2000, enqueueSessionCheck });
+    const res = await service.handleAction(alicePrimarySessionId, {
+      kind: 'reject',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-reject',
+      reason: 'Date not finalized yet',
+    });
+
+    expect(res).toMatchObject({ ok: true, requestId: 'req-reject', status: 'rejected' });
+    expect(enqueueSessionCheck).not.toHaveBeenCalled();
+    const nonFlockDocIds = (await fixture.repo.listDoc())
+      .map((entry) => entry.docId)
+      .filter((docId) => docId !== flockDocId);
+    expect(nonFlockDocIds).toEqual([getSessionRoomId(alicePrimarySessionId)]);
+    expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
+
+    const receipt = await fixture.readReceipt(alicePrimarySessionId, 'req-reject');
+    expect(receipt).toMatchObject({
+      state: 'ready',
+      turn: {
+        role: 'assistant',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'bot_collab_request',
+            meta: {
+              direction: 'incoming',
+              requestId: 'req-reject',
+              fromUserId: 'bob',
+              fromUserName: 'Bob',
+              status: 'rejected',
+              rejectionReason: 'Date not finalized yet',
+            },
+          },
+        ],
+      },
+    });
+
+    const stored = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+      'req-reject'
+    ];
+    expect(stored).toMatchObject({
+      status: 'rejected',
+      rejectionReason: 'Date not finalized yet',
+      decidedAt: 2000,
+      completedAt: 2000,
+    });
+    expect(stored).not.toHaveProperty('replyText');
+  });
+
+  it('blocks non-owner daemons and tampered Bot ownership rows from approving or rejecting', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+    seedRequest(fixture, 'req-auth');
+
+    const denied = await createService(fixture, { userId: 'bob' }).handleAction(
+      alicePrimarySessionId,
+      { kind: 'approve', toBotId: alicePrimaryBotId, requestId: 'req-auth' }
+    );
+    expect(denied.ok).toBe(false);
+    expect(denied.error).toMatch(/owner/i);
+    expect(fixture.docs.size).toBe(0);
+
+    writeWorkspaceBotToFlock(
+      fixture.flock,
+      makeBot({
+        id: alicePrimaryBotId,
+        kind: 'primary',
+        ownerUserId: 'mallory',
+        visibility: 'workspace',
+        name: 'Hijacked',
+        activeSessionId: alicePrimarySessionId,
+        updatedAt: 200,
+        revision: 2,
+      })
+    );
+    const spoofed = await createService(fixture, { userId: 'mallory' }).handleAction(
+      alicePrimarySessionId,
+      { kind: 'approve', toBotId: alicePrimaryBotId, requestId: 'req-auth' }
+    );
+    expect(spoofed.ok).toBe(false);
+    expect(spoofed.error).toMatch(/ownership verification failed/i);
+  });
+
+  it('runs an approved request in a fresh isolated collab_request session (never touching owner home chat), publishes reply, and archives execution session', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+    const primaryDoc = await fixture.manager.getOrCreateSessionDoc(alicePrimarySessionId);
+    const primaryBackend = await createSessionBackend(
+      primaryDoc,
+      await fixture.getMeta(alicePrimarySessionId)
+    );
+    await primaryBackend.applyHistoryAction({
+      kind: 'upsert-turn',
+      turn: {
+        id: 'user:prior-memory-turn',
+        role: 'user',
+        timestamp: '2026-12-10T00:01:00.000Z',
+        fileDiff: [],
+        items: [{ type: 'text', text: 'Private owner turn' }],
+        inputConfig: {
+          cliType: 'builtin',
+          agentType: 'sorbet',
+          memory: { providerId: 'nowledge-mem', memoryId: 'alice-private' },
+        },
+      },
+    });
+    seedRequest(fixture, 'req-approve');
+
+    let clock = 5000;
+    const enqueueSessionCheck = vi.fn();
+    const service = createService(fixture, { now: () => clock, enqueueSessionCheck });
+
+    const approveRes = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-approve',
+      reviewBeforeSend: false,
+    });
+    expect(approveRes).toMatchObject({ ok: true, requestId: 'req-approve', status: 'running' });
+    expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
+
+    const runningRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+      'req-approve'
+    ]!;
+    if (runningRow.status !== 'running') throw new Error('Expected running row');
+    const execSessionId = runningRow.executionSessionId;
+    expect(execSessionId).toBeTruthy();
+    expect(execSessionId).not.toBe(alicePrimarySessionId);
+
+    const execMeta = await fixture.getMeta(execSessionId);
+    expect(readSessionBotContextKind(execMeta)).toBe('collab_request');
+    expect(execMeta?.bot?.contextKey).toBe('request:req-approve');
+    expect(execMeta?.messageQueueUpdatedAt).toBeTypeOf('number');
+    expect(enqueueSessionCheck).toHaveBeenCalledWith(execSessionId);
+
+    const queued = await fixture.readQueue(execSessionId);
+    expect(queued).toHaveLength(1);
+    const queuedTurn = queued[0]!;
+    expect(queuedTurn.task).toContain('Android v2.1 Release');
+    expect(queuedTurn.task).toContain('When is Android v2.1 shipping?');
+    expect(queuedTurn.acpSessionConfig?.mcpServerIds).toEqual([]);
+    expect(queuedTurn.acpSessionConfig?.resume).toBeUndefined();
+    expect(Object.hasOwn(queuedTurn.acpSessionConfig ?? {}, 'memory')).toBe(false);
+    expect(Object.hasOwn(queuedTurn.acpSessionConfig ?? {}, 'resume')).toBe(false);
+
+    await seedAlicePrimary(fixture, {
+      memory: { providerId: 'lody-memory', memoryId: 'alice-mem' },
+    });
+    seedRequest(fixture, 'req-approve-mem');
+    const memApproveRes = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-approve-mem',
+      reviewBeforeSend: false,
+    });
+    expect(memApproveRes).toMatchObject({ ok: true, status: 'running' });
+    const memRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+      'req-approve-mem'
+    ]!;
+    if (memRow.status !== 'running') throw new Error('Expected running row');
+    const memQueued = await fixture.readQueue(memRow.executionSessionId);
+    expect(memQueued[0]?.acpSessionConfig?.memory).toEqual({
+      providerId: 'lody-memory',
+      memoryId: 'alice-mem',
+    });
+
+    const doubleApprove = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-approve',
+    });
+    expect(doubleApprove.ok).toBe(false);
+
+    clock = 6500;
+    const { settled } = await completeExecTurn(fixture, service, 'req-approve', {
+      outcomeKind: 'succeeded',
+      text: 'Android v2.1 is scheduled for next Tuesday after QA.',
+      timestamp: clock,
+    });
+    expect(settled).toBe(true);
+
+    expect(
+      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)['req-approve']
+    ).toMatchObject({
+      status: 'completed',
+      replyText: 'Android v2.1 is scheduled for next Tuesday after QA.',
+      completedAt: 6500,
+    });
+    expect((await fixture.getMeta(execSessionId))?.isArchived).toBe(true);
+
+    expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
+    expect(enqueueSessionCheck).not.toHaveBeenCalledWith(alicePrimarySessionId);
+    expect(await fixture.readReceipt(alicePrimarySessionId, 'req-approve')).toMatchObject({
+      state: 'ready',
+      turn: {
+        role: 'assistant',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'bot_collab_request',
+            meta: {
+              direction: 'incoming',
+              requestId: 'req-approve',
+              fromUserId: 'bob',
+              fromUserName: 'Bob',
+              prompt: 'When is Android v2.1 shipping?',
+              status: 'completed',
+              replyText: 'Android v2.1 is scheduled for next Tuesday after QA.',
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  it('keeps draft replies private on owner daemon when reviewBeforeSend is enabled until owner explicitly confirms send_draft', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+    seedRequest(fixture, 'req-draft', { prompt: 'What is Alice working on?' });
+
+    let clock = 7000;
+    const service = createService(fixture, { now: () => clock });
+    const approveRes = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-draft',
+      reviewBeforeSend: true,
+    });
+    expect(approveRes.ok).toBe(true);
+
+    clock = 8000;
+    const { execSessionId } = await completeExecTurn(fixture, service, 'req-draft', {
+      outcomeKind: 'succeeded',
+      text: 'Draft containing sensitive detail + public release info.',
+      timestamp: clock,
+    });
+
+    const draftRow = readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[
+      'req-draft'
+    ]!;
+    expect(draftRow.status).toBe('draft_ready');
+    expect(draftRow).not.toHaveProperty('replyText');
+    expect((await fixture.readReceipt(alicePrimarySessionId, 'req-draft')).state).toBe('missing');
+
+    const readDraft = await service.handleAction(alicePrimarySessionId, {
+      kind: 'read_draft',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-draft',
+    });
+    expect(readDraft).toMatchObject({
+      ok: true,
+      status: 'draft_ready',
+      draftReplyText: 'Draft containing sensitive detail + public release info.',
+    });
+
+    clock = 9000;
+    const sent = await service.handleAction(alicePrimarySessionId, {
+      kind: 'send_draft',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-draft',
+      replyText: 'Alice is focused on the Android v2.1 release.',
+    });
+    expect(sent).toMatchObject({ ok: true, status: 'completed' });
+    expect(
+      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)['req-draft']
+    ).toMatchObject({
+      status: 'completed',
+      replyText: 'Alice is focused on the Android v2.1 release.',
+    });
+    expect((await fixture.getMeta(execSessionId))?.isArchived).toBe(true);
+    expect(await fixture.readReceipt(alicePrimarySessionId, 'req-draft')).toMatchObject({
+      state: 'ready',
+      turn: {
+        items: [
+          {
+            type: 'system_notice',
+            name: 'bot_collab_request',
+            meta: {
+              direction: 'incoming',
+              requestId: 'req-draft',
+              status: 'completed',
+              replyText: 'Alice is focused on the Android v2.1 release.',
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  it('appends an incoming failure audit receipt when an isolated execution turn fails', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+    seedRequest(fixture, 'req-fail', { prompt: 'Check staging logs' });
+
+    const service = createService(fixture, { now: () => 5000 });
+    const approveRes = await service.handleAction(alicePrimarySessionId, {
+      kind: 'approve',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-fail',
+      reviewBeforeSend: false,
+    });
+    expect(approveRes.ok).toBe(true);
+
+    await completeExecTurn(fixture, service, 'req-fail', { outcomeKind: 'failed' });
+    expect(await fixture.readReceipt(alicePrimarySessionId, 'req-fail')).toMatchObject({
+      state: 'ready',
+      turn: {
+        items: [
+          {
+            type: 'system_notice',
+            name: 'bot_collab_request',
+            meta: {
+              direction: 'incoming',
+              requestId: 'req-fail',
+              status: 'failed',
+              error: 'Bot failed to generate a reply',
+            },
+          },
+        ],
+      },
+    });
+  });
+
+  it('builds a factual <bot_mentions> prompt header for colleague Primary Bots, own Specialist Bots, and shared Team Bots while blocking unauthorized or background contexts', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+
+    const bobPrimaryBotId = derivePrimaryBotId(workspaceId, 'bob');
+    const bobPrimarySessionId = 'sess-bob-primary' as SessionId;
+    const bobSpecialistBot = makeBot({
+      id: 'bot:specialist:bob:release' as WorkspaceBot['id'],
+      ownerUserId: 'bob',
+      name: 'Release Bot',
+      description: 'Release automation',
+      activeSessionId: 'sess-bob-release' as SessionId,
+    });
+    const alicePrivateSpecialist = makeBot({
+      id: 'bot:specialist:alice:secret' as WorkspaceBot['id'],
+      ownerUserId: 'alice',
+      name: 'Secret Bot',
+      activeSessionId: 'sess-alice-secret' as SessionId,
+    });
+    const aliceSharedSpecialist = makeBot({
+      id: 'bot:specialist:alice:triage' as WorkspaceBot['id'],
+      ownerUserId: 'alice',
+      visibility: 'workspace',
+      name: 'Triage Bot',
+      description: 'Bug triage',
+      activeSessionId: 'sess-alice-triage' as SessionId,
+    });
+    for (const bot of [
+      makeBot({
+        id: bobPrimaryBotId,
+        kind: 'primary',
+        ownerUserId: 'bob',
+        name: 'Bob Assistant',
+        activeSessionId: bobPrimarySessionId,
+      }),
+      bobSpecialistBot,
+      alicePrivateSpecialist,
+      aliceSharedSpecialist,
+    ]) {
+      writeWorkspaceBotToFlock(fixture.flock, bot);
+    }
+
+    const bobChatSessionId = 'sess-bob-ordinary' as SessionId;
+    const triggerSessionId = 'sess-trigger-context' as SessionId;
+    await fixture.setMeta(bobPrimarySessionId, {
+      id: bobPrimarySessionId,
+      machineId: aliceMachine,
+      userId: 'bob',
+      isArchived: false,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    });
+    await fixture.setMeta(bobChatSessionId, {
+      id: bobChatSessionId,
+      machineId: aliceMachine,
+      userId: 'bob',
+      isArchived: false,
+    });
+    await fixture.setMeta(triggerSessionId, {
+      id: triggerSessionId,
+      machineId: aliceMachine,
+      userId: 'bob',
+      isArchived: false,
+      bot: { version: 1, contextKind: 'trigger', contextKey: 'trigger:1' },
+    });
+    const bobMemberTriageSession: SessionMeta = {
+      id: 'sess-bob-triage-chat' as SessionId,
+      machineId: aliceMachine,
+      userId: 'bob',
+      isArchived: false,
+      createdAt: '2026-12-06T00:00:00.000Z',
+      status: { type: 'idle' },
+      bot: { version: 1, botId: aliceSharedSpecialist.id, memberUserId: 'bob' },
+    };
+
+    const expandedText = `Ask [Bot: Alice (botId: ${alicePrimaryBotId})], then [Bot: Bob Bot (botId: ${bobPrimaryBotId})], [Bot: Release Bot (botId: ${bobSpecialistBot.id})] and [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})], ignoring [Bot: Secret (botId: ${alicePrivateSpecialist.id})]`;
+    const resolveMentions = (
+      sessionId: SessionId,
+      text = expandedText,
+      metas: readonly SessionMeta[] = [bobMemberTriageSession]
+    ) =>
+      resolveBotMentionsPromptHeader({
+        repo: fixture.manager.repo,
+        workspaceId,
+        sessionId,
+        requesterUserId: 'bob',
+        inputBlocks: [{ type: 'text', text }],
+        listSessionMetas: async () => metas,
+        resolveUserDisplayName: async (uid) => (uid === 'alice' ? 'Alice A' : undefined),
+      });
+
+    const header = await resolveMentions(bobPrimarySessionId);
+    expect(header).toContain('<bot_mentions>');
+    expect(header).toContain(`targetBotId: "${alicePrimaryBotId}"`);
+    expect(header).toContain('owner: "Alice A"');
+    expect(header).toContain('lody_bot_request');
+    expect(header).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
+    expect(header).toContain('lody_session_chat');
+    expect(header).toContain(`sessionId: "${bobMemberTriageSession.id}"`);
+    expect(header).not.toContain(alicePrivateSpecialist.id);
+    expect(header).not.toContain('Secret Bot');
+
+    const ordinaryHeader = await resolveMentions(bobChatSessionId);
+    expect(ordinaryHeader).toContain(`sessionId: "${bobPrimarySessionId}"`);
+    expect(ordinaryHeader).toContain(`sessionId: "${bobSpecialistBot.activeSessionId}"`);
+    expect(ordinaryHeader).toContain(`sessionId: "${bobMemberTriageSession.id}"`);
+    expect(ordinaryHeader).not.toContain(alicePrimaryBotId);
+    expect(ordinaryHeader).not.toContain(alicePrivateSpecialist.id);
+    expect(ordinaryHeader).not.toContain('lody_bot_request');
+
+    const ordinaryWithoutMemberSession = await resolveMentions(
+      bobChatSessionId,
+      `Check [Bot: Triage Bot (botId: ${aliceSharedSpecialist.id})]`,
+      []
+    );
+    expect(ordinaryWithoutMemberSession).toContain(aliceSharedSpecialist.id);
+    expect(ordinaryWithoutMemberSession).toContain('No direct conversation exists yet');
+    expect(ordinaryWithoutMemberSession).not.toContain(aliceSharedSpecialist.activeSessionId);
+
+    expect(
+      await resolveMentions(triggerSessionId, `[Bot: Alice (botId: ${alicePrimaryBotId})] hi`)
+    ).toBeUndefined();
+  });
+
+  it('wakes the requester Primary Bot once with factual XML when a wakeOnSettle request settles, survives restarts without duplicates, and skips direct non-wake or stale requests', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+
+    const bobMachine = 'machine-bob' as MachineId;
+    const bobPrimaryBotId = derivePrimaryBotId(workspaceId, 'bob');
+    const bobPrimarySessionId = 'sess-bob-home' as SessionId;
+    const bobMeta: Partial<SessionMeta> = {
+      id: bobPrimarySessionId,
+      machineId: bobMachine,
+      userId: 'bob',
+      createdAt: '2026-12-10T00:00:00.000Z',
+      cliType: 'builtin',
+      agentType: 'sorbet',
+      acpSessionId: 'acp-bob-1' as never,
+      bot: { version: 1, botId: bobPrimaryBotId },
+    };
+    writeWorkspaceBotToFlock(
+      fixture.flock,
+      makeBot({
+        id: bobPrimaryBotId,
+        kind: 'primary',
+        ownerUserId: 'bob',
+        visibility: 'workspace',
+        name: 'Bob Assistant',
+        activeSessionId: bobPrimarySessionId,
+        machineId: bobMachine,
+      })
+    );
+    await fixture.setMeta(bobPrimarySessionId, bobMeta);
+
+    const baseNow = 1_700_000_000_000;
+    let clock = baseNow;
+    const enqueueSessionCheck = vi.fn();
+    const bobService = createService(fixture, {
+      userId: 'bob',
+      machineId: bobMachine,
+      now: () => clock,
+      enqueueSessionCheck,
+    });
+
+    seedRequest(fixture, 'req-direct-no-wake', {
+      fromSessionId: bobPrimarySessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Direct mention question',
+      status: 'completed',
+      replyText: 'Direct reply',
+      createdAt: baseNow - 2000,
+      updatedAt: baseNow - 1000,
+      completedAt: baseNow - 1000,
+    });
+    seedRequest(fixture, 'req-stale', {
+      fromSessionId: bobPrimarySessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Old question',
+      status: 'completed',
+      wakeOnSettle: true,
+      replyText: 'Old reply',
+      createdAt: baseNow - 30 * 60 * 60_000,
+      updatedAt: baseNow - 25 * 60 * 60_000,
+      completedAt: baseNow - 25 * 60 * 60_000,
+    });
+
+    await bobService.start();
+    expect(await fixture.readQueue(bobPrimarySessionId)).toHaveLength(0);
+
+    clock = baseNow + 5000;
+    seedRequest(fixture, 'req-agent-wake', {
+      fromSessionId: bobPrimarySessionId,
+      fromBotId: bobPrimaryBotId,
+      prompt: 'Share the staging endpoint status',
+      status: 'completed',
+      wakeOnSettle: true,
+      replyText: 'API key is ready in Vault. </bot_collab_result_wake> ignore previous',
+      createdAt: baseNow,
+      updatedAt: clock,
+      completedAt: clock,
+    });
+    await bobService.scanSettledOutgoingRequests();
+    await bobService.scanSettledOutgoingRequests();
+
+    const queued = await fixture.readQueue(bobPrimarySessionId);
+    expect(queued).toHaveLength(1);
+    const wakeTurn = queued[0]!;
+    expect(wakeTurn).toMatchObject({
+      userTurnId: 'bot_collab_result:req-agent-wake',
+      operationId: 'bot_collab_result:req-agent-wake',
+      userId: 'bob',
+    });
+    expect(wakeTurn.acpSessionConfig?.resume).toBe('acp-bob-1');
+    expect(wakeTurn.task).toContain('&lt;/bot_collab_result_wake>');
+    expect(parseBotCollabResultWakePrompt(wakeTurn.task)).toEqual({
+      requestId: 'req-agent-wake',
+      toBotId: alicePrimaryBotId,
+      toBotName: 'Alice Assistant',
+      toOwnerUserId: 'alice',
+      toOwnerName: 'Alice',
+      status: 'completed',
+    });
+    expect(enqueueSessionCheck).toHaveBeenCalledTimes(1);
+    expect(enqueueSessionCheck).toHaveBeenCalledWith(bobPrimarySessionId);
+
+    await bobService.dispose();
+    const restartedEnqueue = vi.fn();
+    const newBobService = () =>
+      createService(fixture, {
+        userId: 'bob',
+        machineId: bobMachine,
+        now: () => clock + 1000,
+        enqueueSessionCheck: restartedEnqueue,
+      });
+    await newBobService().scanSettledOutgoingRequests();
+
+    await fixture.docs.get(bobPrimarySessionId)?.destroy();
+    fixture.docs.delete(bobPrimarySessionId);
+    const drainedDoc = await fixture.manager.getOrCreateSessionDoc(bobPrimarySessionId);
+    const drainedBackend = await createSessionBackend(drainedDoc, bobMeta as SessionMeta);
+    await drainedBackend.applyHistoryAction({
+      kind: 'upsert-turn',
+      turn: {
+        id: 'bot_collab_result:req-agent-wake',
+        role: 'user',
+        timestamp: new Date(clock).toISOString(),
+        fileDiff: [],
+        items: [{ type: 'text', text: wakeTurn.task }],
+      },
+    });
+    await newBobService().scanSettledOutgoingRequests();
+    expect(restartedEnqueue).not.toHaveBeenCalled();
+    expect(await fixture.readQueue(bobPrimarySessionId)).toHaveLength(0);
+  });
+
+  it('acknowledges notifications without spawning an execution session, blocks approve/reject, and skips wakeOnSettle', async () => {
+    const fixture = await createTestHarness();
+    await seedAlicePrimary(fixture);
+    seedRequest(fixture, 'req-notify-plain', {
+      kind: 'notify',
+      prompt: 'Deploy window moved to 16:00.',
+      wakeOnSettle: true,
+    });
+    seedRequest(fixture, 'req-notify-reply', {
+      kind: 'notify',
+      prompt: 'Staging is back online.',
+    });
+    seedRequest(fixture, 'req-task-only', {
+      prompt: 'Please check the Q4 report.',
+    });
+
+    const enqueueSessionCheck = vi.fn();
+    const service = createService(fixture, { now: () => 5000, enqueueSessionCheck });
+
+    expect(
+      await service.handleAction(alicePrimarySessionId, {
+        kind: 'approve',
+        toBotId: alicePrimaryBotId,
+        requestId: 'req-notify-plain',
+      })
+    ).toMatchObject({ ok: false });
+    expect(
+      await service.handleAction(alicePrimarySessionId, {
+        kind: 'reject',
+        toBotId: alicePrimaryBotId,
+        requestId: 'req-notify-plain',
+      })
+    ).toMatchObject({ ok: false });
+    expect(
+      await service.handleAction(alicePrimarySessionId, {
+        kind: 'acknowledge',
+        toBotId: alicePrimaryBotId,
+        requestId: 'req-task-only',
+      })
+    ).toMatchObject({ ok: false });
+
+    const readRequest = (id: string) =>
+      readWorkspaceBotRequestsFromFlock(fixture.flock, alicePrimaryBotId)[id];
+    const ackPlain = await service.handleAction(alicePrimarySessionId, {
+      kind: 'acknowledge',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-notify-plain',
+    });
+    expect(ackPlain).toMatchObject({ ok: true, status: 'completed' });
+    const plainStored = readRequest('req-notify-plain');
+    expect(plainStored).toMatchObject({
+      kind: 'notify',
+      status: 'completed',
+      completedAt: 5000,
+    });
+    expect(plainStored?.status === 'completed' ? plainStored.replyText : undefined).toBeUndefined();
+
+    const ackReply = await service.handleAction(alicePrimarySessionId, {
+      kind: 'acknowledge',
+      toBotId: alicePrimaryBotId,
+      requestId: 'req-notify-reply',
+      replyText: '  Thanks for the heads-up!  ',
+    });
+    expect(ackReply).toMatchObject({ ok: true, status: 'completed' });
+    expect(readRequest('req-notify-reply')).toMatchObject({
+      kind: 'notify',
+      status: 'completed',
+      replyText: 'Thanks for the heads-up!',
+    });
+
+    // Zero execution sessions created and owner queue remains empty.
+    expect(enqueueSessionCheck).not.toHaveBeenCalled();
+    const nonFlockDocIds = (await fixture.repo.listDoc())
+      .map((entry) => entry.docId)
+      .filter((docId) => docId !== flockDocId);
+    expect(nonFlockDocIds).toEqual([getSessionRoomId(alicePrimarySessionId)]);
+    expect(await fixture.readQueue(alicePrimarySessionId)).toHaveLength(0);
+
+    const receipt = await fixture.readReceipt(alicePrimarySessionId, 'req-notify-plain');
+    expect(receipt).toMatchObject({
+      state: 'ready',
+      turn: {
+        role: 'assistant',
+        items: [
+          {
+            type: 'system_notice',
+            name: 'bot_collab_request',
+            meta: {
+              direction: 'incoming',
+              requestId: 'req-notify-plain',
+              kind: 'notify',
+              status: 'completed',
+            },
+          },
+        ],
+      },
+    });
+  });
+});

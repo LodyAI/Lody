@@ -4,6 +4,7 @@ import { usePostHog } from '@/lib/posthog-context';
 import { useTranslation } from 'react-i18next';
 import { currentWorkspaceIdAtom } from '@/atoms';
 import {
+  Bot,
   Boxes,
   ChevronLeft,
   ChevronRight,
@@ -561,6 +562,8 @@ function CandidateIcon({
       return <MessageSquare className={className} strokeWidth={1.75} />;
     case 'agent_role':
       return <UserRoundCog className={className} strokeWidth={1.75} />;
+    case 'bot':
+      return <Bot className={className} strokeWidth={1.75} />;
     default:
       return null;
   }

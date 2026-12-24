@@ -35,7 +35,7 @@ export class LocalPlatformIpc extends ProductWindowIpcService {
       directory,
       workspaceId: snapshot.workspace.workspaceId,
       nativeMetaEnabled: nativeWorkspaceMetaEnabled(),
-      cutoverWorkspaceMetaEnabled: cutover.enabled && cutover.modules.workspaceMeta,
+      cutoverWorkspaceMetaEnabled: cutover.enabled,
       appServerReady: Boolean(appServerRuntime?.isBridgeReady)
     })
     return snapshot

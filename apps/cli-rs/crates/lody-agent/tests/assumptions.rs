@@ -147,7 +147,7 @@ fn explicit_termination_suppresses_spurious_crash_while_unexpected_exit_surfaces
             if let AcpInboundEvent::SessionActivity { activity } = ev {
                 match directive {
                     "[SCRIPTED:ACTIVITY:requires_action:0]" => {
-                        assert_eq!(activity, AcpNativeActivity::Running);
+                        assert_eq!(activity, AcpNativeActivity::RequiresAction);
                     }
                     "[SCRIPTED:ACTIVITY:idle:2]" => {
                         assert_eq!(activity, AcpNativeActivity::Background);
@@ -1110,6 +1110,7 @@ rl.on("line", (line) => {
             selected_option_id: None,
             cancelled: false,
             notes: None,
+            meta: None,
         })
         .expect_err("Bug B regression: missing selected_option_id must return InvalidInput");
     assert_eq!(bad_perm.kind, PortErrorKind::InvalidInput);
@@ -1949,7 +1950,7 @@ rl.on('line', (line) => {{
   }}
   if (msg.method === 'session/prompt') {{
     send({{ jsonrpc: '2.0', id: msg.id, result: {{ messageId: 'u-1' }} }});
-    send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'v2-child-1', update: {{ sessionUpdate: 'state_update', state: 'running' }} }} }});
+    send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'v2-root', update: {{ sessionUpdate: 'subagent_update', sessionId: 'v2-child-1', state: {{ state: 'running' }}, capabilities: {{ cancel: {{}} }} }} }} }});
     send({{ jsonrpc: '2.0', method: 'session/update', params: {{ sessionId: 'v2-root', update: {{ sessionUpdate: 'agent_message_chunk', content: {{ type: 'text', text: 'child-ready' }} }} }} }});
     return;
   }}

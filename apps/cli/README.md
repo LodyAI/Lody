@@ -144,8 +144,9 @@ confirmed ledger read, a key installation or an RPC reconnect rechecks a waiting
 once; a fallback timer doubles from one second to at most five minutes. Stop cancels the
 watcher's delayed retry. A cancelled input that never started is retired in the journal.
 Member removal retains its identity-verified receipt/erasure path. Single-device
-revocation closes the workspace and erases its Roost history and plugin custody; the
-other local state stays until the machine is paired again.
+revocation closes the workspace and erases its Roost history, plugin custody, epoch keys
+and runtime journals. The old device key file and credential are deleted once the machine
+is paired again and the new identity is active; other local state stays.
 After a crash, an encrypted start with no completion receipt is never replayed.
 Recovery closes any partial assistant reply, fails the user turn and writes one
 interruption notice per turn before returning the session to idle. Repeated

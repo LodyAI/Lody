@@ -5,7 +5,12 @@ import type { SessionId } from '@lody/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { buildChatStreamItems } from '../src/components/ai-gui/build-chat-stream-items';
-import { SessionChatStreamView, truncateMiddleToChars } from '../src/components/ai-gui/view';
+import {
+  SCROLL_TO_LATEST_THRESHOLD_PX,
+  SessionChatStreamView,
+  shouldShowScrollToLatestFab,
+  truncateMiddleToChars,
+} from '../src/components/ai-gui/view';
 import {
   clearRetainedHistoryLiveWindows,
   useHistoryLiveWindow,
@@ -176,11 +181,13 @@ describe('live agent status', () => {
       Object.defineProperties(viewport, {
         clientHeight: { configurable: true, value: 400 },
         scrollHeight: { configurable: true, value: 1000 },
-        // The synthetic wheel must start somewhere it can actually scroll up.
-        scrollTop: { configurable: true, writable: true, value: 600 },
+        // Position meaningfully above the bottom (> 120px) so the scroll-to-latest
+        // FAB threshold is genuinely met in jsdom (which does not mutate scrollTop on wheel).
+        scrollTop: { configurable: true, writable: true, value: 300 },
       });
       await act(async () => {
         viewport!.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 }));
+        viewport!.dispatchEvent(new Event('scroll'));
       });
     }
     return controls;
@@ -614,6 +621,66 @@ describe('live agent status', () => {
     expect(taskStop.textContent).toBe('{"task_id":"b7q2"}');
   });
 
+  it('shows the image a tool saved in its step, and says when an image was not saved', async () => {
+    await render(
+      liveTurn([
+        {
+          type: 'tool_call',
+          toolCallId: 'screenshot-1',
+          title: 'Take screenshot',
+          kind: 'other',
+          status: 'completed',
+          content: [
+            {
+              type: 'content',
+              content: {
+                type: 'image',
+                data: '',
+                mimeType: 'image/png',
+                _meta: {
+                  lody: {
+                    sessionImage: {
+                      imageId: 'tool-screenshot',
+                      mimeType: 'image/png',
+                      fileName: 'tool-image.png',
+                      sizeBytes: 68,
+                    },
+                  },
+                },
+              },
+            },
+            {
+              type: 'content',
+              content: {
+                type: 'image',
+                data: '',
+                mimeType: 'image/png',
+                _meta: { lody: { imageOmitted: true } },
+              },
+            },
+          ],
+        },
+      ]),
+      { label: 'Working' }
+    );
+    const button = (text: string) =>
+      [...container.querySelectorAll('button')].find((candidate) =>
+        candidate.textContent?.includes(text)
+      )!;
+    await expandActivityGroup();
+    if (button('Take screenshot').getAttribute('aria-expanded') !== 'true') {
+      await act(async () => button('Take screenshot').click());
+    }
+    const sheet = container.querySelector('[data-tool-detail-sheet]');
+    const sections = [...(sheet?.children ?? [])];
+    expect(sections).toHaveLength(2);
+    // The saved image loads through the conversation's image reader; this test has no
+    // image backend, so the reader reports the load failure with its Retry action.
+    expect(sections[0]!.textContent).toContain('Unable to load image');
+    expect(sections[0]!.textContent).toContain('Retry');
+    expect(sections[1]!.textContent).toBe('Image not saved');
+  });
+
   it('shows a shell step text result verbatim instead of reflowing it as Markdown', async () => {
     // Pi sessions recorded before its results became terminal output stored
     // them as plain text content.
@@ -836,5 +903,157 @@ describe('live agent status', () => {
 
     await act(async () => workedButton().click());
     expect(workedButton().getAttribute('aria-expanded')).toBe('false');
+  });
+
+  it('suppresses (Worked for 0s) on live status while elapsed time is under one second', async () => {
+    vi.setSystemTime(new Date('2026-09-19T00:00:01.400Z'));
+    await render(liveTurn([]), { label: 'Thinking' });
+    expect(statusRow()?.textContent).toBe('Thinking');
+    expect(statusRow()?.textContent).not.toContain('0s');
+  });
+
+  it('uses pending-approval wording instead of Ran 1 command and cleans backticks when a command awaits permission', async () => {
+    const pendingCommand = {
+      type: 'tool_call' as const,
+      toolCallId: 'cmd-awaiting',
+      title: 'Run `pnpm --filter @relay/web test -- --watch=false`',
+      kind: 'execute' as const,
+      status: 'pending' as const,
+      permissionRequest: {
+        requestId: 'req-awaiting',
+        options: [{ optionId: 'allow', name: 'Allow once', kind: 'allow_once' as const }],
+      },
+    };
+    await render(liveTurn([pendingCommand]), {
+      label: 'Waiting for your permission',
+      tone: 'warning',
+    });
+    expect(container.textContent).toContain('Wants to run 1 command');
+    expect(container.textContent).not.toContain('Ran 1 command');
+
+    const groupButton = [
+      ...container.querySelectorAll<HTMLButtonElement>(
+        'button[data-conversation-disclosure="group"]'
+      ),
+    ].find((button) => button.textContent?.includes('Wants to run 1 command'))!;
+    await act(async () => groupButton.click());
+    expect(container.textContent).toContain(
+      'Wants to run pnpm --filter @relay/web test -- --watch=false'
+    );
+    expect(container.textContent).not.toContain('`');
+  });
+
+  it('gates the scroll-to-bottom FAB to genuinely scrollable conversations scrolled past 120px', async () => {
+    // Short chat with 600px synthetic reply-room spacer: never show FAB even when !isSticky.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 900,
+        clientHeight: 600,
+        scrollTop: 100,
+        replyRoomHeight: 600,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Long conversation holding disclosure-collapse reply room near the bottom keeps the
+    // return FAB so the user can dismiss temporary disclosure space and re-arm follow.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollTop: 1800,
+        replyRoomHeight: 240,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Exact boundary (<= 120px scrollable overflow or <= 120px from bottom) stays hidden.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 600 + SCROLL_TO_LATEST_THRESHOLD_PX,
+        clientHeight: 600,
+        scrollTop: 0,
+        isSticky: false,
+      })
+    ).toBe(false);
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 680,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Zero/invalid viewport dimensions never show FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 0,
+        scrollTop: 0,
+        isSticky: false,
+      })
+    ).toBe(false);
+    // Genuinely scrollable (> +120px) and scrolled away (> 120px from bottom).
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 400,
+        isSticky: false,
+      })
+    ).toBe(true);
+    // Sticky at bottom always hides FAB.
+    expect(
+      shouldShowScrollToLatestFab({
+        scrollHeight: 1400,
+        clientHeight: 600,
+        scrollTop: 400,
+        isSticky: true,
+      })
+    ).toBe(false);
+
+    // Component integration: short chat with reply room never mounts [data-scroll-to-latest]
+    // even after releasing follow (`scrollTop: 100` lets `canScroll(true)` enter read mode).
+    await render(liveTurn([{ type: 'text', text: 'Short reply.' }]), { label: 'Working' });
+    const viewport = container.querySelector<HTMLElement>('[data-message-selection-scroll]')!;
+    const replyRoom = viewport.querySelector<HTMLElement>('[data-conversation-reply-room]')!;
+    Object.defineProperties(replyRoom, { offsetHeight: { configurable: true, value: 600 } });
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 600 },
+      scrollHeight: { configurable: true, value: 900 },
+      scrollTop: { configurable: true, writable: true, value: 100 },
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 }));
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+
+    // Growing into a long conversation scrolled away reveals the FAB, then returning
+    // within 120px of bottom marks the exiting overlay inert and clears [data-scroll-to-latest].
+    Object.defineProperties(replyRoom, { offsetHeight: { configurable: true, value: 0 } });
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 600 },
+      scrollHeight: { configurable: true, value: 1600 },
+      scrollTop: { configurable: true, writable: true, value: 400 },
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -20 }));
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    const fab = container.querySelector<HTMLButtonElement>('[data-scroll-to-latest]');
+    expect(fab).not.toBeNull();
+    expect(fab?.closest('[inert]')).toBeNull();
+
+    Object.defineProperty(viewport, 'scrollTop', {
+      configurable: true,
+      get: () => 920,
+      set: () => {},
+    });
+    await act(async () => {
+      viewport.dispatchEvent(new Event('scroll'));
+    });
+    expect(container.querySelector('[data-scroll-to-latest]')).toBeNull();
+    expect(
+      container.querySelector('[data-scroll-to-latest-state="hidden"]')?.closest('[inert]')
+    ).not.toBeNull();
   });
 });

@@ -2,8 +2,8 @@
 use super::{
     CustodyProtection, DEFAULT_BASE_KEY_ID, E2eeMachineLifecycleController, MachineKeyProtection,
     PREPARED_DIR_NAME, PREPARED_KEK_ID_PREFIX, SealedPreparedMaterial, generate_prepare_material,
-    identity_directory, open_device_credential, open_device_secrets, prepare_contexts_match,
-    random_32, seal_device_credential, seal_device_secrets,
+    identity_directory, open_device_credential, open_device_secrets, random_32,
+    seal_device_credential, seal_device_secrets,
 };
 use crate::convex_client::RemotePairingExpired;
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
@@ -24,6 +24,22 @@ use zeroize::Zeroizing;
 /// transport timeout, reusing the identical signed `claim_req` so a lost response
 /// after the server accepted the claim does not regenerate device keys and conflict.
 const PAIRING_CLAIM_TIMEOUT_RETRIES: u32 = 3;
+
+pub(super) fn prepare_contexts_match(
+    a: &LocalE2eePrepareRequestV2,
+    b: &LocalE2eePrepareRequestV2,
+) -> bool {
+    a.machine_id == b.machine_id
+        && a.account_id == b.account_id
+        && a.workspace_id == b.workspace_id
+        && a.genesis_hash == b.genesis_hash
+        && a.approver_device_id == b.approver_device_id
+        && a.approver_signing_public_key == b.approver_signing_public_key
+        && a.checkpoint_position == b.checkpoint_position
+        && a.checkpoint_hash == b.checkpoint_hash
+        && a.membership_id == b.membership_id
+        && a.pairing_session_id == b.pairing_session_id
+}
 
 fn is_transient_pairing_timeout(err: &PortError) -> bool {
     !RemotePairingExpired::is_error(err) && err.code == ErrorCode::Timeout
@@ -77,6 +93,7 @@ where
 /// Public fields the claimant can compare with the approving device before admission.
 #[derive(Debug, Clone, Copy)]
 pub struct PairingConfirmation<'a> {
+    pub account_id: &'a str,
     pub workspace_id: &'a str,
     pub workspace_name: Option<&'a str>,
     pub account_email: Option<&'a str>,
@@ -178,6 +195,7 @@ impl E2eeMachineLifecycleController {
             .await;
 
         let confirmation = PairingConfirmation {
+            account_id: &offer.account_id,
             workspace_id: &offer.workspace_id,
             workspace_name: described.as_ref().and_then(|d| d.workspace_name.as_deref()),
             account_email: described.as_ref().and_then(|d| d.account_email.as_deref()),
@@ -286,6 +304,105 @@ impl E2eeMachineLifecycleController {
                 "e2ee_pairing_unavailable_retry_same_command"
             },
         ))
+    }
+
+    /// Bind the daemon identity to the restored custody record, never to the CLI argument alone.
+    pub fn paired_sync_bridge(
+        self: &Arc<Self>,
+        env: crate::CloudEnvConfig,
+        account: &str,
+        workspace: &str,
+    ) -> PortResult<Arc<crate::CloudSyncBridge>> {
+        if self
+            .workspaces
+            .read()
+            .get(workspace)
+            .is_none_or(|slot| slot.lock().account_id != account)
+        {
+            return Err(PortError::auth_revoked(
+                "paired machine identity is not mounted",
+            ));
+        }
+        let bridge = crate::CloudSyncBridge::for_paired_machine(
+            env,
+            &self.cfg.profile,
+            &self.cfg.data_dir,
+            account,
+            workspace,
+        )?;
+        bridge.set_e2ee_provider(Some(self.clone()));
+        Ok(bridge)
+    }
+
+    /// Encrypted mounts have already obtained a credential-scoped Streams grant.
+    /// A remote host also needs a live service binding to this machine and genesis.
+    pub(super) async fn verify_paired_machine(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+    ) -> PortResult<()> {
+        use super::{
+            ACTIVATION_FILE, E2eeWorkspaceAccessProvider, REMOTE_BOOTSTRAP_FILE, SecretString,
+        };
+        if machine_id != self.cfg.machine_id || !self.allows_remote_pulls(workspace_id)? {
+            return Err(PortError::auth_revoked(
+                "encrypted machine binding is not active",
+            ));
+        }
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(|| PortError::auth_revoked("encrypted machine is not mounted"))?;
+        let (account, genesis, device, credential) = {
+            let w = slot.lock();
+            (
+                w.account_id.clone(),
+                w.genesis_hash,
+                w.device_id,
+                SecretString::new(hex::encode(*w.device_credential)),
+            )
+        };
+        let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?;
+        if dir.join(REMOTE_BOOTSTRAP_FILE).try_exists().map_err(|e| {
+            PortError::from_source(
+                PortErrorKind::Unavailable,
+                "cannot inspect machine bootstrap",
+                e,
+            )
+        })? {
+            self.machine_backend
+                .pairing_bootstrap(workspace_id, &credential, machine_id)
+                .await?
+                .verify_workspace_scope(Some(&account), workspace_id, Some(genesis))?;
+        } else {
+            // A locally paired host has an activation receipt instead of a remote
+            // service bootstrap. Require it to match the mounted device that
+            // obtained the workspace grant, even if a bootstrap file disappeared.
+            let activation: serde_json::Value = fs::read(dir.join(ACTIVATION_FILE))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .ok_or_else(|| PortError::auth_revoked("missing machine activation"))?;
+            if activation["accountId"] != account
+                || activation["workspaceId"] != workspace_id
+                || activation["machineId"] != machine_id
+                || activation["deviceId"] != hex::encode(device)
+                || activation["genesisHash"] != hex::encode(genesis)
+            {
+                return Err(PortError::auth_revoked("machine activation mismatch"));
+            }
+        }
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+            || !self.allows_remote_pulls(workspace_id)?
+        {
+            return Err(PortError::auth_revoked("encrypted machine binding changed"));
+        }
+        Ok(())
     }
 
     pub(super) async fn load_or_prepare_remote_material(

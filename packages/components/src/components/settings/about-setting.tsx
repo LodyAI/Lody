@@ -14,7 +14,7 @@ import { BetaFeaturesSection } from './beta-features-setting';
 import { ExperimentalFeatureRows } from './experimental-features-setting';
 import { CompactLinkRow, CompactRow, CompactSection } from './compact-layout';
 import { settingContainerClass } from '.';
-import { useElectronUpdaterState } from '@/hooks/use-electron-updater-state';
+import { useElectronUpdater } from '@/hooks/use-electron-updater-state';
 import { OpenSourceAttributionsDialog } from './open-source-attributions-dialog';
 import { JoinCommunityDialog } from './join-community-dialog';
 import { UsageSharingRow } from './usage-sharing-row';
@@ -28,16 +28,7 @@ import { clearDesktopOnboardingFlowId } from '@/components/onboarding/onboarding
 import { useIsMobile } from '@/hooks/use-mobile';
 import { MobileAboutSettings } from '@/components/mobile/mobile-about-settings';
 import { collectClientBuildInfo } from '@/lib/client-build-info';
-
-const buildInfo = collectClientBuildInfo();
-const BUILD_DATE = buildInfo.buildDate ?? 'development';
-const GIT_COMMIT = buildInfo.build ?? 'unknown';
-const OSS_GIT_COMMIT = buildInfo.ossCommit ?? null;
-const RELEASE_CHANNEL = buildInfo.releaseChannel ?? null;
-// Build-time linked client version, injected by the web build. Used when there
-// is no Electron updater state (i.e. on the web) so the About panel still shows
-// a version number.
-const APP_VERSION = buildInfo.appVersion || null;
+import { formatRuntimeDiagnostics, resolveAboutDisplayVersion } from './about-version';
 
 const MONO = 'var(--font-mono, ui-monospace, monospace)';
 
@@ -381,8 +372,12 @@ function DevbarSettingsControls() {
 
 export function AboutSettingsComponent() {
   const { t, i18n } = useTranslation();
-  const updaterState = useElectronUpdaterState();
-  const [isInstalling, setIsInstalling] = useState(false);
+  const {
+    state: updaterState,
+    isInstalling,
+    checkForUpdates,
+    quitAndInstall,
+  } = useElectronUpdater();
   const [developerModeRevealed, setDeveloperModeRevealed] = useState(false);
   const [communityOpen, setCommunityOpen] = useState(false);
   const isMobile = useIsMobile();
@@ -397,42 +392,43 @@ export function AboutSettingsComponent() {
     void openExternalUrl(url);
   }, [i18n.resolvedLanguage]);
 
-  const handleCheckForUpdates = useCallback(async () => {
-    if (!getIpcServices()) return;
-    await getIpcServices()!.updater.checkForUpdates();
-  }, []);
+  const handleCheckForUpdates = useCallback(() => {
+    void checkForUpdates();
+  }, [checkForUpdates]);
 
-  const handleQuitAndInstall = useCallback(async () => {
-    if (!getIpcServices()) return;
-    setIsInstalling(true);
-    const result = await getIpcServices()!.updater.quitAndInstall();
-    if (!result.ok) {
-      setIsInstalling(false);
-    }
-  }, []);
+  const handleQuitAndInstall = useCallback(() => {
+    void quitAndInstall();
+  }, [quitAndInstall]);
+
+  const buildInfo = collectClientBuildInfo();
+  const buildDate = buildInfo.buildDate ?? 'development';
+  const gitCommit = buildInfo.build ?? 'unknown';
+  const ossGitCommit = buildInfo.ossCommit ?? null;
+  const releaseChannel = buildInfo.releaseChannel ?? null;
 
   const phase = updaterState?.phase;
   const isChecking = phase === 'checking';
   const isDownloaded = phase === 'downloaded';
   const showStatus =
     phase === 'up_to_date' || phase === 'error' || phase === 'downloading' || phase === 'disabled';
-  // Electron reports its running version through the updater; on the web there
-  // is no updater, so fall back to the build-time linked client version.
-  const displayVersion = updaterState?.currentVersion ?? APP_VERSION;
+  const displayVersion = resolveAboutDisplayVersion({
+    updaterVersion: updaterState?.currentVersion,
+    appVersion: buildInfo.appVersion,
+  });
 
   if (isMobile) return <MobileAboutSettings />;
 
   const buildFacts: ReactNode[] = [
-    ...(RELEASE_CHANNEL !== null ? [t(`settings.about.channel.${RELEASE_CHANNEL}`)] : []),
-    t('settings.about.builtAt', 'Built {{date}}', { date: formatBuildDate(BUILD_DATE) }),
-    <span key="commit" {...stylex.props(styles.value)} title={GIT_COMMIT}>
-      {GIT_COMMIT.slice(0, 8)}
+    ...(releaseChannel !== null ? [t(`settings.about.channel.${releaseChannel}`)] : []),
+    t('settings.about.builtAt', 'Built {{date}}', { date: formatBuildDate(buildDate) }),
+    <span key="commit" {...stylex.props(styles.value)} title={gitCommit}>
+      {gitCommit.slice(0, 8)}
     </span>,
-    ...(OSS_GIT_COMMIT !== null
+    ...(ossGitCommit !== null
       ? [
-          <span key="oss" title={OSS_GIT_COMMIT}>
+          <span key="oss" title={ossGitCommit}>
             {t('settings.about.ossCommitShort', 'Open source')}{' '}
-            <span {...stylex.props(styles.value)}>{OSS_GIT_COMMIT.slice(0, 8)}</span>
+            <span {...stylex.props(styles.value)}>{ossGitCommit.slice(0, 8)}</span>
           </span>,
         ]
       : []),
@@ -585,6 +581,7 @@ export function EarlyAccessSection({
   const { t } = useTranslation();
   const [developerModeEnabled, setDeveloperModeEnabled] = useAtom(developerModeEnabledAtom);
   const showDeveloperModeSwitch = developerModeEnabled || developerModeRevealed;
+  const runtimeDiagnostics = formatRuntimeDiagnostics();
   return (
     <CompactSection title={t('settings.about.earlyAccess', 'Early access')}>
       <ExperimentalFeatureRows />
@@ -608,6 +605,13 @@ export function EarlyAccessSection({
             }}
             aria-label={t('settings.about.developerMode', 'Developer mode')}
           />
+        </CompactRow>
+      )}
+      {developerModeEnabled && runtimeDiagnostics && (
+        <CompactRow label={t('settings.about.runtimeDiagnostics', 'Runtime')}>
+          <span data-text-selectable {...stylex.props(styles.value)}>
+            {runtimeDiagnostics}
+          </span>
         </CompactRow>
       )}
       {developerModeEnabled && <DevbarSettingsControls />}

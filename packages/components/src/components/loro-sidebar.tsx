@@ -4,10 +4,13 @@ import { colors } from '@lody/ui/tokens/colors.stylex';
 import { avatar as avatarTokens } from '@lody/ui/avatar/avatar.tokens.stylex';
 import { EncryptedWorkspaceMark } from '@/components/e2ee/encrypted-workspace-mark';
 import { useWorkspaceFeature } from '@/hooks/use-workspace-feature';
+import { useLatestRef } from '@/hooks/use-latest-ref';
 import { useTranslation } from 'react-i18next';
 import { isElectronRenderer, isMacOSElectronRenderer } from '@/lib/electron';
 import { ContextMenu } from '@lody/ui/context-menu';
 import { isNewWindowClick, openDesktopWindow } from '@/lib/desktop-window';
+import { PinSectionNameDialog, type SidebarPinSectionMenu } from './pin-section-menu';
+import { pinSectionKey } from './pinned-rows-dnd';
 import {
   type ComponentPropsWithoutRef,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -60,6 +63,8 @@ import { commands, type ShortcutCommandId } from '@/lib/commands';
 import { setCommandPaletteOpen } from '@/lib/commands/palette-state';
 import { Menu } from '@/ui/menu';
 import { ScrollArea } from '@lody/ui/scroll-area';
+import { BotSidebarAvatar } from '@/components/bot/lody-bot-icon';
+import { LodyBotIcon } from '@/components/bot/bot-icon-svg';
 import {
   AppWindow,
   Archive,
@@ -74,7 +79,6 @@ import {
   Link2,
   ListFilter,
   MessageSquareMore,
-  ArrowLeft,
   Plus,
   Search,
   Settings,
@@ -274,6 +278,25 @@ const shellStyles = stylex.create({
     flexShrink: 0,
     fontVariantNumeric: 'tabular-nums',
     color: themeColors.mutedForeground,
+  },
+  /** Right-aligned circular unread badge on navigation rows (e.g. Bot). */
+  navUnreadBadge: {
+    marginLeft: 'auto',
+    flexShrink: 0,
+    display: 'inline-flex',
+    alignItems: 'center',
+    justifyContent: 'center',
+    minWidth: '18px',
+    height: '18px',
+    paddingInline: '5px',
+    borderRadius: themeRadius.full,
+    backgroundColor: themeColors.primary,
+    color: themeColors.primaryForeground,
+    fontSize: '11px',
+    fontWeight: themeFontWeight.semibold,
+    lineHeight: 1,
+    fontVariantNumeric: 'tabular-nums',
+    userSelect: 'none',
   },
   /** The sidebar's own plane. */
   shell: {
@@ -478,26 +501,7 @@ const shellStyles = stylex.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  /** The archive glyph, and the arrow that replaces it while hovered. */
   glyphFull: { width: '100%', height: '100%' },
-  archiveRest: {
-    display: {
-      default: 'block',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'none',
-      },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'none',
-    },
-  },
-  archiveBack: {
-    display: {
-      default: 'none',
-      '@media (hover: hover)': {
-        [stylex.when.ancestor(':is([aria-current="page"]):hover')]: 'block',
-      },
-      [stylex.when.ancestor(':is([aria-current="page"]):focus-visible')]: 'block',
-    },
-  },
   /** The desktop workspace row. */
   desktopIdentity: {
     display: 'flex',
@@ -569,7 +573,7 @@ const shellStyles = stylex.create({
   pinnedBottom: { paddingBottom: themeSpace[1] },
 });
 
-export type LoroSidebarNavKey = 'home' | 'archive' | 'schedules' | 'today' | 'prs';
+export type LoroSidebarNavKey = 'home' | 'bot' | 'archive' | 'schedules' | 'today' | 'prs';
 
 export type LoroSidebarChatScope = 'my' | 'team';
 export type LoroSidebarOrganizeMode = SidebarOrganizeMode;
@@ -675,6 +679,16 @@ export interface LoroSidebarProps {
   activeNav?: LoroSidebarNavKey | null;
 
   topContent?: ReactNode;
+  /** Trailing attention badge count on the standalone Bot nav entry. */
+  botBadge?: number;
+  /** Whether the user has completed Bot onboarding in this workspace. */
+  hasBot?: boolean;
+  /** User-chosen name of their Bot; replaces "Bot" in the sidebar once created. */
+  botName?: string | null;
+  /** Optional custom circular avatar URL/data URL for the user's Bot. */
+  botAvatarUrl?: string | null;
+  /** Collapsible specialist Bots section rendered at the top of the scrolling list. */
+  specialistBotsSlot?: ReactNode;
   /** The filter trigger element rendered in-flow on the first visible section
       header. Caller-owned so its open state survives remounting between slots. */
   desktopFilterAction?: ReactNode;
@@ -694,6 +708,12 @@ export interface LoroSidebarProps {
    */
   afterSessionListContent?: ReactNode;
   bottomFloatingContent?: ReactNode;
+  /**
+   * Optional desktop-only control replacing the footer Help menu button (used
+   * for the persistent downloaded-update restart action). Mobile always keeps
+   * the Help menu.
+   */
+  footerLeadingAction?: ReactNode;
 
   repoSections?: LoroSidebarRepoSection[];
   chats?: LoroSidebarChatItem[];
@@ -827,6 +847,8 @@ export interface LoroSidebarProps {
   onInviteClicked?: () => void;
   onLinkRepoClicked?: () => void;
   onHomeClicked?: () => void;
+  /** Opens the workspace's standalone Bot main interface. */
+  onBotClicked?: () => void;
   onArchiveClicked?: () => void;
   /** Shows the Schedules entry; absent where there is nowhere to go. */
   onSchedulesClicked?: () => void;
@@ -1220,6 +1242,7 @@ export function NavButton({
   icon,
   onClick,
   action,
+  badge,
   shortcut,
 }: {
   active: boolean;
@@ -1227,6 +1250,8 @@ export function NavButton({
   label: ReactNode;
   icon: ReactNode;
   onClick?: () => void;
+  /** Unread/attention count badge rendered next to the label. */
+  badge?: number;
   /**
    * The row's command binding (registry syntax), shown as key caps at the row's
    * end while it is hovered or focused, so the resting sidebar stays quiet.
@@ -1284,6 +1309,11 @@ export function NavButton({
           {icon}
         </span>
         <span {...stylex.props(shellStyles.navLabel)}>{label}</span>
+        {badge !== undefined && badge > 0 ? (
+          <span data-nav-unread-badge="" {...stylex.props(shellStyles.navUnreadBadge)}>
+            {badge > 99 ? '99+' : badge}
+          </span>
+        ) : null}
         {shortcut && !isMobile ? <NavShortcut binding={shortcut} selected={active} /> : null}
       </button>
       {action ? <span {...stylex.props(shellStyles.navAction)}>{action}</span> : null}
@@ -1330,11 +1360,17 @@ export const LoroSidebar = memo(function LoroSidebar({
   maxWidth = MAX_DESKTOP_SIDEBAR_WIDTH,
   activeNav = null,
   topContent,
+  botBadge,
+  hasBot = false,
+  botName,
+  botAvatarUrl,
+  specialistBotsSlot,
   desktopFilterAction,
   desktopFilterBar,
   onFilterShortcut,
   afterSessionListContent,
   bottomFloatingContent,
+  footerLeadingAction = null,
   repoSections = defaultRepoSections,
   chats = defaultChats,
   sessionListProps,
@@ -1394,6 +1430,7 @@ export const LoroSidebar = memo(function LoroSidebar({
   onInviteClicked,
   onLinkRepoClicked,
   onHomeClicked,
+  onBotClicked,
   onArchiveClicked,
   onSchedulesClicked,
   onTodayClicked,
@@ -1573,6 +1610,54 @@ export const LoroSidebar = memo(function LoroSidebar({
     () => pinnedSections ?? [{ id: null, name: '', items: pinnedItems ?? [] }],
     [pinnedItems, pinnedSections]
   );
+  const [createSectionMoveItemId, setCreateSectionMoveItemId] = useState<string | null>(null);
+  const hiddenPinSectionKeysRef = useLatestRef(hiddenPinSectionKeys);
+  const userSectionHeadsKey = resolvedPinnedSections
+    .filter((section) => section.id !== null)
+    .map((section) => `${section.id}\u0000${section.name}`)
+    .join('\u0001');
+  const userSectionHeads = useMemo(
+    () =>
+      userSectionHeadsKey
+        ? userSectionHeadsKey.split('\u0001').map((entry) => {
+            const sep = entry.indexOf('\u0000');
+            return { id: entry.slice(0, sep), name: entry.slice(sep + 1) };
+          })
+        : [],
+    [userSectionHeadsKey]
+  );
+  const onDropPinnedItem = pinSectionActions?.onDropItem;
+  const moveToSectionFromRow = useCallback(
+    (itemId: string, sectionId: string | null) => {
+      const key = pinSectionKey(sectionId);
+      if (hiddenPinSectionKeysRef.current?.[key]) onSetPinSectionHidden?.(key, false);
+      onDropPinnedItem?.(itemId, sectionId, 0);
+    },
+    [hiddenPinSectionKeysRef, onDropPinnedItem, onSetPinSectionHidden]
+  );
+  const openCreateSectionForRow = useCallback((itemId: string) => {
+    setCreateSectionMoveItemId(itemId);
+  }, []);
+  const unpinnedPinSectionMenu = useMemo<SidebarPinSectionMenu | undefined>(() => {
+    if (!onDropPinnedItem) return undefined;
+    return {
+      sections: [{ id: null, name: mergedLabels.pinned }, ...userSectionHeads],
+      currentSectionId: undefined,
+      onMove: moveToSectionFromRow,
+      onCreate: openCreateSectionForRow,
+      labels: {
+        moveToSection: t('sidebar.pinSections.moveToSection', 'Move to Section'),
+        newSection: t('sidebar.pinSections.newSection', 'New Section…'),
+      },
+    };
+  }, [
+    mergedLabels.pinned,
+    moveToSectionFromRow,
+    onDropPinnedItem,
+    openCreateSectionForRow,
+    t,
+    userSectionHeads,
+  ]);
   const pinnedListProps = useMemo(
     () => ({
       now,
@@ -2140,6 +2225,22 @@ export const LoroSidebar = memo(function LoroSidebar({
             onClick={onHomeClicked}
             shortcut={newChatBinding}
           />
+          {onBotClicked ? (
+            <NavButton
+              active={activeNav === 'bot'}
+              isMobile={isMobile}
+              label={hasBot && botName?.trim() ? botName.trim() : t('bot.nav', 'Bot')}
+              icon={
+                hasBot ? (
+                  <BotSidebarAvatar avatarUrl={botAvatarUrl} active={activeNav === 'bot'} />
+                ) : (
+                  <LodyBotIcon {...stylex.props(shellStyles.glyph16)} strokeWidth={1.5} />
+                )
+              }
+              badge={botBadge && botBadge > 0 ? botBadge : undefined}
+              onClick={onBotClicked}
+            />
+          ) : null}
           {onTodayClicked && !isMobile ? (
             <NavButton
               active={activeNav === 'today'}
@@ -2202,6 +2303,7 @@ export const LoroSidebar = memo(function LoroSidebar({
           }
         >
           <div {...stylex.props(shellStyles.relative)}>
+            {specialistBotsSlot}
             <PluginSidebar
               workspaceId={currentWorkspaceId}
               activeSessionId={updatedSelectedItemId ?? sessionListProps?.selectedSessionId}
@@ -2275,6 +2377,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onMoveItemToFocus={onMoveUpdatedItemToFocus}
                       onDropFocusSession={onDropFocusItem}
                       onDropFocusIntoPinSection={pinSectionActions?.onDropItem}
+                      pinSectionMenu={unpinnedPinSectionMenu}
                       onCopyItemUrl={onCopyUpdatedItemUrl}
                       onShareItemWithTeam={onShareUpdatedItemWithTeam}
                       onOpenPullRequest={onOpenUpdatedItemPullRequest}
@@ -2303,6 +2406,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                   {sessionListProps ? (
                     <SessionList
                       {...sessionListProps}
+                      pinSectionMenu={sessionListProps.pinSectionMenu ?? unpinnedPinSectionMenu}
                       onMarkSectionRead={onMarkSectionRead}
                       className={sessionListClassName}
                       emptyState={workspaceEmptyState}
@@ -2342,6 +2446,7 @@ export const LoroSidebar = memo(function LoroSidebar({
                       onSnoozeItem={onSnoozeUpdatedItem}
                       onSettleItem={onSettleUpdatedItem}
                       onMoveItemToFocus={onMoveUpdatedItemToFocus}
+                      pinSectionMenu={unpinnedPinSectionMenu}
                       onCopyItemUrl={onCopyUpdatedItemUrl}
                       onShareItemWithTeam={onShareUpdatedItemWithTeam}
                       onOpenPullRequest={onOpenUpdatedItemPullRequest}
@@ -2448,64 +2553,63 @@ export const LoroSidebar = memo(function LoroSidebar({
             </div>
           ) : null}
           <div {...stylex.props(footerStyles.actions)}>
-            <Menu.Root>
-              <Menu.Trigger
-                render={
-                  <IconButton label={t('menu.help', 'Help')}>
-                    <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-                  </IconButton>
-                }
-              />
-              <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
-                <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
-                  {mergedLabels.docs}
-                </Menu.Item>
-                <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
-                  {t('sidebar.github', 'GitHub')}
-                </Menu.Item>
-                <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
-                  {mergedLabels.joinCommunity}
-                </Menu.Item>
-                <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
-                  {mergedLabels.feedback}
-                </Menu.Item>
-                <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
-                  {mergedLabels.bugReport}
-                </Menu.Item>
-              </Menu.Content>
-            </Menu.Root>
-
-            {/* While Archive is open, its button returns to the previous page
-                (Home when there is no history). */}
-            {activeNav === 'archive' ? (
-              <IconButton
-                label={t('archive.leave', 'Leave Archive')}
-                title={t('archive.leave', 'Leave Archive')}
-                active
-                className={stylex.props(stylex.defaultMarker()).className}
-                onClick={() => {
-                  if (canGoBack && commands.execute('nav.back')) return;
-                  if (canGoBack) {
-                    window.history.back();
-                    return;
-                  }
-                  onHomeClicked?.();
-                }}
-              >
-                <Archive
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveRest).className}
-                />
-                <ArrowLeft
-                  strokeWidth={1.5}
-                  className={stylex.props(shellStyles.glyphFull, shellStyles.archiveBack).className}
-                />
-              </IconButton>
+            {!isMobile && footerLeadingAction ? (
+              footerLeadingAction
             ) : (
-              <IconButton label={t('archive.title', 'Archive')} onClick={onArchiveClicked}>
-                <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
-              </IconButton>
+              <Menu.Root>
+                <Menu.Trigger
+                  render={
+                    <IconButton label={t('menu.help', 'Help')}>
+                      <CircleHelp {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+                    </IconButton>
+                  }
+                />
+                <Menu.Content side={isMobile ? 'top' : 'right'} align="end" minWidth={160}>
+                  <Menu.Item icon={BookOpen} onClick={() => onDocsClicked?.()}>
+                    {mergedLabels.docs}
+                  </Menu.Item>
+                  <Menu.Item icon={Github} onClick={() => onGithubClicked?.()}>
+                    {t('sidebar.github', 'GitHub')}
+                  </Menu.Item>
+                  <Menu.Item icon={Users} onClick={() => onJoinCommunityClicked?.()}>
+                    {mergedLabels.joinCommunity}
+                  </Menu.Item>
+                  <Menu.Item icon={MessageSquareMore} onClick={() => onFeedbackClicked?.()}>
+                    {mergedLabels.feedback}
+                  </Menu.Item>
+                  <Menu.Item icon={Bug} onClick={() => onBugReportClicked?.()}>
+                    {mergedLabels.bugReport}
+                  </Menu.Item>
+                </Menu.Content>
+              </Menu.Root>
             )}
+
+            {/* Keep the Archive icon steady while active; WebArchiveScreen's
+                header owns the explicit back affordance. Clicking the active
+                icon still returns cleanly to the previous page or Home. */}
+            <IconButton
+              label={
+                activeNav === 'archive'
+                  ? t('archive.leave', 'Leave Archive')
+                  : t('archive.title', 'Archive')
+              }
+              title={activeNav === 'archive' ? t('archive.leave', 'Leave Archive') : undefined}
+              active={activeNav === 'archive'}
+              onClick={
+                activeNav === 'archive'
+                  ? () => {
+                      if (canGoBack && commands.execute('nav.back')) return;
+                      if (canGoBack) {
+                        window.history.back();
+                        return;
+                      }
+                      onHomeClicked?.();
+                    }
+                  : onArchiveClicked
+              }
+            >
+              <Archive {...stylex.props(shellStyles.glyphFull)} strokeWidth={1.5} />
+            </IconButton>
 
             <IconButton
               label={t('settings.title', 'Settings')}
@@ -2538,6 +2642,20 @@ export const LoroSidebar = memo(function LoroSidebar({
           ) : null}
         </div>
       </div>
+      {pinSectionActions ? (
+        <PinSectionNameDialog
+          target={
+            createSectionMoveItemId !== null
+              ? { kind: 'create', moveItemId: createSectionMoveItemId }
+              : null
+          }
+          onClose={() => setCreateSectionMoveItemId(null)}
+          onSubmit={async (name) => {
+            if (createSectionMoveItemId === null) return;
+            await pinSectionActions.onCreateSection(name, createSectionMoveItemId);
+          }}
+        />
+      ) : null}
     </div>
   );
 });

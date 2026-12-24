@@ -47,7 +47,7 @@ export function toSorbetMirrorProvider(provider: CustomProviderDefinition): Sorb
  * handle so a single read cannot interleave a Provider list with a catalog that
  * already includes a Provider it does not (or the other way round).
  */
-async function readSorbetStore(
+export async function readSorbetStore(
   dataDirectory: string,
   signal?: AbortSignal
 ): Promise<SorbetStoreMirror> {

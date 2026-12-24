@@ -79,11 +79,14 @@ and `gitlab-transport.ts`.
   `WorktreeManager` instances or in `.git/config`). Managed GitLab repo IDs must
   match `GITLAB_REPO_ID_RE` (`assertSafeRepoId` rejects traversal/control chars).
   Never set `SessionMeta.repoFullName` for `project.kind === 'gitlab'`.
-- **Capability-gated v2/v3 RPC payloads.** M2 MR review and M3 repository/branch
+- **Capability-gated v2/v3/v4 RPC payloads.** M2 MR review and M3 repository/branch
   actions require `gitHostControl >= 2` and use the wider sealed RPC envelope
   schemas (`MachineGitHostRequestSecretEnvelopeSchema` /
   `MachineGitHostResultSecretEnvelopeSchema`) with application-level diff size
   caps in `gitlab-mr-api.ts`. Read-only PR/MR listing (`list-github-prs`,
-  `list-gitlab-mrs`) requires `gitHostControl >= 3`; `list-github-prs` uses the
-  machine owner's ambient `gh` credentials and must fail closed unless the
-  trusted ingress explicitly verified local IPC or E2EE machine-owner authority.
+  `list-gitlab-mrs`) requires `gitHostControl >= 3`; owner-only read-only GitHub PR
+  details/diff (`github-pr-get-details`, `github-pr-get-changes`,
+  `github-pr-get-file-content`) requires `gitHostControl >= 4`. Every GitHub `gh`
+  control action uses the machine owner's ambient `gh` credentials and must fail
+  closed unless the trusted ingress explicitly verified local IPC or E2EE
+  machine-owner authority.

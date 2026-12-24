@@ -33,8 +33,8 @@ use lody_core::{
     ServerProfile, StreamsTokenPort, WellKnownDiscoveryDoc,
 };
 use lody_mobile_projection::{
-    CheckTurnQuotaResult, CreateSessionRejectReason, CreateSessionResult, QuotaReason,
-    RetryPendingInputResult, RetryPendingInputState, SendTurnResult,
+    CheckTurnQuotaResult, CreateSessionRejectReason, CreateSessionResult, RetryPendingInputResult,
+    RetryPendingInputState, SendTurnResult,
 };
 use lody_ports::{
     MachineAccessCheck, MachineAccessDecision, MachineId, PortError, PortErrorKind, PortResult,
@@ -228,14 +228,14 @@ impl ClientHostBridge for TestHostBridge {
 
 struct PlaintextE2eeEngine {
     modes: Mutex<BTreeMap<WorkspaceId, WorkspaceSecurityMode>>,
-    writer_seed: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl PlaintextE2eeEngine {
-    fn new(seed: [u8; 32]) -> Self {
+    fn new(owner: [u8; 32]) -> Self {
         Self {
             modes: Mutex::new(BTreeMap::new()),
-            writer_seed: seed,
+            owner,
         }
     }
 
@@ -281,8 +281,8 @@ impl ClientE2eeEngine for PlaintextE2eeEngine {
         Ok(bytes.to_vec())
     }
     async fn execute_s5_rpc(&self, method: &str, _params: Value) -> PortResult<Value> {
-        if method == "lodyInternal/roostWriterSeed" {
-            return Ok(json!({ "seedB64": STANDARD.encode(self.writer_seed) }));
+        if method == "lodyInternal/roostWriterOwner" {
+            return Ok(json!({ "ownerB64": STANDARD.encode(self.owner) }));
         }
         Err(PortError::capability_unavailable(method))
     }
@@ -357,7 +357,7 @@ async fn attach_workspace(runtime: &LodyClientRuntime, ws: &WorkspaceId) {
 
 async fn seal_roost_turn(
     roost: &loro_repo_client::RoostHandle,
-    seed: [u8; 32],
+    owner: [u8; 32],
     kind: &str,
     business_id: &str,
     segment_id: &str,
@@ -388,7 +388,7 @@ async fn seal_roost_turn(
                 },
             ],
             RoostWriteBatchOpts {
-                writer_seed_b64: STANDARD.encode(seed),
+                owner_b64: STANDARD.encode(owner),
                 ..RoostWriteBatchOpts::default()
             },
         )
@@ -703,21 +703,6 @@ fn cold_open_session_under_403_and_503_fails_closed_preserves_send_turn_quota_an
             }
         }
 
-        // `checkTurnQuota(free)` on S_loro MUST NOT read phantom `billable_turn_count == Some(0)`.
-        let quota_loro_403 = rt_b403
-            .runtime_call(
-                Some(&ws),
-                "checkTurnQuota",
-                json!({
-                    "workspaceId": ws.0,
-                    "sessionId": sid_loro.0,
-                    "billingEntitlement": { "effectivePlanTier": "free", "checkoutPending": false }
-                }),
-            )
-            .await
-            .expect_err("checkTurnQuota on cold S_loro under 403 MUST fail closed");
-        assert_eq!(quota_loro_403.kind, PortErrorKind::Forbidden);
-
         // --- Part 2: Cold Engine B under HTTP 503 (`SimFault::Retryable`) + latched `ReceiveHalted` ---
         cloud.set_sticky_fault(SimOp::Any, "%3Ash%3A", None).await;
         cloud.set_sticky_fault(SimOp::Any, "%3As%3A", None).await;
@@ -935,10 +920,8 @@ fn cold_open_session_under_403_and_503_fails_closed_preserves_send_turn_quota_an
         .expect("decode quota_loro_ok");
         assert_eq!(
             quota_loro_ok,
-            CheckTurnQuotaResult::NotSent {
-                reason: QuotaReason::FreeSessionTurnLimitReached,
-            },
-            "recovered S_loro must reflect all 30 pulled user turns"
+            CheckTurnQuotaResult::Allowed,
+            "recovered free-tier S_loro must not be blocked by removed 30-turn cap"
         );
         let _ = rt_b503
             .runtime_call(

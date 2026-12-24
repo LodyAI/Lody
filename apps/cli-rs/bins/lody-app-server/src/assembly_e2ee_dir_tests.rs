@@ -209,6 +209,10 @@ async fn embedded_daemon_control_backend_uses_desktop_host_cli_token_and_follows
     .expect("host env");
 
     let profile = build_desktop_host_profile_from_env(&host_env).expect("desktop host profile");
+    assert!(
+        profile.supports(lody_ports::PlatformCapability::Billing),
+        "a paid plan is read by the desktop's cloud daemon"
+    );
     let convex_control = Arc::new(
         lody_backend::ConvexControlBackend::from_profile(profile.clone(), None, Arc::clone(&clock))
             .expect("control backend"),
@@ -622,4 +626,112 @@ async fn embedded_daemon_keeps_e2ee_business_rpc_executor_alive_until_stopped() 
         after_stop.message.contains("e2eeBusinessRpc"),
         "expected e2eeBusinessRpc unavailable after stop, got: {after_stop}"
     );
+}
+
+#[cfg(feature = "connected")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_app_server_wires_cloud_notifications_through_backend_adapter() {
+    use lody_ports::{
+        BackendPort, NotificationOutcome, SessionId, TurnOutcomeNotificationRequest, UserId,
+        VirtualClock, WorkspaceId,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let recorded: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let rec_srv = Arc::clone(&recorded);
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 16 * 1024];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                if let Some((_, body)) = raw.split_once("\r\n\r\n")
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(body.trim())
+                {
+                    rec_srv.lock().push(val);
+                }
+            }
+            let resp_body = r#"{"status":"success","value":{"sent":true,"ended":false}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                resp_body.len(),
+                resp_body
+            );
+            drop(sock.write_all(resp.as_bytes()).await);
+        }
+    });
+
+    let origin = format!("http://{addr}");
+    let doc = json!({
+        "schemaVersion": 1,
+        "instanceId": "app-server-notif",
+        "controlApiUrl": origin,
+        "authIssuerUrl": origin,
+        "capabilities": {
+            "capabilities": ["cloudSync", "notifications"]
+        }
+    });
+    let profile = lody_core::ServerProfile::from_discovery_json(
+        &origin,
+        &doc.to_string(),
+        lody_ports::BackendNetworkPolicy::default(),
+    )
+    .expect("discovery profile");
+    let clock: Arc<dyn lody_ports::ClockPort> = Arc::new(VirtualClock::new(1_700_000_000_000));
+    let control_backend: Arc<dyn LodyControlBackend> = Arc::new(
+        lody_backend::ConvexControlBackend::from_profile(
+            profile,
+            Some("embedded_cli_tok".to_string()),
+            clock,
+        )
+        .expect("convex control backend"),
+    );
+    let adapter = AppServerControlBackendPortAdapter::new(control_backend);
+    let notif = adapter
+        .notifications()
+        .expect("embedded AppServerControlBackendPortAdapter must expose CloudNotificationPort");
+    notif
+        .notify_session_completed(&TurnOutcomeNotificationRequest {
+            workspace_id: WorkspaceId("ws-embedded".to_string()),
+            workspace_slug: "ws-embedded".to_string(),
+            session_id: SessionId("sess-embedded".to_string()),
+            user_id: UserId("user-embedded".to_string()),
+            occurrence_id: "turn-embedded".to_string(),
+            outcome: NotificationOutcome::Succeeded,
+            presentation: None,
+        })
+        .expect("notify_session_completed through embedded adapter");
+
+    let la_res = notif
+        .sync_live_activity_summary(&lody_ports::LiveActivitySummaryRequest {
+            workspace_id: WorkspaceId("ws-embedded".to_string()),
+            user_id: UserId("user-embedded".to_string()),
+            activity_id: "lody-conversations:v5:ws-embedded:user-embedded".to_string(),
+            total_count: 1,
+            status_counts: lody_ports::LiveActivityStatusCounts {
+                permission: 0,
+                question: 0,
+                running: 1,
+                unread: 0,
+            },
+            items: Vec::new(),
+            updated_at: 1_700_000_000_000,
+        })
+        .expect("sync_live_activity_summary through embedded adapter");
+    assert!(la_res.sent);
+
+    let log = recorded.lock();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["path"], "notifications:notifySessionCompleted");
+    assert_eq!(log[0]["args"]["cliToken"], "embedded_cli_tok");
+    assert_eq!(log[0]["args"]["outcome"], "succeeded");
+    assert!(log[0]["args"].get("presentation").is_none());
+    assert_eq!(log[1]["path"], "notifications:syncLiveActivitySummary");
+    assert_eq!(
+        log[1]["args"]["activityId"],
+        "lody-conversations:v5:ws-embedded:user-embedded"
+    );
+    server.abort();
 }

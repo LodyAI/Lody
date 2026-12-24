@@ -1,11 +1,13 @@
-import { space } from '@lody/ui/tokens/scales.stylex';
+import { space, text } from '@lody/ui/tokens/scales.stylex';
 import { useId, useState, type RefObject } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as stylex from '@stylexjs/stylex';
 import { Button } from '@lody/ui/button';
+import { Collapsible } from '@lody/ui/collapsible';
 import { Input } from '@lody/ui/input';
 import { NumberField } from '@lody/ui/number-field';
 import { Select } from '@lody/ui/select';
+import { Separator } from '@lody/ui/separator';
 import { Slider } from '@lody/ui/slider';
 import { Switch } from '@lody/ui/switch';
 import { colors } from '@lody/ui/tokens/colors.stylex';
@@ -36,46 +38,107 @@ import {
 
 const styles = stylex.create({
   fields: { display: 'flex', flexDirection: 'column', gap: space[4] },
-  delay: { display: 'flex', flexDirection: 'column', gap: space[1] },
+  delay: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
   readout: {
     display: 'flex',
     flexWrap: 'wrap',
     alignItems: 'baseline',
     justifyContent: 'space-between',
     columnGap: space[3],
+    rowGap: space[1],
     fontVariantNumeric: 'tabular-nums',
   },
-  readoutDelay: { color: colors.label, fontSize: '1.2em', fontWeight: 500 },
-  readoutInstant: { color: colors.secondaryLabel, fontSize: '0.9em' },
-  field: { display: 'flex', flexDirection: 'column', gap: space[1.5] },
-  fieldLabel: {
-    display: 'flex',
-    justifyContent: 'space-between',
-    gap: space[3],
-    fontSize: '0.9em',
+  readoutDelay: {
+    color: colors.label,
+    fontSize: text.headlineSize,
+    lineHeight: text.headlineLeading,
+    fontWeight: 500,
+    letterSpacing: '-0.015em',
   },
-  zone: { color: colors.secondaryLabel },
+  readoutInstant: {
+    color: colors.secondaryLabel,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+  },
+  rows: { display: 'flex', flexDirection: 'column', gap: space[3] },
+  fieldRow: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    columnGap: space[3],
+    rowGap: space[1.5],
+  },
+  fieldMeta: {
+    display: 'flex',
+    flexDirection: 'column',
+    minWidth: 0,
+    cursor: 'pointer',
+  },
+  rowLabel: {
+    color: colors.label,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 400,
+    cursor: 'pointer',
+  },
+  subLabel: {
+    color: colors.secondaryLabel,
+    fontSize: text.subheadlineSize,
+    lineHeight: text.subheadlineLeading,
+    fontWeight: 400,
+  },
+  zone: {
+    color: colors.tertiaryLabel,
+    fontSize: text.captionSize,
+    lineHeight: text.captionLeading,
+  },
+  dateInput: {
+    width: 'auto',
+    maxWidth: '100%',
+    flexShrink: 0,
+    fontVariantNumeric: 'tabular-nums',
+  },
   row: {
     display: 'flex',
-    minHeight: space[8],
+    minHeight: '28px',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: space[3],
-    fontSize: '0.9em',
   },
   interval: { display: 'flex', alignItems: 'center', gap: space[2] },
   // Both widths are stated here: a select trigger fills its parent, which would
   // otherwise squeeze the number out of its own box.
-  count: { width: '6.5rem', flexShrink: 0 },
+  count: { width: '5.25rem', flexShrink: 0 },
+  numeric: { fontVariantNumeric: 'tabular-nums' },
   unit: { width: '6.5rem', flexShrink: 0 },
   // The browser draws the calendar icon and its popup, and reads the OS scheme
   // from <body> rather than the theme chosen in the app.
   lightControl: { colorScheme: 'light' },
   darkControl: { colorScheme: 'dark' },
-  repeat: { display: 'flex', flexDirection: 'column', gap: space[2] },
-  hint: { color: colors.secondaryLabel, fontSize: '0.85em', lineHeight: 1.45, margin: 0 },
-  warning: { color: colors.warning, fontSize: '0.85em', lineHeight: 1.45, margin: 0 },
-  error: { color: colors.label, fontSize: '0.85em', margin: 0 },
+  repeat: { display: 'flex', flexDirection: 'column' },
+  repeatDetails: {
+    display: 'flex',
+    flexDirection: 'column',
+    gap: space[2],
+    paddingTop: space[2],
+  },
+  warning: {
+    color: colors.warning,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    margin: 0,
+  },
+  error: {
+    color: colors.destructive,
+    fontSize: text.footnoteSize,
+    lineHeight: text.footnoteLeading,
+    margin: 0,
+  },
+  removeAction: {
+    marginInlineStart: { default: `calc(${space[3]} * -1)`, '@media (max-width: 480px)': 0 },
+    marginInlineEnd: { default: 'auto', '@media (max-width: 480px)': 0 },
+  },
 });
 
 const STOP_POSITIONS = DELAY_STOPS.map((stop) => stop.position);
@@ -109,9 +172,15 @@ export function ScheduledMessageTimeFields({
   targetIsCloudMachine?: boolean;
 }) {
   const { t, i18n } = useTranslation();
+  const dateInputId = useId();
   const repeatId = useId();
   const theme = useResolvedTheme();
   const [typed, setTyped] = useState<string | null>(null);
+  const [lastRepeat, setLastRepeat] = useState<ScheduledRepeat>(repeat ?? DEFAULT_REPEAT);
+  const shownRepeat = repeat ?? lastRepeat;
+  if (repeat && (repeat.every !== lastRepeat.every || repeat.unit !== lastRepeat.unit)) {
+    setLastRepeat(repeat);
+  }
   // "3 days later" is counted from the last choice, not from each render, so it
   // does not decay to "2 days 23 hours" while the dialog is open.
   const [anchor, setAnchor] = useState(() => now ?? getServerNow());
@@ -154,7 +223,9 @@ export function ScheduledMessageTimeFields({
       <div {...stylex.props(styles.delay)}>
         <div {...stylex.props(styles.readout)}>
           <span {...stylex.props(styles.readoutDelay)}>{readout}</span>
-          <span {...stylex.props(styles.readoutInstant)}>{instantLabel}</span>
+          {instantLabel ? (
+            <span {...stylex.props(styles.readoutInstant)}>{instantLabel}</span>
+          ) : null}
         </div>
         <Slider
           aria-label={t('scheduledMessage.sendAfter')}
@@ -182,112 +253,117 @@ export function ScheduledMessageTimeFields({
           }}
         />
       </div>
-      <label {...stylex.props(styles.field)}>
-        <span {...stylex.props(styles.fieldLabel)}>
-          {t('scheduledMessage.dateAndTime')}
-          <span {...stylex.props(styles.zone)}>{timeZone}</span>
-        </span>
-        <Input
-          type="datetime-local"
-          className={
-            stylex.props(theme === 'dark' ? styles.darkControl : styles.lightControl).className
-          }
-          value={local}
-          disabled={disabled}
-          aria-invalid={invalid}
-          onBlur={() => {
-            if (Number.isFinite(instant)) setTyped(null);
-          }}
-          onChange={(event) => {
-            setTyped(event.target.value);
-            setAnchor(now ?? getServerNow());
-            const next = zonedLocalInputToInstant(event.target.value, timeZone);
-            onChange(next === null ? '' : new Date(next).toISOString());
-          }}
-        />
-      </label>
-      {invalid ? (
-        <p role="alert" {...stylex.props(styles.error)}>
-          {t('scheduledMessage.futureTime')}
-        </p>
-      ) : null}
-      {onRepeatChange ? (
-        <div {...stylex.props(styles.repeat)}>
-          <div {...stylex.props(styles.row)}>
-            <label htmlFor={repeatId}>{t('schedules.repeat.label', 'Repeat')}</label>
-            <Switch
-              id={repeatId}
-              checked={!!repeat}
-              disabled={disabled}
-              onCheckedChange={(on) => onRepeatChange(on ? DEFAULT_REPEAT : undefined)}
-            />
-          </div>
-          {repeat ? (
-            <>
-              <div {...stylex.props(styles.row)}>
-                <span>{t('schedules.repeat.every', 'Every')}</span>
-                <div {...stylex.props(styles.interval)}>
-                  <NumberField.Root
-                    className={stylex.props(styles.count).className}
-                    value={repeat.every}
-                    min={1}
-                    max={REPEAT_EVERY_MAX}
-                    disabled={disabled}
-                    onValueChange={(every) => {
-                      // An emptied field is not a choice; the last number stays.
-                      if (every !== null && Number.isInteger(every) && every >= 1)
-                        onRepeatChange({ ...repeat, every });
-                    }}
-                  >
-                    <NumberField.Group size="small">
-                      <NumberField.Input aria-label={t('scheduledMessage.repeatCount')} />
-                      <NumberField.Decrement aria-label={t('scheduledMessage.repeatDecrease')} />
-                      <NumberField.Increment aria-label={t('scheduledMessage.repeatIncrease')} />
-                    </NumberField.Group>
-                  </NumberField.Root>
-                  <div {...stylex.props(styles.unit)}>
-                    <Select.Root
-                      value={repeat.unit}
-                      disabled={disabled}
-                      items={REPEAT_UNITS.map((unit) => ({ value: unit, label: unitLabels[unit] }))}
-                      onValueChange={(unit) => {
-                        const next = REPEAT_UNITS.find((entry) => entry === unit);
-                        if (next) onRepeatChange({ ...repeat, unit: next });
+      <Separator />
+      <div {...stylex.props(styles.rows)}>
+        <div {...stylex.props(styles.fieldRow)}>
+          <label htmlFor={dateInputId} {...stylex.props(styles.fieldMeta)}>
+            <span {...stylex.props(styles.rowLabel)}>{t('scheduledMessage.dateAndTime')}</span>
+            <span {...stylex.props(styles.zone)}>{timeZone}</span>
+          </label>
+          <Input
+            id={dateInputId}
+            type="datetime-local"
+            size="small"
+            xstyle={[styles.dateInput, theme === 'dark' ? styles.darkControl : styles.lightControl]}
+            value={local}
+            disabled={disabled}
+            aria-invalid={invalid}
+            onBlur={() => {
+              if (Number.isFinite(instant)) setTyped(null);
+            }}
+            onChange={(event) => {
+              setTyped(event.target.value);
+              setAnchor(now ?? getServerNow());
+              const next = zonedLocalInputToInstant(event.target.value, timeZone);
+              onChange(next === null ? '' : new Date(next).toISOString());
+            }}
+          />
+        </div>
+        {invalid ? (
+          <p role="alert" {...stylex.props(styles.error)}>
+            {t('scheduledMessage.futureTime')}
+          </p>
+        ) : null}
+        {onRepeatChange ? (
+          <Collapsible.Root open={!!repeat} {...stylex.props(styles.repeat)}>
+            <div {...stylex.props(styles.row)}>
+              <label htmlFor={repeatId} {...stylex.props(styles.rowLabel)}>
+                {t('schedules.repeat.label', 'Repeat')}
+              </label>
+              <Switch
+                id={repeatId}
+                checked={!!repeat}
+                disabled={disabled}
+                onCheckedChange={(on) => onRepeatChange(on ? lastRepeat : undefined)}
+              />
+            </div>
+            <Collapsible.Panel>
+              <div {...stylex.props(styles.repeatDetails)}>
+                <div {...stylex.props(styles.row)}>
+                  <span {...stylex.props(styles.subLabel)}>
+                    {t('schedules.repeat.every', 'Every')}
+                  </span>
+                  <div {...stylex.props(styles.interval)}>
+                    <NumberField.Root
+                      className={stylex.props(styles.count).className}
+                      value={shownRepeat.every}
+                      min={1}
+                      max={REPEAT_EVERY_MAX}
+                      disabled={disabled || !repeat}
+                      onValueChange={(every) => {
+                        // An emptied field is not a choice; the last number stays.
+                        if (every !== null && Number.isInteger(every) && every >= 1)
+                          onRepeatChange({ ...shownRepeat, every });
                       }}
                     >
-                      <Select.Trigger size="small" aria-label={t('scheduledMessage.repeatUnit')}>
-                        <Select.Value />
-                      </Select.Trigger>
-                      <Select.Content>
-                        {REPEAT_UNITS.map((unit) => (
-                          <Select.Item key={unit} value={unit}>
-                            {unitLabels[unit]}
-                          </Select.Item>
-                        ))}
-                      </Select.Content>
-                    </Select.Root>
+                      <NumberField.Group size="small">
+                        <NumberField.Input
+                          className={stylex.props(styles.numeric).className}
+                          aria-label={t('scheduledMessage.repeatCount')}
+                        />
+                        <NumberField.Decrement aria-label={t('scheduledMessage.repeatDecrease')} />
+                        <NumberField.Increment aria-label={t('scheduledMessage.repeatIncrease')} />
+                      </NumberField.Group>
+                    </NumberField.Root>
+                    <div {...stylex.props(styles.unit)}>
+                      <Select.Root
+                        value={shownRepeat.unit}
+                        disabled={disabled || !repeat}
+                        items={REPEAT_UNITS.map((unit) => ({
+                          value: unit,
+                          label: unitLabels[unit],
+                        }))}
+                        onValueChange={(unit) => {
+                          const next = REPEAT_UNITS.find((entry) => entry === unit);
+                          if (next) onRepeatChange({ ...shownRepeat, unit: next });
+                        }}
+                      >
+                        <Select.Trigger size="small" aria-label={t('scheduledMessage.repeatUnit')}>
+                          <Select.Value />
+                        </Select.Trigger>
+                        <Select.Content>
+                          {REPEAT_UNITS.map((unit) => (
+                            <Select.Item key={unit} value={unit}>
+                              {unitLabels[unit]}
+                            </Select.Item>
+                          ))}
+                        </Select.Content>
+                      </Select.Root>
+                    </div>
                   </div>
                 </div>
+                {targetIsCloudMachine &&
+                repeat &&
+                repeatIntervalMs(repeat) < CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MS ? (
+                  <p role="note" {...stylex.props(styles.warning)}>
+                    {t('schedules.cloudMachineShortIntervalHint')}
+                  </p>
+                ) : null}
               </div>
-              {invalid ? null : (
-                <p {...stylex.props(styles.hint)}>
-                  {t('scheduledMessage.repeatSummary', {
-                    time: instantLabel,
-                    duration: describeDuration(repeat.every, repeat.unit, t),
-                  })}
-                </p>
-              )}
-              {targetIsCloudMachine &&
-              repeatIntervalMs(repeat) < CLOUD_MACHINE_SHORT_SCHEDULE_INTERVAL_MS ? (
-                <p role="note" {...stylex.props(styles.warning)}>
-                  {t('schedules.cloudMachineShortIntervalHint')}
-                </p>
-              ) : null}
-            </>
-          ) : null}
-        </div>
-      ) : null}
-      <p {...stylex.props(styles.hint)}>{t('scheduledMessage.machineHint')}</p>
+            </Collapsible.Panel>
+          </Collapsible.Root>
+        ) : null}
+      </div>
     </div>
   );
 }
@@ -344,7 +420,7 @@ export function ScheduledMessageTimeDialog({
         />
         <Dialog.Footer>
           {onRemoveTime ? (
-            <Button variant="ghost" onClick={onRemoveTime}>
+            <Button variant="ghost" xstyle={styles.removeAction} onClick={onRemoveTime}>
               {t('scheduledMessage.removeTime')}
             </Button>
           ) : null}
