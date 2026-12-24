@@ -187,6 +187,16 @@ export function detectSlashHubTrigger(
   return null;
 }
 
+/**
+ * Mid-sentence root queries (e.g. `call /api`, `run /test`) only open the Slash
+ * Hub when the best selectable match is exact, prefix, or word-prefix (`<= 2`).
+ * Weak scattered fuzzy hits stay closed so normal prose/paths send on Enter
+ * without ever breaking the "open means highlighted" invariant.
+ */
+export function shouldOpenMidSentenceRootMatch(topMatchTier: number): boolean {
+  return topMatchTier <= 2;
+}
+
 export function stripSlashTriggerSpan(
   text: string,
   triggerIndex: number,

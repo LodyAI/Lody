@@ -19,6 +19,7 @@ import {
   resolveSlashHubState,
   stepSlashHubHighlight,
   type SlashHubState,
+  type SlashHubStateDescriptor,
 } from '../src/components/mentions/desktop-slash-command-hub';
 import {
   buildCloudMachinePowerItems,
@@ -39,6 +40,7 @@ import { CommandShortcutHost } from '../src/lib/commands/shortcut-host';
 import { enterPreviewFocus, leavePreviewFocus } from '../src/lib/commands/preview-focus-capture';
 import {
   detectSlashHubTrigger,
+  shouldOpenMidSentenceRootMatch,
   shouldTriggerGlobalSlashComposer,
   stripSlashTriggerSpan,
   type SlashHubScope,
@@ -65,13 +67,16 @@ function makeRole(
 ): SlashHubRoleItem {
   return {
     role: {
+      v: AGENT_ROLE_VERSION,
       id: id as AgentRoleId,
-      version: AGENT_ROLE_VERSION,
+      ownerUserId: 'user-1',
+      visibility: 'private',
       name,
       description: '',
-      instructions: '',
       machineId,
       agentConfigId: 'cfg-1' as AgentConfigId,
+      runConfig: {},
+      revision: 1,
       createdAt: 1,
       updatedAt: 1,
     },
@@ -156,6 +161,10 @@ describe('slash-hub-trigger pure rules', () => {
   });
 
   it('enforces the open-with-highlight invariant at both runtime and the type level', () => {
+    expect(shouldOpenMidSentenceRootMatch(2)).toBe(true);
+    expect(shouldOpenMidSentenceRootMatch(3)).toBe(false);
+    expect(shouldOpenMidSentenceRootMatch(4)).toBe(false);
+
     const controller: SlashHubNewChatController = {
       surface: 'new-chat',
       currentMachineId: machineA,
@@ -165,7 +174,9 @@ describe('slash-hub-trigger pure rules', () => {
           name: 'Claude',
           machineId: machineA,
           agentType: 'claude',
-          cliType: 'acp',
+          cliType: 'builtin',
+          description: undefined,
+          env: {},
         },
         locked: true,
         options: [],
@@ -180,7 +191,7 @@ describe('slash-hub-trigger pure rules', () => {
       onAttach: vi.fn(),
     };
 
-    // Mid-sentence fuzzy/root matches always select the first enabled item.
+    // Mid-sentence bare `/` opens with the first enabled item highlighted.
     const triggerMatch = detectSlashHubTrigger('check /', 7)!;
     const view = resolveView(controller, '');
     expect(view.hasSelectable).toBe(true);
@@ -195,6 +206,7 @@ describe('slash-hub-trigger pure rules', () => {
       triggerMatch,
       triggerKey: '6:/',
       dismissedTriggerKey: null,
+      explicitScope: null,
       effectiveScope: null,
       effectiveQuery: '',
       view,
@@ -220,6 +232,7 @@ describe('slash-hub-trigger pure rules', () => {
       triggerMatch,
       triggerKey: '6:/',
       dismissedTriggerKey: null,
+      explicitScope: null,
       effectiveScope: null,
       effectiveQuery: '',
       view,
@@ -237,6 +250,7 @@ describe('slash-hub-trigger pure rules', () => {
       triggerMatch: detectSlashHubTrigger('check /zzzzzz', 13)!,
       triggerKey: '6:/',
       dismissedTriggerKey: null,
+      explicitScope: null,
       effectiveScope: null,
       effectiveQuery: 'zzzzzz',
       view: zeroRootView,
@@ -244,18 +258,46 @@ describe('slash-hub-trigger pure rules', () => {
     });
     expect(zeroRootState.status).toBe('closed');
 
-    // Compile-time invariants: illegal states cannot be constructed.
+    // Inline-typed scope with zero matches (`/open the file...`) closes instead of trapping Enter.
+    const inlineZeroView = resolveView(controller, 'the file', { scope: 'open' });
+    expect(inlineZeroView.hasSelectable).toBe(false);
+    const inlineZeroState = resolveSlashHubState({
+      disabled: false,
+      triggerMatch: detectSlashHubTrigger('/open the file', 14)!,
+      triggerKey: '0:/',
+      dismissedTriggerKey: null,
+      explicitScope: null,
+      effectiveScope: 'open',
+      effectiveQuery: 'the file',
+      view: inlineZeroView,
+      highlightOverride: null,
+    });
+    expect(inlineZeroState.status).toBe('closed');
+
+    // Compile-time invariants: illegal states cannot be constructed or forged.
     const selectableItem = initialState.highlighted.item;
     const disabledItem = view.items[0] as DisabledSlashHubMenuItem;
     const checkState = (_state: SlashHubState) => {};
+    const checkDescriptor = (_state: SlashHubStateDescriptor) => {};
     const checkView = (_view: SlashHubViewResult) => {};
     const checkExecute = (_item: SelectableSlashHubMenuItem) => {};
 
+    checkState(initialState);
     checkExecute(selectableItem);
     // @ts-expect-error disabled items cannot be passed to an executor
     checkExecute(disabledItem);
 
+    // @ts-expect-error external callers cannot forge SlashHubState with an out-of-bounds index
     checkState({
+      status: 'open-selectable',
+      triggerMatch,
+      triggerKey: '6:/',
+      contextKey: initialState.contextKey,
+      view,
+      highlighted: { index: 99, item: selectableItem },
+    });
+
+    checkDescriptor({
       status: 'open-selectable',
       triggerMatch,
       triggerKey: '6:/',
@@ -265,7 +307,7 @@ describe('slash-hub-trigger pure rules', () => {
       highlighted: null,
     });
 
-    checkState({
+    checkDescriptor({
       status: 'open-selectable',
       triggerMatch,
       triggerKey: '6:/',
@@ -275,7 +317,7 @@ describe('slash-hub-trigger pure rules', () => {
       highlighted: { index: 0, item: disabledItem },
     });
 
-    checkState({
+    checkDescriptor({
       status: 'open-empty',
       triggerMatch,
       triggerKey: '6:/',
@@ -287,6 +329,7 @@ describe('slash-hub-trigger pure rules', () => {
         // @ts-expect-error open-empty cannot contain selectable items
         items: [selectableItem],
         selectableEntries: [],
+        topMatchTier: null,
       },
     });
 
@@ -297,12 +340,14 @@ describe('slash-hub-trigger pure rules', () => {
       hasSelectable: true,
       items: [selectableItem],
       selectableEntries: [],
+      topMatchTier: 0,
     });
 
     const disabledOnlyView = buildSlashHubViewResult({ scope: 'role', title: 'Role' }, [
       disabledItem,
     ]);
     expect(disabledOnlyView.hasSelectable).toBe(false);
+    expect(disabledOnlyView.topMatchTier).toBeNull();
   });
 
   it('strips slash trigger spans without leaving stray spaces', () => {
@@ -338,7 +383,7 @@ describe('slash-hub-trigger pure rules', () => {
     prevented.preventDefault();
     expect(shouldTriggerGlobalSlashComposer(prevented, document)).toBe(false);
 
-    enterPreviewFocus('test-preview', { source: 'managed-iframe' });
+    enterPreviewFocus('test-preview', { source: 'managed-iframe', onExit: () => {} });
     try {
       expect(
         shouldTriggerGlobalSlashComposer(new KeyboardEvent('keydown', { key: '/' }), document)
@@ -684,9 +729,12 @@ describe('slash-hub-items view & gating rules', () => {
               name: 'Claude Code',
               machineId: machineA,
               agentType: 'claude',
-              cliType: 'claude-code',
+              cliType: 'builtin',
+              description: undefined,
+              env: {},
             },
             selected: true,
+            quotaSummary: null,
           },
           {
             config: {
@@ -694,9 +742,12 @@ describe('slash-hub-items view & gating rules', () => {
               name: 'Codex CLI',
               machineId: machineA,
               agentType: 'codex',
-              cliType: 'codex-cli',
+              cliType: 'builtin',
+              description: undefined,
+              env: {},
             },
             selected: false,
+            quotaSummary: null,
           },
         ],
         onSelect: vi.fn(),
@@ -1041,7 +1092,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
         getStatusGroup: () => 'focus',
         fork: {
           isForking: false,
-          options: [{ id: 'current', label: 'Current branch' }],
+          options: [{ id: 'shared', label: 'Current branch' }],
           onFork,
         },
       },
@@ -1171,7 +1222,14 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
       },
       mcp: {
         servers: [
-          { id: 's1' as McpServerId, name: 'Linear', type: 'http', url: 'https://linear.app' },
+          {
+            id: 's1' as McpServerId,
+            name: 'Linear',
+            transport: 'http',
+            connection: { transport: 'http', url: 'https://linear.app' },
+            createdAt: 1,
+            updatedAt: 1,
+          },
         ],
         selectedIds: [],
         onSelectedIdsChange,
@@ -1183,7 +1241,7 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
         snooze: { onSnooze: vi.fn() },
         fork: {
           isForking: false,
-          options: [{ id: 'current', label: 'Current branch' }],
+          options: [{ id: 'shared', label: 'Current branch' }],
           onPrepare: onPrepareFork,
           onFork: vi.fn(),
         },
@@ -1388,12 +1446,13 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     expect(onSelectProject).toHaveBeenCalledWith('loro');
     expect(onSend).not.toHaveBeenCalled();
 
+    // Weak mid-sentence fuzzy matches (tier > 2) stay closed so Enter sends normal text/paths.
     onSelectProject.mockClear();
     await act(async () => {
       root.render(
         withTestI18n(
           createElement(Harness, {
-            key: 'mid-sentence-fuzzy',
+            key: 'mid-sentence-weak-fuzzy',
             initialValue: 'check /loroloro',
             controller,
             onSend,
@@ -1402,23 +1461,41 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
         )
       );
     });
-    const midFirst = getHub()!.querySelector('[data-slash-index="0"]');
-    expect(midFirst?.getAttribute('data-slash-item-id')).toBe('val:project:loro');
-    expect(midFirst?.hasAttribute('data-highlighted')).toBe(true);
-
+    expect(getHub()).toBeNull();
     await dispatchKey('Enter');
-    expect(onSelectProject).toHaveBeenCalledWith('loro');
-    expect(onSend).not.toHaveBeenCalled();
-    expect(getInput().value).toBe('check');
+    expect(onSelectProject).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledWith('check /loroloro');
 
-    // Escape explicitly dismisses the slash menu so Enter can then send the message.
-    onSelectProject.mockClear();
+    // Strong mid-sentence matches (tier <= 2) open with first selectable highlighted and execute on Enter.
+    onSend.mockClear();
+    await act(async () => {
+      root.render(
+        withTestI18n(
+          createElement(Harness, {
+            key: 'mid-sentence-strong',
+            initialValue: 'check /pro',
+            controller,
+            onSend,
+          }),
+          testI18n
+        )
+      );
+    });
+    const midFirst = getHub()!.querySelector('[data-slash-index="0"]');
+    expect(midFirst?.getAttribute('data-slash-item-id')).toBe('cat:project');
+    expect(midFirst?.hasAttribute('data-highlighted')).toBe(true);
+    await dispatchKey('Enter');
+    expect(onSend).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('check /project ');
+
+    // Escape explicitly dismisses an open mid-sentence menu so Enter can then send the message.
+    onSend.mockClear();
     await act(async () => {
       root.render(
         withTestI18n(
           createElement(Harness, {
             key: 'mid-sentence-escape-then-send',
-            initialValue: 'check /loroloro',
+            initialValue: 'check /pro',
             controller,
             onSend,
           }),
@@ -1429,16 +1506,19 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     expect(getHub()).not.toBeNull();
     await dispatchKey('Escape');
     expect(getHub()).toBeNull();
-    expect(getInput().value).toBe('check /loroloro');
+    expect(getInput().value).toBe('check /pro');
     await dispatchKey('Enter');
-    expect(onSelectProject).not.toHaveBeenCalled();
-    expect(onSend).toHaveBeenCalledWith('check /loroloro');
+    expect(onSend).toHaveBeenCalledWith('check /pro');
   });
 
-  it('never leaves an open hub unhighlighted or lets Enter send on disabled-first, shrinking lists, or empty sub-scopes', async () => {
+  it('never leaves an open hub unhighlighted, keeps Enter safe in open scopes, and lets prose/paths send normally', async () => {
     const onSelectModel = vi.fn();
+    const onSelectPermission = vi.fn();
+    const onSettle = vi.fn();
     const onSend = vi.fn();
-    const makeController = (modelOptions: Array<{ value: string; label: string }>): SlashHubSessionController => ({
+    const makeController = (
+      modelOptions: Array<{ value: string; label: string }>
+    ): SlashHubSessionController => ({
       surface: 'session',
       currentMachineId: machineA,
       agent: {
@@ -1447,7 +1527,9 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
           name: 'Claude',
           machineId: machineA,
           agentType: 'claude',
-          cliType: 'acp',
+          cliType: 'builtin',
+          description: undefined,
+          env: {},
         },
         locked: true,
         options: [],
@@ -1459,11 +1541,26 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
         options: modelOptions,
         onSelect: onSelectModel,
       },
+      permission: {
+        currentValue: 'default',
+        currentLabel: 'Default',
+        options: [
+          { value: 'default', label: 'Default' },
+          { value: 'bypassPermissions', label: 'Bypass Permissions' },
+        ],
+        onSelect: onSelectPermission,
+      },
       roles: {
         activeRoleId: null,
         activeRoleName: null,
         items: [makeRole('role-cross', 'Cloud Only', machineB, false)],
         onSelectRole: vi.fn(),
+      },
+      sessionActions: {
+        isArchived: false,
+        getStatusGroup: () => 'focus',
+        onSettle,
+        openIn: { fileManager: { label: 'Finder', onOpen: vi.fn() } },
       },
     });
 
@@ -1508,17 +1605,17 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     expect(
       getHub()!.querySelector('[data-slash-index="0"]')?.hasAttribute('data-highlighted')
     ).toBe(true);
-    await dispatchKey('Enter');
+    await dispatchKey('Enter', { metaKey: true });
     expect(onSelectModel).toHaveBeenCalledWith('m1');
     expect(onSend).not.toHaveBeenCalled();
 
-    // 2. Empty sub-scope (/model zzz) keeps the hub open and swallows Enter without sending.
+    // 2. Explicitly entered sub-scope with zero matches stays open, swallows Enter, and Escape preserves text.
     await act(async () => {
       root.render(
         withTestI18n(
           createElement(Harness, {
-            key: 'empty-subscope',
-            initialValue: '/model zzz',
+            key: 'explicit-empty-subscope',
+            initialValue: '/',
             controller: makeController([{ value: 'm1', label: 'Model 1' }]),
             onSend,
           }),
@@ -1526,9 +1623,20 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
         )
       );
     });
+    await dispatchKey('Enter');
+    expect(getInput().value).toBe('/model ');
+    await act(async () => {
+      const input = getInput();
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+      setter.call(input, '/model zzz');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
     expect(getHub()).not.toBeNull();
     await dispatchKey('Enter');
     expect(onSend).not.toHaveBeenCalled();
+    expect(getInput().value).toBe('/model zzz');
+    await dispatchKey('Escape');
+    expect(getHub()).toBeNull();
     expect(getInput().value).toBe('/model zzz');
 
     // 3. Disabled-only sub-scope (/role with only cross-machine roles) swallows Enter & modified Enter.
@@ -1551,21 +1659,52 @@ describe('DesktopSlashCommandHub keyboard & shortcut integration', () => {
     await dispatchKey('Enter', { metaKey: true });
     expect(onSend).not.toHaveBeenCalled();
 
-    // 4. Zero-match root query closes the hub cleanly so no empty root menu lingers without selection.
-    await act(async () => {
-      root.render(
-        withTestI18n(
-          createElement(Harness, {
-            key: 'zero-match-root',
-            initialValue: 'hello /zzzzzz',
-            controller: makeController([{ value: 'm1', label: 'Model 1' }]),
-            onSend,
-          }),
-          testI18n
-        )
-      );
-    });
-    expect(getHub()).toBeNull();
+    // 4. Inline scope words followed by ordinary sentences close and send normally without deleting text.
+    for (const message of ['/open the file and fix the crash', '/status why is CI failing']) {
+      onSend.mockClear();
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            createElement(Harness, {
+              key: `inline-sentence-${message}`,
+              initialValue: message,
+              controller: makeController([{ value: 'm1', label: 'Model 1' }]),
+              onSend,
+            }),
+            testI18n
+          )
+        );
+      });
+      expect(getHub()).toBeNull();
+      await dispatchKey('Enter');
+      expect(onSend).toHaveBeenCalledWith(message);
+      expect(getInput().value).toBe(message);
+    }
+
+    // 5. Ordinary mid-sentence paths never open weak fuzzy matches or trigger unrelated actions on Enter.
+    for (const message of ['call /api', 'run /test', 'edit /etc', 'go to /opt']) {
+      onSend.mockClear();
+      onSelectPermission.mockClear();
+      onSettle.mockClear();
+      await act(async () => {
+        root.render(
+          withTestI18n(
+            createElement(Harness, {
+              key: `mid-path-${message}`,
+              initialValue: message,
+              controller: makeController([{ value: 'm1', label: 'Model 1' }]),
+              onSend,
+            }),
+            testI18n
+          )
+        );
+      });
+      expect(getHub()).toBeNull();
+      await dispatchKey('Enter');
+      expect(onSelectPermission).not.toHaveBeenCalled();
+      expect(onSettle).not.toHaveBeenCalled();
+      expect(onSend).toHaveBeenCalledWith(message);
+    }
   });
 
   it('ranks a picked Prompt above unused built-in share actions on the next search, without passing an exact match or an exact agent command', async () => {

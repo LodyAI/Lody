@@ -8,6 +8,7 @@
     "tests/file-tree*.test.*",
     "tests/use-code-collab-save-text.test.tsx",
     "tests/mention-file-fetch.test.tsx",
+    "tests/desktop-slash-command-hub.test.tsx",
     "tests/workspace-machine-rpc-facade.test.ts"
   ]
 }

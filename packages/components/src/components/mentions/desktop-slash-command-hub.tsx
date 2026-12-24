@@ -21,6 +21,7 @@ import {
   detectSlashHubTrigger,
   getScopeSlashToken,
   replaceSlashTriggerSpan,
+  shouldOpenMidSentenceRootMatch,
   stripSlashTriggerSpan,
   type SlashHubScope,
   type SlashTriggerMatch,
@@ -555,7 +556,11 @@ export type SlashHubHighlightOverride = {
   readonly itemId: string;
 };
 
-export type SlashHubState =
+declare const SLASH_HUB_STATE_BRAND: unique symbol;
+
+type BrandedSlashHubState<T> = T & { readonly [SLASH_HUB_STATE_BRAND]: true };
+
+export type SlashHubStateDescriptor =
   | { readonly status: 'closed' }
   | {
       readonly status: 'open-selectable';
@@ -573,11 +578,26 @@ export type SlashHubState =
       readonly view: Extract<SlashHubViewResult, { hasSelectable: false }>;
     };
 
+/**
+ * Branded so external callers can only obtain a `SlashHubState` through
+ * `resolveSlashHubState`, guaranteeing `highlighted` is always drawn from
+ * `view.selectableEntries` rather than fabricated out of bounds.
+ */
+export type SlashHubState =
+  | BrandedSlashHubState<Extract<SlashHubStateDescriptor, { status: 'closed' }>>
+  | BrandedSlashHubState<Extract<SlashHubStateDescriptor, { status: 'open-selectable' }>>
+  | BrandedSlashHubState<Extract<SlashHubStateDescriptor, { status: 'open-empty' }>>;
+
+function brandSlashHubState<T extends SlashHubStateDescriptor>(state: T): BrandedSlashHubState<T> {
+  return state as BrandedSlashHubState<T>;
+}
+
 export function resolveSlashHubState({
   disabled,
   triggerMatch,
   triggerKey,
   dismissedTriggerKey,
+  explicitScope,
   effectiveScope,
   effectiveQuery,
   view,
@@ -587,44 +607,56 @@ export function resolveSlashHubState({
   triggerMatch: SlashTriggerMatch | null;
   triggerKey: string | null;
   dismissedTriggerKey: string | null;
+  /** Scope explicitly entered via the menu (null when only typed inline). */
+  explicitScope: SlashHubScope | null;
   effectiveScope: SlashHubScope | null;
   effectiveQuery: string;
   view: SlashHubViewResult;
   highlightOverride: SlashHubHighlightOverride | null;
 }): SlashHubState {
   if (disabled || !triggerMatch || !triggerKey || dismissedTriggerKey === triggerKey) {
-    return { status: 'closed' };
+    return brandSlashHubState({ status: 'closed' });
   }
 
   const contextKey = `${triggerKey}\0${effectiveScope ?? ''}\0${effectiveQuery}`;
 
   if (view.hasSelectable) {
+    if (
+      triggerMatch.isMidSentence &&
+      effectiveScope === null &&
+      effectiveQuery.trim().length > 0 &&
+      !shouldOpenMidSentenceRootMatch(view.topMatchTier)
+    ) {
+      return brandSlashHubState({ status: 'closed' });
+    }
     const [firstSelectable] = view.selectableEntries;
     const matchedOverride =
       highlightOverride?.contextKey === contextKey
         ? view.selectableEntries.find((entry) => entry.item.id === highlightOverride.itemId)
         : undefined;
-    return {
+    return brandSlashHubState({
       status: 'open-selectable',
       triggerMatch,
       triggerKey,
       contextKey,
       view,
       highlighted: matchedOverride ?? firstSelectable,
-    };
+    });
   }
 
-  if (effectiveScope === null && effectiveQuery.length > 0 && view.items.length === 0) {
-    return { status: 'closed' };
+  // Inline-typed root or scope queries with zero matches close immediately so
+  // ordinary messages like `/open the file and fix the crash` send on Enter.
+  if (explicitScope === null && effectiveQuery.length > 0 && view.items.length === 0) {
+    return brandSlashHubState({ status: 'closed' });
   }
 
-  return {
+  return brandSlashHubState({
     status: 'open-empty',
     triggerMatch,
     triggerKey,
     contextKey,
     view,
-  };
+  });
 }
 
 export function stepSlashHubHighlight(
@@ -890,12 +922,14 @@ export const DesktopSlashCommandHub = React.forwardRef<
         triggerMatch,
         triggerKey,
         dismissedTriggerKey,
+        explicitScope: activeScope,
         effectiveScope,
         effectiveQuery,
         view,
         highlightOverride,
       }),
     [
+      activeScope,
       disabled,
       dismissedTriggerKey,
       effectiveQuery,
@@ -910,8 +944,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const open = hubState.status !== 'closed';
   const highlightedIndex =
     hubState.status === 'open-selectable' ? hubState.highlighted.index : null;
-  const highlightedItem =
-    hubState.status === 'open-selectable' ? hubState.highlighted.item : null;
+  const highlightedItem = hubState.status === 'open-selectable' ? hubState.highlighted.item : null;
 
   React.useEffect(() => {
     if (hubState.status === 'closed') {
@@ -1140,7 +1173,9 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const handleEscape = React.useCallback(() => {
     if (!triggerMatch) return;
     setHighlightOverride(null);
-    if (effectiveScope !== null || openedViaShortcut) {
+    // Strip only menu-inserted tokens (`/model `, shortcut-inserted `/`) when
+    // the user hasn't typed a query; never delete typed message text on dismiss.
+    if (effectiveQuery === '' && (activeScope !== null || openedViaShortcut)) {
       const { nextValue, nextCaret } = stripSlashTriggerSpan(
         promptValue,
         triggerMatch.triggerIndex,
@@ -1151,8 +1186,18 @@ export const DesktopSlashCommandHub = React.forwardRef<
       applyRewrite(nextValue, nextCaret);
       return;
     }
+    setActiveScope(null);
+    setOpenedViaShortcut(false);
     setDismissedTriggerKey(triggerKey);
-  }, [applyRewrite, effectiveScope, openedViaShortcut, promptValue, triggerKey, triggerMatch]);
+  }, [
+    activeScope,
+    applyRewrite,
+    effectiveQuery,
+    openedViaShortcut,
+    promptValue,
+    triggerKey,
+    triggerMatch,
+  ]);
 
   const moveHighlight = React.useCallback(
     (direction: 'next' | 'prev') => {
@@ -1355,9 +1400,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         }
 
         if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
-          if (effectiveScope === 'mcp') {
-            executeItem(activeItem, { finishMcp: true });
-          }
+          executeItem(activeItem, effectiveScope === 'mcp' ? { finishMcp: true } : undefined);
           return true;
         }
 

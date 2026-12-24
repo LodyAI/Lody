@@ -215,16 +215,20 @@ export type SlashHubViewResult =
       readonly hasSelectable: true;
       readonly items: NonEmptyReadonlyArray<SlashHubMenuItem>;
       readonly selectableEntries: NonEmptyReadonlyArray<SelectableSlashHubEntry>;
+      /** Best match tier among selectable entries (0 = exact/unfiltered, 1 = prefix, 2 = word prefix, 3+ = substring/fuzzy). */
+      readonly topMatchTier: number;
     })
   | (SlashHubViewBase & {
       readonly hasSelectable: false;
       readonly items: readonly DisabledSlashHubMenuItem[];
       readonly selectableEntries: readonly [];
+      readonly topMatchTier: null;
     });
 
 export function buildSlashHubViewResult(
   base: SlashHubViewBase,
-  rawItems: readonly SlashHubMenuItem[]
+  rawItems: readonly SlashHubMenuItem[],
+  topMatchTier = 0
 ): SlashHubViewResult {
   const selectableEntries: SelectableSlashHubEntry[] = [];
   const disabledOnly: DisabledSlashHubMenuItem[] = [];
@@ -244,6 +248,7 @@ export function buildSlashHubViewResult(
       hasSelectable: true,
       items: [firstItem, ...restItems],
       selectableEntries: [firstSelectable, ...restSelectable],
+      topMatchTier,
     };
   }
   return {
@@ -251,6 +256,7 @@ export function buildSlashHubViewResult(
     hasSelectable: false,
     items: disabledOnly,
     selectableEntries: [],
+    topMatchTier: null,
   };
 }
 
@@ -1381,7 +1387,9 @@ function buildRootItems({
       targetScope: 'permission' as const,
     };
     items.push(
-      controller.permission.lockedByRole ? { ...permissionCommon, disabled: true } : permissionCommon
+      controller.permission.lockedByRole
+        ? { ...permissionCommon, disabled: true }
+        : permissionCommon
     );
   }
 
@@ -1711,9 +1719,11 @@ export function resolveSlashHubView({
   );
 
   const limited = scored.slice(0, 30);
+  const firstSelectableEntry = limited.find((entry) => isSelectableSlashHubMenuItem(entry.item));
 
   return buildSlashHubViewResult(
     { scope: null, title: null },
-    limited.map((entry) => entry.item)
+    limited.map((entry) => entry.item),
+    firstSelectableEntry?.rank.tier ?? 0
   );
 }
