@@ -9652,6 +9652,7 @@
   "prs.empty.resetFilters": "フィルターをリセット",
   "prs.toast.archivedSessions": "{{count}} 件の関連会話をアーカイブしました",
   "prs.toast.archiveFailed": "会話のアーカイブに失敗しました",
+  "sidebar.repo.newChat": "新しいチャット",
   "sidebar.repo.viewPullRequests": "プルリクエストを表示",
   "prs.row.openLinkedSession": "関連会話を開く",
   "commands.palette.recentSessions": "最近のチャット",
