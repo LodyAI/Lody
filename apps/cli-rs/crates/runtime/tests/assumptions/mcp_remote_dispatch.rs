@@ -4339,7 +4339,7 @@ async fn remote_dispatch_wakes_offline_and_guards_online_cloud_machines() {
 
 struct SettleSignalInbox {
     inner: MemoryInbox,
-    settled_turns: Mutex<Vec<String>>,
+    settled_turns: Mutex<Vec<(String, OperationItemStatus)>>,
     settle_tx: tokio::sync::watch::Sender<u64>,
 }
 
@@ -4353,26 +4353,24 @@ impl SettleSignalInbox {
         })
     }
 
-    async fn wait_for_settled_turn(&self, turn_id: &str) {
+    async fn wait_for_settled_turn(&self, turn_id: &str) -> OperationItemStatus {
         let mut rx = self.settle_tx.subscribe();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if self
+                if let Some((_, status)) = self
                     .settled_turns
                     .lock()
                     .expect("settled_turns")
                     .iter()
-                    .any(|id| id == turn_id)
+                    .find(|(id, _)| id == turn_id)
                 {
-                    return;
+                    return *status;
                 }
-                if rx.changed().await.is_err() {
-                    break;
-                }
+                rx.changed().await.expect("settle signal");
             }
         })
         .await
-        .expect("turn settlement hook fired");
+        .expect("turn settlement hook fired")
     }
 }
 
@@ -4417,7 +4415,7 @@ impl InboxStorePort for SettleSignalInbox {
         &self,
         _target_session_id: &str,
         user_turn_id: &str,
-        _status: OperationItemStatus,
+        status: OperationItemStatus,
         _assistant_turn_id: Option<&str>,
         _output_text: Option<&str>,
         _error: Option<&OperationItemError>,
@@ -4427,9 +4425,61 @@ impl InboxStorePort for SettleSignalInbox {
         self.settled_turns
             .lock()
             .expect("settled_turns")
-            .push(user_turn_id.to_string());
+            .push((user_turn_id.to_string(), status));
         self.settle_tx.send_modify(|n| *n = n.wrapping_add(1));
         Ok(Vec::new())
+    }
+}
+
+struct CompletingWakeTestAcpSession {
+    sink: Arc<dyn AcpEventSink>,
+}
+
+impl AcpSessionPort for CompletingWakeTestAcpSession {
+    fn acp_session_id(&self) -> &str {
+        "acp-completing-wake-test"
+    }
+    fn send_prompt(&self, _prompt_text: &str) -> PortResult<()> {
+        let sink = Arc::clone(&self.sink);
+        drop(tokio::spawn(async move {
+            sink.on_acp_event(AcpInboundEvent::MessageChunk {
+                text: "completed".to_string(),
+            });
+            sink.on_acp_event(AcpInboundEvent::PromptFinished {
+                stop_reason: "end_turn".to_string(),
+            });
+        }));
+        Ok(())
+    }
+    fn steer(&self, _prompt_text: &str) -> PortResult<SteerVerdict> {
+        Ok(SteerVerdict::Applied)
+    }
+    fn reply_permission(&self, _decision: &PermissionDecision) -> PortResult<()> {
+        Ok(())
+    }
+    fn cancel_turn(&self) -> PortResult<()> {
+        self.sink.on_acp_event(AcpInboundEvent::PromptFinished {
+            stop_reason: "cancelled".to_string(),
+        });
+        Ok(())
+    }
+    fn terminate(&self) -> PortResult<()> {
+        Ok(())
+    }
+}
+
+struct CompletingWakeTestAcpLauncher;
+
+impl AcpLauncherPort for CompletingWakeTestAcpLauncher {
+    fn max_concurrent_starts(&self) -> usize {
+        2
+    }
+    fn launch_session(
+        &self,
+        _spec: &AcpSpawnSpec,
+        sink: Arc<dyn AcpEventSink>,
+    ) -> PortResult<Box<dyn AcpSessionPort>> {
+        Ok(Box::new(CompletingWakeTestAcpSession { sink }))
     }
 }
 
@@ -4473,9 +4523,10 @@ async fn delegated_turn_completion_wakes_remote_cloud_requester_only_for_non_sta
     );
     let backend: Arc<dyn BackendPort> = Arc::new(cloud_wake_test_backend(Arc::clone(&cp)));
     let inbox = SettleSignalInbox::new();
+    let cwd = tempfile::tempdir().expect("agent cwd");
     let runtime = DaemonRuntime::with_settling_timeout(
         DaemonDependencies {
-            default_cwd: PathBuf::from("/tmp/lody-completion-wake-test"),
+            default_cwd: cwd.path().to_path_buf(),
             shell_command: ("/bin/sh".to_string(), vec!["-c".to_string()]),
             engine: Arc::new(RepoEngineClient::new(Arc::clone(&hub))),
             history: Arc::new(MemoryHistory::default()),
@@ -4483,6 +4534,7 @@ async fn delegated_turn_completion_wakes_remote_cloud_requester_only_for_non_sta
             projects: Arc::new(CallerLocalProjects(Vec::new())),
             diff_store: Arc::new(RecordingDiff::default()),
             artifacts: Arc::new(StubRemoteArtifacts(ManagedArtifactSource::Disabled)),
+            acp: Arc::new(CompletingWakeTestAcpLauncher),
             worktree: Arc::new(RecordingWorktree::default()),
             backend: Some(backend),
             clock: Arc::new(VirtualClock::new(1_770_000_000_000)),
@@ -4607,19 +4659,28 @@ async fn delegated_turn_completion_wakes_remote_cloud_requester_only_for_non_sta
         true,
     );
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    inbox.wait_for_settled_turn("turn-standalone").await;
+    assert_eq!(
+        inbox.wait_for_settled_turn("turn-standalone").await,
+        OperationItemStatus::Succeeded
+    );
     assert!(cp.take_wakes().is_empty());
 
     // 2. Non-standalone personal-machine-requested turn settles without waking requester.
     seed_delegated_turn("sess-exec-user", "turn-user-req", "sess-req-user", false);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    inbox.wait_for_settled_turn("turn-user-req").await;
+    assert_eq!(
+        inbox.wait_for_settled_turn("turn-user-req").await,
+        OperationItemStatus::Succeeded
+    );
     assert!(cp.take_wakes().is_empty());
 
     // 3. Non-standalone Cloud-Machine-requested turn settles and fires best-effort wake.
     seed_delegated_turn("sess-exec-cloud", "turn-cloud-req", "sess-req-cloud", false);
     runtime.notify_data_plane_room_changed(&ws, &DataPlaneRoom::Meta);
-    inbox.wait_for_settled_turn("turn-cloud-req").await;
+    assert_eq!(
+        inbox.wait_for_settled_turn("turn-cloud-req").await,
+        OperationItemStatus::Succeeded
+    );
     cp.wait_for_wake_count(1).await;
     let wakes = cp.take_wakes();
     assert_eq!(wakes.len(), 1);
