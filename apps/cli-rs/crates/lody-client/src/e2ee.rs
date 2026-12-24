@@ -314,6 +314,12 @@ pub trait ClientE2eeEngine: Send + Sync {
             .unwrap_or(WorkspaceSecurityMode::Unknown)
     }
 
+    /// Asks the backend about a workspace this device has never opened and pins it when it is
+    /// plaintext. An encrypted workspace is refused until its keys are set up here.
+    async fn resolve_unknown_mode(&self, _workspace_id: &WorkspaceId) -> PortResult<()> {
+        Ok(())
+    }
+
     /// Pins or verifies a transition to `next_mode` for `workspace_id`, rejecting downgrades.
     fn verify_and_pin_mode(
         &self,

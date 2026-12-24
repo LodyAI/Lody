@@ -254,6 +254,8 @@ pub struct LodyClientRuntime {
     state: Arc<Mutex<RuntimePhase>>,
     provider_auth_flows: ProviderAuthFlows,
     local_edits: broadcast::Sender<(WorkspaceId, DataPlaneRoom)>,
+    /// Callers start together; the first one connects the workspace for all of them.
+    connecting: tokio::sync::Mutex<()>,
 }
 
 const LOCAL_EDITS_CAPACITY: usize = 256;
@@ -396,6 +398,7 @@ impl LodyClientRuntime {
             state,
             provider_auth_flows: Arc::default(),
             local_edits: broadcast::channel(LOCAL_EDITS_CAPACITY).0,
+            connecting: tokio::sync::Mutex::new(()),
         };
         let bus_for_e2ee = Arc::clone(&runtime.event_bus);
         let clock_for_e2ee = Arc::clone(&runtime.clock);
@@ -1687,6 +1690,36 @@ impl LodyClientRuntime {
                     .get(workspace_id)
                     .is_some_and(|w| w.connected && w.remote == WorkspaceRemoteState::Attached)
         )
+    }
+
+    /// True once the workspace is open on this device, with or without a reachable remote.
+    pub(crate) fn is_workspace_connected(&self, workspace_id: &WorkspaceId) -> bool {
+        matches!(
+            &*self.state.lock(),
+            RuntimePhase::Running { workspaces, .. }
+                if workspaces.get(workspace_id).is_some_and(|w| w.connected)
+        )
+    }
+
+    /// Connects the workspace unless its remote already is. Windows and the daemon share the
+    /// result, and one that failed to reach the remote is retried by the next caller.
+    pub(crate) async fn ensure_workspace_connected(
+        &self,
+        workspace_id: &WorkspaceId,
+        known_mode: Option<WorkspaceSecurityMode>,
+    ) -> PortResult<()> {
+        if self.workspace_remote_attached(workspace_id) {
+            return Ok(());
+        }
+        let _connecting = self.connecting.lock().await;
+        if self.workspace_remote_attached(workspace_id) {
+            return Ok(());
+        }
+        if known_mode.is_none() {
+            self.e2ee_engine.resolve_unknown_mode(workspace_id).await?;
+        }
+        drop(self.connect_workspace(workspace_id, known_mode).await?);
+        Ok(())
     }
 
     /// Connects the workspace's engine namespace to its remote without starting the catalog and

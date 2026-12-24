@@ -28,8 +28,6 @@ type WorkspaceModes = Box<dyn Fn(&WorkspaceId) -> WorkspaceSecurityMode + Send +
 pub struct EngineRooms {
     runtime: Weak<LodyClientRuntime>,
     modes: WorkspaceModes,
-    /// Rooms start together; the first one connects the workspace for all of them.
-    connect: tokio::sync::Mutex<()>,
 }
 
 impl EngineRooms {
@@ -40,7 +38,6 @@ impl EngineRooms {
         Self {
             runtime: Arc::downgrade(runtime),
             modes: Box::new(modes),
-            connect: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -53,11 +50,10 @@ impl EngineRooms {
     async fn namespace(&self, workspace_id: &WorkspaceId) -> PortResult<Namespace> {
         let runtime = self.runtime()?;
         if !runtime.workspace_remote_attached(workspace_id) {
-            let _connecting = self.connect.lock().await;
-            if !runtime.workspace_remote_attached(workspace_id) {
-                let mode = (self.modes)(workspace_id);
-                runtime.connect_workspace(workspace_id, Some(mode)).await?;
-            }
+            let mode = (self.modes)(workspace_id);
+            runtime
+                .ensure_workspace_connected(workspace_id, Some(mode))
+                .await?;
             if !runtime.workspace_remote_attached(workspace_id) {
                 return Err(PortError::retryable(
                     "workspace remote is not reachable",
@@ -303,5 +299,35 @@ async fn remote_events_after(roost: &RoostHandle, after: u64) -> PortResult<bool
             Some(next) if more && next != after => after = next.to_string(),
             _ => return Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Domain assumption: the daemon wakes for an edit of the room it watches, not for others.
+    #[tokio::test]
+    async fn only_edits_of_the_watched_room_wake_the_daemon() {
+        let (edits, watching) = broadcast::channel(8);
+        let ws = WorkspaceId("ws".to_owned());
+        let chat = |id: &str| DataPlaneRoom::RoostStream {
+            session_id: id.to_owned(),
+        };
+        for (edited_ws, room) in [
+            (ws.clone(), chat("watched")),
+            (ws.clone(), chat("other")),
+            (WorkspaceId("other".to_owned()), chat("watched")),
+        ] {
+            edits.send((edited_ws, room)).expect("send");
+        }
+        drop(edits);
+        let woken = AtomicUsize::new(0);
+        window_edits(watching, &ws, &chat("watched"), &|| {
+            woken.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
     }
 }
