@@ -1,15 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes, randomUUID, createHash } from 'node:crypto'
-import {
-  mkdir,
-  mkdtemp,
-  writeFile,
-  readFile,
-  stat,
-  readdir,
-  copyFile,
-  rename
-} from 'node:fs/promises'
+import { mkdir, mkdtemp, writeFile, readFile, stat, readdir, copyFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { request } from 'node:https'
 import { DatabaseSync } from 'node:sqlite'
