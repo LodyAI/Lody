@@ -36,6 +36,68 @@ const withoutUploads = (turns: any[]) =>
     ),
   }));
 
+test('gate 5: a local workspace stays in use until its cloud workspace is paid', async () => {
+  const rig = await journeyDeps.createRig('local-unpaid', 'local-unpaid-v1');
+  const daemon = await startDaemon({
+    platform: 'cloud',
+    extraEnv: {
+      LODY_AUTH_URL: rig.cloud.baseUrl,
+      LODY_AUTH_SITE_URL: rig.cloud.baseUrl,
+      LODY_SERVER_URL: rig.cloud.baseUrl,
+      LODY_LORO_STREAMS_BASE_URL: rig.cloud.baseUrl,
+      LODY_LORO_STREAMS_WS_ENABLED: 'true',
+      LODY_E2EE_DEV_CUSTODY: '1',
+    },
+    beforeStart: ({ dataDir }) => {
+      const { accountId: userId, cliToken, ownerMachineId: machineId } = rig;
+      seedCliAccount(dataDir, { userId, cliToken, email: 'owner@lody.local', machineId });
+    },
+  });
+  const row = async (workspaceId: string) =>
+    (await control(daemon, { type: 'list' })).workspaces.find(
+      (ws: any) => ws.workspaceId === workspaceId
+    );
+  try {
+    const { runInfo: run, machineId } = daemon;
+    await journeyDeps.pairDaemonWithElectronMain({ rig, run, machineId });
+    const doctorSnapshot = () =>
+      journeyDeps.runDoctorJson(rig.rustBin, {
+        HOME: daemon.homeDir,
+        LODY_DATA_DIR: daemon.dataDir,
+        LODY_PLATFORM: 'cloud',
+      });
+    await waitForDaemonUnlocked(rig, journeyDeps, { doctorSnapshot }, run);
+    rig.cloud.setCheckoutPending(rig.workspaceId, true);
+
+    const directory = path.join(daemon.tmpRoot, 'Empty');
+    const { workspaceId } = await control(daemon, { type: 'create', directory, name: 'Empty' });
+    const move = (targetWorkspaceId: string) =>
+      control(daemon, { type: 'move', workspaceId, targetWorkspaceId });
+    // The user gave up the first cloud workspace and deleted it.
+    await move('ws-deleted-before-payment');
+    await waitUntil(async () => (await row(workspaceId))?.move?.error, 'the first refusal');
+    await move(rig.workspaceId);
+    await waitUntil(async () => {
+      const { move: state } = await row(workspaceId);
+      return state.targetWorkspaceId === rig.workspaceId && state.error;
+    }, 'the refusal before payment');
+    const local = await openWorkspace(daemon, workspaceId);
+    const prompt = 'still working here';
+    const sessionId = await chat(local, 'loro', prompt);
+    assert.equal((await row(workspaceId)).move.uploaded, 0);
+
+    rig.cloud.setCheckoutPending(rig.workspaceId, false);
+    await waitUntil(async () => (await row(workspaceId)) === undefined, 'the move', 60_000);
+    const target = { ...daemon, workspaceId: rig.workspaceId, userId: rig.accountId };
+    const [turn] = await history(target, sessionId);
+    assert.equal(turn.items[0].text, prompt);
+    await assert.rejects(move('ws-another'), { code: 'LOCAL_WORKSPACE_MOVED' });
+  } finally {
+    await daemon.stop().catch(() => {});
+    await rig.sandbox.close();
+  }
+});
+
 test('gate 5: a local workspace moves to the encrypted cloud and goes on there', async (t) => {
   const rig = await journeyDeps.createRig('local-move', 'local-move-v1');
   const canary = `CANARY_LOCAL_${rig.rng.hex(8)}`;

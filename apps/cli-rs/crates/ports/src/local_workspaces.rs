@@ -75,6 +75,8 @@ pub trait WorkspaceMovePort: Send + Sync {
         request: &WorkspaceMove,
         progress: &mut dyn WorkspaceMoveProgress,
     ) -> PortResult<usize>;
+    /// Fails while the server takes nothing for `target`, for example before it is paid.
+    fn check_target(&self, target: &WorkspaceId) -> PortResult<()>;
     /// Copies everything else, then lists the conversations in the target.
     /// Nothing may write to the source any more.
     fn move_catalog(&self, request: &WorkspaceMove) -> PortResult<()>;
