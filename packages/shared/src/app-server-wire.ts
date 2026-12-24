@@ -146,6 +146,7 @@ export const METHOD_CLIENT_EXECUTE = 'client/execute' as const;
 export const METHOD_CLIENT_SUBSCRIBE_EVENTS = 'client/subscribe-events' as const;
 export const METHOD_CLIENT_UNSUBSCRIBE_EVENTS = 'client/unsubscribe-events' as const;
 export const METHOD_CLIENT_EVENT = 'client/event' as const;
+export const METHOD_DESKTOP_WORKSPACE_EVENT = 'desktop-workspace/event' as const;
 export const METHOD_DOC_BRIDGE_OPEN = 'doc-bridge/open' as const;
 export const METHOD_DOC_BRIDGE_APPLY_LOCAL_UPDATE = 'doc-bridge/apply-local-update' as const;
 export const METHOD_DOC_BRIDGE_SUBSCRIBE_UPDATES = 'doc-bridge/subscribe-updates' as const;

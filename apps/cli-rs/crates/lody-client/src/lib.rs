@@ -8,6 +8,7 @@
 pub mod auth;
 mod catalog_sync;
 mod commands;
+pub mod desktop_workspace;
 pub mod doc_bridge;
 pub mod e2ee;
 pub mod e2ee_adapter;
