@@ -1578,6 +1578,24 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
     assert_eq!(recovered["state"]["sealingHeld"], false);
     assert!(!admin_upgraded.is_receiving_held(&ws));
 
+    // `sync_ledger` alone lets the engine seal again. Only an upload shows it: a local write
+    // succeeds even while the engine still holds sealing.
+    admin_upgraded
+        .runtime
+        .doc_bridge()
+        .apply_local_update(
+            &format!("ws::{}::{doc_id}", ws.0),
+            write_line(&doc, "AFTER_UPGRADE"),
+        )
+        .await
+        .expect("write after the halt is cleared");
+    let report = admin_upgraded
+        .sync_doc(&ws, doc_id)
+        .await
+        .expect("upload after the halt is cleared");
+    assert_eq!(report.blocked_rooms, 0);
+    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3]);
+
     // `sync_ledger` reports `unlocked` but leaves the cloud credential locked, so without this
     // second unlock `set_active` succeeds and the workspace silently stays offline.
     admin_upgraded
@@ -1591,12 +1609,12 @@ async fn loop_6_device_revoke_member_remove_pending_wipe_and_upgrade_required_re
         .expect("upgraded active");
     assert_eq!(
         outline_text(&admin_upgraded.pull_doc(&ws, doc_id).await),
-        "BEFORE_REMOVAL\nAFTER_REMOVAL"
+        "BEFORE_REMOVAL\nAFTER_REMOVAL\nAFTER_UPGRADE"
     );
     admin_upgraded
-        .push_doc(&ws, doc_id, write_line(&doc, "AFTER_UPGRADE"))
+        .push_doc(&ws, doc_id, write_line(&doc, "AFTER_UNLOCK"))
         .await;
-    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3]);
+    assert_eq!(stored_doc_epochs(&streams, doc_id).await, [1, 3, 3, 3]);
 
     let mut saw_upgrade_event = false;
     while let Ok(ev) = admin_events.try_recv() {
