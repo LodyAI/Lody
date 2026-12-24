@@ -21,8 +21,6 @@ import {
   detectSlashHubTrigger,
   getScopeSlashToken,
   replaceSlashTriggerSpan,
-  shouldAutoDismissZeroMatches,
-  shouldDefaultHighlightSlashMatch,
   stripSlashTriggerSpan,
   type SlashHubScope,
   type SlashTriggerMatch,
@@ -42,8 +40,13 @@ import {
 } from '@/ui/mention/composer-input';
 import {
   invokeSlashHubScopeEnter,
+  isSelectableSlashHubMenuItem,
   resolveSlashHubView,
+  type NonEmptyReadonlyArray,
+  type SelectableSlashHubEntry,
+  type SelectableSlashHubMenuItem,
   type SlashHubMenuItem,
+  type SlashHubViewResult,
 } from './slash-hub-items';
 import type { SlashHubController, SlashHubRoleItem } from './slash-hub-types';
 
@@ -547,6 +550,101 @@ export type DesktopSlashCommandHubHandle = {
   isOpen: () => boolean;
 };
 
+export type SlashHubHighlightOverride = {
+  readonly contextKey: string;
+  readonly itemId: string;
+};
+
+export type SlashHubState =
+  | { readonly status: 'closed' }
+  | {
+      readonly status: 'open-selectable';
+      readonly triggerMatch: SlashTriggerMatch;
+      readonly triggerKey: string;
+      readonly contextKey: string;
+      readonly view: Extract<SlashHubViewResult, { hasSelectable: true }>;
+      readonly highlighted: SelectableSlashHubEntry;
+    }
+  | {
+      readonly status: 'open-empty';
+      readonly triggerMatch: SlashTriggerMatch;
+      readonly triggerKey: string;
+      readonly contextKey: string;
+      readonly view: Extract<SlashHubViewResult, { hasSelectable: false }>;
+    };
+
+export function resolveSlashHubState({
+  disabled,
+  triggerMatch,
+  triggerKey,
+  dismissedTriggerKey,
+  effectiveScope,
+  effectiveQuery,
+  view,
+  highlightOverride,
+}: {
+  disabled: boolean;
+  triggerMatch: SlashTriggerMatch | null;
+  triggerKey: string | null;
+  dismissedTriggerKey: string | null;
+  effectiveScope: SlashHubScope | null;
+  effectiveQuery: string;
+  view: SlashHubViewResult;
+  highlightOverride: SlashHubHighlightOverride | null;
+}): SlashHubState {
+  if (disabled || !triggerMatch || !triggerKey || dismissedTriggerKey === triggerKey) {
+    return { status: 'closed' };
+  }
+
+  const contextKey = `${triggerKey}\0${effectiveScope ?? ''}\0${effectiveQuery}`;
+
+  if (view.hasSelectable) {
+    const [firstSelectable] = view.selectableEntries;
+    const matchedOverride =
+      highlightOverride?.contextKey === contextKey
+        ? view.selectableEntries.find((entry) => entry.item.id === highlightOverride.itemId)
+        : undefined;
+    return {
+      status: 'open-selectable',
+      triggerMatch,
+      triggerKey,
+      contextKey,
+      view,
+      highlighted: matchedOverride ?? firstSelectable,
+    };
+  }
+
+  if (effectiveScope === null && effectiveQuery.length > 0 && view.items.length === 0) {
+    return { status: 'closed' };
+  }
+
+  return {
+    status: 'open-empty',
+    triggerMatch,
+    triggerKey,
+    contextKey,
+    view,
+  };
+}
+
+export function stepSlashHubHighlight(
+  selectableEntries: NonEmptyReadonlyArray<SelectableSlashHubEntry>,
+  current: SelectableSlashHubEntry,
+  direction: 'next' | 'prev'
+): SelectableSlashHubEntry {
+  const pos = selectableEntries.findIndex((entry) => entry.item.id === current.item.id);
+  if (pos === -1) {
+    return direction === 'next'
+      ? selectableEntries[0]
+      : selectableEntries[selectableEntries.length - 1]!;
+  }
+  const nextPos =
+    direction === 'next'
+      ? (pos + 1) % selectableEntries.length
+      : (pos - 1 + selectableEntries.length) % selectableEntries.length;
+  return selectableEntries[nextPos] ?? selectableEntries[0];
+}
+
 const slashHubByElement = new WeakMap<
   ComposerInputElement,
   { canOpen: () => boolean; open: () => boolean }
@@ -621,6 +719,8 @@ export const DesktopSlashCommandHub = React.forwardRef<
   const [activeScope, setActiveScope] = React.useState<SlashHubScope | null>(null);
   const [dismissedTriggerKey, setDismissedTriggerKey] = React.useState<string | null>(null);
   const [openedViaShortcut, setOpenedViaShortcut] = React.useState(false);
+  const [highlightOverride, setHighlightOverride] =
+    React.useState<SlashHubHighlightOverride | null>(null);
 
   const lastConfigUndoRef = React.useRef<{
     restore: () => void;
@@ -740,6 +840,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         scopeStackRef.current.push(effectiveScope);
       }
       setActiveScope(scope);
+      setHighlightOverride(null);
       const token = getScopeSlashToken(scope);
       const { nextValue, nextCaret } = replaceSlashTriggerSpan(
         promptValue,
@@ -782,39 +883,41 @@ export const DesktopSlashCommandHub = React.forwardRef<
     ]
   );
 
-  const zeroMatchStartLenRef = React.useRef<number | null>(null);
-  const zeroMatchTriggerKeyRef = React.useRef<string | null>(null);
-  let consecutiveZeroMatchChars = 0;
-  if (
-    !triggerMatch ||
-    effectiveScope !== null ||
-    view.items.length > 0 ||
-    effectiveQuery.length === 0
-  ) {
-    zeroMatchStartLenRef.current = null;
-    zeroMatchTriggerKeyRef.current = triggerKey;
-  } else {
-    if (
-      zeroMatchTriggerKeyRef.current !== triggerKey ||
-      zeroMatchStartLenRef.current === null ||
-      effectiveQuery.length < zeroMatchStartLenRef.current
-    ) {
-      zeroMatchStartLenRef.current = effectiveQuery.length;
-      zeroMatchTriggerKeyRef.current = triggerKey;
+  const hubState = React.useMemo(
+    () =>
+      resolveSlashHubState({
+        disabled,
+        triggerMatch,
+        triggerKey,
+        dismissedTriggerKey,
+        effectiveScope,
+        effectiveQuery,
+        view,
+        highlightOverride,
+      }),
+    [
+      disabled,
+      dismissedTriggerKey,
+      effectiveQuery,
+      effectiveScope,
+      highlightOverride,
+      triggerKey,
+      triggerMatch,
+      view,
+    ]
+  );
+
+  const open = hubState.status !== 'closed';
+  const highlightedIndex =
+    hubState.status === 'open-selectable' ? hubState.highlighted.index : null;
+  const highlightedItem =
+    hubState.status === 'open-selectable' ? hubState.highlighted.item : null;
+
+  React.useEffect(() => {
+    if (hubState.status === 'closed') {
+      setHighlightOverride(null);
     }
-    consecutiveZeroMatchChars = effectiveQuery.length - zeroMatchStartLenRef.current + 1;
-  }
-
-  const autoDismissedByZeroMatch =
-    effectiveScope === null &&
-    view.items.length === 0 &&
-    shouldAutoDismissZeroMatches(consecutiveZeroMatchChars);
-
-  const open =
-    !disabled &&
-    triggerMatch !== null &&
-    dismissedTriggerKey !== triggerKey &&
-    !autoDismissedByZeroMatch;
+  }, [hubState.status]);
 
   const lastEnteredScopeKeyRef = React.useRef<string | null>(null);
   const controllerRef = React.useRef(controller);
@@ -830,45 +933,12 @@ export const DesktopSlashCommandHub = React.forwardRef<
     invokeSlashHubScopeEnter(effectiveScope, controllerRef.current);
   }, [effectiveScope, open, triggerKey]);
 
-  const defaultCandidateIndex = React.useMemo(
-    () => view.items.findIndex((item) => !item.disabled),
-    [view.items]
-  );
-
-  const defaultHighlightIndex = React.useMemo(() => {
-    if (defaultCandidateIndex === -1) return -1;
-    const shouldHighlight = shouldDefaultHighlightSlashMatch({
-      isMidSentence: triggerMatch?.isMidSentence ?? false,
-      query: effectiveQuery,
-      topMatchTier: view.topMatchTier,
-      inSubScope: effectiveScope !== null,
-    });
-    return shouldHighlight ? defaultCandidateIndex : -1;
-  }, [
-    defaultCandidateIndex,
-    effectiveQuery,
-    effectiveScope,
-    triggerMatch?.isMidSentence,
-    view.topMatchTier,
-  ]);
-
-  const [highlightedIndex, setHighlightedIndex] = React.useState<number>(defaultHighlightIndex);
-
-  React.useEffect(() => {
-    setHighlightedIndex(defaultHighlightIndex);
-  }, [defaultHighlightIndex, effectiveQuery, effectiveScope, open]);
-
-  const highlightedItem =
-    highlightedIndex >= 0 && highlightedIndex < view.items.length
-      ? (view.items[highlightedIndex] ?? null)
-      : null;
-
   const executeItem = React.useCallback(
     (
-      item: SlashHubMenuItem,
+      item: SelectableSlashHubMenuItem,
       options?: { keepInRoot?: boolean; finishMcp?: boolean; altMention?: boolean }
     ) => {
-      if (!triggerMatch || item.disabled) return;
+      if (!triggerMatch) return;
       recordSlashHubUsage(item.id, Date.now());
 
       if (options?.altMention && item.kind === 'role') {
@@ -881,6 +951,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         ) {
           setActiveScope(null);
           setOpenedViaShortcut(false);
+          setHighlightOverride(null);
           return;
         }
       }
@@ -894,6 +965,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         const token = item.commandSummary.name.replace(/^\/+/, '');
         setActiveScope(null);
         setOpenedViaShortcut(false);
+        setHighlightOverride(null);
         if (onInsertCommandMention?.(token, triggerMatch.triggerIndex, triggerMatch.replaceEnd)) {
           return;
         }
@@ -931,6 +1003,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
               }
               setActiveScope(null);
               setOpenedViaShortcut(false);
+              setHighlightOverride(null);
               if (onInsertPreparedPrompt?.(prepared, capturedStart, capturedEnd)) return;
               const { nextValue, nextCaret } = replaceSlashTriggerSpan(
                 capturedPrompt,
@@ -951,6 +1024,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         );
         setActiveScope(null);
         setOpenedViaShortcut(false);
+        setHighlightOverride(null);
         applyRewrite(nextValue, nextCaret);
         return;
       }
@@ -1003,6 +1077,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
           triggerMatch.trigger
         );
         setActiveScope(null);
+        setHighlightOverride(null);
         if (undoFn) {
           lastConfigUndoRef.current = { restore: undoFn, expectedText: nextValue };
         }
@@ -1017,6 +1092,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       );
       setActiveScope(null);
       setOpenedViaShortcut(false);
+      setHighlightOverride(null);
       if (undoFn) {
         lastConfigUndoRef.current = { restore: undoFn, expectedText: nextValue };
       }
@@ -1047,6 +1123,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
       }
     }
     setActiveScope(parentScope);
+    setHighlightOverride(null);
     const replacement = parentScope
       ? `${triggerMatch.trigger}${getScopeSlashToken(parentScope)} `
       : triggerMatch.trigger;
@@ -1062,6 +1139,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const handleEscape = React.useCallback(() => {
     if (!triggerMatch) return;
+    setHighlightOverride(null);
     if (effectiveScope !== null || openedViaShortcut) {
       const { nextValue, nextCaret } = stripSlashTriggerSpan(
         promptValue,
@@ -1078,32 +1156,15 @@ export const DesktopSlashCommandHub = React.forwardRef<
 
   const moveHighlight = React.useCallback(
     (direction: 'next' | 'prev') => {
-      const enabledIndices: number[] = [];
-      for (let i = 0; i < view.items.length; i += 1) {
-        if (!view.items[i]?.disabled) enabledIndices.push(i);
-      }
-      if (enabledIndices.length === 0) return;
-
-      setHighlightedIndex((current) => {
-        if (current === -1) {
-          return direction === 'next'
-            ? enabledIndices[0]!
-            : enabledIndices[enabledIndices.length - 1]!;
-        }
-        const pos = enabledIndices.indexOf(current);
-        if (pos === -1) {
-          return direction === 'next'
-            ? enabledIndices[0]!
-            : enabledIndices[enabledIndices.length - 1]!;
-        }
-        const nextPos =
-          direction === 'next'
-            ? (pos + 1) % enabledIndices.length
-            : (pos - 1 + enabledIndices.length) % enabledIndices.length;
-        return enabledIndices[nextPos]!;
-      });
+      if (hubState.status !== 'open-selectable') return;
+      const next = stepSlashHubHighlight(
+        hubState.view.selectableEntries,
+        hubState.highlighted,
+        direction
+      );
+      setHighlightOverride({ contextKey: hubState.contextKey, itemId: next.item.id });
     },
-    [view.items]
+    [hubState]
   );
 
   const openViaShortcut = React.useCallback(() => {
@@ -1127,6 +1188,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
     setDismissedTriggerKey(null);
     setActiveScope(null);
     setOpenedViaShortcut(true);
+    setHighlightOverride(null);
     applyRewrite(nextValue, nextCaret);
     return true;
   }, [applyRewrite, disabled, promptElement, promptValue]);
@@ -1180,7 +1242,7 @@ export const DesktopSlashCommandHub = React.forwardRef<
         return true;
       }
 
-      if (!open || !triggerMatch) return false;
+      if (hubState.status === 'closed') return false;
 
       if (event.key === 'ArrowDown') {
         event.preventDefault();
@@ -1221,11 +1283,11 @@ export const DesktopSlashCommandHub = React.forwardRef<
         !event.ctrlKey &&
         !event.altKey &&
         !event.shiftKey &&
-        highlightedItem?.kind === 'scope' &&
-        !highlightedItem.disabled
+        hubState.status === 'open-selectable' &&
+        hubState.highlighted.item.kind === 'scope'
       ) {
         event.preventDefault();
-        enterScope(highlightedItem.targetScope);
+        enterScope(hubState.highlighted.item.targetScope);
         return true;
       }
 
@@ -1237,20 +1299,22 @@ export const DesktopSlashCommandHub = React.forwardRef<
         !event.altKey
       ) {
         event.preventDefault();
-        if (!highlightedItem || highlightedItem.disabled) return true;
-        if (highlightedItem.kind === 'scope') {
-          enterScope(highlightedItem.targetScope);
+        if (hubState.status !== 'open-selectable') return true;
+        const activeItem = hubState.highlighted.item;
+        if (activeItem.kind === 'scope') {
+          enterScope(activeItem.targetScope);
           return true;
         }
-        if (highlightedItem.kind === 'command' && highlightedItem.commandSummary) {
-          const token = highlightedItem.commandSummary.name.replace(/^\/+/, '');
+        if (activeItem.kind === 'command') {
+          const token = activeItem.commandSummary.name.replace(/^\/+/, '');
           const { nextValue, nextCaret } = replaceSlashTriggerSpan(
             promptValue,
-            triggerMatch.triggerIndex,
-            triggerMatch.replaceEnd,
+            hubState.triggerMatch.triggerIndex,
+            hubState.triggerMatch.replaceEnd,
             `/${token} `
           );
           setActiveScope(null);
+          setHighlightOverride(null);
           applyRewrite(nextValue, nextCaret);
           return true;
         }
@@ -1258,46 +1322,51 @@ export const DesktopSlashCommandHub = React.forwardRef<
       }
 
       if (event.key === 'Enter') {
-        if (!highlightedItem || highlightedItem.disabled) {
-          setDismissedTriggerKey(triggerKey);
+        if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+          if (
+            hubState.status === 'open-selectable' &&
+            'isConfigMutation' in hubState.highlighted.item &&
+            hubState.highlighted.item.isConfigMutation
+          ) {
+            event.preventDefault();
+            executeItem(hubState.highlighted.item, { keepInRoot: true });
+            return true;
+          }
           return false;
         }
+
+        event.preventDefault();
+
+        if (hubState.status === 'open-empty') {
+          return true;
+        }
+
+        const activeItem = hubState.highlighted.item;
 
         if (
           event.altKey &&
           !event.metaKey &&
           !event.ctrlKey &&
           !event.shiftKey &&
-          highlightedItem.kind === 'role'
+          activeItem.kind === 'role'
         ) {
-          event.preventDefault();
-          executeItem(highlightedItem, { altMention: true });
+          executeItem(activeItem, { altMention: true });
           return true;
         }
 
         if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey) {
           if (effectiveScope === 'mcp') {
-            event.preventDefault();
-            executeItem(highlightedItem, { finishMcp: true });
-            return true;
+            executeItem(activeItem, { finishMcp: true });
           }
-          return false;
-        }
-
-        if (event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
-          if ('isConfigMutation' in highlightedItem && highlightedItem.isConfigMutation) {
-            event.preventDefault();
-            executeItem(highlightedItem, { keepInRoot: true });
-            return true;
-          }
-          return false;
+          return true;
         }
 
         if (!event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
-          event.preventDefault();
-          executeItem(highlightedItem);
+          executeItem(activeItem);
           return true;
         }
+
+        return true;
       }
 
       return false;
@@ -1310,15 +1379,13 @@ export const DesktopSlashCommandHub = React.forwardRef<
       enterScope,
       executeItem,
       handleEscape,
-      highlightedItem,
+      hubState,
       moveHighlight,
       navigateBackToRoot,
       open,
       openViaShortcut,
       promptValue,
       t,
-      triggerKey,
-      triggerMatch,
     ]
   );
 
@@ -1406,12 +1473,12 @@ export const DesktopSlashCommandHub = React.forwardRef<
     if (!open) return;
     updateFadeMask();
     const el = scrollRef.current;
-    if (!el || highlightedIndex < 0) return;
+    if (!el || highlightedIndex === null) return;
     const row = el.querySelector<HTMLElement>(`[data-slash-index="${highlightedIndex}"]`);
     row?.scrollIntoView?.({ block: 'nearest' });
   }, [highlightedIndex, open, updateFadeMask, view.items.length, effectiveScope]);
 
-  if (!open || typeof document === 'undefined') return null;
+  if (hubState.status === 'closed' || typeof document === 'undefined') return null;
 
   const portalTarget =
     promptElement?.closest<HTMLElement>('[data-lody-dialog-content]') ?? document.body;
@@ -1503,13 +1570,14 @@ export const DesktopSlashCommandHub = React.forwardRef<
             style={{ maxHeight: `${maxListHeight}px` }}
             {...stylex.props(styles.scroll, hasBottomFade && styles.scrollFadeBottom)}
           >
-            {view.items.length === 0 ? (
+            {hubState.view.items.length === 0 ? (
               <div {...stylex.props(styles.empty)}>
                 {t('slashHub.empty', 'No matching options')}
               </div>
             ) : (
-              view.items.map((item, index) => {
-                const isHighlighted = index === highlightedIndex && !item.disabled;
+              hubState.view.items.map((item, index) => {
+                const isHighlighted =
+                  hubState.status === 'open-selectable' && index === hubState.highlighted.index;
                 const isMachineWithResources =
                   item.kind === 'machine' &&
                   item.machineOption.online &&
@@ -1588,10 +1656,18 @@ export const DesktopSlashCommandHub = React.forwardRef<
                     data-slash-item-id={item.id}
                     data-highlighted={isHighlighted ? '' : undefined}
                     onMouseEnter={() => {
-                      if (!item.disabled) setHighlightedIndex(index);
+                      if (
+                        hubState.status === 'open-selectable' &&
+                        isSelectableSlashHubMenuItem(item)
+                      ) {
+                        setHighlightOverride({
+                          contextKey: hubState.contextKey,
+                          itemId: item.id,
+                        });
+                      }
                     }}
                     onClick={() => {
-                      if (!item.disabled) executeItem(item);
+                      if (isSelectableSlashHubMenuItem(item)) executeItem(item);
                     }}
                     {...stylex.props(
                       isTwoLine ? styles.rowStack : styles.row,

@@ -187,28 +187,6 @@ export function detectSlashHubTrigger(
   return null;
 }
 
-export function shouldDefaultHighlightSlashMatch({
-  isMidSentence,
-  query,
-  topMatchTier,
-  inSubScope = false,
-}: {
-  isMidSentence: boolean;
-  query: string;
-  topMatchTier: number | null;
-  inSubScope?: boolean;
-}): boolean {
-  if (inSubScope) return true;
-  if (!isMidSentence) return true;
-  if (query.trim().length === 0) return true;
-  if (topMatchTier === null) return false;
-  return topMatchTier <= 2;
-}
-
-export function shouldAutoDismissZeroMatches(consecutiveZeroMatchChars: number): boolean {
-  return consecutiveZeroMatchChars > 2;
-}
-
 export function stripSlashTriggerSpan(
   text: string,
   triggerIndex: number,

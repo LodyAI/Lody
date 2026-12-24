@@ -90,36 +90,29 @@ type SlashHubMenuItemBase = {
   searchDescription?: string;
   descriptionTone?: 'normal' | 'warning' | 'critical';
   selected?: boolean;
-  disabled?: boolean;
   trailingText?: string;
   weeklyQuota?: { usedPercent: number; tone: QuotaTone };
   reserveCheckSlot?: boolean;
 };
 
-type ExecutableBehavior =
-  | { disabled: true; onExecute?: undefined }
-  | { disabled?: false; onExecute: () => void };
-
-export type SlashHubMenuItem =
+export type SelectableSlashHubMenuItem =
   | (SlashHubMenuItemBase & {
       kind: 'scope';
+      disabled?: false;
       icon: SlashHubIconComponent;
       targetScope: SlashHubScope;
     })
-  | (SlashHubMenuItemBase &
-      ExecutableBehavior & {
-        kind: 'action';
-        icon: SlashHubIconComponent;
-        keepOpenOnEnter?: boolean;
-        isConfigMutation?: boolean;
-      })
   | (SlashHubMenuItemBase & {
-      kind: 'info';
+      kind: 'action';
+      disabled?: false;
       icon: SlashHubIconComponent;
-      disabled: true;
+      keepOpenOnEnter?: boolean;
+      isConfigMutation?: boolean;
+      onExecute: () => void;
     })
   | (SlashHubMenuItemBase & {
       kind: 'role';
+      disabled?: false;
       icon: SlashHubIconComponent;
       iconEmoji?: string;
       isConfigMutation: true;
@@ -127,35 +120,139 @@ export type SlashHubMenuItem =
     })
   | (SlashHubMenuItemBase & {
       kind: 'agent';
+      disabled?: false;
       isConfigMutation: true;
       agentOption: SlashHubAgentOption;
       onExecute: () => void;
     })
-  | (SlashHubMenuItemBase &
-      ExecutableBehavior & {
-        kind: 'machine';
-        icon: SlashHubIconComponent;
-        isConfigMutation: true;
-        machineOption: SlashHubMachineOption;
-      })
+  | (SlashHubMenuItemBase & {
+      kind: 'machine';
+      disabled?: false;
+      icon: SlashHubIconComponent;
+      isConfigMutation: true;
+      machineOption: SlashHubMachineOption;
+      onExecute: () => void;
+    })
   | (SlashHubMenuItemBase & {
       kind: 'prompt';
+      disabled?: false;
       icon: SlashHubIconComponent;
       promptCandidate: MentionCandidate;
     })
   | (SlashHubMenuItemBase & {
       kind: 'command';
+      disabled?: false;
       icon: SlashHubIconComponent;
       commandSummary: AcpCommandSummary;
     });
 
-export type SlashHubViewResult = {
-  scope: SlashHubScope | null;
-  title: string | null;
-  headerRight?: string | null;
-  items: SlashHubMenuItem[];
-  topMatchTier: number | null;
+export type DisabledSlashHubMenuItem =
+  | (SlashHubMenuItemBase & {
+      kind: 'scope';
+      disabled: true;
+      icon: SlashHubIconComponent;
+      targetScope: SlashHubScope;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'action';
+      disabled: true;
+      icon: SlashHubIconComponent;
+      keepOpenOnEnter?: boolean;
+      isConfigMutation?: boolean;
+      onExecute?: undefined;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'info';
+      disabled: true;
+      icon: SlashHubIconComponent;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'role';
+      disabled: true;
+      icon: SlashHubIconComponent;
+      iconEmoji?: string;
+      isConfigMutation: true;
+      roleItem: SlashHubRoleItem;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'machine';
+      disabled: true;
+      icon: SlashHubIconComponent;
+      isConfigMutation: true;
+      machineOption: SlashHubMachineOption;
+      onExecute?: undefined;
+    })
+  | (SlashHubMenuItemBase & {
+      kind: 'prompt';
+      disabled: true;
+      icon: SlashHubIconComponent;
+      promptCandidate: MentionCandidate;
+    });
+
+export type SlashHubMenuItem = SelectableSlashHubMenuItem | DisabledSlashHubMenuItem;
+
+export function isSelectableSlashHubMenuItem(
+  item: SlashHubMenuItem
+): item is SelectableSlashHubMenuItem {
+  return item.disabled !== true;
+}
+
+export type NonEmptyReadonlyArray<T> = readonly [T, ...T[]];
+
+export type SelectableSlashHubEntry = {
+  readonly index: number;
+  readonly item: SelectableSlashHubMenuItem;
 };
+
+type SlashHubViewBase = {
+  readonly scope: SlashHubScope | null;
+  readonly title: string | null;
+  readonly headerRight?: string | null;
+};
+
+export type SlashHubViewResult =
+  | (SlashHubViewBase & {
+      readonly hasSelectable: true;
+      readonly items: NonEmptyReadonlyArray<SlashHubMenuItem>;
+      readonly selectableEntries: NonEmptyReadonlyArray<SelectableSlashHubEntry>;
+    })
+  | (SlashHubViewBase & {
+      readonly hasSelectable: false;
+      readonly items: readonly DisabledSlashHubMenuItem[];
+      readonly selectableEntries: readonly [];
+    });
+
+export function buildSlashHubViewResult(
+  base: SlashHubViewBase,
+  rawItems: readonly SlashHubMenuItem[]
+): SlashHubViewResult {
+  const selectableEntries: SelectableSlashHubEntry[] = [];
+  const disabledOnly: DisabledSlashHubMenuItem[] = [];
+  for (let index = 0; index < rawItems.length; index += 1) {
+    const item = rawItems[index]!;
+    if (isSelectableSlashHubMenuItem(item)) {
+      selectableEntries.push({ index, item });
+    } else {
+      disabledOnly.push(item);
+    }
+  }
+  const [firstSelectable, ...restSelectable] = selectableEntries;
+  const [firstItem, ...restItems] = rawItems;
+  if (firstSelectable && firstItem) {
+    return {
+      ...base,
+      hasSelectable: true,
+      items: [firstItem, ...restItems],
+      selectableEntries: [firstSelectable, ...restSelectable],
+    };
+  }
+  return {
+    ...base,
+    hasSelectable: false,
+    items: disabledOnly,
+    selectableEntries: [],
+  };
+}
 
 function resolveProjectOptionIcon(kind: SlashHubProjectOption['kind']): SlashHubIconComponent {
   switch (kind) {
@@ -285,9 +382,9 @@ function buildRoleMenuItem(
   }
   const weekly = item.selectable ? item.quotaSummary?.weekly : null;
   const activeRoleId = controller.roles?.activeRoleId ?? null;
-  return {
+  const common = {
     id: `role:${item.role.id}:${item.machineId}`,
-    kind: 'role',
+    kind: 'role' as const,
     label: item.role.name,
     searchToken: item.role.name,
     keywords: [item.agentConfig?.name, item.modelLabel, item.machineName].filter(
@@ -297,25 +394,25 @@ function buildRoleMenuItem(
     icon: User,
     iconEmoji: getAgentRoleEmoji(item.role),
     selected: activeRoleId === item.role.id && item.machineId === controller.currentMachineId,
-    disabled: !item.selectable,
     weeklyQuota: weekly ? { usedPercent: weekly.usedPercent, tone: weekly.tone } : undefined,
     trailingText: !item.selectable ? '—' : undefined,
-    isConfigMutation: true,
+    isConfigMutation: true as const,
     roleItem: item,
   };
+  return item.selectable ? common : { ...common, disabled: true };
 }
 
 function buildPromptMenuItem(candidate: MentionCandidate): SlashHubMenuItem {
-  return {
+  const common = {
     id: `prompt:${candidate.value}`,
-    kind: 'prompt',
+    kind: 'prompt' as const,
     label: candidate.title,
     searchToken: candidate.label,
     description: candidate.hint,
     icon: ScrollText,
-    disabled: candidate.disabled,
     promptCandidate: candidate,
   };
+  return candidate.disabled ? { ...common, disabled: true } : common;
 }
 
 function buildCommandMenuItem(cmd: AcpCommandSummary): SlashHubMenuItem {
@@ -505,13 +602,14 @@ function buildScopeView(
         disabledLast: options?.disabledLast,
         usageScores: options?.usageScores,
       });
-  return {
-    scope,
-    title,
-    ...(options?.headerRight !== undefined ? { headerRight: options.headerRight } : {}),
-    items,
-    topMatchTier: items.some((item) => !item.disabled) ? 0 : null,
-  };
+  return buildSlashHubViewResult(
+    {
+      scope,
+      title,
+      ...(options?.headerRight !== undefined ? { headerRight: options.headerRight } : {}),
+    },
+    items
+  );
 }
 
 function buildAcpSelectOptionItems({
@@ -1122,19 +1220,19 @@ function buildRootItems({
     ) {
       const selectedAgentOpt = controller.agent.options.find((opt) => opt.selected);
       const weekly = selectedAgentOpt?.quotaSummary?.weekly ?? controller.usage?.summary?.weekly;
-      items.push({
+      const agentCommon = {
         id: 'cat:agent',
-        kind: 'scope',
+        kind: 'scope' as const,
         label: t('slashHub.root.agent', 'Agent'),
         searchToken: 'agent',
         keywords: 'harness provider cli 智能体 代理 zhinengti daili',
         description:
           controller.agent.currentConfig?.name ?? t('slashHub.root.agentDesc', 'Choose an agent'),
         icon: Bot,
-        targetScope: 'agent',
-        disabled: controller.agent.locked,
+        targetScope: 'agent' as const,
         weeklyQuota: weekly ? { usedPercent: weekly.usedPercent, tone: weekly.tone } : undefined,
-      });
+      };
+      items.push(controller.agent.locked ? { ...agentCommon, disabled: true } : agentCommon);
     }
   };
 
@@ -1270,9 +1368,9 @@ function buildRootItems({
   }
 
   if (controller.permission && controller.permission.options.length > 0) {
-    items.push({
+    const permissionCommon = {
       id: 'cat:permission',
-      kind: 'scope',
+      kind: 'scope' as const,
       label: t('slashHub.root.permission', 'Permission'),
       searchToken: 'permission',
       keywords: 'mode approval sandbox 权限 审批 quanxian shenpi',
@@ -1280,9 +1378,11 @@ function buildRootItems({
         ? `${controller.permission.currentLabel ?? ''} · ${t('slashHub.permission.lockedByRole', 'Pinned by Role')}`
         : (controller.permission.currentLabel ?? undefined),
       icon: Shield,
-      targetScope: 'permission',
-      disabled: controller.permission.lockedByRole,
-    });
+      targetScope: 'permission' as const,
+    };
+    items.push(
+      controller.permission.lockedByRole ? { ...permissionCommon, disabled: true } : permissionCommon
+    );
   }
 
   if (
@@ -1370,17 +1470,17 @@ function buildRootItems({
 
   for (const dynSelect of controller.dynamicSelects ?? []) {
     if (dynSelect.options.length === 0) continue;
-    items.push({
+    const dynSelectCommon = {
       id: `cat:config:${dynSelect.configId}`,
-      kind: 'scope',
+      kind: 'scope' as const,
       label: dynSelect.label,
       searchToken: dynSelect.configId,
       keywords: dynSelect.label,
       description: dynSelect.currentLabel ?? undefined,
       icon: dynSelect.configId.toLowerCase().includes('speed') ? Zap : SlidersHorizontal,
-      targetScope: `config:${dynSelect.configId}`,
-      disabled: dynSelect.locked,
-    });
+      targetScope: `config:${dynSelect.configId}` as const,
+    };
+    items.push(dynSelect.locked ? { ...dynSelectCommon, disabled: true } : dynSelectCommon);
   }
 
   for (const dynToggle of controller.dynamicToggles ?? []) {
@@ -1533,12 +1633,7 @@ export function resolveSlashHubView({
 
   const rootItems = buildRootItems(ctx);
   if (!term) {
-    return {
-      scope: null,
-      title: null,
-      items: rootItems,
-      topMatchTier: rootItems.some((i) => !i.disabled) ? 0 : null,
-    };
+    return buildSlashHubViewResult({ scope: null, title: null }, rootItems);
   }
 
   const scored: Array<{ item: SlashHubMenuItem; rank: SlashMatchRank; order: number }> = [];
@@ -1593,8 +1688,8 @@ export function resolveSlashHubView({
       if (!valueSearch || (valueSearch.enabled && !valueSearch.enabled(ctx))) continue;
       const scopeLabel = valueSearch.label(ctx);
       for (const raw of resolver.getItems(ctx)) {
-        if (raw.disabled) continue;
-        const candidate: SlashHubMenuItem = {
+        if (!isSelectableSlashHubMenuItem(raw)) continue;
+        const candidate: SelectableSlashHubMenuItem = {
           ...raw,
           id: `val:${raw.id}`,
           description: scopeLabel,
@@ -1616,12 +1711,9 @@ export function resolveSlashHubView({
   );
 
   const limited = scored.slice(0, 30);
-  const firstEnabled = limited.find((entry) => !entry.item.disabled);
 
-  return {
-    scope: null,
-    title: null,
-    items: limited.map((entry) => entry.item),
-    topMatchTier: firstEnabled ? firstEnabled.rank.tier : null,
-  };
+  return buildSlashHubViewResult(
+    { scope: null, title: null },
+    limited.map((entry) => entry.item)
+  );
 }
