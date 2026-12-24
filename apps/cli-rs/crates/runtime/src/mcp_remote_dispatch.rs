@@ -236,7 +236,6 @@ impl Drop for InflightRetryGuard {
 
 /// Validated remote target metadata for `lody_session_create`.
 pub(crate) struct RemoteCreateTarget {
-    pub(crate) target_machine_id: String,
     pub(crate) project_value: Option<Value>,
     pub(crate) agent_config: Value,
     pub(crate) mcp_server_ids: Option<Vec<String>>,
@@ -1113,7 +1112,6 @@ impl DaemonRuntime {
         };
 
         Ok(RemoteCreateTarget {
-            target_machine_id: target_machine_id.to_string(),
             project_value,
             agent_config,
             mcp_server_ids,
