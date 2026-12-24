@@ -106,7 +106,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 workspaces',
           '200 sessions per workspace',
-          '30 turns per session',
+          'Unlimited turns per session',
           'Up to 3 team members',
           'Mobile access',
           '40+ agent support, BYOK',
@@ -131,7 +131,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           'Unlimited conversations',
-          'Unlimited turns per conversation',
           'Unlimited team members',
           'Seat billing for accepted members in this workspace',
           'End-to-end encryption (coming soon)',
@@ -171,7 +170,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Turns per session',
-            availability: ['Up to 30', 'Unlimited', 'Unlimited'],
+            availability: ['Unlimited', 'Unlimited', 'Unlimited'],
           },
           {
             feature: 'Team members',
@@ -316,7 +315,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 个工作区',
           '每个工作区 200 个会话',
-          '每个会话 30 轮对话',
+          '每个会话不限对话轮次',
           '最多 3 名团队成员',
           '移动端访问',
           '支持 40 多种 Agent，可自带 API 密钥',
@@ -341,7 +340,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           '会话数量不限',
-          '每个会话的对话轮次不限',
           '团队成员不限',
           '仅已加入工作区的成员占用席位',
           '端到端加密（即将推出）',
@@ -381,7 +379,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: '每个会话的对话轮次',
-            availability: ['最多 30 轮', '不限', '不限'],
+            availability: ['不限', '不限', '不限'],
           },
           { feature: '团队成员', availability: ['最多 3 人', '不限', '不限'] },
           { feature: '私人对话与私人项目', availability: [true, true, true] },
@@ -505,7 +503,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 個工作區',
           '每個工作區 200 個工作階段',
-          '每個工作階段 30 輪對話',
+          '每個工作階段不限對話輪次',
           '最多 3 位團隊成員',
           '行動裝置存取',
           '支援 40+ Agent，自備金鑰（BYOK）',
@@ -530,7 +528,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           '無限對話次數',
-          '每場對話無限輪次',
           '團隊成員人數無上限',
           '僅針對此工作區已接受邀請的成員計費',
           '端對端加密（即將推出）',
@@ -570,7 +567,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: '每個工作階段的對話輪次',
-            availability: ['最多 30 輪', '無上限', '無上限'],
+            availability: ['無上限', '無上限', '無上限'],
           },
           { feature: '團隊成員', availability: ['最多 3 人', '無上限', '無上限'] },
           { feature: '私人對話與私人專案', availability: [true, true, true] },
@@ -698,7 +695,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           'ワークスペース 2 つまで',
           'ワークスペースあたり 200 セッション',
-          '1 セッションあたり 30 ターン',
+          '1 セッションあたりのターン数無制限',
           'チームメンバー最大 3 名',
           'モバイルアクセス',
           '40+ エージェント対応・BYOK',
@@ -724,7 +721,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           '無制限の会話数',
-          '会話あたりのターン数無制限',
           'チームメンバー無制限',
           '参加承認済みメンバー数に応じたシート課金',
           'エンドツーエンド暗号化（近日公開）',
@@ -764,7 +760,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'セッションあたりのターン数',
-            availability: ['最大 30', '無制限', '無制限'],
+            availability: ['無制限', '無制限', '無制限'],
           },
           { feature: 'チームメンバー', availability: ['最大 3 名', '無制限', '無制限'] },
           {
@@ -899,7 +895,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '워크스페이스 2개',
           '워크스페이스당 세션 200개',
-          '세션당 30턴',
+          '세션당 무제한 턴',
           '팀 멤버 최대 3명',
           '모바일 앱 접근',
           '40+ 에이전트 지원, BYOK',
@@ -925,7 +921,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           '무제한 대화',
-          '대화당 무제한 턴',
           '무제한 팀 멤버',
           '워크스페이스에 합류한 멤버 기준 시트 과금',
           '종단 간 암호화(출시 예정)',
@@ -965,7 +960,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: '세션당 턴 수',
-            availability: ['최대 30턴', '무제한', '무제한'],
+            availability: ['무제한', '무제한', '무제한'],
           },
           { feature: '팀 멤버', availability: ['최대 3명', '무제한', '무제한'] },
           { feature: '비공개 대화 및 비공개 프로젝트', availability: [true, true, true] },
@@ -1095,7 +1090,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 espacios de trabajo',
           '200 sesiones por espacio de trabajo',
-          '30 turnos por sesión',
+          'Turnos ilimitados por sesión',
           'Hasta 3 miembros del equipo',
           'Acceso móvil',
           'Más de 40 agentes compatibles, BYOK',
@@ -1121,7 +1116,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           'Conversaciones ilimitadas',
-          'Turnos ilimitados por conversación',
           'Miembros del equipo ilimitados',
           'Facturación por puesto según miembros aceptados en el espacio',
           'Cifrado de extremo a extremo (próximamente)',
@@ -1161,7 +1155,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Turnos por sesión',
-            availability: ['Hasta 30', 'Ilimitados', 'Ilimitados'],
+            availability: ['Ilimitados', 'Ilimitados', 'Ilimitados'],
           },
           {
             feature: 'Miembros del equipo',
@@ -1323,7 +1317,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 espaces de travail',
           '200 sessions par espace de travail',
-          '30 tours par session',
+          'Tours illimités par session',
           "Jusqu'à 3 membres d'équipe",
           'Accès mobile',
           '40+ agents pris en charge, BYOK',
@@ -1349,7 +1343,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           'Conversations illimitées',
-          'Tours illimités par conversation',
           "Membres d'équipe illimités",
           'Facturation au siège pour les membres acceptés dans cet espace',
           'Chiffrement de bout en bout (bientôt disponible)',
@@ -1390,7 +1383,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Tours par session',
-            availability: ["Jusqu'à 30", 'Illimités', 'Illimités'],
+            availability: ['Illimités', 'Illimités', 'Illimités'],
           },
           {
             feature: "Membres d'équipe",
@@ -1544,7 +1537,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         features: [
           '2 рабочих пространства',
           '200 сессий на рабочее пространство',
-          '30 ходов в сессии',
+          'Неограниченное число ходов в сессии',
           'До 3 участников команды',
           'Доступ с мобильных устройств',
           '40+ агентов, BYOK',
@@ -1570,7 +1563,6 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
         tone: 'bright',
         features: [
           'Неограниченное число диалогов',
-          'Неограниченное число ходов в диалоге',
           'Неограниченное число участников команды',
           'Оплата только за принявших приглашение участников пространства',
           'Сквозное шифрование (скоро)',
@@ -1614,7 +1606,7 @@ export const PRICING_COPY: Record<SiteLocale, PricingCopy> = {
           },
           {
             feature: 'Ходов в сессии',
-            availability: ['До 30', 'Без ограничений', 'Без ограничений'],
+            availability: ['Без ограничений', 'Без ограничений', 'Без ограничений'],
           },
           {
             feature: 'Участники команды',

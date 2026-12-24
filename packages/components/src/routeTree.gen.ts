@@ -47,6 +47,7 @@ import { Route as WorkspaceNameAuthSettingsAgentConfigRouteImport } from './rout
 import { Route as WorkspaceNameAuthSettingsAgentsRouteImport } from './routes/$workspaceName/_auth/settings/agents';
 import { Route as WorkspaceNameAuthSettingsDevicesRouteImport } from './routes/$workspaceName/_auth/settings/devices';
 import { Route as WorkspaceNameAuthSettingsEncryptionRouteImport } from './routes/$workspaceName/_auth/settings/encryption';
+import { Route as WorkspaceNameAuthSettingsLodyAgentRouteImport } from './routes/$workspaceName/_auth/settings/lody-agent';
 import { Route as WorkspaceNameAuthSettingsMachinesRouteImport } from './routes/$workspaceName/_auth/settings/machines';
 import { Route as WorkspaceNameAuthSettingsMyMachinesRouteImport } from './routes/$workspaceName/_auth/settings/my-machines';
 import { Route as WorkspaceNameAuthSettingsProjectsRouteImport } from './routes/$workspaceName/_auth/settings/projects';
@@ -94,9 +95,6 @@ const WorkspaceNameAuthSettingsGithubLazyRouteImport = createFileRoute(
 )();
 const WorkspaceNameAuthSettingsKeyboardShortcutsLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/keyboard-shortcuts'
-)();
-const WorkspaceNameAuthSettingsLodyAgentLazyRouteImport = createFileRoute(
-  '/$workspaceName/_auth/settings/lody-agent'
 )();
 const WorkspaceNameAuthSettingsMcpLazyRouteImport = createFileRoute(
   '/$workspaceName/_auth/settings/mcp'
@@ -423,8 +421,8 @@ const WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute =
   } as any).lazy(() =>
     import('./routes/$workspaceName/_auth/settings/keyboard-shortcuts.lazy').then((d) => d.Route)
   );
-const WorkspaceNameAuthSettingsLodyAgentLazyRoute =
-  WorkspaceNameAuthSettingsLodyAgentLazyRouteImport.update({
+const WorkspaceNameAuthSettingsLodyAgentRoute =
+  WorkspaceNameAuthSettingsLodyAgentRouteImport.update({
     id: '/lody-agent',
     path: '/lody-agent',
     getParentRoute: () => WorkspaceNameAuthSettingsRoute,
@@ -582,6 +580,7 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/agents': typeof WorkspaceNameAuthSettingsAgentsRoute;
   '/$workspaceName/settings/devices': typeof WorkspaceNameAuthSettingsDevicesRoute;
   '/$workspaceName/settings/encryption': typeof WorkspaceNameAuthSettingsEncryptionRoute;
+  '/$workspaceName/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentRoute;
   '/$workspaceName/settings/machines': typeof WorkspaceNameAuthSettingsMachinesRoute;
   '/$workspaceName/settings/my-machines': typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   '/$workspaceName/settings/projects': typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -597,7 +596,6 @@ export interface FileRoutesByFullPath {
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
-  '/$workspaceName/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   '/$workspaceName/settings/mcp': typeof WorkspaceNameAuthSettingsMcpLazyRoute;
   '/$workspaceName/settings/memory': typeof WorkspaceNameAuthSettingsMemoryLazyRoute;
   '/$workspaceName/settings/people': typeof WorkspaceNameAuthSettingsPeopleLazyRoute;
@@ -648,6 +646,7 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/agents': typeof WorkspaceNameAuthSettingsAgentsRoute;
   '/$workspaceName/settings/devices': typeof WorkspaceNameAuthSettingsDevicesRoute;
   '/$workspaceName/settings/encryption': typeof WorkspaceNameAuthSettingsEncryptionRoute;
+  '/$workspaceName/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentRoute;
   '/$workspaceName/settings/machines': typeof WorkspaceNameAuthSettingsMachinesRoute;
   '/$workspaceName/settings/my-machines': typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   '/$workspaceName/settings/projects': typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -663,7 +662,6 @@ export interface FileRoutesByTo {
   '/$workspaceName/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
-  '/$workspaceName/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   '/$workspaceName/settings/mcp': typeof WorkspaceNameAuthSettingsMcpLazyRoute;
   '/$workspaceName/settings/memory': typeof WorkspaceNameAuthSettingsMemoryLazyRoute;
   '/$workspaceName/settings/people': typeof WorkspaceNameAuthSettingsPeopleLazyRoute;
@@ -719,6 +717,7 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/agents': typeof WorkspaceNameAuthSettingsAgentsRoute;
   '/$workspaceName/_auth/settings/devices': typeof WorkspaceNameAuthSettingsDevicesRoute;
   '/$workspaceName/_auth/settings/encryption': typeof WorkspaceNameAuthSettingsEncryptionRoute;
+  '/$workspaceName/_auth/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentRoute;
   '/$workspaceName/_auth/settings/machines': typeof WorkspaceNameAuthSettingsMachinesRoute;
   '/$workspaceName/_auth/settings/my-machines': typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   '/$workspaceName/_auth/settings/projects': typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -734,7 +733,6 @@ export interface FileRoutesById {
   '/$workspaceName/_auth/settings/general': typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   '/$workspaceName/_auth/settings/github': typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   '/$workspaceName/_auth/settings/keyboard-shortcuts': typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
-  '/$workspaceName/_auth/settings/lody-agent': typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   '/$workspaceName/_auth/settings/mcp': typeof WorkspaceNameAuthSettingsMcpLazyRoute;
   '/$workspaceName/_auth/settings/memory': typeof WorkspaceNameAuthSettingsMemoryLazyRoute;
   '/$workspaceName/_auth/settings/people': typeof WorkspaceNameAuthSettingsPeopleLazyRoute;
@@ -790,6 +788,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/agents'
     | '/$workspaceName/settings/devices'
     | '/$workspaceName/settings/encryption'
+    | '/$workspaceName/settings/lody-agent'
     | '/$workspaceName/settings/machines'
     | '/$workspaceName/settings/my-machines'
     | '/$workspaceName/settings/projects'
@@ -805,7 +804,6 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
     | '/$workspaceName/settings/keyboard-shortcuts'
-    | '/$workspaceName/settings/lody-agent'
     | '/$workspaceName/settings/mcp'
     | '/$workspaceName/settings/memory'
     | '/$workspaceName/settings/people'
@@ -856,6 +854,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/agents'
     | '/$workspaceName/settings/devices'
     | '/$workspaceName/settings/encryption'
+    | '/$workspaceName/settings/lody-agent'
     | '/$workspaceName/settings/machines'
     | '/$workspaceName/settings/my-machines'
     | '/$workspaceName/settings/projects'
@@ -871,7 +870,6 @@ export interface FileRouteTypes {
     | '/$workspaceName/settings/general'
     | '/$workspaceName/settings/github'
     | '/$workspaceName/settings/keyboard-shortcuts'
-    | '/$workspaceName/settings/lody-agent'
     | '/$workspaceName/settings/mcp'
     | '/$workspaceName/settings/memory'
     | '/$workspaceName/settings/people'
@@ -926,6 +924,7 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/agents'
     | '/$workspaceName/_auth/settings/devices'
     | '/$workspaceName/_auth/settings/encryption'
+    | '/$workspaceName/_auth/settings/lody-agent'
     | '/$workspaceName/_auth/settings/machines'
     | '/$workspaceName/_auth/settings/my-machines'
     | '/$workspaceName/_auth/settings/projects'
@@ -941,7 +940,6 @@ export interface FileRouteTypes {
     | '/$workspaceName/_auth/settings/general'
     | '/$workspaceName/_auth/settings/github'
     | '/$workspaceName/_auth/settings/keyboard-shortcuts'
-    | '/$workspaceName/_auth/settings/lody-agent'
     | '/$workspaceName/_auth/settings/mcp'
     | '/$workspaceName/_auth/settings/memory'
     | '/$workspaceName/_auth/settings/people'
@@ -1344,7 +1342,7 @@ declare module '@tanstack/react-router' {
       id: '/$workspaceName/_auth/settings/lody-agent';
       path: '/lody-agent';
       fullPath: '/$workspaceName/settings/lody-agent';
-      preLoaderRoute: typeof WorkspaceNameAuthSettingsLodyAgentLazyRouteImport;
+      preLoaderRoute: typeof WorkspaceNameAuthSettingsLodyAgentRouteImport;
       parentRoute: typeof WorkspaceNameAuthSettingsRoute;
     };
     '/$workspaceName/_auth/settings/machines': {
@@ -1479,6 +1477,7 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsAgentsRoute: typeof WorkspaceNameAuthSettingsAgentsRoute;
   WorkspaceNameAuthSettingsDevicesRoute: typeof WorkspaceNameAuthSettingsDevicesRoute;
   WorkspaceNameAuthSettingsEncryptionRoute: typeof WorkspaceNameAuthSettingsEncryptionRoute;
+  WorkspaceNameAuthSettingsLodyAgentRoute: typeof WorkspaceNameAuthSettingsLodyAgentRoute;
   WorkspaceNameAuthSettingsMachinesRoute: typeof WorkspaceNameAuthSettingsMachinesRoute;
   WorkspaceNameAuthSettingsMyMachinesRoute: typeof WorkspaceNameAuthSettingsMyMachinesRoute;
   WorkspaceNameAuthSettingsProjectsRoute: typeof WorkspaceNameAuthSettingsProjectsRoute;
@@ -1494,7 +1493,6 @@ interface WorkspaceNameAuthSettingsRouteChildren {
   WorkspaceNameAuthSettingsGeneralLazyRoute: typeof WorkspaceNameAuthSettingsGeneralLazyRoute;
   WorkspaceNameAuthSettingsGithubLazyRoute: typeof WorkspaceNameAuthSettingsGithubLazyRoute;
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute: typeof WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute;
-  WorkspaceNameAuthSettingsLodyAgentLazyRoute: typeof WorkspaceNameAuthSettingsLodyAgentLazyRoute;
   WorkspaceNameAuthSettingsMcpLazyRoute: typeof WorkspaceNameAuthSettingsMcpLazyRoute;
   WorkspaceNameAuthSettingsMemoryLazyRoute: typeof WorkspaceNameAuthSettingsMemoryLazyRoute;
   WorkspaceNameAuthSettingsPeopleLazyRoute: typeof WorkspaceNameAuthSettingsPeopleLazyRoute;
@@ -1513,6 +1511,7 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsAgentsRoute: WorkspaceNameAuthSettingsAgentsRoute,
   WorkspaceNameAuthSettingsDevicesRoute: WorkspaceNameAuthSettingsDevicesRoute,
   WorkspaceNameAuthSettingsEncryptionRoute: WorkspaceNameAuthSettingsEncryptionRoute,
+  WorkspaceNameAuthSettingsLodyAgentRoute: WorkspaceNameAuthSettingsLodyAgentRoute,
   WorkspaceNameAuthSettingsMachinesRoute: WorkspaceNameAuthSettingsMachinesRoute,
   WorkspaceNameAuthSettingsMyMachinesRoute: WorkspaceNameAuthSettingsMyMachinesRoute,
   WorkspaceNameAuthSettingsProjectsRoute: WorkspaceNameAuthSettingsProjectsRoute,
@@ -1529,7 +1528,6 @@ const WorkspaceNameAuthSettingsRouteChildren: WorkspaceNameAuthSettingsRouteChil
   WorkspaceNameAuthSettingsGithubLazyRoute: WorkspaceNameAuthSettingsGithubLazyRoute,
   WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute:
     WorkspaceNameAuthSettingsKeyboardShortcutsLazyRoute,
-  WorkspaceNameAuthSettingsLodyAgentLazyRoute: WorkspaceNameAuthSettingsLodyAgentLazyRoute,
   WorkspaceNameAuthSettingsMcpLazyRoute: WorkspaceNameAuthSettingsMcpLazyRoute,
   WorkspaceNameAuthSettingsMemoryLazyRoute: WorkspaceNameAuthSettingsMemoryLazyRoute,
   WorkspaceNameAuthSettingsPeopleLazyRoute: WorkspaceNameAuthSettingsPeopleLazyRoute,

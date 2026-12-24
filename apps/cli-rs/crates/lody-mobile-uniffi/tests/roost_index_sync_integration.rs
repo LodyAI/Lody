@@ -24,7 +24,7 @@ use lody_core::{
     IntentKind, LodyControlBackend, ServerId, ServerProfile, StreamsTokenPort,
     WellKnownDiscoveryDoc, canonical_intent_digest,
 };
-use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult, QuotaReason};
+use lody_mobile_projection::{CheckTurnQuotaResult, EditSessionResult};
 use lody_mobile_uniffi::{
     MobileAuthBridge, MobileClientStatus, MobileEventListener, MobileProductionConfig,
     open_mobile_lody_client_production,
@@ -1667,7 +1667,7 @@ fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user(
             .await;
         }
 
-        // Verify `count_roost_billable_user_turns` counts the 30th unsealed foreign user turn!
+        // Verify free-tier `checkTurnQuota` has no per-session 30-turn cap.
         let quota_val = runtime
             .runtime_call(
                 Some(&ws),
@@ -1686,10 +1686,8 @@ fn encrypted_roost_unsealed_foreign_turns_visible_in_edit_quota_and_latest_user(
         let quota: CheckTurnQuotaResult = serde_json::from_value(quota_val).expect("decode quota");
         assert_eq!(
             quota,
-            CheckTurnQuotaResult::NotSent {
-                reason: QuotaReason::FreeSessionTurnLimitReached,
-            },
-            "29 sealed + 1 unsealed foreign user turn must hit 30-turn free quota"
+            CheckTurnQuotaResult::Allowed,
+            "free-tier sessions have no 30-turn cap"
         );
 
         // Verify `find_latest_roost_user_turn` (via `openSession` >40 non-user tail fallback)
@@ -1920,14 +1918,11 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         let _ = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_tail.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
@@ -1947,18 +1942,15 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         let _ = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_tail.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
-            .expect("checkTurnQuota on 499-target tail supersession");
+            .expect("conversationMarkdown on 499-target tail supersession");
 
         let meta_tail_after = read_mc_index_meta_json(&roost_tail)
             .await
@@ -1988,14 +1980,11 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
         let _ = runtime
             .runtime_call(
                 Some(&ws),
-                "checkTurnQuota",
+                "conversationMarkdown",
                 json!({
                     "workspaceId": ws.0,
                     "sessionId": sid_multi.0,
-                    "billingEntitlement": {
-                        "effectivePlanTier": "free",
-                        "checkoutPending": false
-                    }
+                    "incompleteNotice": ""
                 }),
             )
             .await
@@ -2032,29 +2021,22 @@ fn real_repo_engine_exact_500_key_chunked_cas_commits_mc_meta_for_tail_and_multi
             .await;
         }
 
-        let quota_multi: CheckTurnQuotaResult = serde_json::from_value(
-            runtime
-                .runtime_call(
-                    Some(&ws),
-                    "checkTurnQuota",
-                    json!({
-                        "workspaceId": ws.0,
-                        "sessionId": sid_multi.0,
-                        "billingEntitlement": {
-                            "effectivePlanTier": "free",
-                            "checkoutPending": false
-                        }
-                    }),
-                )
-                .await
-                .expect("checkTurnQuota across has_more exact-500 & exact-1000 CAS batches"),
-        )
-        .expect("decode quota_multi");
-        assert_eq!(
-            quota_multi,
-            CheckTurnQuotaResult::NotSent {
-                reason: QuotaReason::FreeSessionTurnLimitReached,
-            },
+        let md_multi = runtime
+            .runtime_call(
+                Some(&ws),
+                "conversationMarkdown",
+                json!({
+                    "workspaceId": ws.0,
+                    "sessionId": sid_multi.0,
+                    "incompleteNotice": ""
+                }),
+            )
+            .await
+            .expect("conversationMarkdown across has_more exact-500 & exact-1000 CAS batches");
+        assert!(
+            md_multi["markdown"]
+                .as_str()
+                .is_some_and(|s| s.contains("after mega 30")),
             "all 30 post-supersession user turns must be indexed after has_more 500/1000 CAS batches"
         );
         let meta_multi_after = read_mc_index_meta_json(&roost_multi)

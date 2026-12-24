@@ -85,9 +85,14 @@ function projectPluginDiagnostic(diagnostic: PluginScanDiagnostic) {
   };
 }
 
-// Project Sorbet's plugin scan onto the strict wire schema so newer control metadata
-// (such as Pi `compatibility` reports or `'degraded'` status) never breaks older clients.
-function projectPluginScanResult(scan: PluginScanResult) {
+// Project Sorbet's plugin scan onto the strict wire schema. Legacy v1 clients
+// do not send `includeCompatibility` and reject `'degraded'` or `compatibility`,
+// so downgrade those fields unless the caller explicitly opts into v2.
+function projectPluginScanResult(
+  scan: PluginScanResult,
+  options?: { includeCompatibility?: boolean }
+) {
+  const includeCompatibility = options?.includeCompatibility === true;
   return {
     dataDirectory: scan.dataDirectory,
     ...(scan.workspace !== undefined ? { workspace: scan.workspace } : {}),
@@ -120,7 +125,27 @@ function projectPluginScanResult(scan: PluginScanResult) {
         : {}),
       effectiveEnabled: entry.effectiveEnabled,
       ...(entry.config !== undefined ? { config: entry.config } : {}),
-      status: entry.status === 'invalid' ? ('invalid' as const) : ('ready' as const),
+      status: includeCompatibility
+        ? entry.status
+        : entry.status === 'invalid'
+          ? ('invalid' as const)
+          : ('ready' as const),
+      ...(includeCompatibility && entry.compatibility !== undefined
+        ? {
+            compatibility: {
+              source: entry.compatibility.source,
+              degradedSurfaces: entry.compatibility.degradedSurfaces.map((surface) => ({
+                namespace: surface.namespace,
+                member: surface.member,
+                surface: surface.surface,
+                code: surface.code,
+                message: surface.message,
+                ...(surface.filePath !== undefined ? { filePath: surface.filePath } : {}),
+              })),
+              unverifiedReasons: [...entry.compatibility.unverifiedReasons],
+            },
+          }
+        : {}),
       diagnostics: entry.diagnostics.map(projectPluginDiagnostic),
     })),
     diagnostics: scan.diagnostics.map(projectPluginDiagnostic),
@@ -374,16 +399,18 @@ export function createSorbetCredentialsHandler(
     async scanPlugins(options?: SorbetPluginScanOptions, signal?: AbortSignal) {
       const control = await openSorbetControl({ dataDirectory, signal });
       try {
+        const scanOptions: Parameters<typeof control.plugins.scan>[0] & { locale?: string } = {
+          ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
+          ...(options?.skipPiPreflight !== undefined
+            ? { skipPiPreflight: options.skipPiPreflight }
+            : {}),
+          ...(options?.locale !== undefined ? { locale: options.locale } : {}),
+          signal,
+        };
         return SorbetPluginScanResultSchema.parse(
-          projectPluginScanResult(
-            await control.plugins.scan({
-              ...(options?.workspace !== undefined ? { workspace: options.workspace } : {}),
-              ...(options?.skipPiPreflight !== undefined
-                ? { skipPiPreflight: options.skipPiPreflight }
-                : {}),
-              signal,
-            })
-          )
+          projectPluginScanResult(await control.plugins.scan(scanOptions), {
+            includeCompatibility: options?.includeCompatibility === true,
+          })
         );
       } finally {
         await control.close();

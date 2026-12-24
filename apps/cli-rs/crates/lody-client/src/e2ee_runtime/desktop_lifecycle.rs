@@ -1872,6 +1872,7 @@ impl LoroE2eeRuntimeEngine {
                 self.handle_desktop_content_streams_token(workspace_id, payload)
                     .await
             }
+            "desktop_private" => Box::pin(self.desktop_private(workspace_id, payload)).await,
             "desktop_seal" => self.handle_desktop_seal(workspace_id, payload).await,
             "desktop_open_content" => {
                 self.handle_desktop_open_content(workspace_id, payload)

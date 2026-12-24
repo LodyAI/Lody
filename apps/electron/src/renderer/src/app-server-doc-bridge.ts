@@ -80,6 +80,7 @@ export interface AppServerCutoverRoutingState {
 }
 
 export interface RendererIpcFallback {
+  readonly privateSessions?: boolean
   readonly nativeWorkspaceMeta?: boolean
   invoke(channel: string, ...args: unknown[]): Promise<unknown>
   on(channel: string, listener: (payload: unknown) => void): () => void
@@ -174,6 +175,7 @@ const E2EE_BRIDGE_ALLOWED_METHODS = new Set([
   'ledgerView',
   'resetIdentity',
   'contentStreamsToken',
+  'privateSession',
   'seal',
   'openContent',
   'prepareDispatch',
@@ -527,6 +529,8 @@ export function createAppServerIpcRouter(options: {
   })
 
   return {
+    // Private chats need the Rust host, which this router always talks to.
+    privateSessions: true,
     nativeWorkspaceMeta: true,
     async invoke(channel: string, ...args: unknown[]): Promise<unknown> {
       if (channel.startsWith(WORKSPACE_CHANNEL_PREFIX)) {
@@ -650,6 +654,12 @@ export function createAppServerIpcRouter(options: {
           ...(typeof args[1] === 'string' && args[1].length > 0 ? { rejectedToken: args[1] } : {}),
           ...(args[2] === true ? { rpcOnly: true } : {})
         })
+      }
+
+      if (channel === 'e2ee.privateSession') {
+        const workspaceId = extractWorkspaceIdArg(args[0])
+        if (!workspaceId) throw new Error('e2ee_invalid-input')
+        return executeE2ee('desktop_private', workspaceId, args[1])
       }
 
       if (channel === 'e2ee.seal') {

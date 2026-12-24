@@ -1750,3 +1750,36 @@ void test('E2EE push listeners subscribed before bridge ready receive events and
     client.close('test_done')
   }
 })
+
+void test('private chats are offered in Rust mode and go to the app server', async () => {
+  const { port1, port2 } = createMockRendererPortPair()
+  const client = new AppServerBridgeClient()
+  client.attachPort(port1)
+  announceReady(port2)
+  const commands = []
+  port2.on('message', ({ data }) => {
+    if (data.type !== 'rpc-request') return
+    commands.push(data.params.command)
+    port2.postMessage({
+      type: 'rpc-response',
+      id: data.id,
+      result: { reply: { kind: 'json', schema_version: 1, data: 'owner' } }
+    })
+  })
+  const router = createAppServerIpcRouter({
+    client,
+    docBridge: new AppServerDocBridgeAdapter({ client }),
+    getCutoverState: () => ({ enabled: true, modules: { e2eeRuntime: true } }),
+    fallbackIpc: {
+      invoke: async () => assert.fail('a private chat must not reach Main'),
+      on: () => () => {}
+    }
+  })
+  assert.equal(router.privateSessions, true)
+  const input = { op: 'role', session: 'ps1_test' }
+  assert.equal(await router.invoke('e2ee.privateSession', 'ws-1', input), 'owner')
+  assert.deepEqual(commands, [
+    { domain: 'e2ee', action: 'desktop_private', workspace_id: 'ws-1', payload: input }
+  ])
+  client.close('test_done')
+})

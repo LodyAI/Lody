@@ -21,6 +21,7 @@ use lody_core::e2ee::encrypted_attachment::{
     AttachmentContext, EncryptedAttachmentKind, EncryptedAttachmentManifest,
 };
 use lody_core::e2ee::machine_custody::{MachineKekCustody, WrappedKekBlob as CoreWrappedKekBlob};
+use lody_core::e2ee::private_session::{BRANCH_ENVELOPE_BYTES, MachineBranch, PairScope};
 use lody_core::e2ee::retained_binding::{
     RetainedModeVerdict, classify_retained_e2ee_mode, identity_directory,
 };
@@ -406,6 +407,7 @@ impl E2eeMachineLifecycleController {
                     derive_device_p384_key(&unsealed.signature_seed, &ProtocolProfile::lody_v1());
                 let p384_scalar = *p384_key.private_scalar();
                 let slot = Arc::new(parking_lot::Mutex::new(ManagedWorkspace {
+                    private_rooms: BTreeMap::new(),
                     workspace_id: ws_id.to_string(),
                     account_id: entry.account_id.clone(),
                     genesis_hash,
@@ -479,6 +481,7 @@ impl E2eeMachineLifecycleController {
         let p384_scalar = *p384_key.private_scalar();
 
         let managed = ManagedWorkspace {
+            private_rooms: BTreeMap::new(),
             workspace_id: ws_id.to_string(),
             account_id: entry.account_id.clone(),
             genesis_hash,
@@ -855,6 +858,142 @@ impl E2eeMachineLifecycleController {
         Ok(guard.epoch_keys.get(&epoch).cloned())
     }
 
+    /// Load one owner's branch on demand. The cache stores only a signed
+    /// envelope under the existing custody wipe boundary. No workspace permit
+    /// is held over the network, and normal Streams operations never call this.
+    pub async fn load_private_branch(
+        &self,
+        workspace_id: &str,
+        scope: PairScope,
+    ) -> PortResult<Option<MachineBranch>> {
+        let unavailable = || PortError::capability_unavailable("private branch unavailable");
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let account = {
+            let guard = slot.lock();
+            if guard.mount_state.is_fail_closed()
+                || guard.device_id != scope.machine
+                || guard.genesis_hash != scope.genesis
+            {
+                return Err(unavailable());
+            }
+            guard.account_id.clone()
+        };
+        let dir = identity_directory(&self.cfg.data_dir, &account, workspace_id)?
+            .join(CUSTODY_SUBDIR_NAME);
+        let digest = Sha256::new()
+            .chain_update(scope.genesis)
+            .chain_update(scope.member)
+            .chain_update(scope.version)
+            .chain_update(scope.machine)
+            .finalize();
+        let path = dir.join(format!("private-{}.bin", hex::encode(digest)));
+        let open = |frame: &[u8], retained| {
+            let sender = frame
+                .get(1..33)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or_else(unavailable)?;
+            self.receive_private_branch(workspace_id, scope, sender, frame, retained)
+        };
+        // Reauthenticate cached bytes on every cold open. A corrupt copy is
+        // repairable by fetching the same immutable slot, never by changing scope.
+        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|m| m.is_file() && m.len() == BRANCH_ENVELOPE_BYTES as u64)
+            && let Ok(bytes) = fs::read(&path)
+            && let Ok(branch) = open(&bytes, true)
+        {
+            return Ok(Some(branch));
+        }
+        let access = self.device_access_for_workspace(workspace_id)?;
+        let Some(original) = self
+            .machine_backend
+            .private_branch_original(&access, &scope.member, &scope.version)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let ws_lock = self.workspace_lock(workspace_id);
+        let _gate = ws_lock.lock().await;
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+        {
+            return Err(unavailable());
+        }
+        let branch = open(&original, false)?;
+        // Cache failure costs another fetch after restart. It never invalidates
+        // the signed envelope or blocks a currently usable writer.
+        atomic_write_private_file(&path, &original).log_debug_if_err("private_branch.cache");
+        Ok(Some(branch))
+    }
+
+    /// Open a signed private-session branch with the mounted machine identity.
+    /// Read the retained ledger outside the slot lock and never expose its encryption seed.
+    fn receive_private_branch(
+        &self,
+        workspace_id: &str,
+        scope: PairScope,
+        sender: &[u8; 32],
+        envelope: &[u8],
+        retained: bool,
+    ) -> PortResult<MachineBranch> {
+        let unavailable =
+            || PortError::capability_unavailable("private machine identity unavailable");
+        let slot = self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .cloned()
+            .ok_or_else(unavailable)?;
+        let snapshot = self
+            .verified_ledger_snapshot_sync(workspace_id)?
+            .ok_or_else(unavailable)?;
+        let view = snapshot.ledger_view.as_ref().ok_or_else(unavailable)?;
+        let local = snapshot.device_id.ok_or_else(unavailable)?;
+        let seed = {
+            let guard = slot.lock();
+            if guard.mount_state.is_fail_closed()
+                || guard.device_id != local
+                || guard.genesis_hash != scope.genesis
+            {
+                return Err(unavailable());
+            }
+            guard.encryption_seed.clone()
+        };
+        let open = if retained {
+            MachineBranch::reopen
+        } else {
+            MachineBranch::receive
+        };
+        let branch = open(view, scope, sender, &local, &seed, envelope)
+            .map_err(|_| PortError::new(PortErrorKind::Forbidden, "private branch rejected"))?;
+        let current = self
+            .verified_ledger_snapshot_sync(workspace_id)?
+            .ok_or_else(unavailable)?;
+        let latest = current.ledger_view.as_ref().ok_or_else(unavailable)?;
+        if !self
+            .workspaces
+            .read()
+            .get(workspace_id)
+            .is_some_and(|s| Arc::ptr_eq(s, &slot))
+            || current.device_id != Some(local)
+            || current.mount_state.is_fail_closed()
+            || view.require_continuation(latest).is_err()
+            || (!retained && !latest.content_permissions(sender).0)
+            || latest.active_device(&local).is_none()
+        {
+            return Err(unavailable());
+        }
+        Ok(branch)
+    }
+
     /// Returns the admitted local device ID for `workspace_id`, if mounted.
     #[must_use]
     pub fn workspace_device_id(&self, workspace_id: &str) -> Option<DeviceId> {
@@ -1018,7 +1157,10 @@ impl E2eeMachineLifecycleController {
         }
     }
 
-    fn device_access_for_workspace(&self, workspace_id: &str) -> PortResult<E2eeDeviceAccessArgs> {
+    pub(super) fn device_access_for_workspace(
+        &self,
+        workspace_id: &str,
+    ) -> PortResult<E2eeDeviceAccessArgs> {
         let slot = self
             .workspaces
             .read()

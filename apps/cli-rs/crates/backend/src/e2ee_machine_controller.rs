@@ -10,6 +10,8 @@ mod at_rest;
 mod authority;
 #[path = "e2ee_machine_controller_pairing.rs"]
 mod pairing;
+#[path = "e2ee_private_rooms.rs"]
+mod private;
 #[path = "e2ee_machine_controller_recovery.rs"]
 mod recovery;
 #[path = "e2ee_machine_controller_store.rs"]
@@ -84,7 +86,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{Mutex as AsyncMutex, watch};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const DEFAULT_BASE_KEY_ID: &str = "e2ee-dek-v1";
 const REMOTE_PAIR_MAX_POLL_ATTEMPTS: usize = 120;
@@ -516,6 +518,7 @@ pub(super) struct IncompatibleWorkspaceRecord {
 }
 
 struct ManagedWorkspace {
+    private_rooms: BTreeMap<String, Arc<private::Rooms>>,
     workspace_id: String,
     account_id: String,
     genesis_hash: [u8; 32],
@@ -536,25 +539,6 @@ struct ManagedWorkspace {
     signing_public_key_hex: Option<String>,
     write_grace_deadline_ms: Option<u64>,
     installed_epochs: Vec<u32>,
-}
-
-impl ManagedWorkspace {
-    fn clear_secrets(&mut self) {
-        self.device_credential.zeroize();
-        self.transport_seed.zeroize();
-        self.encryption_seed.zeroize();
-        self.signature_seed.zeroize();
-        self.p384_private_scalar.zeroize();
-        self.epoch_keys.clear();
-        self.cached_ledger_view = None;
-        self.installed_epochs.clear();
-    }
-}
-
-impl Drop for ManagedWorkspace {
-    fn drop(&mut self) {
-        self.clear_secrets();
-    }
 }
 
 struct PreparedSessionRecord {
@@ -1381,6 +1365,7 @@ impl E2eeMachineLifecycleController {
             .unwrap_or_default();
 
         let managed = ManagedWorkspace {
+            private_rooms: BTreeMap::new(),
             workspace_id: workspace_id.to_string(),
             account_id: account_id.to_string(),
             genesis_hash,
@@ -2602,6 +2587,17 @@ impl E2eeWorkspaceAccessProvider for E2eeMachineLifecycleController {
         Ok(slot.lock().mount_state.allows_writes())
     }
 
+    async fn prepare_streams_target(
+        &self,
+        ws: &str,
+        target: &crate::cloud_link::E2eeStreamsTarget,
+    ) -> PortResult<()> {
+        self.ensure_private_room(ws, target).await
+    }
+
+    async fn refresh_private_history(&self, ws: &str) -> PortResult<()> {
+        self.refresh_private_rooms(ws).await
+    }
     fn seal_streams_payload(
         &self,
         ws: &str,

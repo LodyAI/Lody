@@ -12,6 +12,7 @@ mod desktop_machines;
 mod desktop_management;
 mod desktop_members;
 mod desktop_pairing;
+mod desktop_private;
 mod desktop_recovery;
 mod desktop_reset;
 mod intent;
@@ -206,6 +207,7 @@ pub struct LoroE2eeRuntimeEngine {
         AsyncMutex<BTreeMap<String, desktop_lifecycle::PendingDesktopCreation>>,
     pub(super) desktop_ledger_records: RwLock<BTreeMap<WorkspaceId, BTreeMap<u64, String>>>,
     pub(super) desktop_ledger_positions: RwLock<BTreeMap<WorkspaceId, String>>,
+    private_install: parking_lot::Mutex<()>,
     desktop_rpc_originals: RwLock<BTreeMap<WorkspaceId, desktop_content_rpc::DesktopRpcOriginals>>,
     desktop_local_pairings:
         RwLock<BTreeMap<String, desktop_local_agent::PersistedLocalPairingEntry>>,
@@ -283,6 +285,7 @@ impl LoroE2eeRuntimeEngine {
             pending_desktop_creations: AsyncMutex::new(BTreeMap::new()),
             desktop_ledger_records: RwLock::new(BTreeMap::new()),
             desktop_ledger_positions: RwLock::new(BTreeMap::new()),
+            private_install: parking_lot::Mutex::new(()),
             desktop_rpc_originals: RwLock::new(BTreeMap::new()),
             desktop_local_pairings: RwLock::new(BTreeMap::new()),
             desktop_account_pairing: RwLock::new(

@@ -3441,6 +3441,82 @@ describe('paired machine billing entitlement while offline', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('allows free workspaces with 30 and >30 existing user turns to keep sending while still blocking checkoutPending', async () => {
+    const { checkSessionTurnQuotaAndReadHistory } = await import('./session');
+    const { SessionDocument } = await import('../lib/loro/doc');
+    const { composeTestSessionDoc } = await import('../../tests/session-doc-fixture');
+    const { LoroMap } = await import('loro-crdt');
+    const loro = new LoroDoc();
+    for (let index = 0; index < 31; index += 1) {
+      const map = loro.getList('history').insertContainer(index, new LoroMap());
+      map.set('id', `user-turn-${index + 1}`);
+      map.set('role', 'user');
+      map.set('timestamp', '2026-12-24T00:00:00.000Z');
+      map.set('items', [{ type: 'text', text: `Turn ${index + 1}` }]);
+    }
+    loro.commit();
+    const sessionDoc = new SessionDocument(
+      { getDocMeta: async () => ({ meta: {} }) } as never,
+      'session-over-30' as SessionId,
+      async () => {},
+      getLogger('session')
+    );
+    composeTestSessionDoc(sessionDoc, { doc: loro });
+
+    try {
+      let currentEntitlement = { effectivePlanTier: 'free' as const, checkoutPending: false };
+      const makeManager = () =>
+        ({
+          cloudBilling: {
+            getWorkspaceEntitlement: async () => currentEntitlement,
+          },
+        }) as unknown as Parameters<typeof checkSessionTurnQuotaAndReadHistory>[0]['manager'];
+
+      // Free workspace at 31 existing user turns must be allowed without throwing.
+      await expect(
+        checkSessionTurnQuotaAndReadHistory({
+          manager: makeManager(),
+          workspace: { id: 'ws-free-over-30', name: 'Free', slug: 'free', role: 'owner' },
+          sessionDoc,
+          userTurnId: 'user-turn-32',
+        })
+      ).resolves.toBeUndefined();
+
+      // Pending checkout must still block sending a new turn on the same 31-turn session.
+      currentEntitlement = { effectivePlanTier: 'free', checkoutPending: true };
+      await expect(
+        checkSessionTurnQuotaAndReadHistory({
+          manager: makeManager(),
+          workspace: {
+            id: 'ws-free-checkout-pending',
+            name: 'Pending',
+            slug: 'pending',
+            role: 'owner',
+          },
+          sessionDoc,
+          userTurnId: 'user-turn-32',
+        })
+      ).rejects.toThrow('Complete checkout before sending messages in this workspace.');
+
+      // Idempotent retry of an already-persisted userTurnId still passes even while checkoutPending.
+      await expect(
+        checkSessionTurnQuotaAndReadHistory({
+          manager: makeManager(),
+          workspace: {
+            id: 'ws-free-checkout-pending-idempotent',
+            name: 'Pending',
+            slug: 'pending',
+            role: 'owner',
+          },
+          sessionDoc,
+          userTurnId: 'user-turn-31',
+        })
+      ).resolves.toHaveLength(31);
+    } finally {
+      sessionDoc.mirror?.dispose();
+    }
+  });
 });
 
 describe('Focus orderKey placement during CLI session creation', () => {

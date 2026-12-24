@@ -1205,6 +1205,9 @@ pub(crate) fn persist_agent_pushed_title(
     raw_title: &str,
     source: Option<&str>,
 ) {
+    if session_id.starts_with("ps1_") {
+        return;
+    }
     let is_authoritative = matches!(source, Some("generated" | "explicit"));
     if !is_authoritative {
         return;
@@ -1510,7 +1513,10 @@ pub(crate) fn maybe_spawn_auto_title_with_ctx(
     ctx: &AutoTitleContext,
     settlement: &LoroTurnSettlement,
 ) {
-    if !settlement.succeeded || ctx.shutdown_token.is_cancelled() {
+    if settlement.session_id.starts_with("ps1_")
+        || !settlement.succeeded
+        || ctx.shutdown_token.is_cancelled()
+    {
         return;
     }
     let key = (

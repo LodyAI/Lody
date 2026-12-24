@@ -1,3 +1,5 @@
+import { PrivateSessions as P, VerifiedLedger } from '@lody/e2ee-core';
+import { DeviceIdentity } from '@lody/e2ee-core/services';
 import { reuseRuntimeKeyPairs } from './e2ee-runtime-key-pairs';
 import { createDaemonLossRegistry } from '../src/lib/e2ee/client-loss-observer';
 import { getLogger } from '../src/utils/logger';
@@ -1892,6 +1894,104 @@ describe('machine E2EE local runtime', () => {
             expect(sealed.sealed.length).toBeGreaterThan(2);
           }).pipe(Effect.provideService(Clock.Clock, clock))
         );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('uses one verified private machine delivery for both streams and reopens the signed ciphertext from SQLite offline', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'cli-private-'));
+    try {
+      let reads = 0;
+      const context = {
+        protocol: 'loro-streams-crdt-payload-protection',
+        version: 2,
+        kind: 'update_batch',
+      } as const;
+      const plaintext = Uint8Array.of(31, 32),
+        aad = Uint8Array.of(1);
+      const saved = await execute(
+        Effect.gen(function* () {
+          const fixture = yield* setup(directory);
+          const custody = yield* makeCliE2eeCustody({ directory: join(directory, 'machine') });
+          const device = yield* custody.openDevice(fixture.genesis);
+          let delivery: string | undefined;
+          const runtime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'runtime'),
+            workspaceId: 'workspace',
+            custody,
+            device,
+            genesisRecord: fixture.genesisRecord,
+            readBranch: async (member, version) => {
+              expect(member).toBe(hex(fixture.membershipId.toBytes()));
+              reads++;
+              return delivery
+                ? { version, delivery: { sender: fixture.senderDeviceId, frameHex: delivery } }
+                : null;
+            },
+            mailbox: {
+              fetch: () =>
+                Effect.succeed({
+                  items: [{ sender: fixture.senderDeviceId, frame: fixture.frame }],
+                  next: null,
+                }),
+              status: (slot) => Effect.succeed({ ...slot, revision: 0, status: 'EnvelopeStored' }),
+              report: () => Effect.void,
+              put: () => Effect.void,
+              read: () => Effect.succeed(null),
+              repair: () => Effect.void,
+            },
+          });
+          yield* runtime.ingest(page(fixture.records));
+          yield* runtime.receiveKeys();
+          const user = Result.getOrThrow(
+            P.createUserSecret(hex(fixture.genesis.toBytes()), hex(fixture.membershipId.toBytes()))
+          );
+          const machine = hex(device.ledgerSigner.deviceId);
+          const pair = Result.getOrThrow(P.forMachine(user, machine));
+          const session = Result.getOrThrow(P.newSessionId(pair.scope));
+          const view = yield* runtime.executionLedger();
+          delivery = hex(
+            yield* P.prepareDelivery(pair, machine).pipe(
+              Effect.provideService(VerifiedLedger, {
+                current: () => Effect.succeed(view),
+                ensureCurrent: () => Effect.void,
+                upgradeRequired: () => Effect.succeed(null),
+              }),
+              Effect.provideService(DeviceIdentity, {
+                signer: fixture.owner,
+                ledgerSigner: fixture.owner.ledgerSigner,
+                encryptionKeyPair: fixture.owner.encryption,
+              })
+            )
+          );
+          P.dispose(pair);
+          P.dispose(user);
+          const history = 'roost:workspace:sh:' + session;
+          const room = yield* runtime.binding(history, 'roost', 'current');
+          yield* runtime.binding('doc:session-' + session, 'loro', 'current');
+          const frame = yield* room.seal({ context, plaintext, additionalData: () => aad });
+          return { history, genesis: fixture.genesis, genesisRecord: fixture.genesisRecord, frame };
+        })
+      );
+      expect(reads).toBe(1);
+      await execute(
+        Effect.gen(function* () {
+          const custody = yield* makeCliE2eeCustody({ directory: join(directory, 'machine') });
+          const device = yield* custody.openDevice(saved.genesis);
+          const runtime = yield* makeCliE2eeRuntime({
+            directory: join(directory, 'runtime'),
+            workspaceId: 'workspace',
+            custody,
+            device,
+            genesisRecord: saved.genesisRecord,
+          });
+          const room = yield* runtime.binding(saved.history, 'roost', 'current');
+          expect(yield* room.open({ ...saved.frame, context, additionalData: aad })).toEqual(
+            plaintext
+          );
+        })
+      );
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

@@ -33,6 +33,9 @@ import type { SessionFileTransferPhase } from '@/lib/session-file-upload';
  * expected.
  */
 
+// Privacy follows the draft across navigation. A failed private start must
+// never silently turn a retry into a team conversation.
+export const privateDraftAtomFamily = atomFamily((_key: string) => atom<string | null>(null));
 export const firstChatIntentAtom = atom<(AgentSelection & { workspaceId: string }) | null>(null);
 // 'setup' targets only the one draft setup opened; workspace defaults stay untouched.
 export const draftAgentChoiceAtomFamily = atomFamily((_draftKey: string) =>

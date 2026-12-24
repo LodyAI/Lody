@@ -991,15 +991,34 @@ impl RoostTransportCoordinator {
             let target = E2eeStreamsTarget::Roost {
                 session_id: session_id.to_string(),
             };
+            provider
+                .prepare_streams_target(workspace_id, &target)
+                .await?;
             let mut plain = Vec::with_capacity(frames.len());
+            let mut retried = false;
             for wire in &frames {
-                plain.extend(provider.open_streams_payload(
-                    workspace_id,
-                    &target,
-                    E2eeStreamsPayloadKind::UpdateBatch,
-                    None,
-                    wire,
-                )?);
+                let open = || {
+                    provider.open_streams_payload(
+                        workspace_id,
+                        &target,
+                        E2eeStreamsPayloadKind::UpdateBatch,
+                        None,
+                        wire,
+                    )
+                };
+                let items = match open() {
+                    Err(e)
+                        if !retried
+                            && session_id.starts_with("ps1_")
+                            && e.disposition().is_retryable() =>
+                    {
+                        retried = true;
+                        provider.refresh_private_history(workspace_id).await?;
+                        open()?
+                    }
+                    result => result?,
+                };
+                plain.extend(items);
             }
             plain
         } else {
@@ -1477,13 +1496,14 @@ impl RoostTransportCoordinator {
                             "e2ee roost writes held due to workspace mount state",
                         ));
                     }
-                    match provider.seal_streams_payload(
-                        workspace_id,
-                        &E2eeStreamsTarget::Roost {
-                            session_id: session_id.to_string(),
-                        },
-                        &batch.frames,
-                    ) {
+                    let target = E2eeStreamsTarget::Roost {
+                        session_id: session_id.to_owned(),
+                    };
+                    if let Err(err) = provider.prepare_streams_target(workspace_id, &target).await {
+                        entry.dirty.store(true, Ordering::SeqCst);
+                        return Err(err);
+                    }
+                    match provider.seal_streams_payload(workspace_id, &target, &batch.frames) {
                         Ok(sealed) => vec![sealed],
                         Err(err) => {
                             entry.dirty.store(true, Ordering::SeqCst);

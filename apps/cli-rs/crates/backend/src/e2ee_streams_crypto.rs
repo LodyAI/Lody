@@ -3,6 +3,7 @@
 use crate::cloud_link::{E2eeStreamsPayloadKind, E2eeStreamsTarget};
 use crate::e2ee_machine_controller::E2eeMachineLifecycleController;
 use crate::e2ee_mount_fsm::E2eeWorkspaceMountState;
+use lody_core::e2ee::private_session::{FrameScope, Keyring, PrivateError};
 use lody_ports::{PortError, PortErrorKind, PortResult};
 use loro_e2ee::clock::random_bytes;
 use loro_e2ee_core::content::{
@@ -183,8 +184,86 @@ fn map_content_open_err(err: ContentError) -> PortError {
     }
 }
 
+fn private_error(error: PrivateError) -> PortError {
+    match error {
+        PrivateError::MissingKey | PrivateError::Unavailable => {
+            PortError::retryable("private session key unavailable", None)
+        }
+        _ => PortError::new(PortErrorKind::Forbidden, "private session payload rejected"),
+    }
+}
+
+fn reserved_private(target: &E2eeStreamsTarget) -> bool {
+    match target {
+        E2eeStreamsTarget::Roost { session_id } => session_id.starts_with("ps1_"),
+        E2eeStreamsTarget::Doc { doc_id } => doc_id.starts_with("session-ps1_"),
+        _ => false,
+    }
+}
+
+fn check_private_target(target: &E2eeStreamsTarget, keys: &Keyring) -> PortResult<()> {
+    if reserved_private(target) || keys.session().starts_with("ps1_") {
+        return match target {
+            E2eeStreamsTarget::Roost { session_id }
+                if !keys.is_control() && session_id == keys.session() =>
+            {
+                Ok(())
+            }
+            E2eeStreamsTarget::Doc { doc_id }
+                if keys.is_control() && doc_id.strip_prefix("session-") == Some(keys.session()) =>
+            {
+                Ok(())
+            }
+            _ => Err(private_error(PrivateError::Context)),
+        };
+    }
+    match target {
+        E2eeStreamsTarget::Roost { session_id } if session_id == keys.session() => Ok(()),
+        E2eeStreamsTarget::Doc { .. } | E2eeStreamsTarget::Flock { .. } => Ok(()),
+        _ => Err(private_error(PrivateError::Context)),
+    }
+}
+
+impl E2eeMachineLifecycleController {
+    /// Explicit private-room path. The caller binds the trusted session to its document,
+    /// never from a remote frame. The ordinary workspace path performs no extra key lookup.
+    pub fn seal_private_streams_payload(
+        &self,
+        workspace_id: &str,
+        target: &E2eeStreamsTarget,
+        keys: &Keyring,
+        items: &[Vec<u8>],
+    ) -> PortResult<Vec<u8>> {
+        check_private_target(target, keys)?;
+        seal_payload(self, workspace_id, target, items, Some(keys))
+    }
+
+    /// Open signed private updates/snapshots without treating a missing key as a team room.
+    pub fn open_private_streams_payload(
+        &self,
+        workspace_id: &str,
+        target: &E2eeStreamsTarget,
+        keys: &Keyring,
+        kind: E2eeStreamsPayloadKind,
+        snapshot_offset: Option<&str>,
+        wire: &[u8],
+    ) -> PortResult<Vec<Vec<u8>>> {
+        check_private_target(target, keys)?;
+        open_payload(
+            self,
+            workspace_id,
+            target,
+            kind,
+            snapshot_offset,
+            wire,
+            Some(keys),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn seal_lsce_update_batch_with_nonce(
+    private: Option<&Keyring>,
     epoch_key: &[u8; 32],
     genesis: &[u8; 32],
     org_epoch: u32,
@@ -204,6 +283,23 @@ fn seal_lsce_update_batch_with_nonce(
     let (signing_key, _pk) = parse_p384_signing_key(p384_private_scalar)
         .map_err(|err| PortError::new(PortErrorKind::Internal, err.message))?;
     let plaintext = encode_lsce_items(items)?;
+    let plaintext = if let Some(keys) = private {
+        Zeroizing::new(
+            keys.seal(
+                FrameScope {
+                    genesis,
+                    epoch: org_epoch,
+                    resource: &resource,
+                    purpose,
+                },
+                epoch_key,
+                &plaintext,
+            )
+            .map_err(private_error)?,
+        )
+    } else {
+        plaintext
+    };
     let lsce_hdr: [u8; LSCE_PREFIX_WITH_HEADER_LEN] = [
         LSCE_MAGIC[0],
         LSCE_MAGIC[1],
@@ -247,6 +343,7 @@ fn open_lsce_envelope_with_lookup<FKey, FSigner>(
     kind: E2eeStreamsPayloadKind,
     snapshot_offset: Option<&str>,
     wire: &[u8],
+    private: Option<&Keyring>,
     resolve_signer: FSigner,
     resolve_epoch_key: FKey,
 ) -> PortResult<Vec<Vec<u8>>>
@@ -296,7 +393,8 @@ where
     let frame = &wire[LSCE_PREFIX_WITH_HEADER_LEN..];
     let aad = build_streams_aad(genesis, room_binding.as_ref(), sealed_hdr);
 
-    let (plaintext, _meta) = open_content_v1(
+    let mut private_epoch = None;
+    let (plaintext, meta) = open_content_v1(
         frame,
         genesis,
         &resource,
@@ -310,11 +408,34 @@ where
         resolve_signer,
         |epoch| {
             let epoch_key = resolve_epoch_key(epoch)?;
-            derive_content_key_v1(&epoch_key, genesis, epoch, &resource, purpose)
+            let doc = derive_content_key_v1(&epoch_key, genesis, epoch, &resource, purpose)?;
+            if private.is_some() {
+                private_epoch = Some(epoch_key);
+            }
+            Ok(doc)
         },
     )
     .map_err(map_content_open_err)?;
 
+    if let Some(keys) = private {
+        let epoch_key = private_epoch.ok_or_else(|| private_error(PrivateError::MissingKey))?;
+        let batch = keys
+            .open(
+                FrameScope {
+                    genesis,
+                    epoch: meta.epoch,
+                    resource: &resource,
+                    purpose,
+                },
+                &epoch_key,
+                &plaintext,
+            )
+            .map_err(private_error)?;
+        return match kind {
+            E2eeStreamsPayloadKind::Snapshot => Ok(vec![batch.to_vec()]),
+            E2eeStreamsPayloadKind::UpdateBatch => decode_lsce_items(&batch),
+        };
+    }
     match kind {
         E2eeStreamsPayloadKind::Snapshot => Ok(vec![plaintext]),
         E2eeStreamsPayloadKind::UpdateBatch => decode_lsce_items(&plaintext),
@@ -326,6 +447,25 @@ pub(super) fn seal_streams_payload_for_controller(
     workspace_id: &str,
     target: &E2eeStreamsTarget,
     items: &[Vec<u8>],
+) -> PortResult<Vec<u8>> {
+    if reserved_private(target) {
+        let rooms = controller.private_room(workspace_id, target)?;
+        return controller.seal_private_streams_payload(
+            workspace_id,
+            target,
+            rooms.keys(target),
+            items,
+        );
+    }
+    seal_payload(controller, workspace_id, target, items, None)
+}
+
+fn seal_payload(
+    controller: &E2eeMachineLifecycleController,
+    workspace_id: &str,
+    target: &E2eeStreamsTarget,
+    items: &[Vec<u8>],
+    private: Option<&Keyring>,
 ) -> PortResult<Vec<u8>> {
     let snap = controller
         .verified_ledger_snapshot_sync(workspace_id)?
@@ -370,7 +510,19 @@ pub(super) fn seal_streams_payload_for_controller(
     let nonce = *random_bytes::<24>().map_err(|e| {
         PortError::new(PortErrorKind::Unavailable, format!("OS CSPRNG failed: {e}"))
     })?;
+    if let Some(keys) = private {
+        let view = snap
+            .ledger_view
+            .as_ref()
+            .ok_or_else(|| private_error(PrivateError::Unavailable))?;
+        if !view.content_permissions(&local_device_id).0 {
+            return Err(private_error(PrivateError::Unauthorized));
+        }
+        keys.authorize_author(view, &local_device_id)
+            .map_err(private_error)?;
+    }
     seal_lsce_update_batch_with_nonce(
+        private,
         &epoch_key,
         &genesis,
         active_epoch,
@@ -390,6 +542,37 @@ pub(super) fn open_streams_payload_for_controller(
     kind: E2eeStreamsPayloadKind,
     snapshot_offset: Option<&str>,
     wire: &[u8],
+) -> PortResult<Vec<Vec<u8>>> {
+    if reserved_private(target) {
+        let rooms = controller.private_room(workspace_id, target)?;
+        return controller.open_private_streams_payload(
+            workspace_id,
+            target,
+            rooms.keys(target),
+            kind,
+            snapshot_offset,
+            wire,
+        );
+    }
+    open_payload(
+        controller,
+        workspace_id,
+        target,
+        kind,
+        snapshot_offset,
+        wire,
+        None,
+    )
+}
+
+fn open_payload(
+    controller: &E2eeMachineLifecycleController,
+    workspace_id: &str,
+    target: &E2eeStreamsTarget,
+    kind: E2eeStreamsPayloadKind,
+    snapshot_offset: Option<&str>,
+    wire: &[u8],
+    private: Option<&Keyring>,
 ) -> PortResult<Vec<Vec<u8>>> {
     let snap = controller
         .verified_ledger_snapshot_sync(workspace_id)?
@@ -412,7 +595,22 @@ pub(super) fn open_streams_payload_for_controller(
         kind,
         snapshot_offset,
         wire,
+        private,
         |_epoch, signer_device_id| {
+            if let Some(keys) = private {
+                let deny = || ContentError {
+                    kind: ContentErrorKind::Unauthorized,
+                    message: "unauthorized private author".to_string(),
+                };
+                let view = snap.ledger_view.as_ref().ok_or_else(deny)?;
+                if kind == E2eeStreamsPayloadKind::Snapshot
+                    && !view.content_permissions(signer_device_id).0
+                {
+                    return Err(deny());
+                }
+                keys.authorize_author(view, signer_device_id)
+                    .map_err(|_| deny())?;
+            }
             let signing_pk = snap
                 .ledger_view
                 .as_ref()
@@ -501,6 +699,7 @@ mod tests {
             E2eeStreamsPayloadKind::UpdateBatch,
             None,
             &vector_envelope,
+            None,
             |_epoch, dev_id| {
                 assert_eq!(dev_id, &owner_device_id);
                 Ok(owner_pk)
@@ -524,6 +723,7 @@ mod tests {
                 E2eeStreamsPayloadKind::UpdateBatch,
                 None,
                 &tampered,
+                None,
                 |_epoch, _| Ok(owner_pk),
                 |_epoch| Ok(Zeroizing::new(epoch_key)),
             )
@@ -537,6 +737,7 @@ mod tests {
         let test_scalar = [0x11u8; 48];
         let (_test_sk, test_pk) = parse_p384_signing_key(&test_scalar).expect("test P-384 key");
         let sealed = seal_lsce_update_batch_with_nonce(
+            None,
             &epoch_key,
             &genesis,
             org_epoch,
@@ -562,6 +763,7 @@ mod tests {
             E2eeStreamsPayloadKind::UpdateBatch,
             None,
             &sealed,
+            None,
             |_epoch, dev_id| {
                 assert_eq!(dev_id, &owner_device_id);
                 Ok(test_pk)

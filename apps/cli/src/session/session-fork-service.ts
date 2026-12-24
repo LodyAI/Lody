@@ -376,6 +376,12 @@ export class SessionForkService {
   }
 
   async fork(spec: SessionForkInput): Promise<SessionForkResponse> {
+    if (spec.sourceSessionId.startsWith('ps1_') || spec.targetSessionId.startsWith('ps1_'))
+      return sessionForkFailure(
+        spec,
+        'FORK_UNAVAILABLE',
+        'Private conversations cannot be forked.'
+      );
     const key = spec.targetSessionId;
     const existing = this.inFlight.get(key);
     if (existing) {

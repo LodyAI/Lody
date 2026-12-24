@@ -260,7 +260,7 @@ import {
   SORBET_CREDENTIALS_PROTOCOL_VERSION,
   SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
   SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
-  SORBET_PLUGINS_PROTOCOL_VERSION,
+  SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
   SORBET_PLUGINS_REMOTE_PROTOCOL_VERSION,
   SORBET_PROVIDERS_PROTOCOL_VERSION,
   SORBET_PROVIDERS_REMOTE_PROTOCOL_VERSION,
@@ -5717,6 +5717,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+                e2eePrivateSessions: 1,
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
@@ -5728,7 +5729,7 @@ export class MessageHandler {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
-                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
@@ -6747,6 +6748,7 @@ export class MessageHandler {
   private async readSessionLiveActivity(
     sessionId: SessionId
   ): Promise<SessionLiveActivity | undefined> {
+    if (sessionId.startsWith('ps1_')) return undefined;
     const execution = this.executionService.getExecutionSnapshot(sessionId);
     if (!execution.hasActiveTurn || !execution.activeTurnId) return undefined;
     try {
@@ -8632,6 +8634,7 @@ export class MessageHandler {
                 e2eeSessionFork: E2EE_SESSION_FORK_PROTOCOL_VERSION,
                 e2eeSessionEditAndResend: E2EE_SESSION_EDIT_AND_RESEND_PROTOCOL_VERSION,
                 e2eeRemoteControl: E2EE_REMOTE_CONTROL_PROTOCOL_VERSION,
+                e2eePrivateSessions: 1,
                 e2eeRoostStreams: E2EE_ROOST_STREAMS_PROTOCOL_VERSION,
               }
             : {}),
@@ -8643,7 +8646,7 @@ export class MessageHandler {
                 sorbetCredentials: SORBET_CREDENTIALS_PROTOCOL_VERSION,
                 sorbetProviders: SORBET_PROVIDERS_PROTOCOL_VERSION,
                 sorbetHostSettings: SORBET_HOST_SETTINGS_TOOLS_PROTOCOL_VERSION,
-                sorbetPlugins: SORBET_PLUGINS_PROTOCOL_VERSION,
+                sorbetPlugins: SORBET_PLUGINS_COMPATIBILITY_PROTOCOL_VERSION,
                 ...(this.encryptedAttachments
                   ? {
                       sorbetCredentialsRemote: SORBET_CREDENTIALS_REMOTE_PROTOCOL_VERSION,
@@ -14172,7 +14175,7 @@ export class MessageHandler {
     let resolved = false;
     const permissionUserId = historyUserId ?? metaUserId ?? this.userId;
 
-    const notificationService = this.notificationService;
+    const notificationService = sessionId.startsWith('ps1_') ? null : this.notificationService;
     const workspaceSlug = this.workspaceSlug?.trim() || this.workspaceId;
     const notificationInput: PermissionRequestNotificationInput = {
       sessionId,
@@ -14707,6 +14710,7 @@ export class MessageHandler {
    * write guards against renames racing in via sync.
    */
   private async maybeStoreAgentSessionTitle(sessionId: SessionId, title: string): Promise<void> {
+    if (sessionId.startsWith('ps1_')) return;
     try {
       const sessionDoc = await this.workspaceDocument.getOrCreateSessionDoc(sessionId);
       const sanitized = sanitizeTitle(sanitizeLodyInternalInstructions(title));
@@ -14794,6 +14798,7 @@ export class MessageHandler {
     runtimeOverrides?: BuiltinRuntimeOverrides,
     titleConfig?: TitleGenerationConfig
   ): Promise<void> {
+    if (sessionId.startsWith('ps1_')) return;
     // Builtin Claude and Grok generate their own titles and publish them
     // as session_info_update; the isolated agent would only duplicate that work.
     if (acpOwnsSessionTitleGeneration(cliType, agentType, runtimeOverrides)) {
@@ -15743,7 +15748,7 @@ export class MessageHandler {
     outcome: TerminalOutcome,
     presentation?: NotificationPresentation
   ): Promise<void> {
-    if (!this.notificationService) {
+    if (sessionId.startsWith('ps1_') || !this.notificationService) {
       return;
     }
     const notificationService = this.notificationService;

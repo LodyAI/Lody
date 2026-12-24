@@ -128,13 +128,15 @@ export function isSessionEditableToUser(
   session: SessionMachineRecord,
   visibleMachineIds: ReadonlySet<MachineId>,
   visibleLocalProjectKeys: ReadonlySet<string>,
-  _currentUserId?: string | null,
+  currentUserId?: string | null,
   ownedMachineIds?: ReadonlySet<MachineId>,
   openLocalProjectMachineIds?: ReadonlySet<MachineId>
 ): boolean {
   if (typeof session.machineId !== 'string') {
     return false;
   }
+  if (session.id?.startsWith('ps1_') && (!currentUserId || session.userId !== currentUserId))
+    return false;
   if (ownedMachineIds?.has(session.machineId as MachineId)) return true;
   if (!visibleMachineIds.has(session.machineId as MachineId)) return false;
   if (isLocalProjectSession(session)) {
@@ -177,6 +179,11 @@ export function resolveSessionVisibilityState(
   visibleLocalProjectKeys: ReadonlySet<string>,
   options: SessionVisibilityOptions = {}
 ): SessionVisibilityState {
+  if (
+    session.id?.startsWith('ps1_') &&
+    (!options.currentUserId || session.userId !== options.currentUserId)
+  )
+    return 'hidden';
   if (
     isSessionReadShared(
       session,
@@ -229,7 +236,8 @@ export function filterSessionsByVisibility<T extends SessionMachineRecord>(
   readSharedSessions?: ReadonlyMap<string, SessionReadGrants>,
   sessionsById?: ReadonlyMap<string, SessionMachineRecord>,
   workspaceId?: string | null,
-  openLocalProjectMachineIds?: ReadonlySet<MachineId>
+  openLocalProjectMachineIds?: ReadonlySet<MachineId>,
+  privateReaders?: ReadonlySet<string>
 ): T[] {
   if (sessions.length === 0) return [];
   if (
@@ -241,18 +249,19 @@ export function filterSessionsByVisibility<T extends SessionMachineRecord>(
   ) {
     return [];
   }
-  return sessions.filter(
-    (session) =>
-      resolveSessionVisibilityState(session, visibleMachineIds, visibleLocalProjectKeys, {
-        machineVisibilityLoading,
-        currentUserId,
-        workspaceHistoryReadable,
-        ownedMachineIds,
-        openLocalProjectMachineIds,
-        readSharedSessions,
-        sessionsById,
-        workspaceId,
-      }) === 'visible'
+  return sessions.filter((session) =>
+    session.id?.startsWith('ps1_')
+      ? !!currentUserId && (session.userId === currentUserId || !!privateReaders?.has(session.id))
+      : resolveSessionVisibilityState(session, visibleMachineIds, visibleLocalProjectKeys, {
+          machineVisibilityLoading,
+          currentUserId,
+          workspaceHistoryReadable,
+          ownedMachineIds,
+          openLocalProjectMachineIds,
+          readSharedSessions,
+          sessionsById,
+          workspaceId,
+        }) === 'visible'
   );
 }
 

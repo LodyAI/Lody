@@ -116,11 +116,9 @@ import {
   SessionStatusFactory,
   readSessionOperationTargets,
   type BillingQuotaAdmission,
-  countBillableSessionTurns,
-  evaluateBillingQuota,
   evaluateSessionCreateQuota,
+  evaluateSessionTurnQuota,
   formatSessionQuotaRejection,
-  FREE_SESSION_TURN_LIMIT,
   isBillingQuotaExempt,
   getAcpCapabilityCacheKey,
   getBuiltinDefaultModeId,
@@ -1286,15 +1284,18 @@ async function assertSessionCreateQuota(args: {
   );
 }
 
-async function checkSessionTurnQuotaAndReadHistory(args: {
+export async function checkSessionTurnQuotaAndReadHistory(args: {
   manager: LoroDocumentManager;
   workspace: WorkspaceSummary;
   sessionDoc: SessionDocument;
   userTurnId?: string;
 }): Promise<Awaited<ReturnType<typeof readSessionHistoryMetadata>> | undefined> {
-  // Same ordering as session create: settle the plan before reading the doc.
+  // Settle the entitlement before reading the doc; only checkout-pending workspaces
+  // are blocked from sending turns.
   const entitlement = await getWorkspaceBillingEntitlementBestEffort(args.manager, args.workspace);
-  if (!entitlement || isBillingQuotaExempt(entitlement)) return undefined;
+  if (!entitlement) return undefined;
+  const admission = evaluateSessionTurnQuota(entitlement);
+  if (admission.allowed) return undefined;
   const backend = await createSessionBackend(args.sessionDoc, await args.sessionDoc.getMetaState());
   const [history, queue] = await Promise.all([
     readSessionHistoryMetadata(backend.history),
@@ -1307,14 +1308,7 @@ async function checkSessionTurnQuotaAndReadHistory(args: {
   ) {
     return history;
   }
-  assertQuotaAdmission(
-    evaluateBillingQuota({
-      ...entitlement,
-      current: countBillableSessionTurns({ history, queue }),
-      limit: FREE_SESSION_TURN_LIMIT,
-    }),
-    'session_turn'
-  );
+  assertQuotaAdmission(admission, 'session_turn');
   return history;
 }
 

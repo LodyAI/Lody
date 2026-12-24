@@ -446,6 +446,17 @@ const importedHistory: NonNullable<SessionMeta['externalHistory']> = {
 };
 
 describe('SessionForkService durability boundary', () => {
+  it('never copies a private source into a team conversation', async () => {
+    const h = createForkHarness();
+    expect(
+      await h.service.fork({ ...forkSpec, sourceSessionId: 'ps1_private' as SessionId })
+    ).toMatchObject({
+      success: false,
+      error: { code: 'FORK_UNAVAILABLE' },
+    });
+    expect(h.repo.upsertDocMeta).not.toHaveBeenCalled();
+  });
+
   it('refuses a conflicted imported source before creating a target', async () => {
     const h = createForkHarness(undefined, {
       sourceMeta: {
