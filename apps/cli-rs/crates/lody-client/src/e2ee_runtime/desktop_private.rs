@@ -488,6 +488,13 @@ impl Host<'_> {
             }
             after = next.to_owned();
         }
+        // Unsharing drops a conversation from the server's list. What was synced stays readable.
+        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if self.scope(&name).is_ok() && !ids.contains(&name) {
+                ids.push(name);
+            }
+        }
         Ok(json!({"member":member,"sessions":ids}))
     }
     async fn share(&self, id: &str, input: &Value) -> Result<Value> {
