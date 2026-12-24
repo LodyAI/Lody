@@ -1,13 +1,18 @@
 import {
   getServerNow,
+  normalizeBotRunConfig,
   normalizeSessionTurnInputConfig,
+  verifyWorkspaceBotOwnership,
   type MachineId,
   type SessionId,
   type SessionImagePayload,
   type SessionInputBlock,
   type SessionMeta,
   type SessionTurnInputConfig,
+  type WorkspaceBot,
+  type WorkspaceId,
 } from '@lody/shared';
+import { readWorkspaceBotForSession } from '@/bot/bot-catalog';
 import { resolveTurnDispatchDefaultsFromHistory } from '@/commands/session';
 import type { LoroDocumentManager, SessionDocument } from '@/lib/loro/doc';
 import { createSessionBackend } from '@/session/session-backend';
@@ -18,6 +23,8 @@ type SessionBackendLike = Awaited<ReturnType<typeof createSessionBackend>>;
 
 export interface EnqueueBotSessionTurnOptions {
   readonly manager: LoroDocumentManager;
+  readonly workspaceId?: WorkspaceId;
+  readonly bot?: Pick<WorkspaceBot, 'id' | 'kind' | 'ownerUserId' | 'runConfig'> | null;
   readonly sessionId: SessionId;
   readonly machineId: MachineId;
   readonly meta: SessionMeta;
@@ -67,36 +74,76 @@ export async function enqueueBotSessionTurn(
   const targetDoc = options.doc ?? (await manager.getOrCreateSessionDoc(sessionId));
   const historySource = options.historySource;
   const sourceMeta = historySource?.meta ?? meta;
-  const sourceWindow = historySource?.window ?? options.historyWindow ?? DEFAULT_HISTORY_WINDOW;
-  const sourceDoc =
-    historySource?.doc ??
-    (historySource && historySource.sessionId !== sessionId
-      ? await manager.getOrCreateSessionDoc(historySource.sessionId)
-      : targetDoc);
-  const sourceBackend =
-    historySource?.backend ?? (await createSessionBackend(sourceDoc, sourceMeta));
 
-  const historyCount = await sourceBackend.readHistoryCount();
-  const recentRows =
-    historyCount > 0
-      ? await sourceBackend.readHistoryDirectory(
-          Math.max(0, historyCount - sourceWindow),
-          historyCount
-        )
-      : [];
-  const defaults = resolveTurnDispatchDefaultsFromHistory(
-    recentRows.flatMap((entry) =>
-      entry.scalars?.role === 'user'
-        ? [
-            {
-              role: 'user' as const,
-              inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
-            },
-          ]
-        : []
-    ),
-    sourceMeta
-  );
+  // Prefer the first-class `WorkspaceBot.runConfig` as the single source of truth
+  // across main chat, IM channels, triggers, and collab executions. When a
+  // verified Bot row exists (even with `runConfig` unset), never copy stale model
+  // or thinking overrides from main chat history so changes to Bot config or
+  // Lody Agent defaults take effect immediately on every channel without sending
+  // a dummy message. Only legacy `botId`-less sessions fall back to history.
+  let verifiedBot: Pick<WorkspaceBot, 'id' | 'kind' | 'ownerUserId' | 'runConfig'> | null = null;
+  if (options.bot !== undefined) {
+    verifiedBot =
+      options.bot &&
+      (!options.workspaceId || verifyWorkspaceBotOwnership(options.bot, options.workspaceId))
+        ? options.bot
+        : null;
+  } else if (options.workspaceId) {
+    const lookedUp = await readWorkspaceBotForSession(
+      manager.repo,
+      options.workspaceId,
+      sourceMeta
+    );
+    verifiedBot =
+      lookedUp && verifyWorkspaceBotOwnership(lookedUp, options.workspaceId) ? lookedUp : null;
+  }
+
+  let defaults:
+    | ReturnType<typeof resolveTurnDispatchDefaultsFromHistory>
+    | Partial<SessionTurnInputConfig>
+    | undefined;
+  if (verifiedBot) {
+    const botRunConfig = normalizeBotRunConfig(verifiedBot.runConfig);
+    if (botRunConfig) {
+      defaults = {
+        ...(botRunConfig.modelId ? { modelId: botRunConfig.modelId } : {}),
+        ...(botRunConfig.configOptionValues
+          ? { configOptionValues: { ...botRunConfig.configOptionValues } }
+          : {}),
+      };
+    }
+  } else {
+    const sourceWindow = historySource?.window ?? options.historyWindow ?? DEFAULT_HISTORY_WINDOW;
+    const sourceDoc =
+      historySource?.doc ??
+      (historySource && historySource.sessionId !== sessionId
+        ? await manager.getOrCreateSessionDoc(historySource.sessionId)
+        : targetDoc);
+    const sourceBackend =
+      historySource?.backend ?? (await createSessionBackend(sourceDoc, sourceMeta));
+
+    const historyCount = await sourceBackend.readHistoryCount();
+    const recentRows =
+      historyCount > 0
+        ? await sourceBackend.readHistoryDirectory(
+            Math.max(0, historyCount - sourceWindow),
+            historyCount
+          )
+        : [];
+    defaults = resolveTurnDispatchDefaultsFromHistory(
+      recentRows.flatMap((entry) =>
+        entry.scalars?.role === 'user'
+          ? [
+              {
+                role: 'user' as const,
+                inputConfig: normalizeSessionTurnInputConfig(entry.inputConfig),
+              },
+            ]
+          : []
+      ),
+      sourceMeta
+    );
+  }
 
   const inputBlocks: SessionInputBlock[] = [
     ...(prompt ? [{ type: 'text' as const, text: prompt }] : []),

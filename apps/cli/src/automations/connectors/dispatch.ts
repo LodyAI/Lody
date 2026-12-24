@@ -17,7 +17,11 @@ import {
   type WorkspaceId,
 } from '@lody/shared';
 import { SessionImagePayloadSchema } from '@lody/shared/message-schemas';
-import { resolveSessionBotIdFromRepo, upsertBotWorkItemInRepo } from '@/bot/bot-catalog';
+import {
+  isBotRuntimeAgentAllowed,
+  resolveSessionBotIdFromRepo,
+  upsertBotWorkItemInRepo,
+} from '@/bot/bot-catalog';
 import { listAliveSessionMetas } from '@/lib/command-runtime';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { OrchestrationConnection } from '@/orchestration/platform/database';
@@ -293,7 +297,9 @@ export async function resolveActivePrimaryBotSession(
   const meta = await readAliveSessionMeta(manager, primarySessionId);
   if (!meta) return { ok: false, reason: 'archived' };
   if (meta.collaborationStopped) return { ok: false, reason: 'stopped' };
-  if (!meta.cliType || !meta.agentType) return { ok: false, reason: 'missing_runtime' };
+  if (!meta.cliType || !meta.agentType || !isBotRuntimeAgentAllowed(meta)) {
+    return { ok: false, reason: 'missing_runtime' };
+  }
   return { ok: true, meta, cliType: meta.cliType, agentType: meta.agentType };
 }
 

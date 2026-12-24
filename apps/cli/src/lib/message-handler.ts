@@ -139,6 +139,7 @@ import {
   formatHumanSenderHeader,
   isBotSession,
   readMessageAuthor,
+  verifyWorkspaceBotOwnership,
 } from '@lody/shared';
 import { HumanSpeakerTracker } from '@/session/human-speaker-tracker';
 import { resolveSessionMessageAuthor } from '@/session/message-author';
@@ -488,7 +489,11 @@ import { TARGET_CATCH_UP_TIMEOUT_MS } from '@/orchestration/coordinator-ports';
 import { LodyOperationCoordinator } from '@/orchestration/operation-coordinator';
 import { BotRuntimeService } from '@/bot/bot-runtime-service';
 import { MemoryRepoService } from '@/memory';
-import { readBotWorkItemsForSession } from '@/bot/bot-catalog';
+import {
+  applyBotRunConfigDefaults,
+  readBotWorkItemsForSession,
+  readWorkspaceBotForSession,
+} from '@/bot/bot-catalog';
 import {
   createLocalSessionCommandEnvironment,
   getSessionCommandEnvironment,
@@ -2221,19 +2226,29 @@ export class MessageHandler {
   ): Promise<AcpSessionRunConfig> {
     if (config.agentType !== 'sorbet') return config;
     try {
+      const sessionMeta = await sessionDoc.getMetaState();
+      let resolved = config;
+      if (isBotSession(sessionMeta)) {
+        const bot = await readWorkspaceBotForSession(
+          this.workspaceDocument.repo,
+          this.workspaceId,
+          sessionMeta
+        );
+        if (bot && verifyWorkspaceBotOwnership(bot, this.workspaceId)) {
+          resolved = applyBotRunConfigDefaults(resolved, bot.runConfig);
+        }
+      }
       const agentConfigId = resolveEffectiveAcpAgentConfigId({
         override: agentConfigIdOverride,
         metaAgentConfigId:
-          agentConfigIdOverride === undefined
-            ? (await sessionDoc.getMetaState())?.agentConfigId
-            : undefined,
+          agentConfigIdOverride === undefined ? sessionMeta?.agentConfigId : undefined,
       });
-      if (!agentConfigId) return config;
+      if (!agentConfigId) return resolved;
       const provider = await this.workspaceDocument.getAgentConfigById(
         agentConfigId,
         this.machineId
       );
-      return withAgentSessionDefaults(config, provider?.sessionDefaults);
+      return withAgentSessionDefaults(resolved, provider?.sessionDefaults);
     } catch (error) {
       // Defaults are a convenience: an unreadable Provider row must not stop the turn.
       this.logger.debug(

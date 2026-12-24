@@ -25,6 +25,7 @@ import { useWorkspaceBotActions } from '@/hooks/use-workspace-bots-catalog';
 import { useWorkspaceLocalAccountId } from '@/lib/e2ee-account';
 import { openScheduleRepository } from '@/lib/schedule-repository-client';
 import { toast } from '@/lib/toast';
+import { isBotBoundAgentConfigAllowed } from './bot-run-config';
 
 export interface BotSessionCreateInput {
   readonly userId: string;
@@ -131,7 +132,9 @@ export function useResetBotConversation() {
             : 0;
         const matchedConfig =
           (bot.agentConfigId
-            ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
+            ? allExecutorConfigs.find(
+                (cfg) => cfg.id === bot.agentConfigId && isBotBoundAgentConfigAllowed(cfg)
+              )
             : undefined) ??
           allExecutorConfigs.find(
             (cfg) => cfg.machineId === bot.machineId && isSupportedBotAgentConfig(cfg)

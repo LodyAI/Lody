@@ -9,7 +9,11 @@ import {
 } from '@lody/shared';
 import type { LoroDocumentManager } from '@/lib/loro/doc';
 import type { Logger } from '@/utils/logger';
-import { resolveEffectiveTurnMemoryBinding } from './bot-catalog';
+import {
+  applyBotRunConfigDefaults,
+  assertBotSupportedAgent,
+  resolveEffectiveTurnMemoryBinding,
+} from './bot-catalog';
 import { resolveBotSystemPrompt } from './bot-system-prompt';
 import { BotRuntimeService } from './bot-runtime-service';
 
@@ -162,5 +166,65 @@ describe('bot and memory prompt bootstrap', () => {
         defaultMemory: externalMem,
       })
     ).toBeUndefined();
+  });
+
+  it('enforces Sorbet-only execution for Bots and overlays Bot runConfig defaults without cross-model option bleed', () => {
+    const botMeta = { bot: { version: 1 as const } };
+    const ordinaryMeta = {};
+
+    expect(() =>
+      assertBotSupportedAgent(botMeta, { cliType: 'builtin', agentType: 'sorbet' })
+    ).not.toThrow();
+    expect(() =>
+      assertBotSupportedAgent(ordinaryMeta, { cliType: 'builtin', agentType: 'pi' })
+    ).not.toThrow();
+    expect(() =>
+      assertBotSupportedAgent(ordinaryMeta, { cliType: 'builtin', agentType: 'claude' })
+    ).not.toThrow();
+
+    expect(() => assertBotSupportedAgent(botMeta, { cliType: 'builtin', agentType: 'pi' })).toThrow(
+      '[BOT_AGENT_UNSUPPORTED]'
+    );
+    expect(() =>
+      assertBotSupportedAgent(botMeta, { cliType: 'builtin', agentType: 'claude' })
+    ).toThrow('[BOT_AGENT_UNSUPPORTED]');
+    expect(() => assertBotSupportedAgent(botMeta, { cliType: 'acp', agentType: 'sorbet' })).toThrow(
+      '[BOT_AGENT_UNSUPPORTED]'
+    );
+    expect(() => assertBotSupportedAgent(botMeta, undefined)).toThrow('[BOT_AGENT_UNSUPPORTED]');
+
+    const botRunConfig = {
+      modelId: 'claude-sonnet-4-6',
+      configOptionValues: {
+        thought_level: 'high',
+        permission_mode: 'bypassPermissions',
+      },
+    };
+    expect(applyBotRunConfigDefaults({}, botRunConfig)).toEqual({
+      modelId: 'claude-sonnet-4-6',
+      configOptionValues: { thought_level: 'high' },
+    });
+    expect(
+      applyBotRunConfigDefaults(
+        {
+          modelId: 'claude-sonnet-4-6',
+          configOptionValues: { thought_level: 'low' },
+        },
+        botRunConfig
+      )
+    ).toEqual({
+      modelId: 'claude-sonnet-4-6',
+      configOptionValues: { thought_level: 'low' },
+    });
+    // Explicit different model does not inherit thinking options scoped to another model.
+    expect(applyBotRunConfigDefaults({ modelId: 'gpt-5.4' }, botRunConfig)).toEqual({
+      modelId: 'gpt-5.4',
+    });
+    expect(
+      applyBotRunConfigDefaults({ configOptionValues: { model: 'gpt-5.4' } }, botRunConfig)
+    ).toEqual({
+      modelId: 'gpt-5.4',
+      configOptionValues: { model: 'gpt-5.4' },
+    });
   });
 });

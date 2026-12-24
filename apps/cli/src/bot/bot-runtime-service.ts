@@ -119,6 +119,7 @@ export class BotRuntimeService {
         if (!coordinator.cliType || !coordinator.agentType || !coordinator.userId) return;
         await enqueueBotSessionTurn({
           manager: deps.workspaceDocument,
+          workspaceId: deps.workspaceId,
           sessionId: coordinator.id,
           machineId: deps.machineId,
           meta: coordinator,

@@ -858,20 +858,20 @@ export function BotMachineAgentPicker({
               isCompact && botFormStyles.fieldLabelCompact
             )}
           >
-            {t('bot.onboarding.agentLabel', 'Agent (Lody Agent / Pi)')}
+            {t('bot.onboarding.agentLabel', 'Lody Agent')}
           </span>
           {selectedMachineAgents.length === 0 ? (
             <div {...stylex.props(botFormStyles.emptyBox)}>
               <p {...stylex.props(botFormStyles.emptyText)}>
                 {t(
                   'bot.onboarding.noLodyAgent',
-                  'Bot mode requires a Lody Agent or Pi configuration on the selected machine.'
+                  'Bot mode requires a Lody Agent configuration on the selected machine.'
                 )}
               </p>
               {onOpenAgentSettings ? (
                 <Button size="mini" variant="secondary" onClick={onOpenAgentSettings}>
                   <Settings size={13} aria-hidden="true" />
-                  {t('bot.onboarding.configureLodyAgent', 'Configure Agent')}
+                  {t('bot.onboarding.configureLodyAgent', 'Configure Lody Agent')}
                 </Button>
               ) : null}
             </div>

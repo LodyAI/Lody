@@ -313,6 +313,56 @@ describe('SessionChatInputArea submission feedback', () => {
     ).not.toBeNull();
   });
 
+  it('hides permission mode and ignores Agent Role selection on Bot composers when disabled', async () => {
+    const selectedRoleId = 'role-1' as AgentRoleId;
+    sessionAgentRoleState.control = {
+      items: [
+        {
+          role: {
+            v: 1,
+            id: selectedRoleId,
+            revision: 1,
+            name: 'Reviewer',
+            visibility: 'private',
+            ownerUserId: 'user-1',
+            machineId: 'machine-1',
+            agentConfigId: 'agent-1',
+            runConfig: {},
+            createdAt: 1,
+            updatedAt: 1,
+          } as AgentRole,
+          availability: { kind: 'available' },
+        },
+      ],
+      selectedRoleId,
+      onSelect: () => undefined,
+      turnSelection: { agentRoleId: selectedRoleId, agentRoleRevision: 1 },
+    };
+    const sentRoles: unknown[] = [];
+    const textarea = await renderComposer({
+      sessionId: 'bot-composer-stripped',
+      onSendMessage: async (_blocks, agentRole) => {
+        sentRoles.push(agentRole);
+        return true;
+      },
+      overrides: {
+        disableAgentRole: true,
+        hidePermissionMode: true,
+        selectedModeId: 'ask',
+        modeOptions: [{ value: 'ask', label: 'Ask' }],
+        initialInputText: 'Check PR #12',
+      },
+    });
+    expect(container!.querySelector('[data-testid="desktop-permission-mode-button"]')).toBeNull();
+    expect(container!.textContent).not.toContain('Reviewer');
+    await act(async () => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+      );
+    });
+    expect(sentRoles).toEqual([undefined]);
+  });
+
   afterEach(async () => {
     await act(async () => root?.unmount());
     await resources.dispose();

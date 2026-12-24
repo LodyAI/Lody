@@ -412,6 +412,8 @@ async function dispatchClaimedCardAction(args: {
 
     await enqueueBotSessionTurn({
       manager: ctx.manager,
+      workspaceId: ctx.workspaceId,
+      bot: effectiveBot,
       sessionId: contextSessionId,
       machineId: ctx.machineId,
       meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },

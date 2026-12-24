@@ -111,11 +111,10 @@ export const readSessionPendingDecision = (
   return { at, ...(title ? { title } : {}) };
 };
 
-/** Builtin Agent providers supported as Bot hosts (`builtin:sorbet` and `builtin:pi`). */
+/** Builtin Agent provider supported as Bot hosts (`builtin:sorbet` / Lody Agent). */
 export const isSupportedBotAgentConfig = (
   config: Pick<AgentConfigMeta, 'cliType' | 'agentType'> | null | undefined
-): boolean =>
-  config?.cliType === 'builtin' && (config.agentType === 'sorbet' || config.agentType === 'pi');
+): boolean => config?.cliType === 'builtin' && config.agentType === 'sorbet';
 
 /** Human-readable provider label for a Bot-capable builtin agent configuration. */
 export const getBotAgentProviderLabel = (

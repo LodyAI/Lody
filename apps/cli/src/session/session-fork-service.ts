@@ -33,6 +33,7 @@ import {
 import type { Logger } from '@/utils/logger';
 import {
   assertBotSessionExecutionAccess,
+  assertBotSupportedAgent,
   resolveBotSessionBootstrap,
   resolveEffectiveTurnMemoryBinding,
   type BotSessionBootstrap,
@@ -623,6 +624,7 @@ export class SessionForkService {
         source,
         executionRequester(spec)
       );
+      assertBotSupportedAgent(source, source);
     } catch (error) {
       return sessionForkFailure(spec, 'MACHINE_ACCESS_DENIED', formatErrorMessage(error));
     }
@@ -1310,6 +1312,7 @@ export class SessionForkService {
         source,
         executionRequester(spec)
       );
+      assertBotSupportedAgent(source, source);
       const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
         spec,
         source,
@@ -1525,6 +1528,7 @@ export class SessionForkService {
           source,
           executionRequester(spec)
         );
+        assertBotSupportedAgent(source, source);
         const { botBootstrap, memory, systemPrompt } = await this.resolveForkBootstrap(
           spec,
           source,

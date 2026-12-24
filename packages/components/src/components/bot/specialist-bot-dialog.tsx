@@ -69,6 +69,7 @@ import {
   useBotMachineAgentOptions,
 } from './bot-form-primitives';
 import { createBotSession, saveBotProfileAndTitle } from './bot-session-lifecycle';
+import { useBotRunConfig } from './bot-run-config';
 
 const ACCENT_SOFT = `color-mix(in oklab, transparent, ${colors.accent} 11%)`;
 const ACCENT_BORDER = `color-mix(in oklab, transparent, ${colors.accent} 42%)`;
@@ -950,7 +951,7 @@ export function SpecialistBotDialog({
       throw new Error(
         t(
           'bot.specialist.noLodyAgent',
-          'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
+          'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
         )
       );
     }
@@ -1079,7 +1080,7 @@ export function SpecialistBotDialog({
         toast.error(
           t(
             'bot.specialist.noLodyAgent',
-            'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
+            'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
           )
         );
         return;
@@ -1179,6 +1180,11 @@ export function SpecialistBotDialog({
   const editAgentLabel = editBot
     ? (editAgentConfig?.name ?? getBotAgentProviderLabel(editAgentConfig))
     : null;
+  const { summaryLabel: editModelSummary } = useBotRunConfig({
+    bot: editBot ?? null,
+    machineId: editBot?.machineId,
+    agentConfigId: editBot?.agentConfigId,
+  });
 
   const renderVisibilitySelector = () => (
     <div {...stylex.props(styles.fieldBlock)}>
@@ -1675,7 +1681,7 @@ export function SpecialistBotDialog({
                       <span {...stylex.props(styles.sectionHint)}>
                         {t(
                           'bot.specialist.runtimeHint',
-                          'Specialist Bots run on Lody Agent or Pi and inherit isolated Connectors in their right panel.'
+                          'Specialist Bots run on Lody Agent and inherit isolated Connectors in their right panel.'
                         )}
                       </span>
                     </div>
@@ -1695,7 +1701,7 @@ export function SpecialistBotDialog({
                         <span {...stylex.props(styles.emptyHint)}>
                           {t(
                             'bot.specialist.noLodyAgent',
-                            'No machine with Lody Agent or Pi available. Configure Lody Agent or Pi in Settings first.'
+                            'No machine with Lody Agent available. Configure Lody Agent in Settings first.'
                           )}
                         </span>
                       }
@@ -1734,7 +1740,7 @@ export function SpecialistBotDialog({
                     <span {...stylex.props(styles.sectionHint)}>
                       {t(
                         'bot.specialist.runtimeHint',
-                        'Specialist Bots run on Lody Agent or Pi and inherit isolated Connectors in their right panel.'
+                        'Specialist Bots run on Lody Agent and inherit isolated Connectors in their right panel.'
                       )}
                     </span>
                   </div>
@@ -1742,6 +1748,7 @@ export function SpecialistBotDialog({
                     <Laptop size={14} />
                     {editMachineName ?? t('common.unknown', 'Unknown')}
                     {editAgentLabel ? ` · ${editAgentLabel}` : ''}
+                    {editModelSummary ? ` · ${editModelSummary}` : ''}
                   </span>
                 </div>
               </>

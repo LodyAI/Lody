@@ -1375,6 +1375,8 @@ export class BotConnectionRuntime {
 
       await enqueueBotSessionTurn({
         manager: this.deps.manager,
+        workspaceId: this.deps.workspaceId,
+        bot: effectiveBot,
         sessionId: contextSessionId,
         machineId: this.deps.machineId,
         meta: { ...contextMeta, cliType: primary.cliType, agentType: primary.agentType },

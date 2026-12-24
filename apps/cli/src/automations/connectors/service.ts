@@ -1698,6 +1698,8 @@ export class BotTriggerService {
       try {
         const result = await enqueueBotSessionTurn({
           manager: this.deps.manager,
+          workspaceId: this.deps.workspaceId,
+          bot: effectiveBot,
           sessionId: contextSessionId,
           machineId: this.deps.machineId,
           meta: { ...contextMeta, cliType, agentType },

@@ -637,6 +637,8 @@ export class BotCollabRequestService {
 
         await enqueueBotSessionTurn({
           manager: this.deps.manager,
+          workspaceId: this.deps.workspaceId,
+          bot: targetBot,
           sessionId: executionSessionId,
           machineId: this.deps.machineId,
           meta: contextMeta,
@@ -1118,6 +1120,7 @@ export class BotCollabRequestService {
 
       await enqueueBotSessionTurn({
         manager: this.deps.manager,
+        workspaceId: this.deps.workspaceId,
         sessionId: req.fromSessionId,
         machineId: this.deps.machineId,
         meta: primaryMeta,

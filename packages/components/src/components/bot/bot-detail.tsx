@@ -94,6 +94,7 @@ import {
   type BotThreadHostState,
 } from './bot-chat-surface';
 import { resolveWorkspaceMemberDisplayName } from './bot-collab-request-send';
+import { isBotBoundAgentConfigAllowed } from './bot-run-config';
 import { useResetBotConversation } from './bot-session-lifecycle';
 import { readBotReplyDraft, writeBotReplyDraft } from './bot-composer-draft';
 import { BotConversationProvider } from './bot-conversation';
@@ -789,7 +790,9 @@ export function BotDetail({ botId }: BotDetailProps) {
       const previousSessionId = sharedMemberSession?.id ?? null;
       const matchedConfig =
         (bot.agentConfigId
-          ? allExecutorConfigs.find((cfg) => cfg.id === bot.agentConfigId)
+          ? allExecutorConfigs.find(
+              (cfg) => cfg.id === bot.agentConfigId && isBotBoundAgentConfigAllowed(cfg)
+            )
           : undefined) ??
         allExecutorConfigs.find(
           (cfg) => cfg.machineId === bot.machineId && isSupportedBotAgentConfig(cfg)

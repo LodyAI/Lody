@@ -12,7 +12,9 @@ import {
   getWorkspaceFlockDocId,
   isBotSession,
   isLodyMemoryBinding,
+  isSupportedBotAgentConfig,
   listWorkspaceBots,
+  normalizeBotRunConfig,
   normalizeBotWorkItemsMap,
   readAllWorkspaceBotRequestsFromFlock,
   readSessionBotContextKind,
@@ -36,6 +38,7 @@ import {
   type BotConnectionDoc,
   type BotId,
   type BotProfile,
+  type BotRunConfig,
   type BotTriggerDoc,
   type BotWorkItemDoc,
   type McpServerId,
@@ -302,6 +305,79 @@ export async function readBotWorkItemsForSession(
     meta,
     sessionWorkItems: state?.workItems,
   });
+}
+
+/**
+ * Checks whether a Bot session's runtime agent is permitted to execute.
+ *
+ * Production Bots run strictly on Lody Agent (`builtin:sorbet`). Unpackaged
+ * desktop E2E runs (`LODY_E2E=1`) additionally allow the deterministic local
+ * ScriptedAcpServer (`cliType: 'custom'`, `agentType: 'custom-e2e-*'`) seeded
+ * through `window.__LODY_E2E_BRIDGE__.seedBot`.
+ */
+export function isBotRuntimeAgentAllowed(
+  agent: Pick<SessionMeta, 'cliType' | 'agentType'> | null | undefined
+): boolean {
+  if (isSupportedBotAgentConfig(agent)) return true;
+  return (
+    process.env.LODY_E2E === '1' &&
+    agent?.cliType === 'custom' &&
+    typeof agent.agentType === 'string' &&
+    agent.agentType.startsWith('custom-e2e-')
+  );
+}
+
+/**
+ * Enforces that Bot sessions execute strictly on Lody Agent (`builtin:sorbet`).
+ * Ordinary non-Bot sessions are unaffected.
+ */
+export function assertBotSupportedAgent(
+  meta: Pick<SessionMeta, 'bot'> | null | undefined,
+  agent: Pick<SessionMeta, 'cliType' | 'agentType'> | null | undefined
+): void {
+  if (!meta || !isBotSession(meta)) return;
+  if (!isBotRuntimeAgentAllowed(agent)) {
+    throw new Error(
+      '[BOT_AGENT_UNSUPPORTED] Bots only run on Lody Agent. Start a new chat or update this Bot to Lody Agent.'
+    );
+  }
+}
+
+/**
+ * Fills omitted model/thinking fields on a Bot turn run-config from
+ * `WorkspaceBot.runConfig` without overriding explicit turn values or bleeding
+ * model-scoped options onto a different explicitly requested model.
+ */
+export function applyBotRunConfigDefaults<
+  T extends {
+    modelId?: string;
+    configOptionValues?: Record<string, string | boolean>;
+  },
+>(config: T, rawBotRunConfig: BotRunConfig | undefined): T {
+  const botRunConfig = normalizeBotRunConfig(rawBotRunConfig);
+  if (!botRunConfig) return config;
+  const explicitModelId =
+    config.modelId ??
+    (typeof config.configOptionValues?.model === 'string'
+      ? config.configOptionValues.model
+      : undefined);
+  const modelId = explicitModelId ?? botRunConfig.modelId;
+  const matchesBotModel =
+    !botRunConfig.modelId || !explicitModelId || explicitModelId === botRunConfig.modelId;
+  const mergedOptions =
+    matchesBotModel && botRunConfig.configOptionValues
+      ? {
+          ...botRunConfig.configOptionValues,
+          ...(config.configOptionValues ?? {}),
+        }
+      : config.configOptionValues;
+  return {
+    ...config,
+    ...(config.modelId || !modelId ? {} : { modelId }),
+    ...(mergedOptions && Object.keys(mergedOptions).length > 0
+      ? { configOptionValues: mergedOptions }
+      : {}),
+  };
 }
 
 /**
