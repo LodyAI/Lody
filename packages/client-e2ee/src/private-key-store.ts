@@ -46,9 +46,9 @@ const failed = () => new Error('e2ee_private_key_storage');
  * until transaction settlement, including interrupted writers. */
 export function privateKeyStore(
   name: string
-): Pick<PrivateKeyPorts, 'readLocal' | 'retain' | 'localState'> {
+): Pick<PrivateKeyPorts, 'readLocal' | 'retain' | 'localState' | 'retainedSessions'> {
   const transact = <A>(
-    slot: string,
+    slot: string | IDBKeyRange,
     schema: z.ZodType<A>,
     proposed?: A,
     replace?: (old: A, next: A) => boolean
@@ -73,11 +73,15 @@ export function privateKeyStore(
                 let result: A | null = null;
                 tx.onabort = () => reject(failed());
                 tx.oncomplete = () => resolve(result);
-                const request = store.get(slot);
+                const request = typeof slot === 'string' ? store.get(slot) : store.getAllKeys(slot);
                 request.onsuccess = () => {
                   try {
                     if (request.result !== undefined) result = schema.parse(request.result);
-                    if (proposed && (!result || replace?.(result, proposed))) {
+                    if (
+                      typeof slot === 'string' &&
+                      proposed &&
+                      (!result || replace?.(result, proposed))
+                    ) {
                       result = schema.parse(proposed);
                       store.put(result, slot);
                     }
@@ -96,6 +100,10 @@ export function privateKeyStore(
       })
     );
   return {
+    retainedSessions: () =>
+      transact(IDBKeyRange.bound('policy:ps1_', 'policy:ps1_\uffff'), z.array(z.string())).pipe(
+        Effect.map((keys) => (keys ?? []).map((key) => key.slice('policy:'.length)))
+      ),
     localState: (session, next) =>
       transact<PrivateState>('policy:' + session, sharingState, next, (old, value) => {
         if (

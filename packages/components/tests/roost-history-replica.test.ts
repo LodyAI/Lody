@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Effect, Exit, Result, Scope } from 'effect';
 import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { PrivateSessions as P } from '@lody/e2ee-core';
 import { Bytes, type DeviceKeySigner } from '@lody/e2ee-core/protocol';
 import { makeRoostTestLedger } from '../../e2ee-core/test/ledger-devices';
 import { makeStreamsUpdateBinding } from '@lody/e2ee-core/adapters/loro-streams';
@@ -1821,12 +1822,7 @@ describe('createRoostHistoryReplica (M4)', () => {
     }
   });
 
-  it('syncs encrypted Roost over lody-ec, enforces write access, and recovers pending writes after a Streams refusal', async () => {
-    const idbFactory = new IDBFactory();
-    Object.assign(globalThis, { indexedDB: idbFactory, IDBKeyRange });
-    const server = createMockRoostStreamsServer();
-    const workspaceId = 'ws-e2ee-replica' as WorkspaceId;
-    const sessionId = 'sess-e2ee-replica' as SessionId;
+  async function encryptedProviders(workspaceId: WorkspaceId) {
     const epochKeyBytes = new Uint8Array(32).fill(0x66);
     const { owner, peer, genesis, ledger, view } = await Effect.runPromise(
       makeRoostTestLedger(20, epochKeyBytes, 21)
@@ -1834,12 +1830,14 @@ describe('createRoostHistoryReplica (M4)', () => {
     const scope = Effect.runSync(Scope.make());
     const makeProvider = (
       signer: DeviceKeySigner,
-      targetSessionId: SessionId = sessionId
+      targetSessionId: SessionId,
+      privateSession?: P.PrivateSessionKeyring
     ): PayloadProtectionProvider => {
       const descriptor = encryptedRoostHistoryRoom(workspaceId, targetSessionId);
       const binding = Effect.runSync(
         makeStreamsUpdateBinding({
           genesis,
+          privateSession,
           resource: descriptor.resource,
           model: descriptor.model,
           writeEpoch: 0,
@@ -1858,9 +1856,92 @@ describe('createRoostHistoryReplica (M4)', () => {
       };
     };
 
-    const ownerProvider = makeProvider(owner.ledgerSigner);
-    const peerProvider = makeProvider(peer!.ledgerSigner);
+    return { genesis, owner, peer: peer!, view, scope, makeProvider };
+  }
 
+  it('reopens only previously accepted private history when the next batch needs an unavailable key', async () => {
+    Object.assign(globalThis, { indexedDB: new IDBFactory(), IDBKeyRange });
+    const server = createMockRoostStreamsServer();
+    const workspaceId = 'ws-private' as WorkspaceId;
+    const { genesis, owner, peer, scope, makeProvider } = await encryptedProviders(workspaceId);
+    const secret = Result.getOrThrow(
+      P.createUserSecret(Buffer.from(genesis.toBytes()).toString('hex'), '14'.repeat(16))
+    );
+    const pair = Result.getOrThrow(P.forMachine(secret, 'ab'.repeat(32)));
+    const sessionId = Result.getOrThrow(P.newSessionId(pair.scope)) as SessionId;
+    const key = Result.getOrThrow(P.forSession(pair, sessionId));
+    const next = Result.getOrThrow(P.forSession(pair, sessionId, '11'.repeat(16)));
+    const writerRing = Result.getOrThrow(P.keyring(key, 0));
+    const readerRing = Result.getOrThrow(P.keyring(key, 0));
+    const ownerProvider = makeProvider(owner.ledgerSigner, sessionId, writerRing);
+    const peerProvider = makeProvider(peer.ledgerSigner, sessionId, readerRing);
+    const common = {
+      workspaceId,
+      sessionId,
+      disableWebLocks: true,
+      fetch: server.fetch,
+      resolveBucketId: () => 'lody-ec',
+      resolveStreamsTransport: async () => ({
+        gatewayBaseUrl: BASE_URL,
+        token: 'test',
+        bucketId: 'lody-ec',
+      }),
+    };
+    const writer = makeReplica({
+      ...common,
+      dbSuffix: 'writer',
+      seedByte: 100,
+      canWrite: () => true,
+      e2ee: { provider: ownerProvider },
+    });
+    const open = (authorized: boolean, provider: PayloadProtectionProvider) =>
+      makeReplica({
+        ...common,
+        dbSuffix: 'reader',
+        seedByte: 101,
+        canWrite: () => false,
+        e2ee: { provider, canReadRetainedPrivateHistory: async () => authorized },
+      });
+    const send = async (id: string, index: number) => {
+      const accepted = await writer.acceptUserTurn(makeUserTurn(id, id, index));
+      expect(await accepted.waitForUploadAck(5000)).toBe(true);
+    };
+    let reader;
+    try {
+      await send('old', 1);
+      reader = open(true, peerProvider);
+      expect((await reader.history.readAll()).map((row) => row.id)).toEqual(['old']);
+      await reader.close();
+      Result.getOrThrow(P.install(writerRing, next, 1));
+      await send('new', 2);
+      reader = open(true, peerProvider);
+      expect((await reader.history.readAll()).map((row) => row.id)).toEqual(['old']);
+      expect(await reader.history.readTurn('old')).toMatchObject({ state: 'ready' });
+      expect(reader.syncStatus().phase).toBe('retrying');
+      await reader.close();
+      reader = open(false, peerProvider);
+      await expect(reader.history.readAll()).rejects.toThrow();
+      await reader.close();
+      server.setRefuseStatus(403);
+      reader = open(true, peerProvider);
+      await expect(reader.history.readAll()).rejects.toMatchObject({ status: 403 });
+    } finally {
+      await reader?.close();
+      await writer.close();
+      await Effect.runPromise(Scope.close(scope, Exit.void));
+      for (const item of [next, key, pair, secret]) P.dispose(item);
+    }
+  });
+
+  it('syncs encrypted Roost over lody-ec, enforces write access, and recovers pending writes after a Streams refusal', async () => {
+    const idbFactory = new IDBFactory();
+    Object.assign(globalThis, { indexedDB: idbFactory, IDBKeyRange });
+    const server = createMockRoostStreamsServer();
+    const workspaceId = 'ws-e2ee-replica' as WorkspaceId;
+    const sessionId = 'sess-e2ee-replica' as SessionId;
+    const { owner, peer, view, scope, makeProvider } = await encryptedProviders(workspaceId);
+    const ownerProvider = makeProvider(owner.ledgerSigner, sessionId);
+    const peerProvider = makeProvider(peer.ledgerSigner, sessionId);
     try {
       const badBucketReplica = makeReplica({
         workspaceId,

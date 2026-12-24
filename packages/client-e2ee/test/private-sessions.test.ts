@@ -1,6 +1,6 @@
 import { Effect, Result } from 'effect';
 import { afterEach, expect, it, vi } from 'vitest';
-import { IDBFactory } from 'fake-indexeddb';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { getFunctionName } from 'convex/server';
 import { admitMemberOperation, testDevice } from '../../e2ee-core/test/ledger-devices';
 import { PrivateSessions as P, VerifiedLedger, InstalledEpochHistory } from '@lody/e2ee-core';
@@ -18,6 +18,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 function setup() {
   vi.stubGlobal('indexedDB', new IDBFactory());
+  vi.stubGlobal('IDBKeyRange', IDBKeyRange);
   const f = envelopeFixture(1);
   const scope = { workspaceId: 'ws', accountId: 'account', genesis: f.context.genesis };
   const self = hex(f.owner.deviceId.toBytes());
@@ -272,6 +273,9 @@ it('a recipient can cold-open granted history, lose future cuts and regain them 
         expect(yield* bobRoom.open(open(first))).toEqual(input.plaintext);
         online = true;
         const revoked = yield* alice.share(session, shared, [], active);
+        const directory = yield* host('bob').directory().pipe(reader);
+        expect(directory.sessions).toContain(session);
+        expect(directory.heads.has(session)).toBe(false);
         const next = yield* writer.seal(input);
         expect(Result.isFailure(yield* Effect.result(bobRoom.open(open(next))))).toBe(true);
         const again = yield* alice.share(session, revoked, [hex(membershipId)], active);

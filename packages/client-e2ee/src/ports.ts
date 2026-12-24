@@ -160,6 +160,7 @@ export function personalCloudHostPorts(
           const remote = network.privateKeys(hex(credential));
           return {
             directory: (after) => guard(binding).pipe(Effect.andThen(remote.directory(after))),
+            retainedSessions: () => guard(binding).pipe(Effect.andThen(local.retainedSessions!())),
             localState: (session, next) =>
               guard(binding).pipe(Effect.andThen(local.localState!(session, next))),
             policy: (session) => guard(binding).pipe(Effect.andThen(remote.policy(session))),
