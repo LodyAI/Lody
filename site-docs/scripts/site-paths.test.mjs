@@ -157,6 +157,7 @@ await test('Guides keep their published links in the guide index and stay out of
     );
     const handoff = `${prefix}handoff-claude-code-session`;
     assert.ok(published.includes(`${prefix}guides`));
+    assert.ok(published.includes(`${prefix}guides/switch-claude-code-codex-antigravity`));
     assert.ok(published.includes(handoff), 'Existing session-sharing links must remain valid');
     assert.ok(!published.includes(`${prefix}guides/handoff-claude-code-session`));
     const team = published
@@ -229,11 +230,12 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
 
   assert.equal(seenUrls.size, allPaths.length);
 
-  // Both collections and all published guides stay in 1:1 parity across all 8 locales.
+  // New guides can launch in English first. The guide index remains available in every locale.
   const { stripLocalePrefix } = await import('./site-paths.mjs');
   const basePathsByLocale = new Map(SITE_LOCALES.map((locale) => [locale, new Set()]));
   for (const sitePath of allPaths) {
     const { locale, basePath } = stripLocalePrefix(sitePath);
+    if (basePath.startsWith('/blog/guides/')) continue;
     basePathsByLocale.get(locale).add(basePath);
   }
   const enBasePaths = [...basePathsByLocale.get('en')].sort();
@@ -241,7 +243,7 @@ await test('generated sitemap index and 8 locale sitemaps use canonical director
     assert.deepEqual(
       [...basePathsByLocale.get(locale)].sort(),
       enBasePaths,
-      `Locale "${locale}" sitemap routes must stay in 1:1 parity with English for valid hreflang`
+      `Locale "${locale}" sitemap routes outside individual guides must match English`
     );
   }
 
