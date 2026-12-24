@@ -30,10 +30,13 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio_util::sync::CancellationToken;
 
 /// Stream TTL applied to ensured `e2ee-rpc:{req|res}` JSON streams (`24h` = `86400s`).
 pub const E2EE_RPC_STREAM_TTL_SECS: u64 = 86_400;
+const SSE_TAIL_PROBE_MIN_INTERVAL_MS: u64 = 5_000;
+const LONG_POLL_TAIL_PROBE_MIN_INTERVAL_MS: u64 = 30_000;
 /// Exact lower bound from TS `packages/loro-streams-rpc/src/e2ee-streams.ts` (`286` hex chars = `143` bytes).
 pub const E2EE_RPC_MIN_FRAME_HEX_CHARS: usize = 286;
 /// Exact upper bound from TS `packages/loro-streams-rpc/src/e2ee-streams.ts` (`2 MiB` hex = `1 MiB` raw).
@@ -405,6 +408,31 @@ fn compare_stream_offsets(lhs: &str, rhs: &str) -> Option<CmpOrdering> {
     None
 }
 
+fn is_positive_stream_offset(offset: &str) -> bool {
+    let trimmed = offset.trim();
+    if let Ok(value) = trimmed.parse::<u128>() {
+        return value > 0;
+    }
+    if let Some((a0, a1)) = trimmed.split_once('_')
+        && let (Ok(n0), Ok(n1)) = (a0.parse::<u128>(), a1.parse::<u128>())
+    {
+        return n0 > 0 || n1 > 0;
+    }
+    false
+}
+
+fn is_stream_tail_behind_offset(tail_offset: &str, saved_offset: &str) -> bool {
+    is_positive_stream_offset(saved_offset)
+        && compare_stream_offsets(tail_offset.trim(), saved_offset.trim())
+            == Some(CmpOrdering::Less)
+}
+
+enum HeadTailCheck {
+    MatchesOrAhead,
+    Missing,
+    TailBehind { tail_offset: String },
+}
+
 /// Encrypted Realtime RPC transport operating solely in the `lody-ec` bucket.
 pub struct E2eeStreamsRpcTransport {
     streams: StreamsHttpClient,
@@ -413,6 +441,7 @@ pub struct E2eeStreamsRpcTransport {
     cached_tokens: Mutex<std::collections::BTreeMap<String, LoroStreamsAuthToken>>,
     ensured_streams: Mutex<BTreeSet<String>>,
     cursors: Mutex<std::collections::BTreeMap<(String, String), MonotonicStreamCursor>>,
+    last_tail_probe_ms: Mutex<std::collections::BTreeMap<(String, String), u64>>,
 }
 
 impl fmt::Debug for E2eeStreamsRpcTransport {
@@ -450,6 +479,7 @@ impl E2eeStreamsRpcTransport {
             cached_tokens: Mutex::new(std::collections::BTreeMap::new()),
             ensured_streams: Mutex::new(BTreeSet::new()),
             cursors: Mutex::new(std::collections::BTreeMap::new()),
+            last_tail_probe_ms: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -510,6 +540,9 @@ impl E2eeStreamsRpcTransport {
     fn reset_missing_stream(&self, workspace_id: &str, machine_id: &str, req_url: &str) -> bool {
         let was_ensured = self.ensured_streams.lock().remove(req_url);
         self.reset_cursor_on_gone(workspace_id, machine_id);
+        self.last_tail_probe_ms
+            .lock()
+            .remove(&(workspace_id.to_string(), machine_id.to_string()));
         lody_telemetry::tracing::warn!(
             workspace_id = %workspace_id,
             machine_id = %machine_id,
@@ -519,11 +552,101 @@ impl E2eeStreamsRpcTransport {
         was_ensured
     }
 
+    fn reset_recreated_stream(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        req_url: &str,
+        previous_offset: &str,
+        observed_tail: &str,
+    ) {
+        self.ensured_streams.lock().remove(req_url);
+        self.reset_cursor_on_gone(workspace_id, machine_id);
+        self.last_tail_probe_ms
+            .lock()
+            .remove(&(workspace_id.to_string(), machine_id.to_string()));
+        lody_telemetry::tracing::warn!(
+            workspace_id = %workspace_id,
+            machine_id = %machine_id,
+            previous_offset = %previous_offset,
+            observed_tail = %observed_tail,
+            "e2ee-rpc request stream was recreated behind saved cursor; reset stream cursor"
+        );
+    }
+
+    fn should_probe_tail(
+        &self,
+        workspace_id: &str,
+        machine_id: &str,
+        now_mono_ms: u64,
+        min_interval_ms: u64,
+    ) -> bool {
+        match self
+            .last_tail_probe_ms
+            .lock()
+            .get(&(workspace_id.to_string(), machine_id.to_string()))
+            .copied()
+        {
+            None => true,
+            Some(last) => now_mono_ms.saturating_sub(last) >= min_interval_ms,
+        }
+    }
+
+    fn record_tail_probe(&self, workspace_id: &str, machine_id: &str, now_mono_ms: u64) {
+        self.last_tail_probe_ms.lock().insert(
+            (workspace_id.to_string(), machine_id.to_string()),
+            now_mono_ms,
+        );
+    }
+
+    async fn confirm_recreated_stream_via_head(
+        &self,
+        req_url: &str,
+        token: &str,
+        cur_offset: &str,
+    ) -> PortResult<HeadTailCheck> {
+        let resp = self
+            .streams
+            .short_http_client()
+            .head(req_url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| classify_transport_error("e2ee-rpc tail check HEAD", e))?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(HeadTailCheck::Missing);
+        }
+        if !status.is_success() {
+            let retry_after = parse_retry_after_ms(resp.headers());
+            return Err(classify_http_status_error(
+                "e2ee-rpc head",
+                status,
+                "",
+                retry_after,
+            ));
+        }
+        if let Some(head_tail) = resp
+            .headers()
+            .get("stream-next-offset")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && is_stream_tail_behind_offset(head_tail, cur_offset)
+        {
+            return Ok(HeadTailCheck::TailBehind {
+                tail_offset: head_tail.to_string(),
+            });
+        }
+        Ok(HeadTailCheck::MatchesOrAhead)
+    }
+
     /// Ensures a JSON stream exists at `stream_url` with `Content-Type: application/json` and
     /// `Stream-TTL: 86400`, verifying compatibility on `409 Conflict` via `HEAD`.
-    pub async fn ensure_json_stream(&self, stream_url: &str, token: &str) -> PortResult<()> {
+    /// Returns `Ok(true)` when the server freshly created the stream (`201 Created`).
+    pub async fn ensure_json_stream(&self, stream_url: &str, token: &str) -> PortResult<bool> {
         if self.ensured_streams.lock().contains(stream_url) {
-            return Ok(());
+            return Ok(false);
         }
         let resp = self
             .streams
@@ -539,7 +662,7 @@ impl E2eeStreamsRpcTransport {
         let status = resp.status();
         if status.is_success() {
             self.ensured_streams.lock().insert(stream_url.to_string());
-            return Ok(());
+            return Ok(status == StatusCode::CREATED);
         }
         if status == StatusCode::CONFLICT {
             let head = self
@@ -559,7 +682,7 @@ impl E2eeStreamsRpcTransport {
                     .to_ascii_lowercase();
                 if ct.is_empty() || ct.contains("application/json") {
                     self.ensured_streams.lock().insert(stream_url.to_string());
-                    return Ok(());
+                    return Ok(false);
                 }
             }
             let retry_after = parse_retry_after_ms(head.headers());
@@ -773,31 +896,48 @@ impl E2eeStreamsRpcTransport {
         loop {
             let req_url = e2ee_rpc_req_stream_url(&tok.gateway_base_url, workspace_id, machine_id)?;
             validate_e2ee_rpc_stream_url(&req_url, &req_stream_id)?;
-            if let Err(err) = self.ensure_json_stream(&req_url, &tok.token).await {
-                if err.kind == PortErrorKind::Unauthorized && !refreshed {
-                    refreshed = true;
-                    self.invalidate_token(workspace_id);
-                    tok = self.resolve_token(workspace_id, true).await?;
-                    continue;
-                }
-                if !err.disposition.is_auth_revoked()
-                    && err.kind != PortErrorKind::Forbidden
-                    && err.disposition.is_retryable()
-                    && ensure_attempts + 1 < MAX_TRANSIENT_APPEND_ATTEMPTS
-                {
-                    ensure_attempts += 1;
-                    let retry_after = match err.disposition {
-                        ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
-                        _ => err.retry_after_ms(),
-                    };
-                    let now_mono = self.clock.now_monotonic_ms().as_u64();
-                    let delay = ensure_backoff.on_connection_closed(None, now_mono, retry_after);
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
+            match self.ensure_json_stream(&req_url, &tok.token).await {
+                Ok(created) => {
+                    if created {
+                        let cur = self.current_cursor(workspace_id, machine_id);
+                        if is_positive_stream_offset(&cur) {
+                            self.reset_recreated_stream(
+                                workspace_id,
+                                machine_id,
+                                &req_url,
+                                &cur,
+                                "0",
+                            );
+                        }
                     }
-                    continue;
                 }
-                return Err(err);
+                Err(err) => {
+                    if err.kind == PortErrorKind::Unauthorized && !refreshed {
+                        refreshed = true;
+                        self.invalidate_token(workspace_id);
+                        tok = self.resolve_token(workspace_id, true).await?;
+                        continue;
+                    }
+                    if !err.disposition.is_auth_revoked()
+                        && err.kind != PortErrorKind::Forbidden
+                        && err.disposition.is_retryable()
+                        && ensure_attempts + 1 < MAX_TRANSIENT_APPEND_ATTEMPTS
+                    {
+                        ensure_attempts += 1;
+                        let retry_after = match err.disposition {
+                            ErrorDisposition::Retryable { retry_after_ms } => retry_after_ms,
+                            _ => err.retry_after_ms(),
+                        };
+                        let now_mono = self.clock.now_monotonic_ms().as_u64();
+                        let delay =
+                            ensure_backoff.on_connection_closed(None, now_mono, retry_after);
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return Err(err);
+                }
             }
             let cur_offset = self.current_cursor(workspace_id, machine_id);
             let live_url = format!(
@@ -846,6 +986,66 @@ impl E2eeStreamsRpcTransport {
                     "",
                     retry_after,
                 ));
+            }
+            if status == StatusCode::NO_CONTENT && is_positive_stream_offset(&cur_offset) {
+                let header_tail_offset = resp
+                    .headers()
+                    .get("stream-tail-offset")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let tail_behind_hint = header_tail_offset
+                    .as_deref()
+                    .is_some_and(|t| is_stream_tail_behind_offset(t, &cur_offset));
+                let now_mono = self.clock.now_monotonic_ms().as_u64();
+                if tail_behind_hint
+                    || self.should_probe_tail(
+                        workspace_id,
+                        machine_id,
+                        now_mono,
+                        LONG_POLL_TAIL_PROBE_MIN_INTERVAL_MS,
+                    )
+                {
+                    match self
+                        .confirm_recreated_stream_via_head(&req_url, &tok.token, &cur_offset)
+                        .await
+                    {
+                        Ok(HeadTailCheck::Missing) => {
+                            self.reset_missing_stream(workspace_id, machine_id, &req_url);
+                            continue;
+                        }
+                        Ok(HeadTailCheck::TailBehind { tail_offset }) => {
+                            self.reset_recreated_stream(
+                                workspace_id,
+                                machine_id,
+                                &req_url,
+                                &cur_offset,
+                                &tail_offset,
+                            );
+                            continue;
+                        }
+                        Ok(HeadTailCheck::MatchesOrAhead) => {
+                            self.record_tail_probe(workspace_id, machine_id, now_mono);
+                            return Ok(0);
+                        }
+                        Err(err) if err.kind == PortErrorKind::Unauthorized && !refreshed => {
+                            refreshed = true;
+                            self.invalidate_token(workspace_id);
+                            tok = self.resolve_token(workspace_id, true).await?;
+                            continue;
+                        }
+                        Err(err) => {
+                            lody_telemetry::tracing::debug!(
+                                workspace_id = %workspace_id,
+                                machine_id = %machine_id,
+                                error = %err,
+                                "e2ee-rpc long-poll HEAD probe failed; keeping saved cursor"
+                            );
+                            return Ok(0);
+                        }
+                    }
+                }
+                return Ok(0);
             }
             let authenticated_now_ms = parse_http_server_time_ms(resp.headers());
             let header_next_offset = resp
@@ -930,16 +1130,31 @@ impl E2eeStreamsRpcTransport {
             let req_url = e2ee_rpc_req_stream_url(&tok.gateway_base_url, workspace_id, machine_id)?;
             validate_e2ee_rpc_stream_url(&req_url, &req_stream_id)?;
 
+            let mut sse_observed_tail_behind = false;
+            let mut sse_saw_data = false;
+            let mut sse_cur_offset = String::new();
             let step_res: PortResult<Option<SseOutcome>> = match mode {
                 E2eeRpcLiveMode::LongPoll => self
                     .poll_once(workspace_id, machine_id, &handler)
                     .await
                     .map(|_| None),
-                E2eeRpcLiveMode::Sse => {
-                    if let Err(err) = self.ensure_json_stream(&req_url, &tok.token).await {
-                        Err(err)
-                    } else {
+                E2eeRpcLiveMode::Sse => match self.ensure_json_stream(&req_url, &tok.token).await {
+                    Err(err) => Err(err),
+                    Ok(created) => {
+                        if created {
+                            let cur = self.current_cursor(workspace_id, machine_id);
+                            if is_positive_stream_offset(&cur) {
+                                self.reset_recreated_stream(
+                                    workspace_id,
+                                    machine_id,
+                                    &req_url,
+                                    &cur,
+                                    "0",
+                                );
+                            }
+                        }
                         let cur_offset = self.current_cursor(workspace_id, machine_id);
+                        sse_cur_offset = cur_offset.clone();
                         let sse_url = format!(
                             "{req_url}?live=sse&offset={}",
                             encode_uri_component(&cur_offset)
@@ -949,6 +1164,11 @@ impl E2eeStreamsRpcTransport {
                         let established_mono = Arc::new(Mutex::new(None::<u64>));
                         let established_open = Arc::clone(&established_mono);
                         let clock_open = Arc::clone(&self.clock);
+                        let tail_behind_holder = Arc::new(Mutex::new(None::<String>));
+                        let tail_behind_open = Arc::clone(&tail_behind_holder);
+                        let cur_offset_open = cur_offset.clone();
+                        let saw_data_flag = Arc::new(AtomicBool::new(false));
+                        let saw_data_ev = Arc::clone(&saw_data_flag);
                         let this = Arc::clone(self);
                         let ws_cb = workspace_id.to_string();
                         let mid_cb = machine_id.to_string();
@@ -957,15 +1177,22 @@ impl E2eeStreamsRpcTransport {
                         let server_time_ev = Arc::clone(&server_time_holder);
 
                         let sse_cancel = cancel.child_token();
+                        let sse_cancel_open = sse_cancel.clone();
                         let mut state_watch = self.token_source.subscribe_state_changes();
-                        let sse_fut = self.streams.open_crdt_sse_once_with_server_time(
+                        let sse_fut = self.streams.open_crdt_sse_once_with_metadata(
                             &sse_url,
                             &tok.token,
                             &sse_cancel,
-                            move |server_time_ms| {
-                                *server_time_open.lock() = server_time_ms;
+                            move |meta| {
+                                *server_time_open.lock() = meta.server_time_ms;
                                 *established_open.lock() =
                                     Some(clock_open.now_monotonic_ms().as_u64());
+                                if let Some(tail) = meta.stream_tail_offset
+                                    && is_stream_tail_behind_offset(&tail, &cur_offset_open)
+                                {
+                                    *tail_behind_open.lock() = Some(tail);
+                                    sse_cancel_open.cancel();
+                                }
                             },
                             move |ev| {
                                 let this = Arc::clone(&this);
@@ -974,6 +1201,7 @@ impl E2eeStreamsRpcTransport {
                                 let gw_cb = gw_cb.clone();
                                 let handler_cb = Arc::clone(&handler_cb);
                                 let server_time_ev = Arc::clone(&server_time_ev);
+                                let saw_data_ev = Arc::clone(&saw_data_ev);
                                 async move {
                                     this.token_source.check_pulls_allowed(&ws_cb)?;
                                     if ev.event_type == "control" {
@@ -987,6 +1215,7 @@ impl E2eeStreamsRpcTransport {
                                         return Ok(());
                                     }
                                     if ev.event_type == "data" && !ev.data.trim().is_empty() {
+                                        saw_data_ev.store(true, Ordering::Relaxed);
                                         let envelopes = parse_sse_json_envelopes(&ev.data)?;
                                         let auth_now = *server_time_ev.lock();
                                         let cur = this.current_cursor(&ws_cb, &mid_cb);
@@ -1006,7 +1235,7 @@ impl E2eeStreamsRpcTransport {
                             },
                         );
                         tokio::pin!(sse_fut);
-                        loop {
+                        let out = loop {
                             tokio::select! {
                                 res = &mut sse_fut => break res.map(Some),
                                 changed = async {
@@ -1022,9 +1251,12 @@ impl E2eeStreamsRpcTransport {
                                     }
                                 }
                             }
-                        }
+                        };
+                        sse_observed_tail_behind = tail_behind_holder.lock().is_some();
+                        sse_saw_data = saw_data_flag.load(Ordering::Relaxed);
+                        out
                     }
-                }
+                },
             };
 
             if cancel.is_cancelled() {
@@ -1040,6 +1272,64 @@ impl E2eeStreamsRpcTransport {
                 Ok(Some(SseOutcome::Closed)) | Ok(None) => {
                     last_auth_failed_gen = false;
                     if matches!(mode, E2eeRpcLiveMode::Sse) {
+                        if !sse_saw_data && is_positive_stream_offset(&sse_cur_offset) {
+                            let now_mono = self.clock.now_monotonic_ms().as_u64();
+                            if sse_observed_tail_behind
+                                || self.should_probe_tail(
+                                    workspace_id,
+                                    machine_id,
+                                    now_mono,
+                                    SSE_TAIL_PROBE_MIN_INTERVAL_MS,
+                                )
+                            {
+                                match self
+                                    .confirm_recreated_stream_via_head(
+                                        &req_url,
+                                        &tok.token,
+                                        &sse_cur_offset,
+                                    )
+                                    .await
+                                {
+                                    Ok(HeadTailCheck::Missing) => {
+                                        self.reset_missing_stream(
+                                            workspace_id,
+                                            machine_id,
+                                            &req_url,
+                                        );
+                                        continue;
+                                    }
+                                    Ok(HeadTailCheck::TailBehind { tail_offset }) => {
+                                        self.reset_recreated_stream(
+                                            workspace_id,
+                                            machine_id,
+                                            &req_url,
+                                            &sse_cur_offset,
+                                            &tail_offset,
+                                        );
+                                        continue;
+                                    }
+                                    Ok(HeadTailCheck::MatchesOrAhead) => {
+                                        self.record_tail_probe(workspace_id, machine_id, now_mono);
+                                    }
+                                    Err(err) if err.kind == PortErrorKind::Unauthorized => {
+                                        self.invalidate_token(workspace_id);
+                                        if last_auth_failed_gen {
+                                            return Err(PortError::auth_revoked(err.message));
+                                        }
+                                        last_auth_failed_gen = true;
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        lody_telemetry::tracing::debug!(
+                                            workspace_id = %workspace_id,
+                                            machine_id = %machine_id,
+                                            error = %err,
+                                            "e2ee-rpc SSE HEAD probe failed; keeping saved cursor"
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         let now_mono = self.clock.now_monotonic_ms().as_u64();
                         let delay = backoff.on_connection_closed(None, now_mono, None);
                         if !delay.is_zero() {
@@ -1645,6 +1935,454 @@ mod tests {
         assert_eq!(
             *state.seen_offsets.lock(),
             vec!["-1", "00000000000000000050", "-1"]
+        );
+        assert_eq!(*handler_impl.seen_ids.lock(), vec![recovered_id]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_run_loop_recreated_stream_tail_behind_cursor_resets_via_head_and_resumes() {
+        use axum::Router;
+        use axum::extract::{Query, State};
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MockState {
+            puts: AtomicUsize,
+            gets: AtomicUsize,
+            heads: AtomicUsize,
+            seen_offsets: Mutex<Vec<String>>,
+        }
+
+        let state = Arc::new(MockState::default());
+        let recovered_id = "11223344556677889900aabbccddeeff".to_string();
+        let sse_initial =
+            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000500\",\"upToDate\":true}\n\n"
+                .to_string();
+        let sse_recovered = format!(
+            "event: data\ndata: [{{\"id\":\"{recovered_id}\",\"frame\":\"{}\"}}]\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000060\",\"upToDate\":true}}\n\n",
+            "ef".repeat(143)
+        );
+
+        let app = Router::new()
+            .route(
+                "/ds/lody-ec/{stream_id}",
+                get({
+                    let sse_initial = sse_initial.clone();
+                    let sse_recovered = sse_recovered.clone();
+                    move |State(st): State<Arc<MockState>>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let sse_initial = sse_initial.clone();
+                        let sse_recovered = sse_recovered.clone();
+                        async move {
+                            let n = st.gets.fetch_add(1, Ordering::SeqCst);
+                            st.seen_offsets
+                                .lock()
+                                .push(q.get("offset").cloned().unwrap_or_default());
+                            match n {
+                                0 => (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_initial,
+                                )
+                                    .into_response(),
+                                // Sender recreated expired stream: SSE reports tail behind requested offset 500.
+                                1 => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "text/event-stream"),
+                                        (
+                                            header::HeaderName::from_static("stream-tail-offset"),
+                                            "00000000000000000060",
+                                        ),
+                                    ],
+                                    "event: control\ndata: {\"streamNextOffset\":\"00000000000000000500\",\"upToDate\":true}\n\n"
+                                        .to_string(),
+                                )
+                                    .into_response(),
+                                _ => (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_recovered,
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }
+                })
+                .head(|State(st): State<Arc<MockState>>| async move {
+                    st.heads.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (
+                                header::HeaderName::from_static("stream-next-offset"),
+                                "00000000000000000060",
+                            ),
+                        ],
+                    )
+                        .into_response()
+                })
+                .put(|State(st): State<Arc<MockState>>| async move {
+                    let n = st.puts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let transport = Arc::new(
+            E2eeStreamsRpcTransport::new(
+                &BackendNetworkPolicy::default(),
+                Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000)),
+                Arc::new(StaticTokenSource {
+                    token: LoroStreamsAuthToken {
+                        token: "tok".to_string(),
+                        gateway_base_url: origin,
+                        expires_in_secs: 300,
+                    },
+                }),
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let handler_impl = Arc::new(RecordingHandler {
+            seen_ids: Mutex::new(Vec::new()),
+            cancel_after_id: Some((recovered_id.clone(), cancel.clone())),
+        });
+        let handler: Arc<dyn E2eeRpcRequestHandler> = handler_impl.clone();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.run_loop("ws-1", "m-1", E2eeRpcLiveMode::Sse, handler, cancel),
+        )
+        .await
+        .expect("SSE loop should recover from recreated stream behind saved cursor")
+        .unwrap();
+
+        assert_eq!(state.heads.load(Ordering::SeqCst), 1);
+        assert_eq!(state.puts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *state.seen_offsets.lock(),
+            vec!["-1", "00000000000000000500", "-1"]
+        );
+        assert_eq!(*handler_impl.seen_ids.lock(), vec![recovered_id]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_run_loop_lagging_follower_confirmed_by_head_does_not_reset_cursor() {
+        use axum::Router;
+        use axum::extract::{Query, State};
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MockState {
+            puts: AtomicUsize,
+            gets: AtomicUsize,
+            heads: AtomicUsize,
+            seen_offsets: Mutex<Vec<String>>,
+        }
+
+        let state = Arc::new(MockState::default());
+        let envelope_id = "22334455667788990011aabbccddeeff".to_string();
+        let sse_initial =
+            "event: control\ndata: {\"streamNextOffset\":\"00000000000000000500\",\"upToDate\":true}\n\n"
+                .to_string();
+        let sse_next = format!(
+            "event: data\ndata: [{{\"id\":\"{envelope_id}\",\"frame\":\"{}\"}}]\n\nevent: control\ndata: {{\"streamNextOffset\":\"00000000000000000560\",\"upToDate\":true}}\n\n",
+            "ab".repeat(143)
+        );
+
+        let app = Router::new()
+            .route(
+                "/ds/lody-ec/{stream_id}",
+                get({
+                    let sse_initial = sse_initial.clone();
+                    let sse_next = sse_next.clone();
+                    move |State(st): State<Arc<MockState>>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let sse_initial = sse_initial.clone();
+                        let sse_next = sse_next.clone();
+                        async move {
+                            let n = st.gets.fetch_add(1, Ordering::SeqCst);
+                            st.seen_offsets
+                                .lock()
+                                .push(q.get("offset").cloned().unwrap_or_default());
+                            match n {
+                                0 => (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_initial,
+                                )
+                                    .into_response(),
+                                // Lagging follower reports tail behind 500, while leader HEAD confirms 500.
+                                1 => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "text/event-stream"),
+                                        (
+                                            header::HeaderName::from_static("stream-tail-offset"),
+                                            "00000000000000000060",
+                                        ),
+                                    ],
+                                    "event: control\ndata: {\"streamNextOffset\":\"00000000000000000500\",\"upToDate\":true}\n\n"
+                                        .to_string(),
+                                )
+                                    .into_response(),
+                                _ => (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_TYPE, "text/event-stream")],
+                                    sse_next,
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }
+                })
+                .head(|State(st): State<Arc<MockState>>| async move {
+                    st.heads.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (
+                                header::HeaderName::from_static("stream-next-offset"),
+                                "00000000000000000500",
+                            ),
+                        ],
+                    )
+                        .into_response()
+                })
+                .put(|State(st): State<Arc<MockState>>| async move {
+                    st.puts.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::CREATED
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let transport = Arc::new(
+            E2eeStreamsRpcTransport::new(
+                &BackendNetworkPolicy::default(),
+                Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000)),
+                Arc::new(StaticTokenSource {
+                    token: LoroStreamsAuthToken {
+                        token: "tok".to_string(),
+                        gateway_base_url: origin,
+                        expires_in_secs: 300,
+                    },
+                }),
+            )
+            .unwrap(),
+        );
+        let cancel = CancellationToken::new();
+        let handler_impl = Arc::new(RecordingHandler {
+            seen_ids: Mutex::new(Vec::new()),
+            cancel_after_id: Some((envelope_id.clone(), cancel.clone())),
+        });
+        let handler: Arc<dyn E2eeRpcRequestHandler> = handler_impl.clone();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.run_loop("ws-1", "m-1", E2eeRpcLiveMode::Sse, handler, cancel),
+        )
+        .await
+        .expect("SSE loop should keep cursor when HEAD confirms follower lag")
+        .unwrap();
+
+        assert_eq!(state.heads.load(Ordering::SeqCst), 1);
+        assert_eq!(state.puts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *state.seen_offsets.lock(),
+            vec!["-1", "00000000000000000500", "00000000000000000500"]
+        );
+        assert_eq!(*handler_impl.seen_ids.lock(), vec![envelope_id]);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn long_poll_recreated_stream_204_resets_cursor_via_head_and_resumes() {
+        use axum::Router;
+        use axum::extract::{Query, State};
+        use axum::http::header;
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct MockState {
+            puts: AtomicUsize,
+            gets: AtomicUsize,
+            heads: AtomicUsize,
+            seen_offsets: Mutex<Vec<String>>,
+        }
+
+        let state = Arc::new(MockState::default());
+        let recovered_id = "33445566778899001122aabbccddeeff".to_string();
+        let body_after = serde_json::json!([{
+            "id": recovered_id,
+            "frame": "cd".repeat(143),
+        }])
+        .to_string();
+
+        let app = Router::new()
+            .route(
+                "/ds/lody-ec/{stream_id}",
+                get({
+                    let body_after = body_after.clone();
+                    move |State(st): State<Arc<MockState>>,
+                          Query(q): Query<HashMap<String, String>>| {
+                        let body_after = body_after.clone();
+                        async move {
+                            let n = st.gets.fetch_add(1, Ordering::SeqCst);
+                            st.seen_offsets
+                                .lock()
+                                .push(q.get("offset").cloned().unwrap_or_default());
+                            match n {
+                                0 => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "application/json"),
+                                        (
+                                            header::HeaderName::from_static("stream-next-offset"),
+                                            "00000000000000000500",
+                                        ),
+                                    ],
+                                    "[]".to_string(),
+                                )
+                                    .into_response(),
+                                // Real rr long-poll returns 204 without Stream-Tail-Offset when offset > tail.
+                                1 => (
+                                    StatusCode::NO_CONTENT,
+                                    [
+                                        (
+                                            header::HeaderName::from_static("stream-next-offset"),
+                                            "00000000000000000500",
+                                        ),
+                                        (
+                                            header::HeaderName::from_static("stream-up-to-date"),
+                                            "true",
+                                        ),
+                                    ],
+                                )
+                                    .into_response(),
+                                _ => (
+                                    StatusCode::OK,
+                                    [
+                                        (header::CONTENT_TYPE, "application/json"),
+                                        (
+                                            header::HeaderName::from_static("stream-next-offset"),
+                                            "00000000000000000060",
+                                        ),
+                                    ],
+                                    body_after,
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }
+                })
+                .head(|State(st): State<Arc<MockState>>| async move {
+                    st.heads.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/json"),
+                            (
+                                header::HeaderName::from_static("stream-next-offset"),
+                                "00000000000000000060",
+                            ),
+                        ],
+                    )
+                        .into_response()
+                })
+                .put(|State(st): State<Arc<MockState>>| async move {
+                    let n = st.puts.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        StatusCode::CREATED
+                    } else {
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .with_state(Arc::clone(&state));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let origin = format!("http://{addr}");
+        let transport = E2eeStreamsRpcTransport::new(
+            &BackendNetworkPolicy::default(),
+            Arc::new(lody_ports::VirtualClock::new(1_700_000_000_000)),
+            Arc::new(StaticTokenSource {
+                token: LoroStreamsAuthToken {
+                    token: "tok".to_string(),
+                    gateway_base_url: origin,
+                    expires_in_secs: 300,
+                },
+            }),
+        )
+        .unwrap();
+        let handler_impl = Arc::new(RecordingHandler {
+            seen_ids: Mutex::new(Vec::new()),
+            cancel_after_id: None,
+        });
+        let handler: Arc<dyn E2eeRpcRequestHandler> = handler_impl.clone();
+
+        assert_eq!(
+            transport.poll_once("ws-1", "m-1", &handler).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            transport.current_cursor("ws-1", "m-1"),
+            "00000000000000000500"
+        );
+        assert_eq!(
+            transport.poll_once("ws-1", "m-1", &handler).await.unwrap(),
+            1
+        );
+        assert_eq!(
+            transport.current_cursor("ws-1", "m-1"),
+            "00000000000000000060"
+        );
+        assert_eq!(state.heads.load(Ordering::SeqCst), 1);
+        assert_eq!(state.puts.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            *state.seen_offsets.lock(),
+            vec!["-1", "00000000000000000500", "-1"]
         );
         assert_eq!(*handler_impl.seen_ids.lock(), vec![recovered_id]);
 

@@ -1,5 +1,9 @@
 import {
   classifyJsonStreamReadFailure,
+  compareJsonStreamOffsets,
+  isInitialJsonStreamOffset,
+  isPositiveJsonStreamOffset,
+  isStreamTailBehindOffset,
   LORO_JSON_STREAM_START_OFFSET,
   resetJsonStreamReadState,
   type LoroJsonStreamState,
@@ -318,6 +322,8 @@ export const LORO_STREAMS_RPC_RETENTION_SECONDS = 86400;
 // `liveIdleTimeoutMs` on `createLoroStreamsJsonStreamClient`.
 export const DEFAULT_LIVE_IDLE_TIMEOUT_MS = 120_000;
 export const DEFAULT_LORO_STREAMS_RPC_CONNECT_TIMEOUT_MS = 30_000;
+const LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 5_000;
+const LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS = 30_000;
 
 // Wire-protocol error codes shared between server and clients. Treat as a
 // stable contract: clients pattern-match `code` to render localized messages
@@ -1831,6 +1837,11 @@ export function createLoroStreamsJsonStreamClient(options: {
       let observedTransport: LoroStreamsLiveTransport | undefined;
       let deliveredBatch = false;
       let readError: unknown;
+      let observedOffset = state.nextOffset;
+      let sawDataSinceLastUpToDate = false;
+      let lastTailProbeAtMs = -Infinity;
+      const allowAutoCreate =
+        liveOptions?.autoCreate !== undefined && isInitialJsonStreamOffset(state.nextOffset);
 
       const watchdog = createLiveIdleWatchdog(
         options.liveIdleTimeoutMs ?? DEFAULT_LIVE_IDLE_TIMEOUT_MS,
@@ -1842,7 +1853,7 @@ export function createLoroStreamsJsonStreamClient(options: {
           offset: state.nextOffset ?? 'now',
           mode: liveMode,
           ...(webSocket ? { webSocket } : {}),
-          ...(liveOptions?.autoCreate !== undefined ? { autoCreate: liveOptions.autoCreate } : {}),
+          ...(allowAutoCreate ? { autoCreate: liveOptions.autoCreate } : {}),
           signal: watchdog.signal,
         })) {
           if (event.mode === 'ws') {
@@ -1856,6 +1867,62 @@ export function createLoroStreamsJsonStreamClient(options: {
             case 'data':
             case 'up_to_date':
             case 'eof': {
+              if (event.type === 'data') {
+                sawDataSinceLastUpToDate = true;
+                observedOffset = event.nextOffset;
+              } else if (event.type === 'up_to_date') {
+                const priorOffset = observedOffset;
+                const isEmptyPositiveUpToDate =
+                  !sawDataSinceLastUpToDate &&
+                  isPositiveJsonStreamOffset(event.nextOffset) &&
+                  priorOffset !== undefined &&
+                  isPositiveJsonStreamOffset(priorOffset) &&
+                  compareJsonStreamOffsets(event.nextOffset, priorOffset) === 0;
+                sawDataSinceLastUpToDate = false;
+                observedOffset = event.nextOffset;
+                if (isEmptyPositiveUpToDate) {
+                  const minIntervalMs =
+                    event.mode === 'long-poll'
+                      ? LONG_POLL_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS
+                      : LIVE_RECREATED_STREAM_HEAD_PROBE_MIN_INTERVAL_MS;
+                  const nowMs = Date.now();
+                  if (nowMs - lastTailProbeAtMs >= minIntervalMs) {
+                    lastTailProbeAtMs = nowMs;
+                    let headResult: Awaited<ReturnType<StreamsClient['head']>> | undefined;
+                    try {
+                      headResult = await streamClient.head({ signal: watchdog.signal });
+                    } catch (probeError) {
+                      if (watchdog.signal.aborted) throw probeError;
+                      headResult = undefined;
+                    }
+                    if (headResult && typeof headResult === 'object' && 'ok' in headResult) {
+                      if (!headResult.ok) {
+                        if ('status' in headResult.result && headResult.result.status === 404) {
+                          evictEnsuredStream(streamId);
+                          throw toLoroGatewayError(
+                            'read live updates from',
+                            streamId,
+                            headResult.result,
+                            {
+                              ...context,
+                              operation: 'json.live.head',
+                              method: 'HEAD',
+                            }
+                          );
+                        }
+                      } else if (
+                        isStreamTailBehindOffset(headResult.result.nextOffset, event.nextOffset)
+                      ) {
+                        evictEnsuredStream(streamId);
+                        throw new LoroStreamsGatewayError(
+                          `Failed to read live updates from stream "${streamId}": stream tail offset ${headResult.result.nextOffset} is behind saved offset ${event.nextOffset} (status=410, code=offset_gone, operation=json.live.head, method=HEAD, url=${redactUrlForError(context.url)})`,
+                          410
+                        );
+                      }
+                    }
+                  }
+                }
+              }
               const cursor = event.type === 'eof' ? undefined : event.cursor;
               // Other readers retain their existing intake semantics. A request
               // reader in particular must not replay partially dispatched writes.
@@ -1879,6 +1946,7 @@ export function createLoroStreamsJsonStreamClient(options: {
             }
             case 'reconnecting':
             case 'reconnected':
+              sawDataSinceLastUpToDate = false;
               break;
             case 'error':
               if (
@@ -3540,7 +3608,9 @@ export class LoroStreamsRpcResponseDispatcher {
         this.options.retentionSeconds ?? LORO_STREAMS_RPC_RETENTION_SECONDS
       );
       const useWsAutoCreate =
-        this.shouldPrecreateResponseStream && this.options.streamClient.webSocketEnabled === true;
+        this.shouldPrecreateResponseStream &&
+        this.options.streamClient.webSocketEnabled === true &&
+        isInitialJsonStreamOffset(this.responseState.nextOffset);
       try {
         if (this.shouldPrecreateResponseStream && !this.responseStreamEnsured && !useWsAutoCreate) {
           await this.options.streamClient.ensureJsonStream(

@@ -3148,6 +3148,220 @@ describe('createLoroStreamsJsonStreamClient', () => {
     ]);
   });
 
+  it('omits autoCreate when resuming readJsonLive from a positive offset so HTTP fallback cannot swallow 404', async () => {
+    const webSocket = {
+      enabled: true as const,
+      url: 'https://streams.example.com',
+      authPoolKey: 'workspace-1',
+    };
+    streamsClientMockFns.live.mockReturnValue(
+      (async function* () {
+        yield {
+          type: 'data',
+          mode: 'ws',
+          nextOffset: '00000000000000000501',
+          cursor: undefined,
+          payload: createMockStreamPart({ id: 'ws-msg-2' }),
+        };
+      })()
+    );
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+      webSocket,
+    });
+
+    await client.readJsonLive(
+      'workspace-1:rpc:res:client-1',
+      { nextOffset: '00000000000000000500' },
+      () => {},
+      { autoCreate: { contentType: 'application/json', ttlSeconds: 3600 } }
+    );
+
+    expect(streamsClientMockFns.live).toHaveBeenCalledWith({
+      offset: '00000000000000000500',
+      mode: 'auto',
+      webSocket,
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  it('probes linearizable HEAD on empty positive up_to_date and fails with 410 when sender recreated stream behind saved offset', async () => {
+    streamsClientMockFns.create.mockResolvedValue({
+      ok: true,
+      result: {
+        created: true,
+        contentType: 'application/json',
+        nextOffset: '0',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.head.mockResolvedValue({
+      ok: true,
+      result: {
+        contentType: 'application/json',
+        nextOffset: '00000000000000000060',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.live.mockReturnValue(
+      (async function* () {
+        yield {
+          type: 'up_to_date',
+          mode: 'ws',
+          nextOffset: '00000000000000000500',
+          cursor: undefined,
+        };
+      })()
+    );
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    await expect(
+      client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000500' },
+        () => {}
+      )
+    ).rejects.toMatchObject({ status: 410 });
+    expect(streamsClientMockFns.head).toHaveBeenCalledTimes(1);
+
+    // Ensure cache must have been evicted so subsequent recovery re-creates/re-checks.
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    expect(streamsClientMockFns.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('probes linearizable HEAD on empty positive up_to_date and fails with 404 when stream expired', async () => {
+    streamsClientMockFns.create.mockResolvedValue({
+      ok: true,
+      result: {
+        created: true,
+        contentType: 'application/json',
+        nextOffset: '0',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.head.mockResolvedValue({
+      ok: false,
+      result: {
+        code: 'not_found',
+        status: 404,
+        message: 'stream expired',
+      },
+    });
+    streamsClientMockFns.live.mockReturnValue(
+      (async function* () {
+        yield {
+          type: 'up_to_date',
+          mode: 'sse',
+          nextOffset: '00000000000000000500',
+          cursor: 'c-500',
+        };
+      })()
+    );
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    await expect(
+      client.readJsonLive(
+        'workspace-1:rpc:req:machine-1',
+        { nextOffset: '00000000000000000500' },
+        () => {}
+      )
+    ).rejects.toMatchObject({ status: 404 });
+    expect(streamsClientMockFns.head).toHaveBeenCalledTimes(1);
+
+    await client.ensureJsonStream('workspace-1:rpc:req:machine-1', 3600);
+    expect(streamsClientMockFns.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps reading when linearizable HEAD matches or leads saved offset (follower lag tolerance)', async () => {
+    streamsClientMockFns.head.mockResolvedValue({
+      ok: true,
+      result: {
+        contentType: 'application/json',
+        nextOffset: '00000000000000000500',
+        closed: false,
+      },
+    });
+    streamsClientMockFns.live.mockReturnValue(
+      (async function* () {
+        yield {
+          type: 'up_to_date',
+          mode: 'ws',
+          nextOffset: '00000000000000000500',
+          cursor: undefined,
+        };
+      })()
+    );
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+    const batches: LoroJsonStreamBatch[] = [];
+
+    await client.readJsonLive(
+      'workspace-1:rpc:req:machine-1',
+      { nextOffset: '00000000000000000500' },
+      (batch) => {
+        batches.push(batch);
+      }
+    );
+
+    expect(streamsClientMockFns.head).toHaveBeenCalledTimes(1);
+    expect(batches).toEqual([
+      {
+        messages: [],
+        nextOffset: '00000000000000000500',
+        cursor: undefined,
+        upToDate: true,
+      },
+    ]);
+  });
+
+  it('skips linearizable HEAD probe when data arrives before up_to_date', async () => {
+    streamsClientMockFns.live.mockReturnValue(
+      (async function* () {
+        yield {
+          type: 'data',
+          mode: 'ws',
+          nextOffset: '00000000000000000560',
+          cursor: undefined,
+          payload: createMockStreamPart({ id: 'ws-msg-3' }),
+        };
+        yield {
+          type: 'up_to_date',
+          mode: 'ws',
+          nextOffset: '00000000000000000560',
+          cursor: undefined,
+        };
+      })()
+    );
+    const client = createLoroStreamsJsonStreamClient({
+      bucketId: 'bucket-1',
+      getToken: async () => 'token-1',
+      baseUrl: 'https://streams.example.com',
+    });
+
+    await client.readJsonLive(
+      'workspace-1:rpc:req:machine-1',
+      { nextOffset: '00000000000000000500' },
+      () => {}
+    );
+
+    expect(streamsClientMockFns.head).not.toHaveBeenCalled();
+  });
+
   it('forwards unauthorized auth context to options.auth so HTTP 401 evicts rejected tokens', async () => {
     streamsClientMockFns.append.mockResolvedValue({
       ok: true,
