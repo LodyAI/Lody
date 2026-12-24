@@ -14,6 +14,7 @@ import {
   createPreparedE2eeWorkspace,
   deleteSavedE2eeCreation,
   E2eeCreationDeleteError,
+  e2eeCreateRefusalMessageKey,
   e2eeCreateRefusalReasonKey,
   e2eeCreationAvailability,
   e2eeCreationErrorCode,
@@ -242,6 +243,7 @@ function CreateWorkspaceAuthed({
   const createPaidWorkspaceCheckout = useCloudAction(
     cloudOperations.billing.createPaidWorkspaceCheckout
   );
+  const createCheckoutSession = useCloudAction(cloudOperations.billing.createCheckoutSession);
   const {
     slug: workspaceSlug,
     setSlug: setWorkspaceSlug,
@@ -252,8 +254,11 @@ function CreateWorkspaceAuthed({
     error: slugErrorType,
   } = useWorkspaceSlugField(workspaceName);
   const paidRequired = creationAvailability?.canCreateFree === false;
+  // An older server creates encrypted workspaces from free slots only.
+  const paidEncryptionUnavailable =
+    paidRequired && creationAvailability?.canCreatePaidEncrypted !== true;
   const useEncryption =
-    creationEnabled && (encryptedChoice ?? (moveFrom !== undefined && !paidRequired));
+    creationEnabled && (encryptedChoice ?? (moveFrom !== undefined && !paidEncryptionUnavailable));
   const movingWorkspace = useLocalWorkspaceListing()?.find((item) => item.workspaceId === moveFrom);
   const suggestedName = movingWorkspace?.directory ? movingWorkspace.name : null;
   useEffect(() => {
@@ -338,7 +343,7 @@ function CreateWorkspaceAuthed({
       setSavedRequestError(null);
       void startMove(result.workspaceId).then(() =>
         navigateRef.current({
-          to: '/$workspaceName/chat',
+          to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
           params: { workspaceName: result.slug },
           replace: true,
         })
@@ -367,7 +372,8 @@ function CreateWorkspaceAuthed({
     ) ?? null;
   const resumableMatchingPending = useEncryption ? matchingPending : null;
   const e2eeAvailability = e2eeCreationAvailability(resumableMatchingPending, creationAvailability);
-  const effectivePaidRequired = paidRequired && !resumableMatchingPending;
+  const effectivePaidRequired =
+    paidRequired && (!resumableMatchingPending || resumableMatchingPending.paid === true);
   const effectiveSlugChecking = e2eeAvailability.slugCheckApplies ? slugChecking : false;
   const effectiveSlugAvailable = e2eeAvailability.slugCheckApplies
     ? slugAvailable
@@ -497,7 +503,7 @@ function CreateWorkspaceAuthed({
           : isLocalStorageFailure(err)
             ? t(localStorageFailureKey('create'))
             : refusalReason
-              ? t('e2ee.create.requestRemoved', { code: refusalReason })
+              ? t(e2eeCreateRefusalMessageKey(e2eeCreationErrorCode(err)), { code: refusalReason })
               : t('e2ee.create.failed');
   };
 
@@ -525,7 +531,7 @@ function CreateWorkspaceAuthed({
       refreshPendingLists();
       await startMove(result.workspaceId);
       await navigate({
-        to: '/$workspaceName/chat',
+        to: result.checkoutPending ? '/$workspaceName/settings/billing' : '/$workspaceName/chat',
         params: { workspaceName: result.slug },
         replace: true,
       });
@@ -657,6 +663,29 @@ function CreateWorkspaceAuthed({
     });
   };
 
+  const checkoutUrls = (slug: string) => {
+    if (isElectronRenderer()) return { returnTarget: 'desktop' as const };
+    const billingUrl = `${window.location.origin}/${slug}/settings/billing`;
+    return { successUrl: billingUrl, cancelUrl: billingUrl };
+  };
+
+  /** Without a URL, the billing page offers the pending checkout again. */
+  const openCheckout = async (workspaceId: string, slug: string, url: string | null) => {
+    // Retried until the checkout is paid; the local workspace stays usable until then.
+    await startMove(workspaceId);
+    // Desktop pays in the system browser; land the app on the new
+    // workspace's billing page, which tracks the pending checkout.
+    if (url && !(isElectronRenderer() && (await openExternalUrl(url)))) {
+      window.location.assign(url);
+      return;
+    }
+    await navigate({
+      to: '/$workspaceName/settings/billing',
+      params: { workspaceName: slug },
+      replace: true,
+    });
+  };
+
   const handleCreateWorkspace = async () => {
     if (!accountId || !accountConfirmed || submitInFlight.current || creating) return;
     const startMs = getPerformanceNowMs();
@@ -700,7 +729,11 @@ function CreateWorkspaceAuthed({
     try {
       if (useEncryption) {
         const port = platform.e2eeWorkspaces;
-        if (!port?.prepareCreation || !accountId || effectivePaidRequired) {
+        if (
+          !port?.prepareCreation ||
+          !accountId ||
+          (paidEncryptionUnavailable && !resumableMatchingPending)
+        ) {
           throw new Error('Encrypted workspace creation unavailable');
         }
         const intent: PendingE2eeWorkspace = resumableMatchingPending ?? {
@@ -708,7 +741,12 @@ function CreateWorkspaceAuthed({
           requestId: crypto.randomUUID(),
           name: trimmedWorkspaceName,
           slug: workspaceSlug,
+          ...(effectivePaidRequired ? { paid: true as const } : {}),
         };
+        // A refused code must stop here, before there is a request to resume.
+        const checkoutReferralCode = effectivePaidRequired
+          ? await referral.prepareCheckout(true)
+          : undefined;
         submittedIntent = intent;
         isFreshIntent = !resumableMatchingPending;
         userEditedFormRef.current = false;
@@ -721,6 +759,21 @@ function CreateWorkspaceAuthed({
         if (accountRef.current !== accountId) return;
         lastSubmittedIntentRef.current = null;
         refreshPendingLists();
+        if (result.checkoutPending) {
+          // The workspace exists now, so a failed checkout is offered again on its billing page.
+          const checkout = await createCheckoutSession({
+            workspaceId: result.workspaceId,
+            interval: billingInterval,
+            ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
+            ...checkoutUrls(result.slug),
+          }).catch((error: unknown) => {
+            console.error('Failed to start checkout for an encrypted workspace', error);
+            return null;
+          });
+          if (accountRef.current !== accountId) return;
+          await openCheckout(result.workspaceId, result.slug, checkout?.url ?? null);
+          return;
+        }
         await startMove(result.workspaceId);
         await navigate({
           to: '/$workspaceName/chat',
@@ -731,16 +784,12 @@ function CreateWorkspaceAuthed({
       }
       if (paidRequired) {
         const checkoutReferralCode = await referral.prepareCheckout(true);
-        const isDesktop = isElectronRenderer();
-        const billingUrl = `${window.location.origin}/${workspaceSlug}/settings/billing`;
         const result = await createPaidWorkspaceCheckout({
           name: workspaceName.trim(),
           slug: workspaceSlug,
           interval: billingInterval,
           ...(checkoutReferralCode ? { referralCode: checkoutReferralCode } : {}),
-          ...(isDesktop
-            ? { returnTarget: 'desktop' as const }
-            : { successUrl: billingUrl, cancelUrl: billingUrl }),
+          ...checkoutUrls(workspaceSlug),
         });
         capturePostHogEvent(postHog, 'workspace/create_succeeded', {
           workspace_id: result.workspaceId,
@@ -750,27 +799,7 @@ function CreateWorkspaceAuthed({
           checkout_started: Boolean(result.url),
           duration_ms: getDurationSinceMs(startMs),
         });
-        // Retried until the checkout is paid; the local workspace stays usable until then.
-        await startMove(result.workspaceId);
-        if (result.url) {
-          // Desktop pays in the system browser; land the app on the new
-          // workspace's billing page, which tracks the pending checkout.
-          if (isDesktop && (await openExternalUrl(result.url))) {
-            void navigate({
-              to: '/$workspaceName/settings/billing',
-              params: { workspaceName: result.workspaceSlug },
-              replace: true,
-            });
-            return;
-          }
-          window.location.assign(result.url);
-          return;
-        }
-        void navigate({
-          to: '/$workspaceName/settings/billing',
-          params: { workspaceName: result.workspaceSlug },
-          replace: true,
-        });
+        await openCheckout(result.workspaceId, result.workspaceSlug, result.url);
         return;
       }
 
@@ -825,11 +854,11 @@ function CreateWorkspaceAuthed({
           ? (err.data as { code?: unknown }).code
           : undefined;
       setError(
-        !useEncryption
-          ? typeof code === 'string' && code in REFERRAL_ERROR_KEYS
-            ? t(REFERRAL_ERROR_KEYS[code])
+        typeof code === 'string' && code in REFERRAL_ERROR_KEYS
+          ? t(REFERRAL_ERROR_KEYS[code])
+          : useEncryption
+            ? formatE2eeCreateError(err)
             : t('organization.createFailed')
-          : formatE2eeCreateError(err)
       );
       captureCreateFailed('create_rejected', startMs);
     } finally {
@@ -859,12 +888,14 @@ function CreateWorkspaceAuthed({
         !accountConfirmed ||
         (useEncryption &&
           (!platform.e2eeWorkspaces?.prepareCreation ||
-            effectivePaidRequired ||
+            (paidEncryptionUnavailable && !resumableMatchingPending) ||
             (!isElectronRenderer() && !isWebAssemblyCryptoAvailable())))
       }
       hasExistingWorkspaces={hasExistingWorkspaces}
       movingLocalWorkspace={moveFrom !== undefined}
-      paidRequired={paidRequired && !useEncryption}
+      paidRequired={
+        useEncryption ? effectivePaidRequired && !paidEncryptionUnavailable : paidRequired
+      }
       savedRequests={savedRequestsNode}
       creationOptions={
         creationEnabled ? (
@@ -872,7 +903,7 @@ function CreateWorkspaceAuthed({
             selected={useEncryption}
             supported={Boolean(platform.e2eeWorkspaces?.prepareCreation)}
             disabled={creating}
-            paidRequired={effectivePaidRequired}
+            paidRequired={paidEncryptionUnavailable && !resumableMatchingPending}
             onChange={(next) => {
               if (!next) {
                 userEditedFormRef.current = true;

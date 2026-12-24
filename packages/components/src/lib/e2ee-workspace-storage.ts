@@ -37,6 +37,8 @@ export interface PendingE2eeWorkspace {
   requestId: string;
   name: string;
   slug: string;
+  /** The user agreed to pay for it. Every retry must ask for the same. */
+  paid?: true;
 }
 
 const pendingPrefix = (accountId: string) =>

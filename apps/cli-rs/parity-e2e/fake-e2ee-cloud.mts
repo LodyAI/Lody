@@ -276,6 +276,7 @@ export async function startFakeE2eeCloud(options: {
     gate: Promise<void>;
     release: () => void;
   }[] = [];
+  const unpaid = new Set<string>();
   const tokens = new Map<string, { workspaceId: string; device: string; expiresAt: number }>();
   const attachmentTokens = new Map<
     string,
@@ -1207,6 +1208,7 @@ export async function startFakeE2eeCloud(options: {
           }
           case 'e2eeContent:contentStreamsToken': {
             const { ws, device } = identify(wire as E2eeContentTokenRequest);
+            if (unpaid.has(ws.workspaceId)) fail('workspace_checkout_pending');
             const expiresIn = 300;
             const expiresAt = now() + expiresIn * 1000;
             const token = randomBytes(32).toString('hex');
@@ -1395,6 +1397,13 @@ export async function startFakeE2eeCloud(options: {
       encryptedAttachmentStats.filesDownloaded = 0;
     },
     todayAssets,
+    /** An unpaid workspace gives out no access to content. */
+    setCheckoutPending(workspaceId: string, pending: boolean) {
+      if (!pending) return void unpaid.delete(workspaceId);
+      unpaid.add(workspaceId);
+      for (const [token, grant] of tokens)
+        if (grant.workspaceId === workspaceId) tokens.delete(token);
+    },
     listAttachments: () => [...attachments.keys()],
     getAttachmentBytes: (fileId: string) => attachments.get(fileId),
     getEncryptedAttachmentStats: () => ({ ...encryptedAttachmentStats }),

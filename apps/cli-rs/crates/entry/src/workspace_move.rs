@@ -2,6 +2,7 @@
 //!
 //! `<data_dir>/workspace-moves/<source>.json` says where a workspace goes, and the `.uploaded`
 //! file next to it lists what is on the server already. Moves continue after a restart.
+//! Until something is there, the user may choose another target.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -47,19 +48,27 @@ pub(crate) struct MoveView {
 
 struct Uploaded {
     path: PathBuf,
+    target: String,
     items: BTreeMap<String, String>,
 }
 
 impl Uploaded {
-    fn read(data_dir: &Path, source: &str) -> Self {
+    fn read(data_dir: &Path, source: &str, target: &str) -> Self {
         let path = move_path(data_dir, source).with_extension("uploaded");
         // A line cut off by a crash is an item that is uploaded once more.
         let items = fs::read_to_string(&path)
             .unwrap_or_default()
             .lines()
-            .filter_map(|line| serde_json::from_str::<(String, String)>(line).ok())
+            .filter_map(|line| serde_json::from_str::<(String, String, String)>(line).ok())
+            .filter(|(to, ..)| to == target)
+            .map(|(_, item, version)| (item, version))
             .collect();
-        Self { path, items }
+        let target = target.to_string();
+        Self {
+            path,
+            target,
+            items,
+        }
     }
 }
 
@@ -69,7 +78,8 @@ impl WorkspaceMoveProgress for Uploaded {
     }
 
     fn set_uploaded(&mut self, item: &str, version: String) -> PortResult<()> {
-        let line = serde_json::to_string(&(item, &version)).map_err(std::io::Error::other);
+        let line =
+            serde_json::to_string(&(&self.target, item, &version)).map_err(std::io::Error::other);
         line.and_then(|line| {
             let mut file = fs::OpenOptions::new()
                 .create(true)
@@ -96,17 +106,24 @@ pub(crate) fn start(
             "a local workspace can only move to a cloud workspace",
         ));
     }
-    if let Some(known) = read(&st.data_dir, &source.0) {
+    let known = read(&st.data_dir, &source.0);
+    if let Some(known) = &known {
         if known.target_workspace_id == target.0 {
             return Ok(());
         }
-        return Err(PortError::with_code(
-            ErrorCode::Conflict,
-            format!("LOCAL_WORKSPACE_MOVED: {}", known.target_workspace_id),
-        ));
+        // An unpaid target takes nothing, and the user may have given it up.
+        let uploaded = Uploaded::read(&st.data_dir, &source.0, &known.target_workspace_id);
+        if known.state == MoveState::Moved || !uploaded.items.is_empty() {
+            return Err(PortError::with_code(
+                ErrorCode::Conflict,
+                format!("LOCAL_WORKSPACE_MOVED: {}", known.target_workspace_id),
+            ));
+        }
     }
     save(&st.data_dir, &source.0, target, MoveState::Copying, None)?;
-    run(st, source, target.clone());
+    if known.is_none() {
+        run(st, source);
+    }
     Ok(())
 }
 
@@ -121,15 +138,15 @@ pub(crate) fn resume(st: &Arc<ServerState>) {
             && let Some(file) = read(&st.data_dir, source)
             && file.state == MoveState::Copying
         {
-            let source = WorkspaceId(source.to_string());
-            run(st, source, WorkspaceId(file.target_workspace_id));
+            run(st, WorkspaceId(source.to_string()));
         }
     }
 }
 
 pub(crate) fn view(data_dir: &Path, source: &str) -> Option<MoveView> {
     let file = read(data_dir, source)?;
-    let uploaded = Uploaded::read(data_dir, source).items.len();
+    let uploaded = Uploaded::read(data_dir, source, &file.target_workspace_id);
+    let uploaded = uploaded.items.len();
     Some(MoveView { file, uploaded })
 }
 
@@ -148,7 +165,7 @@ pub(crate) fn default_workspace_id(data_dir: &Path, machine_id: &str) -> String 
     }
 }
 
-fn run(st: &Arc<ServerState>, source: WorkspaceId, target: WorkspaceId) {
+fn run(st: &Arc<ServerState>, source: WorkspaceId) {
     let Some(port) = st.service.local_workspaces() else {
         return;
     };
@@ -156,7 +173,8 @@ fn run(st: &Arc<ServerState>, source: WorkspaceId, target: WorkspaceId) {
     drop(st.task_tracker.spawn(async move {
         let st = task_st;
         let mut failures = 0u32;
-        loop {
+        while let Some(file) = read(&st.data_dir, &source.0) {
+            let target = WorkspaceId(file.target_workspace_id);
             let pause = match step(&st, &port, &source, &target).await {
                 Ok(true) => return,
                 Ok(false) => {
@@ -169,9 +187,15 @@ fn run(st: &Arc<ServerState>, source: WorkspaceId, target: WorkspaceId) {
                         error = %err,
                         "moving a local workspace failed; trying again"
                     );
-                    let error = Some(err.to_string());
-                    let saved = save(&st.data_dir, &source.0, &target, MoveState::Copying, error);
-                    lody_telemetry::ResultObserveExt::log_warn_if_err(saved, "workspace_move.save");
+                    if goes_to(&st, &source, &target) {
+                        let error = Some(err.to_string());
+                        let saved =
+                            save(&st.data_dir, &source.0, &target, MoveState::Copying, error);
+                        lody_telemetry::ResultObserveExt::log_warn_if_err(
+                            saved,
+                            "workspace_move.save",
+                        );
+                    }
                     failures = (failures + 1).min(6);
                     Duration::from_secs(1 << failures)
                 }
@@ -200,15 +224,31 @@ async fn step(
     let conversations = |request: WorkspaceMove| {
         let (port, data_dir) = (Arc::clone(port), st.data_dir.clone());
         blocking(move || {
-            let mut uploaded = Uploaded::read(&data_dir, &request.source.0);
+            let mut uploaded = Uploaded::read(&data_dir, &request.source.0, &request.target.0);
             port.move_conversations(&request, &mut uploaded)
         })
     };
     if conversations(request.clone()).await? > 0 {
-        save(&st.data_dir, &source.0, target, MoveState::Copying, None)?;
+        if goes_to(st, source, target) {
+            save(&st.data_dir, &source.0, target, MoveState::Copying, None)?;
+        }
         return Ok(false);
     }
     if st.service.is_workspace_busy(source) {
+        return Ok(false);
+    }
+    // An empty workspace has not shown yet that the server takes anything.
+    let (catalog, probe, data_dir) = (Arc::clone(port), request.clone(), st.data_dir.clone());
+    blocking(move || {
+        let mut uploaded = Uploaded::read(&data_dir, &probe.source.0, &probe.target.0);
+        if uploaded.items.is_empty() {
+            catalog.check_target(&probe.target)?;
+            uploaded.set_uploaded("target", String::new())?;
+        }
+        Ok(())
+    })
+    .await?;
+    if !goes_to(st, source, target) {
         return Ok(false);
     }
     stop_using(st, source).await?;
@@ -230,6 +270,11 @@ fn move_path(data_dir: &Path, source: &str) -> PathBuf {
     data_dir
         .join("workspace-moves")
         .join(format!("{source}.json"))
+}
+
+/// Whether the user still wants `target`.
+fn goes_to(st: &ServerState, source: &WorkspaceId, target: &WorkspaceId) -> bool {
+    read(&st.data_dir, &source.0).is_some_and(|file| file.target_workspace_id == target.0)
 }
 
 fn read(data_dir: &Path, source: &str) -> Option<MoveFile> {

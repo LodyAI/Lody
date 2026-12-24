@@ -1,7 +1,12 @@
 //! Copies a local workspace into a cloud workspace and uploads the copy.
 //! The rules are in `specs/local-workspaces.zh.md`.
 
-use lody_ports::{WorkspaceMove, WorkspaceMovePort, WorkspaceMoveProgress, encode_uri_component};
+use std::sync::Arc;
+
+use lody_ports::{
+    DataPlanePushSink, WorkspaceMove, WorkspaceMovePort, WorkspaceMoveProgress,
+    encode_uri_component,
+};
 use sha2::{Digest, Sha256};
 
 use super::*;
@@ -33,12 +38,15 @@ impl LoroEngineHub {
             .collect())
     }
 
+    fn cloud(&self) -> PortResult<Arc<dyn DataPlanePushSink>> {
+        self.push_sink()
+            .ok_or_else(|| PortError::new(PortErrorKind::Unavailable, "cloud sync is not running"))
+    }
+
     /// Waits until everything `room` holds locally is on the server.
     fn upload(&self, workspace: &WorkspaceId, room: DataPlaneRoom) -> PortResult<()> {
-        let sink = self.push_sink().ok_or_else(|| {
-            PortError::new(PortErrorKind::Unavailable, "cloud sync is not running")
-        })?;
-        sink.push_room_blocking(&workspace.0, room, UPLOAD_TIMEOUT_MS)
+        self.cloud()?
+            .push_room_blocking(&workspace.0, room, UPLOAD_TIMEOUT_MS)
     }
 
     fn move_document(
@@ -248,6 +256,16 @@ impl WorkspaceMovePort for LoroEngineHub {
             moved += usize::from(changed);
         }
         Ok(moved)
+    }
+
+    fn check_target(&self, target: &WorkspaceId) -> PortResult<()> {
+        self.require_bundle_import_ready(target)?;
+        // An upload with nothing to send would not ask the server.
+        self.cloud()?.sync_bundle_room_for_read_blocking(
+            &target.0,
+            DataPlaneRoom::Meta,
+            UPLOAD_TIMEOUT_MS,
+        )
     }
 
     fn move_catalog(&self, request: &WorkspaceMove) -> PortResult<()> {
