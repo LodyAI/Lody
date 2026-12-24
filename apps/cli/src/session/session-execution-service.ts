@@ -9133,10 +9133,11 @@ export class SessionExecutionService {
               handoverPlan = retire.reusablePlan;
             }
           }
-          if (
-            readySession &&
-            (!readySession.agentClient?.isCreated() || !readySession.acpSessionId)
-          ) {
+          const isMountedSessionUnready = (candidate: ISession): boolean =>
+            !candidate.agentClient?.isCreated() ||
+            !candidate.acpSessionId ||
+            candidate.hasLiveAgentProcess?.() === false;
+          if (readySession && isMountedSessionUnready(readySession)) {
             const pending = self.deps.sessionManager.getPendingSession(sessionId);
             if (pending) {
               self.deps.logger.debug(
@@ -9187,6 +9188,36 @@ export class SessionExecutionService {
             }
           }
 
+          if (readySession && isMountedSessionUnready(readySession)) {
+            const brokenSession = readySession;
+            yield* ctx.abortIfCancelled();
+            self.deps.logger.warn(
+              `[${sessionId}] Mounted ACP session is not ready for chat; retiring broken session before restoring`
+            );
+            // Suppress agent-death lifecycle events while replacing the broken
+            // runtime inside this turn so MessageHandler does not finalize the
+            // continuing turn before the replacement agent starts.
+            const retireBroken = self.deps.sessionManager.retireSessionForReconfiguration
+              ? self
+                  .tryPromise(() =>
+                    self.deps.sessionManager.retireSessionForReconfiguration(brokenSession)
+                  )
+                  .pipe(
+                    Effect.catch((error) => {
+                      self.deps.sessionManager.detachSession?.(brokenSession);
+                      return Effect.fail(error);
+                    })
+                  )
+              : self.tryPromise(() => brokenSession.terminate(true));
+            yield* self.ignoreWithWarning(
+              sessionId,
+              'Failed to retire broken session before restoring',
+              retireBroken
+            );
+            readySession = null;
+            session = null;
+          }
+
           if (!readySession) {
             readySession = yield* restoreMissingSession(ctx, initialRetirePlan);
           } else {
@@ -9200,7 +9231,7 @@ export class SessionExecutionService {
           // so we assert here.
           const resolvedSession = readySession as ISession;
 
-          if (!resolvedSession.agentClient?.isCreated() || !resolvedSession.acpSessionId) {
+          if (isMountedSessionUnready(resolvedSession)) {
             yield* ctx.abortIfCancelled();
             yield* acpReplaySuppression.release;
             self.deps.logger.warn(
