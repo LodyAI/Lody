@@ -2454,7 +2454,6 @@ describe('SessionExecutionService', () => {
   describe('unready mounted ACP session recovery', () => {
     const createMountedRecoveryHarness = (options: {
       brokenCreated?: boolean;
-      brokenLiveProcess?: boolean;
       brokenAcpSessionId?: ACPSessionId | null;
       retireThrows?: Error;
       restoredCreated?: boolean;
@@ -2480,7 +2479,6 @@ describe('SessionExecutionService', () => {
           options.brokenAcpSessionId === undefined
             ? ('acp-sorbet-1' as ACPSessionId)
             : options.brokenAcpSessionId,
-        hasLiveAgentProcess: () => options.brokenLiveProcess ?? true,
         agentClient: {
           isCreated: () => options.brokenCreated ?? false,
           prompt: vi.fn(async () => {
@@ -2505,7 +2503,6 @@ describe('SessionExecutionService', () => {
       const restoredSession = {
         sessionId: 'session-unready-mounted' as SessionId,
         acpSessionId: 'acp-sorbet-1' as ACPSessionId,
-        hasLiveAgentProcess: () => options.restoredCreated ?? true,
         agentClient: {
           isCreated: () => options.restoredCreated ?? true,
           currentModel: undefined,
@@ -2622,10 +2619,10 @@ describe('SessionExecutionService', () => {
       );
     });
 
-    it('transparently restores when the mounted session process exited before transport drain completed', async () => {
+    it('transparently restores when the mounted session lacks an acpSessionId', async () => {
       const harness = createMountedRecoveryHarness({
         brokenCreated: true,
-        brokenLiveProcess: false,
+        brokenAcpSessionId: null,
       });
 
       await harness.runContinue();

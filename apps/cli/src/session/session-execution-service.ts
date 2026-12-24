@@ -9134,9 +9134,7 @@ export class SessionExecutionService {
             }
           }
           const isMountedSessionUnready = (candidate: ISession): boolean =>
-            !candidate.agentClient?.isCreated() ||
-            !candidate.acpSessionId ||
-            candidate.hasLiveAgentProcess?.() === false;
+            !candidate.agentClient?.isCreated() || !candidate.acpSessionId;
           if (readySession && isMountedSessionUnready(readySession)) {
             const pending = self.deps.sessionManager.getPendingSession(sessionId);
             if (pending) {
