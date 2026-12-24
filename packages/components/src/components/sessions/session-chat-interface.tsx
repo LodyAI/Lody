@@ -178,6 +178,7 @@ import {
   useHasPendingQueueRecords,
 } from './message-queue';
 import { prepareUserTurnWrite, type HistorySendDelivery } from '@/lib/session-send-delivery';
+import { PrivateSessionSharing } from './private-session-sharing';
 import { useTranslation } from 'react-i18next';
 import { toast } from '@/lib/toast';
 import type {
@@ -2983,7 +2984,8 @@ export const SessionChatInterface = memo(
     const workspaceId = useAtomValue(currentWorkspaceIdAtom);
     const rpcReason = useMachineRpcFeatureReason(session.machineId);
     const sharingAllowed = useWorkspaceFeature('sharing');
-    const publicSharingAvailable = useAppCapability('teamSharing') && sharingAllowed;
+    const publicSharingAvailable =
+      useAppCapability('teamSharing') && sharingAllowed && !session.id.startsWith('ps1_');
     // One owner for the static-share editor, because both the header control
     // and the "…" menu open the same one.
     const publicShareWorkspaceId = publicSharingAvailable && workspaceId ? workspaceId : undefined;
@@ -6530,7 +6532,7 @@ export const SessionChatInterface = memo(
     const forkingAsTextRef = useRef(false);
     const handleForkAsText = useCallback(
       async (throughMessageId?: string) => {
-        if (forkingAsTextRef.current || !runtime || !workspaceSlug) return;
+        if (session.id.startsWith('ps1_') || forkingAsTextRef.current || !runtime || !workspaceSlug) return;
         if (!conversationView?.turnCount) {
           toast.error(t('sessions.forkAsText.empty', 'No conversation history to fork'));
           return;
@@ -8279,12 +8281,13 @@ export const SessionChatInterface = memo(
       : hideMessageArea && onCopyConversationHistoryExternal
         ? onCopyConversationHistoryExternal
         : handleCopyConversationHistory;
-    const headerForkAsText = toolbarActions
+    const privateChat = session.id.startsWith('ps1_');
+    const headerForkAsText = privateChat ? undefined : toolbarActions
       ? toolbarActions.onForkAsText
       : hideMessageArea
         ? onForkAsTextExternal
         : handleForkAsText;
-    const headerRenameAction = toolbarActions
+    const headerRenameAction = privateChat ? undefined : toolbarActions
       ? toolbarActions.onRequestRename
       : headerVariant === 'toolbar'
         ? onRequestRename
@@ -8302,7 +8305,7 @@ export const SessionChatInterface = memo(
       : hideMessageArea
         ? onOpenSearchExternal
         : openSearch;
-    const headerForkAction = toolbarActions
+    const headerForkAction = privateChat ? undefined : toolbarActions
       ? hasAgentSwitchedAfterLastCompletedAssistant
         ? undefined
         : toolbarActions.onForkSession
@@ -9232,10 +9235,10 @@ export const SessionChatInterface = memo(
                                         onCopyContext={(messageId) => {
                                           void handleCopyConversationHistory(messageId);
                                         }}
-                                        onForkAsText={(messageId) => {
+                                        onForkAsText={privateChat ? undefined : (messageId) => {
                                           void handleForkAsText(messageId);
                                         }}
-                                        onForkLastAssistant={onForkLastAssistant}
+                                        onForkLastAssistant={privateChat ? undefined : onForkLastAssistant}
                                         forkDraftUserId={currentUser?.id}
                                         forkWorktreeAvailability={forkWorktreeAvailability}
                                         onForkWorktreeMenuOpen={onForkWorktreeMenuOpen}
@@ -9283,11 +9286,22 @@ export const SessionChatInterface = memo(
                       {workspaceId && (
                         <div {...stylex.props(styles.shareRequestsScroller)}>
                           <ConversationColumn xstyle={styles.shareRequestsColumn}>
-                            <SessionShareRequestCards
-                              workspaceId={workspaceId}
-                              session={session}
-                              isVisible={isVisible}
-                            />
+                            {session.id.startsWith('ps1_') ? (
+                              runtime?.contentMode === 'e2ee' &&
+                              runtime.accountId === session.userId ? (
+                                <PrivateSessionSharing
+                                  key={session.id}
+                                  workspaceId={workspaceId}
+                                  session={session.id}
+                                />
+                              ) : null
+                            ) : (
+                              <SessionShareRequestCards
+                                workspaceId={workspaceId}
+                                session={session}
+                                isVisible={isVisible}
+                              />
+                            )}
                           </ConversationColumn>
                         </div>
                       )}

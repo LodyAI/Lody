@@ -1055,6 +1055,12 @@ export function personalEntry(options: PersonalEntryOptions) {
       upgradeHalt: (id) => call(id, 'upgradeHalt', [id]),
       ingestLedgerRecords: (id, page) => call(id, 'ingestLedgerRecords', [id, page]),
       ledgerView: (id) => call(id, 'ledgerView', [id]),
+      privateRole: (id, session) => call(id, 'privateRole', [id, session]),
+      privateDirectory: (id) => call(id, 'privateDirectory', [id]),
+      privateSharing: (id, session) => call(id, 'privateSharing', [id, session]),
+      setPrivateSharing: (id, ...args) => call(id, 'setPrivateSharing', [id, ...args]),
+      preparePrivateConversation: (id, machine) =>
+        call(id, 'preparePrivateConversation', [id, machine]),
       prepareDispatch: (id, ...args) => call(id, 'prepareDispatch', [id, ...args]),
       // Encrypted schedules saved from this host carry its own signed declaration.
       signScheduleDeclaration: (id, ...args) => call(id, 'signScheduleDeclaration', [id, ...args]),

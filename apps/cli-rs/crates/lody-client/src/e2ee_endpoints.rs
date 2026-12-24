@@ -58,6 +58,36 @@ pub enum E2eeConvexEndpoint {
     E2eeWorkspacesDeleteWorkspace {
         workspace_id: String,
     },
+    PrivateRead {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivatePut {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivateDirectory {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivatePolicy {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivateChange {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
+    PrivateRelease {
+        workspace_id: String,
+        credential: Zeroizing<String>,
+        args: Value,
+    },
     E2eeContentStreamsToken {
         workspace_id: String,
         credential: Zeroizing<String>,
@@ -259,6 +289,12 @@ impl E2eeConvexEndpoint {
     /// Returns the statically-bound Convex HTTP verb for this endpoint.
     pub const fn kind(&self) -> ConvexMethodKind {
         match self {
+            Self::PrivateRead { .. } => ConvexMethodKind::Query,
+            Self::PrivatePut { .. } => ConvexMethodKind::Mutation,
+            Self::PrivateDirectory { .. } => ConvexMethodKind::Query,
+            Self::PrivatePolicy { .. } => ConvexMethodKind::Query,
+            Self::PrivateChange { .. } => ConvexMethodKind::Mutation,
+            Self::PrivateRelease { .. } => ConvexMethodKind::Mutation,
             Self::E2eeWorkspacesDescribe { .. }
             | Self::E2eeMachinePairingInspect { .. }
             | Self::E2eeAutomaticPairingPending { .. }
@@ -315,6 +351,12 @@ impl E2eeConvexEndpoint {
             Self::E2eeWorkspacesAppendRecord { .. } => "e2eeWorkspaces:appendRecord",
             Self::E2eeWorkspacesHistory { .. } => "e2eeWorkspaces:history",
             Self::E2eeWorkspacesDeleteWorkspace { .. } => "e2eeWorkspaces:deleteWorkspace",
+            Self::PrivateRead { .. } => "e2eePrivateKeys:read",
+            Self::PrivatePut { .. } => "e2eePrivateKeys:put",
+            Self::PrivateDirectory { .. } => "e2eePrivateKeys:directory",
+            Self::PrivatePolicy { .. } => "e2eePrivateKeys:policy",
+            Self::PrivateChange { .. } => "e2eePrivateKeys:change",
+            Self::PrivateRelease { .. } => "e2eePrivateKeys:release",
             Self::E2eeContentStreamsToken { .. } => "e2eeContent:contentStreamsToken",
             Self::E2eeMachinePairingBegin { .. } => "e2eeMachinePairing:begin",
             Self::E2eeMachinePairingInspect { .. } => "e2eeMachinePairing:inspect",
@@ -376,6 +418,12 @@ impl E2eeConvexEndpoint {
             | Self::E2eeWorkspacesAppendRecord { workspace_id, .. }
             | Self::E2eeWorkspacesHistory { workspace_id, .. }
             | Self::E2eeWorkspacesDeleteWorkspace { workspace_id }
+            | Self::PrivateRead { workspace_id, .. }
+            | Self::PrivatePut { workspace_id, .. }
+            | Self::PrivateDirectory { workspace_id, .. }
+            | Self::PrivatePolicy { workspace_id, .. }
+            | Self::PrivateChange { workspace_id, .. }
+            | Self::PrivateRelease { workspace_id, .. }
             | Self::E2eeContentStreamsToken { workspace_id, .. }
             | Self::E2eeMachinePairingBegin { workspace_id, .. }
             | Self::E2eeMachinePairingInspect { workspace_id, .. }
@@ -485,6 +533,40 @@ impl E2eeConvexEndpoint {
             }
             Self::E2eeWorkspacesDeleteWorkspace { workspace_id } => {
                 json!({ "workspaceId": workspace_id })
+            }
+            Self::PrivateRead {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivatePut {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivateDirectory {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivatePolicy {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivateChange {
+                workspace_id,
+                credential,
+                mut args,
+            }
+            | Self::PrivateRelease {
+                workspace_id,
+                credential,
+                mut args,
+            } => {
+                args["workspaceId"] = json!(workspace_id);
+                args["credential"] = json!(credential.as_str());
+                args
             }
             Self::E2eeContentStreamsToken {
                 workspace_id,

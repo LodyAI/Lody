@@ -1,4 +1,21 @@
 export type { E2eeAccountPairingMailboxPreview } from './e2ee-account-pairing';
+export type PrivateDirectoryPage = {
+  heads: { session: string; request: string }[];
+  next: string | null;
+};
+export type PrivateSharingPolicy = {
+  revision: number;
+  previous: string;
+  request: string;
+  audience: string[];
+  cuts: string[];
+  sender: string;
+  signature: string;
+};
+export type PrivateSharingState = {
+  policy: PrivateSharingPolicy;
+  grant: { sender: string; frames: string[] } | null;
+};
 import type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
 export type { E2eeWorkspaceBatchReply } from './e2ee-workspaces';
 export type UserFeedbackSource = 'app' | 'mcp' | 'cli';
@@ -545,6 +562,30 @@ export type { SeatInvitePreview } from './seat-invite-preview';
 import type { SeatInvitePreview } from './seat-invite-preview';
 
 export type CloudApi = {
+  e2eePrivateKeys: {
+    directory: Query<E2eeDeviceAccess & { after: string }, PrivateDirectoryPage>;
+    policy: Query<E2eeDeviceAccess & { session: string }, PrivateSharingState | null>;
+    change: Mutation<E2eeDeviceAccess & { session: string; policy: PrivateSharingPolicy }, boolean>;
+    release: Mutation<
+      E2eeDeviceAccess & { session: string; request: string; recipient: string; frames: string[] },
+      boolean
+    >;
+    /** Read this device's sealed original. A version alone conveys no authority. */
+    read: Query<
+      E2eeDeviceAccess & { membershipId: string; version?: string },
+      { version: string; delivery: { sender: string; frameHex: string } | null } | null
+    >;
+    /** Conditional first use or rotation, otherwise one delivery per destination. */
+    put: Mutation<
+      E2eeDeviceAccess & {
+        recipient: string;
+        version: string;
+        frameHex: string;
+        expectedVersion?: string | null;
+      },
+      { status: 'stored' | 'replayed' | 'conflict'; current: string | null }
+    >;
+  };
   e2eeMachineSharing: {
     /** Untrusted invalidation hints, never policy authority or content. */
     listVersions: Query<

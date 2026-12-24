@@ -79,7 +79,7 @@ function buildSessionCreateResult(
     acpSessionId: undefined,
     diffStats: undefined,
   };
-  if (payload.title?.trim()) {
+  if (!sessionId.startsWith('ps1_') && payload.title?.trim()) {
     sessionMeta.title = payload.title.trim();
     sessionMeta.titleSource = payload.titleSource ?? 'user';
   }

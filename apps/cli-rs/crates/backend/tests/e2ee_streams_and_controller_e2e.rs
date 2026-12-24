@@ -73,6 +73,10 @@ struct StreamSlot {
 struct MockCloudState {
     expected_auth_token: String,
     streams_token: String,
+    private_branch: Value,
+    private_reads: usize,
+    private_head: Value,
+    private_policy: Value,
     gateway_origin: String,
     authenticated_date_header: String,
     authenticated_server_time_ms: u64,
@@ -162,6 +166,16 @@ async fn handle_convex_rpc(
     let mut guard = st.lock();
 
     match path.as_str() {
+        "e2eePrivateKeys:read" if has_valid_credential(&guard, &args) => {
+            guard.private_reads += 1;
+            convex_ok(guard.private_branch.clone())
+        }
+        "e2eePrivateKeys:directory" if has_valid_credential(&guard, &args) => {
+            convex_ok(json!({"heads":[guard.private_head],"next":null}))
+        }
+        "e2eePrivateKeys:policy" if has_valid_credential(&guard, &args) => {
+            convex_ok(json!({"policy":guard.private_policy,"grant":null}))
+        }
         "e2eeWorkspaces:history" => {
             if !check_bearer(&headers, &guard.expected_auth_token)
                 && !has_valid_credential(&guard, &args)
@@ -1892,6 +1906,130 @@ impl DataPlanePushSink for NoopPushSink {
     fn push_session_presence(&self, _ws: &str, _sid: &str, _presence: Option<Value>) {}
 }
 
+// A paired machine should fetch one encrypted branch across rooms and sessions,
+// continue offline and stop using a published history key after a verified cut.
+async fn check_private_streams(
+    controller: &E2eeMachineLifecycleController,
+    owner: &OwnerGroupFixture,
+    cloud: &Mutex<MockCloudState>,
+    ws: &str,
+) {
+    use lody_backend::cloud_link::{
+        E2eeStreamsPayloadKind::UpdateBatch, E2eeStreamsTarget as Target,
+    };
+    use lody_core::e2ee::private_session::{MachineBranch, PairScope, Personal, Policy};
+    let snapshot = controller
+        .verified_ledger_snapshot_sync(ws)
+        .unwrap()
+        .unwrap();
+    let view = snapshot.ledger_view.unwrap();
+    let author = Personal {
+        view: &view,
+        device: &owner.owner_device_id,
+        signature: &owner.owner_secrets.signature_seed,
+        encryption: &owner.owner_secrets.encryption_seed,
+    };
+    let scope = PairScope {
+        genesis: owner.genesis_hash,
+        member: owner.membership_id,
+        machine: snapshot.device_id.unwrap(),
+        version: [9; 16],
+    };
+    let branch = MachineBranch::derive_for_owner(scope, &[7; 32]).unwrap();
+    let id = scope.new_session().unwrap();
+    let history = Target::Roost {
+        session_id: id.clone(),
+    };
+    let control = Target::Doc {
+        doc_id: format!("session-{id}"),
+    };
+    let items = vec![b"private".to_vec()];
+    assert!(
+        controller
+            .seal_streams_payload(ws, &history, &items)
+            .is_err()
+    );
+    cloud.lock().private_branch = json!({
+        "version": hex::encode(scope.version),
+        "delivery": {
+            "sender": hex::encode(author.device),
+            "frameHex": hex::encode(author.send_machine(&branch).unwrap())
+        }
+    });
+    controller
+        .prepare_streams_target(ws, &history)
+        .await
+        .unwrap();
+    cloud.lock().private_branch = Value::Null;
+    controller
+        .prepare_streams_target(ws, &control)
+        .await
+        .unwrap();
+    controller
+        .prepare_streams_target(
+            ws,
+            &Target::Roost {
+                session_id: scope.new_session().unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(cloud.lock().private_reads, 1);
+    let doc = controller
+        .seal_streams_payload(ws, &control, &items)
+        .unwrap();
+    let open = |target, bytes: &[u8]| {
+        controller.open_streams_payload(ws, target, UpdateBatch, None, bytes)
+    };
+    assert_eq!(open(&control, &doc).unwrap(), items);
+    assert!(open(&history, &doc).is_err());
+    let published = Policy::prepare(
+        &view,
+        &id,
+        None,
+        vec!["workspace".into()],
+        author.device,
+        author.signature,
+    )
+    .unwrap();
+    let revoked = Policy::prepare(
+        &view,
+        &id,
+        Some(&published),
+        vec![],
+        author.device,
+        author.signature,
+    )
+    .unwrap();
+    let publish = |p: &Policy| {
+        let mut g = cloud.lock();
+        g.private_head = json!({"session":id,"request":p.request});
+        g.private_policy = json!(p);
+    };
+    publish(&published);
+    controller.refresh_private_rooms(ws).await.unwrap();
+    let prior = branch.history(&id, Some(&published)).unwrap();
+    let read_old = |bytes: &[u8]| {
+        controller.open_private_streams_payload(ws, &history, &prior, UpdateBatch, None, bytes)
+    };
+    let before = controller
+        .seal_streams_payload(ws, &history, &items)
+        .unwrap();
+    assert_eq!(read_old(&before).unwrap(), items);
+    publish(&revoked);
+    controller.refresh_private_rooms(ws).await.unwrap();
+    publish(&published);
+    controller.refresh_private_rooms(ws).await.unwrap();
+    let after = controller
+        .seal_streams_payload(ws, &history, &items)
+        .unwrap();
+    assert!(read_old(&after).is_err());
+    assert_eq!(open(&history, &after).unwrap(), items);
+    assert_eq!(open(&history, &before).unwrap(), items);
+    assert_eq!(open(&control, &doc).unwrap(), items);
+    assert_eq!(cloud.lock().private_reads, 1);
+}
+
 #[tokio::test]
 async fn e2ee_streams_rpc_and_roost_strictly_route_lody_ec_and_halt_on_upgrade() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1962,6 +2100,8 @@ async fn e2ee_streams_rpc_and_roost_strictly_route_lody_ec_and_halt_on_upgrade()
         WorkspaceStreamMode::Encrypted
     );
     assert!(controller.allows_remote_pulls(ws_id).unwrap());
+
+    check_private_streams(&controller, &owner, &cloud, ws_id).await;
 
     // 1. E2eeStreamsRpcTransport on lody-ec (LongPoll + authenticated server timestamp + ciphertext reply).
     let req_stream_id = e2ee_rpc_req_stream_id(ws_id, machine_id).unwrap();
