@@ -1603,7 +1603,6 @@ fn apply_half_written_resume_to_doc(
 
 struct HalfWrittenResumeFixture {
     _temp: tempfile::TempDir,
-    data_dir: std::path::PathBuf,
     hub: Arc<LoroEngineHub>,
     clock: Arc<lody_ports::VirtualClock>,
     repo: EngineScheduleRepo,
@@ -1691,7 +1690,6 @@ fn setup_half_written_resume_state(tag: &str) -> HalfWrittenResumeFixture {
 
     HalfWrittenResumeFixture {
         _temp: temp,
-        data_dir,
         hub,
         clock,
         repo,
